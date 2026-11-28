@@ -35,6 +35,11 @@ decides, from recorded facts only.
 9. **Models are plug and play.** One adapter contract: draft, review, usage, cost.
 10. **Deployment facts stay out of the code.** Accounts, hosts, budgets and
     repository lists live in the operator's own configuration.
+11. **Contracts are language neutral.** An adapter is a command that reads JSON
+    and writes JSON. The pool, the pairing table and every record are plain data
+    files with a published schema. The engine is Python today; an adapter can be
+    written in any language, and the engine can be ported without breaking an
+    installation.
 
 ## Layout
 
