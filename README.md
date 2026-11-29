@@ -1,0 +1,63 @@
+# Praxis
+
+A deterministic control plane for running coding agents from more than one model
+family against a repository's issue backlog: one queue, cross-family review, plain
+pull-request landing, and one usage stop per model.
+
+**Status: early.** This repository is being populated from a working private
+deployment, one tested slice at a time. Nothing here is released yet. The name is
+an interim one.
+
+## What it is for
+
+A team that uses several coding agents (seat tools and API models) wants them to
+draft changes for ready issues, review each other's work, and land what passes,
+without a person or a model deciding what runs next. Praxis is the part that
+decides, from recorded facts only.
+
+## Design rules
+
+1. **Deterministic control.** Queue order, pairing, stops, gates, landing and every
+   reported number are computed by code from recorded facts. No model decides what
+   runs, what merges, or what a number is.
+2. **Two model families minimum.** A declared pairing table says which family
+   reviews which. The reviewer is always a different family from the author.
+3. **Reviews before new work.** A model takes no new item while it owes a review.
+4. **Verdict at the exact commit.** A review counts only for the commit it read.
+5. **Plain landing.** Base branch merged in, the other family's verdict at the
+   head, the repository's own checks green, then an ordinary merge.
+6. **One stop per model.** Each model runs to its own usage line or budget, then
+   pauses until the next period.
+7. **Output per unit of usage is the measure.** Landed changes per usage point or
+   per dollar, per model, per day. Never drafts started.
+8. **Fail closed, and say why.** A missing meter, record or verdict means "do not
+   act", and the reason is recorded.
+9. **Models are plug and play.** One adapter contract: draft, review, usage, cost.
+10. **Deployment facts stay out of the code.** Accounts, hosts, budgets and
+    repository lists live in the operator's own configuration.
+11. **Contracts are language neutral.** An adapter is a command that reads JSON
+    and writes JSON. The pool, the pairing table and every record are plain data
+    files with a published schema. The engine is Python today; an adapter can be
+    written in any language, and the engine can be ported without breaking an
+    installation.
+
+## Layout
+
+| Path | Holds |
+|---|---|
+| `src/praxis/` | The package |
+| `tests/` | Its tests |
+| `scripts/` | Repository checks run in CI |
+
+## Development
+
+```bash
+python -m pip install -e ".[dev]"
+ruff check .
+pytest -q
+python scripts/check_publication.py
+```
+
+## License
+
+Apache-2.0. See `LICENSE`.
