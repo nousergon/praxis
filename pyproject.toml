@@ -13,6 +13,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
+postgres = ["psycopg2-binary>=2.9"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/praxis"]

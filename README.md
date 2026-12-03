@@ -47,6 +47,7 @@ decides, from recorded facts only.
 |---|---|
 | `src/praxis/` | The package |
 | `tests/` | Its tests |
+| `docs/` | Notes on each part: [the issue ledger lease](docs/ledger.md) |
 | `scripts/` | Repository checks run in CI |
 
 ## Development
