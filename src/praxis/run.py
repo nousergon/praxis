@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from praxis.ledger import SHA, Ledger, LostLease
-from praxis.process import CommandFailed, child_environment
+from praxis.process import CommandFailed, child_environment, failure_summary
 
 
 class Adapters(Protocol):
@@ -43,7 +43,7 @@ class CommandAdapters:
         self.review_key_env = review_key_env
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
-        # Temporary files bound Python memory; stderr never enters the ledger or console.
+        # Temporary files bound Python memory; only structural stderr summaries are published.
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             with subprocess.Popen(self.commands[step], stdin=subprocess.PIPE, stdout=output,
                                   stderr=errors, start_new_session=True,
@@ -64,7 +64,9 @@ class CommandAdapters:
                 except ProcessLookupError:
                     pass
                 if proc.returncode:
-                    raise RuntimeError(f"{step} command failed")
+                    errors.seek(max(0, errors.tell() - 65536))
+                    summary = failure_summary(errors.read(65536).decode("utf-8", errors="replace"))
+                    raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode, summary)
             if output.tell() > 1024 * 1024:
                 raise ValueError("adapter response too large")
             output.seek(0)

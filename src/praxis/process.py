@@ -45,6 +45,26 @@ def failure_tail(text: str) -> str:
     return tail if len(tail) <= TAIL_CHARS else "..." + tail[-(TAIL_CHARS - 3):]
 
 
+def failure_summary(text: str) -> str:
+    """Classify child stderr without forwarding provider text, prompts or traceback source."""
+    lines = text.rstrip().splitlines()
+    name, _, detail = (lines[-1] if lines else "").partition(":")
+    kind = name.rsplit(".", 1)[-1]
+    if kind not in {"JSONDecodeError", "HTTPError", "URLError", "ValueError", "TypeError",
+                    "KeyError", "RuntimeError", "CommandFailed", "TimeoutError",
+                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError"}:
+        return "unclassified child failure"
+    if kind == "JSONDecodeError":
+        position = re.search(r": line ([0-9]{1,9}) column ([0-9]{1,9}) \(char [0-9]{1,9}\)$", detail)
+        if position:
+            return f"{kind} line={position[1]} column={position[2]}"
+    if kind == "HTTPError":
+        status = re.match(r" HTTP Error ([1-5][0-9]{2}):", detail)
+        if status:
+            return f"{kind} status={status[1]}"
+    return kind
+
+
 class CommandFailed(RuntimeError):
     """A child command exited non-zero; the message says which program, its status and why.
 
