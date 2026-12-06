@@ -149,7 +149,8 @@ def test_daily_metrics_come_from_terminal_records(ledger):  # noqa: F811
     assert report["needs_fix"] == 1
     assert report["claimed"] == 2
     assert report["unresolved"] == 0
-    assert report["clean"] is True
+    assert report["clean"] is False
+    assert report["complete_day"] is False
 
 
 def test_tracker_identity_is_distinct_from_code_repository(ledger):  # noqa: F811
@@ -165,3 +166,17 @@ def test_tracker_identity_is_distinct_from_code_repository(ledger):  # noqa: F81
 
     assert Runner(ledger, Captures(), lease_seconds=60).once() == "landed"
     assert ledger.get("example/project", 1)["stage"] == "landed"
+
+
+def test_only_a_completed_utc_day_can_be_clean(ledger):  # noqa: F811
+    from datetime import datetime, timedelta
+    ledger.admit(issue())
+    Runner(ledger, Adapters(), lease_seconds=60).once()
+    ledger._execute("""UPDATE praxis.issue_ledger SET history=(
+        SELECT jsonb_agg(h || jsonb_build_object('at',
+          ((h->>'at')::timestamptz - interval '1 day')))
+        FROM jsonb_array_elements(history) h)""")
+    report = ledger.daily(datetime.now(UTC).date() - timedelta(days=1))
+    assert report["landed"] == 1
+    assert report["complete_day"] is True
+    assert report["clean"] is True

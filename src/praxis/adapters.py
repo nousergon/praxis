@@ -113,7 +113,8 @@ class GitAdapters:
                   f"Specification: {json.dumps(payload['specification'])}\nDiff:\n{diff}")
         request = urllib.request.Request(
             cfg["url"], method="POST",
-            headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01",
+            headers={**cfg.get("headers", {}), "Content-Type": "application/json",
+                     "anthropic-version": "2023-06-01",
                      "x-api-key": os.environ[cfg["key_env"]]},
             data=json.dumps({"model": cfg["model"], "max_tokens": cfg["max_tokens"],
                              "messages": [{"role": "user", "content": prompt}]}).encode())

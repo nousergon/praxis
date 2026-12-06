@@ -85,3 +85,18 @@ def test_reuse_schema_preserves_legacy_rows(ledger):
     ledger.install()
     assert ledger.claim(60) is None
     assert ledger.get("example/legacy", 99)["stage"] == "building"
+
+
+def test_explicit_adoption_only_takes_free_legacy_ready_row(ledger):
+    with psycopg2.connect(DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO praxis.issue_ledger
+                (repo,issue,stage,lane,owner,reason,since,updated_at)
+                VALUES ('tracker',77,'ready','','sweep','prepared',now(),now())""")
+    row = Issue("tracker", 77, ["src/example.py"], ["pytest"], ["Works"], "private", "mid",
+                target_repo="example/code")
+    assert ledger.admit(row) is False
+    assert ledger.admit(row, adopt_ready=True) is True
+    assert ledger.get("tracker", 77)["history"][-1]["reason"] == "adopted legacy ready issue"
+    assert ledger.claim(60).repo == "tracker"
+    assert ledger.admit(row, adopt_ready=True) is False

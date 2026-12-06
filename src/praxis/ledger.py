@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import re
+from contextlib import closing
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -56,8 +57,10 @@ class Issue:
     target_repo: str = ""
 
     def validate(self) -> None:
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo):
-            raise ValueError("repo must be owner/name")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", self.repo):
+            raise ValueError("invalid tracker repository key")
+        if "/" not in self.repo and not self.target_repo:
+            raise ValueError("short tracker keys require target_repo")
         if self.target_repo and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.target_repo):
             raise ValueError("target_repo must be owner/name")
         if type(self.issue) is not int or self.issue < 1:
@@ -89,24 +92,35 @@ class Ledger:
         self.dsn = dsn
 
     def _execute(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
-        with psycopg2.connect(self.dsn) as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(sql, params)
-            return [dict(r) for r in cur.fetchall()] if cur.description else []
+        with closing(psycopg2.connect(self.dsn, connect_timeout=10)) as conn:
+            with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SET statement_timeout=\'30s\'")
+                cur.execute(sql, params)
+                return [dict(r) for r in cur.fetchall()] if cur.description else []
 
     def install(self) -> None:
         """Add columns only; preserve existing stages, rows, leases and callers."""
         self._execute(SCHEMA)
 
-    def admit(self, issue: Issue) -> bool:
-        """Explicit admission cannot overwrite any prior issue state."""
+    def admit(self, issue: Issue, *, adopt_ready: bool = False) -> bool:
+        """Insert new work or explicitly adopt an unleased legacy ready issue."""
         issue.validate()
         return bool(self._execute("""
             INSERT INTO praxis.issue_ledger
               (repo,issue,stage,lane,owner,reason,since,updated_at,engine,specification,priority,history)
             VALUES (%s,%s,'ready',%s,%s,'admitted',now(),now(),%s,%s,%s,
                     jsonb_build_array(jsonb_build_object('stage','ready','at',now())))
-            ON CONFLICT (repo,issue) DO NOTHING RETURNING issue
-            """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, Json(asdict(issue)), issue.priority)))
+            ON CONFLICT (repo,issue) DO UPDATE SET
+              engine=EXCLUDED.engine, owner=EXCLUDED.owner, lane=EXCLUDED.lane,
+              specification=EXCLUDED.specification, priority=EXCLUDED.priority, updated_at=now(),
+              history=praxis.issue_ledger.history || jsonb_build_array(jsonb_build_object(
+                'stage','ready','at',now(),'reason','adopted legacy ready issue'))
+            WHERE %s AND praxis.issue_ledger.engine='' AND praxis.issue_ledger.stage='ready'
+              AND praxis.issue_ledger.owner='sweep' AND praxis.issue_ledger.holder=''
+              AND praxis.issue_ledger.lease_until IS NULL
+            RETURNING issue
+            """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, Json(asdict(issue)),
+                  issue.priority, adopt_ready)))
 
     def preview(self, limit: int = 3) -> list[dict[str, Any]]:
         if not 1 <= limit <= 100:
@@ -207,7 +221,8 @@ class Ledger:
         result["ready"] = self._execute(
             "SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND stage='ready'",
             (ENGINE,))[0]["n"]
-        result["clean"] = bool(result["landed"] >= 1 and not any(
+        result["complete_day"] = day < datetime.now(UTC).date()
+        result["clean"] = bool(result["complete_day"] and result["landed"] >= 1 and not any(
             result[k] for k in ("unresolved", "chain_errors", "expired_leases")))
         return result
 

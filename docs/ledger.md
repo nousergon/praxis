@@ -13,7 +13,10 @@ Only rows with `engine = 'praxis-run'` can be claimed by this implementation.
 Stages are ready, claimed, drafted, reviewed, needs_fix and landed.
 Admission validates nonempty Files, Checks and Acceptance plus known visibility and complexity.
 The operator must establish that the issue is open, dependency-free and authorized before admission.
-Existing rows are never overwritten, even by another admission of the same issue.
+Default admission never overwrites existing rows. An explicit `adopt_ready=True` call may adopt
+a legacy row only while its engine is empty, owner is sweep, stage is ready and it has no holder
+or lease. Adoption appends a history record; active and terminal rows remain untouched.
+Short tracker keys require an explicit target_repo. Stop legacy producers before adoption.
 
 Claims use one atomic UPDATE with FOR UPDATE SKIP LOCKED. A random claim token fences every transition.
 Expired claims become needs_fix with a reconciliation reason. They never retry automatically:
@@ -29,8 +32,8 @@ The existing nightly table `praxis.sweep_day` receives only a new `runner_metric
 No additional metrics table is needed: this is an aggregate of the issue ledger, and the nightly
 table already owns daily aggregates. The runner leaves other producers' columns unchanged.
 Fields: claimed, landed, needs_fix, unresolved, chain_errors, expired_leases, ready (item counts);
-old_engine_lines/package_lines (source lines); clean (boolean).
-A clean observation requires at least one landed item, all claims terminal, no chain error and
+old_engine_lines/package_lines (source lines); clean/complete_day (booleans).
+A clean observation requires a completed UTC day and at least one landed item, all claims terminal, no chain error and
 no expired claim. It must cover a complete operator-defined sweep day before changing worker configuration.
 Current-day observations are provisional; do not treat them as permission to add a worker.
 
@@ -49,7 +52,7 @@ Configuration supplies command_timeout_seconds, lease_seconds, old_engine_files 
 - commands: budget, draft, review, check and land, each an argv list; or
 - native: repositories (target identity to existing checkout path), worktrees directory,
   draft_command, check_command, policy_command, budget_command, timeout_seconds and review
-  (url, model, key_env, max_tokens).
+  (url, model, key_env, max_tokens, optional operator-supplied headers).
 
 Every command consumes JSON on stdin and emits one JSON object. No shell is involved.
 The outer command deadline kills the process group. The fixed lease must cover all four
