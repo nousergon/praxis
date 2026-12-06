@@ -105,6 +105,26 @@ class Ledger:
     def install(self) -> None:
         """Add columns only; preserve existing stages, rows, leases and callers."""
         self._execute(SCHEMA)
+        from praxis.telemetry import SCHEMA as telemetry_schema
+        self._execute(telemetry_schema)
+
+    def record_run(self, claim: Claim, *, lane: str, step: str, reason: str = "",
+                   terminal: bool = False) -> None:
+        source = "praxis-" + lane
+        self._execute("""INSERT INTO praxis.runs
+            (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,state_changed_at,
+             ended_at,outcome,reason,source,updated_at,call_count,cost_usd)
+            VALUES (%s,%s,'issue',%s,%s,%s,%s,%s,now(),now(),now(),
+                    CASE WHEN %s THEN now() ELSE NULL END,%s,%s,%s,now(),
+                    (SELECT count(*) FROM nousergon.llm_trace_v1 WHERE run_id=%s),
+                    (SELECT CASE WHEN count(cost_usd_estimate)=count(*) THEN sum(cost_usd_estimate) END
+                     FROM nousergon.llm_trace_v1 WHERE run_id=%s))
+            ON CONFLICT(run_id) DO UPDATE SET doing=EXCLUDED.doing,last_seen=now(),state_changed_at=now(),
+             ended_at=EXCLUDED.ended_at,outcome=EXCLUDED.outcome,reason=EXCLUDED.reason,
+             updated_at=now(),call_count=EXCLUDED.call_count,cost_usd=EXCLUDED.cost_usd""",
+            (claim.token, f"{claim.repo}#{claim.issue}", f"Issue #{claim.issue}", lane, claim.repo,
+             claim.issue, step, terminal, step if terminal else None, reason, source,
+             claim.token, claim.token))
 
     def admit(self, issue: Issue, *, adopt_ready: bool = False) -> bool:
         """Insert new work or explicitly adopt an unleased legacy ready issue."""
@@ -140,18 +160,30 @@ class Ledger:
             raise KeyError((repo, issue))
         return rows[0]
 
-    def claim(self, lease_seconds: int) -> Claim | None:
+    def claim(self, lease_seconds: int, *,
+              complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex") -> Claim | None:
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
             raise ValueError("invalid lease duration")
+        if not complexities or not set(complexities) <= {"low", "mid", "high"}:
+            raise ValueError("invalid complexity filter")
+        if lane not in ("codex", "claude-api"):
+            raise ValueError("unknown lane")
         token = str(uuid4())
         rows = self._execute("""
-            UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
+            WITH claimed AS (UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
               lease_until=now()+%s*interval '1 second',updated_at=now(),
               history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now()))
             WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger
               WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
+                AND specification->>'complexity'=ANY(%s)
               ORDER BY priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
-            RETURNING repo,issue,specification""", (ENGINE, token, lease_seconds, ENGINE))
+            RETURNING repo,issue,specification), recorded AS (
+              INSERT INTO praxis.runs
+                (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
+              SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
+              FROM claimed RETURNING run_id)
+            SELECT claimed.* FROM claimed CROSS JOIN recorded""",
+            (ENGINE, token, lease_seconds, ENGINE, list(complexities), token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"]) if rows else None
 
     def assert_owned(self, claim: Claim) -> None:
@@ -174,7 +206,8 @@ class Ledger:
         previous = list(ACTIVE) if stage == "needs_fix" else [next(k for k, v in NEXT.items() if v == stage)]
         terminal = stage in ("landed", "needs_fix")
         rows = self._execute("""
-            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,chain_error=%s,updated_at=now(),
+            WITH advanced AS (UPDATE praxis.issue_ledger SET
+              stage=%s,reason=%s,chain_error=%s,updated_at=now(),
               head_sha=CASE WHEN %s='drafted' THEN %s ELSE head_sha END,
               reviewed_sha=CASE WHEN %s='reviewed' THEN %s ELSE reviewed_sha END,
               receipt=CASE WHEN %s='landed' THEN %s ELSE receipt END,
@@ -182,28 +215,39 @@ class Ledger:
               lease_until=CASE WHEN %s THEN NULL ELSE lease_until END,
               done_at=CASE WHEN %s THEN now() ELSE done_at END,
               history=history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason',%s,'evidence',%s))
+                'stage',%s,'at',now(),'reason',%s,'evidence',%s::jsonb))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage=ANY(%s)
               AND (%s=ANY(ARRAY['drafted','needs_fix']) OR head_sha=%s)
               AND (%s<>'landed' OR reviewed_sha=%s)
-            RETURNING issue
+            RETURNING claim_token), observed AS (
+              UPDATE praxis.runs SET doing=%s,last_seen=now(),updated_at=now(),
+                outcome=CASE WHEN %s THEN %s ELSE outcome END,
+                ended_at=CASE WHEN %s THEN now() ELSE ended_at END,reason=%s
+              WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)
+            SELECT claim_token FROM advanced
             """, (stage, reason, chain_error, stage, head, stage, head, stage, Json(receipt or {}),
                   terminal, terminal, terminal, stage, reason, Json(evidence or {}),
                   claim.repo, claim.issue, ENGINE,
-                  claim.token, ENGINE, previous, stage, head, stage, head))
+                  claim.token, ENGINE, previous, stage, head, stage, head,
+                  stage, terminal, stage, terminal, reason))
         if not rows:
             raise LostLease("claim lost, expired, or transition/head mismatch")
 
     def recover(self) -> int:
         """Expired runs require reconciliation, never blind retries of external effects."""
         return len(self._execute("""
-            UPDATE praxis.issue_ledger SET stage='needs_fix',holder='',lease_until=NULL,
+            WITH expired AS (UPDATE praxis.issue_ledger SET stage='needs_fix',holder='',lease_until=NULL,
               reason='lease expired; inspect external effects before retry',updated_at=now(),done_at=now(),
               history=history || jsonb_build_array(jsonb_build_object(
                 'stage','needs_fix','at',now(),
                 'reason','lease expired; inspect external effects before retry'))
-            WHERE engine=%s AND stage=ANY(%s) AND lease_until<=now() RETURNING issue
+            WHERE engine=%s AND stage=ANY(%s) AND lease_until<=now() RETURNING claim_token)
+            , observed AS (UPDATE praxis.runs SET outcome='needs_fix',ended_at=now(),
+              last_seen=now(),updated_at=now(),
+              reason='lease expired; inspect external effects before retry'
+            WHERE run_id IN (SELECT claim_token FROM expired) RETURNING run_id)
+            SELECT claim_token FROM expired
             """, (ENGINE, list(ACTIVE))))
 
     def daily(self, day: date) -> dict[str, Any]:
