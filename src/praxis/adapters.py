@@ -21,6 +21,8 @@ from praxis.telemetry import Spool
 class GitAdapters:
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
+        self.worktree_repos: dict[Path, Path] = {}
+        self.worktree_gitdirs: dict[Path, Path] = {}
         self.timeout = int(config["timeout_seconds"])
         if not 1 <= self.timeout <= 3600:
             raise ValueError("invalid timeout")
@@ -87,6 +89,25 @@ class GitAdapters:
             spool.emit(event)
 
     def git(self, repo: Path, *args: str) -> str:
+        if repo in self.worktree_repos:
+            # Discover metadata through the trusted parent repository, never by
+            # asking Git to follow a model-writable .git pointer. Keep hooks intact.
+            if repo not in self.worktree_gitdirs:
+                parent = self.worktree_repos[repo]
+                common = Path(self.command(
+                    ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], parent))
+                matches = [entry.parent for entry in (common / "worktrees").glob("*/gitdir")
+                           if entry.read_text().strip() == str(repo / ".git")]
+                if len(matches) != 1:
+                    raise ValueError("unregistered worktree metadata")
+                self.worktree_gitdirs[repo] = matches[0]
+            metadata = self.worktree_gitdirs[repo]
+            pointer = repo / ".git"
+            if (repo.is_symlink() or pointer.is_symlink() or not pointer.is_file()
+                    or pointer.read_text().strip() != f"gitdir: {metadata}"):
+                raise ValueError("worktree metadata changed")
+            return self.command(["git", "--git-dir", str(metadata), "--work-tree", str(repo),
+                                 *args], repo)
         return self.command(["git", *args], repo)
 
     def context(self, payload: dict[str, Any]) -> tuple[Path, Path]:
@@ -95,6 +116,7 @@ class GitAdapters:
         if not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", token):
             raise ValueError("invalid claim token")
         tree = Path(self.config["worktrees"]).resolve() / token
+        self.worktree_repos[tree] = repo
         return repo, tree
 
     def pinned(self, payload: dict[str, Any]) -> tuple[Path, Path]:

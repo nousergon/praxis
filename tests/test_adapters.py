@@ -84,6 +84,35 @@ def test_draft_outside_issue_files_is_refused(repository):
         adapter.invoke("draft", payload())
 
 
+def test_draft_cannot_redirect_host_git_to_worktree_metadata(repository):
+    adapter, _, remote = repository
+    adapter.config["draft_command"] = [sys.executable, "-c",
+        "from pathlib import Path; Path('.git').write_text('gitdir: evil\\n'); "
+        "Path('example.txt').write_text('after')"]
+    before = git(remote, "rev-parse", "stage")
+    with pytest.raises(ValueError, match="metadata"):
+        adapter.invoke("draft", payload())
+    assert git(remote, "rev-parse", "stage") == before
+
+
+def test_host_git_uses_registered_metadata_and_keeps_hooks(repository, monkeypatch):
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    # A fresh adapter must revalidate against trusted repository registration.
+    fresh = GitAdapters(adapter.config)
+    captured = []
+    command = fresh.command
+    def observe(argv, *args, **kwargs):
+        captured.append(argv)
+        return command(argv, *args, **kwargs)
+    monkeypatch.setattr(fresh, "command", observe)
+    fresh.pinned(p)
+    worktree_commands = [argv for argv in captured if "--work-tree" in argv]
+    assert worktree_commands and all("--git-dir" in argv for argv in worktree_commands)
+    assert not any("core.hooksPath" in arg for argv in captured for arg in argv)
+
+
 def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
     adapter, repo, _ = repository
     p = payload()

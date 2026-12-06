@@ -14,6 +14,9 @@ def sandbox_command(argv: list[str], tree: Path, runtime_paths: list[Path]) -> l
     Runtime paths are operator-supplied dependency installations, never model tool arguments.
     A missing/unusable bwrap is a refusal before drafting, not an unsandboxed fallback.
     """
+    pointer = tree / ".git"
+    if tree.is_symlink() or pointer.is_symlink() or not pointer.is_file():
+        raise ValueError("invalid worktree metadata")
     roots = [Path(p) for p in ("/usr", "/bin", "/lib", "/lib64") if Path(p).exists()]
     for path in runtime_paths:
         path = path.resolve()
@@ -25,7 +28,8 @@ def sandbox_command(argv: list[str], tree: Path, runtime_paths: list[Path]) -> l
     command = ["bwrap", "--unshare-all", "--die-with-parent", "--clearenv"]
     for path in roots:
         command += ["--ro-bind", str(path), str(path)]
-    return [*command, "--bind", str(tree.resolve()), "/workspace", "--chdir", "/workspace",
+    return [*command, "--bind", str(tree.resolve()), "/workspace",
+            "--ro-bind", str(pointer), "/workspace/.git", "--chdir", "/workspace",
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
             "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
             "--", *argv]
