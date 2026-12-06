@@ -26,7 +26,8 @@ class Adapters:
             record = {"usage_percent": 1, "observed_at": now.isoformat(),
                       "window_start": (day-timedelta(days=1)).isoformat(),
                       "window_end": (day+timedelta(days=6)).isoformat(),
-                      "daily_allowance_points": 7, "max_age_seconds": 600}
+                      "daily_allowance_points": 7, "max_age_seconds": 600,
+                      "pace_cap_percent": 80, "pace_hours": 120}
             return {"models": {"draft": record, "review": record}}
         if step == "draft":
             return {"head": HEAD, "branch": "work/example", "family": "openai"}

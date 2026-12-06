@@ -33,8 +33,8 @@ No additional metrics table is needed: this is an aggregate of the issue ledger,
 table already owns daily aggregates. The runner leaves other producers' columns unchanged.
 Fields: claimed, landed, needs_fix, unresolved, chain_errors, expired_leases, ready (item counts);
 old_engine_lines/package_lines (source lines); clean/complete_day (booleans).
-A clean observation requires a completed UTC day and at least one landed item, all claims terminal, no chain error and
-no expired claim. It must cover a complete operator-defined sweep day before changing worker configuration.
+A clean observation requires a completed configured sweep day and at least one landed item,
+all claims terminal, no chain error and no expired claim.
 Current-day observations are provisional; do not treat them as permission to add a worker.
 
 ## Commands
@@ -48,7 +48,8 @@ explicitly supplied issues. Run schema installation only after checking the targ
 adapter, claiming work or changing the schema.
 `praxis-run --config PRIVATE.json` processes at most one issue and writes daily metrics.
 
-Configuration supplies command_timeout_seconds, lease_seconds, old_engine_files and either:
+Configuration supplies command_timeout_seconds, lease_seconds, old_engine_files,
+sweep_day (timezone_name as an IANA timezone and start_hour as a local hour), and either:
 - commands: budget, draft, review, check and land, each an argv list; or
 - native: repositories (target identity to existing checkout path), worktrees directory,
   draft_command, check_command, policy_command, budget_command, timeout_seconds and review
@@ -61,11 +62,17 @@ effectful command deadlines plus at least 60 seconds. Worktrees remain available
 Only draft and review may call a model. Budget, policy, checks and landing must be deterministic.
 Budget returns a `models` object keyed by `draft` and `review`, each containing usage_percent,
 observed_at, window_start, window_end (timezone-aware ISO timestamps), daily_allowance_points,
-and max_age_seconds. The deterministic runner freezes the first valid usage for each UTC day
-under a database row lock. Its stop is the higher of the elapsed-window percentage and start
-usage plus the configured daily allowance (capped at the total percentage). Equality stops.
+max_age_seconds, pace_cap_percent and pace_hours. The pace line is
+`min(pace_cap_percent, pace_cap_percent * hours_since_window_start / pace_hours)`.
+The window end controls validity, not the slope. The stop is the higher of that line and
+the day's starting usage plus daily_allowance_points. Equality stops.
+The deterministic runner freezes the first valid usage read for each configured sweep day
+under a database row lock, until the next local boundary. The row's day key is the local date
+on which that boundary started; day_start is the corresponding UTC instant. Both boundary
+instants are calculated from local dates so DST days can span a different number of hours.
 Unknown, stale, future-dated or invalid usage stops; a changed window requires reconciliation.
-Daily budget_metrics records start_usage, stop, pace, rule, observed_at and allowed per worker.
+Daily budget_metrics records start_usage, stop, pace, rule, observed_at, the pace parameters
+and allowed per worker.
 Private configuration sets the allowance and normalizes the operator's existing meter records.
 Policy consumes the pinned payload and returns allowed:true plus the same head only for work
 inside the operator's merge authority; it must enforce reserved paths and holds.
