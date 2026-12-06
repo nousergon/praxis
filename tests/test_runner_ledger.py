@@ -1,0 +1,102 @@
+"""Integration tests require an explicitly supplied disposable Postgres database."""
+import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+
+import psycopg2
+import pytest
+
+from praxis.ledger import Issue, Ledger, LostLease
+
+DSN = os.environ.get("PRAXIS_TEST_DSN")
+
+
+@pytest.fixture
+def ledger():
+    assert DSN, "Set PRAXIS_TEST_DSN to a disposable database; SQL tests must not skip"
+    with psycopg2.connect(DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute("DROP SCHEMA IF EXISTS praxis CASCADE")
+    store = Ledger(DSN)
+    store.install()
+    return store
+
+
+def issue(number=1, **kwargs):
+    return Issue(repo="example/project", issue=number, files=["src/example.py"],
+                 checks=["python -m pytest"], acceptance=["Returns the expected result"],
+                 visibility="public", complexity="low", **kwargs)
+
+
+def test_missing_spec_cannot_enter_ready(ledger):
+    with pytest.raises(ValueError, match="files"):
+        ledger.admit(Issue("example/project", 1, [], ["pytest"], ["Works"], "public", "low"))
+    assert ledger.preview() == []
+
+
+def test_claim_is_atomic_and_fenced(ledger):
+    ledger.admit(issue())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(lambda _: Ledger(DSN).claim(60), range(2)))
+    assert sum(c is not None for c in claims) == 1
+    claim = next(c for c in claims if c)
+    assert ledger.get("example/project", 1)["stage"] == "claimed"
+    with pytest.raises(LostLease):
+        ledger.advance(replace(claim, token="wrong"), "drafted", head="a" * 40)
+    assert ledger.get("example/project", 1)["stage"] == "claimed"
+
+
+def test_expired_claim_ends_needs_fix_and_cannot_land(ledger):
+    ledger.admit(issue())
+    claim = ledger.claim(60)
+    with psycopg2.connect(DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
+    assert ledger.recover() == 1
+    with pytest.raises(LostLease):
+        ledger.advance(claim, "drafted", head="a" * 40)
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix"
+    assert row["reason"] == "lease expired; inspect external effects before retry"
+    assert ledger.claim(60) is None
+
+
+def test_admit_never_overwrites_an_existing_claim(ledger):
+    ledger.admit(issue())
+    claim = ledger.claim(60)
+    assert ledger.admit(issue()) is False
+    assert ledger.get(claim.repo, claim.issue)["claim_token"] == claim.token
+
+
+def test_order_fit_and_preview_do_not_claim(ledger):
+    ledger.admit(issue(2, priority=5))
+    ledger.admit(issue(1, priority=1))
+    assert [r["issue"] for r in ledger.preview()] == [1, 2]
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+    assert ledger.claim(60).issue == 1
+
+
+def test_reuse_schema_preserves_legacy_rows(ledger):
+    with psycopg2.connect(DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO praxis.issue_ledger
+                (repo,issue,stage,lane,owner,reason,since,updated_at)
+                VALUES ('example/legacy',99,'building','old','sweep','held',now(),now())""")
+    ledger.install()
+    assert ledger.claim(60) is None
+    assert ledger.get("example/legacy", 99)["stage"] == "building"
+
+
+def test_explicit_adoption_only_takes_free_legacy_ready_row(ledger):
+    with psycopg2.connect(DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO praxis.issue_ledger
+                (repo,issue,stage,lane,owner,reason,since,updated_at)
+                VALUES ('tracker',77,'ready','','sweep','prepared',now(),now())""")
+    row = Issue("tracker", 77, ["src/example.py"], ["pytest"], ["Works"], "private", "mid",
+                target_repo="example/code")
+    assert ledger.admit(row) is False
+    assert ledger.admit(row, adopt_ready=True) is True
+    assert ledger.get("tracker", 77)["history"][-1]["reason"] == "adopted legacy ready issue"
+    assert ledger.claim(60).repo == "tracker"
+    assert ledger.admit(row, adopt_ready=True) is False

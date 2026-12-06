@@ -4,9 +4,9 @@ A deterministic control plane for running coding agents from more than one model
 family against a repository's issue backlog: one queue, cross-family review, plain
 pull-request landing, and one usage stop per model.
 
-**Status: early.** This repository is being populated from a working private
-deployment, one tested slice at a time. Nothing here is released yet. The name is
-an interim one.
+**Status: early.** The sequential runner claims ready issues from Postgres, drafts an isolated
+branch, obtains independent exact-head review, and lands through configured stage checks.
+See [the operator contract](docs/ledger.md). Deployment configuration is supplied separately.
 
 ## What it is for
 
@@ -47,6 +47,7 @@ decides, from recorded facts only.
 |---|---|
 | `src/praxis/` | The package |
 | `tests/` | Its tests |
+| `docs/` | Notes on each part: [the issue ledger lease](docs/ledger.md) |
 | `scripts/` | Repository checks run in CI |
 
 ## Development

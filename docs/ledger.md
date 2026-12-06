@@ -1,0 +1,89 @@
+# Issue ledger and sequential runner
+
+For operators connecting a coding assistant and an independent reviewer to a repository.
+Deployment addresses, credentials, repository lists, budgets and authority rules belong in private configuration.
+
+## Data contract
+
+The runner reuses `praxis.issue_ledger`, keyed by the actual tracker `(repo, issue)`.
+`specification.target_repo` identifies a different code repository when necessary.
+Schema installation is additive and does not adopt, reset or rewrite legacy rows.
+Only rows with `engine = 'praxis-run'` can be claimed by this implementation.
+
+Stages are ready, claimed, drafted, reviewed, needs_fix and landed.
+Admission validates nonempty Files, Checks and Acceptance plus known visibility and complexity.
+The operator must establish that the issue is open, dependency-free and authorized before admission.
+Default admission never overwrites existing rows. An explicit `adopt_ready=True` call may adopt
+a legacy row only while its engine is empty, owner is sweep, stage is ready and it has no holder
+or lease. Adoption appends a history record; active and terminal rows remain untouched.
+Short tracker keys require an explicit target_repo. Stop legacy producers before adoption.
+
+Claims use one atomic UPDATE with FOR UPDATE SKIP LOCKED. A random claim token fences every transition.
+Expired claims become needs_fix with a reconciliation reason. They never retry automatically:
+an interrupted external operation might already have pushed a branch or stage.
+Inspect the repository and receipt before explicitly authorizing any later retry.
+
+Additional columns: engine and claim_token (text), specification/receipt/history (JSONB),
+priority (integer, lower first), head_sha/reviewed_sha (40-character Git IDs), chain_error (boolean),
+done_at/lease_until (timestamps). Existing holder, stage, reason and identity columns are reused.
+History records stage, timestamp and evidence, including review usage and elapsed seconds.
+
+The existing nightly table `praxis.sweep_day` receives `runner_metrics` and `budget_metrics` JSONB columns.
+No additional metrics table is needed: this is an aggregate of the issue ledger, and the nightly
+table already owns daily aggregates. The runner leaves other producers' columns unchanged.
+Fields: claimed, landed, needs_fix, unresolved, chain_errors, expired_leases, ready (item counts);
+old_engine_lines/package_lines (source lines); clean/complete_day (booleans).
+A clean observation requires a completed UTC day and at least one landed item, all claims terminal, no chain error and
+no expired claim. It must cover a complete operator-defined sweep day before changing worker configuration.
+Current-day observations are provisional; do not treat them as permission to add a worker.
+
+## Commands
+
+Install `praxis-sweep` from a reviewed, immutable commit. Set the environment variable named by
+`dsn_env` to the database connection string; do not put a credential in command arguments.
+
+`praxis-run --config PRIVATE.json --install-schema --admit ISSUES.json` validates and inserts
+explicitly supplied issues. Run schema installation only after checking the target database.
+`praxis-run --config PRIVATE.json --dry-run --limit 3` reads ready rows without calling an
+adapter, claiming work or changing the schema.
+`praxis-run --config PRIVATE.json` processes at most one issue and writes daily metrics.
+
+Configuration supplies command_timeout_seconds, lease_seconds, old_engine_files and either:
+- commands: budget, draft, review, check and land, each an argv list; or
+- native: repositories (target identity to existing checkout path), worktrees directory,
+  draft_command, check_command, policy_command, budget_command, timeout_seconds and review
+  (url, model, key_env, max_tokens, optional operator-supplied headers).
+
+Every command consumes JSON on stdin and emits one JSON object. No shell is involved.
+The outer command deadline kills the process group. The fixed lease must cover all four
+effectful command deadlines plus at least 60 seconds. Worktrees remain available for diagnosis.
+
+Only draft and review may call a model. Budget, policy, checks and landing must be deterministic.
+Budget returns a `models` object keyed by `draft` and `review`, each containing usage_percent,
+observed_at, window_start, window_end (timezone-aware ISO timestamps), daily_allowance_points,
+and max_age_seconds. The deterministic runner freezes the first valid usage for each UTC day
+under a database row lock. Its stop is the higher of the elapsed-window percentage and start
+usage plus the configured daily allowance (capped at the total percentage). Equality stops.
+Unknown, stale, future-dated or invalid usage stops; a changed window requires reconciliation.
+Daily budget_metrics records start_usage, stop, pace, rule, observed_at and allowed per worker.
+Private configuration sets the allowance and normalizes the operator's existing meter records.
+Policy consumes the pinned payload and returns allowed:true plus the same head only for work
+inside the operator's merge authority; it must enforce reserved paths and holds.
+Check commands run the repository's actual stage precheck. A nonzero exit refuses landing.
+
+The native adapter cuts a `praxis/` branch directly from the fetched stage commit before drafting.
+It rejects changes outside the issue's Files, pushes the isolated branch, asks the API reviewer
+about the complete pinned diff, runs policy and checks, then fast-forwards stage.
+If stage moved, it refuses; it never silently changes the reviewed commit.
+Configure the draft command with workspace sandboxing and without network/production credentials.
+The reviewer uses the API key named by key_env and returns pass/findings with a reason.
+A review is only an input to the deterministic gates, never permission to widen authority.
+Child commands receive only basic path, home, locale and temporary-directory environment variables.
+Only the outer review adapter receives its configured review key; its Git subprocesses do not.
+Install-schema alone returns without claiming work or running an adapter.
+
+## Validation
+
+Set PRAXIS_TEST_DSN to a disposable database: tests drop its praxis schema.
+CI provides Postgres and runs every SQL test; absence of the database is a failure, not a skip.
+Real Git fixtures verify stage writes, concurrent movement, policy refusals and worktree isolation.

@@ -1,0 +1,205 @@
+"""The runner is exercised through real Postgres; only external adapters are substituted."""
+import dataclasses
+from datetime import UTC
+
+import pytest
+from test_runner_ledger import issue, ledger  # noqa: F401
+
+from praxis.run import Runner
+
+HEAD = "a" * 40
+
+
+class Adapters:
+    def __init__(self, verdict="pass", reviewed_head=HEAD, checks=True):
+        self.verdict = verdict
+        self.reviewed_head = reviewed_head
+        self.checks = checks
+        self.effects = []
+
+    def invoke(self, step, payload):
+        self.effects.append(step)
+        if step == "budget":
+            from datetime import datetime, timedelta
+            now = datetime.now(UTC)
+            day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            record = {"usage_percent": 1, "observed_at": now.isoformat(),
+                      "window_start": (day-timedelta(days=1)).isoformat(),
+                      "window_end": (day+timedelta(days=6)).isoformat(),
+                      "daily_allowance_points": 7, "max_age_seconds": 600}
+            return {"models": {"draft": record, "review": record}}
+        if step == "draft":
+            return {"head": HEAD, "branch": "work/example", "family": "openai"}
+        if step == "review":
+            return {"head": self.reviewed_head, "verdict": self.verdict,
+                    "family": "anthropic", "reason": "review result"}
+        if step == "check":
+            return {"head": HEAD, "passed": self.checks}
+        if step == "land":
+            return {"head": HEAD, "landed": True, "target": "stage", "commit": "b" * 40}
+        raise AssertionError(step)
+
+
+def test_success_records_complete_chain(ledger):  # noqa: F811
+    ledger.admit(issue())
+    adapters = Adapters()
+    assert Runner(ledger, adapters, lease_seconds=60).once() == "landed"
+    row = ledger.get("example/project", 1)
+    assert [r["stage"] for r in row["history"]] == [
+        "ready", "claimed", "drafted", "reviewed", "landed"]
+    assert row["reviewed_sha"] == HEAD
+    assert row["receipt"]["target"] == "stage"
+    assert row["lease_until"] is None
+    assert adapters.effects == ["budget", "draft", "review", "check", "land"]
+
+
+@pytest.mark.parametrize("verdict,reviewed,checks", [
+    ("findings", HEAD, True), ("pass", "c" * 40, True), ("pass", HEAD, False),
+])
+def test_failed_or_wrong_head_evidence_never_lands(ledger, verdict, reviewed, checks):  # noqa: F811
+    ledger.admit(issue())
+    adapters = Adapters(verdict, reviewed, checks)
+    assert Runner(ledger, adapters, lease_seconds=60).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["reason"]
+    assert "land" not in adapters.effects
+
+
+def test_dry_run_is_read_only_and_calls_no_adapter(ledger):  # noqa: F811
+    ledger.admit(issue())
+    adapters = Adapters()
+    assert Runner(ledger, adapters, lease_seconds=60).dry_run(3)[0]["issue"] == 1
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+    assert adapters.effects == []
+
+
+def test_adapter_error_is_recorded_without_leaking_error_text(ledger):  # noqa: F811
+    ledger.admit(issue())
+
+    class Fails(Adapters):
+        def invoke(self, step, payload):
+            if step == "draft":
+                raise RuntimeError("secret from provider")
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Fails(), lease_seconds=60).once() == "needs_fix"
+    assert ledger.get("example/project", 1)["reason"] == "draft: RuntimeError"
+
+
+def test_unfunded_runner_claims_nothing(ledger):  # noqa: F811
+    ledger.admit(issue())
+
+    class Stopped(Adapters):
+        def invoke(self, step, payload):
+            assert step == "budget"
+            return {"allowed": False}
+
+    assert Runner(ledger, Stopped(), lease_seconds=60).once() == "budget_stop"
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+
+
+def test_wrong_family_is_rejected(ledger):  # noqa: F811
+    ledger.admit(issue())
+
+    class SameFamily(Adapters):
+        def invoke(self, step, payload):
+            result = super().invoke(step, payload)
+            if step == "review":
+                result["family"] = "openai"
+            return result
+
+    assert Runner(ledger, SameFamily(), lease_seconds=60).once() == "needs_fix"
+
+
+def test_old_token_cannot_record_terminal_success(ledger):  # noqa: F811
+    ledger.admit(issue())
+    claim = ledger.claim(60)
+    with pytest.raises(Exception, match="claim lost"):
+        ledger.advance(dataclasses.replace(claim, token="stale"), "needs_fix", reason="stop")
+
+
+def test_command_timeout_is_bounded(tmp_path):
+    import sys
+
+    from praxis.run import CommandAdapters
+
+    commands = {step: [sys.executable, "-c", "import time; time.sleep(30)"]
+                for step in ("budget", "draft", "review", "check", "land")}
+    adapter = CommandAdapters(commands, 1)
+    import subprocess
+    with pytest.raises(subprocess.TimeoutExpired):
+        adapter.invoke("draft", {})
+
+
+def test_outer_adapter_scrubs_secrets_and_scopes_review_key(monkeypatch):
+    import sys
+
+    from praxis.run import CommandAdapters
+
+    monkeypatch.setenv("PRAXIS_DSN", "synthetic-database-secret")
+    monkeypatch.setenv("TEST_REVIEW_KEY", "synthetic-review-secret")
+    command = [sys.executable, "-c",
+               "import os,json; print(json.dumps({'dsn': 'PRAXIS_DSN' in os.environ, "
+               "'review_key': 'TEST_REVIEW_KEY' in os.environ}))"]
+    adapter = CommandAdapters({s: command for s in ("budget", "draft", "review", "check", "land")},
+                              5, "TEST_REVIEW_KEY")
+    for step in ("budget", "draft", "review", "check", "land"):
+        assert adapter.invoke(step, {}) == {"dsn": False, "review_key": step == "review"}
+
+
+def test_recovery_records_a_reason_even_when_model_times_out(ledger):  # noqa: F811
+    import subprocess
+    ledger.admit(issue())
+
+    class Timeout(Adapters):
+        def invoke(self, step, payload):
+            if step == "review":
+                raise subprocess.TimeoutExpired("review", 1)
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Timeout(), lease_seconds=60).once() == "needs_fix"
+    assert ledger.get("example/project", 1)["reason"] == "review: TimeoutExpired"
+
+
+def test_daily_metrics_come_from_terminal_records(ledger):  # noqa: F811
+    from datetime import datetime
+    ledger.admit(issue())
+    Runner(ledger, Adapters(), lease_seconds=60).once()
+    ledger.admit(issue(2))
+    Runner(ledger, Adapters(verdict="findings"), lease_seconds=60).once()
+    report = ledger.daily(datetime.now(UTC).date())
+    assert report["landed"] == 1
+    assert report["needs_fix"] == 1
+    assert report["claimed"] == 2
+    assert report["unresolved"] == 0
+    assert report["clean"] is False
+    assert report["complete_day"] is False
+
+
+def test_tracker_identity_is_distinct_from_code_repository(ledger):  # noqa: F811
+    ledger.admit(dataclasses.replace(issue(), target_repo="example/code"))
+
+    class Captures(Adapters):
+        def invoke(self, step, payload):
+            if step != "budget":
+                assert payload["repo"] == "example/code"
+                assert payload["tracker_repo"] == "example/project"
+                assert payload["tracker_issue"] == 1
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Captures(), lease_seconds=60).once() == "landed"
+    assert ledger.get("example/project", 1)["stage"] == "landed"
+
+
+def test_only_a_completed_utc_day_can_be_clean(ledger):  # noqa: F811
+    from datetime import datetime, timedelta
+    ledger.admit(issue())
+    Runner(ledger, Adapters(), lease_seconds=60).once()
+    ledger._execute("""UPDATE praxis.issue_ledger SET history=(
+        SELECT jsonb_agg(h || jsonb_build_object('at',
+          ((h->>'at')::timestamptz - interval '1 day')))
+        FROM jsonb_array_elements(history) h)""")
+    report = ledger.daily(datetime.now(UTC).date() - timedelta(days=1))
+    assert report["landed"] == 1
+    assert report["complete_day"] is True
+    assert report["clean"] is True
