@@ -1,41 +1,76 @@
-# The issue ledger lease
+# Issue ledger and sequential runner
 
-`praxis.ledger.lease` is how every lane takes work: one table, `praxis.issue_ledger`, one row per
-issue, and a lease on the row while a lane works on it.
+For operators connecting a coding assistant and an independent reviewer to a repository.
+Deployment addresses, credentials, repository lists, budgets and authority rules belong in private configuration.
 
-## The table
+## Data contract
 
-| Column | Meaning |
-|---|---|
-| `repo`, `issue` | The key. `repo` is a bare repository name. |
-| `stage` | One of `lease.STAGES`. A lane holds a row only in `lease.HELD` (`building`, `reviewing`, `landing`). |
-| `lane` | The lane or lanes (comma separated) that worked the row last. |
-| `owner` | `sweep` for rows the sweep may claim. Any other owner's rows are never claimed. |
-| `holder`, `lease_until` | The lane holding the row and until when. Empty and null when free. |
-| `attempt` | Counted attempts. Only grows. |
-| `reason`, `since`, `updated_at` | Why the row is where it is, and since when. |
+The runner reuses `praxis.issue_ledger`, keyed by the actual tracker `(repo, issue)`.
+`specification.target_repo` identifies a different code repository when necessary.
+Schema installation is additive and does not adopt, reset or rewrite legacy rows.
+Only rows with `engine = 'praxis-run'` can be claimed by this implementation.
 
-The schema name `praxis` is the package's own. Whatever writes the table from evidence (the tick)
-must never erase a live lease; that writer is the deployment's.
+Stages are ready, claimed, drafted, reviewed, needs_fix and landed.
+Admission validates nonempty Files, Checks and Acceptance plus known visibility and complexity.
+The operator must establish that the issue is open, dependency-free and authorized before admission.
+Existing rows are never overwritten, even by another admission of the same issue.
 
-## Calls
+Claims use one atomic UPDATE with FOR UPDATE SKIP LOCKED. A random claim token fences every transition.
+Expired claims become needs_fix with a reconciliation reason. They never retry automatically:
+an interrupted external operation might already have pushed a branch or stage.
+Inspect the repository and receipt before explicitly authorizing any later retry.
 
-- `claim(cur, lane, stages, into, now, among=..., rung=..., max_attempt=...)` takes the first free
-  row with one `UPDATE ... (SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1)`, so two lanes never hold one
-  row. The lease is the stage limit (`lease.STUCK_AFTER`).
-- `renew` extends a live lease; `None` means the lease is lost and the lane must stop.
-- `release` frees the row into a stage with `<outcome>: <reason>` in one statement.
-- `claimable` is the same rule as a pure function. The tests pin it against `CLAIM` on Postgres, and
-  `praxis.ledger.memory.MemoryBook` uses it, so a lane tested in memory follows the database's rule.
-- `plan_reviews` and `release_reviews` run a review lane through the ledger: one lease per issue,
-  held in `reviewing`, with items that name no issue handed back to their author.
+Additional columns: engine and claim_token (text), specification/receipt/history (JSONB),
+priority (integer, lower first), head_sha/reviewed_sha (40-character Git IDs), chain_error (boolean),
+done_at/lease_until (timestamps). Existing holder, stage, reason and identity columns are reused.
+History records stage, timestamp and evidence, including review usage and elapsed seconds.
 
-## What a deployment passes in
+The existing nightly table `praxis.sweep_day` receives only a new `runner_metrics` JSONB column.
+No additional metrics table is needed: this is an aggregate of the issue ledger, and the nightly
+table already owns daily aggregates. The runner leaves other producers' columns unchanged.
+Fields: claimed, landed, needs_fix, unresolved, chain_errors, expired_leases, ready (item counts);
+old_engine_lines/package_lines (source lines); clean (boolean).
+A clean observation requires at least one landed item, all claims terminal, no chain error and
+no expired claim. It must cover a complete operator-defined sweep day before changing worker configuration.
+Current-day observations are provisional; do not treat them as permission to add a worker.
 
-- The database address: `connect(database_url)` (needs the `postgres` extra).
-- A `Grammar(owner, tracker, alias)`: the organisation whose `owner/repo#N` refs count, the tracker
-  repository a bare `I123` names, and an optional short alias for it.
-- The tracker name for `ledger_key`, and, for `release_reviews`, which lanes' passes are required.
+## Commands
 
-Run the Postgres tests with `PRAXIS_LEDGER_TEST_DSN` set to a throwaway database; they drop and
-recreate the table.
+Install `praxis-sweep` from a reviewed, immutable commit. Set the environment variable named by
+`dsn_env` to the database connection string; do not put a credential in command arguments.
+
+`praxis-run --config PRIVATE.json --install-schema --admit ISSUES.json` validates and inserts
+explicitly supplied issues. Run schema installation only after checking the target database.
+`praxis-run --config PRIVATE.json --dry-run --limit 3` reads ready rows without calling an
+adapter, claiming work or changing the schema.
+`praxis-run --config PRIVATE.json` processes at most one issue and writes daily metrics.
+
+Configuration supplies command_timeout_seconds, lease_seconds, old_engine_files and either:
+- commands: budget, draft, review, check and land, each an argv list; or
+- native: repositories (target identity to existing checkout path), worktrees directory,
+  draft_command, check_command, policy_command, budget_command, timeout_seconds and review
+  (url, model, key_env, max_tokens).
+
+Every command consumes JSON on stdin and emits one JSON object. No shell is involved.
+The outer command deadline kills the process group. The fixed lease must cover all four
+effectful command deadlines plus at least 60 seconds. Worktrees remain available for diagnosis.
+
+Only draft and review may call a model. Budget, policy, checks and landing must be deterministic.
+Budget returns allowed:true only when both workers' fresh usage records permit the complete operation.
+Policy consumes the pinned payload and returns allowed:true plus the same head only for work
+inside the operator's merge authority; it must enforce reserved paths and holds.
+Check commands run the repository's actual stage precheck. A nonzero exit refuses landing.
+
+The native adapter cuts a branch from origin/main and integrates origin/stage before drafting.
+It rejects changes outside the issue's Files, pushes the isolated branch, asks the API reviewer
+about the complete pinned diff, runs policy and checks, then fast-forwards stage.
+If stage moved, it refuses; it never silently changes the reviewed commit.
+Configure the draft command with workspace sandboxing and without network/production credentials.
+The reviewer uses the API key named by key_env and returns pass/findings with a reason.
+A review is only an input to the deterministic gates, never permission to widen authority.
+
+## Validation
+
+Set PRAXIS_TEST_DSN to a disposable database: tests drop its praxis schema.
+CI provides Postgres and runs every SQL test; absence of the database is a failure, not a skip.
+Real Git fixtures verify stage writes, concurrent movement, policy refusals and worktree isolation.

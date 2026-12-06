@@ -1,0 +1,224 @@
+"""One durable issue state machine; no deployment facts or model calls."""
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+from datetime import date
+from typing import Any
+from uuid import uuid4
+
+import psycopg2
+from psycopg2.extras import Json, RealDictCursor
+
+ENGINE = "praxis-run"
+ACTIVE = ("claimed", "drafted", "reviewed")
+NEXT = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
+SHA = re.compile(r"[0-9a-f]{40}")
+SCHEMA = """
+CREATE SCHEMA IF NOT EXISTS praxis;
+CREATE TABLE IF NOT EXISTS praxis.issue_ledger (
+ repo text NOT NULL, issue integer NOT NULL, stage text NOT NULL,
+ lane text NOT NULL DEFAULT '', owner text NOT NULL DEFAULT '',
+ reason text NOT NULL DEFAULT '', since timestamptz NOT NULL DEFAULT now(),
+ updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(repo,issue));
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS holder text NOT NULL DEFAULT '';
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS lease_until timestamptz;
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS engine text NOT NULL DEFAULT '';
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS claim_token text NOT NULL DEFAULT '';
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS specification jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS priority integer NOT NULL DEFAULT 99;
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS head_sha text NOT NULL DEFAULT '';
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS reviewed_sha text NOT NULL DEFAULT '';
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS receipt jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS history jsonb NOT NULL DEFAULT '[]';
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS done_at timestamptz;
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS chain_error boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS praxis.sweep_day (
+ day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
+ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
+"""
+
+
+class LostLease(RuntimeError):
+    """The caller no longer owns this issue; no more external effects are permitted."""
+
+
+@dataclass(frozen=True)
+class Issue:
+    repo: str
+    issue: int
+    files: list[str]
+    checks: list[str]
+    acceptance: list[str]
+    visibility: str
+    complexity: str
+    priority: int = 99
+    target_repo: str = ""
+
+    def validate(self) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo):
+            raise ValueError("repo must be owner/name")
+        if self.target_repo and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.target_repo):
+            raise ValueError("target_repo must be owner/name")
+        if type(self.issue) is not int or self.issue < 1:
+            raise ValueError("issue must be a positive integer")
+        for name in ("files", "checks", "acceptance"):
+            values = getattr(self, name)
+            if not isinstance(values, list) or not values or any(
+                not isinstance(v, str) or not v.strip() for v in values
+            ):
+                raise ValueError(f"{name} must contain nonempty strings")
+        if any(p.startswith("/") or ".." in p.split("/") for p in self.files):
+            raise ValueError("files must be repository-relative")
+        if self.visibility not in ("public", "private") or self.complexity not in ("low", "mid", "high"):
+            raise ValueError("unknown visibility or complexity")
+        if type(self.priority) is not int:
+            raise ValueError("priority must be an integer")
+
+
+@dataclass(frozen=True)
+class Claim:
+    repo: str
+    issue: int
+    token: str
+    specification: dict[str, Any]
+
+
+class Ledger:
+    def __init__(self, dsn: str) -> None:
+        self.dsn = dsn
+
+    def _execute(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        with psycopg2.connect(self.dsn) as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, params)
+            return [dict(r) for r in cur.fetchall()] if cur.description else []
+
+    def install(self) -> None:
+        """Add columns only; preserve existing stages, rows, leases and callers."""
+        self._execute(SCHEMA)
+
+    def admit(self, issue: Issue) -> bool:
+        """Explicit admission cannot overwrite any prior issue state."""
+        issue.validate()
+        return bool(self._execute("""
+            INSERT INTO praxis.issue_ledger
+              (repo,issue,stage,lane,owner,reason,since,updated_at,engine,specification,priority,history)
+            VALUES (%s,%s,'ready',%s,%s,'admitted',now(),now(),%s,%s,%s,
+                    jsonb_build_array(jsonb_build_object('stage','ready','at',now())))
+            ON CONFLICT (repo,issue) DO NOTHING RETURNING issue
+            """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, Json(asdict(issue)), issue.priority)))
+
+    def preview(self, limit: int = 3) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        return self._execute("""
+            SELECT repo,issue,specification FROM praxis.issue_ledger
+            WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
+            ORDER BY priority,since,repo,issue LIMIT %s""", (ENGINE, limit))
+
+    def get(self, repo: str, issue: int) -> dict[str, Any]:
+        rows = self._execute("SELECT * FROM praxis.issue_ledger WHERE repo=%s AND issue=%s", (repo, issue))
+        if not rows:
+            raise KeyError((repo, issue))
+        return rows[0]
+
+    def claim(self, lease_seconds: int) -> Claim | None:
+        if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
+            raise ValueError("invalid lease duration")
+        token = str(uuid4())
+        rows = self._execute("""
+            UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
+              lease_until=now()+%s*interval '1 second',updated_at=now(),
+              history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now()))
+            WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger
+              WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
+              ORDER BY priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
+            RETURNING repo,issue,specification""", (ENGINE, token, lease_seconds, ENGINE))
+        return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"]) if rows else None
+
+    def assert_owned(self, claim: Claim) -> None:
+        rows = self._execute("""
+            SELECT issue FROM praxis.issue_ledger WHERE repo=%s AND issue=%s AND engine=%s
+            AND claim_token=%s AND holder=%s AND lease_until>now() AND stage=ANY(%s)
+            """, (claim.repo, claim.issue, ENGINE, claim.token, ENGINE, list(ACTIVE)))
+        if not rows:
+            raise LostLease("claim lost or expired")
+
+    def advance(self, claim: Claim, stage: str, *, head: str = "", reason: str = "",
+                receipt: dict[str, Any] | None = None, chain_error: bool = False,
+                evidence: dict[str, Any] | None = None) -> None:
+        if stage not in (*NEXT.values(), "needs_fix"):
+            raise ValueError("invalid transition")
+        if stage != "needs_fix" and not SHA.fullmatch(head):
+            raise ValueError("exact head SHA required")
+        if stage == "needs_fix" and not reason.strip():
+            raise ValueError("needs_fix requires a reason")
+        previous = list(ACTIVE) if stage == "needs_fix" else [next(k for k, v in NEXT.items() if v == stage)]
+        terminal = stage in ("landed", "needs_fix")
+        rows = self._execute("""
+            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,chain_error=%s,updated_at=now(),
+              head_sha=CASE WHEN %s='drafted' THEN %s ELSE head_sha END,
+              reviewed_sha=CASE WHEN %s='reviewed' THEN %s ELSE reviewed_sha END,
+              receipt=CASE WHEN %s='landed' THEN %s ELSE receipt END,
+              holder=CASE WHEN %s THEN '' ELSE holder END,
+              lease_until=CASE WHEN %s THEN NULL ELSE lease_until END,
+              done_at=CASE WHEN %s THEN now() ELSE done_at END,
+              history=history || jsonb_build_array(jsonb_build_object(
+                'stage',%s,'at',now(),'reason',%s,'evidence',%s))
+            WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
+              AND lease_until>now() AND stage=ANY(%s)
+              AND (%s=ANY(ARRAY['drafted','needs_fix']) OR head_sha=%s)
+              AND (%s<>'landed' OR reviewed_sha=%s)
+            RETURNING issue
+            """, (stage, reason, chain_error, stage, head, stage, head, stage, Json(receipt or {}),
+                  terminal, terminal, terminal, stage, reason, Json(evidence or {}),
+                  claim.repo, claim.issue, ENGINE,
+                  claim.token, ENGINE, previous, stage, head, stage, head))
+        if not rows:
+            raise LostLease("claim lost, expired, or transition/head mismatch")
+
+    def recover(self) -> int:
+        """Expired runs require reconciliation, never blind retries of external effects."""
+        return len(self._execute("""
+            UPDATE praxis.issue_ledger SET stage='needs_fix',holder='',lease_until=NULL,
+              reason='lease expired; inspect external effects before retry',updated_at=now(),done_at=now(),
+              history=history || jsonb_build_array(jsonb_build_object(
+                'stage','needs_fix','at',now(),
+                'reason','lease expired; inspect external effects before retry'))
+            WHERE engine=%s AND stage=ANY(%s) AND lease_until<=now() RETURNING issue
+            """, (ENGINE, list(ACTIVE))))
+
+    def daily(self, day: date) -> dict[str, Any]:
+        """UTC-day outcomes for claims made by this engine, never draft counts as output."""
+        rows = self._execute("""
+            SELECT stage,reason,chain_error,lease_until,history FROM praxis.issue_ledger
+            WHERE engine=%s AND EXISTS (
+              SELECT 1 FROM jsonb_array_elements(history) h
+              WHERE h->>'stage'='claimed'
+                AND (h->>'at')::timestamptz >= (%s::date::timestamp AT TIME ZONE 'UTC')
+                AND (h->>'at')::timestamptz < ((%s::date+1)::timestamp AT TIME ZONE 'UTC'))
+            """, (ENGINE, day, day))
+        result = {name: sum(r["stage"] == name for r in rows) for name in ("landed", "needs_fix")}
+        result["claimed"] = len(rows)
+        result["unresolved"] = sum(r["stage"] not in ("landed", "needs_fix") for r in rows)
+        result["chain_errors"] = sum(bool(r["chain_error"]) for r in rows)
+        result["expired_leases"] = sum(any(
+            str(h.get("reason", "")).startswith("lease expired") for h in r["history"]) for r in rows)
+        result["ready"] = self._execute(
+            "SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND stage='ready'",
+            (ENGINE,))[0]["n"]
+        result["clean"] = bool(result["landed"] >= 1 and not any(
+            result[k] for k in ("unresolved", "chain_errors", "expired_leases")))
+        return result
+
+    def publish_daily(self, day: date, *, old_engine_lines: int, package_lines: int) -> dict[str, Any]:
+        """Write to the shared nightly table without replacing another producer's columns."""
+        if old_engine_lines < 0 or package_lines < 0:
+            raise ValueError("line counts must be measured nonnegative integers")
+        report = {**self.daily(day), "old_engine_lines": old_engine_lines, "package_lines": package_lines}
+        self._execute("""
+            INSERT INTO praxis.sweep_day (day,day_start,status,written_at,runner_metrics)
+            VALUES (%s,(%s::date::timestamp AT TIME ZONE 'UTC'),'open',now(),%s)
+            ON CONFLICT (day) DO UPDATE SET runner_metrics=EXCLUDED.runner_metrics,written_at=now()
+            """, (day, day, Json(report)))
+        return report
