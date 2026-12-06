@@ -1,6 +1,61 @@
 """Minimal child environments; runner credentials never pass through by default."""
 import os
+import re
 from pathlib import Path
+
+TAIL_LINES = 8
+TAIL_CHARS = 600
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_SECRETS = (
+    # Credentials embedded in a URL: https://user:token@host/...
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"(?i)\b(authorization|proxy-authorization)\s*:\s*\S+(\s+\S+)?"), r"\1: [REDACTED]"),
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{16,}"), r"\1 [REDACTED]"),
+    (re.compile(r"(?i)\b([a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|credential)s?)"
+                r"(\s*[:=]\s*)[\"']?[^\s\"',;]+"), r"\1\2[REDACTED]"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})"), "[REDACTED]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"), "[REDACTED]"),
+)
+_OPAQUE = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
+
+
+def _opaque(match: re.Match[str]) -> str:
+    # A long run mixing upper case, lower case and digits is treated as a key; a
+    # hex object name, a path segment or a word keeps its diagnostic value.
+    word = match.group(0)
+    mixed = (any(c.islower() for c in word) and any(c.isupper() for c in word)
+             and any(c.isdigit() for c in word))
+    return "[REDACTED]" if mixed else word
+
+
+def failure_tail(text: str) -> str:
+    """The last lines of a failed child's stderr, credentials masked, bounded for one log line.
+
+    Masking runs over the whole stream before it is cut, so a secret is never split
+    by the bound into an unmasked fragment.
+    """
+    text = _ANSI.sub("", text)
+    for pattern, replacement in _SECRETS:
+        text = pattern.sub(replacement, text)
+    text = _OPAQUE.sub(_opaque, text)
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    tail = " | ".join([line for line in lines if line][-TAIL_LINES:])
+    return tail if len(tail) <= TAIL_CHARS else "..." + tail[-(TAIL_CHARS - 3):]
+
+
+class CommandFailed(RuntimeError):
+    """A child command exited non-zero; the message says which program, its status and why.
+
+    The detail is the child's stderr tail with credentials masked (`failure_tail`), so a
+    journal line built from it names the cause instead of a bare exception type.
+    """
+
+    def __init__(self, program: str, returncode: int, detail: str) -> None:
+        self.program, self.returncode, self.detail = program, returncode, detail
+        super().__init__(f"adapter command failed: {program} exited {returncode}"
+                         + (f": {detail}" if detail else ""))
 
 
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:

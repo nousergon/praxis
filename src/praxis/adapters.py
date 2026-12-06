@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from praxis.credit import CreditClient
 from praxis.ledger import SHA
-from praxis.process import child_environment, sandbox_command
+from praxis.process import CommandFailed, child_environment, failure_tail, sandbox_command
 from praxis.telemetry import Spool
 
 
@@ -33,13 +33,13 @@ class GitAdapters:
                               stderr=subprocess.PIPE, text=True,
                               env={**child_environment(), **(environment or {})}) as proc:
             try:
-                output, _ = proc.communicate(text, timeout=self.timeout)
+                output, errors = proc.communicate(text, timeout=self.timeout)
             except BaseException:
                 proc.kill()
                 proc.wait()
                 raise
             if proc.returncode:
-                raise RuntimeError("adapter command failed")
+                raise CommandFailed(Path(argv[0]).name, proc.returncode, failure_tail(errors))
         if len(output.encode()) > 1024 * 1024:
             raise ValueError("command output too large")
         return output.strip()

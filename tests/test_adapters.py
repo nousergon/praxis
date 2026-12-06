@@ -6,6 +6,7 @@ import sys
 import pytest
 
 from praxis.adapters import GitAdapters
+from praxis.process import CommandFailed
 
 
 def git(path, *args):
@@ -258,3 +259,31 @@ def test_commands_do_not_inherit_runner_secrets(repository, monkeypatch, step):
     p = payload()
     p.update(adapter.invoke("draft", p))
     assert adapter.invoke("check", p)["passed"] is True
+
+
+def test_failed_git_command_says_what_failed(repository):
+    adapter, repo, _ = repository
+    with pytest.raises(CommandFailed) as failed:
+        adapter.git(repo, "fetch", "origin", "no-such-branch")
+    assert failed.value.program == "git" and failed.value.returncode != 0
+    assert "no-such-branch" in str(failed.value)
+    assert str(failed.value).startswith("adapter command failed: git exited")
+    # Existing callers that catch RuntimeError keep working.
+    assert isinstance(failed.value, RuntimeError)
+
+
+def test_failed_command_detail_is_masked_and_bounded(repository):
+    adapter, repo, _ = repository
+    secret = "ghs_" + "A1b2C3d4" * 5
+    noise = "".join(f"print('line {n}', file=sys.stderr); " for n in range(40))
+    argv = [sys.executable, "-c",
+            "import sys; " + noise
+            + f"print('remote: https://x-access-token:{secret}@github.com/o/r.git', file=sys.stderr); "
+            + f"print('token={secret} Authorization: Bearer {secret}', file=sys.stderr); "
+            + "sys.exit(3)"]
+    with pytest.raises(CommandFailed) as failed:
+        adapter.command(argv, repo)
+    message = str(failed.value)
+    assert secret not in message and secret[:12] not in message
+    assert "exited 3" in message and "line 39" in message and "line 0 " not in message
+    assert len(failed.value.detail) <= 600

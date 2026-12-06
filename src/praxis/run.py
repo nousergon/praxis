@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from praxis.ledger import SHA, Ledger, LostLease
-from praxis.process import child_environment
+from praxis.process import CommandFailed, child_environment
 
 
 class Adapters(Protocol):
@@ -186,7 +186,7 @@ class Runner:
             outcome, reason = "lease_lost", "claim lost; inspect external effects"
             return "lease_lost"
         except Exception as exc:
-            reason = f"{step}: {type(exc).__name__}"
+            reason = f"{step}: {exc}" if isinstance(exc, CommandFailed) else f"{step}: {type(exc).__name__}"
             if step == "land":
                 reason += "; landing uncertain; reconcile remote before retry"
             try:
