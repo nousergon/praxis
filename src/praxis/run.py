@@ -166,7 +166,8 @@ def main() -> int:
     parser.add_argument("--admit", type=Path)
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
-    ledger = Ledger(os.environ[config["dsn_env"]])
+    from praxis.sweep_day import SweepCalendar
+    ledger = Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"]))
     timeout = int(config["command_timeout_seconds"])
     lease = int(config["lease_seconds"])
     # All four effectful commands must finish before this fixed lease expires.
@@ -199,7 +200,7 @@ def main() -> int:
         raise ValueError("old-engine source directory unavailable")
     old_lines = sum(len(p.read_text().splitlines()) for p in paths if p.is_file())
     package_lines = sum(len(p.read_text().splitlines()) for p in Path(__file__).parent.glob("*.py"))
-    metrics = ledger.publish_daily(datetime.now(UTC).date(), old_engine_lines=old_lines,
+    metrics = ledger.publish_daily(ledger.calendar.day(datetime.now(UTC)), old_engine_lines=old_lines,
                                    package_lines=package_lines)
     print(json.dumps({"result": result, "metrics": metrics}))
     return 1 if result in ("needs_fix", "lease_lost") else 0

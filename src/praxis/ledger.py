@@ -11,6 +11,8 @@ from uuid import uuid4
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
+from praxis.sweep_day import SweepCalendar
+
 ENGINE = "praxis-run"
 ACTIVE = ("claimed", "drafted", "reviewed")
 NEXT = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
@@ -89,8 +91,9 @@ class Claim:
 
 
 class Ledger:
-    def __init__(self, dsn: str) -> None:
+    def __init__(self, dsn: str, *, calendar: SweepCalendar | None = None) -> None:
         self.dsn = dsn
+        self.calendar = calendar or SweepCalendar()
 
     def _execute(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
         with closing(psycopg2.connect(self.dsn, connect_timeout=10)) as conn:
@@ -204,15 +207,16 @@ class Ledger:
             """, (ENGINE, list(ACTIVE))))
 
     def daily(self, day: date) -> dict[str, Any]:
-        """UTC-day outcomes for claims made by this engine, never draft counts as output."""
+        """Sweep-day outcomes for claims made by this engine, never draft counts as output."""
+        start, end = self.calendar.bounds(day)
         rows = self._execute("""
             SELECT stage,reason,chain_error,lease_until,history FROM praxis.issue_ledger
             WHERE engine=%s AND EXISTS (
               SELECT 1 FROM jsonb_array_elements(history) h
               WHERE h->>'stage'='claimed'
-                AND (h->>'at')::timestamptz >= (%s::date::timestamp AT TIME ZONE 'UTC')
-                AND (h->>'at')::timestamptz < ((%s::date+1)::timestamp AT TIME ZONE 'UTC'))
-            """, (ENGINE, day, day))
+                AND (h->>'at')::timestamptz >= %s
+                AND (h->>'at')::timestamptz < %s)
+            """, (ENGINE, start, end))
         result = {name: sum(r["stage"] == name for r in rows) for name in ("landed", "needs_fix")}
         result["claimed"] = len(rows)
         result["unresolved"] = sum(r["stage"] not in ("landed", "needs_fix") for r in rows)
@@ -222,7 +226,7 @@ class Ledger:
         result["ready"] = self._execute(
             "SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND stage='ready'",
             (ENGINE,))[0]["n"]
-        result["complete_day"] = day < datetime.now(UTC).date()
+        result["complete_day"] = end <= datetime.now(UTC)
         result["clean"] = bool(result["complete_day"] and result["landed"] >= 1 and not any(
             result[k] for k in ("unresolved", "chain_errors", "expired_leases")))
         return result
@@ -232,24 +236,26 @@ class Ledger:
         if old_engine_lines < 0 or package_lines < 0:
             raise ValueError("line counts must be measured nonnegative integers")
         report = {**self.daily(day), "old_engine_lines": old_engine_lines, "package_lines": package_lines}
+        start, _ = self.calendar.bounds(day)
         self._execute("""
             INSERT INTO praxis.sweep_day (day,day_start,status,written_at,runner_metrics)
-            VALUES (%s,(%s::date::timestamp AT TIME ZONE 'UTC'),'open',now(),%s)
+            VALUES (%s,%s,'open',now(),%s)
             ON CONFLICT (day) DO UPDATE SET runner_metrics=EXCLUDED.runner_metrics
-            """, (day, day, Json(report)))
+            """, (day, start, Json(report)))
         return report
 
     def budget(self, meters: dict[str, Any], now: datetime) -> dict[str, Any]:
         """Freeze each model's first valid daily usage under a row lock and record every stop."""
         from praxis.budget import evaluate
 
-        day = now.astimezone(UTC).date()
+        day = self.calendar.day(now)
+        start, _ = self.calendar.bounds(day)
         with closing(psycopg2.connect(self.dsn, connect_timeout=10)) as conn:
             with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("SET statement_timeout='30s'")
                 cur.execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at)
-                    VALUES (%s,(%s::date::timestamp AT TIME ZONE 'UTC'),'open',now())
-                    ON CONFLICT(day) DO NOTHING""", (day, day))
+                    VALUES (%s,%s,'open',now())
+                    ON CONFLICT(day) DO NOTHING""", (day, start))
                 cur.execute("SELECT budget_metrics FROM praxis.sweep_day WHERE day=%s FOR UPDATE", (day,))
                 previous = cur.fetchone()["budget_metrics"]
                 results = {model: evaluate(meter, previous.get(model, {}), now)
