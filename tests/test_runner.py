@@ -87,6 +87,25 @@ def test_adapter_error_is_recorded_without_leaking_error_text(ledger):  # noqa: 
     assert ledger.get("example/project", 1)["reason"] == "draft: RuntimeError"
 
 
+def test_command_failure_reason_names_the_masked_cause(ledger):  # noqa: F811
+    from praxis.process import CommandFailed, failure_tail
+
+    ledger.admit(issue())
+    secret = "ghs_" + "A1b2C3d4" * 5
+
+    class Fails(Adapters):
+        def invoke(self, step, payload):
+            if step == "draft":
+                raise CommandFailed("git", 128, failure_tail(
+                    f"fatal: could not read Username for 'https://{secret}@github.com'"))
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Fails(), lease_seconds=60).once() == "needs_fix"
+    reason = ledger.get("example/project", 1)["reason"]
+    assert reason.startswith("draft: adapter command failed: git exited 128: fatal: could not read Username")
+    assert secret not in reason
+
+
 def test_unfunded_runner_claims_nothing(ledger):  # noqa: F811
     ledger.admit(issue())
 
