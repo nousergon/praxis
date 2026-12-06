@@ -1,0 +1,119 @@
+"""Durable, content-free call receipts using the existing run and trace tables."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from psycopg2.extras import Json
+
+if TYPE_CHECKING:
+    from praxis.ledger import Ledger
+
+# Existing table contracts; no new metric store or alternate producer schema.
+SCHEMA = """
+CREATE SCHEMA IF NOT EXISTS nousergon;
+CREATE TABLE IF NOT EXISTS nousergon.llm_trace_v1 (
+ call_id text PRIMARY KEY, trace_id text NOT NULL, span_id text NOT NULL, started_at timestamptz NOT NULL,
+ duration_ms double precision, callsite text, lane text, family text, provider text,
+ request_model text, response_model text, status text, error_type text, tokens_in bigint, tokens_out bigint,
+ tokens_cached bigint, cost_usd_estimate double precision, input_sha256 text, output_sha256 text,
+ run_id text, record jsonb NOT NULL, inserted_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS praxis.runs (
+ run_id text PRIMARY KEY, key text NOT NULL, kind text NOT NULL, name text NOT NULL,
+ lane text NOT NULL DEFAULT '', repo text NOT NULL DEFAULT '', issue integer,
+ doing text NOT NULL DEFAULT '', started_at timestamptz, last_seen timestamptz NOT NULL,
+ state_changed_at timestamptz, ended_at timestamptz, outcome text, reason text NOT NULL DEFAULT '',
+ turns integer, cost_usd double precision, call_count integer, source text NOT NULL,
+ updated_at timestamptz NOT NULL);
+"""
+
+
+def log(run_id: str, step: str, outcome: str, source: str) -> None:
+    print(json.dumps({"run_id": run_id, "step": step, "outcome": outcome, "source": source}),
+          file=sys.stderr, flush=True)
+
+
+@contextmanager
+def locked(root: Path) -> Iterator[None]:
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+class Spool:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def emit(self, event: dict[str, Any]) -> None:
+        with locked(self.root):
+            self._write(event)
+
+    def _write(self, event: dict[str, Any]) -> None:
+        identity = event["call_id"]
+        if not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{32}", identity):
+            raise ValueError("invalid call identity")
+        self.root.mkdir(parents=True, exist_ok=True)
+        path = self.root / (identity + ".json")
+        pending = path.with_suffix(".next")
+        with pending.open("w") as stream:
+            json.dump(event, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        pending.replace(path)
+        log(event["run_id"], event["step"], event["status"], event["source"])
+
+
+def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
+    usage = event.get("usage", {})
+    error = event.get("error_type") or ("IncompleteCall" if event["status"] == "started" else None)
+    model = event.get("model")
+    served = model if event["status"] == "success" else None
+    row = {"schema_version": "llm_trace.v1", "trace_id": event["run_id"], "span_id": event["call_id"],
+           "started_at": event["started_at"], "duration_ms": event.get("duration_ms"),
+           "source": event["source"],
+           "gen_ai": {"request.model": model, "response.model": served,
+                      "usage.input_tokens": usage.get("input_tokens"),
+                      "usage.output_tokens": usage.get("output_tokens"),
+                      "usage.cache_read.input_tokens": usage.get("cache_read_input_tokens")},
+           "krepis": {"call_id": event["call_id"], "run_id": event["run_id"],
+                      "callsite_id": event["source"], "source": event["source"],
+                      "lane": event["source"], "family": event["family"], "status": event["status"],
+                      "usage": {"attempts": None if event.get("granularity") == "cli-session" else 1},
+                      "granularity": event.get("granularity", "physical-request"),
+                      "route": {"fallback_used": False},
+                      "cost": {"usd_estimate": event.get("cost_usd"),
+                               "basis": "custodial policy times reported usage"}}}
+    if error:
+        row["error"] = {"type": error}
+    ledger._execute("""INSERT INTO nousergon.llm_trace_v1
+        (call_id,trace_id,span_id,started_at,duration_ms,callsite,lane,family,provider,request_model,
+         response_model,status,error_type,tokens_in,tokens_out,tokens_cached,cost_usd_estimate,run_id,record)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON CONFLICT(call_id) DO UPDATE SET duration_ms=EXCLUDED.duration_ms,
+         response_model=EXCLUDED.response_model,status=EXCLUDED.status,error_type=EXCLUDED.error_type,
+         tokens_in=EXCLUDED.tokens_in,tokens_out=EXCLUDED.tokens_out,tokens_cached=EXCLUDED.tokens_cached,
+         cost_usd_estimate=EXCLUDED.cost_usd_estimate,record=EXCLUDED.record
+        WHERE nousergon.llm_trace_v1.status='started'""",
+        (event["call_id"], event["run_id"], event["call_id"], event["started_at"], event.get("duration_ms"),
+         event["source"], event["source"], event["family"], event["family"], model, served, event["status"],
+         error, usage.get("input_tokens"), usage.get("output_tokens"), usage.get("cache_read_input_tokens"),
+         event.get("cost_usd"), event["run_id"], Json(row)))
+
+
+def drain(ledger: Ledger, root: Path, run_id: str | None = None) -> None:
+    """Delete a spool copy only after its database transaction has committed."""
+    with locked(root):
+        for path in sorted(root.glob("*.json")):
+            event = json.loads(path.read_text())
+            if run_id is not None and event["run_id"] != run_id:
+                continue
+            record_call(ledger, event)
+            path.unlink()

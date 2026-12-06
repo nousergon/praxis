@@ -33,6 +33,7 @@ def repository(tmp_path):
         "check_command": [sys.executable, "-c", "print('checks passed')"],
         "budget_command": [sys.executable, "-c", 'print(\'{"allowed": true}\')'],
         "timeout_seconds": 20,
+        "trace_spool": str(tmp_path / "traces"),
         "policy_command": [sys.executable, "-c",
                            "import json,sys; p=json.load(sys.stdin); "
                            "print(json.dumps(dict(allowed=True,head=p[\"head\"])))"],
@@ -83,14 +84,49 @@ def test_draft_outside_issue_files_is_refused(repository):
         adapter.invoke("draft", payload())
 
 
-def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
+def test_draft_cannot_redirect_host_git_to_worktree_metadata(repository):
+    adapter, _, remote = repository
+    adapter.config["draft_command"] = [sys.executable, "-c",
+        "from pathlib import Path; Path('.git').write_text('gitdir: evil\\n'); "
+        "Path('example.txt').write_text('after')"]
+    before = git(remote, "rev-parse", "stage")
+    with pytest.raises(ValueError, match="metadata"):
+        adapter.invoke("draft", payload())
+    assert git(remote, "rev-parse", "stage") == before
+
+
+def test_host_git_uses_registered_metadata_and_keeps_hooks(repository, monkeypatch):
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
+    # A fresh adapter must revalidate against trusted repository registration.
+    fresh = GitAdapters(adapter.config)
+    captured = []
+    command = fresh.command
+    def observe(argv, *args, **kwargs):
+        captured.append(argv)
+        return command(argv, *args, **kwargs)
+    monkeypatch.setattr(fresh, "command", observe)
+    fresh.pinned(p)
+    worktree_commands = [argv for argv in captured if "--work-tree" in argv]
+    assert worktree_commands and all("--git-dir" in argv for argv in worktree_commands)
+    assert not any("core.hooksPath" in arg for argv in captured for arg in argv)
+
+
+def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
+    adapter, repo, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
     captured = {}
+    from test_credit import client
+    from test_credit import response as credit_response
+    api, _, _ = client(monkeypatch, repo.parent, [])
+    adapter.credit_client = lambda: api
+    adapter.config["review"] = {"max_tokens": 1000}
 
     def response(request, timeout):
-        captured["body"] = json.loads(request.data)
+        if not isinstance(request, str):
+            captured["body"] = json.loads(request.data)
 
         class Response:
             def __enter__(self):
@@ -100,9 +136,14 @@ def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
                 pass
 
             def read(self, limit):
-                return json.dumps({"content": [{"type": "text", "text":
+                if isinstance(request, str):
+                    from test_credit import state
+                    return json.dumps({"credit_upstream_retry_allowed": False, "credit_budget":
+                        state(ceiling_microusd=1000000, available_microusd=998500,
+                              reserve_microusd=2000)}).encode()
+                return json.dumps(credit_response(content=[{"type": "text", "text":
                     json.dumps({"verdict": "pass", "reason": "Meets acceptance"})}],
-                    "usage": {"input_tokens": 10, "output_tokens": 5}}).encode()
+                    usage={"input_tokens": 10, "output_tokens": 5})).encode()
         return Response()
 
     monkeypatch.setenv("TEST_REVIEW_KEY", "synthetic")
@@ -116,6 +157,59 @@ def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
     assert result["usage"]["input_tokens"] == 10
     prompt = captured["body"]["messages"][0]["content"]
     assert p["head"] in prompt and "+after" in prompt and "File has the new value" in prompt
+
+
+def test_credit_draft_gets_codex_review_only(repository):
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    p.update(lane="claude-api", draft_family="anthropic", run_id="test-run")
+    text = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked"})
+    events = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+              {"type": "turn.completed", "usage": {"input_tokens": 8, "output_tokens": 4}}]
+    adapter.config["codex_review_command"] = [sys.executable, "-c", "print(" + repr(
+        "\n".join(json.dumps(e) for e in events)) + ")"]
+    result = adapter.invoke("review", p)
+    assert result["family"] == "openai" and result["head"] == p["head"]
+    assert result["usage"]["input_tokens"] == 8
+
+
+def test_native_session_totals_all_completed_turns(repository):
+    adapter, repo, _ = repository
+    events = [{"type": "turn.completed", "usage": usage} for usage in (
+        {"input_tokens": 8, "output_tokens": 4, "cached_input_tokens": 3},
+        {"input_tokens": 10, "output_tokens": 2, "cached_input_tokens": 5})]
+    argv = [sys.executable, "-c", "print(" + repr(
+        "\n".join(json.dumps(e) for e in events)) + ")"]
+    _, usage = adapter.native_call(argv, repo, "test", payload(), "review")
+    assert usage == {"input_tokens": 18, "output_tokens": 6, "cache_read_input_tokens": 8}
+
+
+def test_credit_draft_tools_produce_a_real_isolated_git_commit(repository, monkeypatch):
+    adapter, repo, _ = repository
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    replies = [
+        {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "edit", "name": "write_file",
+            "input": {"path": "example.txt", "content": "credit change"}}]},
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
+    ]
+    class Api:
+        def send(self, *args, **kwargs):
+            return replies.pop(0)
+    monkeypatch.setattr(adapter, "credit_client", lambda: Api())
+    original = adapter.command
+    # The host-specific sandbox is unavailable in this portable Git fixture;
+    # its invocation/security boundary is tested separately.
+    monkeypatch.setattr(adapter, "command", lambda argv, *args, **kwargs:
+                        "ok" if argv[0] == "bwrap" else original(argv, *args, **kwargs))
+    adapter.config.update(credit={"max_turns": 3}, check_runtime_paths=[],
+                          draft_check_commands={"example/project": [["python", "-m", "pytest"]]})
+    result = adapter.invoke("draft", p)
+    assert result["family"] == "anthropic"
+    assert git(repo, "show", result["head"] + ":example.txt") == "credit change"
+    assert (repo / "example.txt").read_text() == "before\n"
 
 
 def test_policy_refusal_cannot_land(repository):

@@ -17,6 +17,7 @@ def ledger():
     with psycopg2.connect(DSN) as conn:
         with conn.cursor() as cur:
             cur.execute("DROP SCHEMA IF EXISTS praxis CASCADE")
+            cur.execute("DROP SCHEMA IF EXISTS nousergon CASCADE")
     store = Ledger(DSN)
     store.install()
     return store
@@ -49,6 +50,7 @@ def test_claim_is_atomic_and_fenced(ledger):
 def test_expired_claim_ends_needs_fix_and_cannot_land(ledger):
     ledger.admit(issue())
     claim = ledger.claim(60)
+    assert ledger._execute("SELECT run_id FROM praxis.runs")[0]["run_id"] == claim.token
     with psycopg2.connect(DSN) as conn:
         with conn.cursor() as cur:
             cur.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
@@ -59,6 +61,8 @@ def test_expired_claim_ends_needs_fix_and_cannot_land(ledger):
     assert row["stage"] == "needs_fix"
     assert row["reason"] == "lease expired; inspect external effects before retry"
     assert ledger.claim(60) is None
+    run = ledger._execute("SELECT * FROM praxis.runs")[0]
+    assert run["outcome"] == "needs_fix" and run["ended_at"] is not None
 
 
 def test_admit_never_overwrites_an_existing_claim(ledger):
@@ -100,3 +104,11 @@ def test_explicit_adoption_only_takes_free_legacy_ready_row(ledger):
     assert ledger.get("tracker", 77)["history"][-1]["reason"] == "adopted legacy ready issue"
     assert ledger.claim(60).repo == "tracker"
     assert ledger.admit(row, adopt_ready=True) is False
+
+
+def test_complexity_filter_preserves_high_issue_for_other_lane(ledger):
+    ledger.admit(replace(issue(1), complexity="high", priority=0))
+    ledger.admit(replace(issue(2), complexity="mid", priority=1))
+    assert ledger.claim(60, complexities=("low", "mid")).issue == 2
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+    assert ledger.claim(60).issue == 1

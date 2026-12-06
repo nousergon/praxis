@@ -75,38 +75,71 @@ class CommandAdapters:
 
 
 class Runner:
-    def __init__(self, ledger: Ledger, adapters: Adapters, *, lease_seconds: int) -> None:
+    def __init__(self, ledger: Ledger, adapters: Adapters, *, lease_seconds: int, lane: str = "codex",
+                 trace_spool: Path | None = None) -> None:
+        if lane not in ("codex", "claude-api"):
+            raise ValueError("unknown drafting lane")
         self.ledger = ledger
         self.adapters = adapters
         self.lease_seconds = lease_seconds
+        self.lane = lane
+        self.trace_spool = trace_spool
+        self.draft_family, self.review_family = (
+            ("anthropic", "openai") if lane == "claude-api" else ("openai", "anthropic"))
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from praxis.telemetry import drain, log
+        outcome = "error"
+        try:
+            result = self.adapters.invoke(step, payload)
+            outcome = "ok"
+            return result
+        finally:
+            if self.trace_spool is not None:
+                drain(self.ledger, self.trace_spool, payload.get("run_id"))
+            log(payload.get("run_id", "admission"), step, outcome, "praxis-" + self.lane)
 
     def dry_run(self, limit: int = 3) -> list[dict[str, Any]]:
         """Inspect ready issues only; no claims, schema changes or external effects."""
         return self.ledger.preview(limit)
 
     def once(self) -> str:
+        if self.trace_spool is not None:
+            from praxis.telemetry import drain
+            drain(self.ledger, self.trace_spool)
         self.ledger.recover()
-        budget = self.adapters.invoke("budget", {})
+        budget = self.adapters.invoke("budget", {"lane": self.lane})
         meters = budget.get("models", {})
         if not isinstance(meters, dict) or set(meters) != {"draft", "review"}:
             return "budget_stop"
+        if self.lane == "claude-api":
+            if budget.get("credit", {}).get("allowed") is not True:
+                return "budget_stop"
+            # Reuse the OpenAI meter and frozen start for both of its roles.
+            # API credit is bounded by the custodial ledger, not subscription pacing.
+            meters = {"draft": meters["draft"]}
         if self.ledger.budget(meters, datetime.now(UTC))["allowed"] is not True:
             return "budget_stop"
-        claim = self.ledger.claim(self.lease_seconds)
+        complexities = ("low", "mid") if self.lane == "claude-api" else ("low", "mid", "high")
+        claim = self.ledger.claim(self.lease_seconds, complexities=complexities, lane=self.lane)
         if claim is None:
             return "idle"
         payload: dict[str, Any] = {"repo": claim.specification.get("target_repo") or claim.repo,
                                    "tracker_repo": claim.repo, "tracker_issue": claim.issue,
                                    "issue": claim.issue, "claim": claim.token,
-                                   "specification": claim.specification}
+                                   "specification": claim.specification, "lane": self.lane,
+                                   "run_id": claim.token, "draft_family": self.draft_family}
         step = "draft"
+        outcome, reason = "needs_fix", ""
         try:
+            self.ledger.record_run(claim, lane=self.lane, step=step)
             self.ledger.assert_owned(claim)
             started = time.monotonic()
-            draft = self.adapters.invoke(step, payload)
+            draft = self.invoke(step, payload)
             draft["seconds"] = time.monotonic() - started
             head = draft.get("head", "")
-            if not isinstance(head, str) or not SHA.fullmatch(head) or draft.get("family") != "openai":
+            if (not isinstance(head, str) or not SHA.fullmatch(head)
+                    or draft.get("family") != self.draft_family):
                 raise ValueError("draft requires an exact head from the configured drafting family")
             branch = draft.get("branch")
             if not isinstance(branch, str) or not branch or branch in ("main", "stage"):
@@ -114,25 +147,30 @@ class Runner:
             payload.update(head=head, branch=branch, base=draft.get("base", ""))
             self.ledger.advance(claim, "drafted", head=head, evidence=draft)
             step = "review"
+            self.ledger.record_run(claim, lane=self.lane, step=step)
             self.ledger.assert_owned(claim)
             started = time.monotonic()
-            review = self.adapters.invoke(step, payload)
+            review = self.invoke(step, payload)
             review["seconds"] = time.monotonic() - started
-            if (review.get("head") != head or review.get("family") != "anthropic"
+            if (review.get("head") != head or review.get("family") != self.review_family
                     or review.get("verdict") != "pass"):
-                self.ledger.advance(claim, "needs_fix", reason="review did not pass at the exact head",
+                reason = "review did not pass at the exact head"
+                self.ledger.advance(claim, "needs_fix", reason=reason,
                                     evidence=review)
                 return "needs_fix"
             self.ledger.advance(claim, "reviewed", head=head, evidence=review)
             step = "check"
+            self.ledger.record_run(claim, lane=self.lane, step=step)
             self.ledger.assert_owned(claim)
-            check = self.adapters.invoke(step, payload)
+            check = self.invoke(step, payload)
             if check.get("head") != head or check.get("passed") is not True:
-                self.ledger.advance(claim, "needs_fix", reason="checks did not pass at the exact head")
+                reason = "checks did not pass at the exact head"
+                self.ledger.advance(claim, "needs_fix", reason=reason)
                 return "needs_fix"
             step = "land"
+            self.ledger.record_run(claim, lane=self.lane, step=step)
             self.ledger.assert_owned(claim)
-            receipt = self.adapters.invoke(step, payload)
+            receipt = self.invoke(step, payload)
             commit = receipt.get("commit", "")
             if (receipt.get("head") != head or receipt.get("landed") is not True
                     or receipt.get("target") != "stage"
@@ -140,10 +178,12 @@ class Runner:
                 raise ValueError("stage landing receipt is missing or inconsistent")
             self.ledger.advance(claim, "landed", head=head, receipt=receipt,
                                 evidence={"check": check, "receipt": receipt})
+            outcome = "landed"
             return "landed"
         except LostLease:
             # Never write through a superseded token or claim that an uncertain merge failed.
             self.ledger.recover()
+            outcome, reason = "lease_lost", "claim lost; inspect external effects"
             return "lease_lost"
         except Exception as exc:
             reason = f"{step}: {type(exc).__name__}"
@@ -153,8 +193,11 @@ class Runner:
                 self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True)
             except LostLease:
                 self.ledger.recover()
+                outcome = "lease_lost"
                 return "lease_lost"
             return "needs_fix"
+        finally:
+            self.ledger.record_run(claim, lane=self.lane, step=outcome, reason=reason, terminal=True)
 
 
 def main() -> int:
@@ -162,6 +205,7 @@ def main() -> int:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int, default=3)
+    parser.add_argument("--lane", choices=("codex", "claude-api"))
     parser.add_argument("--install-schema", action="store_true")
     parser.add_argument("--admit", type=Path)
     args = parser.parse_args()
@@ -178,8 +222,17 @@ def main() -> int:
         commands = {step: [sys.executable, "-m", "praxis.adapters", "--config",
                            str(args.config.resolve()), step]
                     for step in ("budget", "draft", "review", "check", "land")}
-    review_key_env = config.get("native", {}).get("review", {}).get("key_env")
-    runner = Runner(ledger, CommandAdapters(commands, timeout, review_key_env), lease_seconds=lease)
+    native = config.get("native", {})
+    spool = Path(native["trace_spool"]) if native.get("trace_spool") else None
+    adapters = CommandAdapters(commands, timeout)
+    enabled = config.get("draft_lanes", ["codex"])
+    if (not isinstance(enabled, list) or not enabled or len(enabled) != len(set(enabled))
+            or not set(enabled) <= {"codex", "claude-api"}):
+        raise ValueError("invalid drafting lanes")
+    if args.lane and args.lane not in enabled:
+        raise ValueError("drafting lane is not enabled")
+    lanes = [args.lane] if args.lane else enabled
+    runner = Runner(ledger, adapters, lease_seconds=lease, lane=lanes[0], trace_spool=spool)
     if args.dry_run:
         if args.install_schema or args.admit:
             raise ValueError("dry-run cannot install or admit")
@@ -194,7 +247,10 @@ def main() -> int:
         return 0
     if args.install_schema:
         return 0
-    result = runner.once()
+    if "native" in config and spool is None:
+        raise ValueError("native execution requires a durable trace_spool")
+    results = {lane: Runner(ledger, adapters, lease_seconds=lease, lane=lane, trace_spool=spool).once()
+               for lane in lanes}
     paths = [Path(p) for p in config["old_engine_files"]]
     if any(not p.parent.is_dir() for p in paths):
         raise ValueError("old-engine source directory unavailable")
@@ -202,8 +258,9 @@ def main() -> int:
     package_lines = sum(len(p.read_text().splitlines()) for p in Path(__file__).parent.glob("*.py"))
     metrics = ledger.publish_daily(ledger.calendar.day(datetime.now(UTC)), old_engine_lines=old_lines,
                                    package_lines=package_lines)
-    print(json.dumps({"result": result, "metrics": metrics}))
-    return 1 if result in ("needs_fix", "lease_lost") else 0
+    result = next(iter(results.values())) if len(results) == 1 else "complete"
+    print(json.dumps({"result": result, "results": results, "metrics": metrics}))
+    return int(any(result in ("needs_fix", "lease_lost") for result in results.values()))
 
 
 if __name__ == "__main__":

@@ -112,6 +112,44 @@ def test_wrong_family_is_rejected(ledger):  # noqa: F811
     assert Runner(ledger, SameFamily(), lease_seconds=60).once() == "needs_fix"
 
 
+class CreditAdapters(Adapters):
+    def invoke(self, step, payload):
+        result = super().invoke(step, payload)
+        if step == "budget":
+            result["credit"] = {"allowed": True}
+        if step in ("draft", "review"):
+            assert payload["lane"] == "claude-api"
+            result["family"] = "anthropic" if step == "draft" else "openai"
+        return result
+
+
+def test_credit_draft_requires_codex_review_and_same_landing(ledger):  # noqa: F811
+    ledger.admit(issue())
+    assert Runner(ledger, CreditAdapters(), lease_seconds=60, lane="claude-api").once() == "landed"
+    row = ledger.get("example/project", 1)
+    assert row["history"][2]["evidence"]["family"] == "anthropic"
+    assert row["history"][3]["evidence"]["family"] == "openai"
+
+
+def test_claude_cannot_review_credit_draft(ledger):  # noqa: F811
+    ledger.admit(issue())
+    class WrongReviewer(CreditAdapters):
+        def invoke(self, step, payload):
+            result = super().invoke(step, payload)
+            if step == "review":
+                result["family"] = "anthropic"
+            return result
+    adapters = WrongReviewer()
+    assert Runner(ledger, adapters, lease_seconds=60, lane="claude-api").once() == "needs_fix"
+    assert "land" not in adapters.effects
+
+
+def test_credit_lane_does_not_claim_when_credit_admission_unknown(ledger):  # noqa: F811
+    ledger.admit(issue())
+    assert Runner(ledger, Adapters(), lease_seconds=60, lane="claude-api").once() == "budget_stop"
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+
+
 def test_old_token_cannot_record_terminal_success(ledger):  # noqa: F811
     ledger.admit(issue())
     claim = ledger.claim(60)
