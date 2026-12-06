@@ -128,3 +128,39 @@ def test_policy_refusal_cannot_land(repository):
     with pytest.raises(ValueError, match="authority"):
         adapter.invoke("land", p)
     assert git(remote, "rev-parse", "stage") == before
+
+
+def test_main_ahead_of_stage_does_not_contaminate_draft(repository):
+    adapter, repo, remote = repository
+    (repo / "main-only.txt").write_text("unrelated")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "main ahead")
+    git(repo, "push", "origin", "main")
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    assert git(repo, "diff", "--name-only", p["base"], p["head"]) == "example.txt"
+    assert git(remote, "rev-parse", "stage") == p["base"]
+
+
+def test_unreviewed_draft_cannot_enter_batch_lane(repository):
+    adapter, _, remote = repository
+    result = adapter.invoke("draft", payload())
+    assert result["branch"].startswith("praxis/")
+    assert git(remote, "for-each-ref", "--format=%(refname)", "refs/heads/batch/") == ""
+
+
+@pytest.mark.parametrize("step", ["draft", "check", "policy"])
+def test_commands_do_not_inherit_runner_secrets(repository, monkeypatch, step):
+    adapter, _, _ = repository
+    monkeypatch.setenv("TEST_REVIEW_KEY", "synthetic-review-secret")
+    monkeypatch.setenv("PRAXIS_DSN", "synthetic-database-secret")
+    probe = "import os; assert 'TEST_REVIEW_KEY' not in os.environ; assert 'PRAXIS_DSN' not in os.environ; "
+    adapter.config[step + "_command"] = [sys.executable, "-c", probe + {
+        "draft": "from pathlib import Path; Path('example.txt').write_text('after')",
+        "check": "print('ok')",
+        "policy": ("import json,sys; p=json.load(sys.stdin); "
+                   "print(json.dumps(dict(allowed=True,head=p['head'])))"),
+    }[step]]
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    assert adapter.invoke("check", p)["passed"] is True

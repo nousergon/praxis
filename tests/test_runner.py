@@ -20,7 +20,14 @@ class Adapters:
     def invoke(self, step, payload):
         self.effects.append(step)
         if step == "budget":
-            return {"allowed": True}
+            from datetime import datetime, timedelta
+            now = datetime.now(UTC)
+            day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            record = {"usage_percent": 1, "observed_at": now.isoformat(),
+                      "window_start": (day-timedelta(days=1)).isoformat(),
+                      "window_end": (day+timedelta(days=6)).isoformat(),
+                      "daily_allowance_points": 7, "max_age_seconds": 600}
+            return {"models": {"draft": record, "review": record}}
         if step == "draft":
             return {"head": HEAD, "branch": "work/example", "family": "openai"}
         if step == "review":
@@ -122,6 +129,22 @@ def test_command_timeout_is_bounded(tmp_path):
     import subprocess
     with pytest.raises(subprocess.TimeoutExpired):
         adapter.invoke("draft", {})
+
+
+def test_outer_adapter_scrubs_secrets_and_scopes_review_key(monkeypatch):
+    import sys
+
+    from praxis.run import CommandAdapters
+
+    monkeypatch.setenv("PRAXIS_DSN", "synthetic-database-secret")
+    monkeypatch.setenv("TEST_REVIEW_KEY", "synthetic-review-secret")
+    command = [sys.executable, "-c",
+               "import os,json; print(json.dumps({'dsn': 'PRAXIS_DSN' in os.environ, "
+               "'review_key': 'TEST_REVIEW_KEY' in os.environ}))"]
+    adapter = CommandAdapters({s: command for s in ("budget", "draft", "review", "check", "land")},
+                              5, "TEST_REVIEW_KEY")
+    for step in ("budget", "draft", "review", "check", "land"):
+        assert adapter.invoke(step, {}) == {"dsn": False, "review_key": step == "review"}
 
 
 def test_recovery_records_a_reason_even_when_model_times_out(ledger):  # noqa: F811

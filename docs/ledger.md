@@ -28,7 +28,7 @@ priority (integer, lower first), head_sha/reviewed_sha (40-character Git IDs), c
 done_at/lease_until (timestamps). Existing holder, stage, reason and identity columns are reused.
 History records stage, timestamp and evidence, including review usage and elapsed seconds.
 
-The existing nightly table `praxis.sweep_day` receives only a new `runner_metrics` JSONB column.
+The existing nightly table `praxis.sweep_day` receives `runner_metrics` and `budget_metrics` JSONB columns.
 No additional metrics table is needed: this is an aggregate of the issue ledger, and the nightly
 table already owns daily aggregates. The runner leaves other producers' columns unchanged.
 Fields: claimed, landed, needs_fix, unresolved, chain_errors, expired_leases, ready (item counts);
@@ -59,18 +59,28 @@ The outer command deadline kills the process group. The fixed lease must cover a
 effectful command deadlines plus at least 60 seconds. Worktrees remain available for diagnosis.
 
 Only draft and review may call a model. Budget, policy, checks and landing must be deterministic.
-Budget returns allowed:true only when both workers' fresh usage records permit the complete operation.
+Budget returns a `models` object keyed by `draft` and `review`, each containing usage_percent,
+observed_at, window_start, window_end (timezone-aware ISO timestamps), daily_allowance_points,
+and max_age_seconds. The deterministic runner freezes the first valid usage for each UTC day
+under a database row lock. Its stop is the higher of the elapsed-window percentage and start
+usage plus the configured daily allowance (capped at the total percentage). Equality stops.
+Unknown, stale, future-dated or invalid usage stops; a changed window requires reconciliation.
+Daily budget_metrics records start_usage, stop, pace, rule, observed_at and allowed per worker.
+Private configuration sets the allowance and normalizes the operator's existing meter records.
 Policy consumes the pinned payload and returns allowed:true plus the same head only for work
 inside the operator's merge authority; it must enforce reserved paths and holds.
 Check commands run the repository's actual stage precheck. A nonzero exit refuses landing.
 
-The native adapter cuts a branch from origin/main and integrates origin/stage before drafting.
+The native adapter cuts a `praxis/` branch directly from the fetched stage commit before drafting.
 It rejects changes outside the issue's Files, pushes the isolated branch, asks the API reviewer
 about the complete pinned diff, runs policy and checks, then fast-forwards stage.
 If stage moved, it refuses; it never silently changes the reviewed commit.
 Configure the draft command with workspace sandboxing and without network/production credentials.
 The reviewer uses the API key named by key_env and returns pass/findings with a reason.
 A review is only an input to the deterministic gates, never permission to widen authority.
+Child commands receive only basic path, home, locale and temporary-directory environment variables.
+Only the outer review adapter receives its configured review key; its Git subprocesses do not.
+Install-schema alone returns without claiming work or running an adapter.
 
 ## Validation
 

@@ -37,6 +37,7 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS chain_error boolean NOT
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
+ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS budget_metrics jsonb NOT NULL DEFAULT '{}';
 """
 
 
@@ -234,6 +235,25 @@ class Ledger:
         self._execute("""
             INSERT INTO praxis.sweep_day (day,day_start,status,written_at,runner_metrics)
             VALUES (%s,(%s::date::timestamp AT TIME ZONE 'UTC'),'open',now(),%s)
-            ON CONFLICT (day) DO UPDATE SET runner_metrics=EXCLUDED.runner_metrics,written_at=now()
+            ON CONFLICT (day) DO UPDATE SET runner_metrics=EXCLUDED.runner_metrics
             """, (day, day, Json(report)))
         return report
+
+    def budget(self, meters: dict[str, Any], now: datetime) -> dict[str, Any]:
+        """Freeze each model's first valid daily usage under a row lock and record every stop."""
+        from praxis.budget import evaluate
+
+        day = now.astimezone(UTC).date()
+        with closing(psycopg2.connect(self.dsn, connect_timeout=10)) as conn:
+            with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SET statement_timeout='30s'")
+                cur.execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at)
+                    VALUES (%s,(%s::date::timestamp AT TIME ZONE 'UTC'),'open',now())
+                    ON CONFLICT(day) DO NOTHING""", (day, day))
+                cur.execute("SELECT budget_metrics FROM praxis.sweep_day WHERE day=%s FOR UPDATE", (day,))
+                previous = cur.fetchone()["budget_metrics"]
+                results = {model: evaluate(meter, previous.get(model, {}), now)
+                           for model, meter in meters.items()}
+                cur.execute("UPDATE praxis.sweep_day SET budget_metrics=%s WHERE day=%s",
+                            (Json({**previous, **results}), day))
+        return {"allowed": bool(results) and all(r["allowed"] for r in results.values()), "models": results}

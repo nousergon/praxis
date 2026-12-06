@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from praxis.ledger import SHA, Ledger, LostLease
+from praxis.process import child_environment
 
 
 class Adapters(Protocol):
@@ -26,7 +27,8 @@ class CommandAdapters:
     Only draft and review may invoke models. Others are deterministic probes/actions.
     Subprocess groups are killed on timeout so a child cannot continue landing.
     """
-    def __init__(self, commands: dict[str, list[str]], timeout_seconds: int) -> None:
+    def __init__(self, commands: dict[str, list[str]], timeout_seconds: int,
+                 review_key_env: str | None = None) -> None:
         required = {"budget", "draft", "review", "check", "land"}
         if set(commands) != required or any(
             not isinstance(argv, list) or not argv
@@ -38,16 +40,22 @@ class CommandAdapters:
             raise ValueError("invalid command timeout")
         self.commands = commands
         self.timeout_seconds = timeout_seconds
+        self.review_key_env = review_key_env
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         # Temporary files bound Python memory; stderr never enters the ledger or console.
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             with subprocess.Popen(self.commands[step], stdin=subprocess.PIPE, stdout=output,
-                                  stderr=errors, start_new_session=True) as proc:
+                                  stderr=errors, start_new_session=True,
+                                  env=child_environment((self.review_key_env,) if
+                                      step == "review" and self.review_key_env else ())) as proc:
                 try:
                     proc.communicate(json.dumps(payload).encode(), timeout=self.timeout_seconds)
                 except BaseException:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                     proc.wait()
                     raise
                 # Reap any descendant left behind even when the command exits successfully.
@@ -78,7 +86,11 @@ class Runner:
 
     def once(self) -> str:
         self.ledger.recover()
-        if self.adapters.invoke("budget", {}).get("allowed") is not True:
+        budget = self.adapters.invoke("budget", {})
+        meters = budget.get("models", {})
+        if not isinstance(meters, dict) or set(meters) != {"draft", "review"}:
+            return "budget_stop"
+        if self.ledger.budget(meters, datetime.now(UTC))["allowed"] is not True:
             return "budget_stop"
         claim = self.ledger.claim(self.lease_seconds)
         if claim is None:
@@ -134,8 +146,14 @@ class Runner:
             self.ledger.recover()
             return "lease_lost"
         except Exception as exc:
-            self.ledger.advance(claim, "needs_fix", reason=f"{step}: {type(exc).__name__}",
-                                chain_error=True)
+            reason = f"{step}: {type(exc).__name__}"
+            if step == "land":
+                reason += "; landing uncertain; reconcile remote before retry"
+            try:
+                self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True)
+            except LostLease:
+                self.ledger.recover()
+                return "lease_lost"
             return "needs_fix"
 
 
@@ -159,7 +177,8 @@ def main() -> int:
         commands = {step: [sys.executable, "-m", "praxis.adapters", "--config",
                            str(args.config.resolve()), step]
                     for step in ("budget", "draft", "review", "check", "land")}
-    runner = Runner(ledger, CommandAdapters(commands, timeout), lease_seconds=lease)
+    review_key_env = config.get("native", {}).get("review", {}).get("key_env")
+    runner = Runner(ledger, CommandAdapters(commands, timeout, review_key_env), lease_seconds=lease)
     if args.dry_run:
         if args.install_schema or args.admit:
             raise ValueError("dry-run cannot install or admit")
@@ -171,6 +190,8 @@ def main() -> int:
         from praxis.ledger import Issue
         for row in json.loads(args.admit.read_text()):
             ledger.admit(Issue(**row))
+        return 0
+    if args.install_schema:
         return 0
     result = runner.once()
     paths = [Path(p) for p in config["old_engine_files"]]
