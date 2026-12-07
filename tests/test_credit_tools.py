@@ -21,7 +21,7 @@ def test_edit_and_test_loop_changes_only_declared_files(tmp_path):
                 assert messages[-1]["content"][0]["content"] == "passed"
             return replies.pop(0)
     draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-          checks=lambda: checks.append(True) or "passed", max_turns=3)
+          checks=lambda: checks.append(True) or "passed")
     assert (tmp_path / "example.py").read_text() == "after"
     assert checks == [True]
 
@@ -72,14 +72,12 @@ def test_each_turn_goes_back_to_the_router_unchanged(tmp_path):
             seen.append(json.loads(json.dumps(messages)))
             return replies.pop(0)
     assert draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-                 checks=lambda: "passed", max_turns=3) == ""
+                 checks=lambda: "passed") == ""
     assert seen[1][1] == {"role": "assistant", "content": turn}
     assert (tmp_path / "example.py").read_text() == "after"
 
 
 @pytest.mark.parametrize("replies, why", [
-    ([{"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "r", "name": "read_file",
-       "input": {"path": "example.py"}}]}] * 2, "draft tool turn limit reached (2 turns)"),
     ([{"stop_reason": "pause_turn", "content": [{"type": "text", "text": "cut"}]}], "incomplete tool turn"),
     ([{"stop_reason": "end_turn", "content": []}], "invalid tool response"),
     ([{"stop_reason": "max_tokens", "content": [{"type": "tool_use", "id": "w", "name": "write_file",
@@ -93,7 +91,7 @@ def test_a_model_output_the_rules_turn_down_is_a_reason_not_a_chain_error(tmp_pa
         def send(self, messages, **kwargs):
             return replies.pop(0)
     assert draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-                 checks=lambda: "passed", max_turns=2) == why
+                 checks=lambda: "passed") == why
 
 
 def test_an_edit_replaces_one_exact_occurrence_and_costs_only_the_change(tmp_path):
@@ -108,21 +106,3 @@ def test_an_edit_replaces_one_exact_occurrence_and_costs_only_the_change(tmp_pat
             execute("edit_file", {**edit, "old": old}, tmp_path, ["example.py"], lambda: "")
     with pytest.raises(ValueError):
         execute("edit_file", {**edit, "path": "README.md"}, tmp_path, ["example.py"], lambda: "")
-
-
-def test_the_last_turns_are_announced_before_the_limit(tmp_path):
-    # 2026-12-07: 10 of 25 Claude needs_fix spent every turn without stopping.
-    from praxis.credit_tools import draft
-    (tmp_path / "example.py").write_text("x")
-    read = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "r", "name": "read_file",
-            "input": {"path": "example.py"}}]}
-    seen = []
-    class Api:
-        def send(self, messages, **kwargs):
-            seen.append([b.get("text") for b in messages[-1]["content"] if isinstance(b, dict)
-                         and b.get("type") == "text"])
-            return read
-    draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-          checks=lambda: "", max_turns=4)
-    assert seen == [[], [], ["2 model turn(s) left: run_checks and stop."],
-                    ["1 model turn(s) left: run_checks and stop."]]

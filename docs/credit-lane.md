@@ -18,9 +18,11 @@ The native adapter requires these operator-owned settings:
 | `router_registry` | Local registry path passed only to the resolver |
 | `trace_spool` | Durable writable directory shared by adapters and runner |
 | `credit.reserve_microusd` | Nonnegative retained credit reserve |
-| `credit.max_tokens`, `credit.max_turns` | Positive bounds for each response and draft loop |
-| `credit.run_usd` | Optional hard cap on one step's calls together: each is sent with what is left as the router's `--max-usd`, so a call whose worst case could pass it is refused before it is sent |
-| `canary.credit` (top level) | The canary item's own `max_tokens`, `max_turns` and `run_usd`; each can only tighten the standing bound |
+| `credit.max_tokens` | The Messages API's required output parameter: the model's own maximum, not a spend line |
+
+There is no turn, token, per-run or per-day spend line (Brian, 2026-12-07, aec#15209 c7494272914): the
+only ceiling is the credit tranche, which the custodial proxy reserves against and refuses at, failing
+closed. A draft loop ends when the model stops, or at the step's command timeout.
 | `check_runtime_paths` | Dependency directories mounted read-only for draft checks |
 | `draft_check_commands` | Repository to trusted check argv lists |
 
@@ -65,7 +67,7 @@ code. Adding a model is a row plus its name in an order, and nothing else:
 | `visibility` | `public`, `private` or both: what the model may see, drafting or reviewing |
 | `meter` | `pace` (usage meter with a daily allowance, read from `meter_key`), `credit` (proxy admission), `spend` (dollar line per period from `meter_key`, plus `daily_usd`, this model's own daily line) |
 | `draft_argv`, `review_argv`, `prompt`, `output` | `cli`: the commands, the prompt on `stdin` or as the last `arg`, and an `events` stream or one `result` object |
-| `target`, `provider`, `max_tokens`, `max_turns` | `credit` and `chat`: the router name, the provider the route must name, and the bounds |
+| `target`, `provider`, `max_tokens` | `credit` and `chat`: the router name, the provider the route must name, and the output parameter |
 
 A row with a missing or unknown field refuses the whole table; a `spend` row without `daily_usd`
 is refused. Any missing, stale or malformed meter field stops that model, and the reason is

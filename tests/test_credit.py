@@ -71,20 +71,8 @@ def test_admission_is_the_routers_own_check_and_sends_nothing():
     assert calls[0] == (check, None)
 
 
-def test_a_run_cap_hands_the_router_what_is_left_of_it_on_each_call():
-    unpriced = {**ANSWER, "cost_usd": None}
-    api, calls, _ = client(ANSWER, unpriced, ANSWER, run_usd=0.25)
-    for _ in range(3):
-        api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
-    # The router refuses a call whose worst case passes `--max-usd`; an unpriced answer spends it all.
-    assert [args[-2:] for args, _ in calls] == [["--max-usd", "0.250000"], ["--max-usd", "0.249925"],
-                                                ["--max-usd", "0.000000"]]
-
-
 @pytest.mark.parametrize("config", [{"reserve_microusd": 0, "max_tokens": 1000},
-                                    {"reserve_microusd": 2000, "max_tokens": "1000"},
-                                    {"reserve_microusd": 2000, "max_tokens": 1000, "run_usd": 0},
-                                    {"reserve_microusd": 2000, "max_tokens": 1000, "run_usd": True}])
+                                    {"reserve_microusd": 2000, "max_tokens": "1000"}])
 def test_invalid_bounds_refuse_at_construction(config):
     with pytest.raises(ValueError):
         CreditClient(lambda args, text="": "", config, plan="p", source="s", family="f",
