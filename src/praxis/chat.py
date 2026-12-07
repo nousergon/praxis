@@ -74,8 +74,9 @@ class ChatClient:
                  max_tokens: int, timeout: int, emit: Callable[[dict[str, Any]], None],
                  left_usd: float | None = None) -> None:
         self.route = route_config(route, provider)
-        # The runner's admitted headroom for this model: the daily line less today's own spend,
-        # and the period line less every known spend and the reserve. None sends nothing.
+        # The headroom the runner held in the ledger for this step: within the daily line less today's
+        # own spend and every other live hold, and the period line less every known spend and the
+        # reserve. None sends nothing.
         self.left_usd, self.committed_usd = left_usd, 0.0
         if type(max_tokens) is not int or not 1 <= max_tokens <= 65536:
             raise ValueError("invalid chat token bound")

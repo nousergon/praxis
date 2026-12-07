@@ -1,0 +1,136 @@
+"""Concurrent worker slots on one dollar line: each step holds its headroom in the ledger first."""
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from test_runner import HEAD, MODELS, Adapters
+from test_runner_ledger import issue, ledger  # noqa: F401
+
+from praxis.run import Runner
+from praxis.telemetry import Spool
+
+
+def meter(**changes):
+    now = datetime.now(UTC)
+    return {"line_usd": 100.0, "reserve_usd": 0.0, "spent_usd": 0.0, "next_call_usd": 0.01,
+            "max_call_usd": 3.0, "max_age_seconds": 900, "observed_at": now.isoformat(),
+            "period_start": (now - timedelta(days=1)).isoformat(),
+            "period_end": (now + timedelta(days=1)).isoformat(), **changes}
+
+
+def spend(ledger, daily=1.0, **hold):  # noqa: F811
+    return ledger.spend(meter(), source="praxis-gemini", daily_usd=daily, now=datetime.now(UTC), **hold)
+
+
+def two_claims(ledger):  # noqa: F811
+    ledger.admit(issue(1))
+    ledger.admit(issue(2))
+    return ledger.claim(60), ledger.claim(60)
+
+
+def held(ledger):  # noqa: F811
+    return sorted(r["hold_usd"] for r in ledger._execute("SELECT hold_usd FROM praxis.issue_ledger"))
+
+
+def test_two_slots_holding_one_daily_line_at_once_never_hold_more_than_it(ledger):  # noqa: F811
+    claims = two_claims(ledger)
+    start = threading.Barrier(2)
+
+    def slot(claim):
+        start.wait()
+        return spend(ledger, hold=(claim.token, 0.6))["held_usd"]
+
+    with ThreadPoolExecutor(2) as pool:
+        grants = sorted(pool.map(slot, claims))
+    # Without the hold each slot saw the same 1.00 of headroom and could spend it twice.
+    assert grants == pytest.approx([0.4, 0.6])
+    assert held(ledger) == pytest.approx([0.4, 0.6])
+    third = spend(ledger)
+    assert third["allowed"] is False and third["reason"] == "daily stop reached"
+    ledger.release(claims[1].token)
+    assert spend(ledger)["allowed"] is True
+
+
+def test_a_hold_on_a_lost_claim_holds_nothing(ledger):  # noqa: F811
+    claim, _ = two_claims(ledger)
+    verdict = spend(ledger, hold=("stale-token", None))
+    assert verdict["held_usd"] == 0.0 and held(ledger) == [0.0, 0.0]
+    spend(ledger, hold=(claim.token, None))
+    assert held(ledger) == pytest.approx([0.0, 1.0])
+
+
+def test_an_expired_lease_releases_its_hold(ledger):  # noqa: F811
+    claim, _ = two_claims(ledger)
+    spend(ledger, hold=(claim.token, None))
+    ledger._execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
+    assert spend(ledger)["left_usd"] == 1.0
+
+
+class Gemini(Adapters):
+    """Reviews by the dollar-line model; both slots meet inside their reviews."""
+
+    def __init__(self, meet=None, fail=False):
+        super().__init__()
+        self.meet, self.fail, self.left = meet, fail, None
+
+    def invoke(self, step, payload):
+        if step == "budget":
+            result = super().invoke(step, payload)
+            result["models"]["gemini"] = meter()
+            return result
+        if step == "review":
+            self.left = payload["spend_left_usd"]
+            if self.meet:
+                self.meet.wait(timeout=30)
+            if self.fail:
+                raise RuntimeError("provider outage")
+            return {"head": HEAD, "verdict": "pass", "family": "google", "reason": "ok"}
+        return super().invoke(step, payload)
+
+
+def slot(ledger, adapters, **kwargs):  # noqa: F811
+    return Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"], reviewers=["gemini"],
+                  **kwargs)
+
+
+def test_two_worker_slots_reviewing_with_one_dollar_line_split_its_headroom(ledger):  # noqa: F811
+    ledger.admit(issue(1))
+    ledger.admit(issue(2))
+    meet = threading.Barrier(2)
+    adapters = [Gemini(meet), Gemini(meet)]
+    with ThreadPoolExecutor(2) as pool:
+        outcomes = list(pool.map(lambda a: slot(ledger, a).once(), adapters))
+    assert outcomes == ["landed", "landed"]
+    # The daily line is 5.00 and a review holds its 3.00 request bound: the second slot, reviewing at
+    # the same moment, gets the 2.00 that is left, not another 5.00.
+    assert sorted(a.left["gemini"] for a in adapters) == pytest.approx([2.0, 3.0])
+    assert all(set(a.left) == {"gemini"} for a in adapters)
+    assert held(ledger) == [0.0, 0.0]
+
+
+def test_a_failed_review_releases_its_hold(ledger):  # noqa: F811
+    ledger.admit(issue(1))
+    adapters = Gemini(fail=True)
+    assert slot(ledger, adapters).once() == "needs_fix"
+    assert adapters.left == {"gemini": pytest.approx(3.0)}
+    assert held(ledger) == [0.0]
+    assert "gemini: RuntimeError" in ledger.get("example/project", 1)["reason"]
+
+
+def test_a_settled_hold_is_the_steps_actual_cost(ledger, tmp_path):  # noqa: F811
+    ledger.admit(issue(1))
+    spool = Spool(tmp_path)
+
+    class Priced(Gemini):
+        def invoke(self, step, payload):
+            if step == "review":
+                spool.emit({"call_id": "c" * 32, "run_id": payload["run_id"], "source": "praxis-gemini",
+                            "family": "google", "step": "review", "model": "chat-model", "status": "success",
+                            "started_at": datetime.now(UTC).isoformat(), "cost_usd": 0.25})
+            return super().invoke(step, payload)
+
+    assert slot(ledger, Priced(), trace_spool=tmp_path).once() == "landed"
+    after = spend(ledger, 5.0)
+    assert held(ledger) == [0.0] and after["own_today_usd"] == pytest.approx(0.25)
+    assert after["left_usd"] == pytest.approx(4.75)

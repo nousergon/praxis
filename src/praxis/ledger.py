@@ -37,6 +37,8 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS receipt jsonb NOT NULL 
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS history jsonb NOT NULL DEFAULT '[]';
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS done_at timestamptz;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS chain_error boolean NOT NULL DEFAULT false;
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold_source text NOT NULL DEFAULT '';
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold_usd double precision NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
@@ -345,28 +347,43 @@ class Ledger:
                         (Json({**previous, **results}), day))
         return {"allowed": bool(results) and all(r["allowed"] for r in results.values()), "models": results}
 
-    def spend(self, meter: dict[str, Any], *, source: str, daily_usd: float,
-              now: datetime) -> dict[str, Any]:
+    def spend(self, meter: dict[str, Any], *, source: str, daily_usd: float, now: datetime,
+              hold: tuple[str, float | None] | None = None) -> dict[str, Any]:
         """A dollar-line model's admission: the operator's reading plus this engine's own recorded
-        calls of that model in the period and in the sweep day. An unpriced call counts at the bound."""
+        calls of that model in the period and in the sweep day (an unpriced call counts at the bound),
+        plus every live hold on that model. With `hold` (a claim token and the most its step may need,
+        None for all), the admitted headroom up to that is held on the live claim in the same
+        transaction, under a lock per model, so concurrent worker slots never spend one headroom twice."""
         from praxis.budget import spend_allowed
 
-        own: list[float] | None = None
         try:
-            start = datetime.fromisoformat(meter["period_start"])
-            bound = meter["next_call_usd"]
+            start, bound = datetime.fromisoformat(meter["period_start"]), meter["next_call_usd"]
             day_start, _ = self.calendar.bounds(self.calendar.day(now))
-            if start.tzinfo is not None and type(bound) in (int, float):
-                rows = [self._execute("""
-                    SELECT coalesce(sum(cost_usd_estimate),0) AS priced,
-                           count(*) FILTER (WHERE cost_usd_estimate IS NULL) AS unpriced
-                    FROM nousergon.llm_trace_v1 WHERE callsite=%s AND started_at>=%s""", (source, since))[0]
-                    for since in (start, day_start)]
-                own = [float(row["priced"]) + int(row["unpriced"]) * float(bound) for row in rows]
+            if start.tzinfo is None or type(bound) not in (int, float):
+                raise ValueError("unknown period or bound")
         except (KeyError, TypeError, ValueError):
-            own = None
-        return spend_allowed(meter, own[0] if own else None, now,
-                             own_today=own[1] if own else None, daily_usd=daily_usd)
+            return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd)
+        with self._cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (source,))
+            own = []
+            for since in (start, day_start):
+                cur.execute("""SELECT (SELECT coalesce(sum(coalesce(cost_usd_estimate,%s)),0)
+                      FROM nousergon.llm_trace_v1 WHERE callsite=%s AND started_at>=%s)
+                    + (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
+                      WHERE hold_source=%s AND lease_until>now()) AS usd""", (bound, source, since, source))
+                own.append(float(cur.fetchone()["usd"]))
+            verdict = spend_allowed(meter, own[0], now, own_today=own[1], daily_usd=daily_usd)
+            if hold is not None and verdict["allowed"] is True:
+                held = verdict["left_usd"] if hold[1] is None else min(verdict["left_usd"], hold[1])
+                cur.execute("""UPDATE praxis.issue_ledger SET hold_source=%s,hold_usd=%s
+                    WHERE claim_token=%s AND holder=%s AND lease_until>now() RETURNING issue""",
+                            (source, held, hold[0], ENGINE))
+                verdict["held_usd"] = held if cur.fetchall() else 0.0
+        return verdict
+
+    def release(self, token: str) -> None:
+        """Drop a claim's spend hold once its step's receipts are recorded, or the step failed."""
+        self._execute("UPDATE praxis.issue_ledger SET hold_usd=0 WHERE claim_token=%s", (token,))
 
     def record_selection(self, now: datetime, selection: dict[str, Any]) -> None:
         """The latest pairing decision and every refusal reason, beside the day's meters."""
