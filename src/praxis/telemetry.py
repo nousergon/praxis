@@ -1,17 +1,21 @@
 """Durable, content-free call receipts using the existing run and trace tables."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
 import sys
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from psycopg2.extras import Json
+
+from praxis.process import locked
 
 if TYPE_CHECKING:
     from praxis.ledger import Ledger
@@ -42,11 +46,21 @@ def log(run_id: str, step: str, outcome: str, source: str) -> None:
 
 
 @contextmanager
-def locked(root: Path) -> Iterator[None]:
-    root.mkdir(parents=True, exist_ok=True)
-    with (root / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+def receipt(emit: Callable[[dict[str, Any]], None], **fields: object) -> Iterator[dict[str, Any]]:
+    """One call's receipt: emitted durably before the call, then again with its outcome and duration.
+    The caller marks success and adds usage and cost to the yielded event."""
+    event = {"call_id": uuid4().hex, **fields, "started_at": datetime.now(UTC).isoformat(),
+             "status": "started"}
+    emit(event.copy())
+    started = time.monotonic()
+    try:
+        yield event
+    except BaseException as exc:
+        event.update(status="failed", error_type=type(exc).__name__)
+        raise
+    finally:
+        event["duration_ms"] = (time.monotonic() - started) * 1000
+        emit(event)
 
 
 class Spool:
@@ -54,21 +68,18 @@ class Spool:
         self.root = root
 
     def emit(self, event: dict[str, Any]) -> None:
-        with locked(self.root):
-            self._write(event)
-
-    def _write(self, event: dict[str, Any]) -> None:
         identity = event["call_id"]
         if not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{32}", identity):
             raise ValueError("invalid call identity")
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.root / (identity + ".json")
         pending = path.with_suffix(".next")
-        with pending.open("w") as stream:
-            json.dump(event, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        pending.replace(path)
+        with locked(self.root / ".lock"):
+            with pending.open("w") as stream:
+                json.dump(event, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            pending.replace(path)
         log(event["run_id"], event["step"], event["status"], event["source"])
 
 
@@ -111,7 +122,8 @@ def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
 
 def drain(ledger: Ledger, root: Path, run_id: str | None = None) -> None:
     """Delete a spool copy only after its database transaction has committed."""
-    with locked(root):
+    root.mkdir(parents=True, exist_ok=True)
+    with locked(root / ".lock"):
         for path in sorted(root.glob("*.json")):
             event = json.loads(path.read_text())
             if run_id is not None and event["run_id"] != run_id:

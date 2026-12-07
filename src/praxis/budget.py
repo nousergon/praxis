@@ -27,24 +27,17 @@ def evaluate(meter: dict[str, Any], previous: dict[str, Any], now: datetime) -> 
     result = {"allowed": False, "reason": "unknown or invalid usage",
               "start_usage": previous.get("start_usage"), "window_start": previous.get("window_start")}
     try:
-        usage = meter["usage_percent"]
-        allowance = meter["daily_allowance_points"]
-        age_limit = meter["max_age_seconds"]
-        pace_cap = meter["pace_cap_percent"]
-        pace_hours = meter["pace_hours"]
-        start = previous.get("start_usage")
-        if start is None:
-            start = usage
+        usage, allowance, age_limit, pace_cap, pace_hours = (meter[k] for k in (
+            "usage_percent", "daily_allowance_points", "max_age_seconds", "pace_cap_percent", "pace_hours"))
+        start = usage if previous.get("start_usage") is None else previous["start_usage"]
         for value in (usage, allowance, age_limit, start, pace_cap, pace_hours):
             if type(value) not in (int, float) or not math.isfinite(value):
                 return result
-        if not (0 <= usage <= 100 and 0 <= start <= 100 and 0 <= allowance <= 100 and age_limit > 0):
+        if not (0 <= usage <= 100 and 0 <= start <= 100 and 0 <= allowance <= 100 and age_limit > 0
+                and 0 <= pace_cap <= 100 and pace_hours > 0):
             return result
-        if not (0 <= pace_cap <= 100 and pace_hours > 0):
-            return result
-        observed = datetime.fromisoformat(meter["observed_at"])
-        window_start = datetime.fromisoformat(meter["window_start"])
-        window_end = datetime.fromisoformat(meter["window_end"])
+        observed, window_start, window_end = (datetime.fromisoformat(meter[k]) for k in (
+            "observed_at", "window_start", "window_end"))
         if any(t.tzinfo is None for t in (observed, window_start, window_end, now)):
             return result
         if not (0 <= (now-observed).total_seconds() <= age_limit and window_start <= now < window_end):

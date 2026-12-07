@@ -6,16 +6,13 @@ one contract whichever wire a model answers on.
 from __future__ import annotations
 
 import json
-import time
 import urllib.request
 from collections.abc import Callable
-from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal
 from typing import Any
-from urllib.parse import urlsplit
-from uuid import uuid4
 
-from praxis.credit import NoRedirect
+from praxis.credit import loopback, read
+from praxis.telemetry import receipt
 
 # Review prompts are bounded by the adapter's diff limit; anything larger is refused unsent.
 MAX_BODY_BYTES = 400_000
@@ -24,19 +21,7 @@ STOPS = {"stop": "end_turn", "tool_calls": "tool_use"}
 
 def route_config(route: dict[str, Any], provider: str) -> dict[str, Any]:
     """Accept only a direct loopback egress route for the configured provider, with registry prices."""
-    if any(route.get(k) != v for k, v in {
-        "kind": "api", "provider": provider, "route": "egress_proxy", "wire": "openai",
-    }.items()):
-        raise ValueError("router did not resolve a direct egress route for this provider")
-    address = urlsplit(route.get("api_base_url", ""))
-    if (address.scheme != "http" or address.hostname not in ("localhost", "127.0.0.1", "::1")
-            or not address.port or address.username or address.password or address.query
-            or address.fragment or address.path not in ("", "/")):
-        raise ValueError("chat route requires a loopback egress proxy")
-    for key in ("deployment_id", "upstream_host"):
-        value = route.get(key)
-        if not isinstance(value, str) or not value or any(c.isspace() for c in value):
-            raise ValueError("incomplete chat route")
+    base = loopback(route, {"provider": provider, "wire": "openai"})
     pricing = route.get("cache_pricing") or {}
     rates = {}
     for name, key in (("input", "cost_per_1m_input"), ("output", "cost_per_1m_output"),
@@ -46,7 +31,7 @@ def route_config(route: dict[str, Any], provider: str) -> dict[str, Any]:
             raise ValueError("chat route carries no complete registry price")
         rates[name] = Decimal(str(value))
     return {"model": route["deployment_id"], "rates": rates,
-            "url": route["api_base_url"].rstrip("/") + "/chat/completions",
+            "url": base + "/chat/completions",
             "headers": {"X-Upstream-Host": route["upstream_host"]}}
 
 
@@ -136,38 +121,24 @@ class ChatClient:
         bound = self.bound_usd(len(data))
         if type(self.left_usd) not in (int, float) or self.committed_usd + bound > self.left_usd:
             raise ValueError("chat request exceeds the admitted spend line")
-        event: dict[str, Any] = {"call_id": uuid4().hex, "run_id": run_id, "source": self.source,
-            "family": self.family, "step": step, "model": self.route["model"],
-            "started_at": datetime.now(UTC).isoformat(), "status": "started"}
-        self.emit(event.copy())  # Durable record before the physical request.
-        started = time.monotonic()
-        try:
-            request = urllib.request.Request(self.route["url"], method="POST", data=data, headers={
-                **self.route["headers"], "Content-Type": "application/json",
-                "x-llm-trace-id": event["call_id"]})
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-            with opener.open(request, timeout=self.timeout) as response:
-                raw = response.read(1024 * 1024 + 1)
-            if len(raw) > 1024 * 1024:
-                raise ValueError("chat response too large")
-            result = json.loads(raw)
-            usage = result.get("usage") or {}
-            cost = self.cost(usage)
-            event.update(usage={"input_tokens": usage["prompt_tokens"],
-                                "output_tokens": usage["completion_tokens"],
-                                "cache_read_input_tokens": (usage.get("prompt_tokens_details") or {})
-                                .get("cached_tokens", 0)},
-                         cost_usd=cost, response_id=result.get("id"))
-            choices = result.get("choices") or []
-            if len(choices) != 1:
-                raise ValueError("incomplete chat response")
-            reply = answer(choices[0])
-            event["status"] = "success"
-            return {**reply, "usage": event["usage"], "model": self.route["model"], "cost_usd": cost}
-        except BaseException as exc:
-            event.update(status="failed", error_type=type(exc).__name__)
-            raise
-        finally:
-            self.committed_usd += event.get("cost_usd", bound)  # Unpriced: the call cost its bound.
-            event["duration_ms"] = (time.monotonic() - started) * 1000
-            self.emit(event)
+        with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
+                     model=self.route["model"]) as event:  # Durable record before the physical request.
+            try:
+                result = read(urllib.request.Request(self.route["url"], method="POST", data=data, headers={
+                    **self.route["headers"], "Content-Type": "application/json",
+                    "x-llm-trace-id": event["call_id"]}), self.timeout)
+                usage = result.get("usage") or {}
+                cost = self.cost(usage)
+                event.update(usage={"input_tokens": usage["prompt_tokens"],
+                                    "output_tokens": usage["completion_tokens"],
+                                    "cache_read_input_tokens": (usage.get("prompt_tokens_details") or {})
+                                    .get("cached_tokens", 0)},
+                             cost_usd=cost, response_id=result.get("id"))
+                choices = result.get("choices") or []
+                if len(choices) != 1:
+                    raise ValueError("incomplete chat response")
+                reply = answer(choices[0])
+                event["status"] = "success"
+                return {**reply, "usage": event["usage"], "model": self.route["model"], "cost_usd": cost}
+            finally:
+                self.committed_usd += event.get("cost_usd", bound)  # Unpriced: the call cost its bound.

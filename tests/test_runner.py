@@ -133,7 +133,7 @@ def test_a_landing_receipt_without_pushed_false_stays_uncertain(ledger):  # noqa
 def test_dry_run_is_read_only_and_calls_no_adapter(ledger):  # noqa: F811
     ledger.admit(issue())
     adapters = Adapters()
-    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).dry_run(3)[0]["issue"] == 1
+    assert ledger.preview(3)[0]["issue"] == 1
     assert ledger.get("example/project", 1)["stage"] == "ready"
     assert adapters.effects == []
 

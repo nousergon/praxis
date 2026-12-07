@@ -1,26 +1,13 @@
 # Size ceilings enforced by scripts/check_size.py. Lines are non-blank, non-comment
 # (praxis.run.source_lines); function lines run from `def` to its last line.
 # Raising any ceiling, or adding an exception, needs a new `reason` in the same change.
-reason = """package 2010 -> 2030: the canary run (praxis-run --canary MODEL --item REPO#N): a family's
-first switch-on is a passing probe --send plus one named item end to end, with the model in its one
-role and no order changed (the standing rule after the DeepInfra $18 incident, aec#15209)"""
+reason = """package 2030 -> 2003: deleted back to 1945 lines (one call-receipt helper, one loopback route
+and bounded read for both API clients, one flock, one cursor; run.py main and Runner.once split to fit the
+function limits, so their exceptions are gone); the ceiling is that count plus about 3%"""
 
-package_lines = 2030
+package_lines = 2003
 file_lines = 400
 function_lines = 55
 complexity = 12  # ruff C901
 branches = 10    # ruff PLR0912
 statements = 42  # ruff PLR0915
-
-# Over the general limits today. Deletion targets: these may shrink, never grow.
-[exceptions."run.py:main"]
-function_lines = 66
-complexity = 13
-branches = 12
-statements = 51
-
-[exceptions."run.py:Runner.once"]
-function_lines = 123
-complexity = 16
-branches = 18
-statements = 88

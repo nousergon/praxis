@@ -9,11 +9,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 from praxis.ledger import SHA, Claim, Issue, Ledger, LostLease
+from praxis.models import argv
 from praxis.process import CommandFailed, child_environment, failure_summary
 
 
@@ -39,11 +41,7 @@ class CommandAdapters:
     """
     def __init__(self, commands: dict[str, list[str]], timeout_seconds: int) -> None:
         required = {"budget", "draft", "review", "check", "land"}
-        if not required <= set(commands) <= required | {"probe"} or any(
-            not isinstance(argv, list) or not argv
-            or any(not isinstance(arg, str) or not arg for arg in argv)
-            for argv in commands.values()
-        ):
+        if not required <= set(commands) <= required | {"probe"} or not all(map(argv, commands.values())):
             raise ValueError("five step argv command lists, and optionally probe, are required")
         if not 1 <= timeout_seconds <= 3600:
             raise ValueError("invalid command timeout")
@@ -58,18 +56,10 @@ class CommandAdapters:
                                   env=child_environment()) as proc:
                 try:
                     proc.communicate(json.dumps(payload).encode(), timeout=self.timeout_seconds)
-                except BaseException:
-                    try:
+                finally:
+                    # Kill the group on a timeout, and reap any descendant left after a clean exit.
+                    with suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    proc.wait()
-                    raise
-                # Reap any descendant left behind even when the command exits successfully.
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
                 if proc.returncode:
                     errors.seek(max(0, errors.tell() - 65536))
                     summary = failure_summary(errors.read(65536).decode("utf-8", errors="replace"))
@@ -110,15 +100,16 @@ def drafted(draft: dict[str, Any], family: str) -> tuple[str, str]:
 
 
 def select(drafters: list[str], reviewers: list[str], refusals: dict[str, str | None],
-           models: dict[str, dict[str, Any]]) -> list[tuple[str, list[str]]]:
-    """Each allowed drafter, in order, with its allowed opposite-family reviewers, in order."""
+           models: dict[str, dict[str, Any]], waived: bool = False) -> list[tuple[str, list[str]]]:
+    """Each allowed drafter, in order, with its allowed opposite-family reviewers, in order.
+    Under a review waiver a drafter needs no reviewer."""
     pairs = []
     for drafter in drafters:
         if refusals.get(drafter, "not evaluated") is not None or not models[drafter]["draft"]:
             continue
         allowed = [r for r in reviewers if models[r]["family"] != models[drafter]["family"]
                    and refusals.get(r, "not evaluated") is None]
-        if allowed:
+        if allowed or waived:
             pairs.append((drafter, allowed))
     return pairs
 
@@ -132,10 +123,8 @@ class Runner:
         self.drafters = validate_order(drafters or list(models)[:1], "drafting", models)
         self.reviewers = validate_order(reviewers or list(models), "review", models)
         self.review_waiver = review_waiver or {}
-        self.ledger = ledger
-        self.adapters = adapters
+        self.ledger, self.adapters, self.trace_spool = ledger, adapters, trace_spool
         self.lease_seconds = lease_seconds
-        self.trace_spool = trace_spool
         self.lane = self.drafters[0]
         #: Each dollar-line model's admitted headroom from the latest refusals; sent with every step.
         self.spend_left: dict[str, float] = {}
@@ -156,17 +145,11 @@ class Runner:
             pass
         return None
 
-    def visible(self, name: str) -> tuple[str, ...]:
-        """What a model may see, drafting or reviewing: a public-only model never sees a private item."""
-        return tuple(self.models[name]["visibility"])
-
     def refusals(self, budget: dict[str, Any], now: datetime,
                  names: list[str]) -> dict[str, str | None]:
         """Why each listed model may not run now, or None. Unknown is always a refusal."""
-        models = budget.get("models")
-        models = models if isinstance(models, dict) else {}
-        unavailable = budget.get("unavailable")
-        unavailable = unavailable if isinstance(unavailable, dict) else {}
+        models, unavailable = (budget.get(k) if isinstance(budget.get(k), dict) else {}
+                               for k in ("models", "unavailable"))
         result: dict[str, str | None] = {}
         for name in names:
             spec = self.models[name]
@@ -207,23 +190,26 @@ class Runner:
         failures: list[str] = []
         for reviewer in reviewers:
             self.review_family = self.models[reviewer]["family"]
-            self.ledger.record_run(claim, lane=self.lane, step="review", reviewer=reviewer)
-            self.ledger.assert_owned(claim)
             started = time.monotonic()
             try:
-                review = self.invoke("review", {**payload, "reviewer": reviewer})
-            except CommandFailed as exc:
-                failures.append(f"{reviewer}: {exc}")
-                continue
+                review = self.call(claim, "review", {**payload, "reviewer": reviewer}, reviewer)
+            except LostLease:
+                raise
             except (RuntimeError, ValueError, OSError) as exc:
-                if isinstance(exc, LostLease):
-                    raise
-                failures.append(f"{reviewer}: {type(exc).__name__}")
-                continue
-            review.update(seconds=time.monotonic() - started, reviewer=reviewer,
-                          failed_reviewers=failures)
-            return review
+                failures.append(f"{reviewer}: " + (str(exc) if isinstance(exc, CommandFailed)
+                                                   else type(exc).__name__))
+            else:
+                review.update(seconds=time.monotonic() - started, reviewer=reviewer,
+                              failed_reviewers=failures)
+                return review
         raise ReviewUnavailable("; ".join(failures) or "no allowed reviewer for this item")
+
+    def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
+        """One step of a held claim: its run row, the lease check, then the adapter."""
+        self.step = step
+        self.ledger.record_run(claim, lane=self.lane, step=step, reviewer=reviewer)
+        self.ledger.assert_owned(claim)
+        return self.invoke(step, payload)
 
     def refused(self, claim: Claim, step: str, result: dict[str, Any]) -> str:
         """A step that refused before pushing anything is a certain needs_fix, not a chain error:
@@ -232,15 +218,16 @@ class Runner:
         done = {"draft": "drafted", "land": "landed"}[step]
         if result.get("pushed") is not False or result.get(done) is not False or not isinstance(why, str):
             return ""
-        reason = f"{step} refused before push: {why}"
-        self.ledger.advance(claim, "needs_fix", reason=reason, evidence=result)
+        return self.fail(claim, result, reason=f"{step} refused before push: {why}")
+
+    def fail(self, claim: Claim, evidence: dict[str, Any], *, reason: str) -> str:
+        """A certain needs_fix with its reason and evidence; returns the reason."""
+        self.ledger.advance(claim, "needs_fix", reason=reason, evidence=evidence)
         return reason
 
-    def dry_run(self, limit: int = 3) -> list[dict[str, Any]]:
-        """Inspect ready issues only; no claims, schema changes or external effects."""
-        return self.ledger.preview(limit)
-
-    def once(self) -> str:
+    def pick(self) -> tuple[Claim, list[str], str | None] | str:
+        """Claim the first ready item for the first allowed drafter with an allowed reviewer, and
+        record that pairing with every refusal; or the idle or budget_stop outcome."""
         if self.trace_spool is not None:
             from praxis.telemetry import drain
             drain(self.ledger, self.trace_spool)
@@ -255,12 +242,10 @@ class Runner:
                                      "review_waived_until": waiver,
                                      "no_draft_adapter": [d for d in self.drafters
                                                           if not self.models[d]["draft"]]}
-        claim = None
-        pairs = ([(d, []) for d in self.drafters if self.models[d]["draft"] and refusals.get(d) is None]
-                 if waiver else select(self.drafters, self.reviewers, refusals, self.models))
+        pairs = select(self.drafters, [] if waiver else self.reviewers, refusals, self.models, bool(waiver))
+        seen = {name: self.models[name]["visibility"] for name in self.models}
         for drafter, reviewers in pairs:
-            visibilities = tuple(v for v in self.visible(drafter) if waiver or any(
-                v in self.visible(r) for r in reviewers))
+            visibilities = tuple(v for v in seen[drafter] if waiver or any(v in seen[r] for r in reviewers))
             claim = self.ledger.claim(self.lease_seconds, complexities=tuple(self.models[drafter]["draft"]),
                                       lane=drafter, visibilities=visibilities,
                                       item=self.item) if visibilities else None
@@ -270,91 +255,83 @@ class Runner:
             selection["result"] = "idle" if pairs else "wait: no allowed drafter with an allowed reviewer"
             self.ledger.record_selection(now, selection)
             return "idle" if pairs else "budget_stop"
-        visibility = claim.specification.get("visibility")
-        reviewers = [r for r in reviewers if visibility in self.visible(r)]
+        reviewers = [r for r in reviewers if claim.specification.get("visibility") in seen[r]]
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers,
                          item=f"{claim.repo}#{claim.issue}")
         self.ledger.record_selection(now, selection)
+        return claim, reviewers, waiver
+
+    def carry(self, claim: Claim, reviewers: list[str], waiver: str | None) -> tuple[str, str]:
+        """Draft, review, check and land one claimed item: (outcome, reason)."""
         payload: dict[str, Any] = {"repo": claim.specification.get("target_repo") or claim.repo,
                                    "tracker_repo": claim.repo, "tracker_issue": claim.issue,
                                    "issue": claim.issue, "claim": claim.token,
                                    "specification": claim.specification, "lane": self.lane,
                                    "run_id": claim.token, "draft_family": self.draft_family}
-        step = "draft"
-        outcome, reason = "needs_fix", ""
+        started = time.monotonic()
+        draft = self.call(claim, "draft", payload)
+        draft["seconds"] = time.monotonic() - started
+        if reason := self.refused(claim, "draft", draft):
+            return "needs_fix", reason
+        head, branch = drafted(draft, self.draft_family)
+        payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
+        self.ledger.advance(claim, "drafted", head=head, evidence=draft)
+        if waiver:
+            # Operator waiver: land on checks alone; the authority check still holds red lines.
+            self.step, self.review_family = "review", ""
+            self.ledger.record_run(claim, lane=self.lane, step="review", reviewer="waived")
+            review = {"head": head, "review": "waived", "waived_until": waiver, "family": "",
+                      "verdict": "pass"}
+        else:
+            review = self.review(claim, payload, reviewers)
+        if (review.get("head") != head or review.get("family") != self.review_family
+                or (not waiver and review.get("family") == self.draft_family)
+                or review.get("verdict") != "pass"):
+            return "needs_fix", self.fail(claim, review, reason="review did not pass at the exact head")
+        self.ledger.advance(claim, "reviewed", head=head, evidence=review)
+        check = self.call(claim, "check", payload)
+        if check.get("head") != head or check.get("passed") is not True:
+            detail = check.get("detail")
+            return "needs_fix", self.fail(claim, check, reason="checks did not pass at the exact head"
+                                          + (": " + detail if isinstance(detail, str) and detail else ""))
+        receipt = self.call(claim, "land", payload)
+        if reason := self.refused(claim, "land", receipt):
+            return "needs_fix", reason
+        commit = receipt.get("commit", "")
+        if (receipt.get("head") != head or receipt.get("landed") is not True
+                or not receipt.get("target") or receipt.get("target") != payload["target"]
+                or not isinstance(commit, str) or not SHA.fullmatch(commit)):
+            raise ValueError("landing receipt is missing or inconsistent")
+        self.ledger.advance(claim, "landed", head=head, receipt=receipt,
+                            evidence={"check": check, "receipt": receipt})
+        return "landed", ""
+
+    def once(self) -> str:
+        picked = self.pick()
+        if isinstance(picked, str):
+            return picked
+        claim = picked[0]
+        self.step, outcome, reason = "draft", "needs_fix", ""
         try:
-            self.ledger.record_run(claim, lane=self.lane, step=step)
-            self.ledger.assert_owned(claim)
-            started = time.monotonic()
-            draft = self.invoke(step, payload)
-            draft["seconds"] = time.monotonic() - started
-            if reason := self.refused(claim, step, draft):
-                return "needs_fix"
-            head, branch = drafted(draft, self.draft_family)
-            payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
-            self.ledger.advance(claim, "drafted", head=head, evidence=draft)
-            step = "review"
-            if waiver:
-                # Operator waiver: land on checks alone; the authority check still holds red lines.
-                self.ledger.record_run(claim, lane=self.lane, step=step, reviewer="waived")
-                review = {"head": head, "review": "waived", "waived_until": waiver,
-                          "family": "", "verdict": "pass"}
-                self.review_family = ""
-            else:
-                review = self.review(claim, payload, reviewers)
-            if (review.get("head") != head or review.get("family") != self.review_family
-                    or (not waiver and review.get("family") == self.draft_family)
-                    or review.get("verdict") != "pass"):
-                reason = "review did not pass at the exact head"
-                self.ledger.advance(claim, "needs_fix", reason=reason,
-                                    evidence=review)
-                return "needs_fix"
-            self.ledger.advance(claim, "reviewed", head=head, evidence=review)
-            step = "check"
-            self.ledger.record_run(claim, lane=self.lane, step=step)
-            self.ledger.assert_owned(claim)
-            check = self.invoke(step, payload)
-            if check.get("head") != head or check.get("passed") is not True:
-                reason = "checks did not pass at the exact head"
-                if isinstance(check.get("detail"), str) and check["detail"]:
-                    reason += ": " + check["detail"]
-                self.ledger.advance(claim, "needs_fix", reason=reason, evidence=check)
-                return "needs_fix"
-            step = "land"
-            self.ledger.record_run(claim, lane=self.lane, step=step)
-            self.ledger.assert_owned(claim)
-            receipt = self.invoke(step, payload)
-            if reason := self.refused(claim, step, receipt):
-                return "needs_fix"
-            commit = receipt.get("commit", "")
-            if (receipt.get("head") != head or receipt.get("landed") is not True
-                    or not receipt.get("target") or receipt.get("target") != payload["target"]
-                    or not isinstance(commit, str) or not SHA.fullmatch(commit)):
-                raise ValueError("landing receipt is missing or inconsistent")
-            self.ledger.advance(claim, "landed", head=head, receipt=receipt,
-                                evidence={"check": check, "receipt": receipt})
-            outcome = "landed"
-            return "landed"
+            outcome, reason = self.carry(*picked)
         except LostLease:
             # Never write through a superseded token or claim that an uncertain merge failed.
             self.ledger.recover()
             outcome, reason = "lease_lost", "claim lost; inspect external effects"
-            return "lease_lost"
         except Exception as exc:
-            reason = (f"{step}: {exc}" if isinstance(exc, (CommandFailed, ReviewUnavailable))
-                      else f"{step}: {type(exc).__name__}")
-            if step == "land":
+            reason = (f"{self.step}: {exc}" if isinstance(exc, (CommandFailed, ReviewUnavailable))
+                      else f"{self.step}: {type(exc).__name__}")
+            if self.step == "land":
                 reason += "; landing uncertain; reconcile remote before retry"
             try:
                 self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True)
             except LostLease:
                 self.ledger.recover()
                 outcome = "lease_lost"
-                return "lease_lost"
-            return "needs_fix"
         finally:
             self.ledger.record_run(claim, lane=self.lane, step=outcome, reason=reason, terminal=True)
+        return outcome
 
 
 def roles(config: dict[str, Any], models: dict[str, dict[str, Any]], args: argparse.Namespace,
@@ -362,11 +339,35 @@ def roles(config: dict[str, Any], models: dict[str, dict[str, Any]], args: argpa
     """The drafting and review orders. A canary model takes its one role (drafter if its row
     drafts, else reviewer) on its one item, and no order is changed for anything else."""
     reviewers = validate_order(config.get("review"), "review", models)
+    if args.lane and args.lane not in drafters:
+        raise ValueError("drafting lane is not enabled")
     if not args.canary:
         return ([args.lane] if args.lane else drafters), reviewers
     if args.canary not in models or not args.item or args.lane:
         raise ValueError("a canary needs a model row and --item, and no --lane")
     return ([args.canary], reviewers) if models[args.canary]["draft"] else (drafters, [args.canary])
+
+
+def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
+    """The configured runner. Its orders are fallback lists: the first allowed drafter with an
+    allowed opposite-family reviewer runs."""
+    from praxis.models import table
+    from praxis.sweep_day import SweepCalendar
+    timeout, lease = int(config["command_timeout_seconds"]), int(config["lease_seconds"])
+    # All four effectful commands must finish before this fixed lease expires.
+    if lease < 4 * timeout + 60:
+        raise ValueError("lease must cover all four command timeouts plus 60 seconds")
+    commands = config.get("commands")
+    if "native" in config:
+        module = [sys.executable, "-m", "praxis.adapters", "--config", str(args.config.resolve())]
+        commands = {step: [*module, step] for step in ("budget", "draft", "review", "check", "land", "probe")}
+    models = table(config.get("models"))
+    drafters, reviewers = roles(config, models, args, draft_order(config, datetime.now(UTC), models))
+    spool = config.get("native", {}).get("trace_spool")
+    return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
+                  CommandAdapters(commands, timeout), lease_seconds=lease, models=models,
+                  trace_spool=Path(spool) if spool else None, drafters=drafters, reviewers=reviewers,
+                  item=args.item, review_waiver=None if args.canary else config.get("review_waiver"))
 
 
 def main() -> int:
@@ -383,51 +384,32 @@ def main() -> int:
     parser.add_argument("--item", metavar="OWNER/REPO#N")
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
-    from praxis.models import canary, probe, table
-    from praxis.sweep_day import SweepCalendar
-    ledger = Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"]))
-    timeout, lease = int(config["command_timeout_seconds"]), int(config["lease_seconds"])
-    # All four effectful commands must finish before this fixed lease expires.
-    if lease < 4 * timeout + 60:
-        raise ValueError("lease must cover all four command timeouts plus 60 seconds")
-    commands = config.get("commands")
-    if "native" in config:
-        commands = {step: [sys.executable, "-m", "praxis.adapters", "--config",
-                           str(args.config.resolve()), step]
-                    for step in ("budget", "draft", "review", "check", "land", "probe")}
-    spool = Path(config["native"]["trace_spool"]) if config.get("native", {}).get("trace_spool") else None
-    models = table(config.get("models"))
-    # Ordered fallback lists: the first allowed drafter with an allowed opposite-family reviewer runs.
-    drafters = draft_order(config, datetime.now(UTC), models)
-    if args.lane and args.lane not in drafters:
-        raise ValueError("drafting lane is not enabled")
-    drafters, reviewers = roles(config, models, args, drafters)
-    runner = Runner(ledger, CommandAdapters(commands, timeout), lease_seconds=lease, models=models,
-                    trace_spool=spool, drafters=drafters, reviewers=reviewers, item=args.item,
-                    review_waiver=None if args.canary else config.get("review_waiver"))
+    run = runner(config, args)
+    ledger = run.ledger
+    if (args.probe or args.dry_run or args.canary) and (args.install_schema or args.admit):
+        raise ValueError("dry-run and probe cannot install or admit")
     if args.probe or args.dry_run or args.canary:
-        if args.install_schema or args.admit:
-            raise ValueError("dry-run and probe cannot install or admit")
-        report = (canary(runner, args.canary) if args.canary else probe(runner, args.probe, args.send)
-                  if args.probe else runner.dry_run(args.limit))
+        from praxis.models import canary, probe
+        report = (canary(run, args.canary) if args.canary else probe(run, args.probe, args.send)
+                  if args.probe else ledger.preview(args.limit))
         print(json.dumps(report))
         return int(isinstance(report, dict) and not report["ok"])
+    if args.install_schema:
+        ledger.install()
+    for row in json.loads(args.admit.read_text()) if args.admit else []:
+        ledger.admit(Issue(**row))
     if args.install_schema or args.admit:
-        if args.install_schema:
-            ledger.install()
-        for row in json.loads(args.admit.read_text()) if args.admit else []:
-            ledger.admit(Issue(**row))
         return 0
-    if "native" in config and spool is None:
+    if "native" in config and run.trace_spool is None:
         raise ValueError("native execution requires a durable trace_spool")
-    outcome = runner.once()
+    outcome = run.once()
     paths = [Path(p) for p in config["old_engine_files"]]
     if any(not p.parent.is_dir() for p in paths):
         raise ValueError("old-engine source directory unavailable")
     metrics = ledger.publish_daily(ledger.calendar.day(datetime.now(UTC)),
                                    old_engine_lines=source_lines(paths),
                                    package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))))
-    print(json.dumps({"result": outcome, "results": {runner.lane: outcome}, "metrics": metrics}))
+    print(json.dumps({"result": outcome, "results": {run.lane: outcome}, "metrics": metrics}))
     return int(outcome in ("needs_fix", "lease_lost"))
 
 
