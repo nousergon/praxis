@@ -45,11 +45,27 @@ def failure_tail(text: str) -> str:
     return tail if len(tail) <= TAIL_CHARS else "..." + tail[-(TAIL_CHARS - 3):]
 
 
+class Refusal(ValueError):
+    """A refusal raised by Praxis's own code with a fixed operator-written message.
+
+    Its message carries no provider, prompt or issue text, so a child adapter's failure
+    summary may forward it: a needs_fix then names the rule that refused, not just a class.
+    """
+
+
+#: The longest refusal message a failure summary forwards.
+REFUSAL_CHARS = 200
+
+
 def failure_summary(text: str) -> str:
     """Classify child stderr without forwarding provider text, prompts or traceback source."""
     lines = text.rstrip().splitlines()
     name, _, detail = (lines[-1] if lines else "").partition(":")
     kind = name.rsplit(".", 1)[-1]
+    if kind == "Refusal" and name in ("Refusal", "praxis.process.Refusal"):
+        # Praxis's own fixed message; still masked and bounded like any child text.
+        message = failure_tail(detail.strip())[:REFUSAL_CHARS]
+        return f"Refusal: {message}" if message else kind
     if kind not in {"JSONDecodeError", "HTTPError", "URLError", "ValueError", "TypeError",
                     "KeyError", "RuntimeError", "CommandFailed", "TimeoutError",
                     "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError"}:
@@ -74,6 +90,8 @@ class CommandFailed(RuntimeError):
 
     def __init__(self, program: str, returncode: int, detail: str) -> None:
         self.program, self.returncode, self.detail = program, returncode, detail
+        #: The child's stdout tail, for a caller that reads a verdict there; never in the message.
+        self.output = ""
         super().__init__(f"adapter command failed: {program} exited {returncode}"
                          + (f": {detail}" if detail else ""))
 
