@@ -16,13 +16,11 @@ ALLOWED = {("adapters.py", "claude-api"): LANE_DISPATCH, ("adapters.py", "gemini
 #: Reason codes with no test naming them yet. This list may only shrink.
 UNTESTED = {
     "claim worktree already exists; inspect it before retry",
-    "credit lane accepts only low and mid complexity", "draft changed ", "draft checks not configured",
-    "draft produced no commit",
-    "draft tool turn limit reached (", "incomplete tool turn", "invalid claim token", "invalid tool response",
-    "invalid tool turn limit", "meter window changed; reconcile daily start", "missing exact head",
-    "review did not pass at the exact head", "unknown or invalid spend meter", "unknown or invalid usage",
-    "unregistered worktree metadata", "worktree changed after drafting", "worktree metadata changed",
-    "ReviewUnavailable",
+    "credit lane accepts only low and mid complexity", "draft checks not configured",
+    "invalid claim token", "invalid tool turn limit", "meter window changed; reconcile daily start",
+    "missing exact head", "review did not pass at the exact head", "unknown or invalid spend meter",
+    "unknown or invalid usage", "unregistered worktree metadata", "worktree changed after drafting",
+    "worktree metadata changed", "ReviewUnavailable",
 }
 
 

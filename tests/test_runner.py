@@ -3,7 +3,7 @@ import dataclasses
 from datetime import UTC
 
 import pytest
-from test_runner_ledger import issue, ledger  # noqa: F401
+from test_runner_ledger import issue, later, ledger  # noqa: F401
 
 from praxis.run import Runner
 
@@ -100,7 +100,7 @@ def test_a_refusal_before_push_is_a_requeueable_needs_fix(ledger):  # noqa: F811
     row = ledger.get("example/project", 1)
     assert row["reason"] == "land refused before push: stage moved since review; new review required"
     assert row["chain_error"] is False and "uncertain" not in row["reason"]
-    assert ledger.requeue([("example/project", 1)], reason="retry") == 1
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 1
 
 
 def test_a_landing_receipt_without_pushed_false_stays_uncertain(ledger):  # noqa: F811
@@ -115,7 +115,7 @@ def test_a_landing_receipt_without_pushed_false_stays_uncertain(ledger):  # noqa
     assert Runner(ledger, Odd(), lease_seconds=60).once() == "needs_fix"
     row = ledger.get("example/project", 1)
     assert "landing uncertain" in row["reason"]
-    assert ledger.requeue([("example/project", 1)], reason="retry") == 0
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
 
 
 def test_dry_run_is_read_only_and_calls_no_adapter(ledger):  # noqa: F811
@@ -366,3 +366,32 @@ def test_only_a_completed_utc_day_can_be_clean(ledger):  # noqa: F811
     assert report["landed"] == 1
     assert report["complete_day"] is True
     assert report["clean"] is True
+
+
+def test_a_draft_refused_before_push_is_needs_fix_with_its_reason_not_a_chain_error(ledger):  # noqa: F811
+    ledger.admit(issue())
+
+    class Outside(Adapters):
+        def invoke(self, step, payload):
+            if step == "draft":
+                self.effects.append(step)
+                return {"drafted": False, "pushed": False, "family": "openai",
+                        "reason": "draft changed 1 file(s) outside the issue files"}
+            return super().invoke(step, payload)
+
+    adapters = Outside()
+    assert Runner(ledger, adapters, lease_seconds=60).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == "draft refused before push: draft changed 1 file(s) outside the issue files"
+    assert row["chain_error"] is False and "check" not in adapters.effects
+
+
+def test_a_draft_without_pushed_false_is_still_a_chain_error(ledger):  # noqa: F811
+    ledger.admit(issue())
+
+    class Odd(Adapters):
+        def invoke(self, step, payload):
+            return {"drafted": False, "reason": "?"} if step == "draft" else super().invoke(step, payload)
+
+    assert Runner(ledger, Odd(), lease_seconds=60).once() == "needs_fix"
+    assert ledger.get("example/project", 1)["chain_error"] is True

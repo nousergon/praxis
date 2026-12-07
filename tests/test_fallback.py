@@ -190,3 +190,25 @@ def test_gemini_route_must_be_direct_loopback_egress_with_prices():
 
 def test_head_constant_is_shared():
     assert len(HEAD) == 40
+
+
+def test_a_dated_draft_order_runs_until_its_until_then_the_standing_list():
+    from datetime import UTC, datetime
+
+    from praxis.run import draft_order
+    config = {"draft": ["codex", "claude-api", "gemini"],
+              "draft_until": {"order": ["claude-api"], "until": "2026-12-08T15:00:00+00:00"}}
+    assert draft_order(config, datetime(2026, 12, 8, 14, 59, tzinfo=UTC)) == ["claude-api"]
+    assert draft_order(config, datetime(2026, 12, 8, 15, 0, tzinfo=UTC)) == ["codex", "claude-api", "gemini"]
+    assert draft_order({"draft": ["codex"]}, datetime.now(UTC)) == ["codex"]
+
+
+@pytest.mark.parametrize("override", [{"order": ["claude-api"], "until": "2026-12-08T15:00:00"},
+                                      {"order": ["unknown"], "until": "2026-12-08T15:00:00+00:00"},
+                                      {"order": ["claude-api"]}])
+def test_a_malformed_dated_draft_order_is_a_configuration_error(override):
+    from datetime import UTC, datetime
+
+    from praxis.run import draft_order
+    with pytest.raises((ValueError, KeyError)):
+        draft_order({"draft": ["codex"], "draft_until": override}, datetime(2026, 12, 8, tzinfo=UTC))

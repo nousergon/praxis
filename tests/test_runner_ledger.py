@@ -2,6 +2,7 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import psycopg2
 import pytest
@@ -114,17 +115,31 @@ def test_complexity_filter_preserves_high_issue_for_other_lane(ledger):
     assert ledger.claim(60).issue == 1
 
 
+def later():
+    from datetime import timedelta
+    return datetime.now(UTC) + timedelta(seconds=5)
+
+
+def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(ledger):
+    # 2026-12-07: a same-day requeue left 14 of 34 claims in ready, counted unresolved.
+    ledger.admit(issue())
+    ledger.advance(ledger.claim(60), "needs_fix", reason="draft: ValueError")
+    assert ledger.requeue([("example/project", 1)], reason="retry") == 0
+    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 1
+
+
 def test_first_failure_requeues_once_and_second_stays(ledger):
     ledger.admit(issue())
     keys = [("example/project", 1)]
     claim = ledger.claim(60)
     ledger.advance(claim, "needs_fix", reason="draft: ValueError")
-    assert ledger.requeue(keys, reason="requeued after one failure") == 1
+    assert ledger.requeue(keys, reason="requeued after one failure", before=later()) == 1
     row = ledger.get("example/project", 1)
     assert row["stage"] == "ready" and row["history"][-1]["reason"] == "requeued after one failure"
     claim = ledger.claim(60)
     ledger.advance(claim, "needs_fix", reason="draft: ValueError")
-    assert ledger.requeue(keys, reason="again") == 0
+    assert ledger.requeue(keys, reason="again", before=later()) == 0
     assert ledger.get("example/project", 1)["stage"] == "needs_fix"
 
 
@@ -134,7 +149,7 @@ def test_uncertain_landing_and_expired_lease_are_never_requeued(ledger):
         ledger.admit(issue(number))
         claim = ledger.claim(60)
         ledger.advance(claim, "needs_fix", reason=why)
-    assert ledger.requeue([("example/project", 1), ("example/project", 2)], reason="x") == 0
+    assert ledger.requeue([("example/project", 1), ("example/project", 2)], reason="x", before=later()) == 0
     assert ledger.requeue([], reason="x") == 0
 
 
