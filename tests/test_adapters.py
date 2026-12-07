@@ -520,9 +520,9 @@ def test_check_carries_the_report_only_measures_and_a_broken_measure_is_never_a_
     p = payload()
     p.update(adapter.invoke("draft", p))
     assert adapter.invoke("check", p)["measures"] == {}
-    script = "import json, sys; print(json.dumps({'lint': 2, 'base': sys.argv[1]}))"
-    adapter.config["measure_command"] = [sys.executable, "-c", script, "{base}"]
-    assert adapter.invoke("check", p)["measures"] == {"lint": 2, "base": p["base"]}
+    script = "import json, sys; print(json.dumps({'lint': 2, 'base': sys.argv[1], 'repo': sys.argv[2]}))"
+    adapter.config["measure_command"] = [sys.executable, "-c", script, "{base}", "{repo}"]
+    assert adapter.invoke("check", p)["measures"] == {"lint": 2, "base": p["base"], "repo": p["repo"]}
     adapter.config["measure_command"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
     result = adapter.invoke("check", p)
     assert result["passed"] is True and result["measures"] == {"error": "CommandFailed"}

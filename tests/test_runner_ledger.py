@@ -211,3 +211,11 @@ def test_intake_defaults_are_recorded_with_the_specification_and_must_be_text(le
     assert spec["defaults"] == ["complexity defaulted to mid", "repo derived from Files"]
     with pytest.raises(ValueError, match="defaults must be a list of strings"):
         issue(2, defaults=[3]).validate()
+
+
+def test_each_history_entry_names_its_run_so_check_evidence_joins_the_run_row(ledger):
+    ledger.admit(issue())
+    claim = ledger.claim(60)
+    ledger.advance(claim, "needs_fix", reason="checks did not pass", evidence={"measures": {"lint": 1}})
+    entry = ledger.get("example/project", 1)["history"][-1]
+    assert entry["run"] == claim.token and entry["evidence"]["measures"] == {"lint": 1}

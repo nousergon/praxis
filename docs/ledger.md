@@ -38,10 +38,11 @@ measures what those caps bounded, from the claim's call receipts in `nousergon.l
 provider reports them separately). `family` is the drafter's family. Each receipt records its
 `step`, and a CLI session its `turns` and `max_turn_output_tokens`.
 
-The optional native `measure_command` (an argv list; `{base}` is replaced) runs at the check step
+The optional native `measure_command` (an argv list; `{base}` and `{repo}` are replaced) runs at the check step
 on the exact head and its JSON answer rides in the check evidence as `measures`. It is
 report-only: a failed measure is recorded as `{"error": ...}` and never changes the verdict.
-A policy refusal's `reason` is carried into the needs_fix reason.
+A policy refusal's `reason` is carried into the needs_fix reason. Each history entry a transition
+appends names its claim as `run`, the run row's `run_id`, so evidence joins to its run.
 
 The existing nightly table `praxis.sweep_day` receives `runner_metrics` and `budget_metrics` JSONB columns.
 No additional metrics table is needed: this is an aggregate of the issue ledger, and the nightly

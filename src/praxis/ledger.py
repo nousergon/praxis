@@ -273,7 +273,7 @@ class Ledger:
               lease_until=CASE WHEN %s THEN NULL ELSE lease_until END,
               done_at=CASE WHEN %s THEN now() ELSE done_at END,
               history=history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason',%s,'evidence',%s::jsonb))
+                'stage',%s,'at',now(),'reason',%s,'evidence',%s::jsonb,'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage=ANY(%s)
               AND (%s=ANY(ARRAY['drafted','needs_fix']) OR head_sha=%s)

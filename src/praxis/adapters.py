@@ -335,8 +335,10 @@ class GitAdapters:
         return "authority check refused this head" + (f": {why}" if isinstance(why, str) and why else "")
 
     def measure(self, payload: dict[str, Any], tree: Path) -> dict[str, Any]:
-        """The operator's report-only measures of this exact head (`measure_command`); never a verdict."""
-        argv = [str(a).replace("{base}", payload["base"]) for a in self.config.get("measure_command", [])]
+        """The operator's report-only measures of this exact head (`measure_command`, with `{base}` and
+        `{repo}` filled in); never a verdict."""
+        argv = [str(a).replace("{base}", payload["base"]).replace("{repo}", payload["repo"])
+                for a in self.config.get("measure_command", [])]
         try:
             return json.loads(self.command(argv, tree)) if argv else {}
         except (CommandFailed, ValueError) as exc:
