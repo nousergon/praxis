@@ -46,10 +46,10 @@ def edit_surface(files: object) -> str:
 
 
 def commit_message(payload: dict[str, Any], route: dict[str, Any]) -> str:
-    """The draft commit with its route's anchored trailer (default `Tracker: {tracker}`)."""
+    """The draft commit: its route's anchored trailer (default `Tracker: {tracker}`), then `Drafted-by:`."""
     tracker = str(payload.get("tracker_repo") or payload["repo"]).split("/")[-1] + f"-I{payload['issue']}"
     trailer = str(route.get("trailer", "Tracker: {tracker}")).replace("{issue}", str(payload["issue"]))
-    return f"Implement {tracker}\n\n" + trailer.replace("{tracker}", tracker)
+    return f"Implement {tracker}\n\n{trailer.replace('{tracker}', tracker)}\nDrafted-by: {payload['lane']}"
 
 
 RED_LINE = re.compile(r"\berror\b|FAILED|ERROR")

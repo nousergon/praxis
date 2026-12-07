@@ -347,6 +347,7 @@ def test_daily_metrics_come_from_terminal_records(ledger):  # noqa: F811
     Runner(ledger, Adapters(verdict="findings"), lease_seconds=60, models=MODELS).once()
     report = ledger.daily(datetime.now(UTC).date())
     assert report["landed"] == 1
+    assert report["drafted_by"] == {"example/project#1": "codex"}
     assert report["needs_fix"] == 1
     assert report["claimed"] == 2
     assert report["unresolved"] == 0

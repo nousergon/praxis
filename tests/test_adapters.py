@@ -71,7 +71,8 @@ def test_a_land_command_route_hands_the_exact_head_to_the_operator_and_returns_i
         base="main", target="main", trailer="Closes #{issue}", land_command=[sys.executable, "-c", landing])
     p = {**payload(), "tracker_repo": "tracker"}
     p.update(adapter.invoke("draft", p))
-    assert git(remote, "log", "-1", "--format=%B", p["head"]) == "Implement tracker-I1\n\nCloses #1"
+    assert (git(remote, "log", "-1", "--format=%B", p["head"])
+            == "Implement tracker-I1\n\nCloses #1\nDrafted-by: codex")
     receipt = adapter.invoke("land", p)
     assert receipt == {"head": p["head"], "landed": True, "target": "main", "commit": p["head"],
                        "branch": p["branch"], "issue": 1}
@@ -89,7 +90,8 @@ def test_a_per_claim_route_lands_on_its_own_branch_cut_from_its_base(repository)
     p = {**payload(), "tracker_repo": "tracker"}
     p.update(adapter.invoke("draft", p))
     assert p["base"] == git(remote, "rev-parse", "main") and p["target"] == "batch/praxis-test-claim"
-    assert git(remote, "log", "-1", "--format=%B", p["head"]) == "Implement tracker-I1\n\nTracker: tracker-I1"
+    assert (git(remote, "log", "-1", "--format=%B", p["head"])
+            == "Implement tracker-I1\n\nTracker: tracker-I1\nDrafted-by: codex")
     assert adapter.invoke("check", p)["passed"] is True
     git(repo, "commit", "--allow-empty", "-m", "main moved")
     git(repo, "push", "origin", "main")
