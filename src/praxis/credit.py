@@ -15,6 +15,37 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from praxis.budget import credit_allowed
+from praxis.process import Refusal
+
+#: The custodial proxy's own error messages, each with the fixed text a needs_fix may carry.
+#: Matched in order: an admission refusal is wrapped inside the proxy's "could not reach" text.
+PROXY_REFUSALS = (
+    ("credit admission refused", "credit proxy refused admission; no upstream request sent"),
+    ("BLOCKED by LLM egress proxy", "credit proxy DLP blocked the request"),
+    ("LLM egress proxy could not scan", "credit proxy could not scan the request"),
+    ("LLM egress proxy could not reach upstream", "credit proxy could not reach the provider"),
+)
+
+
+def proxy_refusal(exc: urllib.error.HTTPError) -> Refusal | None:
+    """The custodial proxy's own refusal as a fixed message, or None for any other error.
+
+    A bare `HTTPError status=502` cannot say whether the proxy refused admission before any
+    upstream request or the provider failed, and those need different fixes. Only the proxy's
+    own error text is matched. A provider's error body is never forwarded.
+    """
+    try:
+        body = json.loads(exc.read(65536) or b"{}")
+    except (ValueError, OSError):
+        return None
+    error = body.get("error") if isinstance(body, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    if not isinstance(message, str):
+        return None
+    for marker, text in PROXY_REFUSALS:
+        if marker in message:
+            return Refusal(f"HTTP {exc.code}: {text}")
+    return None
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

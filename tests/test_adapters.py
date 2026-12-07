@@ -376,10 +376,36 @@ def test_a_praxis_refusal_reaches_the_needs_fix_reason():
     from praxis.process import failure_summary
     child = subprocess.run([sys.executable, "-c",
                             "from praxis.process import Refusal; "
-                            "raise Refusal('no changes or changes outside the issue files')"],
+                            "raise Refusal('draft made no changes')"],
                            capture_output=True, text=True)
-    assert failure_summary(child.stderr) == "Refusal: no changes or changes outside the issue files"
+    assert failure_summary(child.stderr) == "Refusal: draft made no changes"
     # Any other ValueError still forwards its class only: its text may be provider data.
     child = subprocess.run([sys.executable, "-c", "raise ValueError('provider said something')"],
                            capture_output=True, text=True)
     assert failure_summary(child.stderr) == "ValueError"
+
+
+def test_a_draft_with_no_changes_says_so(repository):
+    adapter, _, _ = repository
+    adapter.config["draft_command"] = [sys.executable, "-c", "pass"]
+    with pytest.raises(ValueError, match="^draft made no changes$"):
+        adapter.invoke("draft", payload())
+
+
+def test_the_drafter_is_told_which_files_it_may_change(repository):
+    adapter, repo, _ = repository
+    adapter.config["draft_command"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    prompt = git(repo, "show", p["head"] + ":example.txt")
+    assert "Change only these files" in prompt and "- example.txt" in prompt
+
+
+def test_a_failed_command_names_its_program_and_status_but_not_its_output():
+    from praxis.process import failure_summary
+    child = subprocess.run([sys.executable, "-c",
+                            "from praxis.process import CommandFailed; "
+                            "raise CommandFailed('git', 128, 'fatal: provider text here')"],
+                           capture_output=True, text=True)
+    assert failure_summary(child.stderr) == "CommandFailed: git exited 128"
