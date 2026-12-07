@@ -18,6 +18,9 @@ ENGINE = "praxis-run"
 ACTIVE = ("claimed", "drafted", "reviewed")
 NEXT = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
 SHA = re.compile(r"[0-9a-f]{40}")
+#: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
+#: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.
+WAITING_ON_MERGE = "waiting on merge"
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS praxis;
 CREATE TABLE IF NOT EXISTS praxis.issue_ledger (
@@ -403,7 +406,8 @@ class Ledger:
         requeued, so every item claimed in a day ends that day landed or needs_fix with its
         reason; a same-day requeue left it in ready, counted unresolved (2026-12-07: 14 of 34).
         A second needs_fix stays needs_fix. An expired lease or an uncertain landing is never
-        requeued: its external effects need reconciling by a person first.
+        requeued: its external effects need reconciling by a person first. Nor is a pull request
+        held open for a person's merge (``WAITING_ON_MERGE``): it already carries the issue.
         """
         if not keys:
             return 0
@@ -417,7 +421,8 @@ class Ledger:
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
               AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[]))
               AND reason NOT LIKE 'lease expired%%' AND reason NOT LIKE '%%landing uncertain%%'
-              AND updated_at < %s
+              AND strpos(reason, %s) = 0 AND updated_at < %s
               AND (SELECT count(*) FROM jsonb_array_elements(history) h
                    WHERE h->>'stage'='needs_fix') < 2
-            RETURNING issue""", (reason, reason, ENGINE, [k[0] for k in keys], [k[1] for k in keys], before)))
+            RETURNING issue""", (reason, reason, ENGINE, [k[0] for k in keys], [k[1] for k in keys],
+                                 WAITING_ON_MERGE, before)))
