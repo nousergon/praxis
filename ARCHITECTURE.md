@@ -18,7 +18,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `budget.py` | Usage and spend pacing from meter records |
 | `process.py` | Child environments, sandboxing, failure summaries and `Refusal` |
 | `telemetry.py` | Content-free call receipts: the spool and its drain to Postgres |
-| `sweep_day.py` | The configured sweep calendar day |
+| `sweep_day.py` | The configured sweep calendar day and dated config windows |
 
 ## Simplicity guards
 
