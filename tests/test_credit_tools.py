@@ -135,8 +135,10 @@ def test_a_provider_error_body_is_never_forwarded(tmp_path):
 @pytest.mark.parametrize("replies, why", [
     ([{"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "r", "name": "read_file",
        "input": {"path": "example.py"}}]}] * 2, "draft tool turn limit reached (2 turns)"),
-    ([{"stop_reason": "max_tokens", "content": [{"type": "text", "text": "cut"}]}], "incomplete tool turn"),
+    ([{"stop_reason": "pause_turn", "content": [{"type": "text", "text": "cut"}]}], "incomplete tool turn"),
     ([{"stop_reason": "end_turn", "content": []}], "invalid tool response"),
+    ([{"stop_reason": "max_tokens", "content": [{"type": "tool_use", "id": "w", "name": "write_file",
+       "input": {"path": "example.py"}}]}], "draft response hit the output token limit"),
 ])
 def test_a_model_output_the_rules_turn_down_is_a_reason_not_a_chain_error(tmp_path, replies, why):
     # 2026-12-07: these raised, so a draft the model got wrong counted as a broken chain.

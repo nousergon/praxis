@@ -92,7 +92,7 @@ def test_credit_call_rechecks_health_and_records_physical_call(monkeypatch, tmp_
     assert "hello" not in str(events)
 
 
-@pytest.mark.parametrize("changes", [{"model": "other-model"}, {"stop_reason": "max_tokens"},
+@pytest.mark.parametrize("changes", [{"model": "other-model"}, {"stop_reason": "refusal"},
                                     {"usage": {}}, {"id": ""}])
 def test_incomplete_receipt_is_not_success(monkeypatch, tmp_path, changes):
     api, calls, events = client(monkeypatch, tmp_path, [response(**changes)])
@@ -104,7 +104,7 @@ def test_incomplete_receipt_is_not_success(monkeypatch, tmp_path, changes):
 
 def test_credit_hold_sends_no_request(monkeypatch, tmp_path):
     api, calls, events = client(monkeypatch, tmp_path, [], balance=state(route="hold"))
-    with pytest.raises(ValueError, match="credit"):
+    with pytest.raises(ValueError, match="^credit cannot cover this call and reserve$"):
         api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
     assert calls == [] and events == []
 
@@ -117,9 +117,22 @@ def test_proxy_must_confirm_atomic_reserve(monkeypatch, tmp_path):
     assert calls == []
 
 
-def test_truncated_billable_response_keeps_usage_and_cost(monkeypatch, tmp_path):
+def test_truncated_billable_response_is_returned_with_its_usage_and_cost(monkeypatch, tmp_path):
+    # max_tokens is a complete, billed answer cut at the bound; the caller names the outcome.
     api, _, events = client(monkeypatch, tmp_path, [response(stop_reason="max_tokens")])
-    with pytest.raises(ValueError):
-        api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
-    assert events[-1]["status"] == "failed" and events[-1]["usage"]["input_tokens"] == 10
+    result = api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
+    assert result["stop_reason"] == "max_tokens"
+    assert events[-1]["status"] == "success" and events[-1]["usage"]["input_tokens"] == 10
     assert events[-1]["cost_usd"] == 0.000016
+
+
+@pytest.mark.parametrize("changes, reason", [
+    ({"model": "other-model"}, "incomplete or unexpected provider receipt"),
+    ({"usage": {}}, "unknown token usage"), ({"stop_reason": "refusal"}, "incomplete provider response")])
+def test_a_credit_failure_is_a_named_refusal_the_needs_fix_reason_can_carry(monkeypatch, tmp_path, changes,
+                                                                          reason):
+    # 2026-12-07: these were bare ValueErrors, so two claude drafts read "draft: ValueError".
+    from praxis.process import Refusal
+    api, _, _ = client(monkeypatch, tmp_path, [response(**changes)])
+    with pytest.raises(Refusal, match="^" + reason + "$"):
+        api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")

@@ -137,7 +137,7 @@ class CreditClient:
             body["tool_choice"] = tool_choice
         data = json.dumps(body).encode()
         if not self.admitted(data):
-            raise ValueError("credit cannot cover this call and reserve")
+            raise Refusal("credit cannot cover this call and reserve")
         event: dict[str, Any] = {"call_id": uuid4().hex, "run_id": run_id,
             "source": self.source, "family": self.family, "step": step,
             "model": self.route["model"], "started_at": datetime.now(UTC).isoformat(), "status": "started"}
@@ -150,12 +150,12 @@ class CreditClient:
                          "x-llm-trace-id": event["call_id"]})
             result = self.read(request)
             if result.get("model") != self.route["model"] or not result.get("id"):
-                raise ValueError("incomplete or unexpected provider receipt")
+                raise Refusal("incomplete or unexpected provider receipt")
             usage = result.get("usage", {})
             counts = {k: usage.get(k, 0 if k.startswith("cache_") else None) for k in (
                 "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}
             if any(type(v) is not int or v < 0 for v in counts.values()):
-                raise ValueError("unknown token usage")
+                raise Refusal("unknown token usage")
             total_input = sum(v for k, v in counts.items() if k != "output_tokens")
             tier = "long" if total_input > 200_000 else "standard"
             prices = self.rates[tier]
@@ -164,8 +164,9 @@ class CreditClient:
                 "cache_creation_input_tokens": "cache_write"}.items())
             event.update(status="success", usage=counts, response_id=result["id"],
                          cost_usd=float(cost / 1_000_000))
-            if result.get("stop_reason") not in ("end_turn", "tool_use"):
-                raise ValueError("incomplete provider response")
+            # max_tokens is a complete, billed answer cut at the output bound: the caller decides.
+            if result.get("stop_reason") not in ("end_turn", "tool_use", "max_tokens"):
+                raise Refusal("incomplete provider response")
             return result
         except BaseException as exc:
             event.update(status="failed", error_type=type(exc).__name__)
