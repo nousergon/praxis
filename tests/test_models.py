@@ -1,0 +1,166 @@
+"""The model table drives every per-model decision; adding a model is a config row, not code."""
+import json
+import sys
+
+import pytest
+from test_adapters import git, payload, repository  # noqa: F401
+from test_runner import MODELS, Adapters
+from test_runner_ledger import issue, ledger  # noqa: F401
+
+from praxis.chat import ChatClient, answer, wire_messages
+from praxis.credit_tools import draft
+from praxis.models import probe, table
+from praxis.process import Refusal
+from praxis.run import Runner
+
+ROUTE = {"kind": "api", "provider": "chat-provider", "route": "egress_proxy", "wire": "openai",
+         "api_base_url": "http://127.0.0.1:8990", "deployment_id": "served-model",
+         "upstream_host": "provider.invalid",
+         "cache_pricing": {"cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0,
+                           "cost_per_1m_cache_read": 0.1}}
+
+
+def agent(reply: dict) -> list[str]:
+    """A stand-in agent command printing one JSON result object, its prompt the last argument."""
+    return [sys.executable, "-c", "import json,sys; assert sys.argv[1]; print(json.dumps("
+            + repr(reply) + "))"]
+
+
+@pytest.mark.parametrize("change", [
+    {"family": ""}, {"transport": "carrier-pigeon"}, {"meter": None}, {"draft": ["huge"]},
+    {"visibility": []}, {"prompt": "file"}, {"output": "xml"}, {"review_argv": []},
+])
+def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change):
+    with pytest.raises(ValueError, match="invalid or incomplete row"):
+        table({**MODELS, "codex": {**MODELS["codex"], **change}})
+    with pytest.raises(ValueError, match="no model table"):
+        table({})
+
+
+def test_a_spend_model_without_its_own_daily_line_is_refused():
+    row = {key: value for key, value in MODELS["gemini"].items() if key != "daily_usd"}
+    with pytest.raises(ValueError, match="invalid or incomplete row"):
+        table({"gemini": row})
+
+
+def test_a_new_agent_model_is_one_config_row(repository):  # noqa: F811
+    """A result-object agent that takes its prompt as an argument reviews without new code."""
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    verdict = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked"})
+    adapter.models["newcomer"] = table({"newcomer": {
+        "family": "another-family", "transport": "cli", "visibility": ["public"], "meter": "pace",
+        "prompt": "arg", "output": "result", "review_argv": agent({
+            "type": "result", "is_error": False, "result": verdict,
+            "usage": {"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 2}})}})["newcomer"]
+    result = adapter.invoke("review", {**p, "reviewer": "newcomer", "draft_family": "openai"})
+    assert result["family"] == "another-family" and result["verdict"] == "pass"
+    assert result["usage"] == {"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 2}
+
+
+def test_drafter_is_not_configured_for_this_complexity(repository):  # noqa: F811
+    adapter, _, _ = repository
+    p = payload()
+    p["specification"]["complexity"] = "high"
+    p["lane"] = "claude-api"
+    with pytest.raises(Refusal, match="^drafter is not configured for this complexity$"):
+        adapter.invoke("draft", p)
+
+
+def test_chat_wire_speaks_the_messages_shape_both_ways():
+    turns = [{"role": "user", "content": "task"},
+             {"role": "assistant", "content": [{"type": "text", "text": "reading"},
+                {"type": "tool_use", "id": "c1", "name": "read_file", "input": {"path": "a.py"}}]},
+             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "x"}]}]
+    wire = wire_messages(turns)
+    assert wire[1]["tool_calls"][0]["function"] == {"name": "read_file", "arguments": '{"path": "a.py"}'}
+    assert wire[2] == {"role": "tool", "tool_call_id": "c1", "content": "x"}
+    reply = answer({"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [
+        {"id": "c2", "function": {"name": "run_checks", "arguments": "{}"}}]}})
+    assert reply == {"stop_reason": "tool_use",
+                     "content": [{"type": "tool_use", "id": "c2", "name": "run_checks", "input": {}}]}
+    with pytest.raises(ValueError, match="incomplete chat response"):
+        answer({"finish_reason": "length", "message": {"content": "cut"}})
+
+
+def test_a_chat_model_drafts_through_the_shared_tool_loop(tmp_path, monkeypatch):
+    replies = [
+        {"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [{"id": "w", "function": {
+            "name": "write_file", "arguments": json.dumps({"path": "a.txt", "content": "new"})}}]}},
+        {"finish_reason": "stop", "message": {"content": "done"}},
+    ]
+    sent, events = [], []
+
+    class Response:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, limit):
+            return self.body
+
+    def respond(request, timeout):
+        sent.append(json.loads(request.data))
+        return Response(json.dumps({"id": "r", "choices": [replies.pop(0)], "usage": {
+            "prompt_tokens": 10, "completion_tokens": 5}}).encode())
+
+    class Opener:
+        open = staticmethod(respond)
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
+    client = ChatClient(ROUTE, provider="chat-provider", source="praxis-newcomer", family="another-family",
+                        max_tokens=100, timeout=5, emit=events.append)
+    (tmp_path / "a.txt").write_text("old")
+    assert draft(client, tmp_path, {"run_id": "r1", "specification": {"files": ["a.txt"]}}, "task",
+                 checks=lambda: "ok", max_turns=3) == ""
+    assert (tmp_path / "a.txt").read_text() == "new"
+    assert [t["function"]["name"] for t in sent[0]["tools"]] == ["read_file", "write_file", "run_checks"]
+    assert sent[1]["messages"][-1] == {"role": "tool", "tool_call_id": "w", "content": "written"}
+    finals = [e for e in events if e["status"] != "started"]
+    assert {e["source"] for e in finals} == {"praxis-newcomer"}
+    assert finals[0]["cost_usd"] == pytest.approx(2e-5)
+
+
+def test_probe_refuses_an_agent_command_not_installed(repository):  # noqa: F811
+    adapter, _, _ = repository
+    adapter.models["codex"]["review_argv"] = ["no-such-agent-command"]
+    with pytest.raises(Refusal, match="^agent command not installed$"):
+        adapter.invoke("probe", {"model": "codex", "run_id": "probe-1", "claim": "probe-1"})
+
+
+def test_probe_makes_one_verdict_round_trip_only_when_asked(repository):  # noqa: F811
+    adapter, _, _ = repository
+    good = json.dumps({"head": "0" * 40, "verdict": "pass", "reason": "probe"})
+    adapter.models["codex"].update(prompt="arg", output="result",
+                                   review_argv=agent({"type": "result", "result": good}))
+    base = {"model": "codex", "run_id": "probe-1", "claim": "probe-1"}
+    assert adapter.invoke("probe", base)["sent"] is False
+    assert adapter.invoke("probe", {**base, "send": True})["sent"] is True
+    wrong = good.replace("0" * 40, "1" * 40)
+    adapter.models["codex"]["review_argv"] = agent({"type": "result", "result": wrong})
+    with pytest.raises(Refusal, match="^probe answer was not the requested verdict$"):
+        adapter.invoke("probe", {**base, "send": True})
+
+
+def test_probe_reports_the_stop_and_sends_nothing_while_stopped(ledger):  # noqa: F811
+    class Probed(Adapters):
+        def invoke(self, step, payload):
+            if step == "probe":
+                self.effects.append(("probe", payload["send"]))
+                return {"model": payload["model"], "route": "resolved", "sent": payload["send"]}
+            return super().invoke(step, payload)
+
+    adapters = Probed()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS)
+    assert probe(runner, "codex", True) == {
+        "model": "codex", "route": "resolved", "sent": True, "stop": "allowed", "ok": True}
+    report = probe(runner, "gemini", True)
+    assert report["stop"] == "no spend meter" and report["ok"] is False
+    assert ("probe", False) in adapters.effects
+    assert ledger.preview() == [] and "draft" not in adapters.effects

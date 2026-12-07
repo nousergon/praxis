@@ -37,28 +37,25 @@ class CommandAdapters:
     Only draft and review may invoke models. Others are deterministic probes/actions.
     Subprocess groups are killed on timeout so a child cannot continue landing.
     """
-    def __init__(self, commands: dict[str, list[str]], timeout_seconds: int,
-                 review_key_env: str | None = None) -> None:
+    def __init__(self, commands: dict[str, list[str]], timeout_seconds: int) -> None:
         required = {"budget", "draft", "review", "check", "land"}
-        if set(commands) != required or any(
+        if not required <= set(commands) <= required | {"probe"} or any(
             not isinstance(argv, list) or not argv
             or any(not isinstance(arg, str) or not arg for arg in argv)
             for argv in commands.values()
         ):
-            raise ValueError("exactly five nonempty argv command lists are required")
+            raise ValueError("five step argv command lists, and optionally probe, are required")
         if not 1 <= timeout_seconds <= 3600:
             raise ValueError("invalid command timeout")
         self.commands = commands
         self.timeout_seconds = timeout_seconds
-        self.review_key_env = review_key_env
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         # Temporary files bound Python memory; only structural stderr summaries are published.
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             with subprocess.Popen(self.commands[step], stdin=subprocess.PIPE, stdout=output,
                                   stderr=errors, start_new_session=True,
-                                  env=child_environment((self.review_key_env,) if
-                                      step == "review" and self.review_key_env else ())) as proc:
+                                  env=child_environment()) as proc:
                 try:
                     proc.communicate(json.dumps(payload).encode(), timeout=self.timeout_seconds)
                 except BaseException:
@@ -86,35 +83,27 @@ class CommandAdapters:
         return result
 
 
-# Each model's family; the reviewer of an item is never the drafter's family.
-FAMILIES = {"codex": "openai", "claude-api": "anthropic", "gemini": "google"}
-# Models with a drafting adapter, and the complexities each may claim.
-DRAFT_COMPLEXITIES = {"codex": ("low", "mid", "high"), "claude-api": ("low", "mid")}
-# The host's original role keys for the subscription meter; the frozen daily start keeps its key.
-CODEX_METER = "draft"
-
-
-def validate_order(names: object, kind: str) -> list[str]:
+def validate_order(names: object, kind: str, models: dict[str, dict[str, Any]]) -> list[str]:
     if (not isinstance(names, list) or not names or len(names) != len(set(names))
-            or not set(names) <= set(FAMILIES)):
+            or not set(names) <= set(models)):
         raise ValueError(f"invalid {kind} order")
     return list(names)
 
 
-def draft_order(config: dict[str, Any], now: datetime) -> list[str]:
+def draft_order(config: dict[str, Any], now: datetime, models: dict[str, dict[str, Any]]) -> list[str]:
     """The drafting order: a dated override until its `until`, then the standing `draft` list.
 
     `draft_until` is {"order": [...], "until": an aware ISO time}, so a one-night order reverts
     on its own. A malformed override is a configuration error, never a silent standing list.
     """
-    standing = validate_order(config.get("draft", config.get("draft_lanes", ["codex"])), "drafting")
+    standing = validate_order(config.get("draft"), "drafting", models)
     override = config.get("draft_until")
     if override is None:
         return standing
     until = datetime.fromisoformat(override["until"])
     if until.tzinfo is None:
         raise ValueError("draft_until requires an aware until")
-    return validate_order(override["order"], "drafting") if now < until else standing
+    return validate_order(override["order"], "drafting", models) if now < until else standing
 
 
 def drafted(draft: dict[str, Any], family: str) -> tuple[str, str]:
@@ -127,14 +116,14 @@ def drafted(draft: dict[str, Any], family: str) -> tuple[str, str]:
     return head, branch
 
 
-def select(drafters: list[str], reviewers: list[str],
-           refusals: dict[str, str | None]) -> list[tuple[str, list[str]]]:
+def select(drafters: list[str], reviewers: list[str], refusals: dict[str, str | None],
+           models: dict[str, dict[str, Any]]) -> list[tuple[str, list[str]]]:
     """Each allowed drafter, in order, with its allowed opposite-family reviewers, in order."""
     pairs = []
     for drafter in drafters:
-        if refusals.get(drafter, "not evaluated") is not None or drafter not in DRAFT_COMPLEXITIES:
+        if refusals.get(drafter, "not evaluated") is not None or not models[drafter]["draft"]:
             continue
-        allowed = [r for r in reviewers if FAMILIES[r] != FAMILIES[drafter]
+        allowed = [r for r in reviewers if models[r]["family"] != models[drafter]["family"]
                    and refusals.get(r, "not evaluated") is None]
         if allowed:
             pairs.append((drafter, allowed))
@@ -142,22 +131,20 @@ def select(drafters: list[str], reviewers: list[str],
 
 
 class Runner:
-    def __init__(self, ledger: Ledger, adapters: Adapters, *, lease_seconds: int, lane: str = "codex",
-                 trace_spool: Path | None = None, drafters: list[str] | None = None,
-                 reviewers: list[str] | None = None,
-                 reviewer_visibility: dict[str, list[str]] | None = None,
+    def __init__(self, ledger: Ledger, adapters: Adapters, *, lease_seconds: int,
+                 models: dict[str, dict[str, Any]], trace_spool: Path | None = None,
+                 drafters: list[str] | None = None, reviewers: list[str] | None = None,
                  review_waiver: dict[str, Any] | None = None) -> None:
-        self.drafters = validate_order(drafters or [lane], "drafting")
-        self.reviewers = validate_order(reviewers or ["codex", "claude-api"], "review")
+        self.models = models
+        self.drafters = validate_order(drafters or list(models)[:1], "drafting", models)
+        self.reviewers = validate_order(reviewers or list(models), "review", models)
         self.review_waiver = review_waiver or {}
-        # Unlisted models may review public and private items; a listed one only what it names.
-        self.reviewer_visibility = reviewer_visibility or {}
         self.ledger = ledger
         self.adapters = adapters
         self.lease_seconds = lease_seconds
         self.trace_spool = trace_spool
         self.lane = self.drafters[0]
-        self.draft_family = FAMILIES[self.lane]
+        self.draft_family = models[self.lane]["family"]
         self.review_family = ""
 
     def waived(self, now: datetime) -> str | None:
@@ -174,8 +161,9 @@ class Runner:
             pass
         return None
 
-    def visible(self, reviewer: str) -> tuple[str, ...]:
-        return tuple(self.reviewer_visibility.get(reviewer, ("public", "private")))
+    def visible(self, name: str) -> tuple[str, ...]:
+        """What a model may see, drafting or reviewing: a public-only model never sees a private item."""
+        return tuple(self.models[name]["visibility"])
 
     def refusals(self, budget: dict[str, Any], now: datetime,
                  names: list[str]) -> dict[str, str | None]:
@@ -186,26 +174,23 @@ class Runner:
         unavailable = unavailable if isinstance(unavailable, dict) else {}
         result: dict[str, str | None] = {}
         for name in names:
+            spec = self.models[name]
+            meter = models.get(spec["meter_key"])
             if name in unavailable:
                 result[name] = f"unavailable: {unavailable[name]}"
-            elif name == "codex":
-                meter = models.get("codex", models.get(CODEX_METER))
-                if not isinstance(meter, dict) or not meter:
-                    result[name] = "no usage meter"
-                else:
-                    verdict = self.ledger.budget({CODEX_METER: meter}, now)["models"][CODEX_METER]
-                    result[name] = None if verdict["allowed"] is True else verdict["reason"]
-            elif name == "claude-api":
-                credit = budget.get("credit")
+            elif spec["meter"] == "credit":
+                credit = (budget.get("credit") or {}).get(name)
                 allowed = isinstance(credit, dict) and credit.get("allowed") is True
                 result[name] = None if allowed else "credit admission not confirmed"
+            elif not isinstance(meter, dict) or not meter:
+                result[name] = "no usage meter" if spec["meter"] == "pace" else "no spend meter"
+            elif spec["meter"] == "pace":
+                verdict = self.ledger.budget({spec["meter_key"]: meter}, now)["models"][spec["meter_key"]]
+                result[name] = None if verdict["allowed"] is True else verdict["reason"]
             else:
-                meter = models.get(name)
-                if not isinstance(meter, dict) or not meter:
-                    result[name] = "no spend meter"
-                else:
-                    verdict = self.ledger.spend(meter, family=FAMILIES[name], now=now)
-                    result[name] = None if verdict["allowed"] is True else verdict["reason"]
+                verdict = self.ledger.spend(meter, source="praxis-" + name, daily_usd=spec["daily_usd"],
+                                            now=now)
+                result[name] = None if verdict["allowed"] is True else verdict["reason"]
         return result
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -225,7 +210,7 @@ class Runner:
         moves to the next allowed opposite-family reviewer; a verdict is never re-asked."""
         failures: list[str] = []
         for reviewer in reviewers:
-            self.review_family = FAMILIES[reviewer]
+            self.review_family = self.models[reviewer]["family"]
             self.ledger.record_run(claim, lane=self.lane, step="review", reviewer=reviewer)
             self.ledger.assert_owned(claim)
             started = time.monotonic()
@@ -273,15 +258,15 @@ class Runner:
                                      "reviewers": self.reviewers, "refusals": refusals,
                                      "review_waived_until": waiver,
                                      "no_draft_adapter": [d for d in self.drafters
-                                                          if d not in DRAFT_COMPLEXITIES]}
+                                                          if not self.models[d]["draft"]]}
         claim = None
-        pairs = ([(d, []) for d in self.drafters if d in DRAFT_COMPLEXITIES and refusals.get(d) is None]
-                 if waiver else select(self.drafters, self.reviewers, refusals))
+        pairs = ([(d, []) for d in self.drafters if self.models[d]["draft"] and refusals.get(d) is None]
+                 if waiver else select(self.drafters, self.reviewers, refusals, self.models))
         for drafter, reviewers in pairs:
-            visibilities = ("public", "private") if waiver else tuple(
-                v for v in ("public", "private") if any(v in self.visible(r) for r in reviewers))
-            claim = self.ledger.claim(self.lease_seconds, complexities=DRAFT_COMPLEXITIES[drafter],
-                                      lane=drafter, visibilities=visibilities)
+            visibilities = tuple(v for v in self.visible(drafter) if waiver or any(
+                v in self.visible(r) for r in reviewers))
+            claim = self.ledger.claim(self.lease_seconds, complexities=tuple(self.models[drafter]["draft"]),
+                                      lane=drafter, visibilities=visibilities) if visibilities else None
             if claim is not None:
                 break
         else:
@@ -290,7 +275,7 @@ class Runner:
             return "idle" if pairs else "budget_stop"
         visibility = claim.specification.get("visibility")
         reviewers = [r for r in reviewers if visibility in self.visible(r)]
-        self.lane, self.draft_family = drafter, FAMILIES[drafter]
+        self.lane, self.draft_family = drafter, self.models[drafter]["family"]
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers,
                          item=f"{claim.repo}#{claim.issue}")
         self.ledger.record_selection(now, selection)
@@ -380,11 +365,14 @@ def main() -> int:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int, default=3)
-    parser.add_argument("--lane", choices=("codex", "claude-api"))
+    parser.add_argument("--lane")
     parser.add_argument("--install-schema", action="store_true")
     parser.add_argument("--admit", type=Path)
+    parser.add_argument("--probe", metavar="MODEL", help="prove one model's stop and route; claims nothing")
+    parser.add_argument("--send", action="store_true", help="with --probe: one tiny model round trip")
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
+    from praxis.models import probe, table
     from praxis.sweep_day import SweepCalendar
     ledger = Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"]))
     timeout = int(config["command_timeout_seconds"])
@@ -396,28 +384,24 @@ def main() -> int:
     if "native" in config:
         commands = {step: [sys.executable, "-m", "praxis.adapters", "--config",
                            str(args.config.resolve()), step]
-                    for step in ("budget", "draft", "review", "check", "land")}
+                    for step in ("budget", "draft", "review", "check", "land", "probe")}
     native = config.get("native", {})
     spool = Path(native["trace_spool"]) if native.get("trace_spool") else None
-    adapters = CommandAdapters(commands, timeout)
+    models = table(config.get("models"))
     # Ordered fallback lists: the first allowed drafter with an allowed opposite-family reviewer runs.
-    drafters = draft_order(config, datetime.now(UTC))
-    reviewers = validate_order(config.get("review", ["codex", "claude-api"]), "review")
+    drafters = draft_order(config, datetime.now(UTC), models)
     if args.lane and args.lane not in drafters:
         raise ValueError("drafting lane is not enabled")
-    visibility = config.get("reviewer_visibility", {})
-    if not isinstance(visibility, dict) or any(
-            name not in FAMILIES or not isinstance(v, list) or not set(v) <= {"public", "private"}
-            for name, v in visibility.items()):
-        raise ValueError("invalid reviewer visibility")
-    runner = Runner(ledger, adapters, lease_seconds=lease, trace_spool=spool,
-                    drafters=[args.lane] if args.lane else drafters, reviewers=reviewers,
-                    reviewer_visibility=visibility, review_waiver=config.get("review_waiver"))
-    if args.dry_run:
+    runner = Runner(ledger, CommandAdapters(commands, timeout), lease_seconds=lease, models=models,
+                    trace_spool=spool, drafters=[args.lane] if args.lane else drafters,
+                    reviewers=validate_order(config.get("review"), "review", models),
+                    review_waiver=config.get("review_waiver"))
+    if args.probe or args.dry_run:
         if args.install_schema or args.admit:
-            raise ValueError("dry-run cannot install or admit")
-        print(json.dumps(runner.dry_run(args.limit)))
-        return 0
+            raise ValueError("dry-run and probe cannot install or admit")
+        report = probe(runner, args.probe, args.send) if args.probe else runner.dry_run(args.limit)
+        print(json.dumps(report))
+        return int(isinstance(report, dict) and not report["ok"])
     if args.install_schema:
         ledger.install()
     if args.admit:
@@ -430,17 +414,14 @@ def main() -> int:
     if "native" in config and spool is None:
         raise ValueError("native execution requires a durable trace_spool")
     outcome = runner.once()
-    results = {runner.lane: outcome}
     paths = [Path(p) for p in config["old_engine_files"]]
     if any(not p.parent.is_dir() for p in paths):
         raise ValueError("old-engine source directory unavailable")
-    old_lines = source_lines(paths)
-    package_lines = source_lines(sorted(Path(__file__).parent.glob("*.py")))
-    metrics = ledger.publish_daily(ledger.calendar.day(datetime.now(UTC)), old_engine_lines=old_lines,
-                                   package_lines=package_lines)
-    result = outcome
-    print(json.dumps({"result": result, "results": results, "metrics": metrics}))
-    return int(any(result in ("needs_fix", "lease_lost") for result in results.values()))
+    metrics = ledger.publish_daily(ledger.calendar.day(datetime.now(UTC)),
+                                   old_engine_lines=source_lines(paths),
+                                   package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))))
+    print(json.dumps({"result": outcome, "results": {runner.lane: outcome}, "metrics": metrics}))
+    return int(outcome in ("needs_fix", "lease_lost"))
 
 
 if __name__ == "__main__":

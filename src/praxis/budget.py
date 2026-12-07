@@ -63,18 +63,21 @@ def evaluate(meter: dict[str, Any], previous: dict[str, Any], now: datetime) -> 
         return result
 
 
-def spend_allowed(meter: dict[str, Any], own_spent: float | None, now: datetime) -> dict[str, Any]:
-    """A dollar line per period: the line less every known spend and the next call's bound
-    must still cover the reserve. Any missing, stale or malformed field stops the model.
+def spend_allowed(meter: dict[str, Any], own_spent: float | None, now: datetime, *,
+                  own_today: float | None = None, daily_usd: float | None = None) -> dict[str, Any]:
+    """A dollar line per period and a daily line: the period line less every known spend and the
+    next call's bound must still cover the reserve, and today's own spend plus that bound must fit
+    the daily line. Any missing, stale or malformed field, a missing daily line included, stops it.
 
-    `spent_usd` is the operator's reading of other consumers of the same line; `own_spent`
-    is this engine's own recorded spend in the period (an unpriced call counts at its bound).
+    `spent_usd` is the operator's reading of other consumers of the same line; `own_spent` and
+    `own_today` are this model's own recorded spend in the period and in the sweep day (an
+    unpriced call counts at its bound).
     """
     result: dict[str, Any] = {"allowed": False, "reason": "unknown or invalid spend meter"}
     try:
         line, reserve, spent, nxt, age = (meter[k] for k in (
             "line_usd", "reserve_usd", "spent_usd", "next_call_usd", "max_age_seconds"))
-        values = (line, reserve, spent, nxt, age, own_spent)
+        values = (line, reserve, spent, nxt, age, own_spent, own_today, daily_usd)
         if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in values):
             return result
         start, end, observed = (datetime.fromisoformat(meter[k]) for k in (
@@ -83,10 +86,13 @@ def spend_allowed(meter: dict[str, Any], own_spent: float | None, now: datetime)
             return result
         if not (start <= now < end and 0 <= (now - observed).total_seconds() <= age and nxt > 0):
             return result
-        left = line - spent - own_spent - nxt
-        allowed = left >= reserve
-        return {"allowed": allowed, "reason": "within line" if allowed else "period line reached",
+        period = line - spent - own_spent - nxt >= reserve
+        today = own_today + nxt <= daily_usd
+        reason = ("within line" if period and today else "daily stop reached" if period
+                  else "period line reached")
+        return {"allowed": period and today, "reason": reason,
                 "line_usd": line, "spent_usd": spent, "own_spent_usd": own_spent,
+                "own_today_usd": own_today, "daily_usd": daily_usd,
                 "next_call_usd": nxt, "reserve_usd": reserve, "period_start": meter["period_start"],
                 "period_end": meter["period_end"], "observed_at": meter["observed_at"]}
     except (KeyError, TypeError, ValueError, OverflowError):

@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 import pytest
+from test_runner import MODELS
 
 from praxis.adapters import GitAdapters
 from praxis.process import CommandFailed
@@ -29,8 +30,8 @@ def repository(tmp_path):
     git(repo, "push", "origin", "main:stage")
     config = {
         "repositories": {"example/project": str(repo)}, "worktrees": str(tmp_path / "worktrees"),
-        "draft_command": [sys.executable, "-c",
-                          "from pathlib import Path; Path('example.txt').write_text('after\\n')"],
+        "models": {**MODELS, "codex": {**MODELS["codex"], "draft_argv": [sys.executable, "-c",
+                   "from pathlib import Path; Path('example.txt').write_text('after\\n')"]}},
         "routes": {"example/project": {"base": "stage", "target": "stage",
                                        "check": [sys.executable, "-c", "print('checks passed')"]}},
         "budget_command": [sys.executable, "-c", 'print(\'{"allowed": true}\')'],
@@ -39,15 +40,13 @@ def repository(tmp_path):
         "policy_command": [sys.executable, "-c",
                            "import json,sys; p=json.load(sys.stdin); "
                            "print(json.dumps(dict(allowed=True,head=p[\"head\"])))"],
-        "review": {"url": "https://example.invalid/v1/messages", "model": "test-model",
-                   "key_env": "TEST_REVIEW_KEY", "max_tokens": 1000},
     }
     return GitAdapters(config), repo, remote
 
 
 def payload():
-    return {"repo": "example/project", "issue": 1, "claim": "test-claim",
-            "specification": {"files": ["example.txt"], "checks": ["test"],
+    return {"repo": "example/project", "issue": 1, "claim": "test-claim", "lane": "codex",
+            "specification": {"files": ["example.txt"], "checks": ["test"], "complexity": "low",
                               "acceptance": ["File has the new value"]}}
 
 
@@ -112,7 +111,7 @@ def test_stage_movement_refuses_landing(repository):
 
 def test_draft_outside_issue_files_is_refused_before_push(repository):
     adapter, _, remote = repository
-    adapter.config["draft_command"] = [
+    adapter.models["codex"]["draft_argv"] = [
         sys.executable, "-c", "from pathlib import Path; Path('outside.txt').write_text('bad')"]
     p = payload()
     assert adapter.invoke("draft", p) == {
@@ -123,7 +122,7 @@ def test_draft_outside_issue_files_is_refused_before_push(repository):
 
 def test_draft_cannot_redirect_host_git_to_worktree_metadata(repository):
     adapter, _, remote = repository
-    adapter.config["draft_command"] = [sys.executable, "-c",
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
         "from pathlib import Path; Path('.git').write_text('gitdir: evil\\n'); "
         "Path('example.txt').write_text('after')"]
     before = git(remote, "rev-parse", "stage")
@@ -158,7 +157,7 @@ def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
     from test_credit import client
     from test_credit import response as credit_response
     api, _, _ = client(monkeypatch, repo.parent, [])
-    adapter.credit_client = lambda: api
+    adapter.client = lambda name: api
     adapter.config["review"] = {"max_tokens": 1000}
 
     def response(request, timeout):
@@ -242,7 +241,7 @@ def test_credit_draft_gets_codex_review_only(repository):
     text = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked"})
     events = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
               {"type": "turn.completed", "usage": {"input_tokens": 8, "output_tokens": 4}}]
-    adapter.config["codex_review_command"] = [sys.executable, "-c", "print(" + repr(
+    adapter.models["codex"]["review_argv"] = [sys.executable, "-c", "print(" + repr(
         "\n".join(json.dumps(e) for e in events)) + ")"]
     result = adapter.invoke("review", p)
     assert result["family"] == "openai" and result["head"] == p["head"]
@@ -256,7 +255,8 @@ def test_native_session_totals_all_completed_turns(repository):
         {"input_tokens": 10, "output_tokens": 2, "cached_input_tokens": 5})]
     argv = [sys.executable, "-c", "print(" + repr(
         "\n".join(json.dumps(e) for e in events)) + ")"]
-    _, usage = adapter.native_call(argv, repo, "test", payload(), "review")
+    adapter.models["codex"]["review_argv"] = argv
+    _, usage = adapter.native_call("codex", repo, "test", payload(), "review")
     assert usage == {"input_tokens": 18, "output_tokens": 6, "cache_read_input_tokens": 8}
 
 
@@ -275,7 +275,7 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(repository, monke
         def send(self, messages, **kwargs):
             sent.append(messages[0]["content"])
             return replies.pop(0)
-    monkeypatch.setattr(adapter, "credit_client", lambda: Api())
+    monkeypatch.setattr(adapter, "client", lambda name: Api())
     original = adapter.command
     # The host-specific sandbox is unavailable in this portable Git fixture;
     # its invocation/security boundary is tested separately.
@@ -336,6 +336,8 @@ def test_commands_do_not_inherit_runner_secrets(repository, monkeypatch, step):
     }[step]]
     if step == "check":
         adapter.config["routes"]["example/project"]["check"] = argv
+    elif step == "draft":
+        adapter.models["codex"]["draft_argv"] = argv
     else:
         adapter.config[step + "_command"] = argv
     p = payload()
@@ -406,7 +408,7 @@ def test_red_gate_names_failing_tests_and_masks_them(repository):
 
 def test_drafter_is_shown_the_configured_gate(repository):
     adapter, repo, _ = repository
-    adapter.config["draft_command"] = [sys.executable, "-c",
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
         "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
     adapter.config["draft_gate"] = {"example/project": ["ruff check --select ANN <changed files>"]}
     p = payload()
@@ -431,7 +433,7 @@ def test_a_praxis_refusal_reaches_the_needs_fix_reason():
 
 def test_a_draft_with_no_changes_says_so(repository):
     adapter, _, _ = repository
-    adapter.config["draft_command"] = [sys.executable, "-c", "pass"]
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c", "pass"]
     result = adapter.invoke("draft", payload())
     assert (result["drafted"], result["pushed"], result["reason"]) == (False, False, "draft made no changes")
 
@@ -439,7 +441,7 @@ def test_a_draft_with_no_changes_says_so(repository):
 def test_a_draft_that_produced_no_commit_is_refused_before_push(repository):
     adapter, _, _ = repository
     # The model rewrote a declared file with its current content: changed, but no new commit.
-    adapter.config["draft_command"] = [sys.executable, "-c",
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
         "from pathlib import Path; p = Path('example.txt'); p.write_text(p.read_text())"]
     adapter.git = lambda tree, *args, real=adapter.git: (
         "example.txt" if args[:2] == ("diff", "--name-only") else real(tree, *args))
@@ -449,7 +451,7 @@ def test_a_draft_that_produced_no_commit_is_refused_before_push(repository):
 
 def test_the_drafter_is_told_which_files_it_may_change(repository):
     adapter, repo, _ = repository
-    adapter.config["draft_command"] = [sys.executable, "-c",
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
         "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
     p = payload()
     p.update(adapter.invoke("draft", p))

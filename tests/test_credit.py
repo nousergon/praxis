@@ -33,12 +33,14 @@ def test_router_contract_rejects_paid_route_and_uses_resolved_model():
     route = {"kind": "api", "plan": "claude-api", "provider": "anthropic",
              "route": "egress_proxy", "api_base_url": "http://localhost:12345",
              "deployment_id": "test-model", "upstream_host": "example.invalid", "wire": "anthropic"}
-    assert route_config(route)["model"] == "test-model"
-    assert route_config(route)["url"] == "http://localhost:12345/v1/messages"
+    assert route_config(route, "claude-api", "anthropic")["model"] == "test-model"
+    assert route_config(route, "claude-api", "anthropic")["url"] == "http://localhost:12345/v1/messages"
     for changes in ({"route": "direct"}, {"plan": "paid"}, {"kind": "agent"},
                     {"api_base_url": "https://example.invalid"}, {"deployment_id": ""}):
         with pytest.raises(ValueError):
-            route_config({**route, **changes})
+            route_config({**route, **changes}, "claude-api", "anthropic")
+    with pytest.raises(ValueError):
+        route_config(route, "another-plan", "anthropic")
 
 
 def client(monkeypatch, tmp_path, replies, balance=None):
@@ -69,7 +71,8 @@ def client(monkeypatch, tmp_path, replies, balance=None):
         open = staticmethod(open_request)
     monkeypatch.setattr("urllib.request.build_opener", lambda *a: Opener())
     api = CreditClient(route, {"policy_file": str(policy), "reserve_microusd": 2000,
-                              "max_tokens": 1000}, timeout=10, emit=events.append)
+                              "max_tokens": 1000}, plan="claude-api", provider="anthropic",
+                       source="praxis-claude-api", family="anthropic", timeout=10, emit=events.append)
     return api, captured, events
 
 

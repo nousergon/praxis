@@ -49,11 +49,11 @@ adapter, claiming work or changing the schema.
 `praxis-run --config PRIVATE.json` processes at most one issue and writes daily metrics.
 
 Configuration supplies command_timeout_seconds, lease_seconds, old_engine_files,
-sweep_day (timezone_name as an IANA timezone and start_hour as a local hour), and either:
-- commands: budget, draft, review, check and land, each an argv list; or
+sweep_day (timezone_name as an IANA timezone and start_hour as a local hour), the model
+table with its draft and review orders ([the model table](credit-lane.md#the-model-table)), and either:
+- commands: budget, draft, review, check and land (optionally probe), each an argv list; or
 - native: repositories (target identity to existing checkout path), worktrees directory,
-  routes, draft_command, policy_command, budget_command, timeout_seconds and review
-  (url, model, key_env, max_tokens, optional operator-supplied headers).
+  routes, policy_command, budget_command and timeout_seconds.
 
 Every command consumes JSON on stdin and emits one JSON object. No shell is involved.
 The outer command deadline kills the process group. The fixed lease must cover all four

@@ -9,14 +9,12 @@ MODEL = re.compile(r"(?i)gpt-|claude-|gemini")
 REPO_NAME = re.compile(r"[\w.-]{2,}(/[\w.-]+)?")
 EXCEPTION = re.compile(r"(Error|Refusal)$")
 ISSUE = re.compile(r"(?i)^(issue|issue_number|number|pr)$")
-LANE_DISPATCH = "adapter lane name dispatch; deletion target: one lane registration table"
-#: (file, literal) -> reason. Keep it tiny; a new entry needs a reason a reviewer accepts.
-ALLOWED = {("adapters.py", "claude-api"): LANE_DISPATCH, ("adapters.py", "gemini"): LANE_DISPATCH,
-           ("ledger.py", "claude-api"): LANE_DISPATCH, ("run.py", "claude-api"): LANE_DISPATCH}
+#: (file, literal) -> reason. Keep it empty; a new entry needs a reason a reviewer accepts.
+ALLOWED: dict[tuple[str, str], str] = {}
 #: Reason codes with no test naming them yet. This list may only shrink.
 UNTESTED = {
     "claim worktree already exists; inspect it before retry",
-    "credit lane accepts only low and mid complexity", "draft checks not configured",
+    "draft checks not configured",
     "invalid claim token", "invalid tool turn limit", "meter window changed; reconcile daily start",
     "missing exact head", "review did not pass at the exact head", "unknown or invalid spend meter",
     "unknown or invalid usage", "unregistered worktree metadata", "worktree changed after drafting",

@@ -1,0 +1,61 @@
+"""Reviewer answers: the forced verdict tool, and the one verdict object in a text answer."""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+#: A Messages-wire reviewer answers through this forced tool, so its verdict arrives as
+#: schema-shaped JSON rather than free text that may carry a fence or a preamble.
+VERDICT_TOOL = {
+    "name": "verdict",
+    "description": "Record the review verdict for the exact head under review.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string", "enum": ["pass", "findings"]},
+            "reason": {"type": "string", "description": "Concise justification."},
+            "findings": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["verdict", "reason"],
+    },
+}
+
+
+def verdict_object(text: str) -> dict[str, Any]:
+    """The one JSON object carrying a verdict in a reviewer's text answer.
+
+    A fence, a preamble or a trailing note around the object is tolerated; more than one
+    distinct verdict object is ambiguous and refused rather than resolved by position.
+    """
+    decoder = json.JSONDecoder()
+    found: list[dict[str, Any]] = []
+    position = text.find("{")
+    while position != -1:
+        try:
+            value, end = decoder.raw_decode(text, position)
+        except ValueError:
+            position = text.find("{", position + 1)
+            continue
+        if isinstance(value, dict) and "verdict" in value and value not in found:
+            found.append(value)
+        position = text.find("{", end)
+    if len(found) != 1:
+        raise ValueError("review returned no single verdict object")
+    return found[0]
+
+
+def cli_text(output: str, form: str) -> str:
+    """An agent command's final answer: the last agent message of a completed event stream,
+    or the `result` of a single JSON result object. Anything incomplete is refused."""
+    if form == "result":
+        result = json.loads(output)
+        if (not isinstance(result, dict) or result.get("is_error")
+                or not isinstance(result.get("result"), str)):
+            raise ValueError("incomplete agent result")
+        return result["result"]
+    events = [json.loads(line) for line in output.splitlines()]
+    messages = [e["item"]["text"] for e in events if e.get("type") == "item.completed"
+                and e.get("item", {}).get("type") == "agent_message"]
+    if not messages or not any(e.get("type") == "turn.completed" for e in events):
+        raise ValueError("incomplete agent review")
+    return messages[-1]

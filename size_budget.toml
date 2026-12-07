@@ -1,9 +1,10 @@
 # Size ceilings enforced by scripts/check_size.py. Lines are non-blank, non-comment
 # (praxis.run.source_lines); function lines run from `def` to its last line.
 # Raising any ceiling, or adding an exception, needs a new `reason` in the same change.
-reason = "initial ceilings: package at current size plus about 10%, others at today's maxima"
+reason = """package 1950 -> 2000: the model table, a chat-wire drafter through the shared tool loop and
+the turn-on probe replace the per-model special cases; adding a model is now config, never code"""
 
-package_lines = 1950
+package_lines = 2000
 file_lines = 400
 function_lines = 55
 complexity = 12  # ruff C901
