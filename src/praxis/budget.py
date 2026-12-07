@@ -61,3 +61,33 @@ def evaluate(meter: dict[str, Any], previous: dict[str, Any], now: datetime) -> 
                 "window_start": meter["window_start"], "observed_at": meter["observed_at"]}
     except (KeyError, ValueError, TypeError, OverflowError):
         return result
+
+
+def spend_allowed(meter: dict[str, Any], own_spent: float | None, now: datetime) -> dict[str, Any]:
+    """A dollar line per period: the line less every known spend and the next call's bound
+    must still cover the reserve. Any missing, stale or malformed field stops the model.
+
+    `spent_usd` is the operator's reading of other consumers of the same line; `own_spent`
+    is this engine's own recorded spend in the period (an unpriced call counts at its bound).
+    """
+    result: dict[str, Any] = {"allowed": False, "reason": "unknown or invalid spend meter"}
+    try:
+        line, reserve, spent, nxt, age = (meter[k] for k in (
+            "line_usd", "reserve_usd", "spent_usd", "next_call_usd", "max_age_seconds"))
+        values = (line, reserve, spent, nxt, age, own_spent)
+        if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in values):
+            return result
+        start, end, observed = (datetime.fromisoformat(meter[k]) for k in (
+            "period_start", "period_end", "observed_at"))
+        if any(t.tzinfo is None for t in (start, end, observed, now)):
+            return result
+        if not (start <= now < end and 0 <= (now - observed).total_seconds() <= age and nxt > 0):
+            return result
+        left = line - spent - own_spent - nxt
+        allowed = left >= reserve
+        return {"allowed": allowed, "reason": "within line" if allowed else "period line reached",
+                "line_usd": line, "spent_usd": spent, "own_spent_usd": own_spent,
+                "next_call_usd": nxt, "reserve_usd": reserve, "period_start": meter["period_start"],
+                "period_end": meter["period_end"], "observed_at": meter["observed_at"]}
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return result

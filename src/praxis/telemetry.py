@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS praxis.runs (
  state_changed_at timestamptz, ended_at timestamptz, outcome text, reason text NOT NULL DEFAULT '',
  turns integer, cost_usd double precision, call_count integer, source text NOT NULL,
  updated_at timestamptz NOT NULL);
+ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS reviewer text NOT NULL DEFAULT '';
 """
 
 
