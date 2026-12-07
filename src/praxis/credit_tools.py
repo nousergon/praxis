@@ -37,7 +37,8 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
         raise ValueError("unsupported tool or arguments")
     path = args["path"]
     readable = set(files) | {"AGENTS.md", "README.md", "pyproject.toml"}
-    if (not isinstance(path, str) or path not in (readable if name == "read_file" else set(files))
+    # No declared files: any worktree path; the route's gate is the bound.
+    if (not isinstance(path, str) or (files and path not in (readable if name == "read_file" else set(files)))
             or Path(path).is_absolute() or any(p in ("..", ".git") for p in Path(path).parts)):
         raise ValueError("tool path outside declared files")
     root = tree.resolve()
