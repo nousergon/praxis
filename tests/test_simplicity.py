@@ -99,3 +99,9 @@ def test_every_reason_code_is_named_by_a_test():
     untested = {c for c in codes if c not in tests}
     assert untested <= UNTESTED, "add a regression test named for each new reason"
     assert UNTESTED <= untested, "now tested or gone: remove from UNTESTED"
+
+
+def test_no_timer_unit_is_shipped():
+    """The sweep is an always-on per-lane worker; a timer would bring back the 20-minute slot."""
+    timers = [p for p in ROOT.rglob("*.timer") if ".git" not in p.parts]
+    assert timers == []
