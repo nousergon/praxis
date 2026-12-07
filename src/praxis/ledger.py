@@ -147,6 +147,34 @@ class Ledger:
             """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, Json(asdict(issue)),
                   issue.priority, adopt_ready)))
 
+    def adopt_frozen(self, issue: Issue, *, note: str) -> str | None:
+        """Adopt an old-engine row frozen at any non-terminal stage into ``ready``.
+
+        The old engine is off, so its rows outside ``ready`` can never move again. The caller
+        decides the issue is admissible (open, prepared, unblocked); this moves only a row no
+        engine of this package owns, that no live lease holds and that is not ``done``. The
+        history records ``note`` and the stage the row left. Returns that stage, or None.
+        """
+        issue.validate()
+        if not note.strip():
+            raise ValueError("adoption requires a note")
+        rows = self._execute("""
+            UPDATE praxis.issue_ledger AS l SET
+              stage='ready',engine=%s,owner=%s,lane=%s,specification=%s,priority=%s,reason=%s,
+              since=now(),updated_at=now(),holder='',lease_until=NULL,claim_token='',
+              chain_error=false,done_at=NULL,head_sha='',reviewed_sha='',receipt='{}'::jsonb,
+              history=l.history || jsonb_build_array(jsonb_build_object(
+                'stage','ready','at',now(),'reason',%s,'previous_stage',old.stage))
+            FROM (SELECT repo,issue,stage FROM praxis.issue_ledger
+                  WHERE repo=%s AND issue=%s FOR UPDATE) AS old
+            WHERE l.repo=old.repo AND l.issue=old.issue
+              AND l.engine='' AND l.stage NOT IN ('ready','done') AND l.holder<>%s
+              AND (l.lease_until IS NULL OR l.lease_until<=now())
+            RETURNING old.stage
+            """, (ENGINE, ENGINE, ENGINE, Json(asdict(issue)), issue.priority, note, note,
+                  issue.repo, issue.issue, ENGINE))
+        return str(rows[0]["stage"]) if rows else None
+
     def preview(self, limit: int = 3) -> list[dict[str, Any]]:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
