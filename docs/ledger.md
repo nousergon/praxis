@@ -52,7 +52,7 @@ Configuration supplies command_timeout_seconds, lease_seconds, old_engine_files,
 sweep_day (timezone_name as an IANA timezone and start_hour as a local hour), and either:
 - commands: budget, draft, review, check and land, each an argv list; or
 - native: repositories (target identity to existing checkout path), worktrees directory,
-  draft_command, check_command, policy_command, budget_command, timeout_seconds and review
+  routes, draft_command, policy_command, budget_command, timeout_seconds and review
   (url, model, key_env, max_tokens, optional operator-supplied headers).
 
 Every command consumes JSON on stdin and emits one JSON object. No shell is involved.
@@ -76,12 +76,17 @@ and allowed per worker.
 Private configuration sets the allowance and normalizes the operator's existing meter records.
 Policy consumes the pinned payload and returns allowed:true plus the same head only for work
 inside the operator's merge authority; it must enforce reserved paths and holds.
-Check commands run the repository's actual stage precheck. A nonzero exit refuses landing.
+Each target repository has one route, as data: `base` (the branch a draft is cut from),
+`target` (the branch it lands on; `{claim}` makes a per-claim branch) and `check` (the
+repository's actual gate argv; `{base}` and `{head}` are substituted). Exit 1 is a red verdict.
+A repository with no route is refused before any effect.
 
-The native adapter cuts a `praxis/` branch directly from the fetched stage commit before drafting.
-It rejects changes outside the issue's Files, pushes the isolated branch, asks the API reviewer
-about the complete pinned diff, runs policy and checks, then fast-forwards stage.
-If stage moved, it refuses; it never silently changes the reviewed commit.
+The native adapter cuts a `praxis/` branch directly from the fetched base commit before drafting.
+It rejects changes outside the issue's Files, commits with a `Tracker:` trailer naming the tracker
+issue, pushes the isolated branch, asks the API reviewer about the complete pinned diff, runs
+policy and checks, then pushes the exact head to the target without forcing. When the target is
+the base branch itself it fast-forwards, and if that branch moved it refuses; it never silently
+changes the reviewed commit.
 Configure the draft command with workspace sandboxing and without network/production credentials.
 The reviewer uses the API key named by key_env and returns pass/findings with a reason.
 A review is only an input to the deterministic gates, never permission to widen authority.

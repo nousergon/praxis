@@ -31,7 +31,8 @@ def repository(tmp_path):
         "repositories": {"example/project": str(repo)}, "worktrees": str(tmp_path / "worktrees"),
         "draft_command": [sys.executable, "-c",
                           "from pathlib import Path; Path('example.txt').write_text('after\\n')"],
-        "check_command": [sys.executable, "-c", "print('checks passed')"],
+        "routes": {"example/project": {"base": "stage", "target": "stage",
+                                       "check": [sys.executable, "-c", "print('checks passed')"]}},
         "budget_command": [sys.executable, "-c", 'print(\'{"allowed": true}\')'],
         "timeout_seconds": 20,
         "trace_spool": str(tmp_path / "traces"),
@@ -61,6 +62,37 @@ def test_draft_checks_and_fast_forward_stage(repository):
     assert git(remote, "rev-parse", "stage") == p["head"]
     assert git(remote, "rev-parse", "main") == p["base"]
     assert git(repo, "status", "--porcelain") == ""
+
+
+def test_a_per_claim_route_lands_on_its_own_branch_cut_from_its_base(repository):
+    adapter, repo, remote = repository
+    adapter.config["routes"]["example/project"].update(base="main", target="batch/praxis-{claim}")
+    (repo / "main-only.txt").write_text("main ahead")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "main ahead")
+    git(repo, "push", "origin", "main")
+    p = {**payload(), "tracker_repo": "tracker"}
+    p.update(adapter.invoke("draft", p))
+    assert p["base"] == git(remote, "rev-parse", "main") and p["target"] == "batch/praxis-test-claim"
+    assert git(remote, "log", "-1", "--format=%B", p["head"]) == "Implement tracker-I1\n\nTracker: tracker-I1"
+    assert adapter.invoke("check", p)["passed"] is True
+    git(repo, "commit", "--allow-empty", "-m", "main moved")
+    git(repo, "push", "origin", "main")
+    # Only a landing on the base branch itself needs the base unmoved.
+    receipt = adapter.invoke("land", p)
+    assert receipt == {"head": p["head"], "landed": True, "target": "batch/praxis-test-claim",
+                       "commit": p["head"]}
+    assert git(remote, "rev-parse", "batch/praxis-test-claim") == p["head"]
+    assert git(remote, "rev-parse", "stage") != p["head"]
+
+
+@pytest.mark.parametrize("route", [None, {"base": "main", "target": ""}, {"base": "main", "target": "x"}])
+def test_a_repository_with_no_landing_route_is_refused_before_any_effect(repository, route):
+    adapter, _, remote = repository
+    adapter.config["routes"] = {} if route is None else {"example/project": route}
+    with pytest.raises(Exception, match="no landing route configured for the repository"):
+        adapter.invoke("draft", payload())
+    assert "praxis/" not in git(remote, "for-each-ref", "--format=%(refname)")
 
 
 def test_stage_movement_refuses_landing(repository):
@@ -192,12 +224,12 @@ def test_red_gate_is_a_verdict_and_a_broken_gate_is_an_error(repository):
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    adapter.config["check_command"] = [sys.executable, "-c",
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
         "import sys; sys.stderr.write('FAILED tests/test_x.py::test_y'); sys.exit(1)"]
     result = adapter.invoke("check", p)
     assert result["passed"] is False and result["head"] == p["head"]
     assert "FAILED tests/test_x.py::test_y" in result["detail"]
-    adapter.config["check_command"] = [sys.executable, "-c", "import sys; sys.exit(2)"]
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c", "import sys; sys.exit(2)"]
     with pytest.raises(CommandFailed):
         adapter.invoke("check", p)
 
@@ -296,12 +328,16 @@ def test_commands_do_not_inherit_runner_secrets(repository, monkeypatch, step):
     monkeypatch.setenv("TEST_REVIEW_KEY", "synthetic-review-secret")
     monkeypatch.setenv("PRAXIS_DSN", "synthetic-database-secret")
     probe = "import os; assert 'TEST_REVIEW_KEY' not in os.environ; assert 'PRAXIS_DSN' not in os.environ; "
-    adapter.config[step + "_command"] = [sys.executable, "-c", probe + {
+    argv = [sys.executable, "-c", probe + {
         "draft": "from pathlib import Path; Path('example.txt').write_text('after')",
         "check": "print('ok')",
         "policy": ("import json,sys; p=json.load(sys.stdin); "
                    "print(json.dumps(dict(allowed=True,head=p['head'])))"),
     }[step]]
+    if step == "check":
+        adapter.config["routes"]["example/project"]["check"] = argv
+    else:
+        adapter.config[step + "_command"] = argv
     p = payload()
     p.update(adapter.invoke("draft", p))
     assert adapter.invoke("check", p)["passed"] is True
@@ -344,7 +380,7 @@ def test_red_gate_detail_comes_from_its_stdout_verdict(repository):
                          "  /t/scripts/x.py:3:5 - error: Type of \"a\" is partially unknown\n"
                          "    Type of \"a\" is \"dict[Unknown, Unknown]\"\n" + "    note\n" * 20
                          + "1 error, 0 warnings, 0 notes\n"}
-    adapter.config["check_command"] = [sys.executable, "-c",
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
         "import json, sys; sys.stderr.write('[stage-precheck] banner\\n'); "
         f"print(json.dumps({verdict!r})); sys.exit(1)"]
     result = adapter.invoke("check", p)
@@ -361,7 +397,7 @@ def test_red_gate_names_failing_tests_and_masks_them(repository):
     secret = "ghs_" + "A1b2C3d4" * 5
     verdict = {"ok": False, "failed_step": "suite", "failing": ["tests/test_x.py::test_y"],
                "detail": f"FAILED tests/test_x.py::test_y - token={secret}\n1 failed"}
-    adapter.config["check_command"] = [sys.executable, "-c",
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
         f"import json, sys; print(json.dumps({verdict!r})); sys.exit(1)"]
     detail = adapter.invoke("check", p)["detail"]
     assert detail.startswith("suite red | failing: tests/test_x.py::test_y")
