@@ -80,6 +80,11 @@ Each target repository has one route, as data: `base` (the branch a draft is cut
 `target` (the branch it lands on; `{claim}` makes a per-claim branch) and `check` (the
 repository's actual gate argv; `{base}` and `{head}` are substituted). Exit 1 is a red verdict.
 A repository with no route is refused before any effect.
+Optional route fields: `trailer` (the commit's anchored line; `{tracker}` and `{issue}` are
+substituted, default `Tracker: {tracker}`) and `land_command` (an operator argv that receives the
+reviewed, checked payload on stdin and lands it, for example as a pull request merged on green;
+it returns the landing receipt, or `landed: false, pushed: false` with a reason for a certain
+non-landing, which the runner records as needs_fix).
 
 The native adapter cuts a `praxis/` branch directly from the fetched base commit before drafting.
 It rejects changes outside the issue's Files, commits with a `Tracker:` trailer naming the tracker

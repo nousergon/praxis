@@ -46,10 +46,11 @@ def edit_surface(files: object) -> str:
             "fails the draft:\n" + "\n".join(f"- {path}" for path in files) + "\n")
 
 
-def commit_message(payload: dict[str, Any]) -> str:
-    """The draft commit, with an anchored trailer linking it to its tracker issue on every route."""
+def commit_message(payload: dict[str, Any], route: dict[str, Any]) -> str:
+    """The draft commit with its route's anchored trailer (default `Tracker: {tracker}`)."""
     tracker = str(payload.get("tracker_repo") or payload["repo"]).split("/")[-1] + f"-I{payload['issue']}"
-    return f"Implement {tracker}\n\nTracker: {tracker}"
+    trailer = str(route.get("trailer", "Tracker: {tracker}")).replace("{issue}", str(payload["issue"]))
+    return f"Implement {tracker}\n\n" + trailer.replace("{tracker}", tracker)
 
 
 RED_LINE = re.compile(r"\berror\b|FAILED|ERROR")
@@ -270,7 +271,7 @@ class GitAdapters:
         if not why:
             self.git(tree, "add", "--", *sorted(changed))
             if self.git(tree, "diff", "--cached", "--name-only"):
-                self.git(tree, "commit", "-m", commit_message(payload))
+                self.git(tree, "commit", "-m", commit_message(payload, route))
             why = "draft produced no commit" if self.git(tree, "rev-parse", "HEAD") == base else ""
         if why:
             # The drafting rules turned the model's output down before any push: a certain non-draft.
@@ -368,12 +369,14 @@ class GitAdapters:
         repo, tree = self.pinned(payload)
         # Refused before any push: nothing landed, so this is a certain outcome, not an
         # uncertain landing. The runner records needs_fix and intake may requeue it once.
+        landing = route.get("land_command")
         why = ("authority check refused this head" if not self.authorized(payload, tree) else
-               f"{target} moved since review; new review required"
-               if target == route["base"] and self.fetched(repo, target) != payload["base"] else "")
+               f"{target} moved since review; new review required" if not landing
+               and target == route["base"] and self.fetched(repo, target) != payload["base"] else "")
         if why:
-            return {"head": payload["head"], "landed": False, "pushed": False, "target": target,
-                    "reason": why}
+            return dict(head=payload["head"], landed=False, pushed=False, target=target, reason=why)
+        if landing:  # An operator landing, e.g. a pull request merged on green.
+            return json.loads(self.command(landing, tree, json.dumps({**payload, "target": target})))
         self.git(tree, "merge-base", "--is-ancestor", payload["base"], payload["head"])
         # Never forced: a per-claim branch is new, and the base branch only fast-forwards.
         self.git(tree, "push", "origin", f"{payload['head']}:refs/heads/{target}")
