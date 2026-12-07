@@ -1,4 +1,4 @@
-"""Configured local calendar days and dated config windows, as UTC instants."""
+"""Configured local calendar days, with UTC instants for storage and comparisons."""
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -26,14 +26,3 @@ class SweepCalendar:
         return (datetime.combine(day, time(self.start_hour), zone).astimezone(UTC),
                 datetime.combine(day + timedelta(days=1), time(self.start_hour), zone).astimezone(UTC))
 
-
-
-def dated(standing: dict, window: dict | None, keys: set[str], now: datetime) -> dict:
-    """`standing` with a dated window's `keys` applied while its aware `until` has not passed, so
-    a one-day setting reverts with no edit. A malformed window is a configuration error."""
-    if window is None:
-        return standing
-    until = datetime.fromisoformat(window["until"])
-    if until.tzinfo is None or not set(window) - {"until"} <= keys:
-        raise ValueError(f"a dated window needs an aware until and may change only {sorted(keys)}")
-    return {**standing, **{k: v for k, v in window.items() if k != "until"}} if now < until else standing

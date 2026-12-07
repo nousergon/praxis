@@ -96,9 +96,9 @@ def draft_order(config: dict[str, Any], now: datetime, models: dict[str, dict[st
     `draft_until` is {"order": [...], "until": an aware ISO time}, so a one-night order reverts
     on its own. A malformed override is a configuration error, never a silent standing list.
     """
-    from praxis.sweep_day import dated
-    order = dated({"order": config.get("draft")}, config.get("draft_until"), {"order"}, now)["order"]
-    return validate_order(order, "drafting", models)
+    from praxis.models import dated
+    window = {"draft": {"order": config.get("draft")}, "draft_until": config.get("draft_until")}
+    return validate_order(dated(window, "draft", {"order"}, now)["order"], "drafting", models)
 
 
 def drafted(draft: dict[str, Any], family: str) -> tuple[str, str]:

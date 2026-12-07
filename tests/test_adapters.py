@@ -498,10 +498,10 @@ def test_a_failed_command_names_its_program_and_status_but_not_its_output():
 def test_a_dated_credit_window_raises_only_the_work_bound_and_reverts_at_until():
     from datetime import UTC, datetime
 
-    from praxis.sweep_day import dated
+    from praxis.models import dated
 
     def dated_credit(config, now):
-        return dated(config.get("credit", {}), config.get("credit_until"), {"max_turns", "max_tokens"}, now)
+        return dated(config, "credit", {"max_turns", "max_tokens"}, now)
     config = {"credit": {"max_turns": 8, "max_tokens": 8192, "reserve_microusd": 2000000},
               "credit_until": {"until": "2026-12-08T15:00:00+00:00", "max_turns": 24, "max_tokens": 16384}}
     inside = dated_credit(config, datetime(2026, 12, 8, 14, 59, tzinfo=UTC))

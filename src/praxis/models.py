@@ -77,3 +77,17 @@ def probe(runner: Runner, name: str, send: bool) -> dict[str, Any]:
                                                           else type(exc).__name__)}
     ok = refusal is None and report.get("route") == "resolved" and report.get("sent") is send
     return {**report, "stop": refusal or "allowed", "ok": ok}
+
+
+
+def dated(config: dict, key: str, keys: set[str], now: datetime | None = None) -> dict:
+    """`config[key]` with `config[key + "_until"]`'s `keys` applied while its aware `until` has not
+    passed, so a one-day setting reverts with no edit. A malformed window is a configuration error."""
+    standing, window = config.get(key, {}), config.get(key + "_until")
+    if window is None:
+        return standing
+    until = datetime.fromisoformat(window["until"])
+    if until.tzinfo is None or not set(window) - {"until"} <= keys:
+        raise ValueError(f"a dated window needs an aware until and may change only {sorted(keys)}")
+    return ({**standing, **{k: v for k, v in window.items() if k != "until"}}
+            if (now or datetime.now(UTC)) < until else standing)
