@@ -50,3 +50,25 @@ failed records as unhealthy and direct action to the recorded reason.
 Portable tests prove local lifecycle and accounting behavior. Deployment still
 requires a protected-route probe, runtime isolation qualification, and real issue
 records reaching `landed` or `needs_fix`; passing local tests is not that evidence.
+
+## Ordered drafters and reviewers
+
+`draft` and `review` are ordered lists of model names (`codex`, `claude-api`, `gemini`);
+`draft` replaces `draft_lanes`, which is still read when `draft` is absent. Each run takes the
+first allowed drafter that has at least one allowed reviewer of a different family, claims one
+item, and asks that item's reviewers in order. A reviewer whose call fails (a usage refusal, an
+outage) is replaced by the next one; a verdict is never asked of a second reviewer. When nothing
+pairs, the item stays ready and `praxis.sweep_day.budget_metrics.selection` records every refusal.
+`praxis.runs.reviewer` records who reviewed each item.
+
+Admission per model: `codex` by its pacing meter, `claude-api` by credit admission, `gemini` by a
+spend meter (`line_usd`, `reserve_usd`, `spent_usd`, `period_start`, `period_end`, `observed_at`,
+`max_age_seconds`) supplied by the budget command; Praxis adds its own recorded Gemini spend and
+the next call's bound from the router's prices. Any missing or stale field stops that model.
+`gemini` reviews only through a router answer naming a direct loopback egress route with prices;
+it has no drafting adapter yet, so as a drafter it is always skipped.
+`reviewer_visibility` limits a reviewer to `public` or `private` items; unlisted reviewers see both.
+
+`review_waiver: {"active": true, "until": "<ISO time with zone>"}` lands on checks and the
+authority check alone, without review, while switched on and before `until`. Off, expired or
+malformed means review first.

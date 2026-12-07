@@ -148,6 +148,7 @@ def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
                     usage={"input_tokens": 10, "output_tokens": 5})).encode()
         return Response()
 
+    p["reviewer"] = "claude-api"
     monkeypatch.setenv("TEST_REVIEW_KEY", "synthetic")
     class Opener:
         open = staticmethod(response)
@@ -201,7 +202,7 @@ def test_credit_draft_gets_codex_review_only(repository):
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    p.update(lane="claude-api", draft_family="anthropic", run_id="test-run")
+    p.update(lane="claude-api", draft_family="anthropic", run_id="test-run", reviewer="codex")
     text = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked"})
     events = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
               {"type": "turn.completed", "usage": {"input_tokens": 8, "output_tokens": 4}}]

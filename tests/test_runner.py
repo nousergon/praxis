@@ -28,7 +28,7 @@ class Adapters:
                       "window_end": (day+timedelta(days=6)).isoformat(),
                       "daily_allowance_points": 7, "max_age_seconds": 600,
                       "pace_cap_percent": 80, "pace_hours": 120}
-            return {"models": {"draft": record, "review": record}}
+            return {"models": {"draft": record, "review": record}, "credit": {"allowed": True}}
         if step == "draft":
             return {"head": HEAD, "branch": "work/example", "family": "openai"}
         if step == "review":
@@ -184,7 +184,15 @@ def test_claude_cannot_review_credit_draft(ledger):  # noqa: F811
 
 def test_credit_lane_does_not_claim_when_credit_admission_unknown(ledger):  # noqa: F811
     ledger.admit(issue())
-    assert Runner(ledger, Adapters(), lease_seconds=60, lane="claude-api").once() == "budget_stop"
+
+    class Unknown(Adapters):
+        def invoke(self, step, payload):
+            result = super().invoke(step, payload)
+            if step == "budget":
+                del result["credit"]
+            return result
+
+    assert Runner(ledger, Unknown(), lease_seconds=60, lane="claude-api").once() == "budget_stop"
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
@@ -246,7 +254,7 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger):  #
     ledger.admit(issue())
     assert Runner(ledger, CommandAdapters(commands, 5), lease_seconds=60).once() == "needs_fix"
     row = ledger.get("example/project", 1)
-    assert row["reason"].startswith("review: adapter command failed:")
+    assert row["reason"].startswith("review: claude-api: adapter command failed:")
     assert "JSONDecodeError line=1 column=1" in row["reason"]
     assert "private" not in row["reason"]
     assert row["reviewed_sha"] == ""

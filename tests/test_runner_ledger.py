@@ -112,3 +112,27 @@ def test_complexity_filter_preserves_high_issue_for_other_lane(ledger):
     assert ledger.claim(60, complexities=("low", "mid")).issue == 2
     assert ledger.get("example/project", 1)["stage"] == "ready"
     assert ledger.claim(60).issue == 1
+
+
+def test_first_failure_requeues_once_and_second_stays(ledger):
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    claim = ledger.claim(60)
+    ledger.advance(claim, "needs_fix", reason="draft: ValueError")
+    assert ledger.requeue(keys, reason="requeued after one failure") == 1
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "ready" and row["history"][-1]["reason"] == "requeued after one failure"
+    claim = ledger.claim(60)
+    ledger.advance(claim, "needs_fix", reason="draft: ValueError")
+    assert ledger.requeue(keys, reason="again") == 0
+    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+
+
+def test_uncertain_landing_and_expired_lease_are_never_requeued(ledger):
+    for number, why in ((1, "land: ValueError; landing uncertain; reconcile remote before retry"),
+                        (2, "lease expired; inspect external effects before retry")):
+        ledger.admit(issue(number))
+        claim = ledger.claim(60)
+        ledger.advance(claim, "needs_fix", reason=why)
+    assert ledger.requeue([("example/project", 1), ("example/project", 2)], reason="x") == 0
+    assert ledger.requeue([], reason="x") == 0

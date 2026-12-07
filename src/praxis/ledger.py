@@ -109,22 +109,23 @@ class Ledger:
         self._execute(telemetry_schema)
 
     def record_run(self, claim: Claim, *, lane: str, step: str, reason: str = "",
-                   terminal: bool = False) -> None:
+                   terminal: bool = False, reviewer: str = "") -> None:
         source = "praxis-" + lane
         self._execute("""INSERT INTO praxis.runs
             (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,state_changed_at,
-             ended_at,outcome,reason,source,updated_at,call_count,cost_usd)
+             ended_at,outcome,reason,source,updated_at,call_count,cost_usd,reviewer)
             VALUES (%s,%s,'issue',%s,%s,%s,%s,%s,now(),now(),now(),
                     CASE WHEN %s THEN now() ELSE NULL END,%s,%s,%s,now(),
                     (SELECT count(*) FROM nousergon.llm_trace_v1 WHERE run_id=%s),
                     (SELECT CASE WHEN count(cost_usd_estimate)=count(*) THEN sum(cost_usd_estimate) END
-                     FROM nousergon.llm_trace_v1 WHERE run_id=%s))
+                     FROM nousergon.llm_trace_v1 WHERE run_id=%s),%s)
             ON CONFLICT(run_id) DO UPDATE SET doing=EXCLUDED.doing,last_seen=now(),state_changed_at=now(),
              ended_at=EXCLUDED.ended_at,outcome=EXCLUDED.outcome,reason=EXCLUDED.reason,
-             updated_at=now(),call_count=EXCLUDED.call_count,cost_usd=EXCLUDED.cost_usd""",
+             updated_at=now(),call_count=EXCLUDED.call_count,cost_usd=EXCLUDED.cost_usd,
+             reviewer=CASE WHEN EXCLUDED.reviewer='' THEN praxis.runs.reviewer ELSE EXCLUDED.reviewer END""",
             (claim.token, f"{claim.repo}#{claim.issue}", f"Issue #{claim.issue}", lane, claim.repo,
              claim.issue, step, terminal, step if terminal else None, reason, source,
-             claim.token, claim.token))
+             claim.token, claim.token, reviewer))
 
     def admit(self, issue: Issue, *, adopt_ready: bool = False) -> bool:
         """Insert new work or explicitly adopt an unleased legacy ready issue."""
@@ -161,11 +162,14 @@ class Ledger:
         return rows[0]
 
     def claim(self, lease_seconds: int, *,
-              complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex") -> Claim | None:
+              complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
+              visibilities: tuple[str, ...] = ("public", "private")) -> Claim | None:
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
             raise ValueError("invalid lease duration")
         if not complexities or not set(complexities) <= {"low", "mid", "high"}:
             raise ValueError("invalid complexity filter")
+        if not visibilities or not set(visibilities) <= {"public", "private"}:
+            raise ValueError("invalid visibility filter")
         if lane not in ("codex", "claude-api"):
             raise ValueError("unknown lane")
         token = str(uuid4())
@@ -175,7 +179,7 @@ class Ledger:
               history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now()))
             WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger
               WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
-                AND specification->>'complexity'=ANY(%s)
+                AND specification->>'complexity'=ANY(%s) AND specification->>'visibility'=ANY(%s)
               ORDER BY priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING repo,issue,specification), recorded AS (
               INSERT INTO praxis.runs
@@ -183,7 +187,8 @@ class Ledger:
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
-            (ENGINE, token, lease_seconds, ENGINE, list(complexities), token, lane, "praxis-" + lane))
+            (ENGINE, token, lease_seconds, ENGINE, list(complexities), list(visibilities),
+             token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"]) if rows else None
 
     def assert_owned(self, claim: Claim) -> None:
@@ -307,3 +312,54 @@ class Ledger:
                 cur.execute("UPDATE praxis.sweep_day SET budget_metrics=%s WHERE day=%s",
                             (Json({**previous, **results}), day))
         return {"allowed": bool(results) and all(r["allowed"] for r in results.values()), "models": results}
+
+    def spend(self, meter: dict[str, Any], *, family: str, now: datetime) -> dict[str, Any]:
+        """A dollar-line model's admission: the operator's reading plus this engine's own
+        recorded calls of that family in the period. An unpriced call counts at the bound."""
+        from praxis.budget import spend_allowed
+
+        own: float | None = None
+        try:
+            start = datetime.fromisoformat(meter["period_start"])
+            bound = meter["next_call_usd"]
+            if start.tzinfo is not None and type(bound) in (int, float):
+                row = self._execute("""
+                    SELECT coalesce(sum(cost_usd_estimate),0) AS priced,
+                           count(*) FILTER (WHERE cost_usd_estimate IS NULL) AS unpriced
+                    FROM nousergon.llm_trace_v1
+                    WHERE family=%s AND callsite LIKE 'praxis-%%' AND started_at>=%s""", (family, start))[0]
+                own = float(row["priced"]) + int(row["unpriced"]) * float(bound)
+        except (KeyError, TypeError, ValueError):
+            own = None
+        return spend_allowed(meter, own, now)
+
+    def record_selection(self, now: datetime, selection: dict[str, Any]) -> None:
+        """The latest pairing decision and every refusal reason, beside the day's meters."""
+        day = self.calendar.day(now)
+        start, _ = self.calendar.bounds(day)
+        self._execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at,budget_metrics)
+            VALUES (%s,%s,'open',now(),jsonb_build_object('selection',%s::jsonb))
+            ON CONFLICT(day) DO UPDATE SET budget_metrics=praxis.sweep_day.budget_metrics
+              || jsonb_build_object('selection',%s::jsonb)""",
+            (day, start, Json(selection), Json(selection)))
+
+    def requeue(self, keys: list[tuple[str, int]], *, reason: str) -> int:
+        """Return a first-failure needs_fix row of a still-ready issue to ready, once.
+
+        A second needs_fix stays needs_fix. An expired lease or an uncertain landing is never
+        requeued: its external effects need reconciling by a person first.
+        """
+        if not keys:
+            return 0
+        if not reason.strip():
+            raise ValueError("requeue requires a reason")
+        return len(self._execute("""
+            UPDATE praxis.issue_ledger SET stage='ready',reason=%s,updated_at=now(),since=now(),
+              chain_error=false,done_at=NULL,claim_token='',
+              history=history || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',%s))
+            WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
+              AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[]))
+              AND reason NOT LIKE 'lease expired%%' AND reason NOT LIKE '%%landing uncertain%%'
+              AND (SELECT count(*) FROM jsonb_array_elements(history) h
+                   WHERE h->>'stage'='needs_fix') < 2
+            RETURNING issue""", (reason, reason, ENGINE, [k[0] for k in keys], [k[1] for k in keys])))
