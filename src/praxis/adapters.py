@@ -81,6 +81,12 @@ def edit_surface(files: object) -> str:
             "fails the draft:\n" + "\n".join(f"- {path}" for path in files) + "\n")
 
 
+def commit_message(payload: dict[str, Any]) -> str:
+    """The draft commit, with an anchored trailer linking it to its tracker issue on every route."""
+    tracker = str(payload.get("tracker_repo") or payload["repo"]).split("/")[-1] + f"-I{payload['issue']}"
+    return f"Implement {tracker}\n\nTracker: {tracker}"
+
+
 RED_LINE = re.compile(r"\berror\b|FAILED|ERROR")
 
 
@@ -225,6 +231,21 @@ class GitAdapters:
         self.worktree_repos[tree] = repo
         return repo, tree
 
+    def route(self, payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """The repository's landing route and the branch this claim lands on. A route is data:
+        the branch a draft is cut from, the branch it lands on (`{claim}` names a per-claim
+        branch) and the gate argv. Landing on the base branch itself is a fast-forward."""
+        route = self.config.get("routes", {}).get(payload["repo"])
+        if (not isinstance(route, dict) or not all(isinstance(route.get(k), str) and route[k]
+                                                   for k in ("base", "target"))
+                or not isinstance(route.get("check"), list) or not route["check"]):
+            raise Refusal("no landing route configured for the repository")
+        return route, route["target"].replace("{claim}", payload["claim"])
+
+    def fetched(self, repo: Path, branch: str) -> str:
+        self.git(repo, "fetch", "origin", branch)
+        return self.git(repo, "rev-parse", "origin/" + branch)
+
     def pinned(self, payload: dict[str, Any]) -> tuple[Path, Path]:
         repo, tree = self.context(payload)
         head = payload.get("head", "")
@@ -238,11 +259,11 @@ class GitAdapters:
         credit_lane = payload.get("lane", "codex") == "claude-api"
         if credit_lane and payload["specification"].get("complexity") not in ("low", "mid"):
             raise Refusal("credit lane accepts only low and mid complexity")
+        route, target = self.route(payload)
         repo, tree = self.context(payload)
         if tree.exists():
             raise Refusal("claim worktree already exists; inspect it before retry")
-        self.git(repo, "fetch", "origin", "main", "stage")
-        base = self.git(repo, "rev-parse", "origin/stage")
+        base = self.fetched(repo, route["base"])
         branch = "praxis/" + payload["claim"]
         tree.parent.mkdir(parents=True, exist_ok=True)
         self.git(repo, "worktree", "add", "-b", branch, str(tree), base)
@@ -282,12 +303,12 @@ class GitAdapters:
             raise Refusal(f"draft changed {len(changed - allowed)} file(s) outside the issue files")
         self.git(tree, "add", "--", *sorted(changed))
         if self.git(tree, "diff", "--cached", "--name-only"):
-            self.git(tree, "commit", "-m", f"Implement issue #{payload['issue']}")
+            self.git(tree, "commit", "-m", commit_message(payload))
         head = self.git(tree, "rev-parse", "HEAD")
         if head == base:
             raise Refusal("draft produced no commit")
         self.git(tree, "push", "origin", f"HEAD:refs/heads/{branch}")
-        return {"head": head, "base": base, "branch": branch,
+        return {"head": head, "base": base, "branch": branch, "target": target,
                 "family": "anthropic" if credit_lane else "openai"}
 
     def review(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -349,7 +370,7 @@ class GitAdapters:
         _, tree = self.pinned(payload)
         self.authorize(payload, tree)
         argv = [str(a).replace("{head}", payload["head"]).replace("{base}", payload["base"])
-                for a in self.config["check_command"]]
+                for a in self.route(payload)[0]["check"]]
         try:
             self.command(argv, tree)
         except CommandFailed as exc:
@@ -363,20 +384,21 @@ class GitAdapters:
         return {"head": payload["head"], "passed": True}
 
     def land(self, payload: dict[str, Any]) -> dict[str, Any]:
+        route, target = self.route(payload)
         repo, tree = self.pinned(payload)
         self.authorize(payload, tree)
-        self.git(repo, "fetch", "origin", "stage")
-        if self.git(repo, "rev-parse", "origin/stage") != payload["base"]:
+        if target == route["base"] and self.fetched(repo, target) != payload["base"]:
             # Refused before any push: nothing landed, so this is a certain outcome, not an
             # uncertain landing. The runner records needs_fix and intake may requeue it once.
-            return {"head": payload["head"], "landed": False, "pushed": False, "target": "stage",
-                    "reason": "stage moved since review; new review required"}
+            return {"head": payload["head"], "landed": False, "pushed": False, "target": target,
+                    "reason": f"{target} moved since review; new review required"}
         self.git(tree, "merge-base", "--is-ancestor", payload["base"], payload["head"])
-        self.git(tree, "push", "origin", f"{payload['head']}:refs/heads/stage")
-        remote = self.git(repo, "ls-remote", "origin", "refs/heads/stage").split()
+        # Never forced: a per-claim branch is new, and the base branch only fast-forwards.
+        self.git(tree, "push", "origin", f"{payload['head']}:refs/heads/{target}")
+        remote = self.git(repo, "ls-remote", "origin", f"refs/heads/{target}").split()
         if not remote or remote[0] != payload["head"]:
-            raise ValueError("stage push could not be verified")
-        return {"head": payload["head"], "landed": True, "target": "stage", "commit": remote[0]}
+            raise ValueError("landing push could not be verified")
+        return {"head": payload["head"], "landed": True, "target": target, "commit": remote[0]}
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         if step == "budget":

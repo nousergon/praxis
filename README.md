@@ -5,7 +5,7 @@ family against a repository's issue backlog: one queue, cross-family review, pla
 pull-request landing, and one usage stop per model.
 
 **Status: early.** The sequential runner claims ready issues from Postgres, drafts an isolated
-branch, obtains independent exact-head review, and lands through configured stage checks.
+branch, obtains independent exact-head review, and lands through each repository's configured route and checks.
 See [the operator contract](docs/ledger.md). Deployment configuration is supplied separately.
 The optional [custodial credit lane](docs/credit-lane.md) adds bounded API drafting
 with opposite-family review and durable usage receipts.
