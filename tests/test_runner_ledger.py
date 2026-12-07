@@ -31,9 +31,17 @@ def issue(number=1, **kwargs):
 
 
 def test_missing_spec_cannot_enter_ready(ledger):
+    with pytest.raises(ValueError, match="checks"):
+        ledger.admit(Issue("example/project", 1, ["a.py"], [], ["Works"], "public", "low"))
     with pytest.raises(ValueError, match="files"):
-        ledger.admit(Issue("example/project", 1, [], ["pytest"], ["Works"], "public", "low"))
+        ledger.admit(Issue("example/project", 1, [""], ["pytest"], ["Works"], "public", "low"))
     assert ledger.preview() == []
+
+
+def test_an_issue_with_no_declared_files_enters_ready(ledger):
+    """No Files paths: no edit surface is declared and the route's gate is the bound."""
+    assert ledger.admit(Issue("example/project", 1, [], ["pytest"], ["Works"], "public", "low"))
+    assert [row["issue"] for row in ledger.preview()] == [1]
 
 
 def test_claim_is_atomic_and_fenced(ledger):
