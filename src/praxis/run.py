@@ -298,7 +298,7 @@ class Runner:
         payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
         if waiver:
-            # Operator waiver: land on checks alone; the authority check still holds red lines.
+            # Operator waiver: land on checks alone; a red line's merge is still held.
             self.step, self.review_family = "review", ""
             self.ledger.record_run(claim, lane=self.lane, step="review", reviewer="waived")
             review = {"head": head, "review": "waived", "waived_until": waiver, "family": "",

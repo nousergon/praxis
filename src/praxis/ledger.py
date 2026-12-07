@@ -71,9 +71,10 @@ class Issue:
             raise ValueError("target_repo must be owner/name")
         if type(self.issue) is not int or self.issue < 1:
             raise ValueError("issue must be a positive integer")
+        # An empty `files` declares no edit surface: the route's gate is the bound.
         for name in ("files", "checks", "acceptance"):
             values = getattr(self, name)
-            if not isinstance(values, list) or not values or any(
+            if not isinstance(values, list) or (name != "files" and not values) or any(
                 not isinstance(v, str) or not v.strip() for v in values
             ):
                 raise ValueError(f"{name} must contain nonempty strings")

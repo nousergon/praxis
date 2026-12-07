@@ -138,6 +138,16 @@ def test_draft_outside_issue_files_is_refused_before_push(repository):
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
+def test_a_draft_with_no_declared_files_is_bounded_by_the_route_gate_only(repository):
+    adapter, repo, remote = repository
+    adapter.models["codex"]["draft_argv"] = [
+        sys.executable, "-c", "from pathlib import Path; Path('outside.txt').write_text('fine')"]
+    p = payload()
+    p["specification"]["files"] = []
+    p.update(adapter.invoke("draft", p))
+    assert "reason" not in p and git(repo, "show", p["head"] + ":outside.txt") == "fine"
+
+
 def test_draft_cannot_redirect_host_git_to_worktree_metadata(repository):
     adapter, _, remote = repository
     adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",

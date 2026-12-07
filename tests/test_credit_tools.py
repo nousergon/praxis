@@ -33,6 +33,18 @@ def test_tool_refuses_undeclared_paths(tmp_path, path):
         execute("write_file", {"path": path, "content": "bad"}, tmp_path, ["example.py"], lambda: "ok")
 
 
+@pytest.mark.parametrize("path", ["../outside", ".git/config", "/tmp/outside"])
+def test_no_declared_files_bounds_tools_by_the_worktree_only(tmp_path, path):
+    """An empty Files list declares no edit surface (the route's gate is the bound): any worktree
+    path is open, and the worktree, `.git` and absolute paths stay closed."""
+    from praxis.credit_tools import execute
+    wrote = execute("write_file", {"path": "any/new.py", "content": "x"}, tmp_path, [], lambda: "ok")
+    assert wrote == "written"
+    assert execute("read_file", {"path": "any/new.py"}, tmp_path, [], lambda: "ok") == "x"
+    with pytest.raises(ValueError):
+        execute("write_file", {"path": path, "content": "bad"}, tmp_path, [], lambda: "ok")
+
+
 def test_symlink_cannot_escape_tree(tmp_path):
     from praxis.credit_tools import execute
     (tmp_path / "escape").symlink_to(tmp_path.parent)
