@@ -1,49 +1,16 @@
-"""Router-owned credit endpoint; no provider address, key or paid fallback here."""
+"""The credit drafter's client: a thin caller of the router. Loopback helpers shared with chat."""
 from __future__ import annotations
 
 import json
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from decimal import ROUND_CEILING, Decimal
 from email.message import Message
-from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 
-from praxis.budget import credit_allowed
-from praxis.process import Refusal
+from praxis.process import CommandFailed, Refusal
 from praxis.telemetry import receipt
-
-#: The custodial proxy's own error messages, each with the fixed text a needs_fix may carry.
-#: Matched in order: an admission refusal is wrapped inside the proxy's "could not reach" text.
-PROXY_REFUSALS = (
-    ("credit admission refused", "credit proxy refused admission; no upstream request sent"),
-    ("BLOCKED by LLM egress proxy", "credit proxy DLP blocked the request"),
-    ("LLM egress proxy could not scan", "credit proxy could not scan the request"),
-    ("LLM egress proxy could not reach upstream", "credit proxy could not reach the provider"),
-)
-
-
-def proxy_refusal(exc: urllib.error.HTTPError) -> Refusal | None:
-    """The custodial proxy's own refusal as a fixed message, or None for any other error.
-
-    A bare `HTTPError status=502` cannot say whether the proxy refused admission before any
-    upstream request or the provider failed, and those need different fixes. Only the proxy's
-    own error text is matched. A provider's error body is never forwarded.
-    """
-    try:
-        body = json.loads(exc.read(65536) or b"{}")
-    except (ValueError, OSError):
-        return None
-    error = body.get("error") if isinstance(body, dict) else None
-    message = error.get("message") if isinstance(error, dict) else None
-    if not isinstance(message, str):
-        return None
-    for marker, text in PROXY_REFUSALS:
-        if marker in message:
-            return Refusal(f"HTTP {exc.code}: {text}")
-    return None
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -80,83 +47,50 @@ def read(request: urllib.request.Request | str, timeout: int) -> dict[str, Any]:
     return result
 
 
-def route_config(route: dict[str, Any], plan: str, provider: str) -> dict[str, Any]:
-    """The resolver's native custodial contract for the configured plan."""
-    base = loopback(route, {"plan": plan, "provider": provider, "wire": "anthropic"})
-    return {"model": route["deployment_id"], "url": base + "/v1/messages",
-            "health_url": base + "/__proxy_health__",
-            "headers": {"X-Upstream-Host": route["upstream_host"]}}
-
-
 class CreditClient:
-    def __init__(self, route: dict[str, Any], config: dict[str, Any], *, plan: str, provider: str,
-                 source: str, family: str, timeout: int, emit: Callable[[dict[str, Any]], None]) -> None:
-        self.route = route_config(route, plan, provider)
-        self.source, self.family = source, family
-        self.config, self.timeout, self.emit = config, timeout, emit
-        # Read the proxy's existing pricing contract, not a second provider configuration.
-        self.policy = json.loads(Path(config["policy_file"]).read_text())
-        self.max_tokens = config["max_tokens"]
-        if (type(self.max_tokens) is not int or not 1 <= self.max_tokens <= self.policy["max_output_tokens"]
-                or type(self.policy["max_input_tokens"]) is not int or self.policy["max_input_tokens"] < 1):
-            raise ValueError("invalid token bounds")
-        self.rates = {tier: {k: Decimal(str(v)) for k, v in prices.items()}
-                      for tier, prices in self.policy["prices"].items()}
-        if any(not (price := self.rates[tier][key]).is_finite() or price <= 0 for tier in ("standard", "long")
-               for key in ("input", "output", "cache_read", "cache_write")):
-            raise ValueError("invalid credit price")
+    """A thin caller of the router's credit Messages call (`krepis.router messages`).
 
-    def admitted(self, body: bytes) -> bool:
-        if len(body) > 1_000_000:
-            raise ValueError("credit request too large")
-        input_bound = min(self.policy["max_input_tokens"], 2 * len(body) + 8192)
-        input_rate = max(self.rates[t][k] for t in ("standard", "long")
-                         for k in ("input", "cache_read", "cache_write"))
-        output_rate = max(self.rates[t]["output"] for t in ("standard", "long"))
-        bound = int((input_bound * input_rate + self.max_tokens * output_rate)
-                    .to_integral_value(rounding=ROUND_CEILING))
-        health = read(self.route["health_url"], self.timeout)
-        state = health.get("credit_budget", {})
-        enforced = state.get("reserve_microusd")
-        return (health.get("credit_upstream_retry_allowed") is False and type(enforced) is int
-                and enforced >= self.config["reserve_microusd"]
-                and credit_allowed(state, reserve=self.config["reserve_microusd"], bound=bound))
+    The router resolves the plan, shapes the request to the custodial proxy's funded fields,
+    gates it on the proxy's credit health, makes one attempt, names the proxy's refusals and
+    prices the answer. This class only records the call and maps the router's answer: a
+    certain refusal (router exit 3) is a `Refusal` a needs_fix can carry; anything else raises.
+    """
+
+    def __init__(self, call: Callable[[list[str], str], str], config: dict[str, Any], *, plan: str,
+                 source: str, family: str, timeout: int, emit: Callable[[dict[str, Any]], None]) -> None:
+        self.call, self.plan, self.source, self.family = call, plan, source, family
+        self.timeout, self.emit = timeout, emit
+        self.max_tokens, self.reserve = config["max_tokens"], config["reserve_microusd"]
+        if any(type(v) is not int or v < 1 for v in (self.max_tokens, self.reserve)):
+            raise ValueError("invalid credit bounds")
+
+    def router(self, *extra: str, request: dict[str, Any] | None = None) -> dict[str, Any]:
+        argv = ["messages", self.plan, "--reserve-microusd", str(self.reserve),
+                "--timeout", str(self.timeout)]
+        try:
+            return json.loads(self.call([*argv, *extra], json.dumps(request) if request else ""))
+        except CommandFailed as exc:
+            refused = json.loads(exc.output or "{}").get("refused") if exc.returncode == 3 else None
+            if not isinstance(refused, str):
+                raise
+            raise Refusal(refused) from None
+
+    def admitted(self) -> bool:
+        """The router's own answer: the credit route is open above the reserve (nothing is sent)."""
+        try:
+            return self.router("--check") == {"open": True}
+        except Refusal:
+            return False
 
     def send(self, messages: list[dict[str, Any]], *, run_id: str, step: str,
              tools: list[dict[str, Any]] | None = None,
              tool_choice: dict[str, Any] | None = None) -> dict[str, Any]:
-        body = {"model": self.route["model"], "max_tokens": self.max_tokens,
-                "messages": messages, "metadata": {"user_id": f"{self.source}:{run_id}:{step}"}}
-        if tools:
-            body["tools"] = tools
-        if tool_choice:
-            if not tools:
-                raise ValueError("tool choice requires declared tools")
-            body["tool_choice"] = tool_choice
-        data = json.dumps(body).encode()
-        if not self.admitted(data):
-            raise Refusal("credit cannot cover this call and reserve")
         with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
-                     model=self.route["model"]) as event:  # Durable record before a physical request.
-            result = read(urllib.request.Request(self.route["url"], method="POST", data=data,
-                headers={**self.route["headers"], "Content-Type": "application/json",
-                         "anthropic-version": "2023-06-01", "x-api-key": "custodial-placeholder",
-                         "x-llm-trace-id": event["call_id"]}), self.timeout)
-            if result.get("model") != self.route["model"] or not result.get("id"):
-                raise Refusal("incomplete or unexpected provider receipt")
-            usage = result.get("usage", {})
-            counts = {k: usage.get(k, 0 if k.startswith("cache_") else None) for k in (
-                "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}
-            if any(type(v) is not int or v < 0 for v in counts.values()):
-                raise Refusal("unknown token usage")
-            total_input = sum(v for k, v in counts.items() if k != "output_tokens")
-            prices = self.rates["long" if total_input > 200_000 else "standard"]
-            cost = sum(counts[k] * prices[p] for k, p in {
-                "input_tokens": "input", "output_tokens": "output", "cache_read_input_tokens": "cache_read",
-                "cache_creation_input_tokens": "cache_write"}.items())
-            event.update(status="success", usage=counts, response_id=result["id"],
-                         cost_usd=float(cost / 1_000_000))
-            # max_tokens is a complete, billed answer cut at the output bound: the caller decides.
-            if result.get("stop_reason") not in ("end_turn", "tool_use", "max_tokens"):
-                raise Refusal("incomplete provider response")
-            return result
+                     model=self.plan) as event:  # Durable record before a physical request.
+            answer = self.router(request={
+                "messages": messages, "max_tokens": self.max_tokens,
+                "tools": tools, "tool_choice": tool_choice,
+                "user_id": f"{self.source}:{run_id}:{step}", "trace_id": event["call_id"]})
+            event.update(status="success", usage=answer["usage"], response_id=answer["id"],
+                         model=answer["model"], cost_usd=answer["cost_usd"])
+            return answer

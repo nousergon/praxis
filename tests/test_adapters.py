@@ -171,46 +171,19 @@ def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
     adapter, repo, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    captured = {}
-    from test_credit import client
-    from test_credit import response as credit_response
-    api, _, _ = client(monkeypatch, repo.parent, [])
+    from test_credit import ANSWER, client
+    verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "toolu_test", "name": "verdict",
+         "input": {"verdict": "pass", "reason": "Meets acceptance"}}]}
+    api, calls, _ = client(verdict)
     adapter.client = lambda name, payload=None: api
     adapter.config["review"] = {"max_tokens": 1000}
-
-    def response(request, timeout):
-        if not isinstance(request, str):
-            captured["body"] = json.loads(request.data)
-
-        class Response:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                pass
-
-            def read(self, limit):
-                if isinstance(request, str):
-                    from test_credit import state
-                    return json.dumps({"credit_upstream_retry_allowed": False, "credit_budget":
-                        state(ceiling_microusd=1000000, available_microusd=998500,
-                              reserve_microusd=2000)}).encode()
-                return json.dumps(credit_response(stop_reason="tool_use", content=[
-                    {"type": "tool_use", "id": "toolu_test", "name": "verdict",
-                     "input": {"verdict": "pass", "reason": "Meets acceptance"}}],
-                    usage={"input_tokens": 10, "output_tokens": 5})).encode()
-        return Response()
-
     p["reviewer"] = "claude-api"
-    monkeypatch.setenv("TEST_REVIEW_KEY", "synthetic")
-    class Opener:
-        open = staticmethod(response)
-
-    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
     result = adapter.invoke("review", p)
     assert result["head"] == p["head"]
     assert result["family"] == "anthropic"
     assert result["usage"]["input_tokens"] == 10
+    captured = {"body": calls[0][1]}
     prompt = captured["body"]["messages"][0]["content"]
     assert p["head"] in prompt and "+after" in prompt and "File has the new value" in prompt
     # The verdict is a forced, schema-shaped tool call, never free text to be parsed.

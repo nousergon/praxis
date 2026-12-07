@@ -1,12 +1,10 @@
 """Minimal read/edit/test loop; model output never selects an executable command."""
 from __future__ import annotations
 
-import urllib.error
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from praxis.credit import proxy_refusal
 from praxis.process import Refusal
 
 
@@ -58,38 +56,6 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
     return "written"
 
 
-#: The fields of each block type an assistant turn may repeat: exactly what the custodial proxy
-#: funds. It refuses any other field or block type before sending anything upstream.
-ECHO_FIELDS = {"text": ("type", "text"), "tool_use": ("type", "id", "name", "input")}
-
-
-def echo(content: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """An assistant turn as the next request repeats it, each block cut to its declared fields.
-
-    A response block can carry fields a request block may not (a provider-added field such as
-    a null citation list). Repeating the response verbatim lets one such field fail every later
-    turn at the proxy. A block type outside the declared vocabulary is refused here, by name.
-    """
-    blocks = []
-    for block in content:
-        fields = ECHO_FIELDS.get(block.get("type")) if isinstance(block, dict) else None
-        if fields is None or any(name not in block for name in fields):
-            raise Refusal("unsupported response block in a draft turn")
-        blocks.append({name: block[name] for name in fields})
-    return blocks
-
-
-def send(api: Messages, messages: list[dict[str, Any]], run_id: str) -> dict[str, Any]:
-    """One drafting call. A custodial proxy refusal becomes a named Refusal, not a bare status."""
-    try:
-        return api.send(messages, tools=TOOLS, run_id=run_id, step="draft")
-    except urllib.error.HTTPError as exc:
-        refusal = proxy_refusal(exc)
-        if refusal is None:
-            raise
-        raise refusal from None
-
-
 def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
           checks: Callable[[], str], max_turns: int) -> str:
     """Run the tool loop on ``task``, the same prompt every drafter gets (edit surface, landing
@@ -101,7 +67,7 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         "Work only through read_file, write_file and run_checks. Read repository instructions, run "
         "checks after edits, and finish with a short result.\n" + task}]
     for _ in range(max_turns):
-        result = send(api, messages, payload["run_id"])
+        result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
         content = result.get("content")
         if not isinstance(content, list) or not 1 <= len(content) <= 100:
             return "invalid tool response"
@@ -112,7 +78,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
             return "draft response hit the output token limit"
         if result["stop_reason"] != "tool_use" or not calls:
             return "incomplete tool turn"
-        messages.append({"role": "assistant", "content": echo(content)})
+        # The router repeats the turn in the proxy's funded vocabulary, or refuses it by name.
+        messages.append({"role": "assistant", "content": content})
         outputs = []
         for call in calls:
             try:

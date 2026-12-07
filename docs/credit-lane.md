@@ -13,21 +13,23 @@ The native adapter requires these operator-owned settings:
 
 | Setting | Contract |
 | --- | --- |
-| `router_command` | Executable argv for Krepis router, version 0.59.131 or newer |
+| `router_command` | Executable argv for Krepis router, version 0.59.134 or newer (`messages`, `messages --check`) |
 | `router_context` | Resolver execution context |
 | `router_registry` | Local registry path passed only to the resolver |
 | `trace_spool` | Durable writable directory shared by adapters and runner |
-| `credit.policy_file` | Existing proxy policy containing token bounds and prices |
 | `credit.reserve_microusd` | Nonnegative retained credit reserve |
 | `credit.max_tokens`, `credit.max_turns` | Positive bounds for each response and draft loop |
 | `check_runtime_paths` | Dependency directories mounted read-only for draft checks |
 | `draft_check_commands` | Repository to trusted check argv lists |
 
 Existing repository, worktree, pacing, authority, check and landing configuration
-still applies. The resolver alone supplies the deployment model and endpoint.
+still applies. A `credit` model is called only through the router's `messages` command:
+the router resolves the plan, shapes each request to the custodial proxy's funded fields,
+gates it on the proxy's credit health, makes one attempt, names the proxy's refusals and
+prices the answer (`krepis.credit_messages`). Praxis records the call and maps the answer:
+the router's refusal (exit 3) is a named needs_fix; any other router failure is a chain error.
 The custodial proxy keeps authentication and must atomically enforce the reserve,
-advertise it in its health response, and prohibit upstream retries. Missing or
-stale health, credit exhaustion, redirects and model mismatches stop the lane.
+advertise it in its health response, and prohibit upstream retries.
 
 The Messages transport provides bounded file reads, edits and configured checks.
 Linux `bwrap` must successfully isolate checks before any draft call: no network,

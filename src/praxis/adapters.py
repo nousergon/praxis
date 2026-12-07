@@ -112,15 +112,17 @@ class GitAdapters:
     def client(self, name: str, payload: dict[str, Any] | None = None) -> CreditClient | ChatClient:
         """The router-resolved client for a `credit` or `chat` row; chat sends within `payload`'s headroom."""
         spec = self.models[name]
-        wire = ["--wire", "openai"] if spec["transport"] == "chat" else []
-        route = json.loads(self.command(
-            [*self.config["router_command"], "resolve-target", spec["target"], "--exec-context",
-             self.config["router_context"], *wire], Path.cwd(),
-            environment={"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}))
-        common = {"provider": spec["provider"], "source": "praxis-" + name, "family": spec["family"],
-                  "timeout": self.timeout, "emit": Spool(Path(self.config["trace_spool"])).emit}
+
+        def router(args: list[str], text: str = "") -> str:
+            argv = [*self.config["router_command"], *args, "--exec-context", self.config["router_context"]]
+            registry = {"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}
+            return self.command(argv, Path.cwd(), text, environment=registry)
+        common = {"source": "praxis-" + name, "family": spec["family"], "timeout": self.timeout,
+                  "emit": Spool(Path(self.config["trace_spool"])).emit}
         if spec["transport"] == "credit":
-            return CreditClient(route, self.config["credit"], plan=spec["target"], **common)
+            return CreditClient(router, self.config["credit"], plan=spec["target"], **common)
+        route = json.loads(router(["resolve-target", spec["target"], "--wire", "openai"]))
+        common["provider"] = spec["provider"]
         left = ((payload or {}).get("spend_left_usd") or {}).get(name)
         return ChatClient(route, max_tokens=spec["max_tokens"], left_usd=left, **common)
 
@@ -403,7 +405,7 @@ class GitAdapters:
             try:
                 client = self.client(name)
                 if spec["meter"] == "credit":
-                    result.setdefault("credit", {})[name] = {"allowed": client.admitted(b"{}")}
+                    result.setdefault("credit", {})[name] = {"allowed": client.admitted()}
                 elif isinstance(meter := result.get("models", {}).get(spec["meter_key"]), dict) and meter:
                     # Admission needs room for the smallest call, a review holds its largest; each
                     # real call is then admitted at its own request's bound against the hold (chat.send).
