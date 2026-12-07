@@ -370,6 +370,16 @@ def roles(config: dict[str, Any], models: dict[str, dict[str, Any]], args: argpa
     return ([args.canary], reviewers) if models[args.canary]["draft"] else (drafters, [args.canary])
 
 
+def waiver(config: dict[str, Any], models: dict[str, dict[str, Any]],
+           args: argparse.Namespace) -> dict[str, Any] | None:
+    """The worker's review waiver. A drafting canary runs exactly as the worker does, so it reads the
+    same waiver; a reviewing canary (its row drafts nothing) takes none, since a waived review would
+    leave the model under test unused."""
+    if args.canary and not models[args.canary]["draft"]:
+        return None
+    return config.get("review_waiver")
+
+
 def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     """The configured runner. Its orders are fallback lists: the first allowed drafter with an
     allowed opposite-family reviewer runs."""
@@ -389,7 +399,7 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
                   CommandAdapters(commands, timeout), lease_seconds=lease, models=models,
                   trace_spool=Path(spool) if spool else None, drafters=drafters, reviewers=reviewers,
-                  item=args.item, review_waiver=None if args.canary else config.get("review_waiver"))
+                  item=args.item, review_waiver=waiver(config, models, args))
 
 
 def main() -> int:

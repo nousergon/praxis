@@ -317,3 +317,15 @@ def test_a_canary_takes_one_role_and_changes_no_order():
                 Namespace(canary="gemini", item="x#1", lane="codex")):
         with pytest.raises(ValueError, match="a canary needs"):
             roles(config, MODELS, bad, ["codex"])
+
+
+def test_a_drafting_canary_reads_the_workers_review_waiver_and_a_reviewing_one_none():
+    from argparse import Namespace
+
+    from praxis.run import waiver
+    granted = {"active": True, "until": "2026-12-14T23:59:00+00:00"}
+    config = {"review_waiver": granted}
+    assert waiver(config, MODELS, Namespace(canary=None, item=None, lane=None)) == granted
+    assert waiver(config, MODELS, Namespace(canary="claude-api", item="o/r#1", lane=None)) == granted
+    assert waiver(config, MODELS, Namespace(canary="gemini", item="o/r#1", lane=None)) is None
+    assert waiver({}, MODELS, Namespace(canary="claude-api", item="o/r#1", lane=None)) is None
