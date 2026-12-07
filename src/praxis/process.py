@@ -74,6 +74,12 @@ def failure_summary(text: str) -> str:
         position = re.search(r": line ([0-9]{1,9}) column ([0-9]{1,9}) \(char [0-9]{1,9}\)$", detail)
         if position:
             return f"{kind} line={position[1]} column={position[2]}"
+    if kind == "CommandFailed":
+        # Praxis's own message names the program and its exit status; the stderr tail after
+        # them is a child's output and is not forwarded.
+        failed = re.match(r" adapter command failed: ([A-Za-z0-9_.+-]{1,64}) exited (-?[0-9]{1,4})\b", detail)
+        if failed:
+            return f"{kind}: {failed[1]} exited {failed[2]}"
     if kind == "HTTPError":
         status = re.match(r" HTTP Error ([1-5][0-9]{2}):", detail)
         if status:
