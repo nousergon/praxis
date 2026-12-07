@@ -287,7 +287,8 @@ class Ledger:
         """Sweep-day outcomes for claims made by this engine, never draft counts as output."""
         start, end = self.calendar.bounds(day)
         rows = self._execute("""
-            SELECT stage,reason,chain_error,lease_until,history FROM praxis.issue_ledger
+            SELECT l.repo||'#'||l.issue AS item,coalesce(r.lane,'unknown') AS drafter,stage,chain_error,history
+            FROM praxis.issue_ledger l LEFT JOIN praxis.runs r ON r.run_id=l.claim_token
             WHERE engine=%s AND EXISTS (
               SELECT 1 FROM jsonb_array_elements(history) h
               WHERE h->>'stage'='claimed'
@@ -296,13 +297,14 @@ class Ledger:
             """, (ENGINE, start, end))
         result = {name: sum(r["stage"] == name for r in rows) for name in ("landed", "needs_fix")}
         result["claimed"] = len(rows)
+        # Each landing names its drafter: the run's lane is the model that drafted the claimed item.
+        result["drafted_by"] = {r["item"]: r["drafter"] for r in rows if r["stage"] == "landed"}
         result["unresolved"] = sum(r["stage"] not in ("landed", "needs_fix") for r in rows)
         result["chain_errors"] = sum(bool(r["chain_error"]) for r in rows)
         result["expired_leases"] = sum(any(
             str(h.get("reason", "")).startswith("lease expired") for h in r["history"]) for r in rows)
-        result["ready"] = self._execute(
-            "SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND stage='ready'",
-            (ENGINE,))[0]["n"]
+        result["ready"] = self._execute("SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND "
+                                        "stage='ready'", (ENGINE,))[0]["n"]
         result["complete_day"] = end <= datetime.now(UTC)
         result["clean"] = bool(result["complete_day"] and result["landed"] >= 1 and not any(
             result[k] for k in ("unresolved", "chain_errors", "expired_leases")))
