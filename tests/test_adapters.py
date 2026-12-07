@@ -110,12 +110,15 @@ def test_stage_movement_refuses_landing(repository):
     assert git(remote, "rev-parse", "stage") == moved
 
 
-def test_draft_outside_issue_files_is_refused(repository):
-    adapter, _, _ = repository
+def test_draft_outside_issue_files_is_refused_before_push(repository):
+    adapter, _, remote = repository
     adapter.config["draft_command"] = [
         sys.executable, "-c", "from pathlib import Path; Path('outside.txt').write_text('bad')"]
-    with pytest.raises(ValueError, match="outside"):
-        adapter.invoke("draft", payload())
+    p = payload()
+    assert adapter.invoke("draft", p) == {
+        "drafted": False, "pushed": False, "family": "openai",
+        "reason": "draft changed 1 file(s) outside the issue files"}
+    assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
 def test_draft_cannot_redirect_host_git_to_worktree_metadata(repository):
@@ -267,8 +270,10 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(repository, monke
             "input": {"path": "example.txt", "content": "credit change"}}]},
         {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
     ]
+    sent = []
     class Api:
-        def send(self, *args, **kwargs):
+        def send(self, messages, **kwargs):
+            sent.append(messages[0]["content"])
             return replies.pop(0)
     monkeypatch.setattr(adapter, "credit_client", lambda: Api())
     original = adapter.command
@@ -280,6 +285,8 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(repository, monke
                           draft_check_commands={"example/project": [["python", "-m", "pytest"]]})
     result = adapter.invoke("draft", p)
     assert result["family"] == "anthropic"
+    # The credit drafter gets the same edit surface as every drafter, not a bare specification.
+    assert "Change only these files" in sent[0] and "- example.txt" in sent[0]
     assert git(repo, "show", result["head"] + ":example.txt") == "credit change"
     assert (repo / "example.txt").read_text() == "before\n"
 
@@ -425,8 +432,19 @@ def test_a_praxis_refusal_reaches_the_needs_fix_reason():
 def test_a_draft_with_no_changes_says_so(repository):
     adapter, _, _ = repository
     adapter.config["draft_command"] = [sys.executable, "-c", "pass"]
-    with pytest.raises(ValueError, match="^draft made no changes$"):
-        adapter.invoke("draft", payload())
+    result = adapter.invoke("draft", payload())
+    assert (result["drafted"], result["pushed"], result["reason"]) == (False, False, "draft made no changes")
+
+
+def test_a_draft_that_produced_no_commit_is_refused_before_push(repository):
+    adapter, _, _ = repository
+    # The model rewrote a declared file with its current content: changed, but no new commit.
+    adapter.config["draft_command"] = [sys.executable, "-c",
+        "from pathlib import Path; p = Path('example.txt'); p.write_text(p.read_text())"]
+    adapter.git = lambda tree, *args, real=adapter.git: (
+        "example.txt" if args[:2] == ("diff", "--name-only") else real(tree, *args))
+    result = adapter.invoke("draft", payload())
+    assert result["reason"] == "draft produced no commit" and result["pushed"] is False
 
 
 def test_the_drafter_is_told_which_files_it_may_change(repository):

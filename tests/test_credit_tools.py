@@ -20,7 +20,7 @@ def test_edit_and_test_loop_changes_only_declared_files(tmp_path):
             if len(replies) == 1:
                 assert messages[-1]["content"][0]["content"] == "passed"
             return replies.pop(0)
-    draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}},
+    draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
           checks=lambda: checks.append(True) or "passed", max_turns=3)
     assert (tmp_path / "example.py").read_text() == "after"
     assert checks == [True]
@@ -72,7 +72,7 @@ def test_a_turn_is_repeated_with_only_the_fields_the_proxy_funds(tmp_path):
         def send(self, messages, **kwargs):
             seen.append(json.loads(json.dumps(messages)))
             return replies.pop(0)
-    draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}},
+    draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
           checks=lambda: "passed", max_turns=3)
     assert seen[1][1] == {"role": "assistant", "content": [
         {"type": "text", "text": "editing"},
@@ -89,7 +89,7 @@ def test_an_undeclared_response_block_is_refused_by_name(tmp_path):
                 {"type": "thinking", "thinking": "", "signature": "x"},
                 {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}
     with pytest.raises(Refusal, match="^unsupported response block in a draft turn$"):
-        draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}},
+        draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
               checks=lambda: "passed", max_turns=3)
 
 
@@ -111,7 +111,7 @@ def test_a_custodial_proxy_refusal_is_named(tmp_path, message, expected):
             raise urllib.error.HTTPError("http://127.0.0.1/v1/messages", 502, "Bad Gateway", {},
                                          io.BytesIO(body.encode()))
     with pytest.raises(Refusal) as caught:
-        draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}},
+        draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
               checks=lambda: "passed", max_turns=3)
     assert str(caught.value) == expected
 
@@ -128,5 +128,22 @@ def test_a_provider_error_body_is_never_forwarded(tmp_path):
             raise urllib.error.HTTPError("http://127.0.0.1/v1/messages", 529, "Overloaded", {},
                                          io.BytesIO(body.encode()))
     with pytest.raises(urllib.error.HTTPError):
-        draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}},
+        draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
               checks=lambda: "passed", max_turns=3)
+
+
+@pytest.mark.parametrize("replies, why", [
+    ([{"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "r", "name": "read_file",
+       "input": {"path": "example.py"}}]}] * 2, "draft tool turn limit reached (2 turns)"),
+    ([{"stop_reason": "max_tokens", "content": [{"type": "text", "text": "cut"}]}], "incomplete tool turn"),
+    ([{"stop_reason": "end_turn", "content": []}], "invalid tool response"),
+])
+def test_a_model_output_the_rules_turn_down_is_a_reason_not_a_chain_error(tmp_path, replies, why):
+    # 2026-12-07: these raised, so a draft the model got wrong counted as a broken chain.
+    from praxis.credit_tools import draft
+    (tmp_path / "example.py").write_text("x")
+    class Api:
+        def send(self, messages, **kwargs):
+            return replies.pop(0)
+    assert draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
+                 checks=lambda: "passed", max_turns=2) == why

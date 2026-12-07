@@ -255,6 +255,19 @@ class GitAdapters:
             raise Refusal("worktree changed after drafting")
         return repo, tree
 
+    def sandboxed_checks(self, repo: str, tree: Path, runtime: list[Path]) -> str:
+        """The operator's draft checks, run in the sandbox for the credit drafter's run_checks tool."""
+        commands = self.config["draft_check_commands"][repo]
+        if not commands:
+            raise Refusal("draft checks not configured")
+        results = []
+        for argv in commands:
+            try:
+                results.append(self.command(sandbox_command(argv, tree, runtime), tree))
+            except RuntimeError:
+                results.append("configured check failed")
+        return "\n".join(results)
+
     def draft(self, payload: dict[str, Any]) -> dict[str, Any]:
         credit_lane = payload.get("lane", "codex") == "claude-api"
         if credit_lane and payload["specification"].get("complexity") not in ("low", "mid"):
@@ -278,38 +291,30 @@ class GitAdapters:
             runtime = [Path(p) for p in self.config["check_runtime_paths"]]
             # Exercise the actual isolation before making any drafting call.
             self.command(sandbox_command(["/usr/bin/true"], tree, runtime), tree)
-            def checks() -> str:
-                commands = self.config["draft_check_commands"][payload["repo"]]
-                if not commands:
-                    raise Refusal("draft checks not configured")
-                results = []
-                for argv in commands:
-                    try:
-                        results.append(self.command(sandbox_command(argv, tree, runtime), tree))
-                    except RuntimeError:
-                        results.append("configured check failed")
-                return "\n".join(results)
-            draft(self.credit_client(), tree, payload, checks=checks,
-                  max_turns=self.config["credit"]["max_turns"])
+            why = draft(self.credit_client(), tree, payload, prompt,
+                        checks=lambda: self.sandboxed_checks(payload["repo"], tree, runtime),
+                        max_turns=self.config["credit"]["max_turns"])
         else:
             self.native_call(self.config["draft_command"], tree, prompt, payload, "draft")
+            why = ""
+        family = "anthropic" if credit_lane else "openai"
         # Include untracked files, and validate before staging or committing any output.
         changed = set(self.git(tree, "diff", "--name-only", base).splitlines())
         changed.update(self.git(tree, "ls-files", "--others", "--exclude-standard").splitlines())
-        allowed = set(payload["specification"]["files"])
-        if not changed:
-            raise Refusal("draft made no changes")
-        if not changed <= allowed:
-            raise Refusal(f"draft changed {len(changed - allowed)} file(s) outside the issue files")
-        self.git(tree, "add", "--", *sorted(changed))
-        if self.git(tree, "diff", "--cached", "--name-only"):
-            self.git(tree, "commit", "-m", commit_message(payload))
+        outside = changed - set(payload["specification"]["files"])
+        why = why or ("draft made no changes" if not changed else
+                      f"draft changed {len(outside)} file(s) outside the issue files" if outside else "")
+        if not why:
+            self.git(tree, "add", "--", *sorted(changed))
+            if self.git(tree, "diff", "--cached", "--name-only"):
+                self.git(tree, "commit", "-m", commit_message(payload))
+            why = "draft produced no commit" if self.git(tree, "rev-parse", "HEAD") == base else ""
+        if why:
+            # The drafting rules turned the model's output down before any push: a certain non-draft.
+            return {"drafted": False, "pushed": False, "reason": why, "family": family}
         head = self.git(tree, "rev-parse", "HEAD")
-        if head == base:
-            raise Refusal("draft produced no commit")
         self.git(tree, "push", "origin", f"HEAD:refs/heads/{branch}")
-        return {"head": head, "base": base, "branch": branch, "target": target,
-                "family": "anthropic" if credit_lane else "openai"}
+        return {"head": head, "base": base, "branch": branch, "target": target, "family": family}
 
     def review(self, payload: dict[str, Any]) -> dict[str, Any]:
         _, tree = self.pinned(payload)

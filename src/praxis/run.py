@@ -101,6 +101,32 @@ def validate_order(names: object, kind: str) -> list[str]:
     return list(names)
 
 
+def draft_order(config: dict[str, Any], now: datetime) -> list[str]:
+    """The drafting order: a dated override until its `until`, then the standing `draft` list.
+
+    `draft_until` is {"order": [...], "until": an aware ISO time}, so a one-night order reverts
+    on its own. A malformed override is a configuration error, never a silent standing list.
+    """
+    standing = validate_order(config.get("draft", config.get("draft_lanes", ["codex"])), "drafting")
+    override = config.get("draft_until")
+    if override is None:
+        return standing
+    until = datetime.fromisoformat(override["until"])
+    if until.tzinfo is None:
+        raise ValueError("draft_until requires an aware until")
+    return validate_order(override["order"], "drafting") if now < until else standing
+
+
+def drafted(draft: dict[str, Any], family: str) -> tuple[str, str]:
+    """A pushed draft's exact head and isolated branch, from the configured drafting family."""
+    head, branch = draft.get("head", ""), draft.get("branch")
+    if not isinstance(head, str) or not SHA.fullmatch(head) or draft.get("family") != family:
+        raise ValueError("draft requires an exact head from the configured drafting family")
+    if not isinstance(branch, str) or not branch or branch in ("main", "stage"):
+        raise ValueError("draft requires an isolated branch")
+    return head, branch
+
+
 def select(drafters: list[str], reviewers: list[str],
            refusals: dict[str, str | None]) -> list[tuple[str, list[str]]]:
     """Each allowed drafter, in order, with its allowed opposite-family reviewers, in order."""
@@ -218,6 +244,17 @@ class Runner:
             return review
         raise ReviewUnavailable("; ".join(failures) or "no allowed reviewer for this item")
 
+    def refused(self, claim: Claim, step: str, result: dict[str, Any]) -> str:
+        """A step that refused before pushing anything is a certain needs_fix, not a chain error:
+        a draft the drafting rules turned down, or a landing that stage moved under. Its reason."""
+        why = result.get("reason") or None
+        done = {"draft": "drafted", "land": "landed"}[step]
+        if result.get("pushed") is not False or result.get(done) is not False or not isinstance(why, str):
+            return ""
+        reason = f"{step} refused before push: {why}"
+        self.ledger.advance(claim, "needs_fix", reason=reason, evidence=result)
+        return reason
+
     def dry_run(self, limit: int = 3) -> list[dict[str, Any]]:
         """Inspect ready issues only; no claims, schema changes or external effects."""
         return self.ledger.preview(limit)
@@ -270,13 +307,9 @@ class Runner:
             started = time.monotonic()
             draft = self.invoke(step, payload)
             draft["seconds"] = time.monotonic() - started
-            head = draft.get("head", "")
-            if (not isinstance(head, str) or not SHA.fullmatch(head)
-                    or draft.get("family") != self.draft_family):
-                raise ValueError("draft requires an exact head from the configured drafting family")
-            branch = draft.get("branch")
-            if not isinstance(branch, str) or not branch or branch in ("main", "stage"):
-                raise ValueError("draft requires an isolated branch")
+            if reason := self.refused(claim, step, draft):
+                return "needs_fix"
+            head, branch = drafted(draft, self.draft_family)
             payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
             self.ledger.advance(claim, "drafted", head=head, evidence=draft)
             step = "review"
@@ -310,12 +343,7 @@ class Runner:
             self.ledger.record_run(claim, lane=self.lane, step=step)
             self.ledger.assert_owned(claim)
             receipt = self.invoke(step, payload)
-            if (receipt.get("head") == head and receipt.get("landed") is False
-                    and receipt.get("pushed") is False and isinstance(receipt.get("reason"), str)):
-                # The adapter refused before pushing anything: a certain non-landing.
-                reason = "land refused before push: " + receipt["reason"]
-                self.ledger.advance(claim, "needs_fix", reason=reason,
-                                    evidence={"check": check, "receipt": receipt})
+            if reason := self.refused(claim, step, receipt):
                 return "needs_fix"
             commit = receipt.get("commit", "")
             if (receipt.get("head") != head or receipt.get("landed") is not True
@@ -373,7 +401,7 @@ def main() -> int:
     spool = Path(native["trace_spool"]) if native.get("trace_spool") else None
     adapters = CommandAdapters(commands, timeout)
     # Ordered fallback lists: the first allowed drafter with an allowed opposite-family reviewer runs.
-    drafters = validate_order(config.get("draft", config.get("draft_lanes", ["codex"])), "drafting")
+    drafters = draft_order(config, datetime.now(UTC))
     reviewers = validate_order(config.get("review", ["codex", "claude-api"]), "review")
     if args.lane and args.lane not in drafters:
         raise ValueError("drafting lane is not enabled")
