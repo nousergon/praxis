@@ -21,6 +21,11 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "path": {"type": "string"}, "content": {"type": "string"}},
                       "required": ["path", "content"], "additionalProperties": False}},
+    {"name": "edit_file", "description": "Replace the one occurrence of old with new in a declared issue "
+     "file; prefer it to write_file for any change smaller than the file.",
+     "input_schema": {"type": "object", "properties": {
+         "path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}},
+                      "required": ["path", "old", "new"], "additionalProperties": False}},
     {"name": "run_checks", "description": "Run the operator-configured checks in the worktree.",
      "input_schema": {"type": "object", "properties": {}, "additionalProperties": False}},
 ]
@@ -29,8 +34,8 @@ TOOLS = [
 def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], checks: Callable[[], str]) -> str:
     if name == "run_checks" and args == {}:
         return checks()[:30000]
-    if name not in ("read_file", "write_file") or set(args) != (
-            {"path"} if name == "read_file" else {"path", "content"}):
+    shapes = {"read_file": {"path"}, "write_file": {"path", "content"}, "edit_file": {"path", "old", "new"}}
+    if set(args) != shapes.get(name):
         raise ValueError("unsupported tool or arguments")
     path = args["path"]
     readable = set(files) | {"AGENTS.md", "README.md", "pyproject.toml"}
@@ -48,7 +53,12 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
         if target.stat().st_size > 150000:
             raise ValueError("file too large for complete read")
         return target.read_text()
-    text = args["content"]
+    text = args.get("content")
+    if name == "edit_file":
+        old, new, current = args["old"], args["new"], target.read_text()
+        if not isinstance(old, str) or not isinstance(new, str) or not old or current.count(old) != 1:
+            raise ValueError("old must occur exactly once in the file")
+        text = current.replace(old, new)
     if not isinstance(text, str) or len(text.encode()) > 150000:
         raise ValueError("invalid file content")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -64,9 +74,9 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     if type(max_turns) is not int or not 1 <= max_turns <= 100:
         raise Refusal("invalid tool turn limit")
     messages: list[dict[str, Any]] = [{"role": "user", "content":
-        "Work only through read_file, write_file and run_checks. Read repository instructions, run "
-        "checks after edits, and finish with a short result.\n" + task}]
-    for _ in range(max_turns):
+        "Work only through read_file, edit_file, write_file and run_checks. Read repository instructions, "
+        "run checks after edits, and finish with a short result.\n" + task}]
+    for turn in range(max_turns):
         result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
         content = result.get("content")
         if not isinstance(content, list) or not 1 <= len(content) <= 100:
@@ -90,5 +100,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
                 output, failed = type(exc).__name__, True
             outputs.append({"type": "tool_result", "tool_use_id": call["id"],
                             "content": output, "is_error": failed})
+        if (left := max_turns - turn - 1) <= 2:
+            # Said before the limit, not after: the loop refuses a draft that never stops.
+            outputs.append({"type": "text", "text": f"{left} model turn(s) left: run_checks and stop."})
         messages.append({"role": "user", "content": outputs})
     return f"draft tool turn limit reached ({max_turns} turns)"

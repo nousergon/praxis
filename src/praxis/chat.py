@@ -51,6 +51,7 @@ def wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         **({"tool_calls": calls} if calls else {})})
         else:
             out += [{"role": "tool", "tool_call_id": b["tool_use_id"], "content": str(b["content"])}
+                    if b["type"] == "tool_result" else {"role": "user", "content": b["text"]}
                     for b in content]
     return out
 
