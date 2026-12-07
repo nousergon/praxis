@@ -189,6 +189,51 @@ def test_command_timeout_is_bounded(tmp_path):
         adapter.invoke("draft", {})
 
 
+@pytest.mark.parametrize("failure,expected", [
+    ("import json; json.loads('private-response-content')", "JSONDecodeError line=1 column=1"),
+    ("from urllib.error import HTTPError; raise HTTPError('https://private.invalid', 403, "
+     "'private-response-content', {}, None)", "HTTPError status=403"),
+    ("raise ValueError('private-response-content')", "ValueError"),
+    ("import sys; print('private-response-content', file=sys.stderr); sys.exit(3)",
+     "unclassified child failure"),
+])
+def test_real_child_failure_keeps_structure_without_response_text(failure, expected):
+    import sys
+
+    from praxis.process import CommandFailed
+    from praxis.run import CommandAdapters
+
+    child = [sys.executable, "-c", "import sys; sys.stderr.buffer.write(b'x' * 100000 + b'\\xff\\n'); "
+             "print('opaque-private-prompt', file=sys.stderr); " + failure]
+    adapter = CommandAdapters({s: child for s in ("budget", "draft", "review", "check", "land")}, 5)
+    with pytest.raises(CommandFailed) as failed:
+        adapter.invoke("review", {})
+    assert failed.value.returncode != 0
+    assert failed.value.detail == expected
+    assert "private" not in str(failed.value)
+
+
+def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger):  # noqa: F811
+    import json
+    import sys
+
+    from praxis.run import CommandAdapters
+
+    commands = {step: [sys.executable, "-c", "print(" + repr(json.dumps(Adapters().invoke(step, {}))) + ")"]
+                for step in ("budget", "draft", "review", "check", "land")}
+    commands["review"] = [sys.executable, "-c", "import json,sys; "
+                          "print('opaque-private-prompt', file=sys.stderr); "
+                          "json.loads('private-response-content')"]
+    ledger.admit(issue())
+    assert Runner(ledger, CommandAdapters(commands, 5), lease_seconds=60).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["reason"].startswith("review: adapter command failed:")
+    assert "JSONDecodeError line=1 column=1" in row["reason"]
+    assert "private" not in row["reason"]
+    assert row["reviewed_sha"] == ""
+    assert row["receipt"] == {}
+
+
 def test_outer_adapter_scrubs_secrets_and_scopes_review_key(monkeypatch):
     import sys
 
