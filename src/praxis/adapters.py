@@ -45,10 +45,12 @@ def edit_surface(files: object) -> str:
             "fails the draft:\n" + "\n".join(f"- {path}" for path in files) + "\n")
 
 
-def commit_message(payload: dict[str, Any]) -> str:
-    """The draft commit, with an anchored trailer linking it to its tracker issue on every route."""
+def commit_message(payload: dict[str, Any], route: dict[str, Any]) -> str:
+    """The draft commit, with the route's anchored trailer (default `Tracker: {tracker}`) linking it
+    to its tracker issue; a route whose collector closes on a keyword may say `Closes #{issue}`."""
     tracker = str(payload.get("tracker_repo") or payload["repo"]).split("/")[-1] + f"-I{payload['issue']}"
-    return f"Implement {tracker}\n\nTracker: {tracker}"
+    trailer = str(route.get("trailer", "Tracker: {tracker}")).replace("{issue}", str(payload["issue"]))
+    return f"Implement {tracker}\n\n" + trailer.replace("{tracker}", tracker)
 
 
 RED_LINE = re.compile(r"\berror\b|FAILED|ERROR")
@@ -267,7 +269,7 @@ class GitAdapters:
         if not why:
             self.git(tree, "add", "--", *sorted(changed))
             if self.git(tree, "diff", "--cached", "--name-only"):
-                self.git(tree, "commit", "-m", commit_message(payload))
+                self.git(tree, "commit", "-m", commit_message(payload, route))
             why = "draft produced no commit" if self.git(tree, "rev-parse", "HEAD") == base else ""
         if why:
             # The drafting rules turned the model's output down before any push: a certain non-draft.
@@ -362,6 +364,10 @@ class GitAdapters:
         route, target = self.route(payload)
         repo, tree = self.pinned(payload)
         self.authorize(payload, tree)
+        if route.get("land_command"):
+            # An operator landing (a pull request merged on green): the runner checks its receipt.
+            return json.loads(self.command(route["land_command"], tree,
+                                            json.dumps({**payload, "target": target})))
         if target == route["base"] and self.fetched(repo, target) != payload["base"]:
             # Refused before any push: nothing landed, so this is a certain outcome, not an
             # uncertain landing. The runner records needs_fix and intake may requeue it once.

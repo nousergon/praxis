@@ -63,6 +63,22 @@ def test_draft_checks_and_fast_forward_stage(repository):
     assert git(repo, "status", "--porcelain") == ""
 
 
+def test_a_land_command_route_hands_the_exact_head_to_the_operator_and_returns_its_receipt(repository):
+    adapter, repo, remote = repository
+    landing = ("import json,sys; p=json.load(sys.stdin); print(json.dumps(dict(head=p['head'], landed=True, "
+               "target=p['target'], commit=p['head'], branch=p['branch'], issue=p['issue'])))")
+    adapter.config["routes"]["example/project"].update(
+        base="main", target="main", trailer="Closes #{issue}", land_command=[sys.executable, "-c", landing])
+    p = {**payload(), "tracker_repo": "tracker"}
+    p.update(adapter.invoke("draft", p))
+    assert git(remote, "log", "-1", "--format=%B", p["head"]) == "Implement tracker-I1\n\nCloses #1"
+    receipt = adapter.invoke("land", p)
+    assert receipt == {"head": p["head"], "landed": True, "target": "main", "commit": p["head"],
+                       "branch": p["branch"], "issue": 1}
+    # The operator lands it; the adapter itself never pushes to the target.
+    assert git(remote, "rev-parse", "main") == p["base"]
+
+
 def test_a_per_claim_route_lands_on_its_own_branch_cut_from_its_base(repository):
     adapter, repo, remote = repository
     adapter.config["routes"]["example/project"].update(base="main", target="batch/praxis-{claim}")
