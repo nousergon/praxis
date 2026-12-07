@@ -2,20 +2,18 @@
 from __future__ import annotations
 
 import json
-import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal
 from email.message import Message
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlsplit
-from uuid import uuid4
 
 from praxis.budget import credit_allowed
 from praxis.process import Refusal
+from praxis.telemetry import receipt
 
 #: The custodial proxy's own error messages, each with the fixed text a needs_fix may carry.
 #: Matched in order: an admission refusal is wrapped inside the proxy's "could not reach" text.
@@ -54,23 +52,37 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "credit redirects refused", headers, fp)
 
 
-def route_config(route: dict[str, Any], plan: str, provider: str) -> dict[str, Any]:
-    """Validate the resolver's native custodial contract for the configured plan, never an
-    arbitrary API URL."""
-    if any(route.get(k) != v for k, v in {
-        "kind": "api", "plan": plan, "provider": provider, "route": "egress_proxy", "wire": "anthropic",
-    }.items()):
-        raise ValueError("router did not resolve the credit plan to native custodial egress")
+def loopback(route: dict[str, Any], expected: dict[str, str]) -> str:
+    """A router-resolved route's base address: only a direct loopback egress route that matches
+    `expected` and names its deployment and upstream host, never an arbitrary API URL."""
     address = urlsplit(route.get("api_base_url", ""))
-    if (address.scheme != "http" or address.hostname not in ("localhost", "127.0.0.1", "::1")
-            or not address.port or address.username or address.password or address.query or address.fragment
-            or address.path not in ("", "/")):
-        raise ValueError("credit route requires a loopback custodial proxy")
-    for key in ("deployment_id", "upstream_host"):
-        value = route.get(key)
-        if not isinstance(value, str) or not value or any(c.isspace() for c in value):
-            raise ValueError("incomplete credit route")
-    base = route["api_base_url"].rstrip("/")
+    if (any(route.get(k) != v for k, v in {"kind": "api", "route": "egress_proxy", **expected}.items())
+            or address.scheme != "http" or address.hostname not in ("localhost", "127.0.0.1", "::1")
+            or not address.port or address.username or address.password or address.query
+            or address.fragment or address.path not in ("", "/")
+            or any(not isinstance(route.get(k), str) or not route[k] or any(c.isspace() for c in route[k])
+                   for k in ("deployment_id", "upstream_host"))):
+        raise ValueError("router did not resolve a direct loopback egress route")
+    return route["api_base_url"].rstrip("/")
+
+
+def read(request: urllib.request.Request | str, timeout: int) -> dict[str, Any]:
+    """One bounded JSON object, with no ambient forward proxy, redirects, retry middleware or
+    endpoint fallback."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(request, timeout=timeout) as response:
+        data = response.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError("response too large")
+    result = json.loads(data)
+    if not isinstance(result, dict):
+        raise ValueError("invalid response")
+    return result
+
+
+def route_config(route: dict[str, Any], plan: str, provider: str) -> dict[str, Any]:
+    """The resolver's native custodial contract for the configured plan."""
+    base = loopback(route, {"plan": plan, "provider": provider, "wire": "anthropic"})
     return {"model": route["deployment_id"], "url": base + "/v1/messages",
             "health_url": base + "/__proxy_health__",
             "headers": {"X-Upstream-Host": route["upstream_host"]}}
@@ -90,23 +102,9 @@ class CreditClient:
             raise ValueError("invalid token bounds")
         self.rates = {tier: {k: Decimal(str(v)) for k, v in prices.items()}
                       for tier, prices in self.policy["prices"].items()}
-        for tier in ("standard", "long"):
-            for key in ("input", "output", "cache_read", "cache_write"):
-                value = self.rates[tier][key]
-                if not value.is_finite() or value <= 0:
-                    raise ValueError("invalid credit price")
-
-    def read(self, request: urllib.request.Request | str) -> dict[str, Any]:
-        # No ambient forward proxy, redirects, retry middleware, or endpoint fallback.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-        with opener.open(request, timeout=self.timeout) as response:
-            data = response.read(1024 * 1024 + 1)
-        if len(data) > 1024 * 1024:
-            raise ValueError("credit response too large")
-        result = json.loads(data)
-        if not isinstance(result, dict):
-            raise ValueError("invalid credit response")
-        return result
+        if any(not (price := self.rates[tier][key]).is_finite() or price <= 0 for tier in ("standard", "long")
+               for key in ("input", "output", "cache_read", "cache_write")):
+            raise ValueError("invalid credit price")
 
     def admitted(self, body: bytes) -> bool:
         if len(body) > 1_000_000:
@@ -117,7 +115,7 @@ class CreditClient:
         output_rate = max(self.rates[t]["output"] for t in ("standard", "long"))
         bound = int((input_bound * input_rate + self.max_tokens * output_rate)
                     .to_integral_value(rounding=ROUND_CEILING))
-        health = self.read(self.route["health_url"])
+        health = read(self.route["health_url"], self.timeout)
         state = health.get("credit_budget", {})
         enforced = state.get("reserve_microusd")
         return (health.get("credit_upstream_retry_allowed") is False and type(enforced) is int
@@ -138,17 +136,12 @@ class CreditClient:
         data = json.dumps(body).encode()
         if not self.admitted(data):
             raise Refusal("credit cannot cover this call and reserve")
-        event: dict[str, Any] = {"call_id": uuid4().hex, "run_id": run_id,
-            "source": self.source, "family": self.family, "step": step,
-            "model": self.route["model"], "started_at": datetime.now(UTC).isoformat(), "status": "started"}
-        self.emit(event.copy())  # Durable record is required before a physical request.
-        started = time.monotonic()
-        try:
-            request = urllib.request.Request(self.route["url"], method="POST", data=data,
+        with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
+                     model=self.route["model"]) as event:  # Durable record before a physical request.
+            result = read(urllib.request.Request(self.route["url"], method="POST", data=data,
                 headers={**self.route["headers"], "Content-Type": "application/json",
                          "anthropic-version": "2023-06-01", "x-api-key": "custodial-placeholder",
-                         "x-llm-trace-id": event["call_id"]})
-            result = self.read(request)
+                         "x-llm-trace-id": event["call_id"]}), self.timeout)
             if result.get("model") != self.route["model"] or not result.get("id"):
                 raise Refusal("incomplete or unexpected provider receipt")
             usage = result.get("usage", {})
@@ -157,8 +150,7 @@ class CreditClient:
             if any(type(v) is not int or v < 0 for v in counts.values()):
                 raise Refusal("unknown token usage")
             total_input = sum(v for k, v in counts.items() if k != "output_tokens")
-            tier = "long" if total_input > 200_000 else "standard"
-            prices = self.rates[tier]
+            prices = self.rates["long" if total_input > 200_000 else "standard"]
             cost = sum(counts[k] * prices[p] for k, p in {
                 "input_tokens": "input", "output_tokens": "output", "cache_read_input_tokens": "cache_read",
                 "cache_creation_input_tokens": "cache_write"}.items())
@@ -168,9 +160,3 @@ class CreditClient:
             if result.get("stop_reason") not in ("end_turn", "tool_use", "max_tokens"):
                 raise Refusal("incomplete provider response")
             return result
-        except BaseException as exc:
-            event.update(status="failed", error_type=type(exc).__name__)
-            raise
-        finally:
-            event["duration_ms"] = (time.monotonic() - started) * 1000
-            self.emit(event)

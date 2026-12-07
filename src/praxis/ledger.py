@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import re
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -95,12 +96,18 @@ class Ledger:
         self.dsn = dsn
         self.calendar = calendar or SweepCalendar()
 
-    def _execute(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+    @contextmanager
+    def _cursor(self) -> Iterator[RealDictCursor]:
+        """One transaction, committed on a clean exit."""
         with closing(psycopg2.connect(self.dsn, connect_timeout=10)) as conn:
             with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SET statement_timeout=\'30s\'")
-                cur.execute(sql, params)
-                return [dict(r) for r in cur.fetchall()] if cur.description else []
+                cur.execute("SET statement_timeout='30s'")
+                yield cur
+
+    def _execute(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        with self._cursor() as cur:
+            cur.execute(sql, params)
+            return [dict(r) for r in cur.fetchall()] if cur.description else []
 
     def install(self) -> None:
         """Add columns only; preserve existing stages, rows, leases and callers."""
@@ -270,19 +277,17 @@ class Ledger:
 
     def recover(self) -> int:
         """Expired runs require reconciliation, never blind retries of external effects."""
+        reason = "lease expired; inspect external effects before retry"
         return len(self._execute("""
             WITH expired AS (UPDATE praxis.issue_ledger SET stage='needs_fix',holder='',lease_until=NULL,
-              reason='lease expired; inspect external effects before retry',updated_at=now(),done_at=now(),
-              history=history || jsonb_build_array(jsonb_build_object(
-                'stage','needs_fix','at',now(),
-                'reason','lease expired; inspect external effects before retry'))
+              reason=%s,updated_at=now(),done_at=now(),history=history || jsonb_build_array(
+                jsonb_build_object('stage','needs_fix','at',now(),'reason',%s))
             WHERE engine=%s AND stage=ANY(%s) AND lease_until<=now() RETURNING claim_token)
             , observed AS (UPDATE praxis.runs SET outcome='needs_fix',ended_at=now(),
-              last_seen=now(),updated_at=now(),
-              reason='lease expired; inspect external effects before retry'
+              last_seen=now(),updated_at=now(),reason=%s
             WHERE run_id IN (SELECT claim_token FROM expired) RETURNING run_id)
             SELECT claim_token FROM expired
-            """, (ENGINE, list(ACTIVE))))
+            """, (reason, reason, ENGINE, list(ACTIVE), reason)))
 
     def daily(self, day: date) -> dict[str, Any]:
         """Sweep-day outcomes for claims made by this engine, never draft counts as output."""
@@ -330,18 +335,14 @@ class Ledger:
 
         day = self.calendar.day(now)
         start, _ = self.calendar.bounds(day)
-        with closing(psycopg2.connect(self.dsn, connect_timeout=10)) as conn:
-            with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SET statement_timeout='30s'")
-                cur.execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at)
-                    VALUES (%s,%s,'open',now())
-                    ON CONFLICT(day) DO NOTHING""", (day, start))
-                cur.execute("SELECT budget_metrics FROM praxis.sweep_day WHERE day=%s FOR UPDATE", (day,))
-                previous = cur.fetchone()["budget_metrics"]
-                results = {model: evaluate(meter, previous.get(model, {}), now)
-                           for model, meter in meters.items()}
-                cur.execute("UPDATE praxis.sweep_day SET budget_metrics=%s WHERE day=%s",
-                            (Json({**previous, **results}), day))
+        with self._cursor() as cur:
+            cur.execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at)
+                VALUES (%s,%s,'open',now()) ON CONFLICT(day) DO NOTHING""", (day, start))
+            cur.execute("SELECT budget_metrics FROM praxis.sweep_day WHERE day=%s FOR UPDATE", (day,))
+            previous = cur.fetchone()["budget_metrics"]
+            results = {name: evaluate(meter, previous.get(name, {}), now) for name, meter in meters.items()}
+            cur.execute("UPDATE praxis.sweep_day SET budget_metrics=%s WHERE day=%s",
+                        (Json({**previous, **results}), day))
         return {"allowed": bool(results) and all(r["allowed"] for r in results.values()), "models": results}
 
     def spend(self, meter: dict[str, Any], *, source: str, daily_usd: float,

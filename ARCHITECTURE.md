@@ -12,12 +12,12 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `adapters.py` | The native step adapters: worktree, draft, review prompt, model probe, checks, landing |
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
 | `verdict.py` | Reviewer answers: the forced verdict tool, agent output and the one verdict object in text |
-| `credit.py` | The credit-lane endpoint client and its admission refusals |
+| `credit.py` | The credit-lane endpoint client and its admission refusals; the loopback route check and bounded read both API clients use |
 | `credit_tools.py` | The credit-lane read, edit and test tool loop for drafting |
 | `chat.py` | The router-resolved chat-wire client, spoken to callers in the Messages shape |
 | `budget.py` | Usage and spend pacing from meter records |
 | `process.py` | Child environments, sandboxing, failure summaries, the shared-checkout lock and `Refusal` |
-| `telemetry.py` | Content-free call receipts: the spool and its drain to Postgres |
+| `telemetry.py` | Content-free call receipts: each call's receipt, the spool and its drain to Postgres |
 | `sweep_day.py` | The configured sweep calendar day |
 
 ## How it runs
