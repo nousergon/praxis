@@ -54,11 +54,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "credit redirects refused", headers, fp)
 
 
-def route_config(route: dict[str, Any]) -> dict[str, Any]:
-    """Validate the resolver's native custodial contract, never an arbitrary API URL."""
+def route_config(route: dict[str, Any], plan: str, provider: str) -> dict[str, Any]:
+    """Validate the resolver's native custodial contract for the configured plan, never an
+    arbitrary API URL."""
     if any(route.get(k) != v for k, v in {
-        "kind": "api", "plan": "claude-api", "provider": "anthropic",
-        "route": "egress_proxy", "wire": "anthropic",
+        "kind": "api", "plan": plan, "provider": provider, "route": "egress_proxy", "wire": "anthropic",
     }.items()):
         raise ValueError("router did not resolve the credit plan to native custodial egress")
     address = urlsplit(route.get("api_base_url", ""))
@@ -77,9 +77,10 @@ def route_config(route: dict[str, Any]) -> dict[str, Any]:
 
 
 class CreditClient:
-    def __init__(self, route: dict[str, Any], config: dict[str, Any], *, timeout: int,
-                 emit: Callable[[dict[str, Any]], None]) -> None:
-        self.route = route_config(route)
+    def __init__(self, route: dict[str, Any], config: dict[str, Any], *, plan: str, provider: str,
+                 source: str, family: str, timeout: int, emit: Callable[[dict[str, Any]], None]) -> None:
+        self.route = route_config(route, plan, provider)
+        self.source, self.family = source, family
         self.config, self.timeout, self.emit = config, timeout, emit
         # Read the proxy's existing pricing contract, not a second provider configuration.
         self.policy = json.loads(Path(config["policy_file"]).read_text())
@@ -127,7 +128,7 @@ class CreditClient:
              tools: list[dict[str, Any]] | None = None,
              tool_choice: dict[str, Any] | None = None) -> dict[str, Any]:
         body = {"model": self.route["model"], "max_tokens": self.max_tokens,
-                "messages": messages, "metadata": {"user_id": f"praxis-claude-api:{run_id}:{step}"}}
+                "messages": messages, "metadata": {"user_id": f"{self.source}:{run_id}:{step}"}}
         if tools:
             body["tools"] = tools
         if tool_choice:
@@ -138,7 +139,7 @@ class CreditClient:
         if not self.admitted(data):
             raise ValueError("credit cannot cover this call and reserve")
         event: dict[str, Any] = {"call_id": uuid4().hex, "run_id": run_id,
-            "source": "praxis-claude-api", "family": "anthropic", "step": step,
+            "source": self.source, "family": self.family, "step": step,
             "model": self.route["model"], "started_at": datetime.now(UTC).isoformat(), "status": "started"}
         self.emit(event.copy())  # Durable record is required before a physical request.
         started = time.monotonic()

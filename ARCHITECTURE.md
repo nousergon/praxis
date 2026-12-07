@@ -9,10 +9,12 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `__init__.py` | The package version |
 | `ledger.py` | The durable issue state machine: intake, claim, lease, advance, requeue, daily report |
 | `run.py` | The bounded loop (claim, draft, review, checks, land), model pairing and the CLI |
-| `adapters.py` | The native step adapters: worktree, draft, review prompt and verdict, checks, landing |
+| `adapters.py` | The native step adapters: worktree, draft, review prompt, model probe, checks, landing |
+| `models.py` | The operator's model table (family, transport, complexities, visibility, stop) and the turn-on probe |
+| `verdict.py` | Reviewer answers: the forced verdict tool, agent output and the one verdict object in text |
 | `credit.py` | The credit-lane endpoint client and its admission refusals |
 | `credit_tools.py` | The credit-lane read, edit and test tool loop for drafting |
-| `gemini.py` | The router-resolved Gemini reviewer client |
+| `chat.py` | The router-resolved chat-wire client, spoken to callers in the Messages shape |
 | `budget.py` | Usage and spend pacing from meter records |
 | `process.py` | Child environments, sandboxing, failure summaries and `Refusal` |
 | `telemetry.py` | Content-free call receipts: the spool and its drain to Postgres |

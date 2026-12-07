@@ -2,14 +2,12 @@
 
 Audience: operators connecting Praxis to a router and a metered credit proxy.
 
-The optional `claude-api` lane claims only low and mid complexity issues. It shares
-the default lane's ledger, lease and landing gates. Its Anthropic drafts require
-an OpenAI review of the exact commit. The default Codex lane's review also uses
-the router, replacing the old `native.review` model and endpoint settings.
+A `credit` or `chat` model drafts through the bounded tool loop below and claims only the
+complexities its row lists. It shares every other model's ledger, lease and landing gates,
+and its drafts need a review of the exact commit by a model of another family.
 
-Configure `draft_lanes` explicitly; omission enables only `codex`. `--lane` selects
-an enabled lane and cannot enable a disabled one. Each invocation attempts one
-item per selected lane.
+Configure `draft` and `review` explicitly from the model table below; with no table,
+no model runs. `--lane` selects an enabled drafter and cannot enable a disabled one.
 
 The native adapter requires these operator-owned settings:
 
@@ -22,7 +20,6 @@ The native adapter requires these operator-owned settings:
 | `credit.policy_file` | Existing proxy policy containing token bounds and prices |
 | `credit.reserve_microusd` | Nonnegative retained credit reserve |
 | `credit.max_tokens`, `credit.max_turns` | Positive bounds for each response and draft loop |
-| `codex_review_command` | Codex exec argv, JSON event output, stdin prompt, read-only sandbox |
 | `check_runtime_paths` | Dependency directories mounted read-only for draft checks |
 | `draft_check_commands` | Repository to trusted check argv lists |
 
@@ -51,24 +48,39 @@ Portable tests prove local lifecycle and accounting behavior. Deployment still
 requires a protected-route probe, runtime isolation qualification, and real issue
 records reaching `landed` or `needs_fix`; passing local tests is not that evidence.
 
-## Ordered drafters and reviewers
+## The model table
 
-`draft` and `review` are ordered lists of model names (`codex`, `claude-api`, `gemini`);
-`draft` replaces `draft_lanes`, which is still read when `draft` is absent. Each run takes the
-first allowed drafter that has at least one allowed reviewer of a different family, claims one
-item, and asks that item's reviewers in order. A reviewer whose call fails (a usage refusal, an
-outage) is replaced by the next one; a verdict is never asked of a second reviewer. When nothing
-pairs, the item stays ready and `praxis.sweep_day.budget_metrics.selection` records every refusal.
+Every per-model fact is one row of the operator's `models` table; no model name appears in the
+code. Adding a model is a row plus its name in an order, and nothing else:
+
+| Field | Contract |
+| --- | --- |
+| `family` | Review independence: a reviewer is never the drafter's family |
+| `transport` | `cli` (a configured agent command), `credit` (Messages wire with custodial credit admission), `chat` (OpenAI chat wire through a router-resolved loopback egress route) |
+| `draft` | Complexities the model may draft; empty means review only |
+| `visibility` | `public`, `private` or both: what the model may see, drafting or reviewing |
+| `meter` | `pace` (usage meter with a daily allowance, read from `meter_key`), `credit` (proxy admission), `spend` (dollar line per period from `meter_key`, plus `daily_usd`, this model's own daily line) |
+| `draft_argv`, `review_argv`, `prompt`, `output` | `cli`: the commands, the prompt on `stdin` or as the last `arg`, and an `events` stream or one `result` object |
+| `target`, `provider`, `max_tokens`, `max_turns` | `credit` and `chat`: the router name, the provider the route must name, and the bounds |
+
+A row with a missing or unknown field refuses the whole table; a `spend` row without `daily_usd`
+is refused. Any missing, stale or malformed meter field stops that model, and the reason is
+recorded in `praxis.sweep_day.budget_metrics.selection`.
+
+`draft` and `review` are ordered lists of table names. Each run takes the first allowed drafter
+that has at least one allowed reviewer of a different family, claims one item that both may see,
+and asks that item's reviewers in order. A reviewer whose call fails (a usage refusal, an outage)
+is replaced by the next one; a verdict is never asked of a second reviewer.
 `praxis.runs.reviewer` records who reviewed each item.
-
-Admission per model: `codex` by its pacing meter, `claude-api` by credit admission, `gemini` by a
-spend meter (`line_usd`, `reserve_usd`, `spent_usd`, `period_start`, `period_end`, `observed_at`,
-`max_age_seconds`) supplied by the budget command; Praxis adds its own recorded Gemini spend and
-the next call's bound from the router's prices. Any missing or stale field stops that model.
-`gemini` reviews only through a router answer naming a direct loopback egress route with prices;
-it has no drafting adapter yet, so as a drafter it is always skipped.
-`reviewer_visibility` limits a reviewer to `public` or `private` items; unlisted reviewers see both.
 
 `review_waiver: {"active": true, "until": "<ISO time with zone>"}` lands on checks and the
 authority check alone, without review, while switched on and before `until`. Off, expired or
 malformed means review first.
+
+## Turning a model on
+
+Prove it before listing it: `praxis-run --config C --probe NAME` reads the model's stop exactly as
+the runner does and resolves its route (an agent command must be installed); it claims nothing.
+Add `--send` for one tiny verdict round trip, made only while the stop allows, with its receipt
+drained to `nousergon.llm_trace_v1`. The command exits 0 only when the stop allows and the route
+answered.

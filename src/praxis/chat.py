@@ -1,4 +1,8 @@
-"""Router-resolved Gemini reviewer; no provider address, key or price is configured here."""
+"""Router-resolved OpenAI-wire chat client; the model table names the provider, never this code.
+
+It speaks the Messages shape to its callers, so the drafting tool loop and the reviewer use
+one contract whichever wire a model answers on.
+"""
 from __future__ import annotations
 
 import json
@@ -13,46 +17,80 @@ from uuid import uuid4
 
 from praxis.credit import NoRedirect
 
-SOURCE = "praxis-gemini"
-FAMILY = "google"
 # Review prompts are bounded by the adapter's diff limit; anything larger is refused unsent.
 MAX_BODY_BYTES = 400_000
+STOPS = {"stop": "end_turn", "tool_calls": "tool_use"}
 
 
-def route_config(route: dict[str, Any]) -> dict[str, Any]:
-    """Accept only a direct loopback egress route for a Gemini model with registry prices."""
+def route_config(route: dict[str, Any], provider: str) -> dict[str, Any]:
+    """Accept only a direct loopback egress route for the configured provider, with registry prices."""
     if any(route.get(k) != v for k, v in {
-        "kind": "api", "provider": "gemini", "route": "egress_proxy", "wire": "openai",
+        "kind": "api", "provider": provider, "route": "egress_proxy", "wire": "openai",
     }.items()):
-        raise ValueError("router did not resolve a direct Gemini egress route")
+        raise ValueError("router did not resolve a direct egress route for this provider")
     address = urlsplit(route.get("api_base_url", ""))
     if (address.scheme != "http" or address.hostname not in ("localhost", "127.0.0.1", "::1")
             or not address.port or address.username or address.password or address.query
             or address.fragment or address.path not in ("", "/")):
-        raise ValueError("Gemini route requires a loopback egress proxy")
+        raise ValueError("chat route requires a loopback egress proxy")
     for key in ("deployment_id", "upstream_host"):
         value = route.get(key)
         if not isinstance(value, str) or not value or any(c.isspace() for c in value):
-            raise ValueError("incomplete Gemini route")
+            raise ValueError("incomplete chat route")
     pricing = route.get("cache_pricing") or {}
     rates = {}
     for name, key in (("input", "cost_per_1m_input"), ("output", "cost_per_1m_output"),
                       ("cache_read", "cost_per_1m_cache_read")):
         value = pricing.get(key)
         if type(value) not in (int, float) or value <= 0:
-            raise ValueError("Gemini route carries no complete registry price")
+            raise ValueError("chat route carries no complete registry price")
         rates[name] = Decimal(str(value))
     return {"model": route["deployment_id"], "rates": rates,
             "url": route["api_base_url"].rstrip("/") + "/chat/completions",
             "headers": {"X-Upstream-Host": route["upstream_host"]}}
 
 
-class GeminiClient:
-    def __init__(self, route: dict[str, Any], *, max_tokens: int, timeout: int,
-                 emit: Callable[[dict[str, Any]], None]) -> None:
-        self.route = route_config(route)
+def wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Messages-shaped turns as chat-wire turns: tool calls and their results by id."""
+    out: list[dict[str, Any]] = []
+    for turn in messages:
+        content = turn["content"]
+        if isinstance(content, str):
+            out.append({"role": turn["role"], "content": content})
+        elif turn["role"] == "assistant":
+            text = "".join(b["text"] for b in content if b["type"] == "text")
+            calls = [{"id": b["id"], "type": "function", "function": {
+                "name": b["name"], "arguments": json.dumps(b["input"])}}
+                for b in content if b["type"] == "tool_use"]
+            out.append({"role": "assistant", "content": text or None,
+                        **({"tool_calls": calls} if calls else {})})
+        else:
+            out += [{"role": "tool", "tool_call_id": b["tool_use_id"], "content": str(b["content"])}
+                    for b in content]
+    return out
+
+
+def answer(choice: dict[str, Any]) -> dict[str, Any]:
+    """One chat-wire choice as a Messages-shaped answer; an unfinished choice is refused."""
+    message = choice.get("message") or {}
+    stop = STOPS.get(choice.get("finish_reason"))
+    content: list[dict[str, Any]] = [{"type": "text", "text": message["content"]}] if isinstance(
+        message.get("content"), str) and message["content"] else []
+    for call in message.get("tool_calls") or []:
+        content.append({"type": "tool_use", "id": call["id"], "name": call["function"]["name"],
+                        "input": json.loads(call["function"]["arguments"] or "{}")})
+    if stop is None or not content:
+        raise ValueError("incomplete chat response")
+    return {"stop_reason": stop, "content": content}
+
+
+class ChatClient:
+    def __init__(self, route: dict[str, Any], *, provider: str, source: str, family: str,
+                 max_tokens: int, timeout: int, emit: Callable[[dict[str, Any]], None]) -> None:
+        self.route = route_config(route, provider)
         if type(max_tokens) is not int or not 1 <= max_tokens <= 65536:
-            raise ValueError("invalid Gemini token bound")
+            raise ValueError("invalid chat token bound")
+        self.source, self.family = source, family
         self.max_tokens, self.timeout, self.emit = max_tokens, timeout, emit
 
     def bound_usd(self, body_bytes: int = MAX_BODY_BYTES) -> float:
@@ -76,13 +114,19 @@ class GeminiClient:
         return float(((prompt - cached) * rates["input"] + cached * rates["cache_read"]
                       + out * rates["output"]) / 1_000_000)
 
-    def send(self, prompt: str, *, run_id: str, step: str) -> dict[str, Any]:
-        data = json.dumps({"model": self.route["model"], "max_tokens": self.max_tokens,
-                           "messages": [{"role": "user", "content": prompt}]}).encode()
+    def send(self, messages: list[dict[str, Any]], *, run_id: str, step: str,
+             tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"model": self.route["model"], "max_tokens": self.max_tokens,
+                                "messages": wire_messages(messages)}
+        if tools:
+            body["tools"] = [{"type": "function", "function": {
+                "name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
+                for t in tools]
+        data = json.dumps(body).encode()
         if len(data) > MAX_BODY_BYTES:
-            raise ValueError("Gemini request too large")
-        event: dict[str, Any] = {"call_id": uuid4().hex, "run_id": run_id, "source": SOURCE,
-            "family": FAMILY, "step": step, "model": self.route["model"],
+            raise ValueError("chat request too large")
+        event: dict[str, Any] = {"call_id": uuid4().hex, "run_id": run_id, "source": self.source,
+            "family": self.family, "step": step, "model": self.route["model"],
             "started_at": datetime.now(UTC).isoformat(), "status": "started"}
         self.emit(event.copy())  # Durable record before the physical request.
         started = time.monotonic()
@@ -94,7 +138,7 @@ class GeminiClient:
             with opener.open(request, timeout=self.timeout) as response:
                 raw = response.read(1024 * 1024 + 1)
             if len(raw) > 1024 * 1024:
-                raise ValueError("Gemini response too large")
+                raise ValueError("chat response too large")
             result = json.loads(raw)
             usage = result.get("usage") or {}
             cost = self.cost(usage)
@@ -104,12 +148,11 @@ class GeminiClient:
                                 .get("cached_tokens", 0)},
                          cost_usd=cost, response_id=result.get("id"))
             choices = result.get("choices") or []
-            if (len(choices) != 1 or choices[0].get("finish_reason") != "stop"
-                    or not isinstance(choices[0].get("message", {}).get("content"), str)):
-                raise ValueError("incomplete Gemini response")
+            if len(choices) != 1:
+                raise ValueError("incomplete chat response")
+            reply = answer(choices[0])
             event["status"] = "success"
-            return {"text": choices[0]["message"]["content"], "usage": event["usage"],
-                    "model": self.route["model"], "cost_usd": cost}
+            return {**reply, "usage": event["usage"], "model": self.route["model"], "cost_usd": cost}
         except BaseException as exc:
             event.update(status="failed", error_type=type(exc).__name__)
             raise

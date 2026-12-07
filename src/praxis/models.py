@@ -1,0 +1,79 @@
+"""The operator's model table (each model's family, transport, scope and stop) and its turn-on probe."""
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+from praxis.process import CommandFailed
+
+if TYPE_CHECKING:
+    from praxis.run import Runner
+
+#: How a model is reached. `cli` runs a configured agent command; `credit` and `chat` call a
+#: router-resolved loopback egress route (the Anthropic Messages wire and the OpenAI chat wire).
+TRANSPORTS = ("cli", "credit", "chat")
+#: How a model is stopped. `pace` reads a usage meter with a daily allowance; `credit` asks the
+#: custodial proxy to admit the next call; `spend` is a dollar line per period plus a daily line.
+METERS = ("pace", "credit", "spend")
+COMPLEXITIES = ("low", "mid", "high")
+VISIBILITIES = ("public", "private")
+#: Fields each transport needs before it may be listed in an order.
+NEEDS = {"cli": ("review_argv",), "credit": ("target", "provider"),
+         "chat": ("target", "provider", "max_tokens")}
+
+
+def words(value: object, allowed: tuple[str, ...]) -> bool:
+    return isinstance(value, list) and len(value) == len(set(value)) and set(value) <= set(allowed)
+
+
+def argv(value: object) -> bool:
+    return isinstance(value, list) and bool(value) and all(isinstance(a, str) and a for a in value)
+
+
+def check(name: str, spec: object) -> dict[str, Any]:
+    """One validated model row. Anything missing or unknown refuses the whole table."""
+    if not isinstance(spec, dict):
+        raise ValueError(f"model {name}: not an object")
+    transport, meter = spec.get("transport"), spec.get("meter")
+    problems = [
+        not isinstance(spec.get("family"), str) or not spec["family"],
+        transport not in TRANSPORTS, meter not in METERS,
+        not words(spec.get("draft", []), COMPLEXITIES),
+        not words(spec.get("visibility"), VISIBILITIES) or not spec.get("visibility"),
+        spec.get("prompt", "stdin") not in ("stdin", "arg"),
+        spec.get("output", "events") not in ("events", "result"),
+        any(spec.get(key) in (None, "", []) for key in NEEDS.get(transport, ())),
+        any(key in spec and not argv(spec[key]) for key in ("draft_argv", "review_argv")),
+        transport == "cli" and bool(spec.get("draft")) and not argv(spec.get("draft_argv")),
+        transport == "chat" and bool(spec.get("draft")) and type(spec.get("max_turns")) is not int,
+        meter == "spend" and (type(spec.get("daily_usd")) not in (int, float) or spec["daily_usd"] <= 0),
+    ]
+    if any(problems):
+        raise ValueError(f"model {name}: invalid or incomplete row")
+    return {"draft": [], "prompt": "stdin", "output": "events", "meter_key": name, **spec}
+
+
+def table(config: object) -> dict[str, dict[str, Any]]:
+    """The validated model table; an empty or malformed table means no model may run."""
+    if not isinstance(config, dict) or not config:
+        raise ValueError("no model table configured")
+    return {str(name): check(str(name), spec) for name, spec in config.items()}
+
+
+def probe(runner: Runner, name: str, send: bool) -> dict[str, Any]:
+    """Turn-on evidence for one model, with no claim: its stop as the runner reads it, its route,
+    and with `send` (only while the stop allows) one tiny verdict round trip with its receipts."""
+    if name not in runner.models:
+        raise ValueError("model is not in the model table")
+    budget = runner.adapters.invoke("budget", {"lane": name, "models": [name]})
+    refusal = runner.refusals(budget if isinstance(budget, dict) else {}, datetime.now(UTC), [name])[name]
+    run_id = "probe-" + uuid4().hex
+    try:
+        report = runner.invoke("probe", {"model": name, "lane": name, "run_id": run_id, "claim": run_id,
+                                         "send": send and refusal is None})
+    except (RuntimeError, ValueError, OSError) as exc:
+        report = {"model": name, "route": "refused: " + (str(exc) if isinstance(exc, CommandFailed)
+                                                          else type(exc).__name__)}
+    ok = refusal is None and report.get("route") == "resolved" and report.get("sent") is send
+    return {**report, "stop": refusal or "allowed", "ok": ok}

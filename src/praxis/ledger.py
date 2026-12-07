@@ -198,8 +198,8 @@ class Ledger:
             raise ValueError("invalid complexity filter")
         if not visibilities or not set(visibilities) <= {"public", "private"}:
             raise ValueError("invalid visibility filter")
-        if lane not in ("codex", "claude-api"):
-            raise ValueError("unknown lane")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", lane):
+            raise ValueError("invalid lane name")
         token = str(uuid4())
         rows = self._execute("""
             WITH claimed AS (UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
@@ -341,25 +341,28 @@ class Ledger:
                             (Json({**previous, **results}), day))
         return {"allowed": bool(results) and all(r["allowed"] for r in results.values()), "models": results}
 
-    def spend(self, meter: dict[str, Any], *, family: str, now: datetime) -> dict[str, Any]:
-        """A dollar-line model's admission: the operator's reading plus this engine's own
-        recorded calls of that family in the period. An unpriced call counts at the bound."""
+    def spend(self, meter: dict[str, Any], *, source: str, daily_usd: float,
+              now: datetime) -> dict[str, Any]:
+        """A dollar-line model's admission: the operator's reading plus this engine's own recorded
+        calls of that model in the period and in the sweep day. An unpriced call counts at the bound."""
         from praxis.budget import spend_allowed
 
-        own: float | None = None
+        own: list[float] | None = None
         try:
             start = datetime.fromisoformat(meter["period_start"])
             bound = meter["next_call_usd"]
+            day_start, _ = self.calendar.bounds(self.calendar.day(now))
             if start.tzinfo is not None and type(bound) in (int, float):
-                row = self._execute("""
+                rows = [self._execute("""
                     SELECT coalesce(sum(cost_usd_estimate),0) AS priced,
                            count(*) FILTER (WHERE cost_usd_estimate IS NULL) AS unpriced
-                    FROM nousergon.llm_trace_v1
-                    WHERE family=%s AND callsite LIKE 'praxis-%%' AND started_at>=%s""", (family, start))[0]
-                own = float(row["priced"]) + int(row["unpriced"]) * float(bound)
+                    FROM nousergon.llm_trace_v1 WHERE callsite=%s AND started_at>=%s""", (source, since))[0]
+                    for since in (start, day_start)]
+                own = [float(row["priced"]) + int(row["unpriced"]) * float(bound) for row in rows]
         except (KeyError, TypeError, ValueError):
             own = None
-        return spend_allowed(meter, own, now)
+        return spend_allowed(meter, own[0] if own else None, now,
+                             own_today=own[1] if own else None, daily_usd=daily_usd)
 
     def record_selection(self, now: datetime, selection: dict[str, Any]) -> None:
         """The latest pairing decision and every refusal reason, beside the day's meters."""
