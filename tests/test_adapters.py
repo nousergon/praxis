@@ -500,6 +500,18 @@ def test_a_dated_credit_window_cannot_touch_the_reserve_or_lack_an_aware_until(w
                      "credit_until": window})
 
 
+def test_the_canary_item_runs_under_tighter_credit_bounds_only():
+    from praxis.adapters import GitAdapters
+    canary = {"item": "o/r#7", "credit": {"max_tokens": 99999, "max_turns": 4, "run_usd": 0.25,
+                                           "reserve_microusd": 1}}
+    adapters = GitAdapters({"timeout_seconds": 60, "models": MODELS, "canary": canary,
+                            "credit": {"max_turns": 8, "max_tokens": 2048, "reserve_microusd": 2000000}})
+    assert adapters.credit({"tracker_repo": "o/r", "tracker_issue": 7}) == {
+        "max_turns": 4, "max_tokens": 2048, "reserve_microusd": 2000000, "run_usd": 0.25}
+    for other in (None, {"tracker_repo": "o/r", "tracker_issue": 8}):
+        assert adapters.credit(other) == adapters.config["credit"]
+
+
 def test_parallel_slots_take_the_checkout_lock_in_turn(tmp_path):
     import threading
     import time

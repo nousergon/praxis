@@ -19,6 +19,8 @@ The native adapter requires these operator-owned settings:
 | `trace_spool` | Durable writable directory shared by adapters and runner |
 | `credit.reserve_microusd` | Nonnegative retained credit reserve |
 | `credit.max_tokens`, `credit.max_turns` | Positive bounds for each response and draft loop |
+| `credit.run_usd` | Optional hard cap on one step's calls together: each is sent with what is left as the router's `--max-usd`, so a call whose worst case could pass it is refused before it is sent |
+| `canary.credit` (top level) | The canary item's own `max_tokens`, `max_turns` and `run_usd`; each can only tighten the standing bound |
 | `check_runtime_paths` | Dependency directories mounted read-only for draft checks |
 | `draft_check_commands` | Repository to trusted check argv lists |
 

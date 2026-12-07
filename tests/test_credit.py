@@ -16,7 +16,7 @@ ANSWER = {"id": "msg-test", "model": "claude-sonnet-4-6", "stop_reason": "end_tu
                     "cache_creation_input_tokens": 0}}
 
 
-def client(*answers):
+def client(*answers, **bounds):
     """A credit client whose router replays `answers`: a dict is printed (exit 0), a
     `(code, stdout)` pair is a router exit."""
     calls, events, replies = [], [], list(answers)
@@ -29,7 +29,7 @@ def client(*answers):
             failed.output = reply[1]
             raise failed
         return json.dumps(reply)
-    api = CreditClient(router, {"reserve_microusd": 2000, "max_tokens": 1000}, plan="claude-api",
+    api = CreditClient(router, {"reserve_microusd": 2000, "max_tokens": 1000, **bounds}, plan="claude-api",
                        source="praxis-claude-api", family="anthropic", timeout=10, emit=events.append)
     return api, calls, events
 
@@ -71,8 +71,20 @@ def test_admission_is_the_routers_own_check_and_sends_nothing():
     assert calls[0] == (check, None)
 
 
+def test_a_run_cap_hands_the_router_what_is_left_of_it_on_each_call():
+    unpriced = {**ANSWER, "cost_usd": None}
+    api, calls, _ = client(ANSWER, unpriced, ANSWER, run_usd=0.25)
+    for _ in range(3):
+        api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
+    # The router refuses a call whose worst case passes `--max-usd`; an unpriced answer spends it all.
+    assert [args[-2:] for args, _ in calls] == [["--max-usd", "0.250000"], ["--max-usd", "0.249925"],
+                                                ["--max-usd", "0.000000"]]
+
+
 @pytest.mark.parametrize("config", [{"reserve_microusd": 0, "max_tokens": 1000},
-                                    {"reserve_microusd": 2000, "max_tokens": "1000"}])
+                                    {"reserve_microusd": 2000, "max_tokens": "1000"},
+                                    {"reserve_microusd": 2000, "max_tokens": 1000, "run_usd": 0},
+                                    {"reserve_microusd": 2000, "max_tokens": 1000, "run_usd": True}])
 def test_invalid_bounds_refuse_at_construction(config):
     with pytest.raises(ValueError):
         CreditClient(lambda args, text="": "", config, plan="p", source="s", family="f",
