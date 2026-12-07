@@ -365,7 +365,10 @@ class GitAdapters:
         self.authorize(payload, tree)
         self.git(repo, "fetch", "origin", "stage")
         if self.git(repo, "rev-parse", "origin/stage") != payload["base"]:
-            raise ValueError("stage moved since review; new review required")
+            # Refused before any push: nothing landed, so this is a certain outcome, not an
+            # uncertain landing. The runner records needs_fix and intake may requeue it once.
+            return {"head": payload["head"], "landed": False, "pushed": False, "target": "stage",
+                    "reason": "stage moved since review; new review required"}
         self.git(tree, "merge-base", "--is-ancestor", payload["base"], payload["head"])
         self.git(tree, "push", "origin", f"{payload['head']}:refs/heads/stage")
         remote = self.git(repo, "ls-remote", "origin", "refs/heads/stage").split()

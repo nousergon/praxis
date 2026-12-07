@@ -72,8 +72,9 @@ def test_stage_movement_refuses_landing(repository):
     git(repo, "commit", "-m", "concurrent")
     git(repo, "push", "origin", "HEAD:stage")
     moved = git(remote, "rev-parse", "stage")
-    with pytest.raises(ValueError, match="stage moved"):
-        adapter.invoke("land", p)
+    receipt = adapter.invoke("land", p)
+    assert receipt == {"head": p["head"], "landed": False, "pushed": False, "target": "stage",
+                       "reason": "stage moved since review; new review required"}
     assert git(remote, "rev-parse", "stage") == moved
 
 

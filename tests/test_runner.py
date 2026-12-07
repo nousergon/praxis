@@ -85,6 +85,39 @@ def test_red_gate_is_needs_fix_with_its_detail_not_a_chain_error(ledger):  # noq
     assert "land" not in adapters.effects
 
 
+def test_a_refusal_before_push_is_a_requeueable_needs_fix(ledger):  # noqa: F811
+    ledger.admit(issue())
+
+    class Moved(Adapters):
+        def invoke(self, step, payload):
+            if step == "land":
+                self.effects.append(step)
+                return {"head": HEAD, "landed": False, "pushed": False, "target": "stage",
+                        "reason": "stage moved since review; new review required"}
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Moved(), lease_seconds=60).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == "land refused before push: stage moved since review; new review required"
+    assert row["chain_error"] is False and "uncertain" not in row["reason"]
+    assert ledger.requeue([("example/project", 1)], reason="retry") == 1
+
+
+def test_a_landing_receipt_without_pushed_false_stays_uncertain(ledger):  # noqa: F811
+    ledger.admit(issue())
+
+    class Odd(Adapters):
+        def invoke(self, step, payload):
+            if step == "land":
+                return {"head": HEAD, "landed": False, "target": "stage", "reason": "?"}
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Odd(), lease_seconds=60).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert "landing uncertain" in row["reason"]
+    assert ledger.requeue([("example/project", 1)], reason="retry") == 0
+
+
 def test_dry_run_is_read_only_and_calls_no_adapter(ledger):  # noqa: F811
     ledger.admit(issue())
     adapters = Adapters()
