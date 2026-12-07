@@ -336,14 +336,16 @@ class GitAdapters:
             raise ValueError("review returned no single verdict call")
         return calls[0], result["usage"], result["model"]
 
-    def authorize(self, payload: dict[str, Any], tree: Path) -> None:
+    def authorized(self, payload: dict[str, Any], tree: Path) -> bool:
+        """The authority check's answer on this exact head. A refusal (a held path, a red line, an
+        issue no longer ready) is a certain outcome; a policy command that cannot run still raises."""
         result = json.loads(self.command(self.config["policy_command"], tree, json.dumps(payload)))
-        if result.get("allowed") is not True or result.get("head") != payload["head"]:
-            raise ValueError("authority check refused this head")
+        return result.get("allowed") is True and result.get("head") == payload["head"]
 
     def check(self, payload: dict[str, Any]) -> dict[str, Any]:
         _, tree = self.pinned(payload)
-        self.authorize(payload, tree)
+        if not self.authorized(payload, tree):
+            return {"head": payload["head"], "passed": False, "detail": "authority check refused this head"}
         argv = [str(a).replace("{head}", payload["head"]).replace("{base}", payload["base"])
                 for a in self.route(payload)[0]["check"]]
         try:
@@ -361,12 +363,14 @@ class GitAdapters:
     def land(self, payload: dict[str, Any]) -> dict[str, Any]:
         route, target = self.route(payload)
         repo, tree = self.pinned(payload)
-        self.authorize(payload, tree)
-        if target == route["base"] and self.fetched(repo, target) != payload["base"]:
-            # Refused before any push: nothing landed, so this is a certain outcome, not an
-            # uncertain landing. The runner records needs_fix and intake may requeue it once.
+        # Refused before any push: nothing landed, so this is a certain outcome, not an
+        # uncertain landing. The runner records needs_fix and intake may requeue it once.
+        why = ("authority check refused this head" if not self.authorized(payload, tree) else
+               f"{target} moved since review; new review required"
+               if target == route["base"] and self.fetched(repo, target) != payload["base"] else "")
+        if why:
             return {"head": payload["head"], "landed": False, "pushed": False, "target": target,
-                    "reason": f"{target} moved since review; new review required"}
+                    "reason": why}
         self.git(tree, "merge-base", "--is-ancestor", payload["base"], payload["head"])
         # Never forced: a per-claim branch is new, and the base branch only fast-forwards.
         self.git(tree, "push", "origin", f"{payload['head']}:refs/heads/{target}")

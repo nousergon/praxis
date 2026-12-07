@@ -108,6 +108,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         calls = [b for b in content if b.get("type") == "tool_use"]
         if result["stop_reason"] == "end_turn" and not calls:
             return ""
+        if result["stop_reason"] == "max_tokens":
+            return "draft response hit the output token limit"
         if result["stop_reason"] != "tool_use" or not calls:
             return "incomplete tool turn"
         messages.append({"role": "assistant", "content": echo(content)})
