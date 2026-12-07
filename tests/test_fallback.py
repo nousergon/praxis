@@ -248,3 +248,15 @@ def test_a_malformed_dated_draft_order_is_a_configuration_error(override):
     from praxis.run import draft_order
     with pytest.raises((ValueError, KeyError)):
         draft_order({"draft": ["codex"], "draft_until": override}, datetime(2026, 12, 8, tzinfo=UTC), MODELS)
+
+
+def test_spend_verdict_carries_the_headroom_a_call_may_use():
+    from praxis.budget import spend_allowed
+    now = datetime.now(UTC)
+    meter = {"line_usd": 10.0, "reserve_usd": 0.5, "spent_usd": 9.0, "next_call_usd": 0.1,
+             "max_age_seconds": 900, "period_start": (now - timedelta(days=1)).isoformat(),
+             "period_end": (now + timedelta(days=1)).isoformat(), "observed_at": now.isoformat()}
+    daily = spend_allowed(meter, 0.0, now, own_today=0.1, daily_usd=0.32)
+    assert daily["allowed"] is True and daily["left_usd"] == pytest.approx(0.22)
+    period = spend_allowed(meter, 0.3, now, own_today=0.0, daily_usd=0.32)
+    assert period["allowed"] is True and period["left_usd"] == pytest.approx(0.2)

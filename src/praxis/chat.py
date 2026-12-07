@@ -86,15 +86,21 @@ def answer(choice: dict[str, Any]) -> dict[str, Any]:
 
 class ChatClient:
     def __init__(self, route: dict[str, Any], *, provider: str, source: str, family: str,
-                 max_tokens: int, timeout: int, emit: Callable[[dict[str, Any]], None]) -> None:
+                 max_tokens: int, timeout: int, emit: Callable[[dict[str, Any]], None],
+                 left_usd: float | None = None) -> None:
         self.route = route_config(route, provider)
+        # The runner's admitted headroom for this model: the daily line less today's own spend,
+        # and the period line less every known spend and the reserve. None sends nothing.
+        self.left_usd, self.committed_usd = left_usd, 0.0
         if type(max_tokens) is not int or not 1 <= max_tokens <= 65536:
             raise ValueError("invalid chat token bound")
         self.source, self.family = source, family
         self.max_tokens, self.timeout, self.emit = max_tokens, timeout, emit
 
-    def bound_usd(self, body_bytes: int = MAX_BODY_BYTES) -> float:
-        """The most one call can cost: every byte a token, plus the output bound."""
+    def bound_usd(self, body_bytes: int) -> float:
+        """The most a call with this body costs: each byte a full-rate input token, framing, all output."""
+        # A token is at least one byte and cache reads cost less; 8192 tokens cover role and tool
+        # framing the provider adds. bound_usd(0) is the floor: any call's bound is at least it.
         rates = self.route["rates"]
         usd = (Decimal(body_bytes + 8192) * rates["input"]
                + Decimal(self.max_tokens) * rates["output"]) / 1_000_000
@@ -125,6 +131,11 @@ class ChatClient:
         data = json.dumps(body).encode()
         if len(data) > MAX_BODY_BYTES:
             raise ValueError("chat request too large")
+        # Admit this exact request: what this client already spent plus this request's bound must
+        # fit the admitted headroom. Refused unsent and unrecorded, like an oversized request.
+        bound = self.bound_usd(len(data))
+        if type(self.left_usd) not in (int, float) or self.committed_usd + bound > self.left_usd:
+            raise ValueError("chat request exceeds the admitted spend line")
         event: dict[str, Any] = {"call_id": uuid4().hex, "run_id": run_id, "source": self.source,
             "family": self.family, "step": step, "model": self.route["model"],
             "started_at": datetime.now(UTC).isoformat(), "status": "started"}
@@ -157,5 +168,6 @@ class ChatClient:
             event.update(status="failed", error_type=type(exc).__name__)
             raise
         finally:
+            self.committed_usd += event.get("cost_usd", bound)  # Unpriced: the call cost its bound.
             event["duration_ms"] = (time.monotonic() - started) * 1000
             self.emit(event)

@@ -90,7 +90,8 @@ def spend_allowed(meter: dict[str, Any], own_spent: float | None, now: datetime,
         today = own_today + nxt <= daily_usd
         reason = ("within line" if period and today else "daily stop reached" if period
                   else "period line reached")
-        return {"allowed": period and today, "reason": reason,
+        left = min(daily_usd - own_today, line - spent - own_spent - reserve)
+        return {"allowed": period and today, "reason": reason, "left_usd": max(left, 0.0),
                 "line_usd": line, "spent_usd": spent, "own_spent_usd": own_spent,
                 "own_today_usd": own_today, "daily_usd": daily_usd,
                 "next_call_usd": nxt, "reserve_usd": reserve, "period_start": meter["period_start"],

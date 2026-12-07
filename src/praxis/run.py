@@ -137,6 +137,8 @@ class Runner:
         self.lease_seconds = lease_seconds
         self.trace_spool = trace_spool
         self.lane = self.drafters[0]
+        #: Each dollar-line model's admitted headroom from the latest refusals; sent with every step.
+        self.spend_left: dict[str, float] = {}
         self.draft_family = models[self.lane]["family"]
         self.review_family = ""
 
@@ -184,13 +186,14 @@ class Runner:
                 verdict = self.ledger.spend(meter, source="praxis-" + name, daily_usd=spec["daily_usd"],
                                             now=now)
                 result[name] = None if verdict["allowed"] is True else verdict["reason"]
+                self.spend_left[name] = verdict["left_usd"] if verdict["allowed"] is True else 0.0
         return result
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         from praxis.telemetry import drain, log
         outcome = "error"
         try:
-            result = self.adapters.invoke(step, payload)
+            result = self.adapters.invoke(step, {**payload, "spend_left_usd": dict(self.spend_left)})
             outcome = "ok"
             return result
         finally:

@@ -175,7 +175,7 @@ def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
     from test_credit import client
     from test_credit import response as credit_response
     api, _, _ = client(monkeypatch, repo.parent, [])
-    adapter.client = lambda name: api
+    adapter.client = lambda name, payload=None: api
     adapter.config["review"] = {"max_tokens": 1000}
 
     def response(request, timeout):
@@ -293,7 +293,7 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(repository, monke
         def send(self, messages, **kwargs):
             sent.append(messages[0]["content"])
             return replies.pop(0)
-    monkeypatch.setattr(adapter, "client", lambda name: Api())
+    monkeypatch.setattr(adapter, "client", lambda name, payload=None: Api())
     original = adapter.command
     # The host-specific sandbox is unavailable in this portable Git fixture;
     # its invocation/security boundary is tested separately.

@@ -114,8 +114,8 @@ class GitAdapters:
             raise ValueError("command output too large")
         return output.strip()
 
-    def client(self, name: str) -> CreditClient | ChatClient:
-        """The router-resolved API client for a `credit` or `chat` model row."""
+    def client(self, name: str, payload: dict[str, Any] | None = None) -> CreditClient | ChatClient:
+        """The router-resolved client for a `credit` or `chat` row; chat sends within `payload`'s headroom."""
         spec = self.models[name]
         wire = ["--wire", "openai"] if spec["transport"] == "chat" else []
         route = json.loads(self.command(
@@ -126,7 +126,8 @@ class GitAdapters:
                   "timeout": self.timeout, "emit": Spool(Path(self.config["trace_spool"])).emit}
         if spec["transport"] == "credit":
             return CreditClient(route, self.config["credit"], plan=spec["target"], **common)
-        return ChatClient(route, max_tokens=spec["max_tokens"], **common)
+        left = ((payload or {}).get("spend_left_usd") or {}).get(name)
+        return ChatClient(route, max_tokens=spec["max_tokens"], left_usd=left, **common)
 
     def native_call(self, name: str, tree: Path, prompt: str, payload: dict[str, Any],
                     step: str) -> tuple[str, dict[str, Any]]:
@@ -286,7 +287,7 @@ class GitAdapters:
         # Exercise the actual isolation before making any drafting call.
         self.command(sandbox_command(["/usr/bin/true"], tree, runtime), tree)
         turns = self.models[name].get("max_turns", self.config.get("credit", {}).get("max_turns"))
-        return draft(self.client(name), tree, payload, prompt,
+        return draft(self.client(name, payload), tree, payload, prompt,
                      checks=lambda: self.sandboxed_checks(payload["repo"], tree, runtime), max_turns=turns)
 
     def review(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -327,8 +328,8 @@ class GitAdapters:
             output, usage = self.native_call(name, tree, prompt, payload, "review")
             return verdict_object(cli_text(output, spec["output"])), usage, None
         if spec["transport"] == "chat":
-            result = self.client(name).send([{"role": "user", "content": prompt}], run_id=run_id,
-                                            step="review")
+            result = self.client(name, payload).send([{"role": "user", "content": prompt}],
+                                                     run_id=run_id, step="review")
             text = "".join(b["text"] for b in result["content"] if b["type"] == "text")
             return verdict_object(text), result["usage"], result["model"]
         result = self.client(name).send([{"role": "user", "content": prompt}], run_id=run_id,
@@ -425,7 +426,9 @@ class GitAdapters:
                 if spec["meter"] == "credit":
                     result.setdefault("credit", {})[name] = {"allowed": client.admitted(b"{}")}
                 elif isinstance(meter := result.get("models", {}).get(spec["meter_key"]), dict) and meter:
-                    meter["next_call_usd"] = client.bound_usd()
+                    # Admission needs room for the smallest call; each real call is then
+                    # admitted at its own request's bound against the headroom (chat.send).
+                    meter["next_call_usd"] = client.bound_usd(0)
             except Exception as exc:  # noqa: BLE001 - recorded as a refusal, never headroom.
                 result.setdefault("unavailable", {})[name] = type(exc).__name__
         return result
