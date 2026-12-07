@@ -304,6 +304,13 @@ class Runner:
             self.ledger.record_run(claim, lane=self.lane, step=step)
             self.ledger.assert_owned(claim)
             receipt = self.invoke(step, payload)
+            if (receipt.get("head") == head and receipt.get("landed") is False
+                    and receipt.get("pushed") is False and isinstance(receipt.get("reason"), str)):
+                # The adapter refused before pushing anything: a certain non-landing.
+                reason = "land refused before push: " + receipt["reason"]
+                self.ledger.advance(claim, "needs_fix", reason=reason,
+                                    evidence={"check": check, "receipt": receipt})
+                return "needs_fix"
             commit = receipt.get("commit", "")
             if (receipt.get("head") != head or receipt.get("landed") is not True
                     or receipt.get("target") != "stage"
