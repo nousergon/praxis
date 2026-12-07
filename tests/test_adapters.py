@@ -314,9 +314,20 @@ def test_policy_refusal_cannot_land(repository):
     before = git(remote, "rev-parse", "stage")
     adapter.config["policy_command"] = [
         sys.executable, "-c", 'print(\'{"allowed": false}\')']
-    with pytest.raises(ValueError, match="authority"):
-        adapter.invoke("land", p)
+    receipt = adapter.invoke("land", p)
+    assert (receipt["landed"], receipt["pushed"], receipt["reason"]) == (
+        False, False, "authority check refused this head")
     assert git(remote, "rev-parse", "stage") == before
+
+
+def test_an_authority_refusal_at_check_is_a_red_verdict_not_a_chain_error(repository):
+    # 2026-12-07: a held head raised ValueError at check and counted as a chain error.
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["policy_command"] = [sys.executable, "-c", 'print(\'{"allowed": false}\')']
+    assert adapter.invoke("check", p) == {"head": p["head"], "passed": False,
+                                          "detail": "authority check refused this head"}
 
 
 def test_main_ahead_of_stage_does_not_contaminate_draft(repository):
