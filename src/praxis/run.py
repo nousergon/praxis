@@ -17,6 +17,12 @@ from praxis.ledger import SHA, Claim, Ledger, LostLease
 from praxis.process import CommandFailed, child_environment, failure_summary
 
 
+def source_lines(paths: list[Path]) -> int:
+    """Non-blank, non-comment lines: the one counter for package_lines and the size budget."""
+    return sum(1 for p in paths if p.is_file() for line in p.read_text().splitlines()
+               if line.strip() and not line.lstrip().startswith("#"))
+
+
 class ReviewUnavailable(RuntimeError):
     """Every allowed reviewer failed; the item waits with each reviewer's reason."""
 
@@ -400,8 +406,8 @@ def main() -> int:
     paths = [Path(p) for p in config["old_engine_files"]]
     if any(not p.parent.is_dir() for p in paths):
         raise ValueError("old-engine source directory unavailable")
-    old_lines = sum(len(p.read_text().splitlines()) for p in paths if p.is_file())
-    package_lines = sum(len(p.read_text().splitlines()) for p in Path(__file__).parent.glob("*.py"))
+    old_lines = source_lines(paths)
+    package_lines = source_lines(sorted(Path(__file__).parent.glob("*.py")))
     metrics = ledger.publish_daily(ledger.calendar.day(datetime.now(UTC)), old_engine_lines=old_lines,
                                    package_lines=package_lines)
     result = outcome
