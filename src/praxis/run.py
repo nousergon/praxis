@@ -227,7 +227,7 @@ class Runner:
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
         """One step of a held claim: its run row, the lease check, then the adapter."""
         self.step = step
-        self.ledger.record_run(claim, lane=self.lane, step=step, reviewer=reviewer)
+        self.ledger.record_run(claim, lane=self.lane, step=step, reviewer=reviewer, family=self.draft_family)
         self.ledger.assert_owned(claim)
         return self.invoke(step, payload)
 
@@ -300,7 +300,8 @@ class Runner:
         if waiver:
             # Operator waiver: land on checks alone; a red line's merge is still held.
             self.step, self.review_family = "review", ""
-            self.ledger.record_run(claim, lane=self.lane, step="review", reviewer="waived")
+            self.ledger.record_run(claim, lane=self.lane, step="review", reviewer="waived",
+                                   family=self.draft_family)
             review = {"head": head, "review": "waived", "waived_until": waiver, "family": "",
                       "verdict": "pass"}
         else:
@@ -350,7 +351,8 @@ class Runner:
                 self.ledger.recover()
                 outcome = "lease_lost"
         finally:
-            self.ledger.record_run(claim, lane=self.lane, step=outcome, reason=reason, terminal=True)
+            self.ledger.record_run(claim, lane=self.lane, step=outcome, reason=reason, terminal=True,
+                                   family=self.draft_family)
         return outcome
 
 

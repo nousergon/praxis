@@ -145,6 +145,9 @@ class GitAdapters:
                           for source, target in CLI_USAGE}
                 event["usage"] = {k: sum(v) if all(type(x) is int and x >= 0 for x in v) else None
                                   for k, v in values.items()}
+                outputs = values["output_tokens"]
+                event.update(turns=len(turns), max_turn_output_tokens=max(outputs) if all(
+                    type(x) is int for x in outputs) else None)
             event["status"] = "success"
             return output, event.get("usage", {})
 
@@ -321,17 +324,31 @@ class GitAdapters:
             raise ValueError("review returned no single verdict call")
         return calls[0], result["usage"], result["model"]
 
-    def authorized(self, payload: dict[str, Any], tree: Path) -> bool:
-        """The authority check's answer on this exact head. A refusal (a declared hold, an issue no
-        longer ready) is a certain outcome; a red line is no refusal (its merge stays held); a
-        policy command that cannot run still raises."""
+    def refusal(self, payload: dict[str, Any], tree: Path) -> str | None:
+        """The authority check's refusal on this exact head with its reason, or None. A refusal (a
+        declared hold, an issue no longer ready) is a certain outcome; a red line is no refusal (its
+        merge stays held); a policy command that cannot run still raises."""
         result = json.loads(self.command(self.config["policy_command"], tree, json.dumps(payload)))
-        return result.get("allowed") is True and result.get("head") == payload["head"]
+        if result.get("allowed") is True and result.get("head") == payload["head"]:
+            return None
+        why = result.get("reason")
+        return "authority check refused this head" + (f": {why}" if isinstance(why, str) and why else "")
+
+    def measure(self, payload: dict[str, Any], tree: Path) -> dict[str, Any]:
+        """The operator's report-only measures of this exact head (`measure_command`, with `{base}` and
+        `{repo}` filled in); never a verdict."""
+        argv = [str(a).replace("{base}", payload["base"]).replace("{repo}", payload["repo"])
+                for a in self.config.get("measure_command", [])]
+        try:
+            return json.loads(self.command(argv, tree)) if argv else {}
+        except (CommandFailed, ValueError) as exc:
+            return {"error": type(exc).__name__}
 
     def check(self, payload: dict[str, Any]) -> dict[str, Any]:
         _, tree = self.pinned(payload)
-        if not self.authorized(payload, tree):
-            return {"head": payload["head"], "passed": False, "detail": "authority check refused this head"}
+        if why := self.refusal(payload, tree):
+            return {"head": payload["head"], "passed": False, "detail": why}
+        measures = self.measure(payload, tree)
         argv = [str(a).replace("{head}", payload["head"]).replace("{base}", payload["base"])
                 for a in self.route(payload)[0]["check"]]
         try:
@@ -342,9 +359,9 @@ class GitAdapters:
             if exc.returncode != 1:
                 raise
             self.pinned(payload)
-            return {"head": payload["head"], "passed": False, "detail": red_detail(exc)}
+            return {"head": payload["head"], "passed": False, "detail": red_detail(exc), "measures": measures}
         self.pinned(payload)
-        return {"head": payload["head"], "passed": True}
+        return {"head": payload["head"], "passed": True, "measures": measures}
 
     def land(self, payload: dict[str, Any]) -> dict[str, Any]:
         route, target = self.route(payload)
@@ -352,9 +369,9 @@ class GitAdapters:
         # Refused before any push: nothing landed, so this is a certain outcome, not an
         # uncertain landing. The runner records needs_fix and intake may requeue it once.
         landing = route.get("land_command")
-        why = ("authority check refused this head" if not self.authorized(payload, tree) else
-               f"{target} moved since review; new review required" if not landing
-               and target == route["base"] and self.fetched(repo, target) != payload["base"] else "")
+        why = self.refusal(payload, tree) or (
+            f"{target} moved since review; new review required" if not landing
+            and target == route["base"] and self.fetched(repo, target) != payload["base"] else "")
         if why:
             return dict(head=payload["head"], landed=False, pushed=False, target=target, reason=why)
         if landing:  # An operator landing, e.g. a pull request merged on green.

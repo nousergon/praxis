@@ -64,6 +64,7 @@ class Issue:
     complexity: str
     priority: int = 99
     target_repo: str = ""
+    defaults: tuple[str, ...] = ()  # the intake defaults the operator applied, recorded for measurement
 
     def validate(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", self.repo):
@@ -87,6 +88,8 @@ class Issue:
             raise ValueError("unknown visibility or complexity")
         if type(self.priority) is not int:
             raise ValueError("priority must be an integer")
+        if not isinstance(self.defaults, (list, tuple)) or not all(isinstance(d, str) for d in self.defaults):
+            raise ValueError("defaults must be a list of strings")
 
 
 @dataclass(frozen=True)
@@ -122,23 +125,34 @@ class Ledger:
         self._execute(telemetry_schema)
 
     def record_run(self, claim: Claim, *, lane: str, step: str, reason: str = "",
-                   terminal: bool = False, reviewer: str = "") -> None:
+                   terminal: bool = False, reviewer: str = "", family: str = "") -> None:
+        """The run row with its call totals from the trace rows: every call's count and cost, and the
+        draft step's turns, output tokens and largest single turn, and the largest request."""
         source = "praxis-" + lane
-        self._execute("""INSERT INTO praxis.runs
-            (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,state_changed_at,
-             ended_at,outcome,reason,source,updated_at,call_count,cost_usd,reviewer)
-            VALUES (%s,%s,'issue',%s,%s,%s,%s,%s,now(),now(),now(),
-                    CASE WHEN %s THEN now() ELSE NULL END,%s,%s,%s,now(),
-                    (SELECT count(*) FROM nousergon.llm_trace_v1 WHERE run_id=%s),
-                    (SELECT CASE WHEN count(cost_usd_estimate)=count(*) THEN sum(cost_usd_estimate) END
-                     FROM nousergon.llm_trace_v1 WHERE run_id=%s),%s)
+        self._execute("""WITH t AS (SELECT *,record->'krepis' k,record->'krepis'->>'step'='draft' d
+              FROM nousergon.llm_trace_v1 WHERE run_id=%s), c AS (SELECT count(*) n,
+              CASE WHEN count(cost_usd_estimate)=count(*) THEN sum(cost_usd_estimate) END usd,
+              sum(coalesce((k->>'turns')::int,1)) FILTER (WHERE d) turns,
+              sum(tokens_out) FILTER (WHERE d) tokens_out,
+              max(coalesce((k->>'max_turn_output_tokens')::bigint,tokens_out)) FILTER (WHERE d) max_turn,
+              max(tokens_in+CASE WHEN family='anthropic' THEN coalesce(tokens_cached,0) ELSE 0 END)
+                FILTER (WHERE k->>'granularity'<>'cli-session') max_request FROM t)
+            INSERT INTO praxis.runs
+            (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,state_changed_at,ended_at,
+             outcome,reason,source,updated_at,call_count,cost_usd,reviewer,family,turns,tokens_out,
+             max_turn_tokens_out,max_request_tokens)
+            SELECT %s,%s,'issue',%s,%s,%s,%s,%s,now(),now(),now(),CASE WHEN %s THEN now() END,
+                   %s,%s,%s,now(),c.n,c.usd,%s,%s,c.turns,c.tokens_out,c.max_turn,c.max_request FROM c
             ON CONFLICT(run_id) DO UPDATE SET doing=EXCLUDED.doing,last_seen=now(),state_changed_at=now(),
              ended_at=EXCLUDED.ended_at,outcome=EXCLUDED.outcome,reason=EXCLUDED.reason,
              updated_at=now(),call_count=EXCLUDED.call_count,cost_usd=EXCLUDED.cost_usd,
-             reviewer=CASE WHEN EXCLUDED.reviewer='' THEN praxis.runs.reviewer ELSE EXCLUDED.reviewer END""",
-            (claim.token, f"{claim.repo}#{claim.issue}", f"Issue #{claim.issue}", lane, claim.repo,
-             claim.issue, step, terminal, step if terminal else None, reason, source,
-             claim.token, claim.token, reviewer))
+             reviewer=CASE WHEN EXCLUDED.reviewer='' THEN praxis.runs.reviewer ELSE EXCLUDED.reviewer END,
+             family=CASE WHEN EXCLUDED.family='' THEN praxis.runs.family ELSE EXCLUDED.family END,
+             turns=EXCLUDED.turns,tokens_out=EXCLUDED.tokens_out,
+             max_turn_tokens_out=EXCLUDED.max_turn_tokens_out,max_request_tokens=EXCLUDED.max_request_tokens""",
+            (claim.token, claim.token, f"{claim.repo}#{claim.issue}", f"Issue #{claim.issue}", lane,
+             claim.repo, claim.issue, step, terminal, step if terminal else None, reason, source,
+             reviewer, family))
 
     def admit(self, issue: Issue, *, adopt_ready: bool = False) -> bool:
         """Insert new work or explicitly adopt an unleased legacy ready issue."""
@@ -262,7 +276,7 @@ class Ledger:
               lease_until=CASE WHEN %s THEN NULL ELSE lease_until END,
               done_at=CASE WHEN %s THEN now() ELSE done_at END,
               history=history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason',%s,'evidence',%s::jsonb))
+                'stage',%s,'at',now(),'reason',%s,'evidence',%s::jsonb,'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage=ANY(%s)
               AND (%s=ANY(ARRAY['drafted','needs_fix']) OR head_sha=%s)
