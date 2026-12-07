@@ -342,3 +342,24 @@ class Ledger:
             ON CONFLICT(day) DO UPDATE SET budget_metrics=praxis.sweep_day.budget_metrics
               || jsonb_build_object('selection',%s::jsonb)""",
             (day, start, Json(selection), Json(selection)))
+
+    def requeue(self, keys: list[tuple[str, int]], *, reason: str) -> int:
+        """Return a first-failure needs_fix row of a still-ready issue to ready, once.
+
+        A second needs_fix stays needs_fix. An expired lease or an uncertain landing is never
+        requeued: its external effects need reconciling by a person first.
+        """
+        if not keys:
+            return 0
+        if not reason.strip():
+            raise ValueError("requeue requires a reason")
+        return len(self._execute("""
+            UPDATE praxis.issue_ledger SET stage='ready',reason=%s,updated_at=now(),since=now(),
+              chain_error=false,done_at=NULL,claim_token='',
+              history=history || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',%s))
+            WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
+              AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[]))
+              AND reason NOT LIKE 'lease expired%%' AND reason NOT LIKE '%%landing uncertain%%'
+              AND (SELECT count(*) FROM jsonb_array_elements(history) h
+                   WHERE h->>'stage'='needs_fix') < 2
+            RETURNING issue""", (reason, reason, ENGINE, [k[0] for k in keys], [k[1] for k in keys])))
