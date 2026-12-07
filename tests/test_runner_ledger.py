@@ -161,6 +161,20 @@ def test_uncertain_landing_and_expired_lease_are_never_requeued(ledger):
     assert ledger.requeue([], reason="x") == 0
 
 
+def test_a_pull_request_waiting_on_merge_is_never_requeued_or_readmitted(ledger):
+    """A red line's pull request held open for a person's merge carries the issue: requeueing it
+    would open a second pull request for the same issue."""
+    from praxis.ledger import WAITING_ON_MERGE
+    ledger.admit(issue())
+    why = ("land refused before push: red line (held path .github/x.yml): "
+           f"{WAITING_ON_MERGE} by Brian; https://github.com/example/project/pull/3")
+    ledger.advance(ledger.claim(60), "needs_fix", reason=why)
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert ledger.admit(issue(), adopt_ready=True) is False
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix" and row["reason"] == why
+
+
 def legacy(number, stage, *, holder="", lease="NULL", engine=""):
     with psycopg2.connect(DSN) as conn:
         with conn.cursor() as cur:
