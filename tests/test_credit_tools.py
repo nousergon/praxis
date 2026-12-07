@@ -88,7 +88,7 @@ def test_an_undeclared_response_block_is_refused_by_name(tmp_path):
             return {"stop_reason": "tool_use", "content": [
                 {"type": "thinking", "thinking": "", "signature": "x"},
                 {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}
-    with pytest.raises(Refusal, match="unsupported response block"):
+    with pytest.raises(Refusal, match="^unsupported response block in a draft turn$"):
         draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}},
               checks=lambda: "passed", max_turns=3)
 

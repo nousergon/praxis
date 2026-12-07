@@ -1,0 +1,24 @@
+# Size ceilings enforced by scripts/check_size.py. Lines are non-blank, non-comment
+# (praxis.run.source_lines); function lines run from `def` to its last line.
+# Raising any ceiling, or adding an exception, needs a new `reason` in the same change.
+reason = "initial ceilings: package at current size plus about 10%, others at today's maxima"
+
+package_lines = 1950
+file_lines = 400
+function_lines = 55
+complexity = 12  # ruff C901
+branches = 10    # ruff PLR0912
+statements = 42  # ruff PLR0915
+
+# Over the general limits today. Deletion targets: these may shrink, never grow.
+[exceptions."run.py:main"]
+function_lines = 66
+complexity = 13
+branches = 12
+statements = 51
+
+[exceptions."run.py:Runner.once"]
+function_lines = 123
+complexity = 16
+branches = 18
+statements = 88
