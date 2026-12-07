@@ -167,7 +167,9 @@ class Runner:
             check = self.invoke(step, payload)
             if check.get("head") != head or check.get("passed") is not True:
                 reason = "checks did not pass at the exact head"
-                self.ledger.advance(claim, "needs_fix", reason=reason)
+                if isinstance(check.get("detail"), str) and check["detail"]:
+                    reason += ": " + check["detail"]
+                self.ledger.advance(claim, "needs_fix", reason=reason, evidence=check)
                 return "needs_fix"
             step = "land"
             self.ledger.record_run(claim, lane=self.lane, step=step)

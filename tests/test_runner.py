@@ -66,6 +66,25 @@ def test_failed_or_wrong_head_evidence_never_lands(ledger, verdict, reviewed, ch
     assert "land" not in adapters.effects
 
 
+def test_red_gate_is_needs_fix_with_its_detail_not_a_chain_error(ledger):  # noqa: F811
+    ledger.admit(issue())
+
+    class Red(Adapters):
+        def invoke(self, step, payload):
+            if step == "check":
+                self.effects.append(step)
+                return {"head": HEAD, "passed": False, "detail": "gate exited 1: FAILED test_y"}
+            return super().invoke(step, payload)
+
+    adapters = Red()
+    assert Runner(ledger, adapters, lease_seconds=60).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == "checks did not pass at the exact head: gate exited 1: FAILED test_y"
+    assert row["chain_error"] is False
+    assert row["history"][-1]["evidence"]["detail"] == "gate exited 1: FAILED test_y"
+    assert "land" not in adapters.effects
+
+
 def test_dry_run_is_read_only_and_calls_no_adapter(ledger):  # noqa: F811
     ledger.admit(issue())
     adapters = Adapters()

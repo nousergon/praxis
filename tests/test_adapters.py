@@ -142,8 +142,9 @@ def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
                     return json.dumps({"credit_upstream_retry_allowed": False, "credit_budget":
                         state(ceiling_microusd=1000000, available_microusd=998500,
                               reserve_microusd=2000)}).encode()
-                return json.dumps(credit_response(content=[{"type": "text", "text":
-                    json.dumps({"verdict": "pass", "reason": "Meets acceptance"})}],
+                return json.dumps(credit_response(stop_reason="tool_use", content=[
+                    {"type": "tool_use", "id": "toolu_test", "name": "verdict",
+                     "input": {"verdict": "pass", "reason": "Meets acceptance"}}],
                     usage={"input_tokens": 10, "output_tokens": 5})).encode()
         return Response()
 
@@ -158,6 +159,42 @@ def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
     assert result["usage"]["input_tokens"] == 10
     prompt = captured["body"]["messages"][0]["content"]
     assert p["head"] in prompt and "+after" in prompt and "File has the new value" in prompt
+    # The verdict is a forced, schema-shaped tool call, never free text to be parsed.
+    assert captured["body"]["tool_choice"] == {"type": "tool", "name": "verdict"}
+    assert [tool["name"] for tool in captured["body"]["tools"]] == ["verdict"]
+
+
+@pytest.mark.parametrize("text", [
+    '```json\n{"verdict": "findings", "reason": "missing test"}\n```\nThe test for X is absent.',
+    'Here is my review.\n{"verdict": "findings", "reason": "missing test"}',
+])
+def test_text_verdict_tolerates_fences_and_prose(text):
+    from praxis.adapters import verdict_object
+    assert verdict_object(text) == {"verdict": "findings", "reason": "missing test"}
+
+
+@pytest.mark.parametrize("text", [
+    "no json here",
+    '{"verdict": "pass", "reason": "a"} {"verdict": "findings", "reason": "b"}',
+])
+def test_text_verdict_refuses_missing_or_ambiguous_objects(text):
+    from praxis.adapters import verdict_object
+    with pytest.raises(ValueError, match="single verdict"):
+        verdict_object(text)
+
+
+def test_red_gate_is_a_verdict_and_a_broken_gate_is_an_error(repository):
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["check_command"] = [sys.executable, "-c",
+        "import sys; sys.stderr.write('FAILED tests/test_x.py::test_y'); sys.exit(1)"]
+    result = adapter.invoke("check", p)
+    assert result["passed"] is False and result["head"] == p["head"]
+    assert "FAILED tests/test_x.py::test_y" in result["detail"]
+    adapter.config["check_command"] = [sys.executable, "-c", "import sys; sys.exit(2)"]
+    with pytest.raises(CommandFailed):
+        adapter.invoke("check", p)
 
 
 def test_credit_draft_gets_codex_review_only(repository):

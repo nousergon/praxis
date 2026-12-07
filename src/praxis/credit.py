@@ -93,11 +93,16 @@ class CreditClient:
                 and credit_allowed(state, reserve=self.config["reserve_microusd"], bound=bound))
 
     def send(self, messages: list[dict[str, Any]], *, run_id: str, step: str,
-             tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+             tools: list[dict[str, Any]] | None = None,
+             tool_choice: dict[str, Any] | None = None) -> dict[str, Any]:
         body = {"model": self.route["model"], "max_tokens": self.max_tokens,
                 "messages": messages, "metadata": {"user_id": f"praxis-claude-api:{run_id}:{step}"}}
         if tools:
             body["tools"] = tools
+        if tool_choice:
+            if not tools:
+                raise ValueError("tool choice requires declared tools")
+            body["tool_choice"] = tool_choice
         data = json.dumps(body).encode()
         if not self.admitted(data):
             raise ValueError("credit cannot cover this call and reserve")
