@@ -136,3 +136,47 @@ def test_uncertain_landing_and_expired_lease_are_never_requeued(ledger):
         ledger.advance(claim, "needs_fix", reason=why)
     assert ledger.requeue([("example/project", 1), ("example/project", 2)], reason="x") == 0
     assert ledger.requeue([], reason="x") == 0
+
+
+def legacy(number, stage, *, holder="", lease="NULL", engine=""):
+    with psycopg2.connect(DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"""INSERT INTO praxis.issue_ledger
+                (repo,issue,stage,lane,owner,reason,since,updated_at,holder,lease_until,engine,head_sha)
+                VALUES ('tracker',%s,%s,'old','sweep','frozen',now(),now(),%s,{lease},%s,'abc')""",
+                (number, stage, holder, engine))
+
+
+def tracked(number):
+    return Issue("tracker", number, ["src/example.py"], ["pytest"], ["Works"], "private", "mid",
+                 priority=2, target_repo="example/code")
+
+
+@pytest.mark.parametrize("stage", ["needs_fix", "intake", "reviewing", "landing", "building", "unknown"])
+def test_frozen_old_row_is_adopted_to_ready_with_its_previous_stage(ledger, stage):
+    legacy(5, stage, holder="old-lane", lease="now()-interval '1 hour'")
+    assert ledger.adopt_frozen(tracked(5), note="adopted from frozen old sweep") == stage
+    row = ledger.get("tracker", 5)
+    assert (row["stage"], row["engine"], row["holder"], row["lease_until"], row["head_sha"]) == (
+        "ready", "praxis-run", "", None, "")
+    assert row["priority"] == 2
+    assert row["history"][-1]["reason"] == "adopted from frozen old sweep"
+    assert row["history"][-1]["previous_stage"] == stage
+    assert ledger.claim(60).issue == 5
+    assert ledger.adopt_frozen(tracked(5), note="again") is None
+
+
+def test_frozen_adoption_refuses_live_lease_done_ready_and_own_rows(ledger):
+    legacy(1, "reviewing", holder="old-lane", lease="now()+interval '1 hour'")
+    legacy(2, "done")
+    legacy(3, "ready")
+    legacy(4, "needs_fix", engine="praxis-run")
+    legacy(6, "reviewing", holder="praxis-run")
+    for number in (1, 2, 3, 4, 6, 7):
+        assert ledger.adopt_frozen(tracked(number), note="adopt") is None
+    assert [ledger.get("tracker", n)["stage"] for n in (1, 2, 3, 4, 6)] == [
+        "reviewing", "done", "ready", "needs_fix", "reviewing"]
+    with pytest.raises(KeyError):
+        ledger.get("tracker", 7)
+    with pytest.raises(ValueError):
+        ledger.adopt_frozen(tracked(1), note=" ")
