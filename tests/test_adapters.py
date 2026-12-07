@@ -325,3 +325,61 @@ def test_failed_command_detail_is_masked_and_bounded(repository):
     assert secret not in message and secret[:12] not in message
     assert "exited 3" in message and "line 39" in message and "line 0 " not in message
     assert len(failed.value.detail) <= 600
+
+
+def test_red_gate_detail_comes_from_its_stdout_verdict(repository):
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    verdict = {"ok": False, "failed_step": "typecheck", "failing": [],
+               "detail": "/t/scripts/x.py\n"
+                         "  /t/scripts/x.py:3:5 - error: Type of \"a\" is partially unknown\n"
+                         "    Type of \"a\" is \"dict[Unknown, Unknown]\"\n" + "    note\n" * 20
+                         + "1 error, 0 warnings, 0 notes\n"}
+    adapter.config["check_command"] = [sys.executable, "-c",
+        "import json, sys; sys.stderr.write('[stage-precheck] banner\\n'); "
+        f"print(json.dumps({verdict!r})); sys.exit(1)"]
+    result = adapter.invoke("check", p)
+    assert result["passed"] is False
+    assert result["detail"].startswith("typecheck red")
+    assert "x.py:3:5 - error: Type of" in result["detail"] and "1 error, 0 warnings" in result["detail"]
+    assert len(result["detail"]) <= 600
+
+
+def test_red_gate_names_failing_tests_and_masks_them(repository):
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    secret = "ghs_" + "A1b2C3d4" * 5
+    verdict = {"ok": False, "failed_step": "suite", "failing": ["tests/test_x.py::test_y"],
+               "detail": f"FAILED tests/test_x.py::test_y - token={secret}\n1 failed"}
+    adapter.config["check_command"] = [sys.executable, "-c",
+        f"import json, sys; print(json.dumps({verdict!r})); sys.exit(1)"]
+    detail = adapter.invoke("check", p)["detail"]
+    assert detail.startswith("suite red | failing: tests/test_x.py::test_y")
+    assert secret not in detail and "1 failed" in detail
+
+
+def test_drafter_is_shown_the_configured_gate(repository):
+    adapter, repo, _ = repository
+    adapter.config["draft_command"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    adapter.config["draft_gate"] = {"example/project": ["ruff check --select ANN <changed files>"]}
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    prompt = git(repo, "show", p["head"] + ":example.txt")
+    assert "- ruff check --select ANN <changed files>" in prompt
+    assert prompt.index("landing gate") < prompt.index('"acceptance"')
+
+
+def test_a_praxis_refusal_reaches_the_needs_fix_reason():
+    from praxis.process import failure_summary
+    child = subprocess.run([sys.executable, "-c",
+                            "from praxis.process import Refusal; "
+                            "raise Refusal('no changes or changes outside the issue files')"],
+                           capture_output=True, text=True)
+    assert failure_summary(child.stderr) == "Refusal: no changes or changes outside the issue files"
+    # Any other ValueError still forwards its class only: its text may be provider data.
+    child = subprocess.run([sys.executable, "-c", "raise ValueError('provider said something')"],
+                           capture_output=True, text=True)
+    assert failure_summary(child.stderr) == "ValueError"
