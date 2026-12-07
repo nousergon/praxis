@@ -18,7 +18,7 @@ from praxis.chat import ChatClient
 from praxis.credit import CreditClient
 from praxis.ledger import SHA
 from praxis.models import dated, table
-from praxis.process import CommandFailed, Refusal, child_environment, failure_tail, sandbox_command
+from praxis.process import CommandFailed, Refusal, child_environment, failure_tail, locked, sandbox_command
 from praxis.telemetry import Spool
 from praxis.verdict import VERDICT_TOOL, cli_text, verdict_object
 
@@ -187,7 +187,8 @@ class GitAdapters:
                 raise Refusal("worktree metadata changed")
             return self.command(["git", "--git-dir", str(metadata), "--work-tree", str(repo),
                                  *args], repo)
-        return self.command(["git", *args], repo)
+        with locked(repo / ".git" / "praxis.lock"):
+            return self.command(["git", *args], repo)
 
     def context(self, payload: dict[str, Any]) -> tuple[Path, Path]:
         repo = Path(self.config["repositories"][payload["repo"]]).resolve()
@@ -442,10 +443,8 @@ def main() -> int:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("step", choices=("budget", "draft", "review", "check", "land", "probe"))
     args = parser.parse_args()
-    config = json.loads(args.config.read_text())
-    payload = json.load(sys.stdin)
-    adapters = GitAdapters({**config["native"], "models": config["models"]})
-    print(json.dumps(adapters.invoke(args.step, payload)))
+    config, data = json.loads(args.config.read_text()), json.load(sys.stdin)
+    print(json.dumps(GitAdapters({**config["native"], "models": config["models"]}).invoke(args.step, data)))
     return 0
 
 

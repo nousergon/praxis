@@ -523,3 +523,24 @@ def test_a_dated_credit_window_cannot_touch_the_reserve_or_lack_an_aware_until(w
     with pytest.raises((ValueError, KeyError)):
         GitAdapters({"timeout_seconds": 60, "models": MODELS, "credit": {"max_turns": 8},
                      "credit_until": window})
+
+
+def test_parallel_slots_take_the_checkout_lock_in_turn(tmp_path):
+    import threading
+    import time
+
+    from praxis.process import locked
+    order: list[str] = []
+
+    def slot(name: str) -> None:
+        with locked(tmp_path / "praxis.lock"):
+            order.append(name + " in")
+            time.sleep(0.2)
+            order.append(name + " out")
+
+    first = threading.Thread(target=slot, args=("a",))
+    first.start()
+    time.sleep(0.05)
+    slot("b")
+    first.join()
+    assert order == ["a in", "a out", "b in", "b out"]

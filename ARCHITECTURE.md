@@ -16,9 +16,19 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `credit_tools.py` | The credit-lane read, edit and test tool loop for drafting |
 | `chat.py` | The router-resolved chat-wire client, spoken to callers in the Messages shape |
 | `budget.py` | Usage and spend pacing from meter records |
-| `process.py` | Child environments, sandboxing, failure summaries and `Refusal` |
+| `process.py` | Child environments, sandboxing, failure summaries, the shared-checkout lock and `Refusal` |
 | `telemetry.py` | Content-free call receipts: the spool and its drain to Postgres |
 | `sweep_day.py` | The configured sweep calendar day |
+
+## How it runs
+
+The ledger is the queue; the operator's lease-queue design is the contract. The operator runs
+one always-on worker per drafting lane, with a configured number of parallel slots per lane.
+Each slot loops: `run.py --lane <lane>` claims one item and carries it through draft, review,
+checks and landing, then the slot claims the next. When the queue is empty a slot waits for an
+intake or requeue notice, with a slow fallback poll; at a budget stop it idles rather than
+exits. There is no timer: `tests/test_simplicity.py` fails if a timer unit is shipped. Slots
+share one repository checkout, so parent-repository Git commands take `process.locked` in turn.
 
 ## Simplicity guards
 

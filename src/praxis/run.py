@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from praxis.ledger import SHA, Claim, Ledger, LostLease
+from praxis.ledger import SHA, Claim, Issue, Ledger, LostLease
 from praxis.process import CommandFailed, child_environment, failure_summary
 
 
@@ -91,11 +91,9 @@ def validate_order(names: object, kind: str, models: dict[str, dict[str, Any]]) 
 
 
 def draft_order(config: dict[str, Any], now: datetime, models: dict[str, dict[str, Any]]) -> list[str]:
-    """The drafting order: a dated override until its `until`, then the standing `draft` list.
-
-    `draft_until` is {"order": [...], "until": an aware ISO time}, so a one-night order reverts
-    on its own. A malformed override is a configuration error, never a silent standing list.
-    """
+    """The drafting order: a dated override until its `until`, then the standing `draft` list."""
+    # `draft_until` is {"order": [...], "until": an aware ISO time}, so a one-night order reverts
+    # on its own. A malformed override is a configuration error, never a silent standing list.
     from praxis.models import dated
     window = {"draft": {"order": config.get("draft")}, "draft_until": config.get("draft_until")}
     return validate_order(dated(window, "draft", {"order"}, now)["order"], "drafting", models)
@@ -370,8 +368,7 @@ def main() -> int:
     from praxis.models import probe, table
     from praxis.sweep_day import SweepCalendar
     ledger = Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"]))
-    timeout = int(config["command_timeout_seconds"])
-    lease = int(config["lease_seconds"])
+    timeout, lease = int(config["command_timeout_seconds"]), int(config["lease_seconds"])
     # All four effectful commands must finish before this fixed lease expires.
     if lease < 4 * timeout + 60:
         raise ValueError("lease must cover all four command timeouts plus 60 seconds")
@@ -380,8 +377,7 @@ def main() -> int:
         commands = {step: [sys.executable, "-m", "praxis.adapters", "--config",
                            str(args.config.resolve()), step]
                     for step in ("budget", "draft", "review", "check", "land", "probe")}
-    native = config.get("native", {})
-    spool = Path(native["trace_spool"]) if native.get("trace_spool") else None
+    spool = Path(config["native"]["trace_spool"]) if config.get("native", {}).get("trace_spool") else None
     models = table(config.get("models"))
     # Ordered fallback lists: the first allowed drafter with an allowed opposite-family reviewer runs.
     drafters = draft_order(config, datetime.now(UTC), models)
@@ -397,14 +393,11 @@ def main() -> int:
         report = probe(runner, args.probe, args.send) if args.probe else runner.dry_run(args.limit)
         print(json.dumps(report))
         return int(isinstance(report, dict) and not report["ok"])
-    if args.install_schema:
-        ledger.install()
-    if args.admit:
-        from praxis.ledger import Issue
-        for row in json.loads(args.admit.read_text()):
+    if args.install_schema or args.admit:
+        if args.install_schema:
+            ledger.install()
+        for row in json.loads(args.admit.read_text()) if args.admit else []:
             ledger.admit(Issue(**row))
-        return 0
-    if args.install_schema:
         return 0
     if "native" in config and spool is None:
         raise ValueError("native execution requires a durable trace_spool")

@@ -1,6 +1,9 @@
 """Minimal child environments; runner credentials never pass through by default."""
+import fcntl
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 TAIL_LINES = 8
@@ -132,3 +135,12 @@ def sandbox_command(argv: list[str], tree: Path, runtime_paths: list[Path]) -> l
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
             "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
             "--", *argv]
+
+
+@contextmanager
+def locked(path: Path) -> Iterator[None]:
+    # Parallel worker slots share one repository checkout; two concurrent fetches of one ref
+    # fail on Git's own ref lock, so parent-repository Git commands take this lock in turn.
+    with open(path, "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
