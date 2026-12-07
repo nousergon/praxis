@@ -115,7 +115,7 @@ def test_a_chat_model_drafts_through_the_shared_tool_loop(tmp_path, monkeypatch)
 
     monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
     client = ChatClient(ROUTE, provider="chat-provider", source="praxis-newcomer", family="another-family",
-                        max_tokens=100, timeout=5, emit=events.append)
+                        max_tokens=100, timeout=5, emit=events.append, left_usd=1.0)
     (tmp_path / "a.txt").write_text("old")
     assert draft(client, tmp_path, {"run_id": "r1", "specification": {"files": ["a.txt"]}}, "task",
                  checks=lambda: "ok", max_turns=3) == ""
@@ -164,3 +164,96 @@ def test_probe_reports_the_stop_and_sends_nothing_while_stopped(ledger):  # noqa
     assert report["stop"] == "no spend meter" and report["ok"] is False
     assert ("probe", False) in adapters.effects
     assert ledger.preview() == [] and "draft" not in adapters.effects
+
+
+# ── each chat call admitted at its own request's bound (aec#15209, red line 3) ──
+GEMINI_ROUTE = {**ROUTE, "provider": "gemini", "cache_pricing": {
+    "cost_per_1m_input": 1.5, "cost_per_1m_output": 9.0, "cost_per_1m_cache_read": 0.15}}
+
+
+def chat_opener(monkeypatch, sent, usage):
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, limit):
+            return json.dumps({"id": "r", "usage": usage, "choices": [
+                {"finish_reason": "stop", "message": {"content": "{}"}}]}).encode()
+
+    class Opener:
+        @staticmethod
+        def open(request, timeout):
+            sent.append(len(request.data))
+            return Response()
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
+
+
+def gemini(left, events):
+    return ChatClient(GEMINI_ROUTE, provider="gemini", source="praxis-gemini", family="google",
+                      max_tokens=8192, timeout=5, emit=events.append, left_usd=left)
+
+
+def test_a_gemini_review_fits_a_32_cent_daily_line(monkeypatch):
+    sent, events = [], []
+    chat_opener(monkeypatch, sent, {"prompt_tokens": 30000, "completion_tokens": 500})
+    client = gemini(0.32, events)
+    prompt = "x" * 100_000  # a 100 kB review prompt
+    assert client.bound_usd(100_200) < 0.32 < client.bound_usd(400_000)
+    client.send([{"role": "user", "content": prompt}], run_id="r", step="review")
+    assert len(sent) == 1 and client.committed_usd == pytest.approx(0.0495)
+
+
+def test_an_oversized_call_is_refused_unsent_and_unrecorded(monkeypatch):
+    sent, events = [], []
+    chat_opener(monkeypatch, sent, {"prompt_tokens": 1, "completion_tokens": 1})
+    client = gemini(0.32, events)
+    with pytest.raises(ValueError, match="exceeds the admitted spend line"):
+        client.send([{"role": "user", "content": "x" * 200_000}], run_id="r", step="review")
+    assert sent == [] and events == [] and client.committed_usd == 0
+
+
+def test_calls_in_one_step_draw_down_one_headroom(monkeypatch):
+    sent, events = [], []
+    chat_opener(monkeypatch, sent, {"prompt_tokens": 60000, "completion_tokens": 8192})
+    client = gemini(0.32, events)
+    message = [{"role": "user", "content": "x" * 60_000}]
+    client.send(message, run_id="r", step="draft")  # bound 0.177 fits; actual 0.164
+    with pytest.raises(ValueError, match="exceeds the admitted spend line"):
+        client.send(message, run_id="r", step="draft")  # 0.164 spent + 0.177 > 0.32
+    assert len(sent) == 1
+
+
+def test_an_unpriced_call_counts_at_its_bound(monkeypatch):
+    sent, events = [], []
+    chat_opener(monkeypatch, sent, {})
+    client = gemini(1.0, events)
+    with pytest.raises(ValueError, match="unknown token usage"):
+        client.send([{"role": "user", "content": "hi"}], run_id="r", step="review")
+    assert len(sent) == 1 and client.committed_usd == client.bound_usd(sent[0])
+
+
+@pytest.mark.parametrize("left", [None, 0.0])
+def test_no_admitted_headroom_sends_nothing(monkeypatch, left):
+    sent, events = [], []
+    chat_opener(monkeypatch, sent, {"prompt_tokens": 1, "completion_tokens": 1})
+    with pytest.raises(ValueError, match="exceeds the admitted spend line"):
+        gemini(left, events).send([{"role": "user", "content": "hi"}], run_id="r", step="review")
+    assert sent == []
+
+
+def test_every_step_carries_the_admitted_headroom(ledger):  # noqa: F811
+    seen = []
+
+    class Seen(Adapters):
+        def invoke(self, step, payload):
+            seen.append((step, payload.get("spend_left_usd")))
+            return super().invoke(step, payload)
+
+    runner = Runner(ledger, Seen(), lease_seconds=60, models=MODELS)
+    runner.spend_left = {"gemini": 0.2}
+    runner.invoke("budget", {"lane": "codex", "models": ["codex"]})
+    assert seen == [("budget", {"gemini": 0.2})]
