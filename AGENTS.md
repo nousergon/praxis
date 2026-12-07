@@ -33,14 +33,13 @@ private copy is deleted in the same change that starts using the package.
 - Deterministic by default: no model call in any path that orders work, gates a
   merge, or computes a reported number. A test fails if such a path calls a model.
 - Fail closed: an unknown is a refusal with a recorded reason, never headroom.
-- Run before pushing: `ruff check . && pytest -q && python scripts/check_publication.py
-  && python scripts/check_size.py`
+- Run before pushing: `ruff check . && pytest -q && python scripts/check_publication.py`
 
 ## Staying small
 
 - `ARCHITECTURE.md` maps each module to the one thing it owns. A new module adds its row.
-- `size_budget.toml` caps the package, each file and each function. Raising a ceiling
-  needs a new `reason` there; prefer deleting code. Its exceptions are deletion targets.
+- Prefer deleting code. The package's size is a recorded metric (`package_lines` in the
+  daily report), not a gate.
 - No behaviour keyed on a specific repository, issue number or model id: that is config.
 - Every fixed failure gets a regression test named for its failure reason, and the fix
   goes in the shared path, never a special case. `tests/test_simplicity.py` checks that

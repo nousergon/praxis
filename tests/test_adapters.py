@@ -139,6 +139,16 @@ def test_draft_outside_issue_files_is_refused_before_push(repository):
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
+def test_a_draft_with_no_declared_files_is_bounded_by_the_route_gate_only(repository):
+    adapter, repo, remote = repository
+    adapter.models["codex"]["draft_argv"] = [
+        sys.executable, "-c", "from pathlib import Path; Path('outside.txt').write_text('fine')"]
+    p = payload()
+    p["specification"]["files"] = []
+    p.update(adapter.invoke("draft", p))
+    assert "reason" not in p and git(repo, "show", p["head"] + ":outside.txt") == "fine"
+
+
 def test_draft_cannot_redirect_host_git_to_worktree_metadata(repository):
     adapter, _, remote = repository
     adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
@@ -495,14 +505,14 @@ def test_parallel_slots_take_the_checkout_lock_in_turn(tmp_path):
     assert order == ["a in", "a out", "b in", "b out"]
 
 
-def test_an_authority_refusal_names_the_policy_reason_so_red_line_drafts_are_counted(repository):
+def test_an_authority_refusal_names_the_policy_reason(repository):
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
     adapter.config["policy_command"] = [sys.executable, "-c",
-                                        'print(\'{"allowed": false, "reason": "red line"}\')']
-    assert adapter.invoke("check", p)["detail"] == "authority check refused this head: red line"
-    assert adapter.invoke("land", p)["reason"] == "authority check refused this head: red line"
+                                        'print(\'{"allowed": false, "reason": "declared hold"}\')']
+    assert adapter.invoke("check", p)["detail"] == "authority check refused this head: declared hold"
+    assert adapter.invoke("land", p)["reason"] == "authority check refused this head: declared hold"
 
 
 def test_check_carries_the_report_only_measures_and_a_broken_measure_is_never_a_verdict(repository):
