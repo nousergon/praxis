@@ -32,8 +32,6 @@ share one repository checkout, so parent-repository Git commands take `process.l
 
 ## Simplicity guards
 
-- `size_budget.toml` with `scripts/check_size.py`: package, file and function ceilings.
-  Raising one needs a new `reason`. Listed exceptions are deletion targets.
 - `tests/test_simplicity.py`: this map, no behaviour keyed on a specific repository,
   issue number or model id, and a test naming every reason code.
 - A weekly dead-code report (`.github/workflows/dead-code.yml`), report-only.

@@ -20,7 +20,7 @@ from praxis.process import CommandFailed, child_environment, failure_summary
 
 
 def source_lines(paths: list[Path]) -> int:
-    """Non-blank, non-comment lines: the one counter for package_lines and the size budget."""
+    """Non-blank, non-comment lines: the one counter for package_lines."""
     return sum(1 for p in paths if p.is_file() for line in p.read_text().splitlines()
                if line.strip() and not line.lstrip().startswith("#"))
 
