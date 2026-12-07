@@ -12,7 +12,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from praxis.chat import ChatClient
+from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient
 from praxis.ledger import SHA
 from praxis.models import dated, table
@@ -405,9 +405,10 @@ class GitAdapters:
                 if spec["meter"] == "credit":
                     result.setdefault("credit", {})[name] = {"allowed": client.admitted(b"{}")}
                 elif isinstance(meter := result.get("models", {}).get(spec["meter_key"]), dict) and meter:
-                    # Admission needs room for the smallest call; each real call is then
-                    # admitted at its own request's bound against the headroom (chat.send).
-                    meter["next_call_usd"] = client.bound_usd(0)
+                    # Admission needs room for the smallest call, a review holds its largest; each
+                    # real call is then admitted at its own request's bound against the hold (chat.send).
+                    meter.update(next_call_usd=client.bound_usd(0),
+                                 max_call_usd=client.bound_usd(MAX_BODY_BYTES))
             except Exception as exc:  # noqa: BLE001 - recorded as a refusal, never headroom.
                 result.setdefault("unavailable", {})[name] = type(exc).__name__
         return result

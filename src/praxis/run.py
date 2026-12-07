@@ -128,6 +128,8 @@ class Runner:
         self.lane = self.drafters[0]
         #: Each dollar-line model's admitted headroom from the latest refusals; sent with every step.
         self.spend_left: dict[str, float] = {}
+        #: Each dollar-line model's meter and admission time, from which a step holds its headroom.
+        self.meters: dict[str, tuple[dict[str, Any], datetime]] = {}
         self.draft_family = models[self.lane]["family"]
         self.review_family = ""
 
@@ -170,18 +172,36 @@ class Runner:
                                             now=now)
                 result[name] = None if verdict["allowed"] is True else verdict["reason"]
                 self.spend_left[name] = verdict["left_usd"] if verdict["allowed"] is True else 0.0
+                self.meters[name] = (meter, now)
         return result
+
+    def hold(self, name: str, step: str, claim: str) -> float:
+        """Hold a dollar-line model's headroom for one step of a claim, atomically in the ledger, and
+        return the held amount the step may spend: a review holds its one request's bound (the
+        meter's `max_call_usd`), a draft all the headroom. Worker slots never spend one headroom twice."""
+        meter, admitted = self.meters[name]
+        want = meter.get("max_call_usd") if step == "review" else None
+        verdict = self.ledger.spend(meter, source="praxis-" + name, daily_usd=self.models[name]["daily_usd"],
+                                    now=admitted, hold=(claim, want if type(want) in (int, float) else None))
+        return verdict.get("held_usd", 0.0)
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         from praxis.telemetry import drain, log
+        # A claim's draft or review spends only what it held for its own model; nothing else.
+        claimed, model = step in ("draft", "review"), payload.get("reviewer", self.lane)
+        held, left = claimed and model in self.meters, {} if claimed else dict(self.spend_left)
         outcome = "error"
         try:
-            result = self.adapters.invoke(step, {**payload, "spend_left_usd": dict(self.spend_left)})
+            if held:
+                left[model] = self.hold(model, step, payload["claim"])
+            result = self.adapters.invoke(step, {**payload, "spend_left_usd": left})
             outcome = "ok"
             return result
         finally:
             if self.trace_spool is not None:
                 drain(self.ledger, self.trace_spool, payload.get("run_id"))
+            if held:  # Settled: the drained receipts now carry the step's actual cost. Released on failure.
+                self.ledger.release(payload["claim"])
             log(payload.get("run_id", "admission"), step, outcome, "praxis-" + self.lane)
 
     def review(self, claim: Claim, payload: dict[str, Any], reviewers: list[str]) -> dict[str, Any]:
