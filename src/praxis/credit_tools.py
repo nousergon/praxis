@@ -5,8 +5,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from praxis.process import Refusal
-
 
 class Messages(Protocol):
     def send(self, messages: list[dict[str, Any]], *, run_id: str, step: str,
@@ -67,16 +65,16 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
 
 
 def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
-          checks: Callable[[], str], max_turns: int) -> str:
+          checks: Callable[[], str]) -> str:
     """Run the tool loop on ``task``, the same prompt every drafter gets (edit surface, landing
     gate, specification). Returns "" when the model finished, or why the drafting rules turned
-    its output down: a certain non-draft, not a chain error. Endpoint failures still raise."""
-    if type(max_turns) is not int or not 1 <= max_turns <= 100:
-        raise Refusal("invalid tool turn limit")
+    its output down: a certain non-draft, not a chain error. Endpoint failures still raise. No turn
+    or token line: the only spend ceiling is the family's monthly budget (the credit tranche),
+    which fails closed at the router; the step's command timeout bounds its time."""
     messages: list[dict[str, Any]] = [{"role": "user", "content":
         "Work only through read_file, edit_file, write_file and run_checks. Read repository instructions, "
         "run checks after edits, and finish with a short result.\n" + task}]
-    for turn in range(max_turns):
+    while True:
         result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
         content = result.get("content")
         if not isinstance(content, list) or not 1 <= len(content) <= 100:
@@ -100,8 +98,4 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
                 output, failed = type(exc).__name__, True
             outputs.append({"type": "tool_result", "tool_use_id": call["id"],
                             "content": output, "is_error": failed})
-        if (left := max_turns - turn - 1) <= 2:
-            # Said before the limit, not after: the loop refuses a draft that never stops.
-            outputs.append({"type": "text", "text": f"{left} model turn(s) left: run_checks and stop."})
         messages.append({"role": "user", "content": outputs})
-    return f"draft tool turn limit reached ({max_turns} turns)"

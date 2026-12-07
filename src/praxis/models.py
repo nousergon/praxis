@@ -46,7 +46,6 @@ def check(name: str, spec: object) -> dict[str, Any]:
         any(spec.get(key) in (None, "", []) for key in NEEDS.get(transport, ())),
         any(key in spec and not argv(spec[key]) for key in ("draft_argv", "review_argv")),
         transport == "cli" and bool(spec.get("draft")) and not argv(spec.get("draft_argv")),
-        transport == "chat" and bool(spec.get("draft")) and type(spec.get("max_turns")) is not int,
         meter == "spend" and (type(spec.get("daily_usd")) not in (int, float) or spec["daily_usd"] <= 0),
     ]
     if any(problems):

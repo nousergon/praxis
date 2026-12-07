@@ -272,7 +272,7 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(repository, monke
     # its invocation/security boundary is tested separately.
     monkeypatch.setattr(adapter, "command", lambda argv, *args, **kwargs:
                         "ok" if argv[0] == "bwrap" else original(argv, *args, **kwargs))
-    adapter.config.update(credit={"max_turns": 3}, check_runtime_paths=[],
+    adapter.config.update(check_runtime_paths=[],
                           draft_check_commands={"example/project": [["python", "-m", "pytest"]]})
     result = adapter.invoke("draft", p)
     assert result["family"] == "anthropic"
@@ -468,48 +468,6 @@ def test_a_failed_command_names_its_program_and_status_but_not_its_output():
                             "raise CommandFailed('git', 128, 'fatal: provider text here')"],
                            capture_output=True, text=True)
     assert failure_summary(child.stderr) == "CommandFailed: git exited 128"
-
-
-def test_a_dated_credit_window_raises_only_the_work_bound_and_reverts_at_until():
-    from datetime import UTC, datetime
-
-    from praxis.models import dated
-
-    def dated_credit(config, now):
-        return dated(config, "credit", {"max_turns", "max_tokens"}, now)
-    config = {"credit": {"max_turns": 8, "max_tokens": 8192, "reserve_microusd": 2000000},
-              "credit_until": {"until": "2026-12-08T15:00:00+00:00", "max_turns": 24, "max_tokens": 16384}}
-    inside = dated_credit(config, datetime(2026, 12, 8, 14, 59, tzinfo=UTC))
-    assert inside == {"max_turns": 24, "max_tokens": 16384, "reserve_microusd": 2000000}
-    assert dated_credit(config, datetime(2026, 12, 8, 15, tzinfo=UTC)) == config["credit"]
-    assert dated_credit({"credit": config["credit"]}, datetime.now(UTC)) == config["credit"]
-    from praxis.adapters import GitAdapters
-    window = {**config["credit_until"], "until": "2999-01-01T00:00:00+00:00"}
-    live = {**config, "timeout_seconds": 60, "models": MODELS, "credit_until": window}
-    assert GitAdapters(live).config["credit"]["max_turns"] == 24
-
-
-@pytest.mark.parametrize("window", [
-    {"until": "2026-12-08T15:00:00+00:00", "reserve_microusd": 0},
-    {"until": "2026-12-08T15:00:00", "max_turns": 24}, {"max_turns": 24}])
-def test_a_dated_credit_window_cannot_touch_the_reserve_or_lack_an_aware_until(window):
-
-    from praxis.adapters import GitAdapters
-    with pytest.raises((ValueError, KeyError)):
-        GitAdapters({"timeout_seconds": 60, "models": MODELS, "credit": {"max_turns": 8},
-                     "credit_until": window})
-
-
-def test_the_canary_item_runs_under_tighter_credit_bounds_only():
-    from praxis.adapters import GitAdapters
-    canary = {"item": "o/r#7", "credit": {"max_tokens": 99999, "max_turns": 4, "run_usd": 0.25,
-                                           "reserve_microusd": 1}}
-    adapters = GitAdapters({"timeout_seconds": 60, "models": MODELS, "canary": canary,
-                            "credit": {"max_turns": 8, "max_tokens": 2048, "reserve_microusd": 2000000}})
-    assert adapters.credit({"tracker_repo": "o/r", "tracker_issue": 7}) == {
-        "max_turns": 4, "max_tokens": 2048, "reserve_microusd": 2000000, "run_usd": 0.25}
-    for other in (None, {"tracker_repo": "o/r", "tracker_issue": 8}):
-        assert adapters.credit(other) == adapters.config["credit"]
 
 
 def test_parallel_slots_take_the_checkout_lock_in_turn(tmp_path):

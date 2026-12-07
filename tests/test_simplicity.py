@@ -15,7 +15,7 @@ ALLOWED: dict[tuple[str, str], str] = {}
 UNTESTED = {
     "claim worktree already exists; inspect it before retry",
     "draft checks not configured",
-    "invalid claim token", "invalid tool turn limit", "meter window changed; reconcile daily start",
+    "invalid claim token", "meter window changed; reconcile daily start",
     "missing exact head", "review did not pass at the exact head", "unknown or invalid spend meter",
     "unknown or invalid usage", "unregistered worktree metadata", "worktree changed after drafting",
     "worktree metadata changed", "ReviewUnavailable",

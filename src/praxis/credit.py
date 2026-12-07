@@ -54,8 +54,6 @@ class CreditClient:
     gates it on the proxy's credit health, makes one attempt, names the proxy's refusals and
     prices the answer. This class only records the call and maps the router's answer: a
     certain refusal (router exit 3) is a `Refusal` a needs_fix can carry; anything else raises.
-    An optional `run_usd` is a hard cap on this client's calls together: each is sent with what is
-    left as `--max-usd`, so the router refuses any call whose worst case could pass it.
     """
 
     def __init__(self, call: Callable[[list[str], str], str], config: dict[str, Any], *, plan: str,
@@ -63,9 +61,7 @@ class CreditClient:
         self.call, self.plan, self.source, self.family = call, plan, source, family
         self.timeout, self.emit = timeout, emit
         self.max_tokens, self.reserve = config["max_tokens"], config["reserve_microusd"]
-        self.run_usd, self.spent = config.get("run_usd"), 0.0
-        if any(type(v) is not int or v < 1 for v in (self.max_tokens, self.reserve)) or not (
-                self.run_usd is None or type(self.run_usd) in (int, float) and self.run_usd > 0):
+        if any(type(v) is not int or v < 1 for v in (self.max_tokens, self.reserve)):
             raise ValueError("invalid credit bounds")
 
     def router(self, *extra: str, request: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -89,16 +85,12 @@ class CreditClient:
     def send(self, messages: list[dict[str, Any]], *, run_id: str, step: str,
              tools: list[dict[str, Any]] | None = None,
              tool_choice: dict[str, Any] | None = None) -> dict[str, Any]:
-        cap = () if self.run_usd is None else ("--max-usd", f"{max(self.run_usd - self.spent, 0):.6f}")
         with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
                      model=self.plan) as event:  # Durable record before a physical request.
-            answer = self.router(*cap, request={
+            answer = self.router(request={
                 "messages": messages, "max_tokens": self.max_tokens,
                 "tools": tools, "tool_choice": tool_choice,
                 "user_id": f"{self.source}:{run_id}:{step}", "trace_id": event["call_id"]})
             event.update(status="success", usage=answer["usage"], response_id=answer["id"],
                          model=answer["model"], cost_usd=answer["cost_usd"])
-            # An unpriced answer spends the whole cap: nothing after it can be bounded.
-            cost = answer["cost_usd"]
-            self.spent = (self.run_usd or 0.0) if cost is None else self.spent + cost
             return answer
