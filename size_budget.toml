@@ -1,11 +1,11 @@
 # Size ceilings enforced by scripts/check_size.py. Lines are non-blank, non-comment
 # (praxis.run.source_lines); function lines run from `def` to its last line.
 # Raising any ceiling, or adding an exception, needs a new `reason` in the same change.
-reason = """package 2000 -> 2010: each chat call is admitted at its own request's bound against the
-headroom the runner admitted (Brian, aec#15209, red line 3), replacing a 400 kB worst case that no
-daily line under $0.69 could ever admit; the headroom is computed once and travels with each step"""
+reason = """package 2010 -> 2030: the canary run (praxis-run --canary MODEL --item REPO#N): a family's
+first switch-on is a passing probe --send plus one named item end to end, with the model in its one
+role and no order changed (the standing rule after the DeepInfra $18 incident, aec#15209)"""
 
-package_lines = 2010
+package_lines = 2030
 file_lines = 400
 function_lines = 55
 complexity = 12  # ruff C901

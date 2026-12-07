@@ -257,3 +257,62 @@ def test_every_step_carries_the_admitted_headroom(ledger):  # noqa: F811
     runner.spend_left = {"gemini": 0.2}
     runner.invoke("budget", {"lane": "codex", "models": ["codex"]})
     assert seen == [("budget", {"gemini": 0.2})]
+
+
+# ── the canary: a family's first switch-on (aec#15209) ──
+class Canaried(Adapters):
+    def invoke(self, step, payload):
+        if step == "probe":
+            self.effects.append(("probe", payload["send"]))
+            return {"model": payload["model"], "route": "resolved", "sent": payload["send"]}
+        return super().invoke(step, payload)
+
+
+def test_a_runner_with_an_item_claims_only_that_item(ledger):  # noqa: F811
+    ledger.admit(issue(1))
+    ledger.admit(issue(2))
+    runner = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, item="example/project#2")
+    assert runner.once() == "landed"
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+    assert ledger.get("example/project", 2)["stage"] == "landed"
+
+
+def test_a_canary_sends_a_probe_then_lands_its_one_item(ledger):  # noqa: F811
+    from praxis.models import canary
+    ledger.admit(issue(1))
+    ledger.admit(issue(2))
+    adapters = Canaried()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, item="example/project#2")
+    report = canary(runner, "codex")
+    assert (report["canary"], report["ok"], report["sent"]) == ("landed", True, True)
+    assert ("probe", True) in adapters.effects and ledger.get("example/project", 1)["stage"] == "ready"
+
+
+def test_a_canary_whose_probe_is_stopped_claims_nothing(ledger):  # noqa: F811
+    from praxis.models import canary
+    ledger.admit(issue(1))
+    adapters = Canaried()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, reviewers=["gemini"],
+                    item="example/project#1")
+    report = canary(runner, "gemini")
+    assert report["canary"] == "not run: probe --send failed" and report["ok"] is False
+    assert ("probe", False) in adapters.effects and "draft" not in adapters.effects
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+
+
+def test_a_canary_takes_one_role_and_changes_no_order():
+    from argparse import Namespace
+
+    from praxis.run import roles
+    config = {"review": ["codex", "claude-api"]}
+    args = Namespace(canary="gemini", item="example/project#1", lane=None)
+    assert roles(config, MODELS, args, ["codex"]) == (["codex"], ["gemini"])
+    args.canary = "claude-api"
+    assert roles(config, MODELS, args, ["codex"]) == (["claude-api"], ["codex", "claude-api"])
+    assert roles(config, MODELS, Namespace(canary=None, item=None, lane=None), ["codex"]) == (
+        ["codex"], ["codex", "claude-api"])
+    for bad in (Namespace(canary="gemini", item=None, lane=None),
+                Namespace(canary="nobody", item="x#1", lane=None),
+                Namespace(canary="gemini", item="x#1", lane="codex")):
+        with pytest.raises(ValueError, match="a canary needs"):
+            roles(config, MODELS, bad, ["codex"])

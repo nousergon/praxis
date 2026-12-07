@@ -127,8 +127,8 @@ class Runner:
     def __init__(self, ledger: Ledger, adapters: Adapters, *, lease_seconds: int,
                  models: dict[str, dict[str, Any]], trace_spool: Path | None = None,
                  drafters: list[str] | None = None, reviewers: list[str] | None = None,
-                 review_waiver: dict[str, Any] | None = None) -> None:
-        self.models = models
+                 review_waiver: dict[str, Any] | None = None, item: str | None = None) -> None:
+        self.models, self.item = models, item  # `item`: claim only this repo#issue (a canary)
         self.drafters = validate_order(drafters or list(models)[:1], "drafting", models)
         self.reviewers = validate_order(reviewers or list(models), "review", models)
         self.review_waiver = review_waiver or {}
@@ -262,7 +262,8 @@ class Runner:
             visibilities = tuple(v for v in self.visible(drafter) if waiver or any(
                 v in self.visible(r) for r in reviewers))
             claim = self.ledger.claim(self.lease_seconds, complexities=tuple(self.models[drafter]["draft"]),
-                                      lane=drafter, visibilities=visibilities) if visibilities else None
+                                      lane=drafter, visibilities=visibilities,
+                                      item=self.item) if visibilities else None
             if claim is not None:
                 break
         else:
@@ -356,6 +357,18 @@ class Runner:
             self.ledger.record_run(claim, lane=self.lane, step=outcome, reason=reason, terminal=True)
 
 
+def roles(config: dict[str, Any], models: dict[str, dict[str, Any]], args: argparse.Namespace,
+          drafters: list[str]) -> tuple[list[str], list[str]]:
+    """The drafting and review orders. A canary model takes its one role (drafter if its row
+    drafts, else reviewer) on its one item, and no order is changed for anything else."""
+    reviewers = validate_order(config.get("review"), "review", models)
+    if not args.canary:
+        return ([args.lane] if args.lane else drafters), reviewers
+    if args.canary not in models or not args.item or args.lane:
+        raise ValueError("a canary needs a model row and --item, and no --lane")
+    return ([args.canary], reviewers) if models[args.canary]["draft"] else (drafters, [args.canary])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -366,9 +379,11 @@ def main() -> int:
     parser.add_argument("--admit", type=Path)
     parser.add_argument("--probe", metavar="MODEL", help="prove one model's stop and route; claims nothing")
     parser.add_argument("--send", action="store_true", help="with --probe: one tiny model round trip")
+    parser.add_argument("--canary", metavar="MODEL", help="probe --send, then one --item end to end")
+    parser.add_argument("--item", metavar="OWNER/REPO#N")
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
-    from praxis.models import probe, table
+    from praxis.models import canary, probe, table
     from praxis.sweep_day import SweepCalendar
     ledger = Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"]))
     timeout, lease = int(config["command_timeout_seconds"]), int(config["lease_seconds"])
@@ -386,14 +401,15 @@ def main() -> int:
     drafters = draft_order(config, datetime.now(UTC), models)
     if args.lane and args.lane not in drafters:
         raise ValueError("drafting lane is not enabled")
+    drafters, reviewers = roles(config, models, args, drafters)
     runner = Runner(ledger, CommandAdapters(commands, timeout), lease_seconds=lease, models=models,
-                    trace_spool=spool, drafters=[args.lane] if args.lane else drafters,
-                    reviewers=validate_order(config.get("review"), "review", models),
-                    review_waiver=config.get("review_waiver"))
-    if args.probe or args.dry_run:
+                    trace_spool=spool, drafters=drafters, reviewers=reviewers, item=args.item,
+                    review_waiver=None if args.canary else config.get("review_waiver"))
+    if args.probe or args.dry_run or args.canary:
         if args.install_schema or args.admit:
             raise ValueError("dry-run and probe cannot install or admit")
-        report = probe(runner, args.probe, args.send) if args.probe else runner.dry_run(args.limit)
+        report = (canary(runner, args.canary) if args.canary else probe(runner, args.probe, args.send)
+                  if args.probe else runner.dry_run(args.limit))
         print(json.dumps(report))
         return int(isinstance(report, dict) and not report["ok"])
     if args.install_schema or args.admit:
