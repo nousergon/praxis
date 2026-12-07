@@ -171,46 +171,19 @@ def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
     adapter, repo, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    captured = {}
-    from test_credit import client
-    from test_credit import response as credit_response
-    api, _, _ = client(monkeypatch, repo.parent, [])
+    from test_credit import ANSWER, client
+    verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "toolu_test", "name": "verdict",
+         "input": {"verdict": "pass", "reason": "Meets acceptance"}}]}
+    api, calls, _ = client(verdict)
     adapter.client = lambda name, payload=None: api
     adapter.config["review"] = {"max_tokens": 1000}
-
-    def response(request, timeout):
-        if not isinstance(request, str):
-            captured["body"] = json.loads(request.data)
-
-        class Response:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                pass
-
-            def read(self, limit):
-                if isinstance(request, str):
-                    from test_credit import state
-                    return json.dumps({"credit_upstream_retry_allowed": False, "credit_budget":
-                        state(ceiling_microusd=1000000, available_microusd=998500,
-                              reserve_microusd=2000)}).encode()
-                return json.dumps(credit_response(stop_reason="tool_use", content=[
-                    {"type": "tool_use", "id": "toolu_test", "name": "verdict",
-                     "input": {"verdict": "pass", "reason": "Meets acceptance"}}],
-                    usage={"input_tokens": 10, "output_tokens": 5})).encode()
-        return Response()
-
     p["reviewer"] = "claude-api"
-    monkeypatch.setenv("TEST_REVIEW_KEY", "synthetic")
-    class Opener:
-        open = staticmethod(response)
-
-    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
     result = adapter.invoke("review", p)
     assert result["head"] == p["head"]
     assert result["family"] == "anthropic"
     assert result["usage"]["input_tokens"] == 10
+    captured = {"body": calls[0][1]}
     prompt = captured["body"]["messages"][0]["content"]
     assert p["head"] in prompt and "+after" in prompt and "File has the new value" in prompt
     # The verdict is a forced, schema-shaped tool call, never free text to be parsed.
@@ -525,6 +498,18 @@ def test_a_dated_credit_window_cannot_touch_the_reserve_or_lack_an_aware_until(w
     with pytest.raises((ValueError, KeyError)):
         GitAdapters({"timeout_seconds": 60, "models": MODELS, "credit": {"max_turns": 8},
                      "credit_until": window})
+
+
+def test_the_canary_item_runs_under_tighter_credit_bounds_only():
+    from praxis.adapters import GitAdapters
+    canary = {"item": "o/r#7", "credit": {"max_tokens": 99999, "max_turns": 4, "run_usd": 0.25,
+                                           "reserve_microusd": 1}}
+    adapters = GitAdapters({"timeout_seconds": 60, "models": MODELS, "canary": canary,
+                            "credit": {"max_turns": 8, "max_tokens": 2048, "reserve_microusd": 2000000}})
+    assert adapters.credit({"tracker_repo": "o/r", "tracker_issue": 7}) == {
+        "max_turns": 4, "max_tokens": 2048, "reserve_microusd": 2000000, "run_usd": 0.25}
+    for other in (None, {"tracker_repo": "o/r", "tracker_issue": 8}):
+        assert adapters.credit(other) == adapters.config["credit"]
 
 
 def test_parallel_slots_take_the_checkout_lock_in_turn(tmp_path):

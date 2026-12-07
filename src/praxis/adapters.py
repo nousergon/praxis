@@ -109,18 +109,31 @@ class GitAdapters:
             raise ValueError("command output too large")
         return output.strip()
 
+    def credit(self, payload: dict[str, Any] | None) -> dict[str, Any]:
+        """The credit bounds. The configured canary's item runs under the canary's own `credit`, which
+        can only tighten: a smaller turn or token bound, and a hard `run_usd` cap on its calls."""
+        bounds, canary = self.config["credit"], self.config.get("canary") or {}
+        item = payload and f"{payload.get('tracker_repo')}#{payload.get('tracker_issue')}"
+        if item != canary.get("item"):
+            return bounds
+        tight = {k: v for k, v in canary.get("credit", {}).items()
+                 if k in ("max_tokens", "max_turns", "run_usd")}
+        return {**bounds, **{k: min(v, bounds.get(k, v)) for k, v in tight.items()}}
+
     def client(self, name: str, payload: dict[str, Any] | None = None) -> CreditClient | ChatClient:
         """The router-resolved client for a `credit` or `chat` row; chat sends within `payload`'s headroom."""
         spec = self.models[name]
-        wire = ["--wire", "openai"] if spec["transport"] == "chat" else []
-        route = json.loads(self.command(
-            [*self.config["router_command"], "resolve-target", spec["target"], "--exec-context",
-             self.config["router_context"], *wire], Path.cwd(),
-            environment={"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}))
-        common = {"provider": spec["provider"], "source": "praxis-" + name, "family": spec["family"],
-                  "timeout": self.timeout, "emit": Spool(Path(self.config["trace_spool"])).emit}
+
+        def router(args: list[str], text: str = "") -> str:
+            argv = [*self.config["router_command"], *args, "--exec-context", self.config["router_context"]]
+            registry = {"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}
+            return self.command(argv, Path.cwd(), text, environment=registry)
+        common = {"source": "praxis-" + name, "family": spec["family"], "timeout": self.timeout,
+                  "emit": Spool(Path(self.config["trace_spool"])).emit}
         if spec["transport"] == "credit":
-            return CreditClient(route, self.config["credit"], plan=spec["target"], **common)
+            return CreditClient(router, self.credit(payload), plan=spec["target"], **common)
+        route = json.loads(router(["resolve-target", spec["target"], "--wire", "openai"]))
+        common["provider"] = spec["provider"]
         left = ((payload or {}).get("spend_left_usd") or {}).get(name)
         return ChatClient(route, max_tokens=spec["max_tokens"], left_usd=left, **common)
 
@@ -265,7 +278,7 @@ class GitAdapters:
         runtime = [Path(p) for p in self.config["check_runtime_paths"]]
         # Exercise the actual isolation before making any drafting call.
         self.command(sandbox_command(["/usr/bin/true"], tree, runtime), tree)
-        turns = self.models[name].get("max_turns", self.config.get("credit", {}).get("max_turns"))
+        turns = self.models[name].get("max_turns", self.credit(payload).get("max_turns"))
         return draft(self.client(name, payload), tree, payload, prompt,
                      checks=lambda: self.sandboxed_checks(payload["repo"], tree, runtime), max_turns=turns)
 
@@ -403,7 +416,7 @@ class GitAdapters:
             try:
                 client = self.client(name)
                 if spec["meter"] == "credit":
-                    result.setdefault("credit", {})[name] = {"allowed": client.admitted(b"{}")}
+                    result.setdefault("credit", {})[name] = {"allowed": client.admitted()}
                 elif isinstance(meter := result.get("models", {}).get(spec["meter_key"]), dict) and meter:
                     # Admission needs room for the smallest call, a review holds its largest; each
                     # real call is then admitted at its own request's bound against the hold (chat.send).
@@ -427,7 +440,8 @@ def main() -> int:
     parser.add_argument("step", choices=("budget", "draft", "review", "check", "land", "probe"))
     args = parser.parse_args()
     config, data = json.loads(args.config.read_text()), json.load(sys.stdin)
-    print(json.dumps(GitAdapters({**config["native"], "models": config["models"]}).invoke(args.step, data)))
+    print(json.dumps(GitAdapters({**config["native"], "models": config["models"],
+                                       "canary": config.get("canary")}).invoke(args.step, data)))
     return 0
 
 

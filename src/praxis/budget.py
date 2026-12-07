@@ -1,26 +1,7 @@
 """Deterministic percentage pacing from fresh meter records and a frozen daily start."""
 import math
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
-
-
-def credit_allowed(state: dict[str, Any], *, reserve: int, bound: int) -> bool:
-    """A fresh custodial snapshot must cover this request and the operator's reserve.
-
-    The proxy still atomically reserves the call: this check never replaces its ceiling.
-    No subscription or paid-route fallback is an admissible credit state.
-    """
-    try:
-        ceiling, spent, pending, available = (state[k] for k in (
-            "ceiling_microusd", "spent_microusd", "reserved_microusd", "available_microusd"))
-        if any(type(v) is not int or v < 0 for v in (ceiling, spent, pending, available, reserve, bound)):
-            return False
-        expiry = datetime.fromisoformat(state["expires_at"])
-        return (state["route"] == "api" and ceiling > 0 and bound > 0 and expiry.tzinfo is not None
-                and datetime.now(UTC) < expiry and available == ceiling - spent - pending
-                and available > reserve and bound <= available - reserve)
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return False
 
 
 def evaluate(meter: dict[str, Any], previous: dict[str, Any], now: datetime) -> dict[str, Any]:

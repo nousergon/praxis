@@ -57,79 +57,24 @@ def test_declared_symlink_cannot_edit_undeclared_file_inside_tree(tmp_path):
     assert (tmp_path / ".git").read_text() == "worktree metadata"
 
 
-def test_a_turn_is_repeated_with_only_the_fields_the_proxy_funds(tmp_path):
+def test_each_turn_goes_back_to_the_router_unchanged(tmp_path):
+    # Field filtering and refusal of unfunded blocks are the router's (krepis credit_messages):
+    # the loop hands the router each answer's content as returned.
     from praxis.credit_tools import draft
     (tmp_path / "example.py").write_text("before")
-    replies = [
-        {"stop_reason": "tool_use", "content": [
-            {"type": "text", "text": "editing", "citations": None},
-            {"type": "tool_use", "id": "edit", "name": "write_file", "caller": {"type": "direct"},
-             "input": {"path": "example.py", "content": "after"}}]},
-        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
-    ]
+    turn = [{"type": "tool_use", "id": "edit", "name": "write_file", "caller": {"type": "direct"},
+             "input": {"path": "example.py", "content": "after"}}]
+    replies = [{"stop_reason": "tool_use", "content": turn},
+               {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}]
     seen = []
     class Api:
         def send(self, messages, **kwargs):
             seen.append(json.loads(json.dumps(messages)))
             return replies.pop(0)
-    draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-          checks=lambda: "passed", max_turns=3)
-    assert seen[1][1] == {"role": "assistant", "content": [
-        {"type": "text", "text": "editing"},
-        {"type": "tool_use", "id": "edit", "name": "write_file",
-         "input": {"path": "example.py", "content": "after"}}]}
-
-
-def test_an_undeclared_response_block_is_refused_by_name(tmp_path):
-    from praxis.credit_tools import draft
-    from praxis.process import Refusal
-    class Api:
-        def send(self, messages, **kwargs):
-            return {"stop_reason": "tool_use", "content": [
-                {"type": "thinking", "thinking": "", "signature": "x"},
-                {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}
-    with pytest.raises(Refusal, match="^unsupported response block in a draft turn$"):
-        draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-              checks=lambda: "passed", max_turns=3)
-
-
-@pytest.mark.parametrize("message,expected", [
-    ("LLM egress proxy could not reach upstream api.example: credit admission refused; "
-     "no upstream request sent", "HTTP 502: credit proxy refused admission; no upstream request sent"),
-    ("LLM egress proxy could not reach upstream api.example: TimeoutError: timed out",
-     "HTTP 502: credit proxy could not reach the provider"),
-])
-def test_a_custodial_proxy_refusal_is_named(tmp_path, message, expected):
-    import io
-    import urllib.error
-
-    from praxis.credit_tools import draft
-    from praxis.process import Refusal
-    class Api:
-        def send(self, messages, **kwargs):
-            body = json.dumps({"type": "error", "error": {"type": "api_error", "message": message}})
-            raise urllib.error.HTTPError("http://127.0.0.1/v1/messages", 502, "Bad Gateway", {},
-                                         io.BytesIO(body.encode()))
-    with pytest.raises(Refusal) as caught:
-        draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-              checks=lambda: "passed", max_turns=3)
-    assert str(caught.value) == expected
-
-
-def test_a_provider_error_body_is_never_forwarded(tmp_path):
-    import io
-    import urllib.error
-
-    from praxis.credit_tools import draft
-    class Api:
-        def send(self, messages, **kwargs):
-            error = {"type": "overloaded_error", "message": "secret text"}
-            body = json.dumps({"type": "error", "error": error})
-            raise urllib.error.HTTPError("http://127.0.0.1/v1/messages", 529, "Overloaded", {},
-                                         io.BytesIO(body.encode()))
-    with pytest.raises(urllib.error.HTTPError):
-        draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-              checks=lambda: "passed", max_turns=3)
+    assert draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
+                 checks=lambda: "passed", max_turns=3) == ""
+    assert seen[1][1] == {"role": "assistant", "content": turn}
+    assert (tmp_path / "example.py").read_text() == "after"
 
 
 @pytest.mark.parametrize("replies, why", [
@@ -149,3 +94,35 @@ def test_a_model_output_the_rules_turn_down_is_a_reason_not_a_chain_error(tmp_pa
             return replies.pop(0)
     assert draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
                  checks=lambda: "passed", max_turns=2) == why
+
+
+def test_an_edit_replaces_one_exact_occurrence_and_costs_only_the_change(tmp_path):
+    # 2026-12-07: 5 of 25 Claude needs_fix hit the output token limit rewriting whole files.
+    from praxis.credit_tools import execute
+    (tmp_path / "example.py").write_text("a = 1\nb = 1\n")
+    edit = {"path": "example.py", "old": "a = 1", "new": "a = 2"}
+    assert execute("edit_file", edit, tmp_path, ["example.py"], lambda: "") == "written"
+    assert (tmp_path / "example.py").read_text() == "a = 2\nb = 1\n"
+    for old in (" = ", "missing", ""):
+        with pytest.raises(ValueError):
+            execute("edit_file", {**edit, "old": old}, tmp_path, ["example.py"], lambda: "")
+    with pytest.raises(ValueError):
+        execute("edit_file", {**edit, "path": "README.md"}, tmp_path, ["example.py"], lambda: "")
+
+
+def test_the_last_turns_are_announced_before_the_limit(tmp_path):
+    # 2026-12-07: 10 of 25 Claude needs_fix spent every turn without stopping.
+    from praxis.credit_tools import draft
+    (tmp_path / "example.py").write_text("x")
+    read = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "r", "name": "read_file",
+            "input": {"path": "example.py"}}]}
+    seen = []
+    class Api:
+        def send(self, messages, **kwargs):
+            seen.append([b.get("text") for b in messages[-1]["content"] if isinstance(b, dict)
+                         and b.get("type") == "text"])
+            return read
+    draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
+          checks=lambda: "", max_turns=4)
+    assert seen == [[], [], ["2 model turn(s) left: run_checks and stop."],
+                    ["1 model turn(s) left: run_checks and stop."]]
