@@ -277,7 +277,7 @@ class Runner:
             branch = draft.get("branch")
             if not isinstance(branch, str) or not branch or branch in ("main", "stage"):
                 raise ValueError("draft requires an isolated branch")
-            payload.update(head=head, branch=branch, base=draft.get("base", ""))
+            payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
             self.ledger.advance(claim, "drafted", head=head, evidence=draft)
             step = "review"
             if waiver:
@@ -319,9 +319,9 @@ class Runner:
                 return "needs_fix"
             commit = receipt.get("commit", "")
             if (receipt.get("head") != head or receipt.get("landed") is not True
-                    or receipt.get("target") != "stage"
+                    or not receipt.get("target") or receipt.get("target") != payload["target"]
                     or not isinstance(commit, str) or not SHA.fullmatch(commit)):
-                raise ValueError("stage landing receipt is missing or inconsistent")
+                raise ValueError("landing receipt is missing or inconsistent")
             self.ledger.advance(claim, "landed", head=head, receipt=receipt,
                                 evidence={"check": check, "receipt": receipt})
             outcome = "landed"

@@ -30,7 +30,7 @@ class Adapters:
                       "pace_cap_percent": 80, "pace_hours": 120}
             return {"models": {"draft": record, "review": record}, "credit": {"allowed": True}}
         if step == "draft":
-            return {"head": HEAD, "branch": "work/example", "family": "openai"}
+            return {"head": HEAD, "branch": "work/example", "family": "openai", "target": "stage"}
         if step == "review":
             return {"head": self.reviewed_head, "verdict": self.verdict,
                     "family": "anthropic", "reason": "review result"}
