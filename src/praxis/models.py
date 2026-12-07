@@ -80,6 +80,13 @@ def probe(runner: Runner, name: str, send: bool) -> dict[str, Any]:
 
 
 
+def canary(runner: Runner, name: str) -> dict[str, Any]:
+    """A family's first switch-on: `probe --send`, then the runner's one item end to end; ok only landed."""
+    report = probe(runner, name, True)
+    outcome = runner.once() if report["ok"] else "not run: probe --send failed"
+    return {**report, "canary": outcome, "ok": outcome == "landed"}
+
+
 def dated(config: dict, key: str, keys: set[str], now: datetime | None = None) -> dict:
     """`config[key]` with `config[key + "_until"]`'s `keys` applied while its aware `until` has not
     passed, so a one-day setting reverts with no edit. A malformed window is a configuration error."""

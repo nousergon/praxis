@@ -191,7 +191,7 @@ class Ledger:
 
     def claim(self, lease_seconds: int, *,
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
-              visibilities: tuple[str, ...] = ("public", "private")) -> Claim | None:
+              visibilities: tuple[str, ...] = ("public", "private"), item: str | None = None) -> Claim | None:
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
             raise ValueError("invalid lease duration")
         if not complexities or not set(complexities) <= {"low", "mid", "high"}:
@@ -208,6 +208,7 @@ class Ledger:
             WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger
               WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
                 AND specification->>'complexity'=ANY(%s) AND specification->>'visibility'=ANY(%s)
+                AND (%s::text IS NULL OR repo||'#'||issue=%s)
               ORDER BY priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING repo,issue,specification), recorded AS (
               INSERT INTO praxis.runs
@@ -215,7 +216,7 @@ class Ledger:
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
-            (ENGINE, token, lease_seconds, ENGINE, list(complexities), list(visibilities),
+            (ENGINE, token, lease_seconds, ENGINE, list(complexities), list(visibilities), item, item,
              token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"]) if rows else None
 
