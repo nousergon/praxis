@@ -287,7 +287,7 @@ class Ledger:
         """Sweep-day outcomes for claims made by this engine, never draft counts as output."""
         start, end = self.calendar.bounds(day)
         rows = self._execute("""
-            SELECT l.repo||'#'||l.issue AS item,coalesce(r.lane,'unknown') AS drafter,stage,chain_error,history
+            SELECT l.repo||'#'||l.issue item,coalesce(r.lane,'unknown') drafter,stage,chain_error,history
             FROM praxis.issue_ledger l LEFT JOIN praxis.runs r ON r.run_id=l.claim_token
             WHERE engine=%s AND EXISTS (
               SELECT 1 FROM jsonb_array_elements(history) h
