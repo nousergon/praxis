@@ -17,7 +17,7 @@ from uuid import uuid4
 from praxis.chat import ChatClient
 from praxis.credit import CreditClient
 from praxis.ledger import SHA
-from praxis.models import table
+from praxis.models import dated, table
 from praxis.process import CommandFailed, Refusal, child_environment, failure_tail, sandbox_command
 from praxis.telemetry import Spool
 from praxis.verdict import VERDICT_TOOL, cli_text, verdict_object
@@ -85,7 +85,8 @@ def red_detail(exc: CommandFailed) -> str:
 
 class GitAdapters:
     def __init__(self, config: dict[str, Any]) -> None:
-        self.config = config
+        # `credit_until` may raise only the per-item work bound for a day, never the reserve.
+        self.config = {**config, "credit": dated(config, "credit", {"max_turns", "max_tokens"})}
         self.models = table(config.get("models"))
         self.worktree_repos: dict[Path, Path] = {}
         self.worktree_gitdirs: dict[Path, Path] = {}

@@ -10,7 +10,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `ledger.py` | The durable issue state machine: intake, claim, lease, advance, requeue, daily report |
 | `run.py` | The bounded loop (claim, draft, review, checks, land), model pairing and the CLI |
 | `adapters.py` | The native step adapters: worktree, draft, review prompt, model probe, checks, landing |
-| `models.py` | The operator's model table (family, transport, complexities, visibility, stop) and the turn-on probe |
+| `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
 | `verdict.py` | Reviewer answers: the forced verdict tool, agent output and the one verdict object in text |
 | `credit.py` | The credit-lane endpoint client and its admission refusals |
 | `credit_tools.py` | The credit-lane read, edit and test tool loop for drafting |

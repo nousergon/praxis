@@ -25,3 +25,4 @@ class SweepCalendar:
         # Construct each local boundary separately: elapsed time can be 23 or 25 hours.
         return (datetime.combine(day, time(self.start_hour), zone).astimezone(UTC),
                 datetime.combine(day + timedelta(days=1), time(self.start_hour), zone).astimezone(UTC))
+
