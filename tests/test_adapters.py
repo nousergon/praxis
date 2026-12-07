@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from test_runner import MODELS
@@ -249,6 +250,9 @@ def test_native_session_totals_all_completed_turns(repository):
     adapter.models["codex"]["review_argv"] = argv
     _, usage = adapter.native_call("codex", repo, "test", payload(), "review")
     assert usage == {"input_tokens": 18, "output_tokens": 6, "cache_read_input_tokens": 8}
+    # The turn cap is gone, so the session's turns and its largest turn are measured instead.
+    receipt = json.loads(next(Path(adapter.config["trace_spool"]).glob("*.json")).read_text())
+    assert (receipt["turns"], receipt["max_turn_output_tokens"]) == (2, 4)
 
 
 def test_credit_draft_tools_produce_a_real_isolated_git_commit(repository, monkeypatch):
@@ -489,3 +493,26 @@ def test_parallel_slots_take_the_checkout_lock_in_turn(tmp_path):
     slot("b")
     first.join()
     assert order == ["a in", "a out", "b in", "b out"]
+
+
+def test_an_authority_refusal_names_the_policy_reason_so_red_line_drafts_are_counted(repository):
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["policy_command"] = [sys.executable, "-c",
+                                        'print(\'{"allowed": false, "reason": "red line"}\')']
+    assert adapter.invoke("check", p)["detail"] == "authority check refused this head: red line"
+    assert adapter.invoke("land", p)["reason"] == "authority check refused this head: red line"
+
+
+def test_check_carries_the_report_only_measures_and_a_broken_measure_is_never_a_verdict(repository):
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    assert adapter.invoke("check", p)["measures"] == {}
+    script = "import json, sys; print(json.dumps({'lint': 2, 'base': sys.argv[1]}))"
+    adapter.config["measure_command"] = [sys.executable, "-c", script, "{base}"]
+    assert adapter.invoke("check", p)["measures"] == {"lint": 2, "base": p["base"]}
+    adapter.config["measure_command"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
+    result = adapter.invoke("check", p)
+    assert result["passed"] is True and result["measures"] == {"error": "CommandFailed"}

@@ -195,3 +195,11 @@ def test_frozen_adoption_refuses_live_lease_done_ready_and_own_rows(ledger):
         ledger.get("tracker", 7)
     with pytest.raises(ValueError):
         ledger.adopt_frozen(tracked(1), note=" ")
+
+
+def test_intake_defaults_are_recorded_with_the_specification_and_must_be_text(ledger):
+    assert ledger.admit(issue(defaults=["complexity defaulted to mid", "repo derived from Files"]))
+    spec = ledger.get("example/project", 1)["specification"]
+    assert spec["defaults"] == ["complexity defaulted to mid", "repo derived from Files"]
+    with pytest.raises(ValueError, match="defaults must be a list of strings"):
+        issue(2, defaults=[3]).validate()

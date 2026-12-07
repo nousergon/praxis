@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS praxis.runs (
  turns integer, cost_usd double precision, call_count integer, source text NOT NULL,
  updated_at timestamptz NOT NULL);
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS reviewer text NOT NULL DEFAULT '';
+ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS family text NOT NULL DEFAULT '';
+ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS tokens_out bigint;
+ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_turn_tokens_out bigint;
+ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_request_tokens bigint;
 """
 
 
@@ -100,6 +104,8 @@ def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
                       "lane": event["source"], "family": event["family"], "status": event["status"],
                       "usage": {"attempts": None if event.get("granularity") == "cli-session" else 1},
                       "granularity": event.get("granularity", "physical-request"),
+                      "step": event.get("step"), "turns": event.get("turns"),
+                      "max_turn_output_tokens": event.get("max_turn_output_tokens"),
                       "route": {"fallback_used": False},
                       "cost": {"usd_estimate": event.get("cost_usd"),
                                "basis": "custodial policy times reported usage"}}}

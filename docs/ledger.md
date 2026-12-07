@@ -27,6 +27,21 @@ Additional columns: engine and claim_token (text), specification/receipt/history
 priority (integer, lower first), head_sha/reviewed_sha (40-character Git IDs), chain_error (boolean),
 done_at/lease_until (timestamps). Existing holder, stage, reason and identity columns are reused.
 History records stage, timestamp and evidence, including review usage and elapsed seconds.
+`specification.defaults` lists the intake defaults the operator applied to the issue (for example
+a repository derived from its Files, or a defaulted complexity), so each is counted, not assumed.
+
+`praxis.runs` holds one row per claim. With no turn, output or per-run spend cap, each run row
+measures what those caps bounded, from the claim's call receipts in `nousergon.llm_trace_v1`:
+`call_count` and `cost_usd` over every call; `turns`, `tokens_out` and `max_turn_tokens_out`
+(the largest single turn) over the draft step, a CLI session counting its own turns; and
+`max_request_tokens`, the largest single request's input tokens (cache reads included where the
+provider reports them separately). `family` is the drafter's family. Each receipt records its
+`step`, and a CLI session its `turns` and `max_turn_output_tokens`.
+
+The optional native `measure_command` (an argv list; `{base}` is replaced) runs at the check step
+on the exact head and its JSON answer rides in the check evidence as `measures`. It is
+report-only: a failed measure is recorded as `{"error": ...}` and never changes the verdict.
+A policy refusal's `reason` is carried into the needs_fix reason.
 
 The existing nightly table `praxis.sweep_day` receives `runner_metrics` and `budget_metrics` JSONB columns.
 No additional metrics table is needed: this is an aggregate of the issue ledger, and the nightly
