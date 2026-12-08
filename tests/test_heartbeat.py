@@ -219,3 +219,38 @@ def test_the_writer_loads_by_path_outside_sys_modules_as_a_hook_loads_it():
     rules = {"work_tools": ["Edit"]}
     out = module.from_event({}, ev("UserPromptSubmit", prompt="fix it"), T0, harness="h", request_rules=rules)
     assert [r.get("record") for r in out] == ["request", None]
+
+
+def beats(state, *events, rules=RULES):
+    out = []
+    for i, (name, kw) in enumerate(events):
+        out += [r for r in hb.from_event(state, ev(name, **kw), T0 + timedelta(minutes=2 * i), harness="h",
+                                         request_rules=rules) if "record" not in r]
+    return out
+
+
+def test_a_heartbeat_names_its_thread_and_the_work_item_its_agent_serves():
+    state = {}
+    first, spawned, after = beats(
+        state, ("UserPromptSubmit", {"prompt": ask("A")}),
+        ("SubagentStart", {"agent_id": "a-1", "agent_type": "t", "description": "Build the page"}),
+        ("PostToolUse", {"tool_name": "Bash"}))
+    assert (first["thread_id"], first["request_ref"]) == ("cmsg_T", "")
+    assert (spawned["agent_id"], spawned["thread_id"], spawned["request_ref"]) == ("a-1", "cmsg_T", "cmsg_A")
+    assert (after["agent_id"], after["request_ref"]) == ("", "cmsg_A")
+    # A later ask taken on as work moves the session; the sub-agent keeps the item it was started for.
+    _, _, main, sub = beats(state, ("UserPromptSubmit", {"prompt": ask("B")}),
+                            ("PostToolUse", {"tool_name": "Edit"}), ("Stop", {}),
+                            ("PostToolUse", {"tool_name": "Bash", "agent_id": "a-1"}))
+    assert (main["request_ref"], main["status"]) == ("cmsg_B", "idle")
+    assert (sub["agent_id"], sub["request_ref"], sub["doing"]) == ("a-1", "cmsg_A", "Build the page")
+
+
+def test_a_prompt_with_no_ask_never_becomes_what_the_agent_is_doing():
+    state = {}
+    beats(state, ("UserPromptSubmit", {"prompt": ask("A")}))
+    note = '<agent-message from="a-9">\ndone: 3 files</agent-message>'
+    [rec] = beats(state, ("UserPromptSubmit", {"prompt": note}))
+    assert rec["doing"] == "ask A"
+    [fresh] = beats({}, ("UserPromptSubmit", {"prompt": "<relay>note</relay>"}))
+    assert fresh["doing"] == ""

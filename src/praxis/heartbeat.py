@@ -7,7 +7,10 @@ sub-agents) writes the same small record, overwritten in place, one object per a
 
 ``destination`` is a URL from the operator's configuration: ``s3://bucket/prefix/`` or
 ``file:///dir/``. The reader takes the object's modification time as the heartbeat, never the
-writer's clock. Statuses are ``working``, ``idle`` (a turn ended) and ``ended``.
+writer's clock. Statuses are ``working``, ``idle`` (a turn ended) and ``ended``. A session's
+record names its thread (``thread_id``, from the harness envelope) and the work item it serves
+(``request_ref``: the request it last took on as work); a sub-agent's names the work item its
+session served when it started, so a reader can say which agent works on what.
 
 Interactive harnesses call ``from_event`` with their hook events named in the common set
 (``SessionStart``, ``UserPromptSubmit``, ``PreToolUse``, ``PostToolUse``, ``SubagentStart``,
@@ -118,14 +121,16 @@ def _part(value: str) -> str:
 
 def record(*, harness: str, session_id: str, status: str, at: datetime, started_at: str = "",
            agent_id: str = "", agent_type: str = "", model: str = "", host: str = "", repo: str = "",
-           doing: str = "", step: str = "", ref: str = "", url: str = "") -> dict[str, Any]:
+           doing: str = "", step: str = "", ref: str = "", url: str = "", thread_id: str = "",
+           request_ref: str = "") -> dict[str, Any]:
     """Pure. The one heartbeat record."""
     if status not in STATUSES or not harness or not session_id:
         raise ValueError("a heartbeat needs a harness, a session and a known status")
     return {"schema_version": SCHEMA_VERSION, "harness": harness, "session_id": session_id,
             "agent_id": agent_id, "kind": "sub-agent" if agent_id else "session", "agent_type": agent_type,
             "model": model, "host": host, "repo": repo, "status": status, "doing": clip(doing), "step": step,
-            "issue_ref": ref, "url": url, "started_at": started_at or iso(at), "at": iso(at)}
+            "issue_ref": ref, "url": url, "thread_id": thread_id, "request_ref": request_ref,
+            "started_at": started_at or iso(at), "at": iso(at)}
 
 
 def key(rec: Mapping[str, Any]) -> str:
@@ -252,13 +257,18 @@ def from_event(state: dict[str, Any], event: Mapping[str, Any], now: datetime, *
     if name == "UserPromptSubmit" and not agent:
         prompt = event.get("prompt") or ""
         asks = asks_in(prompt)
-        me["doing"] = clip(asks[0]["text"] if asks else prompt) or me.get("doing", "")
+        # An envelope with no ask (a relay, a system event, another agent's message) is not what
+        # the agent is doing: its first line would be a tag.
+        if asks:
+            me["doing"] = clip(asks[0]["text"]) or me.get("doing", "")
         state["ref"] = issue_ref(prompt, aliases) or state.get("ref", "")
 
     def make(kind: str, ref: str, **kw: str) -> dict[str, Any]:
         return request_record(kind, harness=harness, session_id=sid, at=now, ref=ref, host=host, repo=repo,
                               url=url, **kw)
     asked = request_events(state, event, RequestRules(request_rules), make, tin)
+    if agent and (name == "SubagentStart" or "serves" not in me):
+        me["serves"] = str(state.get("serving") or "")
     if name == "PreToolUse" and str(event.get("tool_name") or "") in SPAWN_TOOLS:
         pending.append({"type": str(tin.get("subagent_type") or ""),
                         "description": str(tin.get("description") or "")})
@@ -272,14 +282,17 @@ def from_event(state: dict[str, Any], event: Mapping[str, Any], now: datetime, *
     return [*asked, record(harness=harness, session_id=sid, status=status, at=now,
                            started_at=me.get("started", stamp), agent_id=agent,
                            agent_type=str(me.get("type") or ""), model=model, host=host, repo=repo,
-                           doing=doing, step=me.get("step", ""), ref=state.get("ref", ""), url=url)]
+                           doing=doing, step=me.get("step", ""), ref=state.get("ref", ""), url=url,
+                           thread_id=str(state.get("thread") or ""),
+                           request_ref=str((me.get("serves") if agent else state.get("serving")) or ""))]
 
 
 def request_events(state: dict[str, Any], event: Mapping[str, Any], rules: RequestRules,
                    make: Callable[..., dict[str, Any]],
                    tool_input: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Pure but for ``state``. The request records one hook event makes (``make(kind, ref, **fields)``
-    builds one). ``state["candidates"]`` holds this turn's undecided asks, oldest first."""
+    builds one). ``state["candidates"]`` holds this turn's undecided asks, oldest first;
+    ``state["serving"]`` the request the session last took on as work."""
     name, agent = str(event.get("hook_event_name") or ""), str(event.get("agent_id") or "")
     tool = str(event.get("tool_name") or "")
     sid = str(event.get("session_id") or "")
@@ -294,14 +307,17 @@ def request_events(state: dict[str, Any], event: Mapping[str, Any], rules: Reque
             open_asks.append(ref)
     thread = str(state.get("thread") or "")
     if open_asks and rules.is_work(name, tool, tool_input):
-        out.append(make("promoted", open_asks.pop(), thread_id=thread, quote=f"work: {tool or name}"))
+        state["serving"] = open_asks.pop()
+        out.append(make("promoted", state["serving"], thread_id=thread, quote=f"work: {tool or name}"))
     if name == "PostToolUse" and promises(rules.reply(tool, tool_input)):
         state["promised"] = True
     if name == "PostToolUse" and tool in rules.resolve_tools and tool_input.get("resolved") is True:
         out.append(make("resolved", thread or "session", thread_id=thread))
     if name == "Stop" and not agent:
         if open_asks and (state.get("promised") or promises(event.get("last_assistant_message"))):
-            out.append(make("promoted", open_asks.pop(), thread_id=thread, quote="the reply commits to work"))
+            state["serving"] = open_asks.pop()
+            out.append(make("promoted", state["serving"], thread_id=thread,
+                            quote="the reply commits to work"))
         out.extend(make("answered", ref, thread_id=thread) for ref in open_asks)
         open_asks.clear()
         state["promised"] = False
