@@ -53,7 +53,7 @@ def test_a_router_refusal_is_a_named_refusal_the_needs_fix_reason_can_carry():
     api, _, events = client((3, json.dumps({"refused": "credit is closed or at its reserve; nothing sent"})))
     with pytest.raises(Refusal, match="^credit is closed or at its reserve; nothing sent$"):
         api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
-    assert events[-1]["status"] == "failed" and events[-1]["error_type"] == "Refusal"
+    assert events[-1]["status"] == "failed" and events[-1]["error_type"] == "CreditClosed"
 
 
 @pytest.mark.parametrize("code,stdout", [(2, ""), (1, "Traceback"), (3, "not json"), (3, "{}")])
@@ -77,3 +77,17 @@ def test_invalid_bounds_refuse_at_construction(config):
     with pytest.raises(ValueError):
         CreditClient(lambda args, text="": "", config, plan="p", source="s", family="f",
                      timeout=1, emit=lambda event: None)
+
+
+@pytest.mark.parametrize("refused", ["credit is closed or at its reserve; nothing sent",
+                                     "HTTP 502: credit proxy refused admission; no upstream request sent"])
+def test_a_refusal_before_anything_was_sent_is_credit_closed(refused):
+    from praxis.credit import CreditClosed
+    api, _, _ = client((3, json.dumps({"refused": refused})))
+    with pytest.raises(CreditClosed, match=refused):
+        api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
+    # A refusal after the provider answered (billed) is a plain refusal, never a budget stop.
+    api, _, _ = client((3, json.dumps({"refused": "incomplete or unexpected provider receipt"})))
+    with pytest.raises(Refusal) as raised:
+        api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
+    assert not isinstance(raised.value, CreditClosed)

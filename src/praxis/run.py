@@ -292,6 +292,11 @@ class Runner:
         started = time.monotonic()
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started
+        if draft.get("unclaim") is True and draft.get("pushed") is False:
+            # The family's budget closed before a call was sent: the item goes back to ready.
+            reason = str(draft.get("reason") or "credit closed before a call was sent")
+            self.ledger.unclaim(claim, reason=reason)
+            return "budget_stop", reason
         if reason := self.refused(claim, "draft", draft):
             return "needs_fix", reason
         head, branch = drafted(draft, self.draft_family)

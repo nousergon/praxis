@@ -625,3 +625,20 @@ def test_the_landing_gate_did_not_finish_before_the_draft_step_deadline(reposito
     result = adapter.invoke("draft", payload())
     assert result["reason"] == ("draft checks red: the landing gate did not finish before the draft "
                                 "step deadline") and result["pushed"] is False
+
+
+def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(repository, monkeypatch):
+    from praxis.credit import CreditClosed
+    adapter, _, remote = repository
+    class Api:
+        def send(self, messages, **kwargs):
+            raise CreditClosed("HTTP 502: credit proxy refused admission; no upstream request sent")
+    monkeypatch.setattr(adapter, "client", lambda name, payload=None: Api())
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert result["unclaim"] is True and result["pushed"] is False
+    assert result["reason"] == ("credit closed before a call was sent: HTTP 502: credit proxy refused "
+                                "admission; no upstream request sent")
+    assert git(remote, "branch", "--list", "praxis/*") == ""

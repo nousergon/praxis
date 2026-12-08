@@ -47,6 +47,16 @@ def read(request: urllib.request.Request | str, timeout: int) -> dict[str, Any]:
     return result
 
 
+#: The router's refusals that certify no request reached the provider: the credit route was
+#: closed, or below the reserve a call needs, when the call was asked for.
+UNSENT = ("nothing sent", "no upstream request sent")
+
+
+class CreditClosed(Refusal):
+    """The credit route refused a call before anything was sent: a budget stop, not a defect of
+    the item, so the item goes back to ready and the lane idles."""
+
+
 class CreditClient:
     """A thin caller of the router's credit Messages call (`krepis.router messages`).
 
@@ -73,7 +83,7 @@ class CreditClient:
             refused = json.loads(exc.output or "{}").get("refused") if exc.returncode == 3 else None
             if not isinstance(refused, str):
                 raise
-            raise Refusal(refused) from None
+            raise (CreditClosed if any(m in refused for m in UNSENT) else Refusal)(refused) from None
 
     def admitted(self) -> bool:
         """The router's own answer: the credit route is open above the reserve (nothing is sent)."""

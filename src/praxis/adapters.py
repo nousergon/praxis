@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from praxis.chat import MAX_BODY_BYTES, ChatClient
-from praxis.credit import CreditClient
+from praxis.credit import CreditClient, CreditClosed
 from praxis.ledger import SHA
 from praxis.models import table
 from praxis.process import CommandFailed, Refusal, child_environment, failure_tail, locked, masked
@@ -293,8 +293,14 @@ class GitAdapters:
             why = ""
         else:
             from praxis.credit_tools import draft
-            why = draft(self.client(name, payload), tree, payload, prompt, checks=checks,
-                        deadline=self.deadline)
+            try:
+                why = draft(self.client(name, payload), tree, payload, prompt, checks=checks,
+                            deadline=self.deadline)
+            except CreditClosed as exc:
+                # Nothing reached the provider on this call: the family's budget is closed, so the
+                # item is returned untouched and the lane idles. Never a needs_fix or chain error.
+                return {"drafted": False, "pushed": False, "unclaim": True, "family": spec["family"],
+                        "reason": f"credit closed before a call was sent: {exc}"}
         family = spec["family"]
         # Include untracked files; a gate run may already have committed them on base.
         changed = set(self.git(tree, "diff", "--name-only", base).splitlines())
