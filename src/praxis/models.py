@@ -18,6 +18,10 @@ TRANSPORTS = ("cli", "credit", "chat")
 #: custodial proxy to admit the next call; `spend` is a dollar line per period plus a daily line.
 METERS = ("pace", "credit", "spend")
 COMPLEXITIES = ("low", "mid", "high")
+#: A chat row's optional `reasoning_effort`, sent as is. A provider bills thinking as output and counts
+#: it against `max_tokens` (2026-12-08: a draft turn ended at the token bound with 327 visible tokens),
+#: so a row caps its thinking to leave the bound for the turn's own output.
+REASONING = ("minimal", "low", "medium", "high")
 VISIBILITIES = ("public", "private")
 #: A mark the operator's intake puts on an item (e.g. `red_line`), which a row's `decline` names.
 MARK = re.compile(r"[a-z][a-z0-9_-]{0,31}")
@@ -56,6 +60,7 @@ def check(name: str, spec: object) -> dict[str, Any]:
         any(spec.get(key) in (None, "", []) for key in NEEDS.get(transport, ())),
         any(key in spec and not argv(spec[key]) for key in ("draft_argv", "review_argv")),
         transport == "cli" and bool(spec.get("draft")) and not argv(spec.get("draft_argv")),
+        "reasoning_effort" in spec and (transport != "chat" or spec["reasoning_effort"] not in REASONING),
         meter == "spend" and (type(spec.get("daily_usd")) not in (int, float) or spec["daily_usd"] <= 0),
     ]
     if any(problems):

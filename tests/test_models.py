@@ -30,6 +30,7 @@ def agent(reply: dict) -> list[str]:
     {"family": ""}, {"transport": "carrier-pigeon"}, {"meter": None}, {"draft": ["huge"]},
     {"visibility": []}, {"prompt": "file"}, {"output": "xml"}, {"review_argv": []},
     {"decline": ["Red Line"]}, {"decline": ["red_line", "red_line"]}, {"decline": "red_line"},
+    {"reasoning_effort": "low"},  # a cli row has no chat body to carry it
 ])
 def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change):
     with pytest.raises(ValueError, match="invalid or incomplete row"):
@@ -315,6 +316,32 @@ def test_a_request_that_does_not_extend_the_priced_one_is_bounded_whole(monkeypa
         client.send([{"role": "user", "content": "z" * 140_000}, {"role": "user", "content": "y"}],
                     run_id="r", step="draft")
     assert len(sent) == 1
+
+
+def test_draft_response_hit_the_output_token_limit_on_thinking_is_capped_by_the_row(monkeypatch):
+    """2026-12-08: a chat draft turn ended `draft response hit the output token limit` with 327 visible
+    output tokens: the provider bills thinking as output and counts it against max_tokens. A chat row's
+    `reasoning_effort` goes on every request, so thinking leaves the bound to the turn's own output."""
+    row = {**MODELS["gemini"], "reasoning_effort": "low"}
+    assert table({"gemini": row})["gemini"]["reasoning_effort"] == "low"
+    with pytest.raises(ValueError, match="invalid or incomplete row"):
+        table({"gemini": {**row, "reasoning_effort": "max"}})
+    bodies, events = [], []
+
+    class Opener:
+        @staticmethod
+        def open(request, timeout):
+            bodies.append(json.loads(request.data))
+            raise OSError("not sent")
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
+    for effort in ("low", None):
+        client = ChatClient(GEMINI_ROUTE, provider="gemini", source="praxis-gemini", family="google",
+                            max_tokens=8192, timeout=5, emit=events.append, left_usd=1.0,
+                            reasoning_effort=effort)
+        with pytest.raises(OSError):
+            client.send([{"role": "user", "content": "hi"}], run_id="r", step="draft")
+    assert bodies[0]["reasoning_effort"] == "low" and "reasoning_effort" not in bodies[1]
 
 
 def test_an_unpriced_call_counts_at_its_bound(monkeypatch):

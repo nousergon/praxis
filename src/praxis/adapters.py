@@ -170,7 +170,8 @@ class GitAdapters:
         route = json.loads(router(["resolve-target", spec["target"], "--wire", "openai"]))
         common["provider"] = spec["provider"]
         left = ((payload or {}).get("spend_left_usd") or {}).get(name)
-        return ChatClient(route, max_tokens=spec["max_tokens"], left_usd=left, **common)
+        return ChatClient(route, max_tokens=spec["max_tokens"], left_usd=left,
+                          reasoning_effort=spec.get("reasoning_effort"), **common)
 
     def native_call(self, name: str, tree: Path, prompt: str, payload: dict[str, Any],
                     step: str, timeout: float | None = None) -> tuple[str, dict[str, Any]]:

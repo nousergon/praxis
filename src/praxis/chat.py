@@ -88,7 +88,7 @@ class SpendLineReached(ValueError):
 class ChatClient:
     def __init__(self, route: dict[str, Any], *, provider: str, source: str, family: str,
                  max_tokens: int, timeout: int, emit: Callable[[dict[str, Any]], None],
-                 left_usd: float | None = None) -> None:
+                 left_usd: float | None = None, reasoning_effort: str | None = None) -> None:
         self.route = route_config(route, provider)
         # The headroom the runner held in the ledger for this step: within the daily line less today's
         # own spend and every other live hold, and the period line less every known spend and the
@@ -100,6 +100,7 @@ class ChatClient:
             raise ValueError("invalid chat token bound")
         self.source, self.family = source, family
         self.max_tokens, self.timeout, self.emit = max_tokens, timeout, emit
+        self.reasoning_effort = reasoning_effort
 
     def bound_usd(self, body_bytes: int, known_tokens: int = 0) -> float:
         """The most a call with this body costs: each byte a full-rate input token, framing, all output.
@@ -145,6 +146,8 @@ class ChatClient:
              tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {"model": self.route["model"], "max_tokens": self.max_tokens,
                                 "messages": wire_messages(messages)}
+        if self.reasoning_effort is not None:
+            body["reasoning_effort"] = self.reasoning_effort
         if tools:
             body["tools"] = [{"type": "function", "function": {
                 "name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
