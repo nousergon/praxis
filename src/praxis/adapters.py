@@ -56,6 +56,43 @@ CLI_USAGE = (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"
 RED_LINE = re.compile(r"\berror\b|FAILED|ERROR")
 
 
+TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
+def cli_result(output: str) -> dict[str, Any]:
+    """Pure. A CLI session's own account of itself, from its final `result` row: its subtype,
+    error flag, turn count and permission denials (the denied tools' names only, never their
+    inputs, which may hold paths or file text). Empty when there is no result row."""
+    rows: list[Any] = []
+    with suppress(ValueError):
+        rows = [json.loads(output)]
+    for line in reversed(output.splitlines()) if not rows else []:
+        with suppress(ValueError):
+            rows.append(json.loads(line))
+    row = next((r for r in rows if isinstance(r, dict) and r.get("type") == "result"), None)
+    if row is None:
+        return {}
+    denials = row.get("permission_denials")
+    denials = denials if isinstance(denials, list) else []
+    tools = sorted({str(d.get("tool_name")) for d in denials if isinstance(d, dict)
+                    and TOOL_NAME.fullmatch(str(d.get("tool_name")))})
+    subtype = str(row.get("subtype") or "unknown")
+    return {"subtype": subtype if TOOL_NAME.fullmatch(subtype) else "unknown",
+            "is_error": row.get("is_error") is True,
+            "num_turns": row.get("num_turns") if type(row.get("num_turns")) is int else None,
+            "permission_denials": len(denials), "denied_tools": tools[:8]}
+
+
+def cli_note(result: dict[str, Any]) -> str:
+    """Pure. The CLI's account as a reason suffix, or "" when it gave none."""
+    if not result:
+        return ""
+    denied = result["permission_denials"]
+    return (f" (cli: {result['subtype']}, {result['num_turns']} turns, {denied} permission denial(s)"
+            + (": " + ", ".join(result["denied_tools"]) if result["denied_tools"] else "")
+            + (", error" if result["is_error"] else "") + ")")
+
+
 def red_detail(exc: CommandFailed) -> str:
     """Why a gate said red, from its stdout verdict when it prints one, masked and bounded.
 
@@ -150,6 +187,7 @@ class GitAdapters:
                     row = json.loads(line)
                     if isinstance(row, dict) and row.get("type") in ("turn.completed", "result"):
                         turns.append(row.get("usage") or {})
+            event["cli"] = cli_result(output)
             if turns:
                 values = {target: [turn.get(source, turn.get(target)) for turn in turns]
                           for source, target in CLI_USAGE}
@@ -297,10 +335,11 @@ class GitAdapters:
                   + json.dumps(payload["specification"]))
         checks = lambda: self.draft_checks(tree, base, payload, route)  # noqa: E731
         if spec["transport"] == "cli":
-            self.native_call(name, tree, prompt, payload, "draft", timeout=self.remaining())
-            why = ""
+            output, _ = self.native_call(name, tree, prompt, payload, "draft", timeout=self.remaining())
+            why, note = "", cli_note(cli_result(output))
         else:
             from praxis.credit_tools import draft
+            note = ""
             try:
                 why = draft(self.client(name, payload), tree, payload, prompt, checks=checks,
                             deadline=self.deadline)
@@ -325,6 +364,9 @@ class GitAdapters:
             why = "draft checks red: " + red.splitlines()[0]
         if why:
             # The drafting rules turned the model's output down before any push: a certain non-draft.
+            # A CLI drafter's own account (subtype, turns, permission denials) says why it changed
+            # nothing or too much: a denied tool and a model that only described the work differ.
+            why += note
             return {"drafted": False, "pushed": False, "reason": why, "family": family}
         head = self.git(tree, "rev-parse", "HEAD")
         self.git(tree, "push", "origin", f"HEAD:refs/heads/{branch}")

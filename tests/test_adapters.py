@@ -691,3 +691,27 @@ def test_release_removes_a_finished_claims_worktree_and_local_branch(repository)
     assert git(remote, "branch", "--list", "praxis/*") != ""
     # Idempotent: a claim with no tree left releases cleanly.
     assert adapter.invoke("release", p)["released"] is True
+
+
+def test_draft_made_no_changes_names_the_clis_subtype_turns_and_permission_denials(repository):
+    """2026-12-08 15:37-15:41Z: four live CLI drafts each ended "draft made no changes" after one
+    call, and nothing said whether a tool was denied or the model only described the work. The
+    reason now carries the CLI's own result: subtype, turns and the denied tools' names, never
+    their inputs."""
+    adapter, _, _ = repository
+    result = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 3,
+              "permission_denials": [{"tool_name": "Edit", "tool_input": {"file_path": "/private/x.py"}},
+                                     {"tool_name": "Write", "tool_input": {"content": "secret text"}}],
+              "usage": {"input_tokens": 1, "output_tokens": 2}}
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+                                             f"import json; print(json.dumps({result!r}))"]
+    reason = adapter.invoke("draft", payload())["reason"]
+    assert reason == "draft made no changes (cli: success, 3 turns, 2 permission denial(s): Edit, Write)"
+    assert "/private" not in reason and "secret" not in reason
+
+
+def test_a_cli_with_no_result_row_adds_nothing_to_the_reason():
+    from praxis.adapters import cli_note, cli_result
+    assert cli_result("not json\n{\"type\": \"turn.completed\"}") == {} and cli_note({}) == ""
+    assert cli_result('{"type": "result", "subtype": "error_max_turns", "is_error": true, '
+                      '"num_turns": 30}')["subtype"] == "error_max_turns"
