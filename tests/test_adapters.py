@@ -673,3 +673,21 @@ def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(reposito
     assert result["reason"] == ("credit closed before a call was sent: HTTP 502: credit proxy refused "
                                 "admission; no upstream request sent")
     assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def test_release_removes_a_finished_claims_worktree_and_local_branch(repository):
+    """2026-12-08: every claim left its worktree behind and the box's disk filled, so each later
+    draft setup failed with git exit 128. Release removes the tree and the local branch; the
+    pushed branch stays."""
+    adapter, repo, remote = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    tree = Path(adapter.config["worktrees"]) / p["claim"]
+    assert tree.exists()
+    assert adapter.invoke("release", p) == {"released": True, "claim": p["claim"]}
+    assert not tree.exists()
+    assert str(tree) not in git(repo, "worktree", "list")
+    assert git(repo, "branch", "--list", "praxis/*") == ""
+    assert git(remote, "branch", "--list", "praxis/*") != ""
+    # Idempotent: a claim with no tree left releases cleanly.
+    assert adapter.invoke("release", p)["released"] is True

@@ -41,8 +41,9 @@ class CommandAdapters:
     """
     def __init__(self, commands: dict[str, list[str]], timeout_seconds: int) -> None:
         required = {"budget", "draft", "review", "check", "land"}
-        if not required <= set(commands) <= required | {"probe"} or not all(map(argv, commands.values())):
-            raise ValueError("five step argv command lists, and optionally probe, are required")
+        optional = {"probe", "release"}
+        if not required <= set(commands) <= required | optional or not all(map(argv, commands.values())):
+            raise ValueError("five step argv command lists, and optionally probe and release, are required")
         if not 1 <= timeout_seconds <= 3600:
             raise ValueError("invalid command timeout")
         self.commands = commands
@@ -388,7 +389,19 @@ class Runner:
         finally:
             self.run_row(claim, outcome, reason=reason, terminal=True)
             self.reason = reason
+            self.release(claim)
         return outcome
+
+    def release(self, claim: Claim) -> None:
+        """Remove the claim's worktree whatever its outcome. A failed release is logged and never
+        changes the outcome; the host's pruner removes what it leaves."""
+        if "release" not in getattr(self.adapters, "commands", {}):
+            return
+        try:
+            self.invoke("release", {"repo": claim.specification.get("target_repo") or claim.repo,
+                                    "claim": claim.token, "run_id": claim.token})
+        except Exception:  # noqa: BLE001 - cleanup only; the invoke log line records the failure.
+            pass
 
 
 def roles(config: dict[str, Any], models: dict[str, dict[str, Any]], args: argparse.Namespace,
@@ -427,7 +440,8 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     commands = config.get("commands")
     if "native" in config:
         module = [sys.executable, "-m", "praxis.adapters", "--config", str(args.config.resolve())]
-        commands = {step: [*module, step] for step in ("budget", "draft", "review", "check", "land", "probe")}
+        commands = {step: [*module, step] for step in ("budget", "draft", "review", "check", "land", "probe",
+                                                       "release")}
     models = table(config.get("models"))
     drafters, reviewers = roles(config, models, args, draft_order(config, datetime.now(UTC), models))
     spool = config.get("native", {}).get("trace_spool")

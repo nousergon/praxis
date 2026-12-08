@@ -439,6 +439,30 @@ def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idle
     assert credit_runner(ledger, CreditAdapters()).once() == "landed"
 
 
+@pytest.mark.parametrize("ending", ["landed", "needs_fix", "chain_error"])
+def test_release_removes_every_claims_worktree_whatever_the_outcome(ledger, ending):  # noqa: F811
+    """2026-12-08: claim worktrees were never removed and filled the box's disk. Every claim's
+    tree is released after its terminal row, and a failed release never changes the outcome."""
+    ledger.admit(issue())
+
+    class Releasing(Adapters):
+        commands = {"release": ["release"]}
+
+        def invoke(self, step, payload):
+            if step == "release":
+                self.effects.append(("release", payload["claim"]))
+                raise RuntimeError("release failed")
+            if step == "draft" and ending == "chain_error":
+                raise RuntimeError("draft broke")
+            return super().invoke(step, payload)
+
+    adapters = Releasing(checks=ending != "needs_fix")
+    outcome = Runner(ledger, adapters, lease_seconds=60, models=MODELS).once()
+    assert outcome == ("landed" if ending == "landed" else "needs_fix")
+    released = [e for e in adapters.effects if isinstance(e, tuple)]
+    assert len(released) == 1 and adapters.effects[-1] == released[0] and released[0][1]
+
+
 def test_setup_failed_before_a_model_call_returns_the_item_to_ready_and_holds_the_lane(ledger):  # noqa: F811
     """2026-12-08 03:56-04:03Z: a Git failure in Praxis's own draft setup moved 134 items to
     needs_fix as chain errors, one per claim, before any model was called. A setup failure says
