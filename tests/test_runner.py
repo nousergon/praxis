@@ -437,3 +437,16 @@ def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idle
     assert "review" not in adapters.effects
     # Returned untouched: the next run claims it again, and a later failure is still its first.
     assert credit_runner(ledger, CreditAdapters()).once() == "landed"
+
+
+def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(ledger, tmp_path):  # noqa: F811
+    import json
+    ledger.admit(issue())
+    run = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, heartbeat=f"file://{tmp_path}/")
+    assert run.once() == "landed"
+    (beat,) = tmp_path.rglob("*.json")  # one object per agent, overwritten at each step
+    rec = json.loads(beat.read_text())
+    assert (rec["harness"], rec["model"], rec["status"]) == ("praxis", "codex", "ended")
+    assert rec["step"] == "landed"
+    assert rec["issue_ref"] == "example/project#1" and rec["session_id"] == beat.parent.name
+    assert beat.parent.parent.name == "praxis" and beat.name == "main.json"
