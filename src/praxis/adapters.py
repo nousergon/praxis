@@ -473,10 +473,27 @@ class GitAdapters:
                 result.setdefault("unavailable", {})[name] = type(exc).__name__
         return result
 
+    def release(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Remove a finished claim's worktree and its local branch, whatever the outcome: every
+        claim made one, and nothing else removes it (2026-12-08: the box's disk filled with them).
+        The pushed branch and the remote are untouched. A retry is a new claim with a new tree."""
+        repo, tree = self.context(payload)
+        if tree.exists() or tree.is_symlink():
+            with suppress(CommandFailed):
+                self.git(repo, "worktree", "remove", "--force", str(tree))
+            if tree.is_symlink():
+                tree.unlink()
+            elif tree.exists():
+                shutil.rmtree(tree)
+        self.git(repo, "worktree", "prune")
+        with suppress(CommandFailed):
+            self.git(repo, "branch", "-D", "praxis/" + payload["claim"])
+        return {"released": True, "claim": payload["claim"]}
+
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         if step == "budget":
             return self.budget(payload.get("models") or [payload["lane"]])
-        if step not in ("draft", "review", "check", "land", "probe"):
+        if step not in ("draft", "review", "check", "land", "probe", "release"):
             raise ValueError("unknown step")
         return getattr(self, step)(payload)
 
@@ -484,7 +501,7 @@ class GitAdapters:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("step", choices=("budget", "draft", "review", "check", "land", "probe"))
+    parser.add_argument("step", choices=("budget", "draft", "review", "check", "land", "probe", "release"))
     args = parser.parse_args()
     config, data = json.loads(args.config.read_text()), json.load(sys.stdin)
     adapters = GitAdapters({**config["native"], "models": config["models"],

@@ -439,6 +439,30 @@ def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idle
     assert credit_runner(ledger, CreditAdapters()).once() == "landed"
 
 
+@pytest.mark.parametrize("ending", ["landed", "needs_fix", "chain_error"])
+def test_release_removes_every_claims_worktree_whatever_the_outcome(ledger, ending):  # noqa: F811
+    """2026-12-08: claim worktrees were never removed and filled the box's disk. Every claim's
+    tree is released after its terminal row, and a failed release never changes the outcome."""
+    ledger.admit(issue())
+
+    class Releasing(Adapters):
+        commands = {"release": ["release"]}
+
+        def invoke(self, step, payload):
+            if step == "release":
+                self.effects.append(("release", payload["claim"]))
+                raise RuntimeError("release failed")
+            if step == "draft" and ending == "chain_error":
+                raise RuntimeError("draft broke")
+            return super().invoke(step, payload)
+
+    adapters = Releasing(checks=ending != "needs_fix")
+    outcome = Runner(ledger, adapters, lease_seconds=60, models=MODELS).once()
+    assert outcome == ("landed" if ending == "landed" else "needs_fix")
+    released = [e for e in adapters.effects if isinstance(e, tuple)]
+    assert len(released) == 1 and adapters.effects[-1] == released[0] and released[0][1]
+
+
 def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(ledger, tmp_path):  # noqa: F811
     import json
     ledger.admit(issue())
