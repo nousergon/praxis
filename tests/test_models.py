@@ -30,7 +30,8 @@ def agent(reply: dict) -> list[str]:
     {"family": ""}, {"transport": "carrier-pigeon"}, {"meter": None}, {"draft": ["huge"]},
     {"visibility": []}, {"prompt": "file"}, {"output": "xml"}, {"review_argv": []},
     {"decline": ["Red Line"]}, {"decline": ["red_line", "red_line"]}, {"decline": "red_line"},
-    {"reasoning_effort": "low"},  # a cli row has no chat body to carry it
+    {"thinking": "low"},  # a cli row has no chat body to carry it
+    {"reasoning_effort": "low"},  # replaced by `thinking`; never dropped in silence
 ])
 def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change):
     with pytest.raises(ValueError, match="invalid or incomplete row"):
@@ -321,11 +322,15 @@ def test_a_request_that_does_not_extend_the_priced_one_is_bounded_whole(monkeypa
 def test_draft_response_hit_the_output_token_limit_on_thinking_is_capped_by_the_row(monkeypatch):
     """2026-12-08: a chat draft turn ended `draft response hit the output token limit` with 327 visible
     output tokens: the provider bills thinking as output and counts it against max_tokens. A chat row's
-    `reasoning_effort` goes on every request, so thinking leaves the bound to the turn's own output."""
-    row = {**MODELS["gemini"], "reasoning_effort": "low"}
-    assert table({"gemini": row})["gemini"]["reasoning_effort"] == "low"
-    with pytest.raises(ValueError, match="invalid or incomplete row"):
-        table({"gemini": {**row, "reasoning_effort": "max"}})
+    `thinking` level goes to the router, and the fields it returns go on every request of that row."""
+    row = {**MODELS["gemini"], "thinking": "low"}
+    assert table({"gemini": row})["gemini"]["thinking"] == "low"
+    for bad in ("", "Low", 3):
+        with pytest.raises(ValueError, match="invalid or incomplete row"):
+            table({"gemini": {**row, "thinking": bad}})
+    low = {"extra_body": {"google": {"thinking_config": {"thinking_level": "low"}}}}
+    routes = {"low": {**GEMINI_ROUTE, "thinking": {"level": "low", "params": low}},
+              None: {**GEMINI_ROUTE, "thinking": {"level": "medium", "params": {}}}}
     bodies, events = [], []
 
     class Opener:
@@ -335,13 +340,25 @@ def test_draft_response_hit_the_output_token_limit_on_thinking_is_capped_by_the_
             raise OSError("not sent")
 
     monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
-    for effort in ("low", None):
-        client = ChatClient(GEMINI_ROUTE, provider="gemini", source="praxis-gemini", family="google",
-                            max_tokens=8192, timeout=5, emit=events.append, left_usd=1.0,
-                            reasoning_effort=effort)
+    for level in ("low", None):
+        client = ChatClient(routes[level], provider="gemini", source="praxis-gemini", family="google",
+                            max_tokens=8192, timeout=5, emit=events.append, left_usd=1.0, thinking=level)
         with pytest.raises(OSError):
             client.send([{"role": "user", "content": "hi"}], run_id="r", step="draft")
-    assert bodies[0]["reasoning_effort"] == "low" and "reasoning_effort" not in bodies[1]
+    assert bodies[0]["extra_body"] == low["extra_body"]
+    assert bodies[0]["model"] == GEMINI_ROUTE["deployment_id"]
+    assert "extra_body" not in bodies[1]
+
+
+@pytest.mark.parametrize("route", [
+    GEMINI_ROUTE,  # a router that predates thinking levels
+    {**GEMINI_ROUTE, "thinking": {"level": "medium", "params": {}}},  # chose another level
+    {**GEMINI_ROUTE, "thinking": {"level": "low"}},  # no fields
+])
+def test_router_did_not_apply_thinking_level_refuses_the_client(route):
+    with pytest.raises(ValueError, match="router did not apply thinking level 'low'"):
+        ChatClient(route, provider="gemini", source="praxis-gemini", family="google",
+                   max_tokens=8192, timeout=5, emit=lambda e: None, left_usd=1.0, thinking="low")
 
 
 def test_an_unpriced_call_counts_at_its_bound(monkeypatch):

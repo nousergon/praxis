@@ -167,11 +167,12 @@ class GitAdapters:
                   "emit": Spool(Path(self.config["trace_spool"])).emit}
         if spec["transport"] == "credit":
             return CreditClient(router, self.config["credit"], plan=spec["target"], **common)
-        route = json.loads(router(["resolve-target", spec["target"], "--wire", "openai"]))
+        level = spec.get("thinking")
+        route = json.loads(router(["resolve-target", spec["target"], "--wire", "openai",
+                                   *(["--thinking", level] if level else [])]))
         common["provider"] = spec["provider"]
         left = ((payload or {}).get("spend_left_usd") or {}).get(name)
-        return ChatClient(route, max_tokens=spec["max_tokens"], left_usd=left,
-                          reasoning_effort=spec.get("reasoning_effort"), **common)
+        return ChatClient(route, max_tokens=spec["max_tokens"], left_usd=left, thinking=level, **common)
 
     def native_call(self, name: str, tree: Path, prompt: str, payload: dict[str, Any],
                     step: str, timeout: float | None = None) -> tuple[str, dict[str, Any]]:
