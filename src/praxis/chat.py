@@ -22,7 +22,22 @@ STOPS = {"stop": "end_turn", "tool_calls": "tool_use", "length": "max_tokens"}
 CALL_FIELDS = ("id", "type", "function", "index")
 
 
-def route_config(route: dict[str, Any], provider: str) -> dict[str, Any]:
+def thinking_fields(route: dict[str, Any], level: str | None) -> dict[str, Any]:
+    """The request fields the router chose for `level`; the router holds the only mapping.
+
+    A route that does not echo the requested level (a router that predates levels, or one that
+    chose another) is refused, so a row's thinking cap is never dropped in silence.
+    """
+    chosen = route.get("thinking")
+    params = chosen.get("params") if isinstance(chosen, dict) else None
+    if level is None:
+        return dict(params) if isinstance(params, dict) else {}
+    if not isinstance(params, dict) or chosen.get("level") != level:
+        raise ValueError(f"router did not apply thinking level {level!r}")
+    return dict(params)
+
+
+def route_config(route: dict[str, Any], provider: str, thinking: str | None = None) -> dict[str, Any]:
     """Accept only a direct loopback egress route for the configured provider, with registry prices."""
     base = loopback(route, {"provider": provider, "wire": "openai"})
     pricing = route.get("cache_pricing") or {}
@@ -33,7 +48,7 @@ def route_config(route: dict[str, Any], provider: str) -> dict[str, Any]:
         if type(value) not in (int, float) or value <= 0:
             raise ValueError("chat route carries no complete registry price")
         rates[name] = Decimal(str(value))
-    return {"model": route["deployment_id"], "rates": rates,
+    return {"model": route["deployment_id"], "rates": rates, "fields": thinking_fields(route, thinking),
             "url": base + "/chat/completions",
             "headers": {"X-Upstream-Host": route["upstream_host"]}}
 
@@ -88,8 +103,8 @@ class SpendLineReached(ValueError):
 class ChatClient:
     def __init__(self, route: dict[str, Any], *, provider: str, source: str, family: str,
                  max_tokens: int, timeout: int, emit: Callable[[dict[str, Any]], None],
-                 left_usd: float | None = None, reasoning_effort: str | None = None) -> None:
-        self.route = route_config(route, provider)
+                 left_usd: float | None = None, thinking: str | None = None) -> None:
+        self.route = route_config(route, provider, thinking)
         # The headroom the runner held in the ledger for this step: within the daily line less today's
         # own spend and every other live hold, and the period line less every known spend and the
         # reserve. None sends nothing.
@@ -100,7 +115,6 @@ class ChatClient:
             raise ValueError("invalid chat token bound")
         self.source, self.family = source, family
         self.max_tokens, self.timeout, self.emit = max_tokens, timeout, emit
-        self.reasoning_effort = reasoning_effort
 
     def bound_usd(self, body_bytes: int, known_tokens: int = 0) -> float:
         """The most a call with this body costs: each byte a full-rate input token, framing, all output.
@@ -144,10 +158,8 @@ class ChatClient:
 
     def send(self, messages: list[dict[str, Any]], *, run_id: str, step: str,
              tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        body: dict[str, Any] = {"model": self.route["model"], "max_tokens": self.max_tokens,
-                                "messages": wire_messages(messages)}
-        if self.reasoning_effort is not None:
-            body["reasoning_effort"] = self.reasoning_effort
+        body: dict[str, Any] = {**self.route["fields"], "model": self.route["model"],
+                                "max_tokens": self.max_tokens, "messages": wire_messages(messages)}
         if tools:
             body["tools"] = [{"type": "function", "function": {
                 "name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
