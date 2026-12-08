@@ -15,6 +15,11 @@ from psycopg2.extras import Json, RealDictCursor
 from praxis.sweep_day import SweepCalendar
 
 ENGINE = "praxis-run"
+#: A needs_fix reason from Praxis's own draft setup, before any model call: the setup hold's reason,
+#: or the chain error a runner before the hold wrote for a Git or OS failure at the draft step
+#: (2026-12-08: a full disk). Matched in SQL; such a failure never spends the item's one retry.
+SETUP_FAILURE = (r"^(setup failed before a model call|draft: adapter command failed: python exited 1: "
+                 r"(CommandFailed: git exited [0-9]{1,3}|OSError)$)")
 ACTIVE = ("claimed", "drafted", "reviewed")
 NEXT = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -435,8 +440,10 @@ class Ledger:
         Only a failure from before ``before`` (default: the start of the current sweep day) is
         requeued, so every item claimed in a day ends that day landed or needs_fix with its
         reason; a same-day requeue left it in ready, counted unresolved (2026-12-07: 14 of 34).
-        A second needs_fix stays needs_fix. An expired lease or an uncertain landing is never
-        requeued: its external effects need reconciling by a person first. Nor is a pull request
+        A second needs_fix stays needs_fix; a setup failure (SETUP_FAILURE: Praxis's own Git or
+        OS step before any model call) says nothing about the item and never counts toward it.
+        An expired lease or an uncertain landing is never requeued: its external effects need
+        reconciling by a person first. Nor is a pull request
         held open for a person's merge (``WAITING_ON_MERGE``): it already carries the issue.
         """
         if not keys:
@@ -453,6 +460,6 @@ class Ledger:
               AND reason NOT LIKE 'lease expired%%' AND reason NOT LIKE '%%landing uncertain%%'
               AND strpos(reason, %s) = 0 AND updated_at < %s
               AND (SELECT count(*) FROM jsonb_array_elements(history) h
-                   WHERE h->>'stage'='needs_fix') < 2
+                   WHERE h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s) < 2
             RETURNING issue""", (reason, reason, ENGINE, [k[0] for k in keys], [k[1] for k in keys],
-                                 WAITING_ON_MERGE, before)))
+                                 WAITING_ON_MERGE, before, SETUP_FAILURE)))
