@@ -118,7 +118,8 @@ class Runner:
     def __init__(self, ledger: Ledger, adapters: Adapters, *, lease_seconds: int,
                  models: dict[str, dict[str, Any]], trace_spool: Path | None = None,
                  drafters: list[str] | None = None, reviewers: list[str] | None = None,
-                 review_waiver: dict[str, Any] | None = None, item: str | None = None) -> None:
+                 review_waiver: dict[str, Any] | None = None, item: str | None = None,
+                 heartbeat: str | None = None) -> None:
         self.models, self.item = models, item  # `item`: claim only this repo#issue (a canary)
         self.drafters = validate_order(drafters or list(models)[:1], "drafting", models)
         self.reviewers = validate_order(reviewers or list(models), "review", models)
@@ -132,6 +133,30 @@ class Runner:
         self.meters: dict[str, tuple[dict[str, Any], datetime]] = {}
         self.draft_family = models[self.lane]["family"]
         self.review_family = ""
+        #: The heartbeat destination from config (praxis.heartbeat); None writes none.
+        self.heartbeat, self.claimed_at = heartbeat, ""
+
+    def run_row(self, claim: Claim, step: str, *, terminal: bool = False, reason: str = "",
+                reviewer: str = "") -> None:
+        """A claim's run row, and its heartbeat: every claim and step writes both, whatever the model."""
+        self.ledger.record_run(claim, lane=self.lane, step=step, terminal=terminal, reason=reason,
+                               reviewer=reviewer, family=self.draft_family)
+        self.beat(claim, step, "ended" if terminal else "working")
+
+    def beat(self, claim: Claim, step: str, status: str) -> None:
+        if not self.heartbeat:
+            return
+        from praxis import heartbeat
+        from praxis.telemetry import log
+        now = datetime.now(UTC)
+        self.claimed_at = self.claimed_at or heartbeat.iso(now)
+        ref = f"{claim.repo}#{claim.issue}"
+        outcome = heartbeat.send(heartbeat.record(
+            harness="praxis", session_id=claim.token, status=status, at=now, started_at=self.claimed_at,
+            agent_type=self.lane, model=self.lane, repo=claim.repo, doing=f"{step} {ref}", step=step,
+            ref=ref),
+            self.heartbeat)
+        log(claim.token, "heartbeat", outcome, "praxis-" + self.lane)
 
     def waived(self, now: datetime) -> str | None:
         """The operator's review waiver while it is switched on and before its hard stop.
@@ -227,7 +252,7 @@ class Runner:
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
         """One step of a held claim: its run row, the lease check, then the adapter."""
         self.step = step
-        self.ledger.record_run(claim, lane=self.lane, step=step, reviewer=reviewer, family=self.draft_family)
+        self.run_row(claim, step, reviewer=reviewer)
         self.ledger.assert_owned(claim)
         return self.invoke(step, payload)
 
@@ -280,6 +305,8 @@ class Runner:
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers,
                          item=f"{claim.repo}#{claim.issue}")
         self.ledger.record_selection(now, selection)
+        self.claimed_at = ""
+        self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver
 
     def carry(self, claim: Claim, reviewers: list[str], waiver: str | None) -> tuple[str, str]:
@@ -305,8 +332,7 @@ class Runner:
         if waiver:
             # Operator waiver: land on checks alone; a red line's merge is still held.
             self.step, self.review_family = "review", ""
-            self.ledger.record_run(claim, lane=self.lane, step="review", reviewer="waived",
-                                   family=self.draft_family)
+            self.run_row(claim, "review", reviewer="waived")
             review = {"head": head, "review": "waived", "waived_until": waiver, "family": "",
                       "verdict": "pass"}
         else:
@@ -356,8 +382,7 @@ class Runner:
                 self.ledger.recover()
                 outcome = "lease_lost"
         finally:
-            self.ledger.record_run(claim, lane=self.lane, step=outcome, reason=reason, terminal=True,
-                                   family=self.draft_family)
+            self.run_row(claim, outcome, reason=reason, terminal=True)
         return outcome
 
 
@@ -404,7 +429,8 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
                   CommandAdapters(commands, timeout), lease_seconds=lease, models=models,
                   trace_spool=Path(spool) if spool else None, drafters=drafters, reviewers=reviewers,
-                  item=args.item, review_waiver=waiver(config, models, args))
+                  item=args.item, review_waiver=waiver(config, models, args),
+                  heartbeat=config.get("heartbeat", {}).get("destination"))
 
 
 def main() -> int:
