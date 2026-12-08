@@ -276,6 +276,47 @@ def test_draft_stopped_at_the_admitted_spend_line_is_a_reason_not_a_chain_error(
     assert why == "draft stopped at the admitted spend line" and len(sent) == 1
 
 
+def test_declared_file_over_the_tool_loops_file_cap_is_refused_before_any_call(tmp_path, monkeypatch):
+    """An item naming a file the tool loop can never read or write whole (2026-12-08: a 166 kB
+    declared file) ends with that reason before the first call: no turn could finish it, so it
+    spends nothing."""
+    sent, events = [], []
+    chat_opener(monkeypatch, sent, {"prompt_tokens": 1, "completion_tokens": 1})
+    (tmp_path / "small.py").write_text("x")
+    (tmp_path / "big.py").write_text("x" * 150_001)
+    spec = {"files": ["small.py", "big.py"]}
+    why = draft(gemini(0.32, events), tmp_path, {"run_id": "r", "specification": spec}, "task",
+                checks=lambda: "", deadline=float("inf"))
+    assert why == "declared file over the tool loop's 150000 B file cap: big.py (150001 B)"
+    assert sent == [] and events == []
+
+
+def test_a_turn_that_appends_to_a_priced_request_is_bounded_by_its_prompt_tokens(monkeypatch):
+    """2026-12-08: a draft turn after a 140 kB file read was refused at a 32-cent line because every
+    byte of the whole conversation counted a token. The prefix the provider already counted is
+    bounded by its own prompt_tokens; only appended bytes count a token each."""
+    sent, events = [], []
+    chat_opener(monkeypatch, sent, {"prompt_tokens": 35000, "completion_tokens": 100})
+    client = gemini(0.32, events)
+    turns = [{"role": "user", "content": "x" * 140_000}]
+    client.send(turns, run_id="r", step="draft")
+    turns += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "y" * 1000}]
+    assert client.committed_usd + client.bound_usd(sent[0] + 1000) > 0.32  # the whole-body bound refused it
+    client.send(turns, run_id="r", step="draft")
+    assert len(sent) == 2
+
+
+def test_a_request_that_does_not_extend_the_priced_one_is_bounded_whole(monkeypatch):
+    sent, events = [], []
+    chat_opener(monkeypatch, sent, {"prompt_tokens": 35000, "completion_tokens": 100})
+    client = gemini(0.32, events)
+    client.send([{"role": "user", "content": "x" * 140_000}], run_id="r", step="draft")
+    with pytest.raises(ValueError, match="exceeds the admitted spend line"):
+        client.send([{"role": "user", "content": "z" * 140_000}, {"role": "user", "content": "y"}],
+                    run_id="r", step="draft")
+    assert len(sent) == 1
+
+
 def test_an_unpriced_call_counts_at_its_bound(monkeypatch):
     sent, events = [], []
     chat_opener(monkeypatch, sent, {})
