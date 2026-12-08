@@ -209,3 +209,13 @@ def test_a_laptop_session_promotes_on_tool_work_too():
     got = turn({}, ("UserPromptSubmit", {"prompt": "fix the page"}), ("PostToolUse", {"tool_name": "Write"}),
                ("Stop", {}))
     assert [k for k, _ in got] == ["request", "promoted"]
+
+
+def test_the_writer_loads_by_path_outside_sys_modules_as_a_hook_loads_it():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("hook_loaded_writer", hb.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    rules = {"work_tools": ["Edit"]}
+    out = module.from_event({}, ev("UserPromptSubmit", prompt="fix it"), T0, harness="h", request_rules=rules)
+    assert [r.get("record") for r in out] == ["request", None]

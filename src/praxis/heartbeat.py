@@ -50,7 +50,6 @@ import os
 import re
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -170,25 +169,21 @@ def promises(text: object) -> bool:
     return bool(PROMISE.search(str(text or "")))
 
 
-@dataclass(frozen=True)
 class RequestRules:
     """Which actions decide a request, from the operator's config (``rules``): tools (or hook event
     names) that are work, tool commands that are work (tool -> pattern on ``tool_input.command``),
     the tool input fields that hold the agent's reply (tool -> field), and the tools that resolve
-    the session's thread (``tool_input.resolved`` true)."""
-    work_tools: frozenset[str] = frozenset()
-    work_commands: tuple[tuple[str, re.Pattern[str]], ...] = ()
-    promise_fields: tuple[tuple[str, str], ...] = ()
-    resolve_tools: frozenset[str] = frozenset()
+    the session's thread (``tool_input.resolved`` true). A plain class: a hook loads this file by
+    path, outside ``sys.modules``, where a dataclass cannot be built."""
 
-    @classmethod
-    def of(cls, rules: Mapping[str, Any] | None) -> RequestRules:
+    def __init__(self, rules: Mapping[str, Any] | None = None) -> None:
         rules = rules or {}
         commands = dict(rules.get("work_commands") or {})
-        return cls(frozenset(rules.get("work_tools") or ()),
-                   tuple((str(t), re.compile(str(p))) for t, p in commands.items()),
-                   tuple((str(t), str(f)) for t, f in dict(rules.get("promise_fields") or {}).items()),
-                   frozenset(rules.get("resolve_tools") or ()))
+        fields = dict(rules.get("promise_fields") or {})
+        self.work_tools = frozenset(str(t) for t in rules.get("work_tools") or ())
+        self.work_commands = tuple((str(t), re.compile(str(p))) for t, p in commands.items())
+        self.promise_fields = tuple((str(t), str(f)) for t, f in fields.items())
+        self.resolve_tools = frozenset(str(t) for t in rules.get("resolve_tools") or ())
 
     def is_work(self, name: str, tool: str, tool_input: Mapping[str, Any]) -> bool:
         if name in self.work_tools:
@@ -263,7 +258,7 @@ def from_event(state: dict[str, Any], event: Mapping[str, Any], now: datetime, *
     def make(kind: str, ref: str, **kw: str) -> dict[str, Any]:
         return request_record(kind, harness=harness, session_id=sid, at=now, ref=ref, host=host, repo=repo,
                               url=url, **kw)
-    asked = request_events(state, event, RequestRules.of(request_rules), make, tin)
+    asked = request_events(state, event, RequestRules(request_rules), make, tin)
     if name == "PreToolUse" and str(event.get("tool_name") or "") in SPAWN_TOOLS:
         pending.append({"type": str(tin.get("subagent_type") or ""),
                         "description": str(tin.get("description") or "")})
