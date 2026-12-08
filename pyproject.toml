@@ -9,7 +9,7 @@ description = "Deterministic control plane for multi-model coding-agent sweeps"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
-dependencies = ["psycopg2-binary>=2.9"]
+dependencies = ["psycopg2-binary>=2.9", "nousergon-lib>=0.124.253"]
 
 [project.scripts]
 praxis-run = "praxis.run:main"

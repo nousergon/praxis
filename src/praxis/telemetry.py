@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -13,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from nousergon_lib.agent_heartbeat import log
 from psycopg2.extras import Json
 
 from praxis.process import locked
@@ -42,11 +42,6 @@ ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS tokens_out bigint;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_turn_tokens_out bigint;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_request_tokens bigint;
 """
-
-
-def log(run_id: str, step: str, outcome: str, source: str) -> None:
-    print(json.dumps({"run_id": run_id, "step": step, "outcome": outcome, "source": source}),
-          file=sys.stderr, flush=True)
 
 
 @contextmanager
