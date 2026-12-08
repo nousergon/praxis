@@ -118,7 +118,7 @@ def test_a_chat_model_drafts_through_the_shared_tool_loop(tmp_path, monkeypatch)
                         max_tokens=100, timeout=5, emit=events.append, left_usd=1.0)
     (tmp_path / "a.txt").write_text("old")
     assert draft(client, tmp_path, {"run_id": "r1", "specification": {"files": ["a.txt"]}}, "task",
-                 checks=lambda: "ok") == ""
+                 checks=lambda: "", deadline=float("inf")) == ""
     assert (tmp_path / "a.txt").read_text() == "new"
     tools = ["read_file", "write_file", "edit_file", "run_checks"]
     assert [t["function"]["name"] for t in sent[0]["tools"]] == tools

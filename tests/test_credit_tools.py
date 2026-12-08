@@ -5,7 +5,7 @@ import pytest
 
 
 def test_edit_and_test_loop_changes_only_declared_files(tmp_path):
-    from praxis.credit_tools import draft
+    from praxis.credit_tools import GREEN, draft
     (tmp_path / "example.py").write_text("before")
     replies = [
         {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "edit", "name": "write_file",
@@ -18,12 +18,13 @@ def test_edit_and_test_loop_changes_only_declared_files(tmp_path):
     class Api:
         def send(self, messages, **kwargs):
             if len(replies) == 1:
-                assert messages[-1]["content"][0]["content"] == "passed"
+                assert messages[-1]["content"][0]["content"] == GREEN
             return replies.pop(0)
     draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-          checks=lambda: checks.append(True) or "passed")
+          checks=lambda: checks.append(True) or "", deadline=float("inf"))
     assert (tmp_path / "example.py").read_text() == "after"
-    assert checks == [True]
+    # The tool's run, then the runner's own run when the model finished.
+    assert checks == [True, True]
 
 
 @pytest.mark.parametrize("path", ["../outside", ".git/config", "/tmp/outside", "other.py"])
@@ -84,7 +85,7 @@ def test_each_turn_goes_back_to_the_router_unchanged(tmp_path):
             seen.append(json.loads(json.dumps(messages)))
             return replies.pop(0)
     assert draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-                 checks=lambda: "passed") == ""
+                 checks=lambda: "", deadline=float("inf")) == ""
     assert seen[1][1] == {"role": "assistant", "content": turn}
     assert (tmp_path / "example.py").read_text() == "after"
 
@@ -103,7 +104,7 @@ def test_a_model_output_the_rules_turn_down_is_a_reason_not_a_chain_error(tmp_pa
         def send(self, messages, **kwargs):
             return replies.pop(0)
     assert draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-                 checks=lambda: "passed") == why
+                 checks=lambda: "", deadline=float("inf")) == why
 
 
 def test_an_edit_replaces_one_exact_occurrence_and_costs_only_the_change(tmp_path):
@@ -118,3 +119,48 @@ def test_an_edit_replaces_one_exact_occurrence_and_costs_only_the_change(tmp_pat
             execute("edit_file", {**edit, "old": old}, tmp_path, ["example.py"], lambda: "")
     with pytest.raises(ValueError):
         execute("edit_file", {**edit, "path": "README.md"}, tmp_path, ["example.py"], lambda: "")
+
+
+def model(replies, seen=None):
+    class Api:
+        def send(self, messages, **kwargs):
+            if seen is not None:
+                seen.append(json.loads(json.dumps(messages)))
+            return replies.pop(0)
+    return Api()
+
+
+FINISH = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}
+PAYLOAD = {"run_id": "run", "specification": {"files": ["example.py"]}}
+
+
+def test_a_finish_while_the_landing_gate_is_red_goes_back_to_the_model(tmp_path):
+    """2026-12-08: four drafts finished on the model's word with red tests and every one failed at
+    the landing gate. The runner runs the gate on each finish; red goes back as the next turn."""
+    from praxis.credit_tools import RED, draft
+    verdicts, seen = ["tests red\nFAILED tests/test_x.py::test_y", ""], []
+    assert draft(model([FINISH, FINISH], seen), tmp_path, PAYLOAD, "task",
+                 checks=lambda: verdicts.pop(0), deadline=float("inf")) == ""
+    assert verdicts == []
+    assert seen[1][-1] == {"role": "user", "content": RED + "tests red\nFAILED tests/test_x.py::test_y"}
+    assert seen[1][-2] == {"role": "assistant", "content": FINISH["content"]}
+
+
+def test_draft_step_deadline_reached_before_the_landing_gate_ran_green(tmp_path):
+    from praxis.credit_tools import draft
+    assert draft(model([]), tmp_path, PAYLOAD, "task", checks=lambda: pytest.fail("ran"), deadline=0.0) == (
+        "draft step deadline reached before the landing gate ran green")
+
+
+@pytest.mark.parametrize("turn", [FINISH, {"stop_reason": "tool_use", "content": [
+    {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}])
+def test_draft_step_deadline_reached_with_the_landing_gate_red(tmp_path, monkeypatch, turn):
+    """The step's time runs out while the gate is red, by the runner's run on a finish or by the
+    model's run_checks: a needs_fix whose reason names the red checks, never a killed step."""
+    import praxis.credit_tools as tools
+    clock = iter([0.0, 2.0])
+    monkeypatch.setattr(tools.time, "monotonic", lambda: next(clock))
+    why = tools.draft(model([turn]), tmp_path, PAYLOAD, "task",
+                      checks=lambda: "tests red: failing: tests/test_x.py::test_y\noutput", deadline=1.0)
+    assert why == ("draft step deadline reached with the landing gate red: "
+                   "tests red: failing: tests/test_x.py::test_y")

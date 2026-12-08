@@ -22,9 +22,9 @@ The native adapter requires these operator-owned settings:
 
 There is no turn, token, per-run or per-day spend line (Brian, 2026-12-07, aec#15209 c7494272914): the
 only ceiling is the credit tranche, which the custodial proxy reserves against and refuses at, failing
-closed. A draft loop ends when the model stops, or at the step's command timeout.
-| `check_runtime_paths` | Dependency directories mounted read-only for draft checks |
-| `draft_check_commands` | Repository to trusted check argv lists |
+closed. A draft loop ends when the model finishes with the landing gate green, or at the step's
+command timeout (`command_timeout_seconds`, less the runner's closing minute), when the needs_fix
+reason names the checks that were still red.
 
 Existing repository, worktree, pacing, authority, check and landing configuration
 still applies. A `credit` model is called only through the router's `messages` command:
@@ -35,12 +35,16 @@ the router's refusal (exit 3) is a named needs_fix; any other router failure is 
 The custodial proxy keeps authentication and must atomically enforce the reserve,
 advertise it in its health response, and prohibit upstream retries.
 
-The Messages transport provides bounded file reads, edits and configured checks.
-Linux `bwrap` must successfully isolate checks before any draft call: no network,
-host home or host configuration; read-only runtimes; only the worktree writable.
-There is no unsandboxed or paid-route fallback. A CLI transport is not implemented;
-operators must complete their protected-route CLI qualification before selecting
-the Messages fallback for deployment.
+The Messages transport provides bounded file reads, edits and `run_checks`, which runs the
+repository route's own `check` command, the landing gate, on the draft as it stands: the runner
+commits the changes as the one draft commit on the base, then runs the gate there exactly as
+the check step will. A finish is never taken on the model's word. Whatever the drafter (an agent
+command, a `credit` or a `chat` model), the runner runs that gate itself after the drafter
+finishes and before anything is pushed. A drafter that can continue gets the red output back as
+its next turn; an agent command cannot, so a red gate is a needs_fix named `draft checks red`.
+Gate output shown to a model is masked for credentials first. The gate runs on the host as the
+check step does, not in a sandbox, because it is the same command: there is one source for what
+a drafter and the landing gate run.
 
 API attempts emit durable started and final receipts. The runner drains them into
 the existing `nousergon.llm_trace_v1` and `praxis.runs` tables. Credit-lane records

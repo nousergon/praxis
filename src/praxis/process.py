@@ -33,16 +33,18 @@ def _opaque(match: re.Match[str]) -> str:
     return "[REDACTED]" if mixed else word
 
 
-def failure_tail(text: str) -> str:
-    """The last lines of a failed child's stderr, credentials masked, bounded for one log line.
-
-    Masking runs over the whole stream before it is cut, so a secret is never split
-    by the bound into an unmasked fragment.
-    """
+def masked(text: str) -> str:
+    """A child's output with terminal codes stripped and credentials masked. Callers mask the
+    whole stream before they cut it, so a secret is never split into an unmasked fragment."""
     text = _ANSI.sub("", text)
     for pattern, replacement in _SECRETS:
         text = pattern.sub(replacement, text)
-    text = _OPAQUE.sub(_opaque, text)
+    return _OPAQUE.sub(_opaque, text)
+
+
+def failure_tail(text: str) -> str:
+    """The last lines of a failed child's stderr, credentials masked, bounded for one log line."""
+    text = masked(text)
     lines = [" ".join(line.split()) for line in text.splitlines()]
     tail = " | ".join([line for line in lines if line][-TAIL_LINES:])
     return tail if len(tail) <= TAIL_CHARS else "..." + tail[-(TAIL_CHARS - 3):]
@@ -108,33 +110,6 @@ class CommandFailed(RuntimeError):
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
     names = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP")
     return {name: os.environ[name] for name in (*names, *extra) if name in os.environ}
-
-
-def sandbox_command(argv: list[str], tree: Path, runtime_paths: list[Path]) -> list[str]:
-    """Linux check executor: no network/host home, read-only runtimes, writable worktree.
-
-    Runtime paths are operator-supplied dependency installations, never model tool arguments.
-    A missing/unusable bwrap is a refusal before drafting, not an unsandboxed fallback.
-    """
-    pointer = tree / ".git"
-    if tree.is_symlink() or pointer.is_symlink() or not pointer.is_file():
-        raise ValueError("invalid worktree metadata")
-    roots = [Path(p) for p in ("/usr", "/bin", "/lib", "/lib64") if Path(p).exists()]
-    for path in runtime_paths:
-        path = path.resolve()
-        if (not path.is_dir() or path == Path("/opt").resolve()
-                or path.is_relative_to(Path.home()) or Path.home().is_relative_to(path)
-                or path.is_relative_to(Path("/etc").resolve())):
-            raise ValueError("unsafe check runtime mount")
-        roots.append(path)
-    command = ["bwrap", "--unshare-all", "--die-with-parent", "--clearenv"]
-    for path in roots:
-        command += ["--ro-bind", str(path), str(path)]
-    return [*command, "--bind", str(tree.resolve()), "/workspace",
-            "--ro-bind", str(pointer), "/workspace/.git", "--chdir", "/workspace",
-            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-            "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
-            "--", *argv]
 
 
 @contextmanager

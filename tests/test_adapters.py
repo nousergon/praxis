@@ -36,7 +36,7 @@ def repository(tmp_path):
         "routes": {"example/project": {"base": "stage", "target": "stage",
                                        "check": [sys.executable, "-c", "print('checks passed')"]}},
         "budget_command": [sys.executable, "-c", 'print(\'{"allowed": true}\')'],
-        "timeout_seconds": 20,
+        "timeout_seconds": 20, "step_seconds": 600,
         "trace_spool": str(tmp_path / "traces"),
         "policy_command": [sys.executable, "-c",
                            "import json,sys; p=json.load(sys.stdin); "
@@ -281,13 +281,6 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(repository, monke
             sent.append(messages[0]["content"])
             return replies.pop(0)
     monkeypatch.setattr(adapter, "client", lambda name, payload=None: Api())
-    original = adapter.command
-    # The host-specific sandbox is unavailable in this portable Git fixture;
-    # its invocation/security boundary is tested separately.
-    monkeypatch.setattr(adapter, "command", lambda argv, *args, **kwargs:
-                        "ok" if argv[0] == "bwrap" else original(argv, *args, **kwargs))
-    adapter.config.update(check_runtime_paths=[],
-                          draft_check_commands={"example/project": [["python", "-m", "pytest"]]})
     result = adapter.invoke("draft", p)
     assert result["family"] == "anthropic"
     # The credit drafter gets the same edit surface as every drafter, not a bare specification.
@@ -422,15 +415,17 @@ def test_red_gate_names_failing_tests_and_masks_them(repository):
     assert secret not in detail and "1 failed" in detail
 
 
-def test_drafter_is_shown_the_configured_gate(repository):
+def test_drafter_is_shown_the_route_gate_itself(repository):
+    """One source: the prompt names the route's `check` command, never a separate description."""
     adapter, repo, _ = repository
     adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
         "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
-    adapter.config["draft_gate"] = {"example/project": ["ruff check --select ANN <changed files>"]}
+    adapter.config["routes"]["example/project"]["check"] = ["gate-tool", "--base", "{base}"]
+    adapter.gate = lambda route, base, head, tree, timeout=None: None
     p = payload()
     p.update(adapter.invoke("draft", p))
     prompt = git(repo, "show", p["head"] + ":example.txt")
-    assert "- ruff check --select ANN <changed files>" in prompt
+    assert f"- gate-tool --base {p['base']}" in prompt
     assert prompt.index("landing gate") < prompt.index('"acceptance"')
 
 
@@ -526,3 +521,107 @@ def test_check_carries_the_report_only_measures_and_a_broken_measure_is_never_a_
     adapter.config["measure_command"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
     result = adapter.invoke("check", p)
     assert result["passed"] is True and result["measures"] == {"error": "CommandFailed"}
+
+
+RED_GATE = [sys.executable, "-c", "import sys; print('FAILED tests/test_x.py::test_y - assert 1 == 2'); "
+            "sys.exit(1)"]
+
+
+def credit_model(adapter, monkeypatch, replies, seen=None):
+    class Api:
+        def send(self, messages, **kwargs):
+            if seen is not None:
+                seen.append(json.loads(json.dumps(messages)))
+            return replies.pop(0)
+    monkeypatch.setattr(adapter, "client", lambda name, payload=None: Api())
+
+
+WRITE = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "w", "name": "write_file",
+         "input": {"path": "example.txt", "content": "credit change"}}]}
+FINISH = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}
+
+
+@pytest.mark.parametrize("lane", ["codex", "claude-api", "chat"])
+def test_draft_checks_red_never_push_whatever_the_drafter(repository, monkeypatch, lane):
+    """2026-12-08: four API drafts spent their credit and every one failed at the landing gate,
+    because the drafter's checks were not the gate and its finish was taken on its word. The
+    runner now runs the route's gate after every drafter, before any push; no family is exempt."""
+    adapter, _, remote = repository
+    adapter.config["routes"]["example/project"]["check"] = RED_GATE
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat", "family": "another"}
+    p = payload()
+    p.update(lane=lane, run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    # A tool-loop drafter that keeps finishing on red runs out of step time, red checks named.
+    credit_model(adapter, monkeypatch, [WRITE] + [FINISH] * 5)
+    calls = iter(range(100))
+    monkeypatch.setattr("praxis.credit_tools.time", type("Clock", (), {
+        "monotonic": staticmethod(lambda: 0.0 if next(calls) < 3 else float("inf"))}))
+    pushed = []
+    original = adapter.git
+    adapter.git = lambda tree, *args: pushed.append(args) if args[:1] == ("push",) else original(tree, *args)
+    result = adapter.invoke("draft", p)
+    assert pushed == [] and result["pushed"] is False and result["drafted"] is False
+    named = "FAILED tests/test_x.py::test_y"
+    assert named in result["reason"]
+    assert result["reason"].startswith("draft checks red: " if lane == "codex"
+                                       else "draft step deadline reached with the landing gate red: ")
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def test_the_drafter_gets_the_red_gate_back_and_lands_its_fix(repository, monkeypatch):
+    adapter, repo, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; text = Path('example.txt').read_text(); "
+        "print('FAILED tests/test_x.py::test_y') if text != 'fixed' else None; sys.exit(text != 'fixed')"]
+    fix = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "f", "name": "write_file",
+           "input": {"path": "example.txt", "content": "fixed"}}]}
+    seen = []
+    credit_model(adapter, monkeypatch, [WRITE, FINISH, fix, FINISH], seen)
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    p.update(adapter.invoke("draft", p))
+    assert "FAILED tests/test_x.py::test_y" in seen[2][-1]["content"]
+    assert git(repo, "show", p["head"] + ":example.txt") == "fixed"
+    # One draft commit on its base, whatever the gate runs before it.
+    assert git(repo, "rev-list", "--count", f"{p['base']}..{p['head']}") == "1"
+    assert adapter.invoke("check", p)["passed"] is True
+
+
+def test_the_drafter_check_and_the_landing_gate_run_one_command(repository, monkeypatch):
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = ["gate-tool", "--base", "{base}",
+                                                            "--head", "{head}"]
+    ran = []
+    original = adapter.command
+    def command(argv, *args, **kwargs):
+        if argv[0] == "gate-tool":
+            ran.append(argv)
+            return "green"
+        return original(argv, *args, **kwargs)
+    monkeypatch.setattr(adapter, "command", command)
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    p.update(adapter.invoke("draft", p))
+    adapter.invoke("check", p)
+    # The tool's run and the runner's finish share one verdict for one draft commit; the check
+    # step runs the same command on it again.
+    assert ran == [["gate-tool", "--base", p["base"], "--head", p["head"]]] * 2
+
+
+def test_the_landing_gate_did_not_finish_before_the_draft_step_deadline(repository, monkeypatch):
+    adapter, _, _ = repository
+    original = adapter.command
+    def command(argv, *args, **kwargs):
+        if argv[0] == "gate-tool":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return original(argv, *args, **kwargs)
+    monkeypatch.setattr(adapter, "command", command)
+    adapter.config["routes"]["example/project"]["check"] = ["gate-tool"]
+    result = adapter.invoke("draft", payload())
+    assert result["reason"] == ("draft checks red: the landing gate did not finish before the draft "
+                                "step deadline") and result["pushed"] is False
