@@ -33,6 +33,8 @@ TOOLS = [
 ]
 
 
+#: The largest file the tool loop reads whole or writes: a turn carries a file complete or not at all.
+FILE_CAP_BYTES = 150_000
 #: What run_checks answers when the landing gate passes.
 GREEN = "The landing gate passes on your current changes."
 #: The user turn that answers a finish while the landing gate is red.
@@ -59,7 +61,7 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
     if not target.is_relative_to(root) or target == root:
         raise ValueError("tool path escapes worktree")
     if name == "read_file":
-        if target.stat().st_size > 150000:
+        if target.stat().st_size > FILE_CAP_BYTES:
             raise ValueError("file too large for complete read")
         return target.read_text()
     text = args.get("content")
@@ -68,11 +70,21 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
         if not isinstance(old, str) or not isinstance(new, str) or not old or current.count(old) != 1:
             raise ValueError("old must occur exactly once in the file")
         text = current.replace(old, new)
-    if not isinstance(text, str) or len(text.encode()) > 150000:
+    if not isinstance(text, str) or len(text.encode()) > FILE_CAP_BYTES:
         raise ValueError("invalid file content")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text)
     return "written"
+
+
+def over_cap(tree: Path, files: list[str]) -> str:
+    """The first declared file the tool loop could never read or write whole, as "<path> (<n> B)",
+    or "". Checked before the first call, so an item no turn can finish spends nothing."""
+    for path in files or []:
+        target = tree / path
+        if target.is_file() and not target.is_symlink() and target.stat().st_size > FILE_CAP_BYTES:
+            return f"{path} ({target.stat().st_size} B)"
+    return ""
 
 
 def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
@@ -88,6 +100,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     No turn or token line: the only spend ceiling is the family's monthly budget (the credit
     tranche), which fails closed at the router. ``deadline`` (a monotonic time) is the step's own
     timeout less the runner's closing work; past it, the draft stops with the red checks named."""
+    if big := over_cap(tree, payload["specification"].get("files") or []):
+        return f"declared file over the tool loop's {FILE_CAP_BYTES} B file cap: {big}"
     messages: list[dict[str, Any]] = [{"role": "user", "content":
         "Work only through read_file, edit_file, write_file and run_checks. Read repository instructions, "
         "run checks after edits, and finish with a short result.\n" + task}]

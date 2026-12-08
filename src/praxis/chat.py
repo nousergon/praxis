@@ -94,19 +94,38 @@ class ChatClient:
         # own spend and every other live hold, and the period line less every known spend and the
         # reserve. None sends nothing.
         self.left_usd, self.committed_usd = left_usd, 0.0
+        # The last priced request: its body, its bytes and the provider's prompt_tokens for it.
+        self.known: tuple[dict[str, Any], int, int] | None = None
         if type(max_tokens) is not int or not 1 <= max_tokens <= 65536:
             raise ValueError("invalid chat token bound")
         self.source, self.family = source, family
         self.max_tokens, self.timeout, self.emit = max_tokens, timeout, emit
 
-    def bound_usd(self, body_bytes: int) -> float:
-        """The most a call with this body costs: each byte a full-rate input token, framing, all output."""
+    def bound_usd(self, body_bytes: int, known_tokens: int = 0) -> float:
+        """The most a call with this body costs: each byte a full-rate input token, framing, all output.
+        `known_tokens` is the provider's own prompt count for a prefix already sent, and `body_bytes`
+        then the bytes appended to it."""
         # A token is at least one byte and cache reads cost less; 8192 tokens cover role and tool
         # framing the provider adds. bound_usd(0) is the floor: any call's bound is at least it.
         rates = self.route["rates"]
-        usd = (Decimal(body_bytes + 8192) * rates["input"]
+        usd = (Decimal(known_tokens + body_bytes + 8192) * rates["input"]
                + Decimal(self.max_tokens) * rates["output"]) / 1_000_000
         return float(usd.quantize(Decimal("0.000001"), rounding=ROUND_CEILING))
+
+    def request_bound(self, body: dict[str, Any], body_bytes: int) -> float:
+        """This request's bound. When it only appends turns to the last priced request (the tool loop),
+        the prefix is bounded by the provider's own prompt_tokens for it and only the appended bytes
+        count a token each: still a bound, as a token is at least one byte. Otherwise the whole body."""
+        whole = self.bound_usd(body_bytes)
+        if self.known is None:
+            return whole
+        sent, sent_bytes, tokens = self.known
+        prefix = sent["messages"]
+        same = {k: v for k, v in body.items() if k != "messages"} == {
+            k: v for k, v in sent.items() if k != "messages"}
+        if not same or body["messages"][:len(prefix)] != prefix or body_bytes < sent_bytes:
+            return whole
+        return min(whole, self.bound_usd(body_bytes - sent_bytes, tokens))
 
     def cost(self, usage: dict[str, Any]) -> float:
         prompt, out, total = (usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
@@ -135,7 +154,7 @@ class ChatClient:
             raise ValueError("chat request too large")
         # Admit this exact request: what this client already spent plus this request's bound must
         # fit the admitted headroom. Refused unsent and unrecorded, like an oversized request.
-        bound = self.bound_usd(len(data))
+        bound = self.request_bound(body, len(data))
         if type(self.left_usd) not in (int, float) or self.committed_usd + bound > self.left_usd:
             raise SpendLineReached("chat request exceeds the admitted spend line")
         with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
@@ -146,6 +165,7 @@ class ChatClient:
                     "x-llm-trace-id": event["call_id"]}), self.timeout)
                 usage = result.get("usage") or {}
                 cost = self.cost(usage)
+                self.known = (body, len(data), usage["prompt_tokens"])
                 event.update(usage={"input_tokens": usage["prompt_tokens"],
                                     "output_tokens": usage["completion_tokens"],
                                     "cache_read_input_tokens": (usage.get("prompt_tokens_details") or {})
