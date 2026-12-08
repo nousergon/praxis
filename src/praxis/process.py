@@ -60,6 +60,8 @@ class Refusal(ValueError):
 
 #: The longest refusal message a failure summary forwards.
 REFUSAL_CHARS = 200
+#: Programs whose failed stderr tail a failure summary forwards: Praxis's own tools, never a model CLI.
+FORWARDED_STDERR = frozenset({"git"})
 
 
 def failure_summary(text: str) -> str:
@@ -80,11 +82,13 @@ def failure_summary(text: str) -> str:
         if position:
             return f"{kind} line={position[1]} column={position[2]}"
     if kind == "CommandFailed":
-        # Praxis's own message names the program and its exit status; the stderr tail after
-        # them is a child's output and is not forwarded.
+        # Praxis's own message names the program and its exit status. The stderr tail after them
+        # is a child's output: forwarded only for a program in FORWARDED_STDERR.
         failed = re.match(r" adapter command failed: ([A-Za-z0-9_.+-]{1,64}) exited (-?[0-9]{1,4})\b", detail)
         if failed:
-            return f"{kind}: {failed[1]} exited {failed[2]}"
+            tail = detail[failed.end():].removeprefix(":").strip()
+            return f"{kind}: {failed[1]} exited {failed[2]}" + (
+                f": {failure_tail(tail)}" if failed[1] in FORWARDED_STDERR and tail else "")
     if kind == "HTTPError":
         status = re.match(r" HTTP Error ([1-5][0-9]{2}):", detail)
         if status:

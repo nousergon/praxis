@@ -470,13 +470,44 @@ def test_the_drafter_is_told_which_files_it_may_change(repository):
     assert "Change only these files" in prompt and "- example.txt" in prompt
 
 
-def test_a_failed_command_names_its_program_and_status_but_not_its_output():
+def test_a_failed_command_names_its_program_and_status_but_not_a_model_clis_output():
     from praxis.process import failure_summary
     child = subprocess.run([sys.executable, "-c",
                             "from praxis.process import CommandFailed; "
-                            "raise CommandFailed('git', 128, 'fatal: provider text here')"],
+                            "raise CommandFailed('codex', 1, 'provider text here')"],
                            capture_output=True, text=True)
-    assert failure_summary(child.stderr) == "CommandFailed: git exited 128"
+    assert failure_summary(child.stderr) == "CommandFailed: codex exited 1"
+
+
+def test_a_failed_git_command_keeps_its_masked_stderr_to_the_shared_bound():
+    """2026-12-08 03:56-04:03Z: 134 claims ended "CommandFailed: git exited 128" with Git's own
+    reason cut off, so nothing said why. Git's stderr carries no provider text: it is forwarded,
+    masked and bounded like any child tail."""
+    from praxis.process import TAIL_CHARS, failure_summary
+    child = subprocess.run([sys.executable, "-c",
+                            "from praxis.process import CommandFailed; "
+                            "raise CommandFailed('git', 128, "
+                            "'x' * 2000 + ' | token=abc123 | fatal: could not read Username')"],
+                           capture_output=True, text=True)
+    summary = failure_summary(child.stderr)
+    assert summary.startswith("CommandFailed: git exited 128: ...")
+    assert summary.endswith("token=[REDACTED] | fatal: could not read Username")
+    assert "abc123" not in summary and len(summary) <= len("CommandFailed: git exited 128: ") + TAIL_CHARS
+
+
+def test_setup_failed_before_a_model_call_returns_the_item_unpushed(repository):
+    """A fetch or worktree failure is Praxis's own, before any model call: the item goes back to
+    ready (unclaim) with the step and Git's reason, and the drafter never runs."""
+    adapter, repo, _ = repository
+    marker = repo.parent / "drafter-ran"
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')"]
+    git(repo, "remote", "set-url", "origin", str(repo.parent / "missing.git"))
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["pushed"] is False and result["setup"] == "fetch"
+    assert result["reason"].startswith("setup failed before a model call: fetch: adapter command failed: "
+                                       "git exited 128: ")
+    assert not marker.exists()
 
 
 def test_parallel_slots_take_the_checkout_lock_in_turn(tmp_path):
