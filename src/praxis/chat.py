@@ -16,7 +16,10 @@ from praxis.telemetry import receipt
 
 # Review prompts are bounded by the adapter's diff limit; anything larger is refused unsent.
 MAX_BODY_BYTES = 400_000
-STOPS = {"stop": "end_turn", "tool_calls": "tool_use"}
+#: A `length` finish is the output token bound: the tool loop's certain non-draft, never a chain error.
+STOPS = {"stop": "end_turn", "tool_calls": "tool_use", "length": "max_tokens"}
+#: A tool call's own wire fields; any other field is the provider's, returned with the call unchanged.
+CALL_FIELDS = ("id", "type", "function", "index")
 
 
 def route_config(route: dict[str, Any], provider: str) -> dict[str, Any]:
@@ -44,7 +47,7 @@ def wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             out.append({"role": turn["role"], "content": content})
         elif turn["role"] == "assistant":
             text = "".join(b["text"] for b in content if b["type"] == "text")
-            calls = [{"id": b["id"], "type": "function", "function": {
+            calls = [{**b.get("wire", {}), "id": b["id"], "type": "function", "function": {
                 "name": b["name"], "arguments": json.dumps(b["input"])}}
                 for b in content if b["type"] == "tool_use"]
             out.append({"role": "assistant", "content": text or None,
@@ -57,17 +60,29 @@ def wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def answer(choice: dict[str, Any]) -> dict[str, Any]:
-    """One chat-wire choice as a Messages-shaped answer; an unfinished choice is refused."""
+    """One chat-wire choice as a Messages-shaped answer; an unfinished choice is refused.
+
+    A call's provider fields ride on its block as `wire` and go back with the call unchanged: a
+    provider may require them on the next turn (2026-12-08: one provider's thought signature, in
+    `extra_content`). A call with no id gets its position, so its result still names it."""
     message = choice.get("message") or {}
     stop = STOPS.get(choice.get("finish_reason"))
     content: list[dict[str, Any]] = [{"type": "text", "text": message["content"]}] if isinstance(
         message.get("content"), str) and message["content"] else []
-    for call in message.get("tool_calls") or []:
-        content.append({"type": "tool_use", "id": call["id"], "name": call["function"]["name"],
-                        "input": json.loads(call["function"]["arguments"] or "{}")})
-    if stop is None or not content:
+    for n, call in enumerate(message.get("tool_calls") or []):
+        block = {"type": "tool_use", "id": call.get("id") or f"call-{n}", "name": call["function"]["name"],
+                 "input": json.loads(call["function"]["arguments"] or "{}")}
+        if wire := {k: v for k, v in call.items() if k not in CALL_FIELDS}:
+            block["wire"] = wire
+        content.append(block)
+    if stop is None or not content and stop != "max_tokens":
         raise ValueError("incomplete chat response")
     return {"stop_reason": stop, "content": content}
+
+
+class SpendLineReached(ValueError):
+    """A request whose bound does not fit the step's admitted headroom: refused unsent. In a draft it
+    is the tool loop's certain non-draft reason; nothing about the item says it can never fit."""
 
 
 class ChatClient:
@@ -122,7 +137,7 @@ class ChatClient:
         # fit the admitted headroom. Refused unsent and unrecorded, like an oversized request.
         bound = self.bound_usd(len(data))
         if type(self.left_usd) not in (int, float) or self.committed_usd + bound > self.left_usd:
-            raise ValueError("chat request exceeds the admitted spend line")
+            raise SpendLineReached("chat request exceeds the admitted spend line")
         with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
                      model=self.route["model"]) as event:  # Durable record before the physical request.
             try:

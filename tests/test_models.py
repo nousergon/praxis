@@ -29,6 +29,7 @@ def agent(reply: dict) -> list[str]:
 @pytest.mark.parametrize("change", [
     {"family": ""}, {"transport": "carrier-pigeon"}, {"meter": None}, {"draft": ["huge"]},
     {"visibility": []}, {"prompt": "file"}, {"output": "xml"}, {"review_argv": []},
+    {"decline": ["Red Line"]}, {"decline": ["red_line", "red_line"]}, {"decline": "red_line"},
 ])
 def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change):
     with pytest.raises(ValueError, match="invalid or incomplete row"):
@@ -81,7 +82,40 @@ def test_chat_wire_speaks_the_messages_shape_both_ways():
     assert reply == {"stop_reason": "tool_use",
                      "content": [{"type": "tool_use", "id": "c2", "name": "run_checks", "input": {}}]}
     with pytest.raises(ValueError, match="incomplete chat response"):
-        answer({"finish_reason": "length", "message": {"content": "cut"}})
+        answer({"finish_reason": "content_filter", "message": {"content": "cut"}})
+    with pytest.raises(ValueError, match="incomplete chat response"):
+        answer({"finish_reason": "stop", "message": {"content": None}})
+
+
+def test_a_chat_call_returns_the_providers_own_call_fields_on_the_next_turn():
+    """2026-12-08: a provider that signs each call (a thought signature, in `extra_content`)
+    refuses the next turn when the signature is not sent back with the call."""
+    signed = {"id": "c3", "type": "function", "extra_content": {"google": {"thought_signature": "sig"}},
+              "function": {"name": "read_file", "arguments": '{"path": "a.py"}'}}
+    reply = answer({"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [signed]}})
+    assert reply["content"][0]["wire"] == {"extra_content": {"google": {"thought_signature": "sig"}}}
+    wire = wire_messages([{"role": "assistant", "content": reply["content"]}])
+    assert wire[0]["tool_calls"] == [signed]
+
+
+def test_a_chat_call_without_an_id_is_named_by_its_position():
+    reply = answer({"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [
+        {"function": {"name": "run_checks", "arguments": "{}"}}]}})
+    assert reply["content"][0]["id"] == "call-0"
+
+
+@pytest.mark.parametrize("content", ["cut", None])
+def test_draft_response_hit_the_output_token_limit_on_the_chat_wire(tmp_path, content):
+    """A `length` finish, with or without text, is the token bound: a certain non-draft reason,
+    not an incomplete response that fails the step as a chain error."""
+    reply = answer({"finish_reason": "length", "message": {"content": content}})
+    assert reply["stop_reason"] == "max_tokens"
+
+    class Api:
+        def send(self, messages, **kwargs):
+            return reply
+    assert draft(Api(), tmp_path, {"run_id": "r", "specification": {"files": []}}, "task",
+                 checks=lambda: "", deadline=float("inf")) == "draft response hit the output token limit"
 
 
 def test_a_chat_model_drafts_through_the_shared_tool_loop(tmp_path, monkeypatch):
@@ -172,7 +206,7 @@ GEMINI_ROUTE = {**ROUTE, "provider": "gemini", "cache_pricing": {
     "cost_per_1m_input": 1.5, "cost_per_1m_output": 9.0, "cost_per_1m_cache_read": 0.15}}
 
 
-def chat_opener(monkeypatch, sent, usage):
+def chat_opener(monkeypatch, sent, usage, reply=None):
     class Response:
         def __enter__(self):
             return self
@@ -182,7 +216,7 @@ def chat_opener(monkeypatch, sent, usage):
 
         def read(self, limit):
             return json.dumps({"id": "r", "usage": usage, "choices": [
-                {"finish_reason": "stop", "message": {"content": "{}"}}]}).encode()
+                reply or {"finish_reason": "stop", "message": {"content": "{}"}}]}).encode()
 
     class Opener:
         @staticmethod
@@ -209,6 +243,7 @@ def test_a_gemini_review_fits_a_32_cent_daily_line(monkeypatch):
 
 
 def test_an_oversized_call_is_refused_unsent_and_unrecorded(monkeypatch):
+    """SpendLineReached: the bound does not fit the headroom, so nothing is sent or recorded."""
     sent, events = [], []
     chat_opener(monkeypatch, sent, {"prompt_tokens": 1, "completion_tokens": 1})
     client = gemini(0.32, events)
@@ -226,6 +261,19 @@ def test_calls_in_one_step_draw_down_one_headroom(monkeypatch):
     with pytest.raises(ValueError, match="exceeds the admitted spend line"):
         client.send(message, run_id="r", step="draft")  # 0.164 spent + 0.177 > 0.32
     assert len(sent) == 1
+
+
+def test_draft_stopped_at_the_admitted_spend_line_is_a_reason_not_a_chain_error(tmp_path, monkeypatch):
+    """A tool loop whose next turn does not fit the step's headroom ends with a certain reason; the
+    call is never sent and the step never fails as an adapter error."""
+    sent, events = [], []
+    chat_opener(monkeypatch, sent, {"prompt_tokens": 60000, "completion_tokens": 8192},
+                reply={"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [
+                    {"id": "r", "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'}}]}})
+    (tmp_path / "a.txt").write_text("x" * 60_000)
+    why = draft(gemini(0.32, events), tmp_path, {"run_id": "r", "specification": {"files": ["a.txt"]}},
+                "task", checks=lambda: "", deadline=float("inf"))
+    assert why == "draft stopped at the admitted spend line" and len(sent) == 1
 
 
 def test_an_unpriced_call_counts_at_its_bound(monkeypatch):

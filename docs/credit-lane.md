@@ -69,6 +69,7 @@ code. Adding a model is a row plus its name in an order, and nothing else:
 | `transport` | `cli` (a configured agent command), `credit` (Messages wire with custodial credit admission), `chat` (OpenAI chat wire through a router-resolved loopback egress route) |
 | `draft` | Complexities the model may draft; empty means review only |
 | `visibility` | `public`, `private` or both: what the model may see, drafting or reviewing |
+| `decline` | Item marks the model never drafts (e.g. `red_line`); it claims only an item whose `marks` the operator's intake wrote and that names none of them, so an unmarked item is not its work |
 | `meter` | `pace` (usage meter with a daily allowance, read from `meter_key`), `credit` (proxy admission), `spend` (dollar line per period from `meter_key`, plus `daily_usd`, this model's own daily line) |
 | `draft_argv`, `review_argv`, `prompt`, `output` | `cli`: the commands, the prompt on `stdin` or as the last `arg`, and an `events` stream or one `result` object |
 | `target`, `provider`, `max_tokens` | `credit` and `chat`: the router name, the provider the route must name, and the output parameter |

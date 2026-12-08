@@ -294,9 +294,10 @@ class Runner:
         seen = {name: self.models[name]["visibility"] for name in self.models}
         for drafter, reviewers in pairs:
             visibilities = tuple(v for v in seen[drafter] if waiver or any(v in seen[r] for r in reviewers))
-            claim = self.ledger.claim(self.lease_seconds, complexities=tuple(self.models[drafter]["draft"]),
-                                      lane=drafter, visibilities=visibilities,
-                                      item=self.item) if visibilities else None
+            row = self.models[drafter]
+            claim = self.ledger.claim(self.lease_seconds, complexities=tuple(row["draft"]), lane=drafter,
+                                      visibilities=visibilities, item=self.item,
+                                      declined=tuple(row["decline"])) if visibilities else None
             if claim is not None:
                 break
         else:

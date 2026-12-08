@@ -1,6 +1,7 @@
 """The operator's model table (each model's family, transport, scope and stop) and its turn-on probe."""
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -18,6 +19,8 @@ TRANSPORTS = ("cli", "credit", "chat")
 METERS = ("pace", "credit", "spend")
 COMPLEXITIES = ("low", "mid", "high")
 VISIBILITIES = ("public", "private")
+#: A mark the operator's intake puts on an item (e.g. `red_line`), which a row's `decline` names.
+MARK = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: Fields each transport needs before it may be listed in an order.
 NEEDS = {"cli": ("review_argv",), "credit": ("target", "provider"),
          "chat": ("target", "provider", "max_tokens")}
@@ -25,6 +28,12 @@ NEEDS = {"cli": ("review_argv",), "credit": ("target", "provider"),
 
 def words(value: object, allowed: tuple[str, ...]) -> bool:
     return isinstance(value, list) and len(value) == len(set(value)) and set(value) <= set(allowed)
+
+
+def marks(value: object) -> bool:
+    """Distinct item marks: a row's `decline` list, or an item's `marks`."""
+    return (isinstance(value, (list, tuple)) and len(value) == len(set(value))
+            and all(isinstance(m, str) and MARK.fullmatch(m) for m in value))
 
 
 def argv(value: object) -> bool:
@@ -41,6 +50,7 @@ def check(name: str, spec: object) -> dict[str, Any]:
         transport not in TRANSPORTS, meter not in METERS,
         not words(spec.get("draft", []), COMPLEXITIES),
         not words(spec.get("visibility"), VISIBILITIES) or not spec.get("visibility"),
+        not marks(spec.get("decline", [])),
         spec.get("prompt", "stdin") not in ("stdin", "arg"),
         spec.get("output", "events") not in ("events", "result"),
         any(spec.get(key) in (None, "", []) for key in NEEDS.get(transport, ())),
@@ -50,7 +60,7 @@ def check(name: str, spec: object) -> dict[str, Any]:
     ]
     if any(problems):
         raise ValueError(f"model {name}: invalid or incomplete row")
-    return {"draft": [], "prompt": "stdin", "output": "events", "meter_key": name, **spec}
+    return {"draft": [], "decline": [], "prompt": "stdin", "output": "events", "meter_key": name, **spec}
 
 
 def table(config: object) -> dict[str, dict[str, Any]]:
