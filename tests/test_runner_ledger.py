@@ -151,6 +151,26 @@ def test_first_failure_requeues_once_and_second_stays(ledger):
     assert ledger.get("example/project", 1)["stage"] == "needs_fix"
 
 
+@pytest.mark.parametrize("setup", [
+    "setup failed before a model call: fetch: adapter command failed: git exited 128: fatal: x",
+    "draft: adapter command failed: python exited 1: CommandFailed: git exited 128",
+    "draft: adapter command failed: python exited 1: OSError",
+])
+def test_a_setup_failed_before_a_model_call_never_spends_the_items_one_retry(ledger, setup):
+    """2026-12-08: a full disk failed Praxis's own Git setup on every claim, and 176 items that had
+    already used their one requeue stayed needs_fix. A setup failure says nothing about the item:
+    it never counts, so the item keeps its retry, and a real failure still counts."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    ledger.advance(ledger.claim(60), "needs_fix", reason="draft: ValueError")
+    assert ledger.requeue(keys, reason="first retry", before=later()) == 1
+    ledger.advance(ledger.claim(60), "needs_fix", reason=setup)
+    assert ledger.requeue(keys, reason="setup retry", before=later()) == 1
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+    ledger.advance(ledger.claim(60), "needs_fix", reason="draft: ValueError")
+    assert ledger.requeue(keys, reason="again", before=later()) == 0
+
+
 def test_uncertain_landing_and_expired_lease_are_never_requeued(ledger):
     for number, why in ((1, "land: ValueError; landing uncertain; reconcile remote before retry"),
                         (2, "lease expired; inspect external effects before retry")):
