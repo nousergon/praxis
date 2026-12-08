@@ -16,7 +16,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `credit_tools.py` | The credit-lane read, edit and test tool loop for drafting |
 | `chat.py` | The router-resolved chat-wire client, spoken to callers in the Messages shape |
 | `budget.py` | Usage and spend pacing from meter records |
-| `process.py` | Child environments, sandboxing, failure summaries, the shared-checkout lock and `Refusal` |
+| `process.py` | Child environments, output masking, failure summaries, the shared-checkout lock and `Refusal` |
 | `telemetry.py` | Content-free call receipts: each call's receipt, the spool and its drain to Postgres |
 | `sweep_day.py` | The configured sweep calendar day |
 

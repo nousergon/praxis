@@ -1,6 +1,7 @@
 """Minimal read/edit/test loop; model output never selects an executable command."""
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
@@ -24,14 +25,21 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}},
                       "required": ["path", "old", "new"], "additionalProperties": False}},
-    {"name": "run_checks", "description": "Run the operator-configured checks in the worktree.",
+    {"name": "run_checks", "description": "Run the repository's landing gate on your current changes, "
+     "exactly as it will run on your commit; it returns what is red.",
      "input_schema": {"type": "object", "properties": {}, "additionalProperties": False}},
 ]
 
 
+#: What run_checks answers when the landing gate passes.
+GREEN = "The landing gate passes on your current changes."
+#: The user turn that answers a finish while the landing gate is red.
+RED = "You finished, but the runner ran the landing gate on your changes and it is red. Fix it:\n"
+
+
 def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], checks: Callable[[], str]) -> str:
     if name == "run_checks" and args == {}:
-        return checks()[:30000]
+        return checks() or GREEN
     shapes = {"read_file": {"path"}, "write_file": {"path", "content"}, "edit_file": {"path", "old", "new"}}
     if set(args) != shapes.get(name):
         raise ValueError("unsupported tool or arguments")
@@ -66,23 +74,37 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
 
 
 def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
-          checks: Callable[[], str]) -> str:
+          checks: Callable[[], str], deadline: float) -> str:
     """Run the tool loop on ``task``, the same prompt every drafter gets (edit surface, landing
-    gate, specification). Returns "" when the model finished, or why the drafting rules turned
-    its output down: a certain non-draft, not a chain error. Endpoint failures still raise. No turn
-    or token line: the only spend ceiling is the family's monthly budget (the credit tranche),
-    which fails closed at the router; the step's command timeout bounds its time."""
+    gate, specification). Returns "" when the model finished with the landing gate green, or why
+    the drafting rules turned its output down: a certain non-draft, not a chain error. Endpoint
+    failures still raise.
+
+    ``checks`` runs the repository's landing gate on the current changes: "" when green, else what
+    is red, its first line naming the red checks. A finish is never taken on the model's word:
+    the runner runs ``checks`` itself, and a red answer goes back to the model as its next turn.
+    No turn or token line: the only spend ceiling is the family's monthly budget (the credit
+    tranche), which fails closed at the router. ``deadline`` (a monotonic time) is the step's own
+    timeout less the runner's closing work; past it, the draft stops with the red checks named."""
     messages: list[dict[str, Any]] = [{"role": "user", "content":
         "Work only through read_file, edit_file, write_file and run_checks. Read repository instructions, "
         "run checks after edits, and finish with a short result.\n" + task}]
+    red = ""
     while True:
+        if time.monotonic() >= deadline:
+            return ("draft step deadline reached with the landing gate red: " + red.splitlines()[0] if red
+                    else "draft step deadline reached before the landing gate ran green")
         result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
         content = result.get("content")
         if not isinstance(content, list) or not 1 <= len(content) <= 100:
             return "invalid tool response"
         calls = [b for b in content if b.get("type") == "tool_use"]
         if result["stop_reason"] == "end_turn" and not calls:
-            return ""
+            red = checks()
+            if not red:
+                return ""
+            messages += [{"role": "assistant", "content": content}, {"role": "user", "content": RED + red}]
+            continue
         if result["stop_reason"] == "max_tokens":
             return "draft response hit the output token limit"
         if result["stop_reason"] != "tool_use" or not calls:
@@ -97,6 +119,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 # Unknown tool/path errors are useful for repair; never echo host diagnostics.
                 output, failed = type(exc).__name__, True
+            if call["name"] == "run_checks" and not failed:
+                red = "" if output == GREEN else output
             outputs.append({"type": "tool_result", "tool_use_id": call["id"],
                             "content": output, "is_error": failed})
         messages.append({"role": "user", "content": outputs})
