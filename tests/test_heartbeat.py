@@ -120,15 +120,16 @@ def test_resolving_the_thread_writes_a_resolved_record_even_inside_the_throttle(
     state = {}
     hb.from_event(state, ev("UserPromptSubmit", prompt=WAKE), T0, harness="h")
     tool = "resolve_thread_tool"
+    rules = {"resolve_tools": [tool]}
     [resolved] = hb.from_event(state, ev("PostToolUse", tool_name=tool, tool_input={"resolved": True}),
-                               T0 + timedelta(seconds=5), harness="h", resolve_tools=(tool,))
+                               T0 + timedelta(seconds=5), harness="h", request_rules=rules)
     assert (resolved["record"], resolved["ref"], resolved["thread_id"]) == (
         "resolved", "cmsg_ROOT1234567", "cmsg_ROOT1234567")
     assert hb.key(resolved).endswith("/resolved-cmsg_ROOT1234567.json")
     reopen = ev("PostToolUse", tool_name=tool, tool_input={"resolved": False})
-    assert hb.from_event(state, reopen, T0 + timedelta(seconds=6), harness="h", resolve_tools=(tool,)) == []
+    assert hb.from_event(state, reopen, T0 + timedelta(seconds=6), harness="h", request_rules=rules) == []
     other = ev("PostToolUse", tool_name="Bash", tool_input={"resolved": True})
-    assert hb.from_event(state, other, T0 + timedelta(seconds=7), harness="h", resolve_tools=(tool,)) == []
+    assert hb.from_event(state, other, T0 + timedelta(seconds=7), harness="h", request_rules=rules) == []
 
 
 def test_an_explicit_done_record_names_its_request_and_every_record_needs_a_ref():
@@ -138,3 +139,83 @@ def test_an_explicit_done_record_names_its_request_and_every_record_needs_a_ref(
         hb.request_record("asked", harness="h", session_id="s", at=T0, ref="r")
     with pytest.raises(ValueError):
         hb.request_record("done", harness="h", session_id="s", at=T0, ref="")
+
+
+# ---- the agent's action decides: a candidate becomes work, or is answered ----------------------
+
+RULES = {"work_tools": ["react", "checklist", "Edit", "Write", "Agent", "SubagentStart"],
+         "work_commands": {"Bash": r"\bgit(?:\s+-[Cc]\s+\S+|\s+-\S+)*\s+push\b"},
+         "promise_fields": {"reply": "text"}, "resolve_tools": ["resolve"]}
+
+
+def turn(state, *events, rules=RULES):
+    out = []
+    for i, (name, kw) in enumerate(events):
+        out += [r for r in hb.from_event(state, ev(name, **kw), T0 + timedelta(seconds=i), harness="h",
+                                         request_rules=rules) if "record" in r]
+    return [(r["record"], r["ref"]) for r in out]
+
+
+def ask(n):
+    return ('<wake><thread ts="cmsg_T"><message trigger="true" from="human" trust="principal" '
+            f'id="cmsg_{n}">ask {n}</message></thread></wake>')
+
+
+def test_a_message_is_only_a_candidate_until_the_agent_acts_on_it():
+    assert turn({}, ("UserPromptSubmit", {"prompt": ask("A")})) == [("request", "cmsg_A")]
+
+
+@pytest.mark.parametrize("action", [
+    ("PostToolUse", {"tool_name": "react"}), ("PostToolUse", {"tool_name": "checklist"}),
+    ("PostToolUse", {"tool_name": "Edit"}), ("PostToolUse", {"tool_name": "Agent"}),
+    ("SubagentStart", {"agent_id": "a1", "agent_type": "x"}),
+    ("PostToolUse", {"tool_name": "Bash", "tool_input": {"command": "git -C r push origin HEAD:stage"}}),
+])
+def test_a_work_action_promotes_the_newest_open_candidate(action):
+    state = {}
+    got = turn(state, ("UserPromptSubmit", {"prompt": ask("A") + ask("B")}), action, ("Stop", {}))
+    assert got == [("request", "cmsg_A"), ("request", "cmsg_B"), ("promoted", "cmsg_B"),
+                   ("answered", "cmsg_A")]
+
+
+def test_a_read_only_command_or_a_later_action_promotes_nothing():
+    state = {}
+    got = turn(state, ("UserPromptSubmit", {"prompt": ask("A")}),
+               ("PostToolUse", {"tool_name": "Bash", "tool_input": {"command": "git log --oneline"}}),
+               ("PostToolUse", {"tool_name": "Bash", "tool_input": {"command": "git commit -m 'push'"}}),
+               ("PostToolUse", {"tool_name": "reply", "tool_input": {"text": "Here is the answer."}}),
+               ("Stop", {}), ("PostToolUse", {"tool_name": "Edit"}))
+    assert got == [("request", "cmsg_A"), ("answered", "cmsg_A")]
+
+
+def test_a_reply_that_promises_work_is_never_closed_as_answered():
+    for text in ("I'll build it now.", "I will report back by 17:00Z.", "I\u2019m checking the box.",
+                 "I'm starting on the fix.", "Next I wire the page.", "Will report when green."):
+        got = turn({}, ("UserPromptSubmit", {"prompt": ask("A")}),
+                   ("PostToolUse", {"tool_name": "reply", "tool_input": {"text": text}}), ("Stop", {}))
+        assert got == [("request", "cmsg_A"), ("promoted", "cmsg_A")], text
+    laptop = turn({}, ("UserPromptSubmit", {"prompt": "fix the page"}),
+                  ("Stop", {"last_assistant_message": "I'll fix it next."}))
+    assert [k for k, _ in laptop] == ["request", "promoted"]
+
+
+def test_the_promise_pattern_is_fixed_and_says_no_to_plain_answers():
+    for text in ("Done: the page is live.", "It was merged at 15:33Z.", "No, that is not needed.",
+                 "Illustrated below.", "The willow test passed."):
+        assert not hb.promises(text), text
+
+
+def test_a_laptop_session_promotes_on_tool_work_too():
+    got = turn({}, ("UserPromptSubmit", {"prompt": "fix the page"}), ("PostToolUse", {"tool_name": "Write"}),
+               ("Stop", {}))
+    assert [k for k, _ in got] == ["request", "promoted"]
+
+
+def test_the_writer_loads_by_path_outside_sys_modules_as_a_hook_loads_it():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("hook_loaded_writer", hb.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    rules = {"work_tools": ["Edit"]}
+    out = module.from_event({}, ev("UserPromptSubmit", prompt="fix it"), T0, harness="h", request_rules=rules)
+    assert [r.get("record") for r in out] == ["request", None]

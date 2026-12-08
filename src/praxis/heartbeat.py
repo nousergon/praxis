@@ -16,13 +16,25 @@ the agent. This file is stdlib only and runs under Python 3.9 so that a harness 
 by path without installing the package. It never raises out of ``send``; a write that keeps
 failing shows to the reader as the agent's row going stale.
 
-Requests. The same hook events also record the work a person asks for, so that a request is
-tracked from the moment an agent receives it, whether or not the agent reports it anywhere. On
-``UserPromptSubmit`` each ask the prompt carries (``asks_in``: a trusted human message a harness
-delivers inside ``<message from="human" trust="principal" trigger="true">``, or a plain typed
-prompt) becomes one ``request`` record; a call to one of the configured ``resolve_tools`` that
-resolves the session's thread becomes one ``resolved`` record; ``done_record`` is an explicit
-close. Request records go through the same ``send`` under their own prefix::
+Requests. The same hook events record what a person asks for and whether the agent took it on
+as work, so a request is tracked from the moment the agent acts on it, whether or not the agent
+reports it anywhere. Not every message is work: the agent's own action is the judgment point, and
+the hook records that action deterministically (``RequestRules``, from the operator's config):
+
+- ``request``: on ``UserPromptSubmit`` each ask the prompt carries (``asks_in``: a trusted human
+  message a harness delivers inside ``<message from="human" trust="principal" trigger="true">``,
+  or a plain typed prompt) is a candidate.
+- ``promoted``: a work action in the same session after it (a tool in ``work_tools``, a hook event
+  named there such as ``SubagentStart``, or a command matching ``work_commands``) makes the newest
+  open candidate a work item.
+- ``answered``: a turn that ends (``Stop``) with no work action closes its open candidates as
+  answered, unless the turn's reply commits to future work (``promises``, a fixed pattern; the
+  reply is read from the ``promise_fields`` of a tool, or the Stop event's
+  ``last_assistant_message``), which promotes the newest instead.
+- ``resolved``: a tool in ``resolve_tools`` resolved the session's thread.
+- ``done``: an explicit close (``done_record``).
+
+Request records go through the same ``send`` under their own prefix::
 
     <destination>requests/<UTC date>/<harness>/<session_id>/<kind>-<ref>.json
 
@@ -37,7 +49,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -56,12 +68,19 @@ _REF = re.compile(r"\b([a-z][a-z0-9-]*[a-z0-9])(?:-(I|PR)|#)(\d+)\b")
 #: Long opaque runs (tokens, keys, hashes) never leave the machine.
 _OPAQUE = re.compile(r"[A-Za-z0-9_\-+/=]{32,}")
 #: Request records: their kinds, their prefix under the destination, and the quote's length.
-REQUEST_KINDS = ("request", "resolved", "done")
+REQUEST_KINDS = ("request", "promoted", "answered", "resolved", "done")
 REQUEST_PREFIX = "requests/"
 QUOTE_MAX = 200
 _MESSAGE = re.compile(r"<message\b([^>]*)>(.*?)</message>", re.S)
 _ATTR = re.compile(r'([A-Za-z][\w-]*)="([^"]*)"')
 _THREAD = re.compile(r'<thread\b[^>]*\bts="([^"]+)"')
+#: A reply that commits to future work. Fixed and tested: a reply matching it is never "answered".
+PROMISE = re.compile(
+    r"\b(?:I(?:'|\u2019)ll|I\s+will|I\s+shall|I(?:'|\u2019)m\s+(?:now\s+|going\s+to\s+)?"
+    r"(?:build|start|check|fix|writ|work|look|run|draft|open|investigat|prepar)\w*|"
+    r"I\s+am\s+(?:now\s+|going\s+to\s+)?(?:build|start|check|fix|writ|work|look|run|draft|open|investigat|prepar)\w*|"
+    r"next,?\s+I\b|will\s+report|(?:let|lemme)\s+me\s+(?:build|start|check|fix|look|dig))",
+    re.IGNORECASE)
 #: Blocks that carry other parties' words: a relayed note, and the harness's session context.
 _NOT_ASKS = (re.compile(r"<relay\b.*?</relay>", re.S),
              re.compile(r"<session-context\b.*?</session-context\b[^>]*>", re.S))
@@ -145,6 +164,39 @@ def asks_in(prompt: object) -> list[dict[str, str]]:
     return out
 
 
+def promises(text: object) -> bool:
+    """Pure. Whether a reply commits to future work (``PROMISE``)."""
+    return bool(PROMISE.search(str(text or "")))
+
+
+class RequestRules:
+    """Which actions decide a request, from the operator's config (``rules``): tools (or hook event
+    names) that are work, tool commands that are work (tool -> pattern on ``tool_input.command``),
+    the tool input fields that hold the agent's reply (tool -> field), and the tools that resolve
+    the session's thread (``tool_input.resolved`` true). A plain class: a hook loads this file by
+    path, outside ``sys.modules``, where a dataclass cannot be built."""
+
+    def __init__(self, rules: Mapping[str, Any] | None = None) -> None:
+        rules = rules or {}
+        commands = dict(rules.get("work_commands") or {})
+        fields = dict(rules.get("promise_fields") or {})
+        self.work_tools = frozenset(str(t) for t in rules.get("work_tools") or ())
+        self.work_commands = tuple((str(t), re.compile(str(p))) for t, p in commands.items())
+        self.promise_fields = tuple((str(t), str(f)) for t, f in fields.items())
+        self.resolve_tools = frozenset(str(t) for t in rules.get("resolve_tools") or ())
+
+    def is_work(self, name: str, tool: str, tool_input: Mapping[str, Any]) -> bool:
+        if name in self.work_tools:
+            return True
+        if name != "PostToolUse":
+            return False
+        command = str(tool_input.get("command") or "")
+        return tool in self.work_tools or any(t == tool and p.search(command) for t, p in self.work_commands)
+
+    def reply(self, tool: str, tool_input: Mapping[str, Any]) -> str:
+        return " ".join(str(tool_input.get(f) or "") for t, f in self.promise_fields if t == tool)
+
+
 def request_ref(session_id: str, ask: Mapping[str, str]) -> str:
     """Pure. A request's id: its message id, or for an ask with none a digest of its session and text."""
     digest = hashlib.sha256(f"{session_id}\n{ask.get('text', '')}".encode()).hexdigest()[:16]
@@ -171,11 +223,10 @@ def done_record(*, harness: str, session_id: str, ref: str, at: datetime, note: 
 def from_event(state: dict[str, Any], event: Mapping[str, Any], now: datetime, *, harness: str,
                model: str = "", host: str = "", url: str = "",
                aliases: Mapping[str, str] | None = None,
-               resolve_tools: Collection[str] = ()) -> list[dict[str, Any]]:
+               request_rules: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Pure but for ``state`` (one session's, which it updates). The records one hook event
-    writes: a ``request`` record per ask a session's prompt carries, a ``resolved`` record when a
-    tool in ``resolve_tools`` resolved the session's thread (never throttled), and the heartbeat,
-    which is none when a tool event is inside the throttle window."""
+    writes: its request records (``request_events``, never throttled) and the heartbeat, which is
+    none when a tool event is inside the throttle window."""
     name, sid = str(event.get("hook_event_name") or ""), str(event.get("session_id") or "")
     if not sid or not name:
         return []
@@ -196,25 +247,18 @@ def from_event(state: dict[str, Any], event: Mapping[str, Any], now: datetime, *
         name, "working")
     me: dict[str, Any] = agents[agent] if agent else state.setdefault("main", {"started": stamp, "doing": ""})
     repo = Path(str(event.get("cwd") or "")).name
-    asked: list[dict[str, Any]] = []
+    raw_input = event.get("tool_input")
+    tin: dict[str, Any] = raw_input if isinstance(raw_input, dict) else {}
     if name == "UserPromptSubmit" and not agent:
         prompt = event.get("prompt") or ""
         asks = asks_in(prompt)
         me["doing"] = clip(asks[0]["text"] if asks else prompt) or me.get("doing", "")
         state["ref"] = issue_ref(prompt, aliases) or state.get("ref", "")
-        for ask in asks:
-            state["thread"] = ask["thread_id"] or state.get("thread", "")
-            asked.append(request_record("request", harness=harness, session_id=sid, at=now,
-                                        ref=request_ref(sid, ask), thread_id=ask["thread_id"],
-                                        author=ask["author"], sent_at=ask["sent_at"], quote=ask["text"],
-                                        host=host, repo=repo, url=url))
-    raw_input = event.get("tool_input")
-    tin: dict[str, Any] = raw_input if isinstance(raw_input, dict) else {}
-    if (name == "PostToolUse" and str(event.get("tool_name") or "") in resolve_tools
-            and tin.get("resolved") is True):
-        thread = str(state.get("thread") or "")
-        asked.append(request_record("resolved", harness=harness, session_id=sid, at=now,
-                                    ref=thread or "session", thread_id=thread, host=host, repo=repo, url=url))
+
+    def make(kind: str, ref: str, **kw: str) -> dict[str, Any]:
+        return request_record(kind, harness=harness, session_id=sid, at=now, ref=ref, host=host, repo=repo,
+                              url=url, **kw)
+    asked = request_events(state, event, RequestRules(request_rules), make, tin)
     if name == "PreToolUse" and str(event.get("tool_name") or "") in SPAWN_TOOLS:
         pending.append({"type": str(tin.get("subagent_type") or ""),
                         "description": str(tin.get("description") or "")})
@@ -229,6 +273,39 @@ def from_event(state: dict[str, Any], event: Mapping[str, Any], now: datetime, *
                            started_at=me.get("started", stamp), agent_id=agent,
                            agent_type=str(me.get("type") or ""), model=model, host=host, repo=repo,
                            doing=doing, step=me.get("step", ""), ref=state.get("ref", ""), url=url)]
+
+
+def request_events(state: dict[str, Any], event: Mapping[str, Any], rules: RequestRules,
+                   make: Callable[..., dict[str, Any]],
+                   tool_input: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Pure but for ``state``. The request records one hook event makes (``make(kind, ref, **fields)``
+    builds one). ``state["candidates"]`` holds this turn's undecided asks, oldest first."""
+    name, agent = str(event.get("hook_event_name") or ""), str(event.get("agent_id") or "")
+    tool = str(event.get("tool_name") or "")
+    sid = str(event.get("session_id") or "")
+    open_asks: list[str] = state.setdefault("candidates", [])
+    out: list[dict[str, Any]] = []
+    if name == "UserPromptSubmit" and not agent:
+        for ask in asks_in(event.get("prompt") or ""):
+            state["thread"] = ask["thread_id"] or state.get("thread", "")
+            ref = request_ref(sid, ask)
+            out.append(make("request", ref, thread_id=ask["thread_id"], author=ask["author"],
+                            sent_at=ask["sent_at"], quote=ask["text"]))
+            open_asks.append(ref)
+    thread = str(state.get("thread") or "")
+    if open_asks and rules.is_work(name, tool, tool_input):
+        out.append(make("promoted", open_asks.pop(), thread_id=thread, quote=f"work: {tool or name}"))
+    if name == "PostToolUse" and promises(rules.reply(tool, tool_input)):
+        state["promised"] = True
+    if name == "PostToolUse" and tool in rules.resolve_tools and tool_input.get("resolved") is True:
+        out.append(make("resolved", thread or "session", thread_id=thread))
+    if name == "Stop" and not agent:
+        if open_asks and (state.get("promised") or promises(event.get("last_assistant_message"))):
+            out.append(make("promoted", open_asks.pop(), thread_id=thread, quote="the reply commits to work"))
+        out.extend(make("answered", ref, thread_id=thread) for ref in open_asks)
+        open_asks.clear()
+        state["promised"] = False
+    return out
 
 
 # ---- the writer ----------------------------------------------------------------------------------
