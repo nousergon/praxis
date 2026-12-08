@@ -19,7 +19,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `process.py` | Child environments, output masking, failure summaries, the shared-checkout lock and `Refusal` |
 | `telemetry.py` | Content-free call receipts: each call's receipt, the spool and its drain to Postgres |
 | `sweep_day.py` | The configured sweep calendar day |
-| `heartbeat.py` | The agent heartbeat: the one record every working agent writes, whatever its model or harness, and its writer to a configured destination |
+| `heartbeat.py` | The agent heartbeat: the one record every working agent writes, whatever its model or harness, the request records its hook events capture (an ask received, a thread resolved, an explicit close), and their one writer to a configured destination |
 
 ## How it runs
 
