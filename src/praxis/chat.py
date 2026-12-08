@@ -80,6 +80,11 @@ def answer(choice: dict[str, Any]) -> dict[str, Any]:
     return {"stop_reason": stop, "content": content}
 
 
+class SpendLineReached(ValueError):
+    """A request whose bound does not fit the step's admitted headroom: refused unsent. In a draft it
+    is the tool loop's certain non-draft reason; nothing about the item says it can never fit."""
+
+
 class ChatClient:
     def __init__(self, route: dict[str, Any], *, provider: str, source: str, family: str,
                  max_tokens: int, timeout: int, emit: Callable[[dict[str, Any]], None],
@@ -132,7 +137,7 @@ class ChatClient:
         # fit the admitted headroom. Refused unsent and unrecorded, like an oversized request.
         bound = self.bound_usd(len(data))
         if type(self.left_usd) not in (int, float) or self.committed_usd + bound > self.left_usd:
-            raise ValueError("chat request exceeds the admitted spend line")
+            raise SpendLineReached("chat request exceeds the admitted spend line")
         with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
                      model=self.route["model"]) as event:  # Durable record before the physical request.
             try:

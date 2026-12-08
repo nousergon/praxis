@@ -206,7 +206,7 @@ GEMINI_ROUTE = {**ROUTE, "provider": "gemini", "cache_pricing": {
     "cost_per_1m_input": 1.5, "cost_per_1m_output": 9.0, "cost_per_1m_cache_read": 0.15}}
 
 
-def chat_opener(monkeypatch, sent, usage):
+def chat_opener(monkeypatch, sent, usage, reply=None):
     class Response:
         def __enter__(self):
             return self
@@ -216,7 +216,7 @@ def chat_opener(monkeypatch, sent, usage):
 
         def read(self, limit):
             return json.dumps({"id": "r", "usage": usage, "choices": [
-                {"finish_reason": "stop", "message": {"content": "{}"}}]}).encode()
+                reply or {"finish_reason": "stop", "message": {"content": "{}"}}]}).encode()
 
     class Opener:
         @staticmethod
@@ -243,6 +243,7 @@ def test_a_gemini_review_fits_a_32_cent_daily_line(monkeypatch):
 
 
 def test_an_oversized_call_is_refused_unsent_and_unrecorded(monkeypatch):
+    """SpendLineReached: the bound does not fit the headroom, so nothing is sent or recorded."""
     sent, events = [], []
     chat_opener(monkeypatch, sent, {"prompt_tokens": 1, "completion_tokens": 1})
     client = gemini(0.32, events)
@@ -260,6 +261,19 @@ def test_calls_in_one_step_draw_down_one_headroom(monkeypatch):
     with pytest.raises(ValueError, match="exceeds the admitted spend line"):
         client.send(message, run_id="r", step="draft")  # 0.164 spent + 0.177 > 0.32
     assert len(sent) == 1
+
+
+def test_draft_stopped_at_the_admitted_spend_line_is_a_reason_not_a_chain_error(tmp_path, monkeypatch):
+    """A tool loop whose next turn does not fit the step's headroom ends with a certain reason; the
+    call is never sent and the step never fails as an adapter error."""
+    sent, events = [], []
+    chat_opener(monkeypatch, sent, {"prompt_tokens": 60000, "completion_tokens": 8192},
+                reply={"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [
+                    {"id": "r", "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'}}]}})
+    (tmp_path / "a.txt").write_text("x" * 60_000)
+    why = draft(gemini(0.32, events), tmp_path, {"run_id": "r", "specification": {"files": ["a.txt"]}},
+                "task", checks=lambda: "", deadline=float("inf"))
+    assert why == "draft stopped at the admitted spend line" and len(sent) == 1
 
 
 def test_an_unpriced_call_counts_at_its_bound(monkeypatch):

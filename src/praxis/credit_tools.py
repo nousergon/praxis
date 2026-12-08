@@ -6,6 +6,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
+from praxis.chat import SpendLineReached
+
 
 class Messages(Protocol):
     def send(self, messages: list[dict[str, Any]], *, run_id: str, step: str,
@@ -94,7 +96,12 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         if time.monotonic() >= deadline:
             return ("draft step deadline reached with the landing gate red: " + red.splitlines()[0] if red
                     else "draft step deadline reached before the landing gate ran green")
-        result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
+        try:
+            result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
+        except SpendLineReached:
+            # The next turn's bound does not fit the day's admitted headroom: a certain non-draft,
+            # never a chain error, so the item keeps its one requeue for another day.
+            return "draft stopped at the admitted spend line"
         if result["stop_reason"] == "max_tokens":
             return "draft response hit the output token limit"
         content = result.get("content")
