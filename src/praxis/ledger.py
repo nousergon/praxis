@@ -295,6 +295,22 @@ class Ledger:
         if not rows:
             raise LostLease("claim lost, expired, or transition/head mismatch")
 
+    def unclaim(self, claim: Claim, *, reason: str) -> None:
+        """Return a claim that drafted nothing back to ready: the budget closed before any call was
+        sent. Not a failure, so it never counts toward the requeue-once rule."""
+        if not reason.strip():
+            raise ValueError("unclaim requires a reason")
+        rows = self._execute("""
+            UPDATE praxis.issue_ledger SET stage='ready',reason=%s,holder='',claim_token='',
+              lease_until=NULL,updated_at=now(),since=now(),
+              history=history || jsonb_build_array(jsonb_build_object(
+                'stage','ready','at',now(),'reason',%s,'run',claim_token))
+            WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
+              AND lease_until>now() AND stage='claimed'
+            RETURNING issue""", (reason, reason, claim.repo, claim.issue, ENGINE, claim.token, ENGINE))
+        if not rows:
+            raise LostLease("claim lost, expired, or already past drafting")
+
     def recover(self) -> int:
         """Expired runs require reconciliation, never blind retries of external effects."""
         reason = "lease expired; inspect external effects before retry"

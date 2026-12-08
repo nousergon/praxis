@@ -411,3 +411,29 @@ def test_a_draft_without_pushed_false_is_still_a_chain_error(ledger):  # noqa: F
 
     assert Runner(ledger, Odd(), lease_seconds=60, models=MODELS).once() == "needs_fix"
     assert ledger.get("example/project", 1)["chain_error"] is True
+
+
+def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idles(ledger):  # noqa: F811
+    """2026-12-08 01:56-01:58Z: with $2.19 left against a $2 reserve, the budget step said the
+    credit was open, and 25 items each ended as a chain error at their first call. A call the
+    credit route refused before sending anything is a budget stop: the item stays ready."""
+    ledger.admit(issue())
+
+    class Closed(CreditAdapters):
+        def invoke(self, step, payload):
+            if step == "draft":
+                self.effects.append(step)
+                return {"drafted": False, "pushed": False, "unclaim": True, "family": "anthropic",
+                        "reason": "credit closed before a call was sent: HTTP 502: credit proxy "
+                                  "refused admission; no upstream request sent"}
+            return super().invoke(step, payload)
+
+    adapters = Closed()
+    assert credit_runner(ledger, adapters).once() == "budget_stop"
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "ready" and row["chain_error"] is False
+    assert row["holder"] == "" and row["lease_until"] is None and row["claim_token"] == ""
+    assert row["reason"].startswith("credit closed before a call was sent")
+    assert "review" not in adapters.effects
+    # Returned untouched: the next run claims it again, and a later failure is still its first.
+    assert credit_runner(ledger, CreditAdapters()).once() == "landed"
