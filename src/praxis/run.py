@@ -134,7 +134,7 @@ class Runner:
         self.meters: dict[str, tuple[dict[str, Any], datetime]] = {}
         self.draft_family = models[self.lane]["family"]
         self.review_family = ""
-        #: The heartbeat destination from config (praxis.heartbeat); None writes none.
+        #: The heartbeat destination from config (nousergon_lib.agent_heartbeat); None writes none.
         self.heartbeat, self.claimed_at = heartbeat, ""
         #: The last claim's terminal reason, printed with its outcome for the host's alarm.
         self.reason = ""
@@ -149,8 +149,8 @@ class Runner:
     def beat(self, claim: Claim, step: str, status: str) -> None:
         if not self.heartbeat:
             return
-        from praxis import heartbeat
-        from praxis.telemetry import log
+        from nousergon_lib import agent_heartbeat as heartbeat
+        from nousergon_lib.agent_heartbeat import log
         now = datetime.now(UTC)
         self.claimed_at = self.claimed_at or heartbeat.iso(now)
         ref = f"{claim.repo}#{claim.issue}"
@@ -214,7 +214,9 @@ class Runner:
         return verdict.get("held_usd", 0.0)
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
-        from praxis.telemetry import drain, log
+        from nousergon_lib.agent_heartbeat import log
+
+        from praxis.telemetry import drain
         # A claim's draft or review spends only what it held for its own model; nothing else.
         claimed, model = step in ("draft", "review"), payload.get("reviewer", self.lane)
         held, left = claimed and model in self.meters, {} if claimed else dict(self.spend_left)
