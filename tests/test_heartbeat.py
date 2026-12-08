@@ -90,6 +90,7 @@ def test_a_request_with_no_thread_update_is_never_dropped_the_prompt_alone_recor
         "request", "cmsg_ASK1234567", "cmsg_ROOT1234567", "Ann", "2026-12-08T15:11:00Z")
     assert req["quote"].startswith("Track every request & never drop one.") and "[redacted]" in req["quote"]
     assert beat["status"] == "working" and "record" not in beat
+    assert beat["doing"].startswith("Track every request")  # the ask, not the envelope
 
 
 def test_a_plain_typed_prompt_is_one_request_keyed_by_session_and_text():

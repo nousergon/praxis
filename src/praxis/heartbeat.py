@@ -199,9 +199,10 @@ def from_event(state: dict[str, Any], event: Mapping[str, Any], now: datetime, *
     asked: list[dict[str, Any]] = []
     if name == "UserPromptSubmit" and not agent:
         prompt = event.get("prompt") or ""
-        me["doing"] = clip(prompt) or me.get("doing", "")
+        asks = asks_in(prompt)
+        me["doing"] = clip(asks[0]["text"] if asks else prompt) or me.get("doing", "")
         state["ref"] = issue_ref(prompt, aliases) or state.get("ref", "")
-        for ask in asks_in(prompt):
+        for ask in asks:
             state["thread"] = ask["thread_id"] or state.get("thread", "")
             asked.append(request_record("request", harness=harness, session_id=sid, at=now,
                                         ref=request_ref(sid, ask), thread_id=ask["thread_id"],
