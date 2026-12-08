@@ -12,6 +12,7 @@ from uuid import uuid4
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
+from praxis.models import marks
 from praxis.sweep_day import SweepCalendar
 
 ENGINE = "praxis-run"
@@ -70,6 +71,8 @@ class Issue:
     priority: int = 99
     target_repo: str = ""
     defaults: tuple[str, ...] = ()  # the intake defaults the operator applied, recorded for measurement
+    #: The operator's classes for this item (e.g. `red_line`); a model row's `decline` never claims them.
+    marks: tuple[str, ...] = ()
 
     def validate(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", self.repo):
@@ -95,6 +98,8 @@ class Issue:
             raise ValueError("priority must be an integer")
         if not isinstance(self.defaults, (list, tuple)) or not all(isinstance(d, str) for d in self.defaults):
             raise ValueError("defaults must be a list of strings")
+        if not marks(self.marks):
+            raise ValueError("marks must be distinct lowercase names")
 
 
 @dataclass(frozen=True)
@@ -159,10 +164,13 @@ class Ledger:
              claim.repo, claim.issue, step, terminal, step if terminal else None, reason, source,
              reviewer, family))
 
-    def admit(self, issue: Issue, *, adopt_ready: bool = False) -> bool:
-        """Insert new work or explicitly adopt an unleased legacy ready issue."""
+    def admit(self, issue: Issue, *, adopt_ready: bool = False) -> str:
+        """Insert new work, explicitly adopt an unleased legacy ready issue, or refresh the
+        specification of this engine's own unleased ready row when intake reads it differently (its
+        Files, Checks or marks changed). Returns "admitted", "adopted", "refreshed", or "" when
+        nothing was written."""
         issue.validate()
-        return bool(self._execute("""
+        rows = self._execute("""
             INSERT INTO praxis.issue_ledger
               (repo,issue,stage,lane,owner,reason,since,updated_at,engine,specification,priority,history)
             VALUES (%s,%s,'ready',%s,%s,'admitted',now(),now(),%s,%s,%s,
@@ -171,13 +179,21 @@ class Ledger:
               engine=EXCLUDED.engine, owner=EXCLUDED.owner, lane=EXCLUDED.lane,
               specification=EXCLUDED.specification, priority=EXCLUDED.priority, updated_at=now(),
               history=praxis.issue_ledger.history || jsonb_build_array(jsonb_build_object(
-                'stage','ready','at',now(),'reason','adopted legacy ready issue'))
-            WHERE %s AND praxis.issue_ledger.engine='' AND praxis.issue_ledger.stage='ready'
-              AND praxis.issue_ledger.owner='sweep' AND praxis.issue_ledger.holder=''
-              AND praxis.issue_ledger.lease_until IS NULL
-            RETURNING issue
+                'stage','ready','at',now(),'reason',CASE WHEN praxis.issue_ledger.engine=''
+                  THEN 'adopted legacy ready issue' ELSE 'specification refreshed' END))
+            WHERE praxis.issue_ledger.stage='ready' AND praxis.issue_ledger.holder=''
+              AND praxis.issue_ledger.lease_until IS NULL AND (
+                %s AND praxis.issue_ledger.engine='' AND praxis.issue_ledger.owner='sweep'
+                OR praxis.issue_ledger.engine=%s
+                   AND praxis.issue_ledger.specification IS DISTINCT FROM EXCLUDED.specification)
+            RETURNING (xmax=0) AS inserted, history->-1->>'reason' AS reason
             """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, Json(asdict(issue)),
-                  issue.priority, adopt_ready)))
+                  issue.priority, adopt_ready, ENGINE))
+        if not rows:
+            return ""
+        if rows[0]["inserted"]:
+            return "admitted"
+        return "refreshed" if rows[0]["reason"] == "specification refreshed" else "adopted"
 
     def adopt_frozen(self, issue: Issue, *, note: str) -> str | None:
         """Adopt an old-engine row frozen at any non-terminal stage into ``ready``.
@@ -223,13 +239,19 @@ class Ledger:
 
     def claim(self, lease_seconds: int, *,
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
-              visibilities: tuple[str, ...] = ("public", "private"), item: str | None = None) -> Claim | None:
+              visibilities: tuple[str, ...] = ("public", "private"), item: str | None = None,
+              declined: tuple[str, ...] = ()) -> Claim | None:
+        """Lease the first ready item this lane may draft. A lane that declines marks claims only an
+        item whose specification lists its marks and names none of them: an item admitted before
+        marking says nothing about itself, so it waits for intake to refresh it (fail closed)."""
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
             raise ValueError("invalid lease duration")
         if not complexities or not set(complexities) <= {"low", "mid", "high"}:
             raise ValueError("invalid complexity filter")
         if not visibilities or not set(visibilities) <= {"public", "private"}:
             raise ValueError("invalid visibility filter")
+        if not marks(declined):
+            raise ValueError("invalid declined marks")
         if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", lane):
             raise ValueError("invalid lane name")
         token = str(uuid4())
@@ -241,6 +263,8 @@ class Ledger:
               WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
                 AND specification->>'complexity'=ANY(%s) AND specification->>'visibility'=ANY(%s)
                 AND (%s::text IS NULL OR repo||'#'||issue=%s)
+                AND (cardinality(%s::text[])=0 OR jsonb_typeof(specification->'marks')='array'
+                     AND NOT (specification->'marks') ?| %s::text[])
               ORDER BY priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING repo,issue,specification), recorded AS (
               INSERT INTO praxis.runs
@@ -249,7 +273,7 @@ class Ledger:
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
             (ENGINE, token, lease_seconds, ENGINE, list(complexities), list(visibilities), item, item,
-             token, lane, "praxis-" + lane))
+             list(declined), list(declined), token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"]) if rows else None
 
     def assert_owned(self, claim: Claim) -> None:

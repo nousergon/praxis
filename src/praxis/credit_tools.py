@@ -95,6 +95,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
             return ("draft step deadline reached with the landing gate red: " + red.splitlines()[0] if red
                     else "draft step deadline reached before the landing gate ran green")
         result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
+        if result["stop_reason"] == "max_tokens":
+            return "draft response hit the output token limit"
         content = result.get("content")
         if not isinstance(content, list) or not 1 <= len(content) <= 100:
             return "invalid tool response"
@@ -105,8 +107,6 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
                 return ""
             messages += [{"role": "assistant", "content": content}, {"role": "user", "content": RED + red}]
             continue
-        if result["stop_reason"] == "max_tokens":
-            return "draft response hit the output token limit"
         if result["stop_reason"] != "tool_use" or not calls:
             return "incomplete tool turn"
         # The router repeats the turn in the proxy's funded vocabulary, or refuses it by name.

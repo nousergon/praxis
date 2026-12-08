@@ -182,6 +182,15 @@ def test_unfunded_runner_claims_nothing(ledger):  # noqa: F811
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
+def test_the_runner_claims_with_the_drafters_declined_marks(ledger):  # noqa: F811
+    """A drafter row's `decline` reaches the claim: an item marked red_line is not its work."""
+    ledger.admit(issue(marks=("red_line",)))
+    models = {**MODELS, "codex": {**MODELS["codex"], "decline": ["red_line"]}}
+    assert Runner(ledger, Adapters(), lease_seconds=60, models=models, drafters=["codex"]).once() == "idle"
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+    assert Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, drafters=["codex"]).once() == "landed"
+
+
 def test_wrong_family_is_rejected(ledger):  # noqa: F811
     ledger.admit(issue())
 

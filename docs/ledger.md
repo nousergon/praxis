@@ -13,9 +13,11 @@ Only rows with `engine = 'praxis-run'` can be claimed by this implementation.
 Stages are ready, claimed, drafted, reviewed, needs_fix and landed.
 Admission validates nonempty Files, Checks and Acceptance plus known visibility and complexity.
 The operator must establish that the issue is open, dependency-free and authorized before admission.
-Default admission never overwrites existing rows. An explicit `adopt_ready=True` call may adopt
-a legacy row only while its engine is empty, owner is sweep, stage is ready and it has no holder
-or lease. Adoption appends a history record; active and terminal rows remain untouched.
+Admission returns what it wrote: `admitted`, `adopted`, `refreshed`, or nothing. It overwrites
+only an unleased ready row: an explicit `adopt_ready=True` call may adopt a legacy row only while
+its engine is empty and owner is sweep, and this engine's own ready row takes intake's new reading
+of the issue (its Files, Checks or `marks`) when that differs. Each appends a history record;
+active and terminal rows remain untouched.
 Short tracker keys require an explicit target_repo. Stop legacy producers before adoption.
 
 Claims use one atomic UPDATE with FOR UPDATE SKIP LOCKED. A random claim token fences every transition.

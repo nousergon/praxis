@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import psycopg2
+import psycopg2.extras
 import pytest
 
 from praxis.ledger import Issue, Ledger, LostLease
@@ -77,7 +78,7 @@ def test_expired_claim_ends_needs_fix_and_cannot_land(ledger):
 def test_admit_never_overwrites_an_existing_claim(ledger):
     ledger.admit(issue())
     claim = ledger.claim(60)
-    assert ledger.admit(issue()) is False
+    assert ledger.admit(issue()) == ""
     assert ledger.get(claim.repo, claim.issue)["claim_token"] == claim.token
 
 
@@ -108,11 +109,11 @@ def test_explicit_adoption_only_takes_free_legacy_ready_row(ledger):
                 VALUES ('tracker',77,'ready','','sweep','prepared',now(),now())""")
     row = Issue("tracker", 77, ["src/example.py"], ["pytest"], ["Works"], "private", "mid",
                 target_repo="example/code")
-    assert ledger.admit(row) is False
-    assert ledger.admit(row, adopt_ready=True) is True
+    assert ledger.admit(row) == ""
+    assert ledger.admit(row, adopt_ready=True) == "adopted"
     assert ledger.get("tracker", 77)["history"][-1]["reason"] == "adopted legacy ready issue"
     assert ledger.claim(60).repo == "tracker"
-    assert ledger.admit(row, adopt_ready=True) is False
+    assert ledger.admit(row, adopt_ready=True) == ""
 
 
 def test_complexity_filter_preserves_high_issue_for_other_lane(ledger):
@@ -190,7 +191,7 @@ def test_a_pull_request_waiting_on_merge_is_never_requeued_or_readmitted(ledger)
            f"{WAITING_ON_MERGE} by Brian; https://github.com/example/project/pull/3")
     ledger.advance(ledger.claim(60), "needs_fix", reason=why)
     assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
-    assert ledger.admit(issue(), adopt_ready=True) is False
+    assert ledger.admit(issue(), adopt_ready=True) == ""
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix" and row["reason"] == why
 
@@ -253,3 +254,39 @@ def test_each_history_entry_names_its_run_so_check_evidence_joins_the_run_row(le
     ledger.advance(claim, "needs_fix", reason="checks did not pass", evidence={"measures": {"lint": 1}})
     entry = ledger.get("example/project", 1)["history"][-1]
     assert entry["run"] == claim.token and entry["evidence"]["measures"] == {"lint": 1}
+
+
+def test_a_lane_that_declines_a_mark_never_claims_a_marked_or_unmarked_item(ledger):
+    """A row's `decline` (e.g. red_line) is enforced at the claim: a marked item is left for other
+    lanes, and an item admitted before marking says nothing about itself, so it is not claimed."""
+    ledger._execute("INSERT INTO praxis.issue_ledger (repo,issue,stage,engine,specification,priority) "
+                    "VALUES ('example/project',3,'ready','praxis-run',%s,0)",
+                    (psycopg2.extras.Json({"complexity": "low", "visibility": "public"}),))
+    ledger.admit(issue(1, marks=("red_line",), priority=1))
+    ledger.admit(issue(2, priority=2))
+    claim = ledger.claim(60, lane="declining", declined=("red_line",))
+    assert claim is not None and claim.issue == 2
+    assert ledger.claim(60, lane="declining", declined=("red_line",)) is None
+    assert ledger.claim(60, lane="other").issue == 3
+    assert ledger.claim(60, lane="other").issue == 1
+    with pytest.raises(ValueError, match="invalid declined marks"):
+        ledger.claim(60, declined=("Red Line",))
+
+
+def test_marks_must_be_distinct_lowercase_names(ledger):
+    with pytest.raises(ValueError, match="marks must be distinct lowercase names"):
+        ledger.admit(issue(marks=("red_line", "red_line")))
+
+
+def test_specification_refreshed_on_an_unleased_ready_row_only(ledger):
+    """Intake's new reading of an issue (Files, Checks, marks) replaces the specification of this
+    engine's own ready row while no claim holds it; a claimed row is never rewritten."""
+    assert ledger.admit(issue()) == "admitted"
+    assert ledger.admit(issue()) == ""
+    assert ledger.admit(issue(marks=("red_line",))) == "refreshed"
+    row = ledger.get("example/project", 1)
+    assert row["specification"]["marks"] == ["red_line"]
+    assert row["history"][-1]["reason"] == "specification refreshed"
+    ledger.claim(60)
+    assert ledger.admit(issue()) == ""
+    assert ledger.get("example/project", 1)["specification"]["marks"] == ["red_line"]
