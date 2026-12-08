@@ -136,6 +136,8 @@ class Runner:
         self.review_family = ""
         #: The heartbeat destination from config (praxis.heartbeat); None writes none.
         self.heartbeat, self.claimed_at = heartbeat, ""
+        #: The last claim's terminal reason, printed with its outcome for the host's alarm.
+        self.reason = ""
 
     def run_row(self, claim: Claim, step: str, *, terminal: bool = False, reason: str = "",
                 reviewer: str = "") -> None:
@@ -321,10 +323,12 @@ class Runner:
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started
         if draft.get("unclaim") is True and draft.get("pushed") is False:
-            # The family's budget closed before a call was sent: the item goes back to ready.
+            # Nothing was sent to a model: the family's budget closed, or Praxis's own setup (fetch,
+            # worktree) failed. The item goes back to ready; a setup failure holds the lane, since
+            # every claim would fail the same way, and names its step for the operator's alarm.
             reason = str(draft.get("reason") or "credit closed before a call was sent")
             self.ledger.unclaim(claim, reason=reason)
-            return "budget_stop", reason
+            return ("setup_hold" if draft.get("setup") else "budget_stop"), reason
         if reason := self.refused(claim, "draft", draft):
             return "needs_fix", reason
         head, branch = drafted(draft, self.draft_family)
@@ -384,6 +388,7 @@ class Runner:
                 outcome = "lease_lost"
         finally:
             self.run_row(claim, outcome, reason=reason, terminal=True)
+            self.reason = reason
             self.release(claim)
         return outcome
 
@@ -486,7 +491,8 @@ def main() -> int:
     metrics = ledger.publish_daily(ledger.calendar.day(datetime.now(UTC)),
                                    old_engine_lines=source_lines(paths),
                                    package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))))
-    print(json.dumps({"result": outcome, "results": {run.lane: outcome}, "metrics": metrics}))
+    print(json.dumps({"result": outcome, "results": {run.lane: outcome}, "reason": run.reason,
+                      "metrics": metrics}))
     return int(outcome in ("needs_fix", "lease_lost"))
 
 

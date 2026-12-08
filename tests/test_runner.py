@@ -463,6 +463,28 @@ def test_release_removes_every_claims_worktree_whatever_the_outcome(ledger, endi
     assert len(released) == 1 and adapters.effects[-1] == released[0] and released[0][1]
 
 
+def test_setup_failed_before_a_model_call_returns_the_item_to_ready_and_holds_the_lane(ledger):  # noqa: F811
+    """2026-12-08 03:56-04:03Z: a Git failure in Praxis's own draft setup moved 134 items to
+    needs_fix as chain errors, one per claim, before any model was called. A setup failure says
+    nothing about the item: it goes back to ready, and the outcome holds the lane and names the step."""
+    ledger.admit(issue())
+
+    class Broken(Adapters):
+        def invoke(self, step, payload):
+            if step == "draft":
+                self.effects.append(step)
+                return {"drafted": False, "pushed": False, "unclaim": True, "setup": "fetch",
+                        "family": "openai", "reason": "setup failed before a model call: fetch: "
+                                                      "adapter command failed: git exited 128: fatal: x"}
+            return super().invoke(step, payload)
+
+    run = Runner(ledger, Broken(), lease_seconds=60, models=MODELS)
+    assert run.once() == "setup_hold" and run.reason.startswith("setup failed before a model call: fetch")
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "ready" and row["chain_error"] is False and row["claim_token"] == ""
+    assert Runner(ledger, Adapters(), lease_seconds=60, models=MODELS).once() == "landed"
+
+
 def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(ledger, tmp_path):  # noqa: F811
     import json
     ledger.admit(issue())

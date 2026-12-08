@@ -276,10 +276,18 @@ class GitAdapters:
         repo, tree = self.context(payload)
         if tree.exists():
             raise Refusal("claim worktree already exists; inspect it before retry")
-        base = self.fetched(repo, route["base"])
-        branch = "praxis/" + payload["claim"]
-        tree.parent.mkdir(parents=True, exist_ok=True)
-        self.git(repo, "worktree", "add", "-b", branch, str(tree), base)
+        branch, step = "praxis/" + payload["claim"], "fetch"
+        try:
+            base = self.fetched(repo, route["base"])
+            step = "worktree"
+            tree.parent.mkdir(parents=True, exist_ok=True)
+            self.git(repo, "worktree", "add", "-b", branch, str(tree), base)
+        except (CommandFailed, OSError) as exc:
+            # Praxis's own setup failed before any model call: nothing was drafted or spent, so it
+            # says nothing about the item. The item goes back to ready and the lane holds.
+            detail = str(exc) if isinstance(exc, CommandFailed) else type(exc).__name__
+            return {"drafted": False, "pushed": False, "unclaim": True, "setup": step,
+                    "family": spec["family"], "reason": f"setup failed before a model call: {step}: {detail}"}
         gate = shlex.join(str(a).replace("{base}", base).replace("{head}", "HEAD") for a in route["check"])
         prompt = ("Implement only this issue in the current isolated worktree. Do not push, merge, "
                   "or change credentials. Leave changes for the runner to commit. "
