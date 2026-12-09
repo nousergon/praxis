@@ -290,3 +290,33 @@ def test_specification_refreshed_on_an_unleased_ready_row_only(ledger):
     ledger.claim(60)
     assert ledger.admit(issue()) == ""
     assert ledger.get("example/project", 1)["specification"]["marks"] == ["red_line"]
+
+
+def test_a_ready_item_intake_no_longer_admits_is_withdrawn_and_readmitted_when_it_does(ledger):
+    """2026-12-09: three issues declaring workflow files were admitted before intake refused such
+    files; their rows stayed ready, were claimed, and each paid draft ended in a rejected push.
+    Intake now withdraws a ready row it refuses, with its reason; withdrawn is not a failure, no
+    lane claims it, and admit returns it to ready once intake admits the issue again."""
+    ledger.admit(issue(1))
+    ledger.admit(issue(2))
+    refused = {("example/project", 1): "workflow files: the runner cannot push them"}
+    assert ledger.withdraw(refused) == 1
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"]) == (
+        "withdrawn", "withdrawn: workflow files: the runner cannot push them")
+    assert ledger.claim(60).issue == 2 and ledger.claim(60) is None
+    assert ledger.withdraw(refused) == 0  # only a ready row moves
+    assert ledger.admit(issue(1)) == "readmitted"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"]) == ("ready", "admitted again")
+    assert [h["stage"] for h in row["history"]] == ["ready", "withdrawn", "ready"]
+    assert ledger.claim(60).issue == 1
+
+
+def test_withdraw_never_moves_a_held_row_and_needs_a_reason(ledger):
+    ledger.admit(issue(1))
+    assert ledger.claim(60).issue == 1
+    assert ledger.withdraw({("example/project", 1): "gated"}) == 0
+    assert ledger.get("example/project", 1)["stage"] == "claimed"
+    with pytest.raises(ValueError, match="reason"):
+        ledger.withdraw({("example/project", 1): " "})

@@ -490,7 +490,8 @@ def test_a_draft_with_no_changes_says_so(repository):
     adapter, _, _ = repository
     adapter.models["codex"]["draft_argv"] = [sys.executable, "-c", "pass"]
     result = adapter.invoke("draft", payload())
-    assert (result["drafted"], result["pushed"], result["reason"]) == (False, False, "draft made no changes")
+    assert (result["drafted"], result["pushed"], result["reason"]) == (
+        False, False, "draft made no changes: the drafter gave no reason")
 
 
 def test_a_draft_that_produced_no_commit_is_refused_before_push(repository):
@@ -750,7 +751,8 @@ def test_draft_made_no_changes_names_the_clis_subtype_turns_and_permission_denia
     adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
                                              f"import json; print(json.dumps({result!r}))"]
     reason = adapter.invoke("draft", payload())["reason"]
-    assert reason == "draft made no changes (cli: success, 3 turns, 2 permission denial(s): Edit, Write)"
+    assert reason == ("draft made no changes: the drafter gave no reason "
+                      "(cli: success, 3 turns, 2 permission denial(s): Edit, Write)")
     assert "/private" not in reason and "secret" not in reason
 
 
@@ -759,3 +761,91 @@ def test_a_cli_with_no_result_row_adds_nothing_to_the_reason():
     assert cli_result("not json\n{\"type\": \"turn.completed\"}") == {} and cli_note({}) == ""
     assert cli_result('{"type": "result", "subtype": "error_max_turns", "is_error": true, '
                       '"num_turns": 30}')["subtype"] == "error_max_turns"
+
+
+def events(text):
+    """A CLI drafter's event stream whose final answer is `text`."""
+    rows = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+            {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}]
+    return [sys.executable, "-c", "import json; [print(json.dumps(r)) for r in " + repr(rows) + "]"]
+
+
+@pytest.mark.parametrize(("line", "reason"), [
+    ("NO-CHANGE: done: scripts/x.py:12 already reads the meter",
+     "draft made no changes: the drafter says done: scripts/x.py:12 already reads the meter"),
+    ("`NO-CHANGE: unclear: which of the two pages should own the total?`",
+     "draft made no changes: the drafter says unclear: which of the two pages should own the total?"),
+    ("**NO-CHANGE: blocked** - needs .github/workflows/ci.yml, which is not declared",
+     "draft made no changes: the drafter says blocked: "
+     "needs .github/workflows/ci.yml, which is not declared"),
+])
+def test_a_draft_that_changed_nothing_names_the_drafters_own_reason(repository, line, reason):
+    """2026-12-09: 17 of 60 subscription-CLI claims ended "draft made no changes", and nothing said whether
+    the issue was already done, unclear, or beyond the draft: three causes with three different fixes.
+    The drafter is asked for one NO-CHANGE line, and the needs_fix reason carries it."""
+    adapter, _, remote = repository
+    adapter.models["codex"]["draft_argv"] = events("I looked at the files.\n" + line)
+    result = adapter.invoke("draft", payload())
+    assert (result["pushed"], result["reason"]) == (False, reason)
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def test_a_claude_result_drafters_no_change_line_reaches_the_reason(repository):
+    adapter, _, _ = repository
+    answer = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 4,
+              "result": "NO-CHANGE: done: the baseline holds no entry for scripts/x.py"}
+    adapter.models["codex"] = {**adapter.models["codex"], "output": "result", "draft_argv": [
+        sys.executable, "-c", f"import json; print(json.dumps({answer!r}))"]}
+    assert adapter.invoke("draft", payload())["reason"] == (
+        "draft made no changes: the drafter says done: the baseline holds no entry for scripts/x.py "
+        "(cli: success, 4 turns, 0 permission denial(s))")
+
+
+def test_a_tool_loop_drafters_no_change_line_reaches_the_reason_without_a_gate_run(repository, monkeypatch):
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = RED_GATE  # never run: nothing was written
+    credit_model(adapter, monkeypatch, [{"stop_reason": "end_turn", "content": [
+        {"type": "text", "text": "NO-CHANGE: unclear: the issue names no file"}]}])
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    assert adapter.invoke("draft", p)["reason"] == (
+        "draft made no changes: the drafter says unclear: the issue names no file")
+
+
+def test_a_no_change_reason_is_masked_and_bounded():
+    from praxis.adapters import no_change
+    said = no_change("NO-CHANGE: blocked: token AKIA" + "A" * 16 + " " + "x" * 2000)
+    assert said.startswith("the drafter says blocked: ") and "AKIA" + "A" * 16 not in said
+    assert len(said) < 700
+    assert no_change("I could not find the file.") == "the drafter gave no reason"
+    assert no_change("NO-CHANGE: done") == "the drafter says done"
+
+
+def test_the_drafter_is_asked_to_say_why_when_it_changes_nothing(repository):
+    adapter, repo, _ = repository
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    assert "NO-CHANGE: <kind>: <evidence>" in git(repo, "show", p["head"] + ":example.txt")
+
+
+def test_a_draft_that_changes_a_path_the_runner_cannot_push_is_refused_before_push(repository):
+    """2026-12-09: three subscription-CLI drafts edited workflow files and the remote rejected each push,
+    after the draft was paid for, as a chain error. The operator's unpushable paths are told before
+    the task, and a change under one is a needs_fix naming the path, before any push."""
+    adapter, repo, remote = repository
+    adapter.config["unpushable"] = [".github/workflows/"]
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; Path('.github/workflows').mkdir(parents=True); "
+        "Path('.github/workflows/ci.yml').write_text(sys.stdin.read())"]
+    p = payload()
+    p["specification"]["files"] = []
+    result = adapter.invoke("draft", p)
+    assert (result["pushed"], result["reason"]) == (
+        False, "draft changed a path the runner cannot push: .github/workflows/ci.yml")
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+    tree = Path(adapter.config["worktrees"]) / p["claim"]
+    told = (tree / ".github/workflows/ci.yml").read_text()
+    assert "the runner cannot push them:\n- .github/workflows/" in told
