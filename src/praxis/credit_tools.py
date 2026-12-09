@@ -6,7 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from praxis.chat import SpendLineReached
+from praxis.chat import RequestTooLarge, SpendLineReached
 
 
 class Messages(Protocol):
@@ -116,6 +116,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
             # The next turn's bound does not fit the day's admitted headroom: a certain non-draft,
             # never a chain error, so the item keeps its one requeue for another day.
             return "draft stopped at the admitted spend line"
+        except RequestTooLarge:
+            return "draft conversation outgrew the chat request cap"
         if result["stop_reason"] == "max_tokens":
             return "draft response hit the output token limit"
         content = result.get("content")

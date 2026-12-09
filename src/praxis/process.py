@@ -73,22 +73,26 @@ def failure_summary(text: str) -> str:
         # Praxis's own fixed message; still masked and bounded like any child text.
         message = failure_tail(detail.strip())[:REFUSAL_CHARS]
         return f"Refusal: {message}" if message else kind
+    if kind == "GateCouldNotRun" and name not in ("GateCouldNotRun", "praxis.process.GateCouldNotRun"):
+        return "unclassified child failure"
     if kind not in {"JSONDecodeError", "HTTPError", "URLError", "ValueError", "TypeError",
-                    "KeyError", "RuntimeError", "CommandFailed", "TimeoutError",
+                    "KeyError", "RuntimeError", "CommandFailed", "GateCouldNotRun", "TimeoutError",
                     "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError"}:
         return "unclassified child failure"
     if kind == "JSONDecodeError":
         position = re.search(r": line ([0-9]{1,9}) column ([0-9]{1,9}) \(char [0-9]{1,9}\)$", detail)
         if position:
             return f"{kind} line={position[1]} column={position[2]}"
-    if kind == "CommandFailed":
+    if kind in ("CommandFailed", "GateCouldNotRun"):
         # Praxis's own message names the program and its exit status. The stderr tail after them
-        # is a child's output: forwarded only for a program in FORWARDED_STDERR.
+        # is a child's output: forwarded only for a program in FORWARDED_STDERR, or for the
+        # operator's landing gate, whose report is why it could not judge the draft.
         failed = re.match(r" adapter command failed: ([A-Za-z0-9_.+-]{1,64}) exited (-?[0-9]{1,4})\b", detail)
         if failed:
             tail = detail[failed.end():].removeprefix(":").strip()
+            forwarded = kind == "GateCouldNotRun" or failed[1] in FORWARDED_STDERR
             return f"{kind}: {failed[1]} exited {failed[2]}" + (
-                f": {failure_tail(tail)}" if failed[1] in FORWARDED_STDERR and tail else "")
+                f": {failure_tail(tail)}" if forwarded and tail else "")
     if kind == "HTTPError":
         status = re.match(r" HTTP Error ([1-5][0-9]{2}):", detail)
         if status:
@@ -109,6 +113,13 @@ class CommandFailed(RuntimeError):
         self.output = ""
         super().__init__(f"adapter command failed: {program} exited {returncode}"
                          + (f": {detail}" if detail else ""))
+
+
+class GateCouldNotRun(CommandFailed):
+    """The route's landing gate exited with neither green (0) nor red (1): it could not judge the
+    draft, a chain error. Its stderr tail is the operator's gate's own report of why, so a failure
+    summary forwards it, masked and bounded, and the chain-error record names the cause
+    (2026-12-09: alpha-engine-config#14276 recorded only "CommandFailed: python exited 2")."""
 
 
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:

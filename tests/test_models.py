@@ -278,6 +278,25 @@ def test_draft_stopped_at_the_admitted_spend_line_is_a_reason_not_a_chain_error(
     assert why == "draft stopped at the admitted spend line" and len(sent) == 1
 
 
+def test_draft_conversation_over_the_request_cap_is_a_reason_not_a_chain_error(tmp_path, monkeypatch):
+    """2026-12-09: two Gemini drafts ended as chain errors reading only "ValueError" after 24 and 112
+    calls. Every whole-file read stays in the conversation; once the next request is over the body
+    cap it is refused unsent, and the draft ends with that certain reason instead."""
+    sent, events = [], []
+    chat_opener(monkeypatch, sent, {"prompt_tokens": 40000, "completion_tokens": 100},
+                reply={"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [
+                    {"id": "r", "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'}}]}})
+    (tmp_path / "a.txt").write_text("x" * 140_000)
+    why = draft(gemini(1000.0, events), tmp_path, {"run_id": "r", "specification": {"files": ["a.txt"]}},
+                "task", checks=lambda: "", deadline=float("inf"))
+    assert why == "draft conversation outgrew the chat request cap" and len(sent) == 3
+    from praxis.chat import MAX_BODY_BYTES, RequestTooLarge
+    with pytest.raises(RequestTooLarge):
+        gemini(1000.0, events).send([{"role": "user", "content": "x" * MAX_BODY_BYTES}],
+                                    run_id="r", step="draft")
+    assert len(sent) == 3
+
+
 def test_declared_file_over_the_tool_loops_file_cap_is_refused_before_any_call(tmp_path, monkeypatch):
     """An item naming a file the tool loop can never read or write whole (2026-12-08: a 166 kB
     declared file) ends with that reason before the first call: no turn could finish it, so it
