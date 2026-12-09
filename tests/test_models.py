@@ -265,6 +265,76 @@ def test_calls_in_one_step_draw_down_one_headroom(monkeypatch):
     assert len(sent) == 1
 
 
+def test_a_cached_prefix_is_priced_at_the_cache_read_rate(tmp_path, monkeypatch):
+    """2026-12-04: an operator's drafting meter priced every prompt token at the input rate while
+    the provider billed its automatic prefix cache at the cache-read rate, so the meter read about
+    10x the bill and stopped the lane at its line. Offline replay of a tool loop whose every turn
+    re-sends the conversation: the provider reports the re-sent prefix in
+    `prompt_tokens_details.cached_tokens`, and each call is recorded at what it bills."""
+    sent, events = [], []
+    turns, step_tokens = 12, 4000
+    replies = [{"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [
+        {"id": f"r{n}", "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'}}]}}
+        for n in range(turns - 2)]
+    replies += [{"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [
+        {"id": "w", "function": {"name": "write_file",
+                                 "arguments": '{"path": "a.txt", "content": "new"}'}}]}},
+                {"finish_reason": "stop", "message": {"content": "done"}}]
+    usages = [{"prompt_tokens": step_tokens * (n + 1), "completion_tokens": 50,
+               "total_tokens": step_tokens * (n + 1) + 50,
+               "prompt_tokens_details": {"cached_tokens": step_tokens * n}} for n in range(turns)]
+
+    class Response:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, limit):
+            return self.body
+
+    class Opener:
+        @staticmethod
+        def open(request, timeout):
+            sent.append(json.loads(request.data))
+            return Response(json.dumps({"id": "r", "choices": [replies.pop(0)],
+                                        "usage": usages[len(sent) - 1]}).encode())
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
+    (tmp_path / "a.txt").write_text("old")
+    client = ChatClient(ROUTE, provider="chat-provider", source="praxis-newcomer", family="another-family",
+                        max_tokens=1000, timeout=5, emit=events.append, left_usd=1.0)
+    assert draft(client, tmp_path, {"run_id": "r1", "specification": {"files": ["a.txt"]}}, "task",
+                 checks=lambda: "", deadline=float("inf")) == ""
+    finals = [e for e in events if e["status"] != "started"]
+    assert len(finals) == turns
+    assert [e["usage"]["cache_read_input_tokens"] for e in finals] == [step_tokens * n for n in range(turns)]
+    prompt = sum(u["prompt_tokens"] for u in usages)
+    cached = sum(u["prompt_tokens_details"]["cached_tokens"] for u in usages)
+    billed = ((prompt - cached) * 1.0 + cached * 0.1 + turns * 50 * 2.0) / 1_000_000
+    assert sum(e["cost_usd"] for e in finals) == pytest.approx(billed)
+    assert client.committed_usd == pytest.approx(billed)
+    full_rate = (prompt * 1.0 + turns * 50 * 2.0) / 1_000_000
+    assert full_rate > 4 * billed  # the 2026-12-04 meter's reading of the same calls
+
+
+def test_a_cached_count_above_the_prompt_is_unpriced_and_costs_its_bound(monkeypatch):
+    """A cached count the provider cannot have billed is unknown usage: the call is never priced
+    below its bound."""
+    sent, events = [], []
+    chat_opener(monkeypatch, sent, {"prompt_tokens": 10, "completion_tokens": 1,
+                                    "prompt_tokens_details": {"cached_tokens": 11}})
+    client = ChatClient(ROUTE, provider="chat-provider", source="praxis-newcomer", family="another-family",
+                        max_tokens=100, timeout=5, emit=events.append, left_usd=1.0)
+    with pytest.raises(ValueError, match="unknown cached usage"):
+        client.send([{"role": "user", "content": "x"}], run_id="r", step="review")
+    assert client.committed_usd == pytest.approx(client.bound_usd(sent[0]))
+
+
 def test_draft_stopped_at_the_admitted_spend_line_is_a_reason_not_a_chain_error(tmp_path, monkeypatch):
     """A tool loop whose next turn does not fit the step's headroom ends with a certain reason; the
     call is never sent and the step never fails as an adapter error."""
