@@ -100,6 +100,12 @@ class SpendLineReached(ValueError):
     is the tool loop's certain non-draft reason; nothing about the item says it can never fit."""
 
 
+class RequestTooLarge(ValueError):
+    """A request over MAX_BODY_BYTES: refused unsent. In a draft the conversation has outgrown the
+    request cap (each whole-file read stays in it), the tool loop's certain non-draft reason, never an
+    unnamed chain error (2026-12-09: two Gemini drafts ended "ValueError" after 24 and 112 calls)."""
+
+
 class ChatClient:
     def __init__(self, route: dict[str, Any], *, provider: str, source: str, family: str,
                  max_tokens: int, timeout: int, emit: Callable[[dict[str, Any]], None],
@@ -166,7 +172,7 @@ class ChatClient:
                 for t in tools]
         data = json.dumps(body).encode()
         if len(data) > MAX_BODY_BYTES:
-            raise ValueError("chat request too large")
+            raise RequestTooLarge("chat request too large")
         # Admit this exact request: what this client already spent plus this request's bound must
         # fit the admitted headroom. Refused unsent and unrecorded, like an oversized request.
         bound = self.request_bound(body, len(data))
