@@ -208,7 +208,7 @@ class Ledger:
     def withdraw(self, refused: dict[tuple[str, int], str]) -> int:
         """Rest this engine's unleased ready rows whose issues intake no longer admits, each with
         intake's own reason, so no lane claims what its push or gate must refuse (2026-12-09: three
-        claude-sub drafts of issues declaring workflow files, admitted before intake refused such
+        subscription-CLI drafts of issues declaring workflow files, admitted before intake refused such
         files, ended in pushes the remote rejected). Withdrawn is not a failure and spends no retry:
         `admit` returns the row to ready once intake admits the issue again. Returns rows moved."""
         if not refused:

@@ -51,7 +51,7 @@ UNPUSHABLE = "Never change files under these paths; the runner cannot push them:
 #: A drafter that changes nothing says why, so its needs_fix names a cause with its own fix: the base
 #: already meets the acceptance (`done`), the issue does not say what to change (`unclear`), or the
 #: work needs a file, tool or decision the draft does not have (`blocked`). 2026-12-09: 17 of 60
-#: claude-sub claims ended "draft made no changes", and nothing said which of the three it was.
+#: subscription-CLI claims ended "draft made no changes", and nothing said which of the three it was.
 NO_CHANGE = ("If this issue needs no change at this base, or you cannot make the change, change nothing "
              "and end your answer with exactly one line `NO-CHANGE: <kind>: <evidence>`, where <kind> is "
              "done (the base already meets the acceptance: name the file and line or the commit that "

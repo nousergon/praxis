@@ -780,7 +780,7 @@ def events(text):
      "needs .github/workflows/ci.yml, which is not declared"),
 ])
 def test_a_draft_that_changed_nothing_names_the_drafters_own_reason(repository, line, reason):
-    """2026-12-09: 17 of 60 claude-sub claims ended "draft made no changes", and nothing said whether
+    """2026-12-09: 17 of 60 subscription-CLI claims ended "draft made no changes", and nothing said whether
     the issue was already done, unclear, or beyond the draft: three causes with three different fixes.
     The drafter is asked for one NO-CHANGE line, and the needs_fix reason carries it."""
     adapter, _, remote = repository
@@ -832,7 +832,7 @@ def test_the_drafter_is_asked_to_say_why_when_it_changes_nothing(repository):
 
 
 def test_a_draft_that_changes_a_path_the_runner_cannot_push_is_refused_before_push(repository):
-    """2026-12-09: three claude-sub drafts edited workflow files and the remote rejected each push,
+    """2026-12-09: three subscription-CLI drafts edited workflow files and the remote rejected each push,
     after the draft was paid for, as a chain error. The operator's unpushable paths are told before
     the task, and a change under one is a needs_fix naming the path, before any push."""
     adapter, repo, remote = repository
