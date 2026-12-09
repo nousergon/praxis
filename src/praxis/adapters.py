@@ -18,7 +18,15 @@ from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
 from praxis.ledger import SHA
 from praxis.models import table
-from praxis.process import CommandFailed, Refusal, child_environment, failure_tail, locked, masked
+from praxis.process import (
+    CommandFailed,
+    GateCouldNotRun,
+    Refusal,
+    child_environment,
+    failure_tail,
+    locked,
+    masked,
+)
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, cli_text, verdict_object
 
@@ -261,13 +269,13 @@ class GitAdapters:
              timeout: float | None = None) -> CommandFailed | None:
         """The route's landing gate on `head`, the one command both the drafter and the check step
         run: None when green, its red verdict (exit 1) otherwise. Any other status means the gate
-        could not run, and stays a chain error."""
+        could not run, and stays a chain error that carries the gate's stderr (GateCouldNotRun)."""
         argv = [str(a).replace("{head}", head).replace("{base}", base) for a in route["check"]]
         try:
             self.command(argv, tree, timeout=timeout)
         except CommandFailed as exc:
             if exc.returncode != 1:
-                raise
+                raise GateCouldNotRun(exc.program, exc.returncode, exc.detail) from exc
             return exc
         return None
 

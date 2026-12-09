@@ -8,7 +8,7 @@ import pytest
 from test_runner import MODELS
 
 from praxis.adapters import GitAdapters
-from praxis.process import CommandFailed
+from praxis.process import CommandFailed, GateCouldNotRun
 
 
 def git(path, *args):
@@ -230,9 +230,31 @@ def test_red_gate_is_a_verdict_and_a_broken_gate_is_an_error(repository):
     result = adapter.invoke("check", p)
     assert result["passed"] is False and result["head"] == p["head"]
     assert "FAILED tests/test_x.py::test_y" in result["detail"]
-    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c", "import sys; sys.exit(2)"]
-    with pytest.raises(CommandFailed):
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
+        "import sys; sys.stderr.write('gate step tests could not run (exit 4)'); sys.exit(2)"]
+    with pytest.raises(GateCouldNotRun) as broken:
         adapter.invoke("check", p)
+    assert isinstance(broken.value, CommandFailed) and broken.value.returncode == 2
+    assert broken.value.detail == "gate step tests could not run (exit 4)"
+
+
+def test_a_gate_that_could_not_run_names_its_reason_in_the_chain_error():
+    """2026-12-09: alpha-engine-config#14276's chain error read only "CommandFailed: python exited 2",
+    the gate's own reason cut off. A gate that could not run is the operator's command, not a model
+    CLI: its stderr tail reaches the record through the adapter's failure summary, masked and bounded.
+    Only Praxis's own GateCouldNotRun is forwarded; another module's class of that name is not."""
+    from praxis.process import TAIL_CHARS, failure_summary
+    child = subprocess.run([sys.executable, "-c",
+                            "from praxis.process import GateCouldNotRun; "
+                            "raise GateCouldNotRun('python', 2, "
+                            "'x' * 2000 + ' | token=abc123 | gate step tests could not run (exit 4)')"],
+                           capture_output=True, text=True)
+    summary = failure_summary(child.stderr)
+    assert summary.startswith("GateCouldNotRun: python exited 2: ...")
+    assert summary.endswith("token=[REDACTED] | gate step tests could not run (exit 4)")
+    assert "abc123" not in summary and len(summary) <= len("GateCouldNotRun: python exited 2: ") + TAIL_CHARS
+    impostor = "other.GateCouldNotRun: adapter command failed: codex exited 2: provider text"
+    assert failure_summary(impostor) == "unclassified child failure"
 
 
 def test_credit_draft_gets_codex_review_only(repository):
