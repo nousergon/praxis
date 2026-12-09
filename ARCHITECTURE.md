@@ -13,7 +13,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
 | `verdict.py` | Reviewer answers: the forced verdict tool, agent output and the one verdict object in text |
 | `credit.py` | The credit lane's thin caller of the router's `messages` command; the loopback route check and bounded read the chat client uses |
-| `credit_tools.py` | The credit-lane read, edit and test tool loop for drafting |
+| `credit_tools.py` | The credit-lane read, edit and test tool loop for drafting, and its conversation compaction |
 | `chat.py` | The router-resolved chat-wire client, spoken to callers in the Messages shape |
 | `budget.py` | Usage and spend pacing from meter records |
 | `process.py` | Child environments, output masking, failure summaries, the shared-checkout lock and `Refusal` |

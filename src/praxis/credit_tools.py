@@ -1,6 +1,7 @@
 """Minimal read/edit/test loop; model output never selects an executable command."""
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -39,6 +40,41 @@ FILE_CAP_BYTES = 150_000
 GREEN = "The landing gate passes on your current changes."
 #: The user turn that answers a finish while the landing gate is red.
 RED = "You finished, but the runner ran the landing gate on your changes and it is red. Fix it:\n"
+#: Past this many bytes of conversation the loop compacts it before the next request: under the chat
+#: client's 400 kB body cap with room for the wire's tool framing and re-escaped call arguments.
+COMPACT_AT = 300_000
+#: Compaction elides down to this, so it runs seldom and the provider's prompt cache warms again.
+COMPACT_TO = 150_000
+#: What stands in for an elided tool result or call argument.
+ELIDED = "[elided to fit the request cap; read_file gives the current text]"
+
+
+def compact(messages: list[dict[str, Any]]) -> int:
+    """Elide old bulk from the conversation, in place, once it is over COMPACT_AT bytes: tool results
+    first, oldest first, then the large arguments of old tool calls, until it is at most COMPACT_TO.
+    The task turn and the latest exchange are kept whole, and every call keeps its id, name and
+    result, so the turns stay well formed. Returns the number of values elided.
+
+    Every whole-file read stayed in the conversation, so long drafts passed the request cap
+    (2026-12-09: two Gemini drafts after 24 and 112 calls, another provider's after 31). A file read
+    earlier can be read again, current, so its old text is the cheapest thing to drop."""
+    size = len(json.dumps(messages))
+    if size <= COMPACT_AT:
+        return 0
+    elided = 0
+    old = [b for turn in messages[1:-2] if isinstance(turn["content"], list) for b in turn["content"]]
+    bulk = [(b, ("content",)) for b in old if b.get("type") == "tool_result"] + [
+        (b["input"], ("content", "old", "new")) for b in old if b.get("type") == "tool_use"]
+    for holder, keys in bulk:
+        for key in keys:
+            value = holder.get(key)
+            if size <= COMPACT_TO:
+                return elided
+            if isinstance(value, str) and len(value) > len(ELIDED):
+                size -= len(json.dumps(value)) - len(json.dumps(ELIDED))
+                holder[key] = ELIDED
+                elided += 1
+    return elided
 
 
 def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], checks: Callable[[], str]) -> str:
@@ -112,6 +148,7 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         if time.monotonic() >= deadline:
             return ("draft step deadline reached with the landing gate red: " + red.splitlines()[0] if red
                     else "draft step deadline reached before the landing gate ran green")
+        compact(messages)
         try:
             result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
         except SpendLineReached:
@@ -119,6 +156,7 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
             # never a chain error, so the item keeps its one requeue for another day.
             return "draft stopped at the admitted spend line"
         except RequestTooLarge:
+            # Compaction keeps only the task and the latest exchange whole: those alone are over the cap.
             return "draft conversation outgrew the chat request cap"
         if result["stop_reason"] == "max_tokens":
             return "draft response hit the output token limit"
