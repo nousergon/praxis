@@ -62,6 +62,10 @@ def commit_message(payload: dict[str, Any], route: dict[str, Any]) -> str:
 CLI_USAGE = (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"),
              ("cached_input_tokens", "cache_read_input_tokens"))
 RED_LINE = re.compile(r"\berror\b|FAILED|ERROR")
+#: pytest's explanation lines (`E   assert 1 == 0`). Its one-line summary drops the message past the
+#: terminal width, so without the first of these a needs_fix names the red test but not why
+#: (2026-12-09: test_codex_tick_box red on the box only, its cause unreadable from the record).
+ASSERTION_LINE = re.compile(r"^E\s{2,}\S")
 
 
 TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
@@ -123,7 +127,8 @@ def red_detail(exc: CommandFailed) -> str:
             # The error lines first (a type checker wraps each in notes), then the summary line.
             lines = [line for line in detail.splitlines() if line.strip()]
             errors = [line for line in lines if RED_LINE.search(line)]
-            parts.append(failure_tail("\n".join([*errors[:4], *lines[-1:]])))
+            why = [line.strip() for line in lines if ASSERTION_LINE.match(line)][:1]
+            parts.append(failure_tail("\n".join([*why, *errors[:4], *lines[-1:]])))
         return failure_tail(" | ".join(parts))
     tail = failure_tail(output)
     return f"{exc} | stdout: {tail}" if tail else str(exc)

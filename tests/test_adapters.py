@@ -437,6 +437,28 @@ def test_red_gate_names_failing_tests_and_masks_them(repository):
     assert secret not in detail and "1 failed" in detail
 
 
+def test_a_red_suite_reason_carries_the_first_failing_assertion_line(repository):
+    """2026-12-09: test_codex_tick_box was red only on the box, and the needs_fix named the test but
+    not its assertion: pytest's short summary drops the message past the terminal width. The first
+    `E   ` line now leads the detail, masked and bounded like the rest."""
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    secret = "ghs_" + "A1b2C3d4" * 5
+    detail = ("    def test_y():\n>       assert run(token) == 0\n"
+              f"E       AssertionError: pass failed: token={secret}\n"
+              "E       assert 1 == 0\n\ntests/test_x.py:3: AssertionError\n"
+              + "x" * 3000 + "\nFAILED tests/test_x.py::test_y\n1 failed in 0.1s")
+    verdict = {"ok": False, "failed_step": "suite", "failing": ["tests/test_x.py::test_y"], "detail": detail}
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
+        f"import json, sys; print(json.dumps({verdict!r})); sys.exit(1)"]
+    first = adapter.invoke("check", p)["detail"].splitlines()[0]
+    assert first.startswith("suite red | failing: tests/test_x.py::test_y | "
+                            "E AssertionError: pass failed: token=")
+    assert secret not in first and "assert 1 == 0" not in first and "1 failed" in first
+    assert len(first) <= 600
+
+
 def test_drafter_is_shown_the_route_gate_itself(repository):
     """One source: the prompt names the route's `check` command, never a separate description."""
     adapter, repo, _ = repository
