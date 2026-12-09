@@ -70,7 +70,7 @@ code. Adding a model is a row plus its name in an order, and nothing else:
 | `draft` | Complexities the model may draft; empty means review only |
 | `visibility` | `public`, `private` or both: what the model may see, drafting or reviewing |
 | `decline` | Item marks the model never drafts (e.g. `red_line`); it claims only an item whose `marks` the operator's intake wrote and that names none of them, so an unmarked item is not its work |
-| `meter` | `pace` (usage meter with a daily allowance, read from `meter_key`), `credit` (proxy admission), `spend` (dollar line per period from `meter_key`, plus `daily_usd`, this model's own daily line) |
+| `meter` | `pace` (usage meter with a daily allowance, read from `meter_key`), `credit` (proxy admission), `spend` (dollar line per period from `meter_key`, spent by every `spend` row with that `meter_key` together, plus `daily_usd`, this model's own daily line) |
 | `draft_argv`, `review_argv`, `prompt`, `output` | `cli`: the commands, the prompt on `stdin` or as the last `arg`, and an `events` stream or one `result` object |
 | `target`, `provider`, `max_tokens` | `credit` and `chat`: the router name, the provider the route must name, and the output parameter |
 | `thinking` | `chat`, optional: a thinking level the target model declares in the router's registry (for example `low`). The router checks it and returns the request fields it sends; a route that does not echo the level refuses the client |
