@@ -24,6 +24,9 @@ SETUP_FAILURE = (r"^(setup failed before a model call|draft: adapter command fai
 ACTIVE = ("claimed", "drafted", "reviewed")
 NEXT = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
 SHA = re.compile(r"[0-9a-f]{40}")
+#: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
+#: failure, and returned to ready by `admit` when intake admits the issue again.
+WITHDRAWN = "withdrawn"
 #: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
 #: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.
 WAITING_ON_MERGE = "waiting on merge"
@@ -165,9 +168,10 @@ class Ledger:
              reviewer, family))
 
     def admit(self, issue: Issue, *, adopt_ready: bool = False) -> str:
-        """Insert new work, explicitly adopt an unleased legacy ready issue, or refresh the
+        """Insert new work, explicitly adopt an unleased legacy ready issue, refresh the
         specification of this engine's own unleased ready row when intake reads it differently (its
-        Files, Checks or marks changed). Returns "admitted", "adopted", "refreshed", or "" when
+        Files, Checks or marks changed), or return this engine's withdrawn row to ready now that
+        intake admits it again. Returns "admitted", "adopted", "refreshed", "readmitted", or "" when
         nothing was written."""
         issue.validate()
         rows = self._execute("""
@@ -176,24 +180,51 @@ class Ledger:
             VALUES (%s,%s,'ready',%s,%s,'admitted',now(),now(),%s,%s,%s,
                     jsonb_build_array(jsonb_build_object('stage','ready','at',now())))
             ON CONFLICT (repo,issue) DO UPDATE SET
-              engine=EXCLUDED.engine, owner=EXCLUDED.owner, lane=EXCLUDED.lane,
+              engine=EXCLUDED.engine, owner=EXCLUDED.owner, lane=EXCLUDED.lane, stage='ready',
               specification=EXCLUDED.specification, priority=EXCLUDED.priority, updated_at=now(),
+              reason=CASE WHEN praxis.issue_ledger.stage=%s THEN 'admitted again'
+                ELSE praxis.issue_ledger.reason END,
+              since=CASE WHEN praxis.issue_ledger.stage=%s THEN now() ELSE praxis.issue_ledger.since END,
               history=praxis.issue_ledger.history || jsonb_build_array(jsonb_build_object(
                 'stage','ready','at',now(),'reason',CASE WHEN praxis.issue_ledger.engine=''
-                  THEN 'adopted legacy ready issue' ELSE 'specification refreshed' END))
-            WHERE praxis.issue_ledger.stage='ready' AND praxis.issue_ledger.holder=''
-              AND praxis.issue_ledger.lease_until IS NULL AND (
-                %s AND praxis.issue_ledger.engine='' AND praxis.issue_ledger.owner='sweep'
-                OR praxis.issue_ledger.engine=%s
-                   AND praxis.issue_ledger.specification IS DISTINCT FROM EXCLUDED.specification)
+                  THEN 'adopted legacy ready issue' WHEN praxis.issue_ledger.stage=%s
+                  THEN 'admitted again' ELSE 'specification refreshed' END))
+            WHERE praxis.issue_ledger.holder='' AND praxis.issue_ledger.lease_until IS NULL AND (
+                praxis.issue_ledger.stage='ready' AND (
+                  %s AND praxis.issue_ledger.engine='' AND praxis.issue_ledger.owner='sweep'
+                  OR praxis.issue_ledger.engine=%s
+                     AND praxis.issue_ledger.specification IS DISTINCT FROM EXCLUDED.specification)
+                OR praxis.issue_ledger.stage=%s AND praxis.issue_ledger.engine=%s)
             RETURNING (xmax=0) AS inserted, history->-1->>'reason' AS reason
             """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, Json(asdict(issue)),
-                  issue.priority, adopt_ready, ENGINE))
+                  issue.priority, WITHDRAWN, WITHDRAWN, WITHDRAWN, adopt_ready, ENGINE, WITHDRAWN, ENGINE))
         if not rows:
             return ""
         if rows[0]["inserted"]:
             return "admitted"
-        return "refreshed" if rows[0]["reason"] == "specification refreshed" else "adopted"
+        return {"specification refreshed": "refreshed", "admitted again": "readmitted"}.get(
+            rows[0]["reason"], "adopted")
+
+    def withdraw(self, refused: dict[tuple[str, int], str]) -> int:
+        """Rest this engine's unleased ready rows whose issues intake no longer admits, each with
+        intake's own reason, so no lane claims what its push or gate must refuse (2026-12-09: three
+        claude-sub drafts of issues declaring workflow files, admitted before intake refused such
+        files, ended in pushes the remote rejected). Withdrawn is not a failure and spends no retry:
+        `admit` returns the row to ready once intake admits the issue again. Returns rows moved."""
+        if not refused:
+            return 0
+        if any(not isinstance(why, str) or not why.strip() for why in refused.values()):
+            raise ValueError("withdraw requires a reason for each item")
+        keys = list(refused)
+        return len(self._execute("""
+            UPDATE praxis.issue_ledger AS l SET stage=%s,reason='withdrawn: '||r.why,updated_at=now(),
+              since=now(),history=l.history || jsonb_build_array(jsonb_build_object(
+                'stage',%s,'at',now(),'reason','withdrawn: '||r.why))
+            FROM unnest(%s::text[], %s::int[], %s::text[]) AS r(repo,issue,why)
+            WHERE l.repo=r.repo AND l.issue=r.issue AND l.engine=%s AND l.stage='ready'
+              AND l.holder='' AND l.lease_until IS NULL
+            RETURNING l.issue""", (WITHDRAWN, WITHDRAWN, [k[0] for k in keys], [k[1] for k in keys],
+                                   [refused[k] for k in keys], ENGINE)))
 
     def adopt_frozen(self, issue: Issue, *, note: str) -> str | None:
         """Adopt an old-engine row frozen at any non-terminal stage into ``ready``.
