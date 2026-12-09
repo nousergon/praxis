@@ -7,6 +7,7 @@ from test_runner_ledger import issue, ledger  # noqa: F401
 
 from praxis.budget import spend_allowed
 from praxis.chat import route_config
+from praxis.models import table
 from praxis.run import Runner, select
 
 
@@ -260,3 +261,37 @@ def test_spend_verdict_carries_the_headroom_a_call_may_use():
     assert daily["allowed"] is True and daily["left_usd"] == pytest.approx(0.22)
     period = spend_allowed(meter, 0.3, now, own_today=0.0, daily_usd=0.32)
     assert period["allowed"] is True and period["left_usd"] == pytest.approx(0.2)
+
+
+def test_two_rows_of_one_family_overspend_their_shared_period_line(ledger):  # noqa: F811
+    """Two rows on one meter (two models of one provider) spend one period line between them. Each
+    row counting only its own calls let each spend the whole line: twice the line in one period."""
+    models = table({**{k: dict(v) for k, v in MODELS.items()},
+                    "gemini-mid": {**MODELS["gemini"], "target": "chat-model-mid", "meter_key": "gemini",
+                                   "daily_usd": 20.0}})
+    models["gemini"]["daily_usd"] = 20.0
+    ledger._execute("""INSERT INTO nousergon.llm_trace_v1
+        (call_id,trace_id,span_id,started_at,callsite,family,cost_usd_estimate,record)
+        VALUES ('a','t','a',now(),'praxis-gemini','google',8.2,'{}')""")
+    runner = Runner(ledger, Pool(), lease_seconds=60, models=models, drafters=["codex"],
+                    reviewers=["gemini-mid"])
+    assert runner.line_sources("gemini-mid") == ("praxis-gemini", "praxis-gemini-mid")
+    # 10.00 line - 0.90 other readers - 8.20 by the other row - 0.50 next call < 0.50 reserve.
+    refusals = runner.refusals({"models": {"gemini": gemini_meter(spent_usd=0.9)}},
+                               datetime.now(UTC), ["gemini", "gemini-mid"])
+    assert refusals == {"gemini": "period line reached", "gemini-mid": "period line reached"}
+    # The daily line stays each row's own: the other row's 8.20 today does not count against it.
+    verdict = ledger.spend(gemini_meter(spent_usd=0.0), source="praxis-gemini-mid", daily_usd=1.0,
+                           now=datetime.now(UTC), line_sources=runner.line_sources("gemini-mid"))
+    assert verdict["own_spent_usd"] == pytest.approx(8.2) and verdict["own_today_usd"] == 0.0
+    assert verdict["allowed"] is True
+    # A hold by one row is headroom the other row cannot hold again.
+    ledger.admit(issue(1))
+    claim = ledger.claim(60)
+    held = ledger.spend(gemini_meter(spent_usd=0.0), source="praxis-gemini", daily_usd=20.0,
+                        now=datetime.now(UTC), hold=(claim.token, None),
+                        line_sources=runner.line_sources("gemini"))["held_usd"]
+    assert held == pytest.approx(10.0 - 8.2 - 0.5)
+    after = ledger.spend(gemini_meter(spent_usd=0.0), source="praxis-gemini-mid", daily_usd=20.0,
+                         now=datetime.now(UTC), line_sources=runner.line_sources("gemini-mid"))
+    assert after["allowed"] is False and after["reason"] == "period line reached"

@@ -442,12 +442,16 @@ class Ledger:
         return {"allowed": bool(results) and all(r["allowed"] for r in results.values()), "models": results}
 
     def spend(self, meter: dict[str, Any], *, source: str, daily_usd: float, now: datetime,
-              hold: tuple[str, float | None] | None = None) -> dict[str, Any]:
+              hold: tuple[str, float | None] | None = None,
+              line_sources: tuple[str, ...] = ()) -> dict[str, Any]:
         """A dollar-line model's admission: the operator's reading plus this engine's own recorded
-        calls of that model in the period and in the sweep day (an unpriced call counts at the bound),
-        plus every live hold on that model. With `hold` (a claim token and the most its step may need,
-        None for all), the admitted headroom up to that is held on the live claim in the same
-        transaction, under a lock per model, so concurrent worker slots never spend one headroom twice."""
+        calls in the period and in the sweep day (an unpriced call counts at the bound), plus every
+        live hold. The period line counts every source in `line_sources` (every row on the same
+        meter; `source` always among them), so rows sharing one line can never each spend all of
+        it; the daily line counts `source` alone. With `hold` (a claim token and the most its step
+        may need, None for all), the admitted headroom up to that is held on the live claim in the
+        same transaction, under one lock per line, so concurrent worker slots and the line's other
+        rows never spend one headroom twice."""
         from praxis.budget import spend_allowed
 
         try:
@@ -457,14 +461,16 @@ class Ledger:
                 raise ValueError("unknown period or bound")
         except (KeyError, TypeError, ValueError):
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd)
+        line = sorted({source, *line_sources})
         with self._cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (source,))
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (",".join(line),))
             own = []
-            for since in (start, day_start):
+            for since, sources in ((start, line), (day_start, [source])):
                 cur.execute("""SELECT (SELECT coalesce(sum(coalesce(cost_usd_estimate,%s)),0)
-                      FROM nousergon.llm_trace_v1 WHERE callsite=%s AND started_at>=%s)
+                      FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s)
                     + (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
-                      WHERE hold_source=%s AND lease_until>now()) AS usd""", (bound, source, since, source))
+                      WHERE hold_source=ANY(%s) AND lease_until>now()) AS usd""",
+                            (bound, sources, since, sources))
                 own.append(float(cur.fetchone()["usd"]))
             verdict = spend_allowed(meter, own[0], now, own_today=own[1], daily_usd=daily_usd)
             if hold is not None and verdict["allowed"] is True:

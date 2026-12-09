@@ -197,11 +197,18 @@ class Runner:
                 result[name] = None if verdict["allowed"] is True else verdict["reason"]
             else:
                 verdict = self.ledger.spend(meter, source="praxis-" + name, daily_usd=spec["daily_usd"],
-                                            now=now)
+                                            now=now, line_sources=self.line_sources(name))
                 result[name] = None if verdict["allowed"] is True else verdict["reason"]
                 self.spend_left[name] = verdict["left_usd"] if verdict["allowed"] is True else 0.0
                 self.meters[name] = (meter, now)
         return result
+
+    def line_sources(self, name: str) -> tuple[str, ...]:
+        """The call sources of every dollar-line row on `name`'s meter: one period line is spent by
+        all of them, however many rows (models) of a family read it."""
+        key = self.models[name]["meter_key"]
+        return tuple(sorted("praxis-" + other for other, spec in self.models.items()
+                            if spec["meter"] == "spend" and spec["meter_key"] == key))
 
     def hold(self, name: str, step: str, claim: str) -> float:
         """Hold a dollar-line model's headroom for one step of a claim, atomically in the ledger, and
@@ -210,7 +217,8 @@ class Runner:
         meter, admitted = self.meters[name]
         want = meter.get("max_call_usd") if step == "review" else None
         verdict = self.ledger.spend(meter, source="praxis-" + name, daily_usd=self.models[name]["daily_usd"],
-                                    now=admitted, hold=(claim, want if type(want) in (int, float) else None))
+                                    now=admitted, hold=(claim, want if type(want) in (int, float) else None),
+                                    line_sources=self.line_sources(name))
         return verdict.get("held_usd", 0.0)
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
