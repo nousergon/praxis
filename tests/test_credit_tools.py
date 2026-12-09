@@ -179,3 +179,51 @@ def test_a_finish_with_nothing_written_ends_without_a_gate_run_and_keeps_its_ans
     assert draft(model([finish]), tmp_path, PAYLOAD, "task", checks=lambda: pytest.fail("ran"),
                  deadline=float("inf"), answer=said) == ""
     assert said == ["Already in place.\nNO-CHANGE: done: scripts/x.py:12 holds it"]
+
+
+def test_draft_conversation_outgrew_the_chat_request_cap_is_compacted_not_ended(tmp_path):
+    """2026-12-09: every whole-file read stayed in the conversation, so long drafts ended "draft
+    conversation outgrew the chat request cap" (Gemini after 24 and 112 calls, another provider after
+    31). Old tool results and large call arguments are elided once the conversation passes
+    COMPACT_AT, so a long draft finishes and no request reaches the chat body cap."""
+    from praxis.chat import MAX_BODY_BYTES, wire_messages
+    from praxis.credit_tools import COMPACT_AT, ELIDED, TOOLS, draft
+    body = 'line = "quoted\\path"\n' * 5_000  # ~120 kB that escapes larger on the wire
+    (tmp_path / "example.py").write_text(body)
+    read = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "r", "name": "read_file",
+            "input": {"path": "example.py"}}]}
+    write = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "w", "name": "write_file",
+             "input": {"path": "example.py", "content": body + "done = True\n"}}]}
+    replies = [json.loads(json.dumps(t)) for t in [read, write] * 20 + [FINISH]]
+    seen = []
+    class Api:
+        def send(self, messages, **kwargs):
+            seen.append(len(json.dumps({"messages": wire_messages(messages), "tools": TOOLS})))
+            assert messages[0]["content"].endswith("task")
+            assert len(messages) == 1 or messages[-1]["content"][0]["content"] != ELIDED
+            return replies.pop(0)
+    assert draft(Api(), tmp_path, PAYLOAD, "task", checks=lambda: "", deadline=float("inf")) == ""
+    assert replies == [] and len(seen) == 41
+    assert max(seen) < MAX_BODY_BYTES and max(seen) > COMPACT_AT // 2  # compacted, never over the cap
+    assert (tmp_path / "example.py").read_text().endswith("done = True\n")
+
+
+def test_compaction_keeps_the_task_and_the_latest_exchange_and_every_call_id():
+    from praxis.credit_tools import COMPACT_AT, COMPACT_TO, ELIDED, compact
+    big = "x" * 100_000
+    turns = [{"role": "user", "content": "task " + big}]
+    for n in range(4):
+        turns += [{"role": "assistant", "content": [{"type": "tool_use", "id": f"c{n}", "name": "write_file",
+                   "input": {"path": "a.py", "content": big}}]},
+                  {"role": "user", "content": [
+                      {"type": "tool_result", "tool_use_id": f"c{n}", "content": big}]}]
+    small = [dict(t) for t in turns[:3]]
+    assert compact(small) == 0 and small == turns[:3]  # under COMPACT_AT: untouched
+    assert len(json.dumps(turns)) > COMPACT_AT
+    # Only the task and the latest exchange stay whole: here they alone are over COMPACT_TO.
+    assert compact(turns) == 6 and COMPACT_TO < len(json.dumps(turns)) < 310_000
+    assert turns[0]["content"] == "task " + big and turns[-1]["content"][0]["content"] == big
+    assert turns[-2]["content"][0]["input"]["content"] == big
+    assert [b["id"] for t in turns[1::2] for b in t["content"]] == ["c0", "c1", "c2", "c3"]
+    assert turns[2]["content"][0] == {"type": "tool_result", "tool_use_id": "c0", "content": ELIDED}
+    assert turns[1]["content"][0]["input"] == {"path": "a.py", "content": ELIDED}
