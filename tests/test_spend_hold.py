@@ -134,3 +134,41 @@ def test_a_settled_hold_is_the_steps_actual_cost(ledger, tmp_path):  # noqa: F81
     after = spend(ledger, 5.0)
     assert held(ledger) == [0.0] and after["own_today_usd"] == pytest.approx(0.25)
     assert after["left_usd"] == pytest.approx(4.75)
+
+
+def test_uncapped_until_lifts_both_lines_and_holds_nothing_until_it_ends(ledger):  # noqa: F811
+    """An operator's dated uncapped window (a trial with no cap) admits past the period line and
+    the daily line, holds no headroom, and reverts to both lines at its end with no edit."""
+    claim, _ = two_claims(ledger)
+    over = meter(spent_usd=150.0)  # past the 100.00 period line, and a 0.01 daily line below
+    now = datetime.now(UTC)
+    later, earlier = now + timedelta(days=1), now - timedelta(seconds=1)
+    open_ = ledger.spend(over, source="praxis-gemini", daily_usd=0.01, now=now,
+                         hold=(claim.token, None), uncapped_until=later)
+    assert open_["allowed"] is True and open_["reason"] == "uncapped until " + later.isoformat()
+    assert open_["left_usd"] == float("inf") and open_["held_usd"] == float("inf")
+    assert held(ledger) == [0.0, 0.0]
+    closed = ledger.spend(over, source="praxis-gemini", daily_usd=0.01, now=now, uncapped_until=earlier)
+    assert closed["allowed"] is False and closed["reason"] == "period line reached"
+
+
+def test_uncapped_until_still_stops_on_an_unknown_meter_or_a_naive_window(ledger):  # noqa: F811
+    now = datetime.now(UTC)
+    later = now + timedelta(days=1)
+    stale = meter(observed_at=(now - timedelta(hours=1)).isoformat())
+    for reading, window in ((stale, later), (meter(spent_usd=None), later),
+                            (meter(), later.replace(tzinfo=None))):
+        verdict = ledger.spend(reading, source="praxis-gemini", daily_usd=1.0, now=now, uncapped_until=window)
+        assert verdict["allowed"] is False and verdict["reason"] == "unknown or invalid spend meter"
+
+
+def test_an_uncapped_row_reviews_with_unbounded_headroom_and_no_hold(ledger):  # noqa: F811
+    ledger.admit(issue(1))
+    adapters = Gemini()
+    models = {**MODELS, "gemini": {**MODELS["gemini"],
+                                   "uncapped_until": (datetime.now(UTC) + timedelta(days=1)).isoformat()}}
+    runner = Runner(ledger, adapters, lease_seconds=60, models=models, drafters=["codex"],
+                    reviewers=["gemini"])
+    assert runner.once() == "landed"
+    # The review holds min(unbounded headroom, its 3.00 request bound) in-process; the ledger holds nothing.
+    assert adapters.left == {"gemini": pytest.approx(3.0)} and held(ledger) == [0.0]

@@ -443,7 +443,7 @@ class Ledger:
 
     def spend(self, meter: dict[str, Any], *, source: str, daily_usd: float, now: datetime,
               hold: tuple[str, float | None] | None = None,
-              line_sources: tuple[str, ...] = ()) -> dict[str, Any]:
+              line_sources: tuple[str, ...] = (), uncapped_until: datetime | None = None) -> dict[str, Any]:
         """A dollar-line model's admission: the operator's reading plus this engine's own recorded
         calls in the period and in the sweep day (an unpriced call counts at the bound), plus every
         live hold. The period line counts every source in `line_sources` (every row on the same
@@ -451,7 +451,9 @@ class Ledger:
         it; the daily line counts `source` alone. With `hold` (a claim token and the most its step
         may need, None for all), the admitted headroom up to that is held on the live claim in the
         same transaction, under one lock per line, so concurrent worker slots and the line's other
-        rows never spend one headroom twice."""
+        rows never spend one headroom twice. Before the row's `uncapped_until` the headroom is
+        unbounded (budget.spend_allowed), so a hold records nothing: there is no line to share,
+        and the step's calls are still counted from their trace rows once the lines return."""
         from praxis.budget import spend_allowed
 
         try:
@@ -460,7 +462,8 @@ class Ledger:
             if start.tzinfo is None or type(bound) not in (int, float):
                 raise ValueError("unknown period or bound")
         except (KeyError, TypeError, ValueError):
-            return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd)
+            return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
+                                 uncapped_until=uncapped_until)
         line = sorted({source, *line_sources})
         with self._cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (",".join(line),))
@@ -472,12 +475,13 @@ class Ledger:
                       WHERE hold_source=ANY(%s) AND lease_until>now()) AS usd""",
                             (bound, sources, since, sources))
                 own.append(float(cur.fetchone()["usd"]))
-            verdict = spend_allowed(meter, own[0], now, own_today=own[1], daily_usd=daily_usd)
+            verdict = spend_allowed(meter, own[0], now, own_today=own[1], daily_usd=daily_usd,
+                                    uncapped_until=uncapped_until)
             if hold is not None and verdict["allowed"] is True:
                 held = verdict["left_usd"] if hold[1] is None else min(verdict["left_usd"], hold[1])
                 cur.execute("""UPDATE praxis.issue_ledger SET hold_source=%s,hold_usd=%s
                     WHERE claim_token=%s AND holder=%s AND lease_until>now() RETURNING issue""",
-                            (source, held, hold[0], ENGINE))
+                            (source, 0.0 if verdict["uncapped"] else held, hold[0], ENGINE))
                 verdict["held_usd"] = held if cur.fetchall() else 0.0
         return verdict
 

@@ -67,10 +67,26 @@ def check(name: str, spec: object) -> dict[str, Any]:
         # Replaced by `thinking`; a row still naming it would otherwise run with its cap dropped.
         "reasoning_effort" in spec,
         meter == "spend" and (type(spec.get("daily_usd")) not in (int, float) or spec["daily_usd"] <= 0),
+        "uncapped_until" in spec and (meter != "spend" or not aware(spec["uncapped_until"])),
     ]
     if any(problems):
         raise ValueError(f"model {name}: invalid or incomplete row")
     return {"draft": [], "decline": [], "prompt": "stdin", "output": "events", "meter_key": name, **spec}
+
+
+def aware(value: object) -> bool:
+    """An ISO time with a zone: the only form a dated window may take."""
+    try:
+        return isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def uncapped_until(spec: dict[str, Any]) -> datetime | None:
+    """A validated `spend` row's dated uncapped window: before it, the row's dollar lines do not
+    stop it (budget.spend_allowed); at it, they apply again with no edit. None means capped."""
+    value = spec.get("uncapped_until")
+    return None if value is None else datetime.fromisoformat(value)
 
 
 def table(config: object) -> dict[str, dict[str, Any]]:

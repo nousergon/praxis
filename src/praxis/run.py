@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from praxis.ledger import SHA, Claim, Issue, Ledger, LostLease
-from praxis.models import argv
+from praxis.models import argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary
 
 
@@ -197,7 +197,8 @@ class Runner:
                 result[name] = None if verdict["allowed"] is True else verdict["reason"]
             else:
                 verdict = self.ledger.spend(meter, source="praxis-" + name, daily_usd=spec["daily_usd"],
-                                            now=now, line_sources=self.line_sources(name))
+                                            now=now, line_sources=self.line_sources(name),
+                                            uncapped_until=uncapped_until(spec))
                 result[name] = None if verdict["allowed"] is True else verdict["reason"]
                 self.spend_left[name] = verdict["left_usd"] if verdict["allowed"] is True else 0.0
                 self.meters[name] = (meter, now)
@@ -218,7 +219,8 @@ class Runner:
         want = meter.get("max_call_usd") if step == "review" else None
         verdict = self.ledger.spend(meter, source="praxis-" + name, daily_usd=self.models[name]["daily_usd"],
                                     now=admitted, hold=(claim, want if type(want) in (int, float) else None),
-                                    line_sources=self.line_sources(name))
+                                    line_sources=self.line_sources(name),
+                                    uncapped_until=uncapped_until(self.models[name]))
         return verdict.get("held_usd", 0.0)
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
