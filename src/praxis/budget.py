@@ -38,7 +38,8 @@ def evaluate(meter: dict[str, Any], previous: dict[str, Any], now: datetime) -> 
 
 
 def spend_allowed(meter: dict[str, Any], own_spent: float | None, now: datetime, *,
-                  own_today: float | None = None, daily_usd: float | None = None) -> dict[str, Any]:
+                  own_today: float | None = None, daily_usd: float | None = None,
+                  uncapped_until: datetime | None = None) -> dict[str, Any]:
     """A dollar line per period and a daily line: the period line less every known spend and the
     next call's bound must still cover the reserve, and today's own spend plus that bound must fit
     the daily line. Any missing, stale or malformed field, a missing daily line included, stops it.
@@ -46,6 +47,10 @@ def spend_allowed(meter: dict[str, Any], own_spent: float | None, now: datetime,
     `spent_usd` is the operator's reading of other consumers of the same line; `own_spent` and
     `own_today` are this model's own recorded spend in the period and in the sweep day (an
     unpriced call counts at its bound).
+
+    Before an operator's dated `uncapped_until`, neither line stops the model and the headroom is
+    unbounded, but every figure must still be known: an unknown, stale or malformed meter stops it
+    exactly as with the lines. At `uncapped_until` the lines apply again with no edit.
     """
     result: dict[str, Any] = {"allowed": False, "reason": "unknown or invalid spend meter"}
     try:
@@ -60,15 +65,22 @@ def spend_allowed(meter: dict[str, Any], own_spent: float | None, now: datetime,
             return result
         if not (start <= now < end and 0 <= (now - observed).total_seconds() <= age and nxt > 0):
             return result
+        if uncapped_until is not None and uncapped_until.tzinfo is None:
+            return result
         period = line - spent - own_spent - nxt >= reserve
         today = own_today + nxt <= daily_usd
         reason = ("within line" if period and today else "daily stop reached" if period
                   else "period line reached")
         left = min(daily_usd - own_today, line - spent - own_spent - reserve)
+        uncapped = uncapped_until is not None and now < uncapped_until
+        if uncapped and uncapped_until is not None:
+            period, today, left = True, True, math.inf
+            reason = f"uncapped until {uncapped_until.isoformat()}"
         return {"allowed": period and today, "reason": reason, "left_usd": max(left, 0.0),
                 "line_usd": line, "spent_usd": spent, "own_spent_usd": own_spent,
                 "own_today_usd": own_today, "daily_usd": daily_usd,
-                "next_call_usd": nxt, "reserve_usd": reserve, "period_start": meter["period_start"],
+                "next_call_usd": nxt, "reserve_usd": reserve, "uncapped": uncapped,
+                "period_start": meter["period_start"],
                 "period_end": meter["period_end"], "observed_at": meter["observed_at"]}
     except (KeyError, TypeError, ValueError, OverflowError):
         return result

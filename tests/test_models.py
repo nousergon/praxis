@@ -40,6 +40,19 @@ def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change):
         table({})
 
 
+@pytest.mark.parametrize("window", ["2026-12-17T16:00:00", "next week", 1765987200])
+def test_an_uncapped_window_without_an_aware_time_is_refused(window):
+    with pytest.raises(ValueError, match="invalid or incomplete row"):
+        table({"gemini": {**MODELS["gemini"], "uncapped_until": window}})
+
+
+def test_an_uncapped_window_on_a_row_with_no_dollar_line_is_refused():
+    with pytest.raises(ValueError, match="invalid or incomplete row"):
+        table({"codex": {**MODELS["codex"], "uncapped_until": "2026-12-17T16:00:00+00:00"}})
+    row = table({"gemini": {**MODELS["gemini"], "uncapped_until": "2026-12-17T16:00:00+00:00"}})["gemini"]
+    assert row["daily_usd"] == MODELS["gemini"]["daily_usd"]  # the line that returns at the window's end
+
+
 def test_a_spend_model_without_its_own_daily_line_is_refused():
     row = {key: value for key, value in MODELS["gemini"].items() if key != "daily_usd"}
     with pytest.raises(ValueError, match="invalid or incomplete row"):

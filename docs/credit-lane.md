@@ -73,6 +73,7 @@ code. Adding a model is a row plus its name in an order, and nothing else:
 | `meter` | `pace` (usage meter with a daily allowance, read from `meter_key`), `credit` (proxy admission), `spend` (dollar line per period from `meter_key`, spent by every `spend` row with that `meter_key` together, plus `daily_usd`, this model's own daily line) |
 | `draft_argv`, `review_argv`, `prompt`, `output` | `cli`: the commands, the prompt on `stdin` or as the last `arg`, and an `events` stream or one `result` object |
 | `target`, `provider`, `max_tokens` | `credit` and `chat`: the router name, the provider the route must name, and the output parameter |
+| `uncapped_until` | `spend`, optional: an ISO time with a zone. Before it, neither dollar line (the period line nor `daily_usd`) stops the model and a step holds no headroom; every call is still priced and recorded, and an unknown, stale or malformed meter still stops it. At it, both lines apply again with no edit, so a trial without a cap ends on its own |
 | `thinking` | `chat`, optional: a thinking level the target model declares in the router's registry (for example `low`). The router checks it and returns the request fields it sends; a route that does not echo the level refuses the client |
 
 A row with a missing or unknown field refuses the whole table; a `spend` row without `daily_usd`
