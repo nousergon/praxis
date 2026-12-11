@@ -63,12 +63,29 @@ def git(path: Path | str, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
 
 
+def isolate_git(path: Path, hooks: Path) -> None:
+    """Keep a fixture repo off the operator's git config.
+
+    Global ``commit.gpgsign`` makes ``git commit`` wait on a signer. Under the suite that wait
+    exceeded the adapter's command timeout. An empty ``core.hooksPath`` and fsmonitor off keep
+    the same commands from running operator hooks or a filesystem monitor.
+    """
+    git(path, "config", "commit.gpgsign", "false")
+    git(path, "config", "core.hooksPath", str(hooks))
+    git(path, "config", "core.fsmonitor", "false")
+    git(path, "config", "core.untrackedCache", "false")
+
+
 @pytest.fixture
 def repository(tmp_path: Path) -> Repository:
     remote = tmp_path / "remote.git"
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
     subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
     repo = tmp_path / "checkout"
     subprocess.run(["git", "clone", str(remote), str(repo)], check=True, capture_output=True)
+    isolate_git(repo, hooks)
+    isolate_git(remote, hooks)
     git(repo, "config", "user.email", "test@example.invalid")
     git(repo, "config", "user.name", "Test")
     (repo / "example.txt").write_text("before\n")
@@ -189,6 +206,22 @@ def test_draft_outside_issue_files_is_refused_before_push(repository: Repository
         "drafted": False, "pushed": False, "family": "openai",
         "reason": "draft changed 1 file(s) outside the issue files"}
     assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def test_the_fixture_repo_does_not_sign_and_has_no_hooks(repository: Repository) -> None:
+    """A fixture commit must not wait on a signer or an operator hook.
+
+    Global commit signing made ``git commit`` block past the adapter's command timeout.
+    """
+    _, repo, _ = repository
+    assert git(repo, "config", "--get", "commit.gpgsign") == "false"
+    hooks = Path(git(repo, "config", "--get", "core.hooksPath"))
+    assert hooks.is_dir() and not any(hooks.iterdir())
+    assert git(repo, "config", "--get", "core.fsmonitor") == "false"
+    (repo / "example.txt").write_text("unsigned\n")
+    git(repo, "add", "example.txt")
+    git(repo, "commit", "-m", "unsigned")
+    assert git(repo, "log", "-1", "--format=%G?") == "N"
 
 
 def test_a_draft_with_no_declared_files_is_bounded_by_the_route_gate_only(repository: Repository) -> None:
