@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 from uuid import uuid4
 
 from praxis.process import CommandFailed
@@ -11,67 +12,95 @@ from praxis.process import CommandFailed
 if TYPE_CHECKING:
     from praxis.run import Runner
 
+Transport = Literal["cli", "credit", "chat"]
+Meter = Literal["pace", "credit", "spend"]
+Complexity = Literal["low", "mid", "high"]
+Visibility = Literal["public", "private"]
+
 #: How a model is reached. `cli` runs a configured agent command; `credit` and `chat` call a
 #: router-resolved loopback egress route (the Anthropic Messages wire and the OpenAI chat wire).
-TRANSPORTS = ("cli", "credit", "chat")
+TRANSPORTS: tuple[Transport, ...] = ("cli", "credit", "chat")
 #: How a model is stopped. `pace` reads a usage meter with a daily allowance; `credit` asks the
 #: custodial proxy to admit the next call; `spend` is a dollar line per period plus a daily line.
-METERS = ("pace", "credit", "spend")
-COMPLEXITIES = ("low", "mid", "high")
+METERS: tuple[Meter, ...] = ("pace", "credit", "spend")
+COMPLEXITIES: tuple[Complexity, ...] = ("low", "mid", "high")
 #: A chat row's optional `thinking`: a level its model declares in the router's registry. The router
 #: checks it and returns the request fields that level sends, so Praxis holds no per-provider mapping.
 #: A provider bills thinking as output and counts it against `max_tokens` (2026-12-08: a draft turn
 #: ended at the token bound with 327 visible tokens), so a row lowers thinking to leave the bound for
 #: the turn's own output.
 THINKING_LEVEL = re.compile(r"[a-z][a-z0-9_-]{0,31}")
-VISIBILITIES = ("public", "private")
+VISIBILITIES: tuple[Visibility, ...] = ("public", "private")
 #: A mark the operator's intake puts on an item (e.g. `red_line`), which a row's `decline` names.
 MARK = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: Fields each transport needs before it may be listed in an order.
-NEEDS = {"cli": ("review_argv",), "credit": ("target", "provider"),
-         "chat": ("target", "provider", "max_tokens")}
+NEEDS: dict[Transport, tuple[str, ...]] = {"cli": ("review_argv",), "credit": ("target", "provider"),
+                                           "chat": ("target", "provider", "max_tokens")}
+
+
+def _is_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _is_seq(value: object) -> TypeGuard[list[object] | tuple[object, ...]]:
+    return isinstance(value, (list, tuple))
+
+
+def _is_dict(value: object) -> TypeGuard[Mapping[object, object]]:
+    return isinstance(value, dict)
+
+
+def _is_transport(value: object) -> TypeGuard[Transport]:
+    return isinstance(value, str) and value in TRANSPORTS
 
 
 def words(value: object, allowed: tuple[str, ...]) -> bool:
-    return isinstance(value, list) and len(value) == len(set(value)) and set(value) <= set(allowed)
+    return (_is_list(value) and all(isinstance(item, str) for item in value)
+            and len(value) == len(set(value)) and set(value) <= set(allowed))
 
 
 def marks(value: object) -> bool:
     """Distinct item marks: a row's `decline` list, or an item's `marks`."""
-    return (isinstance(value, (list, tuple)) and len(value) == len(set(value))
-            and all(isinstance(m, str) and MARK.fullmatch(m) for m in value))
+    return (_is_seq(value) and all(isinstance(m, str) and MARK.fullmatch(m) for m in value)
+            and len(value) == len(set(value)))
 
 
 def argv(value: object) -> bool:
-    return isinstance(value, list) and bool(value) and all(isinstance(a, str) and a for a in value)
+    return _is_list(value) and bool(value) and all(isinstance(a, str) and a for a in value)
 
 
 def check(name: str, spec: object) -> dict[str, Any]:
     """One validated model row. Anything missing or unknown refuses the whole table."""
-    if not isinstance(spec, dict):
+    if not _is_dict(spec):
         raise TypeError(f"model {name}: not an object")
     transport, meter = spec.get("transport"), spec.get("meter")
+    needs = NEEDS[transport] if _is_transport(transport) else ()
+    daily = spec.get("daily_usd")
+    thinking = spec.get("thinking")
+    family = spec.get("family")
     problems = [
-        not isinstance(spec.get("family"), str) or not spec["family"],
-        transport not in TRANSPORTS, meter not in METERS,
+        not isinstance(family, str) or not family,
+        not _is_transport(transport), meter not in METERS,
         not words(spec.get("draft", []), COMPLEXITIES),
         not words(spec.get("visibility"), VISIBILITIES) or not spec.get("visibility"),
         not marks(spec.get("decline", [])),
         spec.get("prompt", "stdin") not in ("stdin", "arg"),
         spec.get("output", "events") not in ("events", "result"),
-        any(spec.get(key) in (None, "", []) for key in NEEDS.get(transport, ())),
+        any(spec.get(key) in (None, "", []) for key in needs),
         any(key in spec and not argv(spec[key]) for key in ("draft_argv", "review_argv")),
         transport == "cli" and bool(spec.get("draft")) and not argv(spec.get("draft_argv")),
-        "thinking" in spec and (transport != "chat" or not isinstance(spec["thinking"], str)
-                                or not THINKING_LEVEL.fullmatch(spec["thinking"])),
+        "thinking" in spec and (transport != "chat" or not isinstance(thinking, str)
+                                or not THINKING_LEVEL.fullmatch(thinking)),
         # Replaced by `thinking`; a row still naming it would otherwise run with its cap dropped.
         "reasoning_effort" in spec,
-        meter == "spend" and (type(spec.get("daily_usd")) not in (int, float) or spec["daily_usd"] <= 0),
+        meter == "spend" and (not isinstance(daily, (int, float)) or type(daily) not in (int, float)
+                              or daily <= 0),
         "uncapped_until" in spec and (meter != "spend" or not aware(spec["uncapped_until"])),
     ]
     if any(problems):
         raise ValueError(f"model {name}: invalid or incomplete row")
-    return {"draft": [], "decline": [], "prompt": "stdin", "output": "events", "meter_key": name, **spec}
+    return {"draft": [], "decline": [], "prompt": "stdin", "output": "events", "meter_key": name,
+            **{str(k): v for k, v in spec.items()}}
 
 
 def aware(value: object) -> bool:
@@ -91,7 +120,7 @@ def uncapped_until(spec: dict[str, Any]) -> datetime | None:
 
 def table(config: object) -> dict[str, dict[str, Any]]:
     """The validated model table; an empty or malformed table means no model may run."""
-    if not isinstance(config, dict) or not config:
+    if not _is_dict(config) or not config:
         raise ValueError("no model table configured")
     return {str(name): check(str(name), spec) for name, spec in config.items()}
 
@@ -102,7 +131,7 @@ def probe(runner: Runner, name: str, send: bool) -> dict[str, Any]:
     if name not in runner.models:
         raise ValueError("model is not in the model table")
     budget = runner.adapters.invoke("budget", {"lane": name, "models": [name]})
-    refusal = runner.refusals(budget if isinstance(budget, dict) else {}, datetime.now(UTC), [name])[name]
+    refusal = runner.refusals(budget, datetime.now(UTC), [name])[name]
     run_id = "probe-" + uuid4().hex
     try:
         report = runner.invoke("probe", {"model": name, "lane": name, "run_id": run_id, "claim": run_id,
@@ -114,7 +143,6 @@ def probe(runner: Runner, name: str, send: bool) -> dict[str, Any]:
     return {**report, "stop": refusal or "allowed", "ok": ok}
 
 
-
 def canary(runner: Runner, name: str) -> dict[str, Any]:
     """A family's first switch-on: `probe --send`, then the runner's one item end to end; ok only landed."""
     report = probe(runner, name, True)
@@ -122,10 +150,11 @@ def canary(runner: Runner, name: str) -> dict[str, Any]:
     return {**report, "canary": outcome, "ok": outcome == "landed"}
 
 
-def dated(config: dict, key: str, keys: set[str], now: datetime | None = None) -> dict:
+def dated(config: dict[str, Any], key: str, keys: set[str], now: datetime | None = None) -> dict[str, Any]:
     """`config[key]` with `config[key + "_until"]`'s `keys` applied while its aware `until` has not
     passed, so a one-day setting reverts with no edit. A malformed window is a configuration error."""
-    standing, window = config.get(key, {}), config.get(key + "_until")
+    standing: dict[str, Any] = config.get(key, {})
+    window = config.get(key + "_until")
     if window is None:
         return standing
     until = datetime.fromisoformat(window["until"])

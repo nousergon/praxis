@@ -15,7 +15,7 @@ dependencies = ["psycopg2-binary>=2.9", "nousergon-lib>=0.124.253"]
 praxis-run = "praxis.run:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "ruff>=0.6", "basedpyright>=1.40,<2"]
 postgres = ["psycopg2-binary>=2.9"]
 
 [tool.hatch.build.targets.wheel]
@@ -36,3 +36,9 @@ ignore = ["TRY003"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.basedpyright]
+typeCheckingMode = "strict"
+include = ["src", "scripts", "tests"]
+pythonVersion = "3.11"
+

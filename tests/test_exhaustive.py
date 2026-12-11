@@ -1,0 +1,89 @@
+"""Closed-set exhaustiveness: unknown members raise AssertionError and fail static type checks."""
+from datetime import UTC, datetime
+from typing import Any, ClassVar
+
+import pytest
+
+from praxis.ledger import Claim, Ledger, previous_stages, requeue_bucket
+from praxis.run import Runner
+from praxis.verdict import cli_text
+
+
+def _claim() -> Claim:
+    return Claim(
+        repo="example/project",
+        issue=1,
+        token="tok",
+        specification={"repo": "example/project", "issue": 1, "complexity": "low"},
+        visibility="public",
+    )
+
+
+def test_cli_text_rejects_unknown_output_form() -> None:
+    bad: Any = "yaml"
+    with pytest.raises(AssertionError):
+        cli_text("{}", bad)
+
+
+def test_previous_stages_rejects_unknown_stage() -> None:
+    bad: Any = "archived"
+    with pytest.raises(AssertionError):
+        previous_stages(bad)
+
+
+def test_requeue_bucket_rejects_unknown_action() -> None:
+    bad: Any = "defer"
+    with pytest.raises(AssertionError):
+        requeue_bucket(bad)
+
+
+def test_runner_refusals_rejects_unknown_meter() -> None:
+    class StubAdapters:
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return {}
+
+    models: dict[str, dict[str, Any]] = {
+        "m": {
+            "family": "a", "transport": "cli", "meter": "unknown_meter",
+            "meter_key": "m", "draft": ["low"], "visibility": ["public"], "decline": [],
+        },
+    }
+    runner = Runner(Ledger("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models)
+    with pytest.raises(AssertionError):
+        runner.refusals({}, datetime.now(UTC), ["m"])
+
+
+def test_runner_refused_rejects_unknown_step() -> None:
+    class StubAdapters:
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return {}
+
+    models: dict[str, dict[str, Any]] = {
+        "m": {
+            "family": "a", "transport": "cli", "meter": "pace",
+            "meter_key": "m", "draft": ["low"], "visibility": ["public"], "decline": [],
+        },
+    }
+    runner = Runner(Ledger("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models)
+    bad_step: Any = "review"
+    with pytest.raises(AssertionError):
+        runner.refused(_claim(), bad_step, {"pushed": False, "reason": "nope"})
+
+
+def test_runner_settle_rejects_unknown_settled_kind() -> None:
+    class StubAdapters:
+        commands: ClassVar[dict[str, list[str]]] = {"close": ["close"]}
+
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return {}
+
+    models: dict[str, dict[str, Any]] = {
+        "m": {
+            "family": "a", "transport": "cli", "meter": "pace",
+            "meter_key": "m", "draft": ["low"], "visibility": ["public"], "decline": [],
+        },
+    }
+    runner = Runner(Ledger("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models)
+    bad_kind: Any = "duplicate"
+    with pytest.raises(KeyError):
+        runner.settle(bad_kind, _claim(), {}, {}, [], False)
