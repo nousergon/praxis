@@ -172,6 +172,32 @@ def test_a_setup_failed_before_a_model_call_never_spends_the_items_one_retry(led
     assert ledger.requeue(keys, reason="again", before=later()) == 0
 
 
+@pytest.mark.parametrize("never_judged", [
+    'draft: adapter command failed: python exited 1: GateCouldNotRun: python exited 2: '
+    '{"error": "TimeoutExpired"}',
+    "draft: adapter command failed: python exited 1: GateCouldNotRun: python exited 2: "
+    "...bin/node] | 4: 0xee18b5",
+    "draft refused before push: draft checks red: the landing gate did not finish before the "
+    "draft step deadline",
+    "checks did not pass at the exact head: the landing gate did not start before the step deadline",
+    "draft: adapter command failed: python exited 1: TimeoutExpired",
+])
+def test_a_gate_that_never_judged_the_draft_never_spends_the_items_one_retry(ledger, never_judged):
+    """2026-12-11: gates sharing one memory-capped service timed out, waited out their host permit
+    or crashed, and 14 ready items that had already used their one requeue on such a failure stayed
+    needs_fix while the ready queue sat at zero. A gate that never judged the draft says nothing
+    about the item: it never counts, so the item keeps its retry; a real failure still counts."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    ledger.advance(ledger.claim(60), "needs_fix", reason="draft: ValueError")
+    assert ledger.requeue(keys, reason="first retry", before=later()) == 1
+    ledger.advance(ledger.claim(60), "needs_fix", reason=never_judged)
+    assert ledger.requeue(keys, reason="gate retry", before=later()) == 1
+    red = "draft refused before push: draft checks red: tests red"
+    ledger.advance(ledger.claim(60), "needs_fix", reason=red)
+    assert ledger.requeue(keys, reason="again", before=later()) == 0
+
+
 def test_uncertain_landing_and_expired_lease_are_never_requeued(ledger):
     for number, why in ((1, "land: ValueError; landing uncertain; reconcile remote before retry"),
                         (2, "lease expired; inspect external effects before retry")):
