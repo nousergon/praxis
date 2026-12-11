@@ -580,7 +580,7 @@ def test_found_done_with_no_reviewer_of_another_family_is_a_needs_fix_and_closes
     ledger.admit(issue())
     adapters = FoundAdapters()
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS,
-                    review_waiver={"active": True, "until": "2999-01-01T00:00:00+00:00"})
+                    review_waiver={"active": True, "complexities": ["low"]})
     assert runner.once() == "needs_fix"
     assert adapters.effects[-1] == "draft"
     assert ledger.get("example/project", 1)["reason"] == (
