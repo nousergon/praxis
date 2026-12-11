@@ -196,7 +196,8 @@ def test_review_waiver_lands_a_listed_complexity_on_checks_with_a_waived_review_
     review = ledger.get("example/project", 1)["history"][3]["evidence"]
     assert (review["review"], review["verdict"], review["complexity"]) == ("waived", "waived", "low")
     assert ledger._execute("SELECT reviewer FROM praxis.runs")[0]["reviewer"] == "waived"
-    assert (selected(ledger)["review_waived"], selected(ledger)["waived"]) == (["low"], True)
+    assert selected(ledger)["review_waived"] == {"complexities": ["low"], "drafters": []}
+    assert selected(ledger)["waived"] is True
 
 
 def test_review_waiver_lands_on_checks_before_its_optional_hard_stop(ledger):  # noqa: F811
@@ -246,6 +247,43 @@ def test_an_item_with_no_complexity_is_never_waived(ledger):  # noqa: F811
     assert "draft" not in pool.effects and ledger.get("example/project", 1)["stage"] == "ready"
 
 
+MID_DRAFTER = {**MODELS, "claude-api": {**MODELS["claude-api"], "draft": ["low", "mid", "high"]}}
+
+
+def test_a_listed_drafter_lands_any_complexity_on_checks_before_the_hard_stop(ledger):  # noqa: F811
+    from dataclasses import replace
+    ledger.admit(replace(issue(), complexity="high"))
+    later = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    waiver = {"active": True, "complexities": ["low"], "drafters": ["claude-api"], "until": later}
+    pool = Pool(stopped={"codex", "gemini"})
+    assert run(ledger, pool, models=MID_DRAFTER, review_waiver=waiver) == "landed"
+    assert pool.reviews == []
+    review = ledger.get("example/project", 1)["history"][3]["evidence"]
+    assert (review["verdict"], review["complexity"], review["drafter"]) == ("waived", "high", "claude-api")
+    assert selected(ledger)["review_waived"]["drafters"] == ["claude-api"]
+
+
+def test_an_unlisted_drafter_is_reviewed_under_a_drafter_waiver(ledger):  # noqa: F811
+    from dataclasses import replace
+    ledger.admit(replace(issue(), complexity="mid"))
+    waiver = {"active": True, "drafters": ["codex"]}
+    pool = Pool()
+    assert run(ledger, pool, models=MID_DRAFTER, review_waiver=waiver) == "landed"
+    assert pool.reviews == ["codex"]
+    ledger.admit(replace(issue(2), complexity="mid"))
+    pool = Pool(stopped={"codex", "gemini"})
+    assert run(ledger, pool, models=MID_DRAFTER, review_waiver=waiver) == "idle"
+    assert "draft" not in pool.effects and ledger.get("example/project", 2)["stage"] == "ready"
+
+
+def test_a_listed_drafter_never_lands_an_item_with_no_complexity(ledger):  # noqa: F811
+    ledger.admit(issue())
+    ledger._execute("UPDATE praxis.issue_ledger SET specification=specification-'complexity'")
+    pool = Pool(stopped={"codex", "gemini"})
+    assert run(ledger, pool, review_waiver={"active": True, "drafters": ["claude-api"]}) == "idle"
+    assert "draft" not in pool.effects
+
+
 def test_a_reviewer_answering_waived_is_no_pass(ledger):  # noqa: F811
     ledger.admit(issue())
     pool = Pool()
@@ -267,6 +305,14 @@ def test_a_reviewer_answering_waived_is_no_pass(ledger):  # noqa: F811
     {"active": True, "complexities": ["low"], "until": "2000-01-01T00:00:00+00:00"},
     {"active": True, "complexities": ["low"], "until": "2099-01-01"},
     {"active": True, "complexities": ["low"], "until": "soon"},
+    {"active": True, "drafters": ["claude-api"], "until": "2000-01-01T00:00:00+00:00"},
+    {"active": True, "complexities": ["low"], "drafters": ["claude-api"], "until": "2000-01-01T00:00:00Z"},
+    {"active": True, "drafters": ["claude-api"], "until": "2099-01-01"},
+    {"active": True, "drafters": []},
+    {"active": True, "drafters": "claude-api"},
+    {"active": True, "drafters": ["claude-api", "nobody"]},
+    {"active": True, "complexities": ["low"], "drafters": []},
+    {"active": False, "drafters": ["claude-api"]},
     ["low"],
     "low",
 ])

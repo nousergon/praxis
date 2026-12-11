@@ -86,14 +86,16 @@ and asks that item's reviewers in order. A reviewer whose call fails (a usage re
 is replaced by the next one; a verdict is never asked of a second reviewer.
 `praxis.runs.reviewer` records who reviewed each item.
 
-`review_waiver: {"active": true, "complexities": ["low"]}` lands an item of a listed complexity on
-checks and the authority check alone, without review, while switched on; an optional `"until"`
-(an ISO time with zone) is a hard stop. Every other item is reviewed as above, and an item whose
-complexity is missing or unknown is never waived. A waived item's review step is recorded as
-`waived` (`praxis.runs.reviewer` and the review evidence), never as a pass, and a red line's merge
-is still held. Under a waiver, an item of a listed complexity is claimed even when no reviewer is
-allowed or may see it. Off, expired or malformed (including a missing, empty or unknown
-`complexities`) means review first.
+`review_waiver: {"active": true, "complexities": ["low"], "drafters": ["<model>"]}` lands an item
+on checks and the authority check alone, without review, when its complexity is listed or the model
+that drafted it is listed. Either list may be left out, but not both. An optional `"until"` (an ISO
+time with zone) is a hard stop on the whole waiver. Every other item is reviewed as above, and an
+item whose complexity is missing or unknown is never waived. A waived item's review step is
+recorded as `waived` (`praxis.runs.reviewer`, and review evidence naming the complexity and the
+drafter), never as a pass, and a red line's merge is still held. Under a waiver, an item the drafter
+may land unreviewed is claimed even when no reviewer is allowed or may see it. A waiver that is off,
+expired or malformed waives nothing, and every item is reviewed first. Malformed includes an empty
+list, an unknown complexity or model name, and a naive `until`.
 
 ## Turning a model on
 

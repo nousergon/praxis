@@ -128,6 +128,12 @@ def drafted(draft: dict[str, Any], family: str) -> tuple[str, str]:
     return head, branch
 
 
+def waivable(rule: tuple[tuple[str, ...], tuple[str, ...]], drafter: str) -> tuple[str, ...]:
+    """Pure. The complexities a waiver (`Runner.waived`) lands on checks alone for this drafter."""
+    complexities, drafters = rule
+    return COMPLEXITIES if drafter in drafters else complexities
+
+
 def select(drafters: list[str], reviewers: list[str], refusals: dict[str, str | None],
            models: dict[str, dict[str, Any]], waived: bool = False) -> list[tuple[str, list[str]]]:
     """Each allowed drafter, in order, with its allowed opposite-family reviewers, in order.
@@ -193,26 +199,35 @@ class Runner:
             self.heartbeat)
         log(claim.token, "heartbeat", outcome, "praxis-" + self.lane)
 
-    def waived(self, now: datetime) -> tuple[str, ...]:
-        """The complexities the operator's review waiver lands on checks alone: `{"active": true,
-        "complexities": [...]}`, with an optional aware `until` as a hard stop. An item is waived only
-        when its own complexity is listed, so a missing or unknown one is reviewed (fail closed).
+    def waived(self, now: datetime) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """The operator's review waiver as (complexities, drafters): `{"active": true, "complexities":
+        [...], "drafters": [...]}`, either list optional but not both, with an optional aware `until`
+        as a hard stop on the whole waiver. An item lands on checks alone when its own complexity is
+        listed or its drafter is (`waivable`); a missing or unknown complexity is always reviewed.
 
-        Off, expired or malformed waives nothing: review-first is the default and the fallback.
+        Off, expired or malformed (an empty list, an unknown complexity or model) waives nothing:
+        review-first is the default and the fallback.
         """
-        waiver = self.review_waiver
+        waiver, none = self.review_waiver, ((), ())
         try:
-            listed, until = waiver["complexities"], waiver.get("until")
-            if (waiver.get("active") is not True or type(listed) is not list or not listed
-                    or not all(isinstance(c, str) and c in COMPLEXITIES for c in listed)):
-                return ()
+            if waiver.get("active") is not True or not ({"complexities", "drafters"} & waiver.keys()):
+                return none
+            known = {"complexities": COMPLEXITIES, "drafters": tuple(self.models)}
+            rule = []
+            for key, allowed in known.items():
+                listed = waiver.get(key, [])
+                if type(listed) is not list or (key in waiver and not listed) or not all(
+                        isinstance(v, str) and v in allowed for v in listed):
+                    return none
+                rule.append(tuple(dict.fromkeys(listed)))
+            until = waiver.get("until")
             if until is not None:
                 stop = datetime.fromisoformat(until)
                 if stop.tzinfo is None or now >= stop:
-                    return ()
-            return tuple(dict.fromkeys(listed))
+                    return none
+            return rule[0], rule[1]
         except (AttributeError, KeyError, TypeError, ValueError):
-            return ()
+            return none
 
     def refusals(self, budget: dict[str, Any], now: datetime,
                  names: list[str]) -> dict[str, str | None]:
@@ -326,32 +341,33 @@ class Runner:
 
     def pick(self) -> tuple[Claim, list[str], bool] | str:
         """Claim the first ready item for the first allowed drafter with an allowed reviewer (or, under
-        a review waiver, of a waived complexity), and record that pairing with every refusal and
+        a review waiver, an item it may land unreviewed), and record that pairing with every refusal and
         whether the item's review is waived; or the idle or budget_stop outcome."""
         if self.trace_spool is not None:
             from praxis.telemetry import drain
             drain(self.ledger, self.trace_spool)
         self.ledger.recover()
-        waivable = self.waived(datetime.now(UTC))
+        rule = self.waived(datetime.now(UTC))
         names = list(dict.fromkeys(self.drafters + self.reviewers))
         budget = self.adapters.invoke("budget", {"lane": self.lane, "models": names})
         now = datetime.now(UTC)
         refusals = self.refusals(budget if isinstance(budget, dict) else {}, now, names)
         selection: dict[str, Any] = {"at": now.isoformat(), "drafters": self.drafters,
                                      "reviewers": self.reviewers, "refusals": refusals,
-                                     "review_waived": list(waivable),
+                                     "review_waived": {"complexities": list(rule[0]),
+                                                       "drafters": list(rule[1])},
                                      "no_draft_adapter": [d for d in self.drafters
                                                           if not self.models[d]["draft"]]}
-        pairs = select(self.drafters, self.reviewers, refusals, self.models, bool(waivable))
+        pairs = select(self.drafters, self.reviewers, refusals, self.models, any(rule))
         seen = {name: self.models[name]["visibility"] for name in self.models}
         if self.publish is not None and pairs:
             selection["published"] = self.ledger.publish(self.publish)
         for drafter, reviewers in pairs:
-            # First an item a reviewer may see; else, under a waiver, an item of a waived complexity.
+            # First an item a reviewer may see; else, under a waiver, an item it may land unreviewed.
             row = self.models[drafter]
             reviewed = tuple(v for v in seen[drafter] if any(v in seen[r] for r in reviewers))
             lanes = ((tuple(row["draft"]), reviewed),
-                     (tuple(c for c in row["draft"] if c in waivable), tuple(seen[drafter])))
+                     (tuple(c for c in row["draft"] if c in waivable(rule, drafter)), tuple(seen[drafter])))
             claim = next((c for complexities, visibilities in lanes if complexities and visibilities
                           and (c := self.ledger.claim(self.lease_seconds, complexities=complexities,
                                                       lane=drafter, visibilities=visibilities,
@@ -364,7 +380,7 @@ class Runner:
             self.ledger.record_selection(now, selection)
             return "idle" if pairs else "budget_stop"
         reviewers = [r for r in reviewers if claim.visibility in seen[r]]
-        waiver = claim.specification.get("complexity") in waivable
+        waiver = claim.specification.get("complexity") in waivable(rule, drafter)
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers, waived=waiver,
                          item=f"{claim.repo}#{claim.issue}")
@@ -399,12 +415,12 @@ class Runner:
         payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
         if waiver:
-            # Operator waiver for this complexity: land on checks alone, recorded as waived, never as
-            # a pass; a red line's merge is still held.
+            # Operator waiver for this complexity or drafter: land on checks alone, recorded as
+            # waived, never as a pass; a red line's merge is still held.
             self.step, self.review_family = "review", ""
             self.run_row(claim, "review", reviewer="waived")
             review = {"head": head, "review": "waived", "family": "", "verdict": "waived",
-                      "complexity": claim.specification["complexity"]}
+                      "complexity": claim.specification["complexity"], "drafter": self.lane}
         else:
             review = self.review(claim, payload, reviewers)
         if (review.get("head") != head or review.get("family") != self.review_family
