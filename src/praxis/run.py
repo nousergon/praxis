@@ -76,6 +76,17 @@ class CommandAdapters:
         return result
 
 
+def review_evidence(review: dict[str, Any]) -> str:
+    """Pure. A failed review's evidence for its needs_fix reason: an `unclear` verdict, then the
+    reviewer's findings (else its reason), masked and bounded; "" for an answer that was no verdict."""
+    if review.get("verdict") not in ("findings", "unclear"):
+        return ""
+    found = review.get("findings")
+    why = "\n".join(map(str, found)) if isinstance(found, list) and found else review.get("reason")
+    return ((": the reviewer says unclear" if review.get("verdict") == "unclear" else "")
+            + (": " + failure_tail(why) if isinstance(why, str) and why else ""))
+
+
 def found_done_comment(claim: Claim, found: dict[str, Any], review: dict[str, Any], lane: str) -> str:
     """Pure. The closing comment of a found-done item: where it was found, the evidence the runner
     read from the base, the reviewer's verdict, and the Generated-by footer."""
@@ -384,7 +395,8 @@ class Runner:
         if (review.get("head") != head or review.get("family") != self.review_family
                 or (not waiver and review.get("family") == self.draft_family)
                 or review.get("verdict") != "pass"):
-            return "needs_fix", self.fail(claim, review, reason="review did not pass at the exact head")
+            return "needs_fix", self.fail(claim, review, reason="review did not pass at the exact head"
+                                          + review_evidence(review))
         self.ledger.advance(claim, "reviewed", head=head, evidence=review)
         check = self.call(claim, "check", payload)
         if check.get("head") != head or check.get("passed") is not True:
@@ -409,7 +421,7 @@ class Runner:
         opposite-family reviewer checks it at that exact base; on a pass the tracker issue is closed
         with the evidence and the verdict, and the item ends `found_done`. Fails closed: no allowed
         reviewer (a review waiver included), no close command, or a reviewer's findings is a needs_fix
-        with the drafter's or reviewer's reason, requeued like any other."""
+        with the drafter's or reviewer's reason; a refusal by review stops for an agent (`REASONS`)."""
         base, found = draft.get("base", ""), draft["found_done"]
         if not isinstance(base, str) or not SHA.fullmatch(base):
             raise ValueError("found done requires the exact base it was found at")

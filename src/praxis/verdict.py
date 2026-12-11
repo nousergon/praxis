@@ -4,6 +4,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
+#: A reviewer's verdicts: `unclear` says the issue does not say what to change, so no draft can meet
+#: it, and stops the item for an agent (`ledger.REASONS`).
+VERDICTS = ("pass", "findings", "unclear")
 #: A Messages-wire reviewer answers through this forced tool, so its verdict arrives as
 #: schema-shaped JSON rather than free text that may carry a fence or a preamble.
 VERDICT_TOOL = {
@@ -12,7 +15,7 @@ VERDICT_TOOL = {
     "input_schema": {
         "type": "object",
         "properties": {
-            "verdict": {"type": "string", "enum": ["pass", "findings"]},
+            "verdict": {"type": "string", "enum": list(VERDICTS)},
             "reason": {"type": "string", "description": "Concise justification."},
             "findings": {"type": "array", "items": {"type": "string"}},
         },

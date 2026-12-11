@@ -138,44 +138,75 @@ def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(le
     assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 1
 
 
-def test_a_failed_draft_goes_back_to_the_shared_queue_until_its_third_attempt_stays(ledger):
-    """The operator's send-back design: a failed draft returns to the shared ready queue, any lane
-    takes the next attempt, and the third counted failure stays needs_fix with its reason."""
-    from praxis.ledger import ATTEMPTS
-    assert ATTEMPTS == 3
+#: One example needs_fix reason per reason code (Brian 12-11 16:18Z question; Adviser proposal).
+REASON_EXAMPLES = {
+    "reconcile": "land: ValueError; landing uncertain; reconcile remote before retry",
+    "setup_failed": "draft: adapter command failed: python exited 1: OSError",
+    "gate_could_not_run": "draft: adapter command failed: python exited 1: TimeoutExpired",
+    "token_limit": "draft refused before push: draft response hit the output token limit",
+    "issue_unclear": "review did not pass at the exact head: the reviewer says unclear: which page?",
+    "found_done_refused": "found done refused by review: the total is still wrong",
+    "checks_red": "draft refused before push: draft checks red: tests red | failing: test_total",
+    "review_findings": "review did not pass at the exact head: the total skips refunds",
+    "draft_failed": "draft: ValueError",
+}
+
+
+@pytest.mark.parametrize("reason_code", list(REASON_EXAMPLES))
+def test_each_failure_reason_maps_to_one_code_and_action(reason_code):
+    """The one table (`REASONS`): every needs_fix reason has one code and one action, and no code
+    goes untested."""
+    from praxis.ledger import OTHER, REASONS, code
+    assert set(REASON_EXAMPLES) == {*REASONS, OTHER}
+    assert code(REASON_EXAMPLES[reason_code]) == reason_code
+
+
+def test_a_fixable_failure_gets_one_more_draft_by_another_model_then_stops_for_an_agent(ledger):
+    """At most two drafts: a fixable failure goes back to the shared queue for a model other than
+    its last drafter; the second counted failure stays needs_fix with its action and code leading
+    its reason, once."""
     ledger.admit(issue())
     keys = [("example/project", 1)]
-    claim = ledger.claim(60)
-    ledger.advance(claim, "needs_fix", reason="draft: ValueError")
+    first = REASON_EXAMPLES["checks_red"]
+    ledger.advance(ledger.claim(60, lane="codex"), "needs_fix", reason=first)
     assert ledger.requeue(keys, reason="requeued after one failure", before=later()) == 1
-    row = ledger.get("example/project", 1)
-    assert row["stage"] == "ready" and row["history"][-1]["reason"] == "requeued after one failure"
-    ledger.advance(ledger.claim(60, lane="deepseek"), "needs_fix", reason="draft: ValueError")
-    assert ledger.requeue(keys, reason="requeued after two failures", before=later()) == 1
-    review = "review did not pass at the exact head"
-    ledger.advance(ledger.claim(60, lane="gemini"), "needs_fix", reason=review)
+    assert ledger.claim(60, lane="codex") is None
+    claim = ledger.claim(60, lane="deepseek")
+    assert claim.failures == (first,)
+    review = REASON_EXAMPLES["review_findings"]
+    ledger.advance(claim, "needs_fix", reason=review)
+    assert ledger.requeue(keys, reason="again", before=later()) == 0
     assert ledger.requeue(keys, reason="again", before=later()) == 0
     row = ledger.get("example/project", 1)
-    assert row["stage"] == "needs_fix" and row["reason"] == "review did not pass at the exact head"
+    assert (row["stage"], row["reason"]) == ("needs_fix", "to_agent: fix (review_findings): " + review)
+
+
+@pytest.mark.parametrize(("reason_code", "then"), [
+    ("token_limit", "to_agent: split"), ("issue_unclear", "to_agent: rewrite"),
+    ("found_done_refused", "to_agent: close")])
+def test_an_item_level_failure_stops_for_an_agent_with_no_retry(ledger, reason_code, then):
+    """A failure that says the item itself must change gets no second draft."""
+    ledger.admit(issue())
+    ledger.advance(ledger.claim(60), "needs_fix", reason=REASON_EXAMPLES[reason_code])
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    reason = REASON_EXAMPLES[reason_code]
+    assert ledger.get("example/project", 1)["reason"] == f"{then} ({reason_code}): {reason}"
 
 
 def test_the_next_claim_carries_the_earlier_counted_failures_oldest_first(ledger):
-    """The failure note: the next drafter, of any lane, is told what failed before. A failure that
-    says nothing about the draft (NO_RETRY_SPENT) is not part of it."""
+    """The brief: the next drafter is told what failed before. A failure that says nothing about the
+    draft (NO_RETRY_SPENT) is not part of it, and spends no draft."""
     ledger.admit(issue())
     keys = [("example/project", 1)]
     claim = ledger.claim(60)
     assert claim.failures == ()
-    first = "draft refused before push: draft checks red: lint red | failing: Ruff check"
+    first = REASON_EXAMPLES["checks_red"]
     ledger.advance(claim, "needs_fix", reason=first)
     ledger.requeue(keys, reason="retry", before=later())
-    gate = "draft: adapter command failed: python exited 1: TimeoutExpired"
+    gate = REASON_EXAMPLES["gate_could_not_run"]
     ledger.advance(ledger.claim(60, lane="deepseek"), "needs_fix", reason=gate)
     ledger.requeue(keys, reason="retry", before=later())
-    second = "review did not pass at the exact head"
-    ledger.advance(ledger.claim(60, lane="gemini"), "needs_fix", reason=second)
-    ledger.requeue(keys, reason="retry", before=later())
-    assert ledger.claim(60, lane="codex").failures == (first, second)
+    assert ledger.claim(60, lane="gemini").failures == (first,)
 
 
 @pytest.mark.parametrize("setup", [
@@ -191,12 +222,10 @@ def test_a_setup_failed_before_a_model_call_never_spends_one_of_the_items_attemp
     keys = [("example/project", 1)]
     ledger.advance(ledger.claim(60), "needs_fix", reason="draft: ValueError")
     assert ledger.requeue(keys, reason="first retry", before=later()) == 1
-    ledger.advance(ledger.claim(60), "needs_fix", reason=setup)
+    ledger.advance(ledger.claim(60, lane="deepseek"), "needs_fix", reason=setup)
     assert ledger.requeue(keys, reason="setup retry", before=later()) == 1
     assert ledger.get("example/project", 1)["stage"] == "ready"
-    ledger.advance(ledger.claim(60), "needs_fix", reason="draft: ValueError")
-    assert ledger.requeue(keys, reason="second retry", before=later()) == 1
-    ledger.advance(ledger.claim(60), "needs_fix", reason="draft: ValueError")
+    ledger.advance(ledger.claim(60, lane="deepseek"), "needs_fix", reason="draft: ValueError")
     assert ledger.requeue(keys, reason="again", before=later()) == 0
 
 
@@ -219,12 +248,10 @@ def test_a_gate_that_never_judged_the_draft_never_spends_one_of_the_items_attemp
     keys = [("example/project", 1)]
     ledger.advance(ledger.claim(60), "needs_fix", reason="draft: ValueError")
     assert ledger.requeue(keys, reason="first retry", before=later()) == 1
-    ledger.advance(ledger.claim(60), "needs_fix", reason=never_judged)
+    ledger.advance(ledger.claim(60, lane="deepseek"), "needs_fix", reason=never_judged)
     assert ledger.requeue(keys, reason="gate retry", before=later()) == 1
     red = "draft refused before push: draft checks red: tests red"
-    ledger.advance(ledger.claim(60), "needs_fix", reason=red)
-    assert ledger.requeue(keys, reason="second retry", before=later()) == 1
-    ledger.advance(ledger.claim(60), "needs_fix", reason=red)
+    ledger.advance(ledger.claim(60, lane="deepseek"), "needs_fix", reason=red)
     assert ledger.requeue(keys, reason="again", before=later()) == 0
 
 

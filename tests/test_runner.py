@@ -348,6 +348,17 @@ def test_recovery_records_a_reason_even_when_model_times_out(ledger):  # noqa: F
     assert ledger.get("example/project", 1)["reason"] == "review: TimeoutExpired"
 
 
+@pytest.mark.parametrize(("verdict", "reason"), [
+    ("findings", "review did not pass at the exact head: review result"),
+    ("unclear", "review did not pass at the exact head: the reviewer says unclear: review result")])
+def test_a_failed_review_records_its_verdict_and_evidence_in_the_reason(ledger, verdict, reason):  # noqa: F811
+    """The next drafter's brief and the item's code read the reviewer's own evidence, and an
+    `unclear` verdict stops the item for an agent (`ledger.REASONS`)."""
+    ledger.admit(issue())
+    assert Runner(ledger, Adapters(verdict=verdict), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert ledger.get("example/project", 1)["reason"] == reason
+
+
 def test_daily_metrics_come_from_terminal_records(ledger):  # noqa: F811
     from datetime import datetime
     ledger.admit(issue())

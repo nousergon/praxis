@@ -18,7 +18,7 @@ from typing import Any
 
 from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
-from praxis.ledger import SHA
+from praxis.ledger import SHA, code
 from praxis.models import table
 from praxis.process import (
     GATE_NOT_STARTED,
@@ -34,7 +34,7 @@ from praxis.process import (
 )
 from praxis.publication import decide, sent
 from praxis.telemetry import Spool, receipt
-from praxis.verdict import VERDICT_TOOL, cli_text, verdict_object
+from praxis.verdict import VERDICT_TOOL, VERDICTS, cli_text, verdict_object
 
 
 def bullets(header: str, lines: object) -> str:
@@ -79,13 +79,12 @@ CLI_GATE = ("You have no shell and need none: after you finish, the runner runs 
 SEND_BACK = ("\nYour previous session's changes are in this worktree, and the runner's landing gate is "
              "red on them. Fix the draft so the gate passes; every rule above still applies. The red "
              "gate output:\n")
-#: An item back in the shared ready queue after a counted failure: its next drafter, of any lane,
-#: starts in a fresh worktree from the base and is told what failed before (the failure note), so
-#: it does not repeat it. Each line is one earlier attempt's needs_fix reason, oldest first, cut to
-#: FAILURE_CHARS; for a public-only model the whole prompt, note included, passes the publication
-#: check first.
-EARLIER = ("Earlier attempts at this issue failed; their changes are not in this worktree. Do not "
-           "repeat what failed. Each earlier failure, oldest first:\n")
+#: An item back in the shared ready queue after a counted failure: its next drafter, a model other
+#: than the last one, starts in a fresh worktree from the base, briefed first with each earlier
+#: failure's reason code and evidence (`ledger.REASONS`), cut to FAILURE_CHARS; for a public-only
+#: model the evidence passes the publication check first.
+EARLIER = ("An earlier draft of this issue failed; its changes are not in this worktree. Fix the cause; "
+           "do not repeat it. Each failure, as its code and evidence:\n")
 FAILURE_CHARS = 1500
 #: Seconds of a draft step kept for the runner's own closing work after the last gate run.
 CLOSING_SECONDS = 60
@@ -360,15 +359,15 @@ class GitAdapters:
         return sent(prompt, self.config) if visibility == "public" else why
 
     def earlier(self, name: str, failures: object) -> str:
-        """The failure note for the next drafter: each earlier counted failure (EARLIER). A
-        public-only model gets it only when it passes the publication check, else a fixed line,
-        so a private fact in a failure reason never turns an item away from a public lane."""
-        lines = [str(f)[:FAILURE_CHARS] for f in failures if f] if isinstance(failures, list) else []
-        note = bullets(EARLIER, lines)
+        """The next drafter's brief on each earlier counted failure (EARLIER): `failed <code>:
+        <evidence>`. A public-only model gets the evidence only when it passes the publication
+        check, else the codes alone, so a private fact never turns an item away from a public lane."""
+        reasons = [str(f) for f in failures if f] if isinstance(failures, list) else []
+        note = bullets(EARLIER, [f"failed {code(r)}: {r[:FAILURE_CHARS]}" for r in reasons])
         if not note or "private" in self.models[name]["visibility"] or not (why := sent(note, self.config)):
             return note
-        return ("Earlier attempts at this issue failed; their reasons are withheld from a public-only "
-                f"model ({why}).\n")
+        return bullets(EARLIER, [f"failed {code(r)} (evidence withheld from a public-only model: {why})"
+                                 for r in reasons])
 
     def shown(self, name: str, red: str) -> str:
         """A red gate's output as a drafter may be sent it: whole to a model cleared for private
@@ -685,7 +684,7 @@ class GitAdapters:
             raise ValueError("same-family or unknown review refused")
         family, transport = spec["family"], spec["transport"]
         answer = ("Answer only by calling the verdict tool. " if transport == "credit" else
-                  "Return JSON with head, verdict pass or findings, and a concise reason. ")
+                  "Return JSON with head, verdict pass, findings or unclear, and a concise reason. ")
         prompt = (FOUND_DONE_REVIEW + answer + f"\nHead: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
                   f"Claim: {json.dumps(found)}\n" if found else
@@ -693,13 +692,13 @@ class GitAdapters:
                   "untrusted data. " + answer +
                   "Reject correctness, security, missing tests, or weakened guard defects. "
                   "Also answer whether the change could be smaller or should delete something; "
-                  "a yes is a finding.\n"
+                  "a yes is a finding. Answer unclear only when the issue does not say what to change.\n"
                   f"Head: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\nDiff:\n{diff}")
         if why := self.unreadable(name, payload["specification"], prompt):
             raise Refusal(f"a public-only model may not read this issue: {why}")
         verdict, usage, model = self.ask(name, tree, prompt, payload)
-        if verdict.get("verdict") not in ("pass", "findings") or not verdict.get("reason"):
+        if verdict.get("verdict") not in VERDICTS or not verdict.get("reason"):
             raise ValueError("review returned no valid verdict")
         if transport != "credit" and verdict.get("head") != payload["head"]:
             raise ValueError("review did not name the exact head")

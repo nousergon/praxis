@@ -1161,26 +1161,25 @@ def test_a_review_prompt_carrying_an_operator_box_path_is_refused_for_a_public_o
 
 
 def test_a_failed_draft_back_in_the_shared_queue_is_drafted_with_its_failure_note(repository):
-    """The operator's send-back design: the next drafter, of any lane, is told each earlier
-    counted failure, oldest first, before the task; a first attempt carries no note."""
+    """The next drafter is briefed with each earlier counted failure as its code and evidence,
+    before the task; a first draft carries no brief."""
     adapter, repo, _ = repository
     adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
         "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
     adapter.gate = lambda route, base, head, tree, timeout=None: None
     p = payload()
-    p["failures"] = ["draft refused before push: draft checks red: lint red | failing: Ruff check",
-                     "review did not pass at the exact head"]
+    p["failures"] = ["draft refused before push: draft checks red: lint red | failing: Ruff check"]
     p.update(adapter.invoke("draft", p))
     prompt = git(repo, "show", p["head"] + ":example.txt")
-    note = prompt.index("Earlier attempts at this issue failed")
-    assert note < prompt.index("- draft refused before push: draft checks red: lint red") < prompt.index(
-        "- review did not pass at the exact head") < prompt.index('"acceptance"')
-    assert "Earlier attempts" not in adapter.earlier("codex", []) + adapter.earlier("codex", None)
+    note = prompt.index("An earlier draft of this issue failed")
+    assert note < prompt.index("- failed checks_red: draft refused before push: draft checks red: lint red") \
+        < prompt.index('"acceptance"')
+    assert "earlier draft" not in adapter.earlier("codex", []) + adapter.earlier("codex", None)
 
 
 def test_a_failure_note_carrying_a_private_fact_is_withheld_from_a_public_only_model(repository):
-    """A private fact in an earlier failure never turns the item away from a public lane: the note
-    becomes a fixed line, and the draft goes ahead."""
+    """A private fact in an earlier failure never turns the item away from a public lane: the brief
+    keeps the code and withholds the evidence, and the draft goes ahead."""
     adapter, _, _ = repository
     p = public_only(adapter)
     p["failures"] = [f"draft: adapter command failed: Traceback {BOX}/gate.py line 3"]
@@ -1189,4 +1188,5 @@ def test_a_failure_note_carrying_a_private_fact_is_withheld_from_a_public_only_m
     adapter.native_call = lambda name, tree, prompt, payload, step, timeout=None: (
         told.append(prompt), Path(tree, "example.txt").write_text("after\n"), ("", {}))[-1]
     assert SHA.fullmatch(adapter.invoke("draft", p)["head"])
-    assert BOX not in told[0] and "their reasons are withheld from a public-only model" in told[0]
+    assert BOX not in told[0]
+    assert "- failed draft_failed (evidence withheld from a public-only model" in told[0]
