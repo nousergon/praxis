@@ -15,9 +15,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from praxis.ledger import SHA, Claim, Issue, Ledger, LostLease
+from praxis.ledger import FOUND_DONE, REFILED, SHA, Claim, Issue, Ledger, LostLease
 from praxis.models import COMPLEXITIES, argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
+
+#: The no-change outcomes a draft step may end with instead of a draft: a found-done claim, or an agent
+#: job's split or rewrite proposal. Each is checked by an opposite-family reviewer at the exact base
+#: it was made at, then carried out by the operator's command: (step, receipt key, terminal stage,
+#: the name its reasons give it).
+SETTLED = {"found_done": ("close", "closed", FOUND_DONE, "found done"),
+           "proposal": ("file", "filed", REFILED, "proposal")}
+#: What a failed effectful step leaves uncertain, added to its chain-error reason (`ledger.REASONS`).
+UNCERTAIN = {"land": "; landing uncertain; reconcile remote before retry",
+             "close": "; closing uncertain; reconcile the issue before retry",
+             "file": "; filing uncertain; reconcile the tracker before retry"}
 
 
 def source_lines(paths: list[Path]) -> int:
@@ -42,9 +53,9 @@ class CommandAdapters:
     """
     def __init__(self, commands: dict[str, list[str]], timeout_seconds: int) -> None:
         required = {"budget", "draft", "review", "check", "land"}
-        optional = {"probe", "release", "close"}
+        optional = {"probe", "release", "close", "file"}
         if not required <= set(commands) <= required | optional or not all(map(argv, commands.values())):
-            raise ValueError("five step argv command lists, and optionally probe, release and close, "
+            raise ValueError("five step argv command lists, and optionally probe, release, close and file, "
                              "are required")
         if not 1 <= timeout_seconds <= 3600:
             raise ValueError("invalid command timeout")
@@ -155,9 +166,12 @@ class Runner:
                  drafters: list[str] | None = None, reviewers: list[str] | None = None,
                  review_waiver: dict[str, Any] | None = None, item: str | None = None,
                  heartbeat: str | None = None,
-                 publish: Callable[[dict[str, Any]], tuple[str, str]] | None = None) -> None:
+                 publish: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
+                 agents: list[str] | None = None) -> None:
         self.models, self.item = models, item  # `item`: claim only this repo#issue (a canary)
         self.drafters = validate_order(drafters or list(models)[:1], "drafting", models)
+        #: The lanes that take agent jobs (items stopped `TO_AGENT`) before ready items.
+        self.agents = set(validate_order(agents, "agent", models)) if agents else set()
         self.reviewers = validate_order(reviewers or list(models), "review", models)
         self.review_waiver = review_waiver or {}
         self.ledger, self.adapters, self.trace_spool = ledger, adapters, trace_spool
@@ -375,7 +389,8 @@ class Runner:
             claim = next((c for complexities, visibilities in lanes if complexities and visibilities
                           and (c := self.ledger.claim(self.lease_seconds, complexities=complexities,
                                                       lane=drafter, visibilities=visibilities,
-                                                      item=self.item, declined=tuple(row["decline"])))
+                                                      item=self.item, declined=tuple(row["decline"]),
+                                                      agent=drafter in self.agents))
                           is not None), None)
             if claim is not None:
                 break
@@ -400,7 +415,7 @@ class Runner:
                                    "issue": claim.issue, "claim": claim.token,
                                    "specification": claim.specification, "lane": self.lane,
                                    "run_id": claim.token, "draft_family": self.draft_family,
-                                   "failures": list(claim.failures)}
+                                   "failures": list(claim.failures), "job": claim.job}
         started = time.monotonic()
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started
@@ -411,10 +426,15 @@ class Runner:
             reason = str(draft.get("reason") or "credit closed before a call was sent")
             self.ledger.unclaim(claim, reason=reason)
             return ("setup_hold" if draft.get("setup") else "budget_stop"), reason
-        if isinstance(draft.get("found_done"), dict) and draft.get("pushed") is False:
-            return self.found_done(claim, payload, draft, reviewers, waiver)
+        for kind in SETTLED:
+            if isinstance(draft.get(kind), dict) and draft.get("pushed") is False and (
+                    kind == "found_done" or claim.job):
+                return self.settle(kind, claim, payload, draft, reviewers, waiver)
         if reason := self.refused(claim, "draft", draft):
             return "needs_fix", reason
+        if claim.job:
+            # An agent job splits, rewrites or closes the issue; it never lands a draft of its own.
+            return "needs_fix", self.fail(claim, draft, reason="an agent job may not push a draft")
         head, branch = drafted(draft, self.draft_family)
         payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
@@ -450,36 +470,40 @@ class Runner:
                             evidence={"check": check, "receipt": receipt})
         return "landed", ""
 
-    def found_done(self, claim: Claim, payload: dict[str, Any], draft: dict[str, Any],
-                   reviewers: list[str], waiver: bool) -> tuple[str, str]:
-        """A drafter's already-done claim, with evidence the draft step read from the base: an
-        opposite-family reviewer checks it at that exact base; on a pass the tracker issue is closed
-        with the evidence and the verdict, and the item ends `found_done`. Fails closed: no allowed
-        reviewer (a review waiver included), no close command, or a reviewer's findings is a needs_fix
-        with the drafter's or reviewer's reason; a refusal by review stops for an agent (`REASONS`)."""
-        base, found = draft.get("base", ""), draft["found_done"]
+    def settle(self, kind: str, claim: Claim, payload: dict[str, Any], draft: dict[str, Any],
+               reviewers: list[str], waiver: bool) -> tuple[str, str]:
+        """A no-change outcome (`SETTLED`): a drafter's already-done claim, with evidence the draft
+        step read from the base, or an agent job's split or rewrite proposal. An opposite-family
+        reviewer checks it at that exact base; on a pass the operator's command closes the tracker
+        issue with the evidence and the verdict, or files the proposed issues, and the item ends at
+        its terminal stage. Fails closed: no allowed reviewer (a review waiver included), no command,
+        or a reviewer's findings is a needs_fix with the drafter's or reviewer's reason; a found done
+        refused by review stops for an agent (`REASONS`)."""
+        step, said, stage, name = SETTLED[kind]
+        base, found = draft.get("base", ""), draft[kind]
         if not isinstance(base, str) or not SHA.fullmatch(base):
-            raise ValueError("found done requires the exact base it was found at")
-        claimed = str(draft.get("reason") or "draft made no changes: the drafter says done")
+            raise ValueError(f"{name} requires the exact base it was made at")
+        claimed = str(draft.get("reason") or "draft made no changes")
         if waiver or not reviewers:
             return "needs_fix", self.fail(claim, draft,
-                                          reason=claimed + "; found done: no reviewer of another family")
-        if "close" not in getattr(self.adapters, "commands", {}):
-            return "needs_fix", self.fail(claim, draft, reason=claimed + "; found done: no close command")
-        payload.update(head=base, base=base, found_done=found)
+                                          reason=claimed + f"; {name}: no reviewer of another family")
+        if step not in getattr(self.adapters, "commands", {}):
+            return "needs_fix", self.fail(claim, draft, reason=claimed + f"; {name}: no {step} command")
+        payload.update({"head": base, "base": base, kind: found})
         review = self.review(claim, payload, reviewers)
         if (review.get("head") != base or review.get("family") != self.review_family
                 or review.get("family") == self.draft_family or review.get("verdict") != "pass"):
             why = review.get("reason")
             detail = ": " + failure_tail(why) if isinstance(why, str) and why else ""
-            return "needs_fix", self.fail(claim, review, reason="found done refused by review" + detail)
-        payload["comment"] = found_done_comment(claim, found, review, self.lane)
-        receipt = self.call(claim, "close", payload)
-        if receipt.get("closed") is not True:
-            raise ValueError("close receipt is missing or does not say closed")
-        self.ledger.advance(claim, "found_done", head=base, receipt=receipt,
-                            evidence={"found": found, "review": review})
-        return "found_done", ""
+            return "needs_fix", self.fail(claim, review, reason=f"{name} refused by review" + detail)
+        if kind == "found_done":
+            payload["comment"] = found_done_comment(claim, found, review, self.lane)
+        receipt = self.call(claim, step, payload)
+        if receipt.get(said) is not True:
+            raise ValueError(f"{step} receipt is missing or does not say {said}")
+        self.ledger.advance(claim, stage, head=base, receipt=receipt,
+                            evidence={"found" if kind == "found_done" else kind: found, "review": review})
+        return stage, ""
 
     def once(self) -> str:
         picked = self.pick()
@@ -496,10 +520,7 @@ class Runner:
         except Exception as exc:
             reason = (f"{self.step}: {exc}" if isinstance(exc, (CommandFailed, ReviewUnavailable))
                       else f"{self.step}: {type(exc).__name__}")
-            if self.step == "land":
-                reason += "; landing uncertain; reconcile remote before retry"
-            elif self.step == "close":
-                reason += "; closing uncertain; reconcile the issue before retry"
+            reason += UNCERTAIN.get(self.step, "")
             try:
                 self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True)
             except LostLease:
@@ -560,8 +581,12 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     if "native" in config:
         module = [sys.executable, "-m", "praxis.adapters", "--config", str(args.config.resolve())]
         commands = {step: [*module, step] for step in ("budget", "draft", "review", "check", "land", "probe",
-                                                       "release", "close")}
+                                                       "release", "close", "file")}
     models = table(config.get("models"))
+    agents = config.get("agent_lanes") or []
+    if agents and "native" in config and not all(config["native"].get(k) for k in ("close_command",
+                                                                                   "file_command")):
+        raise ValueError("agent lanes need the native close_command and file_command")
     drafters, reviewers = roles(config, models, args, draft_order(config, datetime.now(UTC), models))
     spool = config.get("native", {}).get("trace_spool")
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
@@ -569,7 +594,7 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
                   trace_spool=Path(spool) if spool else None, drafters=drafters, reviewers=reviewers,
                   item=args.item, review_waiver=waiver(config, models, args),
                   heartbeat=config.get("heartbeat", {}).get("destination"),
-                  publish=publisher(config.get("native", {})))
+                  publish=publisher(config.get("native", {})), agents=agents)
 
 
 def publisher(native: dict[str, Any]) -> Callable[[dict[str, Any]], tuple[str, str]] | None:

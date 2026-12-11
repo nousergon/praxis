@@ -25,10 +25,15 @@ VERDICT_TOOL = {
 
 
 def verdict_object(text: str) -> dict[str, Any]:
-    """The one JSON object carrying a verdict in a reviewer's text answer.
+    """The one JSON object carrying a verdict in a reviewer's text answer."""
+    return one_object(text, "verdict")
+
+
+def one_object(text: str, key: str) -> dict[str, Any]:
+    """The one JSON object carrying `key` in a text answer.
 
     A fence, a preamble or a trailing note around the object is tolerated; more than one
-    distinct verdict object is ambiguous and refused rather than resolved by position.
+    distinct such object is ambiguous and refused rather than resolved by position.
     """
     decoder = json.JSONDecoder()
     found: list[dict[str, Any]] = []
@@ -39,11 +44,11 @@ def verdict_object(text: str) -> dict[str, Any]:
         except ValueError:
             position = text.find("{", position + 1)
             continue
-        if isinstance(value, dict) and "verdict" in value and value not in found:
+        if isinstance(value, dict) and key in value and value not in found:
             found.append(value)
         position = text.find("{", end)
     if len(found) != 1:
-        raise ValueError("review returned no single verdict object")
+        raise ValueError(f"the answer holds no single {key} object")
     return found[0]
 
 

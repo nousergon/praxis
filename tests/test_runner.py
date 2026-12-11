@@ -603,3 +603,96 @@ def test_found_done_whose_close_receipt_does_not_say_closed_is_a_chain_error(led
     row = ledger.get("example/project", 1)
     assert row["chain_error"] is True
     assert row["reason"] == "close: ValueError; closing uncertain; reconcile the issue before retry"
+
+
+SPLIT = {"action": "split", "reason": "two halves", "issues": [{"title": "One", "body": "Files: a.py"},
+                                                                {"title": "Two", "body": "Files: b.py"}]}
+
+
+class JobAdapters(FoundAdapters):
+    """An agent job's draft step proposes a split, or with `draft` returns that result instead."""
+    commands = {"close": ["close-tool"], "file": ["file-tool"]}
+
+    def __init__(self, verdict="pass", filed=True, draft=None):
+        super().__init__(verdict=verdict)
+        self.filed, self.draft = filed, draft
+
+    def invoke(self, step, payload):
+        if step == "draft" and payload["job"]:
+            self.payloads[step] = dict(payload)
+            self.effects.append(step)
+            return self.draft or {"drafted": False, "pushed": False, "proposal": SPLIT, "base": BASE,
+                                  "family": "openai", "reason": "draft made no changes"}
+        if step == "file":
+            self.payloads[step] = dict(payload)
+            self.effects.append(step)
+            return {"filed": self.filed, "issues": [7, 8]}
+        return super().invoke(step, payload)
+
+
+def stop_for_an_agent(ledger):  # noqa: F811
+    """Item 1 stopped `to_agent: split`, and a ready item 2 ahead of it by priority; its to_agent reason."""
+    ledger.admit(issue(1))
+    ledger.advance(ledger.claim(60), "needs_fix", reason="draft response hit the output token limit")
+    ledger.requeue([("example/project", 1)], reason="retry", before=later())
+    ledger.admit(issue(2, priority=0))
+    return ledger.get("example/project", 1)["reason"]
+
+
+def test_an_agent_lane_files_a_reviewed_split_and_the_item_ends_refiled(ledger):  # noqa: F811
+    """Brian 12-11 16:21Z: the agent lanes take the flagged items first; a split or rewrite goes through
+    an opposite-family review at the exact base, then the operator's file command for intake."""
+    job = stop_for_an_agent(ledger)
+    adapters = JobAdapters()
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "refiled"
+    assert adapters.effects[-3:] == ["draft", "review", "file"]
+    assert adapters.payloads["draft"]["job"] == job
+    review = adapters.payloads["review"]
+    assert (review["head"], review["base"], review["proposal"]) == (BASE, BASE, SPLIT)
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reviewed_sha"], row["receipt"]["issues"]) == ("refiled", BASE, [7, 8])
+    assert ledger.get("example/project", 2)["stage"] == "ready"
+
+
+def test_a_lane_not_listed_as_an_agent_never_takes_an_agent_job(ledger):  # noqa: F811
+    stop_for_an_agent(ledger)
+    adapters = JobAdapters()
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "found_done"
+    assert ledger.get("example/project", 2)["stage"] == "found_done"
+    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+
+
+def test_a_proposal_refused_by_review_parks_the_item_with_the_reviewers_reason(ledger):  # noqa: F811
+    stop_for_an_agent(ledger)
+    adapters = JobAdapters(verdict="findings")
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "needs_fix"
+    assert "file" not in adapters.effects
+    assert ledger.get("example/project", 1)["reason"] == (
+        "agent job failed: proposal refused by review: review result")
+
+
+def test_a_proposal_with_no_file_command_is_a_needs_fix_before_any_review(ledger, monkeypatch):  # noqa: F811
+    stop_for_an_agent(ledger)
+    adapters = JobAdapters()
+    monkeypatch.setattr(JobAdapters, "commands", {"close": ["close-tool"]})
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "needs_fix"
+    assert "review" not in adapters.effects
+    assert ledger.get("example/project", 1)["reason"].endswith("; proposal: no file command")
+
+
+def test_an_agent_job_may_not_push_a_draft(ledger):  # noqa: F811
+    stop_for_an_agent(ledger)
+    adapters = JobAdapters(draft={"head": HEAD, "branch": "work/x", "family": "openai", "target": "stage"})
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "needs_fix"
+    assert adapters.effects[-1] == "draft"
+    assert ledger.get("example/project", 1)["reason"] == "agent job failed: an agent job may not push a draft"
+
+
+def test_a_file_receipt_that_does_not_say_filed_leaves_filing_uncertain(ledger):  # noqa: F811
+    stop_for_an_agent(ledger)
+    assert Runner(ledger, JobAdapters(filed=False), lease_seconds=60, models=MODELS,
+                  agents=["codex"]).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["chain_error"] is True
+    assert row["reason"] == ("agent job failed: file: ValueError; filing uncertain; "
+                             "reconcile the tracker before retry")

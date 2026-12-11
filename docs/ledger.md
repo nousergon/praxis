@@ -10,7 +10,7 @@ The runner reuses `praxis.issue_ledger`, keyed by the actual tracker `(repo, iss
 Schema installation is additive and does not adopt, reset or rewrite legacy rows.
 Only rows with `engine = 'praxis-run'` can be claimed by this implementation.
 
-Stages are ready, claimed, drafted, reviewed, needs_fix and landed.
+Stages are ready, claimed, drafted, reviewed, needs_fix, landed, found_done, refiled and withdrawn.
 Admission validates nonempty Files, Checks and Acceptance plus known visibility and complexity.
 The operator must establish that the issue is open, dependency-free and authorized before admission.
 Admission returns what it wrote: `admitted`, `adopted`, `refreshed`, or nothing. It overwrites
@@ -19,6 +19,21 @@ its engine is empty and owner is sweep, and this engine's own ready row takes in
 of the issue (its Files, Checks or `marks`) when that differs. Each appends a history record;
 active and terminal rows remain untouched.
 Short tracker keys require an explicit target_repo. Stop legacy producers before adoption.
+
+## Agent jobs
+
+A needs_fix row whose reason leads with `to_agent: <action> (<code>):` (`ledger.REASONS`: split,
+rewrite, close, or fix after `ATTEMPTS` counted drafts) stopped for an agent. Only a lane listed in
+the runner configuration's `agent_lanes` claims it, before any ready item and under the same
+complexity, visibility and mark filters, as an agent job: its draft step is briefed with that reason
+instead of the implementation task and changes no file. It ends one of three ways. A `NO-CHANGE:
+done` line takes the found-done path (an opposite-family reviewer at the exact base, then the
+`close_command`). A split or rewrite proposal, one JSON object of replacement issues, goes to an
+opposite-family reviewer at the exact base and then to the operator's native `file_command`, which
+receives the tracker repository, issue, stop and proposal as JSON and must answer `"filed": true`;
+it files the issues where intake admits them and retires the original, and the row ends `refiled`.
+Anything else ends needs_fix led by `agent job failed:`, which waits for a person and is never
+claimed by another agent. Agent lanes require both commands in the native configuration.
 
 ## Visibility at claim
 

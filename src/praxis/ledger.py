@@ -38,10 +38,15 @@ ATTEMPTS = 2
 #: nothing about the item and never counts toward ATTEMPTS. `PARK`: a person reconciles external
 #: effects first. A `TO_AGENT` action stops the item for an agent with what it should do.
 RETRY, UNCOUNTED, PARK, TO_AGENT = "retry_other_model", "uncounted", "park", "to_agent"
+#: Leads the needs_fix reason of a claimed `TO_AGENT` item (an agent job, `Claim.job`) that ended
+#: without its action done: a person looks next, so an agent job never loops between lanes.
+AGENT_JOB_FAILED = "agent job failed: "
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[str, tuple[str, str]] = {
-    "reconcile": (r"^lease expired|landing uncertain|closing uncertain|" + WAITING_ON_MERGE, PARK),
+    "agent_job_failed": ("^" + AGENT_JOB_FAILED, PARK),
+    "reconcile": (r"^lease expired|landing uncertain|closing uncertain|filing uncertain|" + WAITING_ON_MERGE,
+                  PARK),
     "setup_failed": (SETUP_FAILURE, UNCOUNTED),
     "gate_could_not_run": (GATE_NEVER_JUDGED, UNCOUNTED),
     "token_limit": (r"hit the output token limit", TO_AGENT + ": split"),
@@ -83,8 +88,12 @@ NEXT = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
 #: that an opposite-family reviewer passed at that exact base, the issue closed with both (Brian
 #: 2026-12-11 02:26Z). Reached from `claimed`: nothing was drafted.
 FOUND_DONE = "found_done"
+#: The terminal stage of an agent job whose split or rewrite an opposite-family reviewer passed at the
+#: exact base and the operator's file command filed as new issues, which intake admits. Reached from
+#: `claimed`: nothing was drafted.
+REFILED = "refiled"
 #: Each sweep day's terminal outcomes.
-TERMINAL = ("landed", FOUND_DONE, "needs_fix")
+TERMINAL = ("landed", FOUND_DONE, REFILED, "needs_fix")
 SHA = re.compile(r"[0-9a-f]{40}")
 #: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
 #: failure, and returned to ready by `admit` when intake admits the issue again.
@@ -182,6 +191,9 @@ class Claim:
     visibility: str
     #: The item's earlier counted failures, oldest first (`FAILURES`): its next draft's brief.
     failures: tuple[str, ...] = ()
+    #: An agent job: the `TO_AGENT` reason the item stopped with (its action, code and evidence),
+    #: which is the job's brief; "" for an ordinary draft.
+    job: str = ""
 
 
 class Ledger:
@@ -370,10 +382,13 @@ class Ledger:
     def claim(self, lease_seconds: int, *,
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
               visibilities: tuple[str, ...] = ("public", "private"), item: str | None = None,
-              declined: tuple[str, ...] = ()) -> Claim | None:
+              declined: tuple[str, ...] = (), agent: bool = False) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
         item whose specification lists its marks and names none of them: an item admitted before
-        marking says nothing about itself, so it waits for intake to refresh it (fail closed)."""
+        marking says nothing about itself, so it waits for intake to refresh it (fail closed).
+
+        An `agent` lane first takes an item stopped for an agent (a needs_fix whose reason leads with
+        `TO_AGENT`), under the same filters, as an agent job whose brief is that reason (`Claim.job`)."""
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
             raise ValueError("invalid lease duration")
         if not complexities or not set(complexities) <= {"low", "mid", "high"}:
@@ -387,30 +402,32 @@ class Ledger:
         token = str(uuid4())
         rows = self._execute("""
             WITH claimed AS (UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
-              lease_until=now()+%s*interval '1 second',updated_at=now(),
+              lease_until=now()+%s*interval '1 second',updated_at=now(),done_at=NULL,
               history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now(),
                 'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """))
             WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger
-              WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
+              WHERE engine=%s AND holder='' AND lease_until IS NULL
+                AND (stage='ready' AND """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
+                     OR %s AND stage='needs_fix' AND reason LIKE %s)
                 AND specification->>'complexity'=ANY(%s) AND """ + VISIBILITY + """=ANY(%s)
                 AND (%s::text IS NULL OR repo||'#'||issue=%s)
                 AND (cardinality(%s::text[])=0 OR jsonb_typeof(specification->'marks')='array'
                      AND NOT (specification->'marks') ?| %s::text[])
-                AND """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
-              ORDER BY priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
+              ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
-              """ + FAILURES + """ AS failures),
+              """ + FAILURES + """ AS failures,CASE WHEN reason LIKE %s THEN reason ELSE '' END AS job),
             recorded AS (
               INSERT INTO praxis.runs
                 (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
-            (ENGINE, token, lease_seconds, ENGINE, list(complexities), list(visibilities), item, item,
-             list(declined), list(declined), NO_RETRY_SPENT, lane, NO_RETRY_SPENT, token, lane,
-             "praxis-" + lane))
+            (ENGINE, token, lease_seconds, ENGINE, NO_RETRY_SPENT, lane, agent, TO_AGENT + "%",
+             list(complexities), list(visibilities), item, item, list(declined), list(declined),
+             NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
-                     rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"])) if rows else None
+                     rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
+                     rows[0]["job"]) if rows else None
 
     def assert_owned(self, claim: Claim) -> None:
         rows = self._execute("""
@@ -423,21 +440,23 @@ class Ledger:
     def advance(self, claim: Claim, stage: str, *, head: str = "", reason: str = "",
                 receipt: dict[str, Any] | None = None, chain_error: bool = False,
                 evidence: dict[str, Any] | None = None) -> None:
-        if stage not in (*NEXT.values(), FOUND_DONE, "needs_fix"):
+        if stage not in (*NEXT.values(), FOUND_DONE, REFILED, "needs_fix"):
             raise ValueError("invalid transition")
         if stage != "needs_fix" and not SHA.fullmatch(head):
             raise ValueError("exact head SHA required")
         if stage == "needs_fix" and not reason.strip():
             raise ValueError("needs_fix requires a reason")
-        previous = (list(ACTIVE) if stage == "needs_fix" else ["claimed"] if stage == FOUND_DONE
+        if stage == "needs_fix" and claim.job:
+            reason = AGENT_JOB_FAILED + reason
+        previous = (list(ACTIVE) if stage == "needs_fix" else ["claimed"] if stage in (FOUND_DONE, REFILED)
                     else [next(k for k, v in NEXT.items() if v == stage)])
         terminal = stage in TERMINAL
         rows = self._execute("""
             WITH advanced AS (UPDATE praxis.issue_ledger SET
               stage=%s,reason=%s,chain_error=%s,updated_at=now(),
               head_sha=CASE WHEN %s='drafted' THEN %s ELSE head_sha END,
-              reviewed_sha=CASE WHEN %s IN ('reviewed','found_done') THEN %s ELSE reviewed_sha END,
-              receipt=CASE WHEN %s IN ('landed','found_done') THEN %s ELSE receipt END,
+              reviewed_sha=CASE WHEN %s IN ('reviewed','found_done','refiled') THEN %s ELSE reviewed_sha END,
+              receipt=CASE WHEN %s IN ('landed','found_done','refiled') THEN %s ELSE receipt END,
               holder=CASE WHEN %s THEN '' ELSE holder END,
               lease_until=CASE WHEN %s THEN NULL ELSE lease_until END,
               done_at=CASE WHEN %s THEN now() ELSE done_at END,
@@ -445,7 +464,7 @@ class Ledger:
                 'stage',%s,'at',now(),'reason',%s,'evidence',%s::jsonb,'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage=ANY(%s)
-              AND (%s=ANY(ARRAY['drafted','needs_fix','found_done']) OR head_sha=%s)
+              AND (%s=ANY(ARRAY['drafted','needs_fix','found_done','refiled']) OR head_sha=%s)
               AND (%s<>'landed' OR reviewed_sha=%s)
             RETURNING claim_token), observed AS (
               UPDATE praxis.runs SET doing=%s,last_seen=now(),updated_at=now(),
@@ -462,18 +481,21 @@ class Ledger:
             raise LostLease("claim lost, expired, or transition/head mismatch")
 
     def unclaim(self, claim: Claim, *, reason: str) -> None:
-        """Return a claim that drafted nothing back to ready: the budget closed before any call was
-        sent. Not a failure, so it never counts toward the requeue-once rule."""
+        """Return a claim that drafted nothing back where it was claimed from: the budget closed
+        before any call was sent. Not a failure, so it never counts toward the requeue-once rule. An
+        agent job goes back to needs_fix with its `TO_AGENT` reason, for the next agent lane."""
         if not reason.strip():
             raise ValueError("unclaim requires a reason")
+        stage, why = ("needs_fix", claim.job) if claim.job else ("ready", reason)
         rows = self._execute("""
-            UPDATE praxis.issue_ledger SET stage='ready',reason=%s,holder='',claim_token='',
-              lease_until=NULL,updated_at=now(),since=now(),
+            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',
+              lease_until=NULL,updated_at=now(),since=now(),done_at=CASE WHEN %s THEN now() END,
               history=history || jsonb_build_array(jsonb_build_object(
-                'stage','ready','at',now(),'reason',%s,'run',claim_token))
+                'stage',%s,'at',now(),'reason',%s,'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage='claimed'
-            RETURNING issue""", (reason, reason, claim.repo, claim.issue, ENGINE, claim.token, ENGINE))
+            RETURNING issue""", (stage, why, bool(claim.job), stage, reason, claim.repo, claim.issue, ENGINE,
+                                 claim.token, ENGINE))
         if not rows:
             raise LostLease("claim lost, expired, or already past drafting")
 
