@@ -1,11 +1,12 @@
 """One durable issue state machine; no deployment facts or model calls."""
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -56,6 +57,17 @@ REASONS: dict[str, tuple[str, str]] = {
     "review_findings": (r"^review did not pass at the exact head", RETRY),
 }
 OTHER = "draft_failed"
+#: A failure code whose requeue backs off: the gate never judged the draft, so the next claim fails the
+#: same way until its cause clears (2026-12-11: three items whose box gate exited 2 in its image build
+#: were re-claimed every 3.5 minutes, each claim spending calls and holding a lane slot). The item
+#: waits BACKOFF doubled per consecutive such failure, up to BACKOFF_CAP, or until the operator's
+#: environment (its pin and route configuration, `requeue(environment=)`) differs from the one it
+#: failed under. The hold is recorded on the row (`hold`).
+BACKOFF_CODE = "gate_could_not_run"
+BACKOFF, BACKOFF_CAP = timedelta(minutes=15), timedelta(hours=4)
+#: A target repository is known not to run its gate while this many of its items are held for
+#: BACKOFF_CODE: its other ready items are not claimed, so no draft is spent on a gate that cannot run.
+ROUTE_HELD = 2
 #: The needs_fix reasons that never count toward an item's attempts, matched in SQL.
 NO_RETRY_SPENT = "|".join(f"({pattern})" for pattern, action in REASONS.values() if action == UNCOUNTED)
 #: The counted failures of an item, oldest first: the send-back note its next drafter is given.
@@ -70,6 +82,28 @@ LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT e.h->>
 def code(reason: str) -> str:
     """Pure. A needs_fix reason's code: the first `REASONS` row it matches, else `OTHER`."""
     return next((c for c, (pattern, _) in REASONS.items() if re.search(pattern, reason)), OTHER)
+
+
+def backoff(history: list[dict[str, Any]], now: datetime, environment: str,
+            hold: dict[str, Any]) -> dict[str, Any] | None:
+    """Pure. The hold on an item whose last failure is BACKOFF_CODE, or None to release it: its
+    consecutive such failures n wait BACKOFF * 2**(n-1), capped at BACKOFF_CAP, from the last one,
+    unless the environment it was held under has changed since."""
+    failures = [h for h in history if h.get("stage") == "needs_fix"]
+    streak = 0
+    for entry in reversed(failures):
+        if code(str(entry.get("reason") or "")) != BACKOFF_CODE:
+            break
+        streak += 1
+    if not streak:
+        return None
+    held = hold.get("environment", environment) if hold.get("code") == BACKOFF_CODE else environment
+    if environment and held != environment:
+        return None
+    until = datetime.fromisoformat(str(failures[-1]["at"])) + min(BACKOFF * 2 ** (streak - 1), BACKOFF_CAP)
+    if now >= until:
+        return None
+    return {"code": BACKOFF_CODE, "streak": streak, "until": until.isoformat(), "environment": held}
 
 
 def action(reason: str, failures: list[str] | tuple[str, ...]) -> tuple[str, str]:
@@ -127,6 +161,7 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS chain_error boolean NOT
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold_source text NOT NULL DEFAULT '';
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold_usd double precision NOT NULL DEFAULT 0;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS publication jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold jsonb NOT NULL DEFAULT '{}';
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
@@ -405,10 +440,14 @@ class Ledger:
               lease_until=now()+%s*interval '1 second',updated_at=now(),done_at=NULL,
               history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now(),
                 'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """))
-            WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger
+            WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger c
               WHERE engine=%s AND holder='' AND lease_until IS NULL
                 AND (stage='ready' AND """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
                      OR %s AND stage='needs_fix' AND reason LIKE %s)
+                AND (SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine
+                     AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()
+                     AND coalesce(h.specification->>'target_repo',h.repo)
+                       =coalesce(c.specification->>'target_repo',c.repo))<%s
                 AND specification->>'complexity'=ANY(%s) AND """ + VISIBILITY + """=ANY(%s)
                 AND (%s::text IS NULL OR repo||'#'||issue=%s)
                 AND (cardinality(%s::text[])=0 OR jsonb_typeof(specification->'marks')='array'
@@ -423,8 +462,8 @@ class Ledger:
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
             (ENGINE, token, lease_seconds, ENGINE, NO_RETRY_SPENT, lane, agent, TO_AGENT + "%",
-             list(complexities), list(visibilities), item, item, list(declined), list(declined),
-             NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
+             BACKOFF_CODE, ROUTE_HELD, list(complexities), list(visibilities), item, item,
+             list(declined), list(declined), NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
                      rows[0]["job"]) if rows else None
@@ -627,13 +666,16 @@ class Ledger:
               || jsonb_build_object('selection',%s::jsonb)""",
             (day, start, Json(selection), Json(selection)))
 
-    def requeue(self, keys: list[tuple[str, int]], *, reason: str, before: datetime | None = None) -> int:
+    def requeue(self, keys: list[tuple[str, int]], *, reason: str, before: datetime | None = None,
+                environment: str = "") -> int:
         """Act on each needs_fix row of a still-ready issue by its reason code (`action`): a retry or
         an uncounted failure goes back to the shared ready queue, its next claim led by the code and
         evidence (`Claim.failures`) and drafted by another model (`LAST_DRAFTER`); a `TO_AGENT` row
         stays needs_fix with its action and code leading its reason, the state an agent and the
         console read; a `PARK` row (an expired lease, an uncertain landing or close, a pull request
-        held for a person's merge) waits for a person. Returns the rows requeued.
+        held for a person's merge) waits for a person. A BACKOFF_CODE failure waits out its
+        `backoff`, recorded on the row, unless `environment` (the operator's digest of its pin and
+        route configuration) changed since it was held. Returns the rows requeued.
 
         Only a failure from before ``before`` (default: the start of the current sweep day) is
         acted on, so every item claimed in a day ends that day landed or needs_fix with its
@@ -644,16 +686,23 @@ class Ledger:
         if not reason.strip():
             raise ValueError("requeue requires a reason")
         before = before or self.calendar.bounds(self.calendar.day(datetime.now(UTC)))[0]
-        rows = self._execute("SELECT repo,issue,reason," + FAILURES + """ AS failures FROM praxis.issue_ledger
+        rows = self._execute("SELECT repo,issue,reason,history,hold," + FAILURES + """ AS failures
+            FROM praxis.issue_ledger
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
               AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[])) AND updated_at < %s
               AND reason NOT LIKE %s""", (NO_RETRY_SPENT, ENGINE, [k[0] for k in keys], [k[1] for k in keys],
                                           before, TO_AGENT + "%"))
         acted = [(r, *action(r["reason"], r["failures"])) for r in rows]
+        now = datetime.now(UTC)
+        holds = {(r["repo"], r["issue"]): backoff(r["history"], now, environment, r["hold"])
+                 for r, then, c in acted if c == BACKOFF_CODE}
+        self._rewrite("SET hold=s.why::jsonb", [(r, json.dumps(holds[(r["repo"], r["issue"])]))
+                                                for r, _, _ in acted if holds.get((r["repo"], r["issue"]))])
+        acted = [a for a in acted if not holds.get((a[0]["repo"], a[0]["issue"]))]
         stop = [(r, f"{then} ({c}): {r['reason']}") for r, then, c in acted if then.startswith(TO_AGENT)]
         self._rewrite("SET reason=s.why,updated_at=now()", stop)
         return len(self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
-              chain_error=false,done_at=NULL,claim_token='',history=l.history
+              chain_error=false,done_at=NULL,claim_token='',hold='{}'::jsonb,history=l.history
               || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why))""",
                                  [(r, reason) for r, then, _ in acted if then in (RETRY, UNCOUNTED)]))
 

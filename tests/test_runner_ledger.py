@@ -243,6 +243,10 @@ def test_a_refiled_agent_job_is_terminal_with_its_receipt(ledger):
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reviewed_sha"], row["receipt"]["issues"]) == ("refiled", "c" * 40, [7, 8])
     assert ledger.daily(ledger.calendar.day(datetime.now(UTC)))["refiled"] == 1
+def released(ledger, keys):
+    """Requeue a gate_could_not_run row held under one environment once the environment changes."""
+    ledger.requeue(keys, reason="retry", before=later(), environment="pin-a")
+    return ledger.requeue(keys, reason="gate retry", before=later(), environment="pin-b")
 
 
 def test_the_next_claim_carries_the_earlier_counted_failures_oldest_first(ledger):
@@ -257,7 +261,7 @@ def test_the_next_claim_carries_the_earlier_counted_failures_oldest_first(ledger
     ledger.requeue(keys, reason="retry", before=later())
     gate = REASON_EXAMPLES["gate_could_not_run"]
     ledger.advance(ledger.claim(60, lane="deepseek"), "needs_fix", reason=gate)
-    ledger.requeue(keys, reason="retry", before=later())
+    assert released(ledger, keys) == 1
     assert ledger.claim(60, lane="gemini").failures == (first,)
 
 
@@ -301,7 +305,7 @@ def test_a_gate_that_never_judged_the_draft_never_spends_one_of_the_items_attemp
     ledger.advance(ledger.claim(60), "needs_fix", reason="draft: ValueError")
     assert ledger.requeue(keys, reason="first retry", before=later()) == 1
     ledger.advance(ledger.claim(60, lane="deepseek"), "needs_fix", reason=never_judged)
-    assert ledger.requeue(keys, reason="gate retry", before=later()) == 1
+    assert released(ledger, keys) == 1
     red = "draft refused before push: draft checks red: tests red"
     ledger.advance(ledger.claim(60, lane="deepseek"), "needs_fix", reason=red)
     assert ledger.requeue(keys, reason="again", before=later()) == 0
@@ -455,3 +459,64 @@ def test_withdraw_never_moves_a_held_row_and_needs_a_reason(ledger):
     assert ledger.get("example/project", 1)["stage"] == "claimed"
     with pytest.raises(ValueError, match="reason"):
         ledger.withdraw({("example/project", 1): " "})
+
+
+GATE = REASON_EXAMPLES["gate_could_not_run"]
+
+
+def fail_gate(ledger, number=1, lane="deepinfra"):
+    ledger.advance(ledger.claim(60, lane=lane, item=f"example/project#{number}"), "needs_fix", reason=GATE)
+
+
+def test_gate_could_not_run_backs_off_doubling_and_is_recorded_on_the_row(ledger):
+    """2026-12-11: items whose box gate exited 2 in its image build were re-claimed every 3.5 minutes
+    with no bound. gate_could_not_run spends no attempt, but waits 15 minutes doubling to 4 hours."""
+    from datetime import timedelta
+
+    from praxis.ledger import backoff
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    fail_gate(ledger)
+    assert ledger.requeue(keys, reason="retry", before=later()) == 0
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["hold"]["code"], row["hold"]["streak"]) == (
+        "needs_fix", "gate_could_not_run", 1)
+    held = datetime.fromisoformat(row["hold"]["until"]) - datetime.fromisoformat(row["history"][-1]["at"])
+    assert held == timedelta(minutes=15)
+    now = datetime.now(UTC)
+    history = [{"stage": "needs_fix", "reason": GATE, "at": now.isoformat()}] * 6
+    assert backoff(history[:3], now, "", {})["until"] == (now + timedelta(hours=1)).isoformat()
+    assert backoff(history, now, "", {})["until"] == (now + timedelta(hours=4)).isoformat()
+    assert backoff(history[:1], now + timedelta(minutes=15), "", {}) is None
+    other = [{"stage": "needs_fix", "reason": "draft: ValueError", "at": now.isoformat()}]
+    assert backoff(other, now, "", {}) is None
+
+
+def test_gate_could_not_run_is_released_when_the_environment_changes(ledger):
+    """The release follows the cause: a new pin or route configuration ends the hold at once."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    fail_gate(ledger)
+    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-a") == 0
+    assert ledger.get("example/project", 1)["hold"]["environment"] == "pin-a"
+    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-a") == 0
+    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-b") == 1
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["hold"]) == ("ready", {})
+
+
+def test_a_route_whose_gate_could_not_run_is_not_drafted_while_its_items_are_held(ledger):
+    """gate_could_not_run on two items of one target: its other ready items are not claimed, so no
+    draft is spent on a gate that cannot run; another target's items still are."""
+    for number in (1, 2, 3):
+        ledger.admit(issue(number))
+    ledger.admit(replace(issue(4), target_repo="example/other"))
+    for number in (1, 2):
+        fail_gate(ledger, number)
+    keys = [("example/project", n) for n in (1, 2)]
+    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-a") == 0
+    assert ledger.claim(60).issue == 4
+    assert ledger.claim(60) is None
+    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-a") == 0
+    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-b") == 2
+    assert ledger.claim(60) is not None

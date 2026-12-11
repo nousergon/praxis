@@ -35,6 +35,15 @@ it files the issues where intake admits them and retires the original, and the r
 Anything else ends needs_fix led by `agent job failed:`, which waits for a person and is never
 claimed by another agent. Agent lanes require both commands in the native configuration.
 
+## Gate backoff
+
+A needs_fix whose landing gate never judged the draft (`gate_could_not_run`) spends no attempt, but
+`requeue` holds it for 15 minutes, doubled per consecutive such failure up to 4 hours, recorded in
+the row's `hold` column (code, streak, until, environment). The hold ends early when the operator's
+`requeue(environment=...)` digest (its pin and route configuration) differs from the one it was
+held under. While two or more items of one target repository are held, its other items are not
+claimed, so no draft is spent on a gate that cannot run.
+
 ## Visibility at claim
 
 Intake's `visibility` is the tracker's reading: a private tracker marks every item private, even
