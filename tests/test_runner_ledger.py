@@ -520,3 +520,130 @@ def test_a_route_whose_gate_could_not_run_is_not_drafted_while_its_items_are_hel
     assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-a") == 0
     assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-b") == 2
     assert ledger.claim(60) is not None
+
+
+def _make_claim(ledger):
+    """Admit and claim issue 1; return the Claim."""
+    ledger.admit(issue())
+    return ledger.claim(60)
+
+
+def test_policy_rule_and_sha_columns_exist_and_are_null_by_default(ledger):
+    """praxis.runs gains policy_rule and policy_sha; both are null for non-review steps."""
+    claim = _make_claim(ledger)
+    run = ledger._execute("SELECT policy_rule, policy_sha FROM praxis.runs WHERE run_id=%s",
+                          (claim.token,))[0]
+    assert run["policy_rule"] is None and run["policy_sha"] is None
+
+
+def test_policy_rule_and_sha_written_on_review_step_and_null_for_other_steps(ledger):
+    """record_run writes policy_rule and policy_sha only when they are supplied (review step);
+    claim and draft steps leave them null."""
+    claim = _make_claim(ledger)
+    # Simulate a review step with policy info.
+    ledger.record_run(claim, lane="codex", step="review", policy_rule="rule-1", policy_sha="abc123")
+    run = ledger._execute("SELECT policy_rule, policy_sha FROM praxis.runs WHERE run_id=%s",
+                          (claim.token,))[0]
+    assert run["policy_rule"] == "rule-1" and run["policy_sha"] == "abc123"
+
+
+def test_policy_rule_and_sha_null_when_policy_came_from_config(ledger):
+    """When no policy_rule or policy_sha is passed, review run rows also leave them null."""
+    claim = _make_claim(ledger)
+    ledger.record_run(claim, lane="codex", step="review")
+    run = ledger._execute("SELECT policy_rule, policy_sha FROM praxis.runs WHERE run_id=%s",
+                          (claim.token,))[0]
+    assert run["policy_rule"] is None and run["policy_sha"] is None
+
+
+def _policy_rows(policy_sha, model="codex", complexity="mid", visibility="private"):
+    return [{"model": model, "complexity": complexity, "visibility": visibility,
+             "may_draft": True, "review": "required", "reviewers": ["claude"],
+             "ruling": None, "ruled_at": None, "validator_flag": None}]
+
+
+def test_model_policy_table_written_once_per_new_policy_sha(ledger):
+    """record_model_policy inserts rows keyed by (policy_sha, model, complexity, visibility)
+    and ignores duplicates (insert on conflict do nothing)."""
+    rows = _policy_rows("sha-v1")
+    assert ledger.record_model_policy("sha-v1", rows) == 1
+    # Second call with same sha is a no-op.
+    assert ledger.record_model_policy("sha-v1", rows) == 0
+    # Different sha writes a new row.
+    rows2 = _policy_rows("sha-v2")
+    assert ledger.record_model_policy("sha-v2", rows2) == 1
+    stored = ledger._execute("SELECT policy_sha, model FROM praxis.model_policy ORDER BY policy_sha")
+    assert [(r["policy_sha"], r["model"]) for r in stored] == [("sha-v1", "codex"), ("sha-v2", "codex")]
+
+
+def test_model_policy_empty_rows_writes_nothing(ledger):
+    assert ledger.record_model_policy("sha-x", []) == 0
+    assert ledger._execute("SELECT count(*) AS n FROM praxis.model_policy")[0]["n"] == 0
+
+
+def test_model_policy_multiple_rows_per_sha(ledger):
+    """Each (policy_sha, model, complexity, visibility) combination is a separate row."""
+    rows = [
+        {"model": "codex", "complexity": "low", "visibility": "public",
+         "may_draft": True, "review": "tests_alone", "reviewers": None,
+         "ruling": None, "ruled_at": None, "validator_flag": None},
+        {"model": "codex", "complexity": "high", "visibility": "private",
+         "may_draft": False, "review": "required", "reviewers": ["claude", "gemini"],
+         "ruling": "blocked", "ruled_at": None, "validator_flag": "needs_human"},
+    ]
+    assert ledger.record_model_policy("sha-multi", rows) == 2
+    assert ledger.record_model_policy("sha-multi", rows) == 0
+    stored = ledger._execute(
+        "SELECT complexity, may_draft, review FROM praxis.model_policy WHERE policy_sha='sha-multi'"
+        " ORDER BY complexity")
+    assert [(r["complexity"], r["may_draft"], r["review"]) for r in stored] == [
+        ("high", False, "required"), ("low", True, "tests_alone")]
+
+
+def test_no_reviewer_waits_is_zero_when_no_selection_recorded(ledger):
+    """daily returns no_reviewer_waits as an empty dict when no selection has been recorded."""
+    day = ledger.calendar.day(datetime.now(UTC))
+    # No sweep_day row for today yet.
+    result = ledger.daily(day)
+    assert result["no_reviewer_waits"] == {}
+
+
+def test_no_reviewer_waits_counts_per_lane_from_wait_selection(ledger):
+    """When a selection with result 'wait: no allowed drafter with an allowed reviewer' is stored,
+    daily counts each un-refused drafter lane as a wait."""
+    from datetime import timedelta
+
+    day = ledger.calendar.day(datetime.now(UTC))
+    now = datetime.now(UTC)
+    # Record a selection that ended in a wait, with two drafters, one of which was refused.
+    wait_selection = {
+        "at": now.isoformat(),
+        "drafters": ["codex", "deepseek"],
+        "reviewers": ["claude"],
+        "refusals": {"codex": None, "deepseek": "no spend meter", "claude": None},
+        "result": "wait: no allowed drafter with an allowed reviewer",
+    }
+    ledger.record_selection(now, wait_selection)
+    result = ledger.daily(day)
+    # Only codex was un-refused (refusals[codex] is None); deepseek was refused.
+    assert result["no_reviewer_waits"] == {"codex": 1}
+
+
+def test_no_reviewer_waits_is_empty_when_selection_result_is_not_wait(ledger):
+    """A claimed or idle selection result does not contribute to no_reviewer_waits."""
+    from datetime import timedelta
+
+    day = ledger.calendar.day(datetime.now(UTC))
+    now = datetime.now(UTC)
+    claimed_selection = {
+        "at": now.isoformat(),
+        "drafters": ["codex"],
+        "reviewers": ["claude"],
+        "refusals": {"codex": None, "claude": None},
+        "result": "claimed",
+        "drafter": "codex",
+        "item": "example/project#1",
+    }
+    ledger.record_selection(now, claimed_selection)
+    result = ledger.daily(day)
+    assert result["no_reviewer_waits"] == {}

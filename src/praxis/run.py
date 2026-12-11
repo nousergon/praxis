@@ -167,7 +167,9 @@ class Runner:
                  review_waiver: dict[str, Any] | None = None, item: str | None = None,
                  heartbeat: str | None = None,
                  publish: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
-                 agents: list[str] | None = None) -> None:
+                 agents: list[str] | None = None,
+                 policy_rule: str | None = None, policy_sha: str | None = None,
+                 policy_rows: list[dict[str, Any]] | None = None) -> None:
         self.models, self.item = models, item  # `item`: claim only this repo#issue (a canary)
         self.drafters = validate_order(drafters or list(models)[:1], "drafting", models)
         #: The lanes that take agent jobs (items stopped `TO_AGENT`) before ready items.
@@ -190,12 +192,21 @@ class Runner:
         #: Each ready item's visibility verdict on its exact issue text (`publication.decide`), run
         #: before every claim; None leaves each item at intake's visibility.
         self.publish = publish
+        #: The active work policy's rule identifier and content SHA (None when policy came from config).
+        self.policy_rule: str | None = policy_rule
+        self.policy_sha: str | None = policy_sha
+        #: The model-policy rows for the current policy_sha, written once per new sha.
+        if policy_sha and policy_rows:
+            ledger.record_model_policy(policy_sha, policy_rows)
 
     def run_row(self, claim: Claim, step: str, *, terminal: bool = False, reason: str = "",
                 reviewer: str = "") -> None:
         """A claim's run row, and its heartbeat: every claim and step writes both, whatever the model."""
+        is_review = step == "review"
         self.ledger.record_run(claim, lane=self.lane, step=step, terminal=terminal, reason=reason,
-                               reviewer=reviewer, family=self.draft_family)
+                               reviewer=reviewer, family=self.draft_family,
+                               policy_rule=self.policy_rule if is_review else None,
+                               policy_sha=self.policy_sha if is_review else None)
         self.beat(claim, step, "ended" if terminal else "working")
 
     def beat(self, claim: Claim, step: str, status: str) -> None:
@@ -595,12 +606,18 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
         raise ValueError("agent lanes need the native close_command and file_command")
     drafters, reviewers = roles(config, models, args, draft_order(config, datetime.now(UTC), models))
     spool = config.get("native", {}).get("trace_spool")
+    policy = config.get("work_policy") or {}
+    policy_rule = policy.get("rule") if isinstance(policy, dict) else None
+    policy_sha = policy.get("sha") if isinstance(policy, dict) else None
+    policy_rows = policy.get("rows") if isinstance(policy, dict) else None
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
                   CommandAdapters(commands, timeout), lease_seconds=lease, models=models,
                   trace_spool=Path(spool) if spool else None, drafters=drafters, reviewers=reviewers,
                   item=args.item, review_waiver=waiver(config, models, args),
                   heartbeat=config.get("heartbeat", {}).get("destination"),
-                  publish=publisher(config.get("native", {})), agents=agents)
+                  publish=publisher(config.get("native", {})), agents=agents,
+                  policy_rule=policy_rule or None, policy_sha=policy_sha or None,
+                  policy_rows=policy_rows)
 
 
 def publisher(native: dict[str, Any]) -> Callable[[dict[str, Any]], tuple[str, str]] | None:
