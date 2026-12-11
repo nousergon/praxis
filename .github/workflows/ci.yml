@@ -32,7 +32,7 @@ jobs:
     env:
       PRAXIS_TEST_DSN: postgresql://test:test@localhost:5432/praxis_test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
