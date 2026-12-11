@@ -1,15 +1,21 @@
 """Integration tests require an explicitly supplied disposable Postgres database."""
+from __future__ import annotations
+
 import os
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
 
 import psycopg2
 import psycopg2.extras
 import pytest
 
 from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode
+
+if TYPE_CHECKING:
+    from praxis.run import Runner
 
 DSN: str | None = os.environ.get("PRAXIS_TEST_DSN")
 
@@ -61,6 +67,100 @@ def _must_claim(
     )
     assert claim is not None
     return claim
+
+
+def policy_runner(ledger: Ledger, *, policy: bool = True, waived: bool = False) -> Runner:
+    from test_runner import MODELS, Adapters
+
+    from praxis.run import Runner
+    from praxis.work_policy import load
+
+    work_policy: dict[str, Any] = {
+        "lanes": [{"lane": name, "draft": row["draft"], "visibility": row["visibility"]}
+                  for name, row in MODELS.items()],
+        "draft": ["codex"],
+        "review": ["claude-api"],
+    }
+    config = load({"models": MODELS, "work_policy": work_policy})
+    return Runner(ledger, Adapters(), lease_seconds=60, models=config["models"],
+                  reviewers=config["review"], work_policy=work_policy if policy else None,
+                  review_waiver={"active": True, "complexities": ["low"]} if waived else None)
+
+
+def test_install_adds_policy_columns_without_replacing_existing_runs(ledger: Ledger) -> None:
+    ledger.admit(issue())
+    claim = _must_claim(ledger)
+    ledger.execute("ALTER TABLE praxis.runs DROP COLUMN policy_rule, DROP COLUMN policy_sha")
+    ledger.install()
+    ledger.install()
+    row = ledger.execute("SELECT * FROM praxis.runs WHERE run_id=%s", (claim.token,))[0]
+    assert row["policy_rule"] is None and row["policy_sha"] is None
+    assert row["issue"] == 1
+
+
+@pytest.mark.parametrize(("policy", "waived"), [(False, False), (False, True), (True, False), (True, True)])
+def test_every_review_records_policy_provenance_and_terminal_updates_preserve_it(
+    ledger: Ledger, policy: bool, waived: bool,
+) -> None:
+    run = policy_runner(ledger, policy=policy, waived=waived)
+    ledger.admit(issue())
+    assert run.once() == "landed"
+    row = ledger.execute("SELECT * FROM praxis.runs")[0]
+    assert row["policy_sha"] == run.policy_sha
+    assert row["policy_rule"] == (("tests_alone" if waived else "required") if policy else None)
+    assert bool(ledger.execute("SELECT * FROM praxis.model_policy")) == policy
+
+
+def test_worker_archives_changed_policy_once_without_rewriting_old_copy(ledger: Ledger) -> None:
+    run = policy_runner(ledger)
+    assert run.once() == "idle"
+    first = ledger.execute("SELECT * FROM praxis.model_policy ORDER BY model,complexity,visibility")
+    assert len(first) == 18
+    row = next(r for r in first if (r["model"], r["complexity"], r["visibility"]) ==
+               ("codex", "low", "public"))
+    assert (row["may_draft"], row["review"], row["reviewers"]) == (True, "required", ["claude-api"])
+    assert row["ruling"] is None and row["ruled_at"] is None and row["validator_flag"] is None
+    assert all(not r["may_draft"] for r in first if r["model"] != "codex")
+    assert policy_runner(ledger).once() == "idle"  # a new process reads the same policy
+    assert ledger.execute("SELECT * FROM praxis.model_policy ORDER BY model,complexity,visibility") == first
+    old_sha = run.policy_sha
+    run.review_waiver = {"active": True, "complexities": ["low"]}
+    assert run.once() == "idle"
+    assert run.policy_sha != old_sha
+    assert ledger.execute("SELECT * FROM praxis.model_policy WHERE policy_sha=%s "
+                          "ORDER BY model,complexity,visibility", (old_sha,)) == first
+    assert ledger.execute("SELECT DISTINCT review FROM praxis.model_policy "
+                          "WHERE policy_sha=%s AND complexity='low'", (run.policy_sha,)) == [
+                              {"review": "tests_alone"}]
+
+
+def test_no_reviewer_waits_count_each_selection_per_lane_and_sweep_day(ledger: Ledger) -> None:
+    run = policy_runner(ledger)
+    run.reviewers = ["codex"]  # no opposite-family reviewer
+    assert run.once() == "budget_stop"
+    assert run.once() == "budget_stop"
+    now = datetime.now(UTC)
+    day = ledger.calendar.day(now)
+    ledger.record_selection(now, {"result": "idle", "drafters": ["codex"]})
+    ledger.record_selection(now, {"result": "wait: no allowed drafter with an allowed reviewer",
+                                  "drafters": ["other", "other"]})
+    ledger.record_selection(now - timedelta(days=1), {
+        "result": "wait: no allowed drafter with an allowed reviewer", "drafters": ["codex"]})
+    report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0)
+    assert report["no_reviewer_waits"] == {"codex": 2, "other": 1}
+    assert ledger.daily(day - timedelta(days=1))["no_reviewer_waits"] == {"codex": 1}
+
+
+def test_no_reviewer_waits_are_not_lost_between_concurrent_workers(ledger: Ledger) -> None:
+    now = datetime.now(UTC)
+    selection = {"result": "wait: no allowed drafter with an allowed reviewer", "drafters": ["lane"]}
+
+    def _record(_: int) -> None:
+        ledger.record_selection(now, selection)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(_record, range(6)))
+    assert ledger.daily(ledger.calendar.day(now))["no_reviewer_waits"] == {"lane": 6}
 
 
 def test_missing_spec_cannot_enter_ready(ledger: Ledger) -> None:
