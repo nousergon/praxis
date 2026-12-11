@@ -28,8 +28,55 @@ SETUP_FAILURE = (r"^(setup failed before a model call|draft: adapter command fai
 #: failed this way on 31 of 229 ready needs_fix rows, 14 of which had already spent their retry).
 GATE_NEVER_JUDGED = (r"(GateCouldNotRun: |the landing gate did not (finish before|start)"
                      r"|^draft: adapter command failed: python exited 1: TimeoutExpired$)")
-#: The needs_fix reasons that never count toward the requeue-once rule, matched in SQL.
-NO_RETRY_SPENT = f"({SETUP_FAILURE})|({GATE_NEVER_JUDGED})"
+#: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
+#: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.
+WAITING_ON_MERGE = "waiting on merge"
+#: How many counted drafts an item gets (Brian 12-11 16:18Z question; Adviser proposal).
+ATTEMPTS = 2
+#: What happens after a needs_fix, by its reason code. `RETRY`: one more draft, by a model other than
+#: the last drafter (`LAST_DRAFTER`), led by the code and its evidence. `UNCOUNTED`: the failure says
+#: nothing about the item and never counts toward ATTEMPTS. `PARK`: a person reconciles external
+#: effects first. A `TO_AGENT` action stops the item for an agent with what it should do.
+RETRY, UNCOUNTED, PARK, TO_AGENT = "retry_other_model", "uncounted", "park", "to_agent"
+#: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
+#: Postgres and Python both read, and its action. No model call classifies a failure.
+REASONS: dict[str, tuple[str, str]] = {
+    "reconcile": (r"^lease expired|landing uncertain|closing uncertain|" + WAITING_ON_MERGE, PARK),
+    "setup_failed": (SETUP_FAILURE, UNCOUNTED),
+    "gate_could_not_run": (GATE_NEVER_JUDGED, UNCOUNTED),
+    "token_limit": (r"hit the output token limit", TO_AGENT + ": split"),
+    "issue_unclear": (r"the (drafter|reviewer) says unclear", TO_AGENT + ": rewrite"),
+    "found_done_refused": (r"^found done refused by review", TO_AGENT + ": close"),
+    "checks_red": (r"draft checks red|^checks did not pass at the exact head", RETRY),
+    "review_findings": (r"^review did not pass at the exact head", RETRY),
+}
+OTHER = "draft_failed"
+#: The needs_fix reasons that never count toward an item's attempts, matched in SQL.
+NO_RETRY_SPENT = "|".join(f"({pattern})" for pattern, action in REASONS.values() if action == UNCOUNTED)
+#: The counted failures of an item, oldest first: the send-back note its next drafter is given.
+FAILURES = ("(SELECT coalesce(jsonb_agg(h->>'reason'),'[]'::jsonb) FROM jsonb_array_elements(history) h "
+            "WHERE h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s)")
+#: The lane that drafted an item's last counted failure, or NULL: the retry goes to another model.
+LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT e.h->>'run' FROM "
+                "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE e.h->>'stage'='needs_fix' "
+                "AND coalesce(e.h->>'reason','') !~ %s ORDER BY e.n DESC LIMIT 1))")
+
+
+def code(reason: str) -> str:
+    """Pure. A needs_fix reason's code: the first `REASONS` row it matches, else `OTHER`."""
+    return next((c for c, (pattern, _) in REASONS.items() if re.search(pattern, reason)), OTHER)
+
+
+def action(reason: str, failures: list[str] | tuple[str, ...]) -> tuple[str, str]:
+    """Pure. What a needs_fix row calls for, with the code it acts on: its reason's own action, and
+    for a counted failure (`failures`: the item's counted reasons, oldest first) a `TO_AGENT` fix at
+    the ATTEMPTS-th."""
+    acted, then = code(reason), REASONS.get(code(reason), ("", RETRY))[1]
+    if then == RETRY and len(failures) >= ATTEMPTS:
+        return TO_AGENT + ": fix", acted
+    return then, acted
+
+
 ACTIVE = ("claimed", "drafted", "reviewed")
 NEXT = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
 #: The terminal stage of an item whose base already met its acceptance: a drafter's evidenced claim
@@ -42,9 +89,6 @@ SHA = re.compile(r"[0-9a-f]{40}")
 #: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
 #: failure, and returned to ready by `admit` when intake admits the issue again.
 WITHDRAWN = "withdrawn"
-#: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
-#: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.
-WAITING_ON_MERGE = "waiting on merge"
 #: An item's visibility as a lane claims it: the publication verdict while it is the verdict on the
 #: row's current specification (its digest still matches), else the specification's own. A
 #: specification refreshed after its verdict falls back to intake's reading until it is decided again.
@@ -136,6 +180,8 @@ class Claim:
     specification: dict[str, Any]
     #: The visibility the item was claimed at (`VISIBILITY`), which its reviewers must be cleared for.
     visibility: str
+    #: The item's earlier counted failures, oldest first (`FAILURES`): its next draft's brief.
+    failures: tuple[str, ...] = ()
 
 
 class Ledger:
@@ -350,17 +396,21 @@ class Ledger:
                 AND (%s::text IS NULL OR repo||'#'||issue=%s)
                 AND (cardinality(%s::text[])=0 OR jsonb_typeof(specification->'marks')='array'
                      AND NOT (specification->'marks') ?| %s::text[])
+                AND """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
               ORDER BY priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
-            RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility), recorded AS (
+            RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
+              """ + FAILURES + """ AS failures),
+            recorded AS (
               INSERT INTO praxis.runs
                 (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
             (ENGINE, token, lease_seconds, ENGINE, list(complexities), list(visibilities), item, item,
-             list(declined), list(declined), token, lane, "praxis-" + lane))
+             list(declined), list(declined), NO_RETRY_SPENT, lane, NO_RETRY_SPENT, token, lane,
+             "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
-                     rows[0]["visibility"]) if rows else None
+                     rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"])) if rows else None
 
     def assert_owned(self, claim: Claim) -> None:
         rows = self._execute("""
@@ -556,32 +606,43 @@ class Ledger:
             (day, start, Json(selection), Json(selection)))
 
     def requeue(self, keys: list[tuple[str, int]], *, reason: str, before: datetime | None = None) -> int:
-        """Return a first-failure needs_fix row of a still-ready issue to ready, once.
+        """Act on each needs_fix row of a still-ready issue by its reason code (`action`): a retry or
+        an uncounted failure goes back to the shared ready queue, its next claim led by the code and
+        evidence (`Claim.failures`) and drafted by another model (`LAST_DRAFTER`); a `TO_AGENT` row
+        stays needs_fix with its action and code leading its reason, the state an agent and the
+        console read; a `PARK` row (an expired lease, an uncertain landing or close, a pull request
+        held for a person's merge) waits for a person. Returns the rows requeued.
 
         Only a failure from before ``before`` (default: the start of the current sweep day) is
-        requeued, so every item claimed in a day ends that day landed or needs_fix with its
+        acted on, so every item claimed in a day ends that day landed or needs_fix with its
         reason; a same-day requeue left it in ready, counted unresolved (2026-12-07: 14 of 34).
-        A second needs_fix stays needs_fix; a setup failure or a gate that never judged the draft
-        (NO_RETRY_SPENT; SETUP_FAILURE: Praxis's own Git or
-        OS step before any model call) says nothing about the item and never counts toward it.
-        An expired lease or an uncertain landing is never requeued: its external effects need
-        reconciling by a person first. Nor is a pull request
-        held open for a person's merge (``WAITING_ON_MERGE``): it already carries the issue.
         """
         if not keys:
             return 0
         if not reason.strip():
             raise ValueError("requeue requires a reason")
         before = before or self.calendar.bounds(self.calendar.day(datetime.now(UTC)))[0]
-        return len(self._execute("""
-            UPDATE praxis.issue_ledger SET stage='ready',reason=%s,updated_at=now(),since=now(),
-              chain_error=false,done_at=NULL,claim_token='',
-              history=history || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',%s))
+        rows = self._execute("SELECT repo,issue,reason," + FAILURES + """ AS failures FROM praxis.issue_ledger
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
-              AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[]))
-              AND reason NOT LIKE 'lease expired%%' AND reason NOT LIKE '%%landing uncertain%%'
-              AND strpos(reason, %s) = 0 AND updated_at < %s
-              AND (SELECT count(*) FROM jsonb_array_elements(history) h
-                   WHERE h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s) < 2
-            RETURNING issue""", (reason, reason, ENGINE, [k[0] for k in keys], [k[1] for k in keys],
-                                 WAITING_ON_MERGE, before, NO_RETRY_SPENT)))
+              AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[])) AND updated_at < %s
+              AND reason NOT LIKE %s""", (NO_RETRY_SPENT, ENGINE, [k[0] for k in keys], [k[1] for k in keys],
+                                          before, TO_AGENT + "%"))
+        acted = [(r, *action(r["reason"], r["failures"])) for r in rows]
+        stop = [(r, f"{then} ({c}): {r['reason']}") for r, then, c in acted if then.startswith(TO_AGENT)]
+        self._rewrite("SET reason=s.why,updated_at=now()", stop)
+        return len(self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
+              chain_error=false,done_at=NULL,claim_token='',history=l.history
+              || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why))""",
+                                 [(r, reason) for r, then, _ in acted if then in (RETRY, UNCOUNTED)]))
+
+    def _rewrite(self, assignments: str, rows: list[tuple[dict[str, Any], str]]) -> list[dict[str, Any]]:
+        """Apply `assignments` to each unleased needs_fix row still at the reason it was read with,
+        `s.why` its new reason."""
+        if not rows:
+            return []
+        return self._execute("UPDATE praxis.issue_ledger AS l " + assignments + """
+            FROM unnest(%s::text[], %s::int[], %s::text[], %s::text[]) AS s(repo,issue,was,why)
+            WHERE l.repo=s.repo AND l.issue=s.issue AND l.reason=s.was AND l.engine=%s
+              AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL RETURNING l.issue""",
+            ([r["repo"] for r, _ in rows], [r["issue"] for r, _ in rows], [r["reason"] for r, _ in rows],
+             [why for _, why in rows], ENGINE))
