@@ -607,3 +607,24 @@ def test_a_route_whose_gate_could_not_run_is_not_drafted_while_its_items_are_hel
     assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-a") == 0
     assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-b") == 2
     assert ledger.claim(60) is not None
+
+
+def test_policy_metadata_is_archived_and_changes_digest_without_rewriting_history(ledger):
+    run = policy_runner(ledger)
+    metadata = {"model": "codex", "complexity": "low", "visibility": "public",
+                "ruling": "example approval", "ruled_at": "2026-01-02T00:00:00Z",
+                "validator_flag": "example warning"}
+    run.work_policy["metadata"] = [metadata]
+    assert run.once() == "idle"
+    first_sha = run.policy_sha
+    first = ledger._execute("SELECT * FROM praxis.model_policy WHERE policy_sha=%s "
+                            "AND model='codex' AND complexity='low' AND visibility='public'", (first_sha,))[0]
+    assert first["ruling"] == metadata["ruling"]
+    assert first["ruled_at"].astimezone(UTC).isoformat() == "2026-01-02T00:00:00+00:00"
+    assert first["validator_flag"] == metadata["validator_flag"]
+    run.work_policy["metadata"][0] = {**metadata, "ruling": "updated approval"}
+    assert run.once() == "idle"
+    assert run.policy_sha != first_sha
+    assert ledger._execute("SELECT * FROM praxis.model_policy WHERE policy_sha=%s "
+                           "AND model='codex' AND complexity='low' AND visibility='public'",
+                           (first_sha,)) == [first]

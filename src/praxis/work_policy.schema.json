@@ -29,6 +29,21 @@
         }
       }
     },
+    "metadata": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["model", "complexity", "visibility"],
+        "properties": {
+          "model": {"type": "string", "minLength": 1},
+          "complexity": {"enum": ["low", "mid", "high"]},
+          "visibility": {"enum": ["public", "private"]},
+          "ruling": {"type": ["string", "null"]},
+          "ruled_at": {"type": ["string", "null"]},
+          "validator_flag": {"type": ["string", "null"]}
+        }
+      }
+    },
     "draft": {"$ref": "#/$defs/order"},
     "review": {"$ref": "#/$defs/order"}
   },

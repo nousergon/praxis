@@ -9,7 +9,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
-from praxis.models import table
+from praxis.models import aware, table
 
 
 def load(config: dict[str, Any]) -> dict[str, Any]:
@@ -38,6 +38,16 @@ def load(config: dict[str, Any]) -> dict[str, Any]:
                       **{key: value for key, value in rule.items() if key != "lane"}}
     if any(name not in rows for key in ("draft", "review") for name in policy[key]):
         raise ValueError("work policy order names an unknown lane")
+    cells = set()
+    for cell in policy.get("metadata", []):
+        key = cell["model"], cell["complexity"], cell["visibility"]
+        if cell["model"] not in rows:
+            raise ValueError("policy metadata names an unknown lane")
+        if key in cells:
+            raise ValueError("duplicate policy metadata cell")
+        if cell.get("ruled_at") is not None and not aware(cell["ruled_at"]):
+            raise ValueError("policy metadata needs an aware ruling time")
+        cells.add(key)
     # A policy supersedes the old orders, including a dated drafting override.
     return {**config, "models": table(rows), "draft": policy["draft"], "review": policy["review"],
             "draft_until": None,

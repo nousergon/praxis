@@ -295,10 +295,11 @@ class Ledger:
         with self._cursor() as cur:
             for row in rows:
                 cur.execute("""INSERT INTO praxis.model_policy
-                    (policy_sha,model,complexity,visibility,may_draft,review,reviewers)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                    (policy_sha,model,complexity,visibility,may_draft,review,reviewers,ruling,ruled_at,validator_flag)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
                     (policy_sha, row["model"], row["complexity"], row["visibility"],
-                     row["may_draft"], row["review"], row["reviewers"]))
+                     row["may_draft"], row["review"], row["reviewers"], row.get("ruling"),
+                     row.get("ruled_at"), row.get("validator_flag")))
 
     def admit(self, issue: Issue, *, adopt_ready: bool = False) -> str:
         """Insert new work, explicitly adopt an unleased legacy ready issue, refresh the
