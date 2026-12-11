@@ -70,6 +70,9 @@ def test_a_new_agent_model_is_one_config_row(repository):  # noqa: F811
         "prompt": "arg", "output": "result", "review_argv": agent({
             "type": "result", "is_error": False, "result": verdict,
             "usage": {"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 2}})}})["newcomer"]
+    # A public-only reviewer reads an item only when its target is listed public (publication.decide).
+    adapter.config["public_repos"] = ["example/project"]
+    p["specification"] = {**p["specification"], "target_repo": "example/project"}
     result = adapter.invoke("review", {**p, "reviewer": "newcomer", "draft_family": "openai"})
     assert result["family"] == "another-family" and result["verdict"] == "pass"
     assert result["usage"] == {"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 2}

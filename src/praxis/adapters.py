@@ -28,6 +28,7 @@ from praxis.process import (
     locked,
     masked,
 )
+from praxis.publication import decide
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, cli_text, verdict_object
 
@@ -260,6 +261,14 @@ class GitAdapters:
             event["status"] = "success"
             return output, event.get("usage", {})
 
+    def unreadable(self, name: str, specification: dict[str, Any]) -> str:
+        """Why a model cleared only for public items may not be sent this issue text, or "": the
+        publication decision again at send time, on the exact specification the prompt embeds."""
+        if "private" in self.models[name]["visibility"]:
+            return ""
+        visibility, why = decide(specification, self.config)
+        return "" if visibility == "public" else why
+
     def git(self, repo: Path, *args: str) -> str:
         if repo in self.worktree_repos:
             # Discover metadata through the trusted parent repository, never by
@@ -371,6 +380,9 @@ class GitAdapters:
         spec = self.models[name]
         if payload["specification"].get("complexity") not in spec["draft"]:
             raise Refusal("drafter is not configured for this complexity")
+        if why := self.unreadable(name, payload["specification"]):
+            return {"drafted": False, "pushed": False, "family": spec["family"],
+                    "reason": f"a public-only model may not read this issue: {why}"}
         route, target = self.route(payload)
         repo, tree = self.context(payload)
         if tree.exists():
@@ -481,6 +493,8 @@ class GitAdapters:
         spec = self.models.get(name)
         if spec is None or spec["family"] == payload.get("draft_family"):
             raise ValueError("same-family or unknown review refused")
+        if why := self.unreadable(name, payload["specification"]):
+            raise Refusal(f"a public-only model may not read this issue: {why}")
         family, transport = spec["family"], spec["transport"]
         answer = ("Answer only by calling the verdict tool. " if transport == "credit" else
                   "Return JSON with head, verdict pass or findings, and a concise reason. ")

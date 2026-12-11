@@ -8,6 +8,7 @@ import pytest
 from test_runner import MODELS
 
 from praxis.adapters import GitAdapters
+from praxis.ledger import SHA
 from praxis.process import CommandFailed, GateCouldNotRun
 
 
@@ -907,3 +908,31 @@ def test_the_cli_drafter_is_told_the_runner_hands_back_a_red_gate(repository):
     p = payload()
     p.update(adapter.invoke("draft", p))
     assert "You have no shell and need none" in git(repository[1], "show", p["head"] + ":example.txt")
+
+
+def test_a_public_only_model_may_not_read_this_issue_unless_it_passes_at_send_time(repository):
+    """The send-time check on the exact specification the prompt embeds: a public-only drafter is
+    refused before any worktree or model call when the item's target is not listed public or its
+    text fails the publication check, and drafts once both pass."""
+    adapter, _, _ = repository
+    adapter.models["codex"]["visibility"] = ["public"]
+    result = adapter.invoke("draft", payload())
+    assert (result["drafted"], result["pushed"], result["reason"]) == (
+        False, False, "a public-only model may not read this issue: private: public_repos is not configured")
+    adapter.config.update(public_repos=["example/project"],
+                          publication_patterns={"bucket name": "example-private-bucket"})
+    leaking = payload()
+    leaking["specification"] = {**leaking["specification"], "target_repo": "example/project",
+                                "acceptance": ["Write it to example-private-bucket"]}
+    assert adapter.invoke("draft", leaking)["reason"] == (
+        "a public-only model may not read this issue: private: publication check found bucket name")
+    assert not (Path(adapter.config["worktrees"]) / "test-claim").exists()
+    clean = payload()
+    clean["specification"] = {**clean["specification"], "target_repo": "example/project"}
+    assert SHA.fullmatch(adapter.invoke("draft", clean)["head"])
+    clean.update(head=git(Path(adapter.config["worktrees"]) / "test-claim", "rev-parse", "HEAD"),
+                 base=git(Path(adapter.config["worktrees"]) / "test-claim", "rev-parse", "HEAD^"),
+                 reviewer="codex", draft_family="anthropic", run_id="test-run")
+    clean["specification"] = leaking["specification"]
+    with pytest.raises(ValueError, match="a public-only model may not read this issue"):
+        adapter.invoke("review", clean)

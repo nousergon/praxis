@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
@@ -30,6 +30,13 @@ WITHDRAWN = "withdrawn"
 #: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
 #: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.
 WAITING_ON_MERGE = "waiting on merge"
+#: An item's visibility as a lane claims it: the publication verdict while it is the verdict on the
+#: row's current specification (its digest still matches), else the specification's own. A
+#: specification refreshed after its verdict falls back to intake's reading until it is decided again.
+VISIBILITY = ("(CASE WHEN publication->>'digest'=md5(specification::text) THEN publication->>'visibility' "
+              "ELSE specification->>'visibility' END)")
+VISIBILITY_REASON = ("(CASE WHEN publication->>'digest'=md5(specification::text) THEN publication->>'reason' "
+                     "ELSE 'intake: the specification visibility' END)")
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS praxis;
 CREATE TABLE IF NOT EXISTS praxis.issue_ledger (
@@ -51,6 +58,7 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS done_at timestamptz;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS chain_error boolean NOT NULL DEFAULT false;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold_source text NOT NULL DEFAULT '';
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold_usd double precision NOT NULL DEFAULT 0;
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS publication jsonb NOT NULL DEFAULT '{}';
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
@@ -111,6 +119,8 @@ class Claim:
     issue: int
     token: str
     specification: dict[str, Any]
+    #: The visibility the item was claimed at (`VISIBILITY`), which its reviewers must be cleared for.
+    visibility: str
 
 
 class Ledger:
@@ -262,6 +272,34 @@ class Ledger:
             WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
             ORDER BY priority,since,repo,issue LIMIT %s""", (ENGINE, limit))
 
+    def publish(self, decide: Callable[[dict[str, Any]], tuple[str, str]], limit: int = 500) -> int:
+        """Decide the visibility of each unleased ready row whose current specification has no
+        verdict yet, and record it with its reason and the digest of the exact specification decided.
+        A verdict is written only while the row still holds that specification, so a text changed
+        after the decision never carries it (fail closed). Returns rows decided."""
+        if not 1 <= limit <= 10000:
+            raise ValueError("limit must be between 1 and 10000")
+        rows = self._execute("""
+            SELECT repo,issue,specification,md5(specification::text) AS digest FROM praxis.issue_ledger
+            WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
+              AND publication->>'digest' IS DISTINCT FROM md5(specification::text)
+            ORDER BY priority,since,repo,issue LIMIT %s""", (ENGINE, limit))
+        written = 0
+        for row in rows:
+            try:
+                visibility, why = decide(row["specification"])
+            except Exception as exc:  # noqa: BLE001 - a check that cannot run is private, never public.
+                visibility, why = "private", f"private: publication check could not run: {type(exc).__name__}"
+            if visibility not in ("public", "private") or not isinstance(why, str) or not why:
+                visibility, why = "private", "private: publication check returned no verdict"
+            written += len(self._execute("""
+                UPDATE praxis.issue_ledger SET publication=jsonb_build_object(
+                  'visibility',%s,'reason',%s,'digest',%s,'at',now())
+                WHERE repo=%s AND issue=%s AND engine=%s AND stage='ready' AND holder=''
+                  AND lease_until IS NULL AND md5(specification::text)=%s RETURNING issue""",
+                (visibility, why, row["digest"], row["repo"], row["issue"], ENGINE, row["digest"])))
+        return written
+
     def get(self, repo: str, issue: int) -> dict[str, Any]:
         rows = self._execute("SELECT * FROM praxis.issue_ledger WHERE repo=%s AND issue=%s", (repo, issue))
         if not rows:
@@ -289,15 +327,16 @@ class Ledger:
         rows = self._execute("""
             WITH claimed AS (UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
               lease_until=now()+%s*interval '1 second',updated_at=now(),
-              history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now()))
+              history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now(),
+                'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """))
             WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger
               WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
-                AND specification->>'complexity'=ANY(%s) AND specification->>'visibility'=ANY(%s)
+                AND specification->>'complexity'=ANY(%s) AND """ + VISIBILITY + """=ANY(%s)
                 AND (%s::text IS NULL OR repo||'#'||issue=%s)
                 AND (cardinality(%s::text[])=0 OR jsonb_typeof(specification->'marks')='array'
                      AND NOT (specification->'marks') ?| %s::text[])
               ORDER BY priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
-            RETURNING repo,issue,specification), recorded AS (
+            RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility), recorded AS (
               INSERT INTO praxis.runs
                 (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
@@ -305,7 +344,8 @@ class Ledger:
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
             (ENGINE, token, lease_seconds, ENGINE, list(complexities), list(visibilities), item, item,
              list(declined), list(declined), token, lane, "praxis-" + lane))
-        return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"]) if rows else None
+        return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
+                     rows[0]["visibility"]) if rows else None
 
     def assert_owned(self, claim: Claim) -> None:
         rows = self._execute("""
