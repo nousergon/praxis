@@ -49,6 +49,12 @@ COMPACT_TO = 150_000
 ELIDED = "[elided to fit the request cap; read_file gives the current text]"
 
 
+class ToolRefused(ValueError):
+    """A tool call the loop's own rules turned down. Its text is fixed here and names no host
+    detail, so the model is told why (2026-12-11: drafts read only "ValueError" for an undeclared
+    path or a file over the cap, and reported themselves blocked on a "reproducible ValueError")."""
+
+
 def compact(messages: list[dict[str, Any]]) -> int:
     """Elide old bulk from the conversation, in place, once it is over COMPACT_AT bytes: tool results
     first, oldest first, then the large arguments of old tool calls, until it is at most COMPACT_TO.
@@ -82,32 +88,33 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
         return checks() or GREEN
     shapes = {"read_file": {"path"}, "write_file": {"path", "content"}, "edit_file": {"path", "old", "new"}}
     if set(args) != shapes.get(name):
-        raise ValueError("unsupported tool or arguments")
+        raise ToolRefused("unsupported tool or arguments")
     path = args["path"]
     readable = set(files) | {"AGENTS.md", "README.md", "pyproject.toml"}
     # No declared files: any worktree path; the route's gate is the bound.
     if (not isinstance(path, str) or (files and path not in (readable if name == "read_file" else set(files)))
             or Path(path).is_absolute() or any(p in ("..", ".git") for p in Path(path).parts)):
-        raise ValueError("tool path outside declared files")
+        raise ToolRefused("tool path outside declared files (read_file also reads AGENTS.md, README.md, "
+                          "pyproject.toml)")
     root = tree.resolve()
     candidate = root / path
     if any(p.is_symlink() for p in (candidate, *candidate.parents) if p != root and p.is_relative_to(root)):
-        raise ValueError("symlink tool path refused")
+        raise ToolRefused("symlink tool path refused")
     target = (root / path).resolve()
     if not target.is_relative_to(root) or target == root:
-        raise ValueError("tool path escapes worktree")
+        raise ToolRefused("tool path escapes worktree")
     if name == "read_file":
         if target.stat().st_size > FILE_CAP_BYTES:
-            raise ValueError("file too large for complete read")
+            raise ToolRefused(f"file over the {FILE_CAP_BYTES} B cap for a complete read")
         return target.read_text()
     text = args.get("content")
     if name == "edit_file":
         old, new, current = args["old"], args["new"], target.read_text()
         if not isinstance(old, str) or not isinstance(new, str) or not old or current.count(old) != 1:
-            raise ValueError("old must occur exactly once in the file")
+            raise ToolRefused("old must occur exactly once in the file")
         text = current.replace(old, new)
     if not isinstance(text, str) or len(text.encode()) > FILE_CAP_BYTES:
-        raise ValueError("invalid file content")
+        raise ToolRefused("invalid file content")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text)
     return "written"
@@ -184,8 +191,9 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
                 output = execute(call["name"], call["input"], tree, payload["specification"]["files"], checks)
                 failed = False
             except (OSError, ValueError, KeyError, TypeError) as exc:
-                # Unknown tool/path errors are useful for repair; never echo host diagnostics.
-                output, failed = type(exc).__name__, True
+                # A rule's refusal says which rule; any other error is its name only, never host diagnostics.
+                output, failed = (f"ToolRefused: {exc}" if isinstance(exc, ToolRefused)
+                                  else type(exc).__name__), True
             if call["name"] == "run_checks" and not failed:
                 red = "" if output == GREEN else output
             wrote = wrote or (call["name"] in ("write_file", "edit_file") and not failed)
