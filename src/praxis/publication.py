@@ -10,7 +10,16 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, TypeGuard
+
+
+def _is_dict(value: object) -> TypeGuard[Mapping[object, object]]:
+    return isinstance(value, dict)
+
+
+def _is_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
 
 #: Generic deployment-fact shapes. They name no private system; the operator's configured
 #: `publication_patterns` add the facts only it knows (its buckets, paths, hosts, rulings).
@@ -36,10 +45,10 @@ def issue_text(specification: dict[str, Any]) -> str:
 
 def operator_patterns(operator: object) -> dict[str, str]:
     """The generic patterns plus the operator's configured ones; a malformed table raises."""
-    if not isinstance(operator, dict) or not all(isinstance(k, str) and isinstance(v, str)
-                                                 for k, v in operator.items()):
+    if not _is_dict(operator) or not all(isinstance(k, str) and isinstance(v, str)
+                                         for k, v in operator.items()):
         raise ValueError("publication_patterns must map names to patterns")
-    return {**PATTERNS, **operator}
+    return {**PATTERNS, **{str(k): str(v) for k, v in operator.items()}}
 
 
 def text_findings(specification: dict[str, Any], operator: object) -> list[str]:
@@ -52,10 +61,10 @@ def text_findings(specification: dict[str, Any], operator: object) -> list[str]:
     def strings(value: object) -> None:
         if isinstance(value, str):
             raw.append(value)
-        elif isinstance(value, dict):
+        elif _is_dict(value):
             for v in value.values():
                 strings(v)
-        elif isinstance(value, list):
+        elif _is_list(value):
             for v in value:
                 strings(v)
     strings(specification)
@@ -77,14 +86,15 @@ def decide(specification: dict[str, Any], config: dict[str, Any]) -> tuple[str, 
     """Pure. An item's visibility and its reason: "public" only when its target repository is in the
     operator's `public_repos` and its issue text passes the publication check; otherwise "private"."""
     try:
-        public = config.get("public_repos")
-        if not isinstance(public, list) or not all(isinstance(r, str) for r in public):
+        public: object = config.get("public_repos")
+        if not _is_list(public) or not all(isinstance(r, str) for r in public):
             return "private", "private: public_repos is not configured"
         target = specification.get("target_repo") or specification.get("repo")
         if not isinstance(target, str) or target not in public:
             return "private", f"private: target repository {target} is not listed public"
         if found := text_findings(specification, config.get("publication_patterns", {})):
             return "private", "private: publication check found " + ", ".join(found)
-        return "public", f"public: target repository {target} is public and the issue text passed"
     except (re.error, ValueError, TypeError) as exc:
         return "private", f"private: publication check could not run: {type(exc).__name__}"
+    else:
+        return "public", f"public: target repository {target} is public and the issue text passed"

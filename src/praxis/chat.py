@@ -9,10 +9,27 @@ import json
 import urllib.request
 from collections.abc import Callable
 from decimal import ROUND_CEILING, Decimal
-from typing import Any
+from typing import Any, TypeGuard
 
 from praxis.credit import loopback, read
 from praxis.telemetry import receipt
+
+
+def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def _is_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _is_dict_list(value: object) -> TypeGuard[list[dict[str, Any]]]:
+    return _is_list(value) and all(isinstance(item, dict) for item in value)
+
+
+def _is_number(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and type(value) in (int, float)
+
 
 # Review prompts are bounded by the adapter's diff limit; anything larger is refused unsent.
 MAX_BODY_BYTES = 400_000
@@ -29,10 +46,10 @@ def thinking_fields(route: dict[str, Any], level: str | None) -> dict[str, Any]:
     chose another) is refused, so a row's thinking cap is never dropped in silence.
     """
     chosen = route.get("thinking")
-    params = chosen.get("params") if isinstance(chosen, dict) else None
+    params = chosen.get("params") if _is_dict(chosen) else None
     if level is None:
-        return dict(params) if isinstance(params, dict) else {}
-    if not isinstance(params, dict) or chosen.get("level") != level:
+        return dict(params) if _is_dict(params) else {}
+    if not _is_dict(chosen) or not _is_dict(params) or chosen.get("level") != level:
         raise ValueError(f"router did not apply thinking level {level!r}")
     return dict(params)
 
@@ -40,12 +57,13 @@ def thinking_fields(route: dict[str, Any], level: str | None) -> dict[str, Any]:
 def route_config(route: dict[str, Any], provider: str, thinking: str | None = None) -> dict[str, Any]:
     """Accept only a direct loopback egress route for the configured provider, with registry prices."""
     base = loopback(route, {"provider": provider, "wire": "openai"})
-    pricing = route.get("cache_pricing") or {}
-    rates = {}
+    raw_pricing = route.get("cache_pricing")
+    pricing: dict[str, Any] = raw_pricing if _is_dict(raw_pricing) else {}
+    rates: dict[str, Decimal] = {}
     for name, key in (("input", "cost_per_1m_input"), ("output", "cost_per_1m_output"),
                       ("cache_read", "cost_per_1m_cache_read")):
         value = pricing.get(key)
-        if type(value) not in (int, float) or value <= 0:
+        if not _is_number(value) or value <= 0:
             raise ValueError("chat route carries no complete registry price")
         rates[name] = Decimal(str(value))
     return {"model": route["deployment_id"], "rates": rates, "fields": thinking_fields(route, thinking),
@@ -80,17 +98,21 @@ def answer(choice: dict[str, Any]) -> dict[str, Any]:
     A call's provider fields ride on its block as `wire` and go back with the call unchanged: a
     provider may require them on the next turn (2026-12-08: one provider's thought signature, in
     `extra_content`). A call with no id gets its position, so its result still names it."""
-    message = choice.get("message") or {}
-    stop = STOPS.get(choice.get("finish_reason"))
+    raw_message = choice.get("message")
+    message: dict[str, Any] = raw_message if _is_dict(raw_message) else {}
+    raw_reason = choice.get("finish_reason")
+    stop = STOPS.get(raw_reason) if isinstance(raw_reason, str) else None
     content: list[dict[str, Any]] = [{"type": "text", "text": message["content"]}] if isinstance(
         message.get("content"), str) and message["content"] else []
-    for n, call in enumerate(message.get("tool_calls") or []):
+    raw_calls = message.get("tool_calls")
+    calls = raw_calls if _is_dict_list(raw_calls) else []
+    for n, call in enumerate(calls):
         block = {"type": "tool_use", "id": call.get("id") or f"call-{n}", "name": call["function"]["name"],
                  "input": json.loads(call["function"]["arguments"] or "{}")}
         if wire := {k: v for k, v in call.items() if k not in CALL_FIELDS}:
             block["wire"] = wire
         content.append(block)
-    if stop is None or not content and stop != "max_tokens":
+    if stop is None or (not content and stop != "max_tokens"):
         raise ValueError("incomplete chat response")
     return {"stop_reason": stop, "content": content}
 
@@ -154,9 +176,10 @@ class ChatClient:
             raise ValueError("unknown token usage")
         if type(total) is int and total - prompt > out:
             out = total - prompt  # thinking tokens are billed as output
-        details = usage.get("prompt_tokens_details") or {}
-        cached = details.get("cached_tokens", 0) if isinstance(details, dict) else 0
-        if type(cached) is not int or not 0 <= cached <= prompt:
+        raw_details = usage.get("prompt_tokens_details")
+        details: dict[str, Any] = raw_details if _is_dict(raw_details) else {}
+        cached = details.get("cached_tokens", 0)
+        if not isinstance(cached, int) or type(cached) is not int or not 0 <= cached <= prompt:
             raise ValueError("unknown cached usage")
         rates = self.route["rates"]
         return float(((prompt - cached) * rates["input"] + cached * rates["cache_read"]
@@ -176,7 +199,8 @@ class ChatClient:
         # Admit this exact request: what this client already spent plus this request's bound must
         # fit the admitted headroom. Refused unsent and unrecorded, like an oversized request.
         bound = self.request_bound(body, len(data))
-        if type(self.left_usd) not in (int, float) or self.committed_usd + bound > self.left_usd:
+        left = self.left_usd
+        if not _is_number(left) or self.committed_usd + bound > left:
             raise SpendLineReached("chat request exceeds the admitted spend line")
         with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
                      model=self.route["model"]) as event:  # Durable record before the physical request.
@@ -184,18 +208,20 @@ class ChatClient:
                 result = read(urllib.request.Request(self.route["url"], method="POST", data=data, headers={
                     **self.route["headers"], "Content-Type": "application/json",
                     "x-llm-trace-id": event["call_id"]}), self.timeout)
-                usage = result.get("usage") or {}
+                raw_usage = result.get("usage")
+                usage: dict[str, Any] = raw_usage if _is_dict(raw_usage) else {}
                 cost = self.cost(usage)
                 self.known = (body, len(data), usage["prompt_tokens"])
+                raw_details = usage.get("prompt_tokens_details")
+                details_map: dict[str, Any] = raw_details if _is_dict(raw_details) else {}
                 event.update(usage={"input_tokens": usage["prompt_tokens"],
                                     "output_tokens": usage["completion_tokens"],
-                                    "cache_read_input_tokens": (usage.get("prompt_tokens_details") or {})
-                                    .get("cached_tokens", 0)},
+                                    "cache_read_input_tokens": details_map.get("cached_tokens", 0)},
                              cost_usd=cost, response_id=result.get("id"))
-                choices = result.get("choices") or []
-                if len(choices) != 1:
+                raw_choices = result.get("choices")
+                if not _is_dict_list(raw_choices) or len(raw_choices) != 1:
                     raise ValueError("incomplete chat response")
-                reply = answer(choices[0])
+                reply = answer(raw_choices[0])
                 event["status"] = "success"
                 return {**reply, "usage": event["usage"], "model": self.route["model"], "cost_usd": cost}
             finally:

@@ -1,7 +1,12 @@
 """Deterministic percentage pacing from fresh meter records and a frozen daily start."""
 import math
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeGuard
+
+
+def _nonneg_number(value: object) -> TypeGuard[int | float]:
+    return (isinstance(value, (int, float)) and type(value) in (int, float)
+            and math.isfinite(value) and value >= 0)
 
 
 def evaluate(meter: dict[str, Any], previous: dict[str, Any], now: datetime) -> dict[str, Any]:
@@ -61,8 +66,10 @@ def spend_allowed(meter: dict[str, Any], own_spent: float | None, now: datetime,
     try:
         line, reserve, spent, nxt, age = (meter[k] for k in (
             "line_usd", "reserve_usd", "spent_usd", "next_call_usd", "max_age_seconds"))
-        values = (line, reserve, spent, nxt, age, own_spent, own_today, daily_usd)
-        if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in values):
+        if not (_nonneg_number(line) and _nonneg_number(reserve) and _nonneg_number(spent)
+                and _nonneg_number(nxt) and _nonneg_number(age)
+                and _nonneg_number(own_spent) and _nonneg_number(own_today)
+                and _nonneg_number(daily_usd)):
             return result
         start, end, observed = (datetime.fromisoformat(meter[k]) for k in (
             "period_start", "period_end", "observed_at"))

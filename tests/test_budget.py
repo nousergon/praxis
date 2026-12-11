@@ -1,14 +1,16 @@
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
-from test_runner_ledger import ledger  # noqa: F401
+from test_runner_ledger import ledger as ledger
 
 from praxis.budget import evaluate
+from praxis.ledger import Ledger
 
 NOW = datetime(2026, 1, 4, tzinfo=UTC)
 
 
-def meter(usage=20, elapsed=12):
+def meter(usage: int = 20, elapsed: int = 12) -> dict[str, Any]:
     return {"usage_percent": usage, "observed_at": NOW.isoformat(),
             "window_start": (NOW - timedelta(hours=elapsed)).isoformat(),
             "window_end": (NOW + timedelta(hours=168-elapsed)).isoformat(),
@@ -25,7 +27,9 @@ def meter(usage=20, elapsed=12):
     (150, 90, 96, 97, "daily_allowance", True),
     (150, 98, 100, 105, "daily_allowance", True),
 ])
-def test_higher_stop_and_equality_boundary(elapsed, start, usage, stop, rule, allowed):
+def test_higher_stop_and_equality_boundary(
+    elapsed: int, start: int, usage: int, stop: int, rule: str, allowed: bool
+) -> None:
     row = meter(usage, elapsed)
     result = evaluate(row, {"start_usage": start, "window_start": row["window_start"]}, NOW)
     assert result["stop"] == stop
@@ -35,7 +39,7 @@ def test_higher_stop_and_equality_boundary(elapsed, start, usage, stop, rule, al
     assert result["pace_hours"] == 120
 
 
-def test_window_end_does_not_change_pace_slope():
+def test_window_end_does_not_change_pace_slope() -> None:
     row = meter(39, 60)
     previous = {"start_usage": 20, "window_start": row["window_start"]}
     row["window_end"] = (NOW + timedelta(hours=400)).isoformat()
@@ -51,34 +55,34 @@ def test_window_end_does_not_change_pace_slope():
     {"pace_cap_percent": -1}, {"pace_cap_percent": True}, {"pace_hours": 0},
     {"pace_hours": -2}, {"pace_hours": float("inf")}, {"pace_hours": None},
 ])
-def test_unknown_stale_or_invalid_usage_stops(change):
-    row = {**meter(), **change}
+def test_unknown_stale_or_invalid_usage_stops(change: dict[str, object]) -> None:
+    row: dict[str, Any] = {**meter(), **change}
     assert evaluate(row, {"start_usage": 20, "window_start": row["window_start"]}, NOW)["allowed"] is False
 
 
 @pytest.mark.parametrize("key", ["pace_cap_percent", "pace_hours"])
-def test_missing_pace_config_stops(key):
+def test_missing_pace_config_stops(key: str) -> None:
     row = meter()
     del row[key]
     assert evaluate(row, {}, NOW)["allowed"] is False
 
 
-def test_daily_start_does_not_rise_with_each_pass(ledger):  # noqa: F811
+def test_daily_start_does_not_rise_with_each_pass(ledger: Ledger) -> None:
     first = ledger.budget({"draft": meter()}, NOW)
     assert first["models"]["draft"]["start_usage"] == 20
     second = ledger.budget({"draft": meter(27)}, NOW)
     assert second["allowed"] is False
     assert second["models"]["draft"]["start_usage"] == 20
-    stored = ledger._execute("SELECT budget_metrics FROM praxis.sweep_day")[0]["budget_metrics"]
+    stored = ledger.execute("SELECT budget_metrics FROM praxis.sweep_day")[0]["budget_metrics"]
     assert stored["draft"]["stop"] == 27
     assert stored["draft"]["rule"] == "daily_allowance"
 
 
-def test_missing_model_records_stop(ledger):  # noqa: F811
+def test_missing_model_records_stop(ledger: Ledger) -> None:
     assert ledger.budget({}, NOW)["allowed"] is False
 
 
-def test_meter_window_changed_reconcile_daily_start_restarts_from_zero_not_a_day_long_stop():
+def test_meter_window_changed_reconcile_daily_start_restarts_from_zero_not_a_day_long_stop() -> None:
     """Regression for the reason "meter window changed; reconcile daily start" (2026-12-11: a
     weekly reset inside the sweep day stranded a pace model until the day rolled). The frozen
     start belongs to a window that is gone, so the new window's start is 0: everything it has

@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Literal, TypeGuard, assert_never
+
+VerdictKind = Literal["pass", "findings", "unclear"]
+OutputForm = Literal["events", "result"]
 
 #: A reviewer's verdicts: `unclear` says the issue does not say what to change, so no draft can meet
 #: it, and stops the item for an agent (`ledger.REASONS`).
-VERDICTS = ("pass", "findings", "unclear")
+VERDICTS: tuple[VerdictKind, ...] = ("pass", "findings", "unclear")
 #: A Messages-wire reviewer answers through this forced tool, so its verdict arrives as
 #: schema-shaped JSON rather than free text that may carry a fence or a preamble.
-VERDICT_TOOL = {
+VERDICT_TOOL: dict[str, Any] = {
     "name": "verdict",
     "description": "Record the review verdict for the exact head under review.",
     "input_schema": {
@@ -22,6 +25,10 @@ VERDICT_TOOL = {
         "required": ["verdict", "reason"],
     },
 }
+
+
+def _is_json_object(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
 
 
 def verdict_object(text: str) -> dict[str, Any]:
@@ -44,7 +51,7 @@ def one_object(text: str, key: str) -> dict[str, Any]:
         except ValueError:
             position = text.find("{", position + 1)
             continue
-        if isinstance(value, dict) and key in value and value not in found:
+        if _is_json_object(value) and key in value and value not in found:
             found.append(value)
         position = text.find("{", end)
     if len(found) != 1:
@@ -52,18 +59,22 @@ def one_object(text: str, key: str) -> dict[str, Any]:
     return found[0]
 
 
-def cli_text(output: str, form: str) -> str:
+def cli_text(output: str, form: OutputForm) -> str:
     """An agent command's final answer: the last agent message of a completed event stream,
     or the `result` of a single JSON result object. Anything incomplete is refused."""
-    if form == "result":
-        result = json.loads(output)
-        if (not isinstance(result, dict) or result.get("is_error")
-                or not isinstance(result.get("result"), str)):
-            raise ValueError("incomplete agent result")
-        return result["result"]
-    events = [json.loads(line) for line in output.splitlines()]
-    messages = [e["item"]["text"] for e in events if e.get("type") == "item.completed"
-                and e.get("item", {}).get("type") == "agent_message"]
-    if not messages or not any(e.get("type") == "turn.completed" for e in events):
-        raise ValueError("incomplete agent review")
-    return messages[-1]
+    match form:
+        case "result":
+            result = json.loads(output)
+            if (not _is_json_object(result) or result.get("is_error")
+                    or not isinstance(result.get("result"), str)):
+                raise ValueError("incomplete agent result")
+            return str(result["result"])
+        case "events":
+            events: list[dict[str, Any]] = [json.loads(line) for line in output.splitlines()]
+            messages = [str(e["item"]["text"]) for e in events if e.get("type") == "item.completed"
+                        and e.get("item", {}).get("type") == "agent_message"]
+            if not messages or not any(e.get("type") == "turn.completed" for e in events):
+                raise ValueError("incomplete agent review")
+            return messages[-1]
+        case _:
+            assert_never(form)

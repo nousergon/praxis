@@ -6,18 +6,20 @@ from argparse import Namespace
 from copy import deepcopy
 from importlib.resources import files
 from itertools import product
+from pathlib import Path
+from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator
 
 from praxis.models import COMPLEXITIES, VISIBILITIES, table
 from praxis.run import runner, select
-from praxis.work_policy import adapter_main, load
+from praxis.work_policy import adapter_main, load, schema_validator
 
 
 @pytest.fixture
-def config():
-    rows = {
+def config() -> dict[str, Any]:
+    rows: dict[str, dict[str, Any]] = {
         "first": {"family": "one", "draft": ["low", "mid"], "visibility": ["public"],
                   "decline": ["restricted"]},
         "second": {"family": "two", "draft": list(COMPLEXITIES),
@@ -29,7 +31,7 @@ def config():
             "draft": ["first", "second"], "review": ["third", "second", "first"]}
 
 
-def policy_config(config):
+def policy_config(config: dict[str, Any]) -> dict[str, Any]:
     result = deepcopy(config)
     result["work_policy"] = {
         "lanes": [{"lane": name, **{k: v for k, v in row.items()
@@ -40,10 +42,10 @@ def policy_config(config):
     return result
 
 
-def test_packaged_schema_validates_sample_and_rejects_malformed_policy(config):
+def test_packaged_schema_validates_sample_and_rejects_malformed_policy(config: dict[str, Any]) -> None:
     schema = json.loads(files("praxis").joinpath("work_policy.schema.json").read_text())
     Draft202012Validator.check_schema(schema)
-    validator = Draft202012Validator(schema)
+    validator = schema_validator(schema)
     policy = policy_config(config)["work_policy"]
     assert validator.is_valid(policy)
     assert not validator.is_valid({**policy, "unexpected": True})
@@ -51,11 +53,11 @@ def test_packaged_schema_validates_sample_and_rejects_malformed_policy(config):
     assert not validator.is_valid(policy)
 
 
-def test_policy_absent_leaves_config_path_unchanged(config):
+def test_policy_absent_leaves_config_path_unchanged(config: dict[str, Any]) -> None:
     assert load(config) is config
 
 
-def test_policy_present_owns_rules_but_preserves_execution_settings(config):
+def test_policy_present_owns_rules_but_preserves_execution_settings(config: dict[str, Any]) -> None:
     supplied = policy_config(config)
     # Rules may live solely in policy; adapters must receive the resolved table too.
     for row in supplied["models"].values():
@@ -67,42 +69,48 @@ def test_policy_present_owns_rules_but_preserves_execution_settings(config):
 
 
 @pytest.mark.parametrize("bad", [None, {}, [], {"lanes": []}])
-def test_malformed_policy_refuses_whole_table(config, bad):
+def test_malformed_policy_refuses_whole_table(config: dict[str, Any], bad: object) -> None:
     with pytest.raises(ValueError, match="malformed work policy"):
         load({**config, "work_policy": bad})
 
 
-@pytest.mark.parametrize("change", [{"visibility": []}, {"draft": ["unknown"]},
-                                     {"decline": [{}]}, {"unexpected": True}])
-def test_malformed_lane_refuses_whole_table(config, change):
+_BAD_LANE_CHANGES: list[dict[str, Any]] = [
+    {"visibility": []}, {"draft": ["unknown"]}, {"decline": [{}]}, {"unexpected": True},
+]
+
+
+@pytest.mark.parametrize("change", _BAD_LANE_CHANGES)
+def test_malformed_lane_refuses_whole_table(config: dict[str, Any], change: dict[str, Any]) -> None:
     supplied = policy_config(config)
     supplied["work_policy"]["lanes"][-1].update(change)
     with pytest.raises(ValueError, match="malformed work policy"):
         load(supplied)
 
 
-def test_work_policy_lane_has_no_config_row(config):
+def test_work_policy_lane_has_no_config_row(config: dict[str, Any]) -> None:
     supplied = policy_config(config)
     del supplied["models"]["third"]
     with pytest.raises(ValueError, match="work policy lane has no config row"):
         load(supplied)
 
 
-def test_duplicate_work_policy_lane(config):
+def test_duplicate_work_policy_lane(config: dict[str, Any]) -> None:
     supplied = policy_config(config)
     supplied["work_policy"]["lanes"].append(supplied["work_policy"]["lanes"][0])
     with pytest.raises(ValueError, match="duplicate work policy lane"):
         load(supplied)
 
 
-def test_work_policy_order_names_an_unknown_lane(config):
+def test_work_policy_order_names_an_unknown_lane(config: dict[str, Any]) -> None:
     supplied = policy_config(config)
     supplied["work_policy"]["review"].append("missing")
     with pytest.raises(ValueError, match="work policy order names an unknown lane"):
         load(supplied)
 
 
-def test_config_row_without_policy_row_is_not_run(config, monkeypatch, tmp_path):
+def test_config_row_without_policy_row_is_not_run(
+    config: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     supplied = policy_config(config)
     supplied["models"]["unused"] = deepcopy(config["models"]["first"])
     supplied.update(draft=["unused"], review=["unused"], agent_lanes=["unused"],
@@ -110,7 +118,11 @@ def test_config_row_without_policy_row_is_not_run(config, monkeypatch, tmp_path)
                     command_timeout_seconds=1, lease_seconds=64, native={}, dsn_env="TEST_DSN",
                     sweep_day={"timezone_name": "UTC", "start_hour": 0})
     monkeypatch.setenv("TEST_DSN", "unused")
-    monkeypatch.setattr("praxis.run.Ledger", lambda *a, **kw: object())
+
+    def _stub_ledger(*_args: object, **_kwargs: object) -> object:
+        return object()
+
+    monkeypatch.setattr("praxis.run.Ledger", _stub_ledger)
     args = Namespace(config=tmp_path / "config.json", lane=None, canary=None, item=None)
     run = runner(supplied, args)
     assert "unused" not in run.models
@@ -122,19 +134,24 @@ def test_config_row_without_policy_row_is_not_run(config, monkeypatch, tmp_path)
         runner(supplied, args)
 
 
-def test_native_adapter_receives_policy_table(config, monkeypatch, tmp_path, capsys):
+def test_native_adapter_receives_policy_table(
+    config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     supplied = policy_config(config)
     supplied.update(native={}, command_timeout_seconds=1)
     supplied["models"]["first"]["draft"] = []
     path = tmp_path / "config.json"
     path.write_text(json.dumps(supplied))
-    received = []
+    received: list[dict[str, dict[str, Any]]] = []
 
     class Adapter:
-        def __init__(self, config):
+        def __init__(self, config: dict[str, Any]) -> None:
             received.append(config["models"])
 
-        def invoke(self, step, data):
+        def invoke(self, step: str, data: dict[str, Any]) -> dict[str, Any]:
             assert step == "budget" and data == {}
             return {}
 
@@ -146,12 +163,13 @@ def test_native_adapter_receives_policy_table(config, monkeypatch, tmp_path, cap
     assert json.loads(capsys.readouterr().out) == {}
 
 
-def test_select_equivalence_for_all_refusals_complexities_and_visibilities(config):
+def test_select_equivalence_for_all_refusals_complexities_and_visibilities(config: dict[str, Any]) -> None:
     legacy, policy = table(config["models"]), load(policy_config(config))
-    for stops in product((None, "stopped", "unknown"), repeat=len(legacy)):
-        refusals = dict(zip(legacy, stops, strict=True))
+    stop_values: tuple[str | None, ...] = (None, "stopped", "unknown")
+    for stops in product(stop_values, repeat=len(legacy)):
+        refusals: dict[str, str | None] = dict(zip(legacy, stops, strict=True))
         for complexity, visibility, waived in product(COMPLEXITIES, VISIBILITIES, (False, True)):
-            results = []
+            results: list[list[tuple[str, list[str]]]] = []
             for source, models in ((config, legacy), (policy, policy["models"])):
                 drafters = [n for n in source["draft"] if complexity in models[n]["draft"]
                             and visibility in models[n]["visibility"]]

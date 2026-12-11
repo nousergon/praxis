@@ -5,7 +5,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS praxis.model_policy (
 
 
 @contextmanager
-def receipt(emit: Callable[[dict[str, Any]], None], **fields: object) -> Iterator[dict[str, Any]]:
+def receipt(emit: Callable[[dict[str, Any]], None],
+            **fields: object) -> Generator[dict[str, Any], None, None]:
     """One call's receipt: emitted durably before the call, then again with its outcome and duration.
     The caller marks success and adds usage and cost to the yielded event."""
     event = {"call_id": uuid4().hex, **fields, "started_at": datetime.now(UTC).isoformat(),
@@ -113,7 +114,7 @@ def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
                                "basis": "custodial policy times reported usage"}}}
     if error:
         row["error"] = {"type": error}
-    ledger._execute("""INSERT INTO nousergon.llm_trace_v1
+    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
         (call_id,trace_id,span_id,started_at,duration_ms,callsite,lane,family,provider,request_model,
          response_model,status,error_type,tokens_in,tokens_out,tokens_cached,cost_usd_estimate,run_id,record)
         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)

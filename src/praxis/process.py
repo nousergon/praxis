@@ -2,7 +2,7 @@
 import fcntl
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -143,7 +143,7 @@ def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
 
 
 @contextmanager
-def locked(path: Path) -> Iterator[None]:
+def locked(path: Path) -> Generator[None, None, None]:
     # Parallel worker slots share one repository checkout; two concurrent fetches of one ref
     # fail on Git's own ref lock, so parent-repository Git commands take this lock in turn.
     with open(path, "a") as handle:

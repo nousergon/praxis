@@ -5,9 +5,17 @@ import json
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeGuard
 
 from praxis.chat import RequestTooLarge, SpendLineReached
+
+
+def _is_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _is_block_list(value: object) -> TypeGuard[list[dict[str, Any]]]:
+    return _is_list(value) and all(isinstance(b, dict) for b in value)
 
 
 class Messages(Protocol):
@@ -15,7 +23,7 @@ class Messages(Protocol):
              tools: list[dict[str, Any]] | None = None) -> dict[str, Any]: ...
 
 
-TOOLS = [
+TOOLS: list[dict[str, Any]] = [
     {"name": "read_file", "description": "Read a declared file or repository instructions.",
      "input_schema": {"type": "object", "properties": {"path": {"type": "string"}},
                       "required": ["path"], "additionalProperties": False}},
@@ -68,9 +76,15 @@ def compact(messages: list[dict[str, Any]]) -> int:
     if size <= COMPACT_AT:
         return 0
     elided = 0
-    old = [b for turn in messages[1:-2] if isinstance(turn["content"], list) for b in turn["content"]]
-    bulk = [(b, ("content",)) for b in old if b.get("type") == "tool_result"] + [
-        (b["input"], ("content", "old", "new")) for b in old if b.get("type") == "tool_use"]
+    old: list[dict[str, Any]] = []
+    for turn in messages[1:-2]:
+        turn_content = turn["content"]
+        if _is_block_list(turn_content):
+            old.extend(turn_content)
+    bulk: list[tuple[dict[str, Any], tuple[str, ...]]] = [
+        (b, ("content",)) for b in old if b.get("type") == "tool_result"
+    ]
+    bulk.extend((b["input"], ("content", "old", "new")) for b in old if b.get("type") == "tool_use")
     for holder, keys in bulk:
         for key in keys:
             value = holder.get(key)
@@ -168,7 +182,7 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         if result["stop_reason"] == "max_tokens":
             return "draft response hit the output token limit"
         content = result.get("content")
-        if not isinstance(content, list) or not 1 <= len(content) <= 100:
+        if not _is_block_list(content) or not 1 <= len(content) <= 100:
             return "invalid tool response"
         calls = [b for b in content if b.get("type") == "tool_use"]
         if result["stop_reason"] == "end_turn" and not calls:
@@ -185,7 +199,7 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
             return "incomplete tool turn"
         # The router repeats the turn in the proxy's funded vocabulary, or refuses it by name.
         messages.append({"role": "assistant", "content": content})
-        outputs = []
+        outputs: list[dict[str, Any]] = []
         for call in calls:
             try:
                 output = execute(call["name"], call["input"], tree, payload["specification"]["files"], checks)
