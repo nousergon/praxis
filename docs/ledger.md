@@ -30,8 +30,8 @@ instead of the implementation task and changes no file. It ends one of three way
 done` line takes the found-done path (an opposite-family reviewer at the exact base unless the
 active policy waives review, then the `close_command`). The terminal `found_done` record and closing
 comment retain the drafter's evidence and the review verdict or waiver; the item is not requeued.
-A split or rewrite proposal, one JSON object of replacement issues, goes to an opposite-family reviewer at the exact base and then to the operator's native `file_command`, which
-receives the tracker repository, issue, stop and proposal as JSON and must answer `"filed": true`;
+A split or rewrite proposal, one JSON object of replacement issues, goes to an opposite-family
+reviewer at the exact base and then to the operator's native `file_command`, which receives the tracker repository, issue, stop and proposal as JSON and must answer `"filed": true`;
 it files the issues where intake admits them and retires the original, and the row ends `refiled`.
 Anything else ends needs_fix led by `agent job failed:`, which waits for a person and is never
 claimed by another agent. Agent lanes require both commands in the native configuration.

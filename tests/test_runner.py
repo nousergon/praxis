@@ -604,7 +604,8 @@ def test_draft_failed_done_under_review_waiver_is_found_done_and_not_requeued(
     comment = adapters.payloads["close"]["comment"]
     assert FOUND["evidence"] in comment and f"`{BASE}`" in comment
     assert "Review verdict:** waived: review waived by the active policy" in comment
-    assert "checked by a reviewer" not in comment
+    assert "reviewer of another family" not in comment
+    assert comment.endswith("Generated-by: Praxis (drafted by codex, review waived)")
     row = ledger.get("example/project", 1)
     assert [h["stage"] for h in row["history"]] == ["ready", "claimed", "found_done"]
     assert row["history"][-1]["evidence"]["found"] == FOUND

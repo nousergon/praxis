@@ -126,8 +126,10 @@ def found_done_comment(claim: Claim, found: dict[str, Any], review: dict[str, An
     for title, key in (("Locations", "locations"), ("Commits", "commits"), ("Pull requests", "pulls")):
         if found.get(key):
             lines += [f"**{title}:**", *(f"- `{item}`" for item in found[key]), ""]
+    attribution = ("review waived" if review.get("verdict") == "waived" else
+                   f"reviewed by {review.get('reviewer', '')}")
     lines += [f"**Review verdict:** {review.get('verdict')}: {review.get('reason')}", "",
-              f"Generated-by: Praxis (drafted by {lane}, reviewed by {review.get('reviewer', '')})"]
+              f"Generated-by: Praxis (drafted by {lane}, {attribution})"]
     return "\n".join(lines)
 
 
