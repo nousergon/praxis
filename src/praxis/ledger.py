@@ -21,6 +21,15 @@ ENGINE = "praxis-run"
 #: (2026-12-08: a full disk). Matched in SQL; such a failure never spends the item's one retry.
 SETUP_FAILURE = (r"^(setup failed before a model call|draft: adapter command failed: python exited 1: "
                  r"(CommandFailed: git exited [0-9]{1,3}|OSError)$)")
+#: A needs_fix whose landing gate never judged the draft: it could not run (GateCouldNotRun: a
+#: timeout, a host permit wait that expired, a crashed checker), it ran out of the step's time or
+#: never started, or the draft step itself timed out. Like a setup failure it says nothing about the
+#: item, so it never spends the one retry (2026-12-11: gates sharing one memory-capped service
+#: failed this way on 31 of 229 ready needs_fix rows, 14 of which had already spent their retry).
+GATE_NEVER_JUDGED = (r"(GateCouldNotRun: |the landing gate did not (finish before|start)"
+                     r"|^draft: adapter command failed: python exited 1: TimeoutExpired$)")
+#: The needs_fix reasons that never count toward the requeue-once rule, matched in SQL.
+NO_RETRY_SPENT = f"({SETUP_FAILURE})|({GATE_NEVER_JUDGED})"
 ACTIVE = ("claimed", "drafted", "reviewed")
 NEXT = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
 #: The terminal stage of an item whose base already met its acceptance: a drafter's evidenced claim
@@ -552,7 +561,8 @@ class Ledger:
         Only a failure from before ``before`` (default: the start of the current sweep day) is
         requeued, so every item claimed in a day ends that day landed or needs_fix with its
         reason; a same-day requeue left it in ready, counted unresolved (2026-12-07: 14 of 34).
-        A second needs_fix stays needs_fix; a setup failure (SETUP_FAILURE: Praxis's own Git or
+        A second needs_fix stays needs_fix; a setup failure or a gate that never judged the draft
+        (NO_RETRY_SPENT; SETUP_FAILURE: Praxis's own Git or
         OS step before any model call) says nothing about the item and never counts toward it.
         An expired lease or an uncertain landing is never requeued: its external effects need
         reconciling by a person first. Nor is a pull request
@@ -574,4 +584,4 @@ class Ledger:
               AND (SELECT count(*) FROM jsonb_array_elements(history) h
                    WHERE h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s) < 2
             RETURNING issue""", (reason, reason, ENGINE, [k[0] for k in keys], [k[1] for k in keys],
-                                 WAITING_ON_MERGE, before, SETUP_FAILURE)))
+                                 WAITING_ON_MERGE, before, NO_RETRY_SPENT)))
