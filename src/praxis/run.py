@@ -14,18 +14,32 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol, TypeGuard, assert_never
 
-from praxis.ledger import FOUND_DONE, REFILED, SHA, Claim, Issue, Ledger, LostLease
-from praxis.models import COMPLEXITIES, argv, uncapped_until
+from praxis.ledger import FOUND_DONE, REFILED, SHA, Claim, Issue, Ledger, LostLease, TerminalStage
+from praxis.models import COMPLEXITIES, Meter, argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
+
+SettledKind = Literal["found_done", "proposal"]
+RefusalStep = Literal["draft", "land"]
+
+
+def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def _is_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
 
 #: The no-change outcomes a draft step may end with instead of a draft: a found-done claim, or an agent
 #: job's split or rewrite proposal. Each is checked by an opposite-family reviewer at the exact base
 #: it was made at, then carried out by the operator's command: (step, receipt key, terminal stage,
 #: the name its reasons give it).
-SETTLED = {"found_done": ("close", "closed", FOUND_DONE, "found done"),
-           "proposal": ("file", "filed", REFILED, "proposal")}
+SETTLED: dict[SettledKind, tuple[str, str, TerminalStage, str]] = {
+    "found_done": ("close", "closed", FOUND_DONE, "found done"),
+    "proposal": ("file", "filed", REFILED, "proposal"),
+}
 #: What a failed effectful step leaves uncertain, added to its chain-error reason (`ledger.REASONS`).
 UNCERTAIN = {"land": "; landing uncertain; reconcile remote before retry",
              "close": "; closing uncertain; reconcile the issue before retry",
@@ -83,8 +97,8 @@ class CommandAdapters:
                 raise ValueError("adapter response too large")
             output.seek(0)
             result = json.load(output)
-        if not isinstance(result, dict):
-            raise ValueError("adapter must return a JSON object")
+        if not _is_dict(result):
+            raise TypeError("adapter must return a JSON object")
         return result
 
 
@@ -93,8 +107,8 @@ def review_evidence(review: dict[str, Any]) -> str:
     reviewer's findings (else its reason), masked and bounded; "" for an answer that was no verdict."""
     if review.get("verdict") not in ("findings", "unclear"):
         return ""
-    found = review.get("findings")
-    why = "\n".join(map(str, found)) if isinstance(found, list) and found else review.get("reason")
+    found: object = review.get("findings")
+    why = "\n".join(map(str, found)) if _is_list(found) and found else review.get("reason")
     return ((": the reviewer says unclear" if review.get("verdict") == "unclear" else "")
             + (": " + failure_tail(why) if isinstance(why, str) and why else ""))
 
@@ -115,10 +129,12 @@ def found_done_comment(claim: Claim, found: dict[str, Any], review: dict[str, An
 
 
 def validate_order(names: object, kind: str, models: dict[str, dict[str, Any]]) -> list[str]:
-    if (not isinstance(names, list) or not names or len(names) != len(set(names))
-            or not set(names) <= set(models)):
+    if not _is_list(names) or not names or not all(isinstance(n, str) for n in names):
         raise ValueError(f"invalid {kind} order")
-    return list(names)
+    ordered = [n for n in names if isinstance(n, str)]
+    if len(ordered) != len(set(ordered)) or not set(ordered) <= set(models):
+        raise ValueError(f"invalid {kind} order")
+    return ordered
 
 
 def draft_order(config: dict[str, Any], now: datetime, models: dict[str, dict[str, Any]]) -> list[str]:
@@ -150,7 +166,7 @@ def select(drafters: list[str], reviewers: list[str], refusals: dict[str, str | 
            models: dict[str, dict[str, Any]], waived: bool = False) -> list[tuple[str, list[str]]]:
     """Each allowed drafter, in order, with its allowed opposite-family reviewers, in order.
     Under a review waiver a drafter needs no reviewer."""
-    pairs = []
+    pairs: list[tuple[str, list[str]]] = []
     for drafter in drafters:
         if refusals.get(drafter, "not evaluated") is not None or not models[drafter]["draft"]:
             continue
@@ -172,7 +188,7 @@ class Runner:
         self.models, self.item = models, item  # `item`: claim only this repo#issue (a canary)
         self.drafters = validate_order(drafters or list(models)[:1], "drafting", models)
         #: The lanes that take agent jobs (items stopped `TO_AGENT`) before ready items.
-        self.agents = set(validate_order(agents, "agent", models)) if agents else set()
+        self.agents: set[str] = set(validate_order(agents, "agent", models)) if agents else set()
         self.reviewers = validate_order(reviewers or list(models), "review", models)
         self.review_waiver = review_waiver or {}
         self.ledger, self.adapters, self.trace_spool = ledger, adapters, trace_spool
@@ -230,19 +246,20 @@ class Runner:
         `until` or `until` without `drafters`) waives nothing: review-first is the default and the
         fallback.
         """
-        waiver, none = self.review_waiver, ((), ())
+        waiver: dict[str, Any] = self.review_waiver
+        none: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
         try:
             if (waiver.get("active") is not True or not ({"complexities", "drafters"} & waiver.keys())
                     or ("drafters" in waiver) != ("until" in waiver)):
                 return none
-            known = {"complexities": COMPLEXITIES, "drafters": tuple(self.models)}
-            rule = []
+            known: dict[str, tuple[str, ...]] = {"complexities": COMPLEXITIES, "drafters": tuple(self.models)}
+            rule: list[tuple[str, ...]] = []
             for key, allowed in known.items():
-                listed = waiver.get(key, [])
-                if type(listed) is not list or (key in waiver and not listed) or not all(
-                        isinstance(v, str) and v in allowed for v in listed):
+                listed: object = waiver.get(key, [])
+                if (not _is_list(listed) or type(listed) is not list or (key in waiver and not listed)
+                        or not all(isinstance(v, str) and v in allowed for v in listed)):
                     return none
-                rule.append(tuple(dict.fromkeys(listed)))
+                rule.append(tuple(dict.fromkeys(v for v in listed if isinstance(v, str))))
             if "until" in waiver:
                 stop = datetime.fromisoformat(waiver["until"])
                 if stop.tzinfo is None:
@@ -256,30 +273,44 @@ class Runner:
     def refusals(self, budget: dict[str, Any], now: datetime,
                  names: list[str]) -> dict[str, str | None]:
         """Why each listed model may not run now, or None. Unknown is always a refusal."""
-        models, unavailable = (budget.get(k) if isinstance(budget.get(k), dict) else {}
-                               for k in ("models", "unavailable"))
+        raw_models = budget.get("models")
+        models: dict[str, Any] = raw_models if _is_dict(raw_models) else {}
+        raw_unavailable = budget.get("unavailable")
+        unavailable: dict[str, Any] = raw_unavailable if _is_dict(raw_unavailable) else {}
+        raw_credit = budget.get("credit")
+        credits_map: dict[str, Any] = raw_credit if _is_dict(raw_credit) else {}
         result: dict[str, str | None] = {}
         for name in names:
             spec = self.models[name]
             meter = models.get(spec["meter_key"])
             if name in unavailable:
                 result[name] = f"unavailable: {unavailable[name]}"
-            elif spec["meter"] == "credit":
-                credit = (budget.get("credit") or {}).get(name)
-                allowed = isinstance(credit, dict) and credit.get("allowed") is True
-                result[name] = None if allowed else "credit admission not confirmed"
-            elif not isinstance(meter, dict) or not meter:
-                result[name] = "no usage meter" if spec["meter"] == "pace" else "no spend meter"
-            elif spec["meter"] == "pace":
-                verdict = self.ledger.budget({spec["meter_key"]: meter}, now)["models"][spec["meter_key"]]
-                result[name] = None if verdict["allowed"] is True else verdict["reason"]
-            else:
-                verdict = self.ledger.spend(meter, source="praxis-" + name, daily_usd=spec["daily_usd"],
-                                            now=now, line_sources=self.line_sources(name),
-                                            uncapped_until=uncapped_until(spec))
-                result[name] = None if verdict["allowed"] is True else verdict["reason"]
-                self.spend_left[name] = verdict["left_usd"] if verdict["allowed"] is True else 0.0
-                self.meters[name] = (meter, now)
+                continue
+            meter_kind: Meter = spec["meter"]
+            match meter_kind:
+                case "credit":
+                    credit = credits_map.get(name)
+                    allowed = _is_dict(credit) and credit.get("allowed") is True
+                    result[name] = None if allowed else "credit admission not confirmed"
+                case "pace":
+                    if not _is_dict(meter) or not meter:
+                        result[name] = "no usage meter"
+                    else:
+                        key = spec["meter_key"]
+                        verdict = self.ledger.budget({key: meter}, now)["models"][key]
+                        result[name] = None if verdict["allowed"] is True else verdict["reason"]
+                case "spend":
+                    if not _is_dict(meter) or not meter:
+                        result[name] = "no spend meter"
+                    else:
+                        verdict = self.ledger.spend(
+                            meter, source="praxis-" + name, daily_usd=spec["daily_usd"], now=now,
+                            line_sources=self.line_sources(name), uncapped_until=uncapped_until(spec))
+                        result[name] = None if verdict["allowed"] is True else verdict["reason"]
+                        self.spend_left[name] = verdict["left_usd"] if verdict["allowed"] is True else 0.0
+                        self.meters[name] = (meter, now)
+                case _:
+                    assert_never(meter_kind)
         return result
 
     def line_sources(self, name: str) -> tuple[str, ...]:
@@ -333,7 +364,7 @@ class Runner:
                 review = self.call(claim, "review", {**payload, "reviewer": reviewer}, reviewer)
             except LostLease:
                 raise
-            except (RuntimeError, ValueError, OSError) as exc:
+            except (RuntimeError, ValueError, TypeError, OSError) as exc:
                 failures.append(f"{reviewer}: " + (str(exc) if isinstance(exc, CommandFailed)
                                                    else type(exc).__name__))
             else:
@@ -349,11 +380,17 @@ class Runner:
         self.ledger.assert_owned(claim)
         return self.invoke(step, payload)
 
-    def refused(self, claim: Claim, step: str, result: dict[str, Any]) -> str:
+    def refused(self, claim: Claim, step: RefusalStep, result: dict[str, Any]) -> str:
         """A step that refused before pushing anything is a certain needs_fix, not a chain error:
         a draft the drafting rules turned down, or a landing that stage moved under. Its reason."""
         why = result.get("reason") or None
-        done = {"draft": "drafted", "land": "landed"}[step]
+        match step:
+            case "draft":
+                done = "drafted"
+            case "land":
+                done = "landed"
+            case _:
+                assert_never(step)
         if result.get("pushed") is not False or result.get(done) is not False or not isinstance(why, str):
             return ""
         return self.fail(claim, result, reason=f"{step} refused before push: {why}")
@@ -376,7 +413,7 @@ class Runner:
         names = list(dict.fromkeys(self.drafters + self.reviewers))
         budget = self.adapters.invoke("budget", {"lane": self.lane, "models": names})
         now = datetime.now(UTC)
-        refusals = self.refusals(budget if isinstance(budget, dict) else {}, now, names)
+        refusals = self.refusals(budget, now, names)
         selection: dict[str, Any] = {"at": now.isoformat(), "drafters": self.drafters,
                                      "reviewers": self.reviewers, "refusals": refusals,
                                      "review_waived": {"complexities": list(rule[0]),
@@ -506,7 +543,7 @@ class Runner:
                             evidence={"check": check, "receipt": receipt})
         return "landed", ""
 
-    def settle(self, kind: str, claim: Claim, payload: dict[str, Any], draft: dict[str, Any],
+    def settle(self, kind: SettledKind, claim: Claim, payload: dict[str, Any], draft: dict[str, Any],
                reviewers: list[str], waiver: bool) -> tuple[str, str]:
         """A no-change outcome (`SETTLED`): a drafter's already-done claim, with evidence the draft
         step read from the base, or an agent job's split or rewrite proposal. An opposite-family
@@ -532,13 +569,19 @@ class Runner:
             why = review.get("reason")
             detail = ": " + failure_tail(why) if isinstance(why, str) and why else ""
             return "needs_fix", self.fail(claim, review, reason=f"{name} refused by review" + detail)
-        if kind == "found_done":
-            payload["comment"] = found_done_comment(claim, found, review, self.lane)
+        match kind:
+            case "found_done":
+                payload["comment"] = found_done_comment(claim, found, review, self.lane)
+                evidence_key = "found"
+            case "proposal":
+                evidence_key = "proposal"
+            case _:
+                assert_never(kind)
         receipt = self.call(claim, step, payload)
         if receipt.get(said) is not True:
             raise ValueError(f"{step} receipt is missing or does not say {said}")
         self.ledger.advance(claim, stage, head=base, receipt=receipt,
-                            evidence={"found" if kind == "found_done" else kind: found, "review": review})
+                            evidence={evidence_key: found, "review": review})
         return stage, ""
 
     def once(self) -> str:
@@ -553,7 +596,7 @@ class Runner:
             # Never write through a superseded token or claim that an uncertain merge failed.
             self.ledger.recover()
             outcome, reason = "lease_lost", "claim lost; inspect external effects"
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - claim boundary; records chain_error and releases lease.
             reason = (f"{self.step}: {exc}" if isinstance(exc, (CommandFailed, ReviewUnavailable))
                       else f"{self.step}: {type(exc).__name__}")
             reason += UNCERTAIN.get(self.step, "")
@@ -573,11 +616,9 @@ class Runner:
         changes the outcome; the host's pruner removes what it leaves."""
         if "release" not in getattr(self.adapters, "commands", {}):
             return
-        try:
+        with suppress(Exception):
             self.invoke("release", {"repo": claim.specification.get("target_repo") or claim.repo,
                                     "claim": claim.token, "run_id": claim.token})
-        except Exception:  # noqa: BLE001 - cleanup only; the invoke log line records the failure.
-            pass
 
 
 def roles(config: dict[str, Any], models: dict[str, dict[str, Any]], args: argparse.Namespace,
@@ -615,7 +656,7 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     # All four effectful commands must finish before this fixed lease expires.
     if lease < 4 * timeout + 60:
         raise ValueError("lease must cover all four command timeouts plus 60 seconds")
-    commands = config.get("commands")
+    commands: dict[str, list[str]]
     if "native" in config:
         module = [sys.executable, "-m", "praxis.adapters", "--config", str(args.config.resolve())]
         if "work_policy" in config:
@@ -624,8 +665,14 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
                       str(args.config.resolve())]
         commands = {step: [*module, step] for step in ("budget", "draft", "review", "check", "land", "probe",
                                                        "release", "close", "file")}
+    else:
+        raw_commands = config.get("commands")
+        if not _is_dict(raw_commands):
+            raise ValueError("five step argv command lists, and optionally probe, release, close and file, "
+                             "are required")
+        commands = raw_commands
     models = table(config.get("models"))
-    agents = config.get("agent_lanes") or []
+    agents: list[str] = config.get("agent_lanes") or []
     if agents and "native" in config and not all(config["native"].get(k) for k in ("close_command",
                                                                                    "file_command")):
         raise ValueError("agent lanes need the native close_command and file_command")
@@ -675,7 +722,8 @@ def main() -> int:
         return int(isinstance(report, dict) and not report["ok"])
     if args.install_schema:
         ledger.install()
-    for row in json.loads(args.admit.read_text()) if args.admit else []:
+    admit_rows: list[dict[str, Any]] = json.loads(args.admit.read_text()) if args.admit else []
+    for row in admit_rows:
         ledger.admit(Issue(**row))
     if args.install_schema or args.admit:
         return 0

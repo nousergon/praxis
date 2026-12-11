@@ -1,34 +1,49 @@
 """Ordered drafter and reviewer lists: first allowed wins, never same family, unknown stops."""
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import Any, ClassVar
 
 import pytest
 from test_runner import HEAD, MODELS, Adapters
-from test_runner_ledger import issue, ledger  # noqa: F401
+from test_runner_ledger import issue
+from test_runner_ledger import ledger as ledger
 
 from praxis.budget import spend_allowed
 from praxis.chat import route_config
+from praxis.ledger import Ledger
 from praxis.models import table
-from praxis.run import Runner, select
+from praxis.run import Runner, draft_order, select
 
 
-def gemini_meter(now=None, **changes):
+def gemini_meter(now: datetime | None = None, **changes: object) -> dict[str, Any]:
     now = now or datetime.now(UTC)
-    meter = {"line_usd": 10.0, "reserve_usd": 0.5, "spent_usd": 1.0, "next_call_usd": 0.5,
-             "period_start": (now - timedelta(days=2)).isoformat(),
-             "period_end": (now + timedelta(days=20)).isoformat(),
-             "observed_at": now.isoformat(), "max_age_seconds": 600}
+    meter: dict[str, Any] = {
+        "line_usd": 10.0, "reserve_usd": 0.5, "spent_usd": 1.0, "next_call_usd": 0.5,
+        "period_start": (now - timedelta(days=2)).isoformat(),
+        "period_end": (now + timedelta(days=20)).isoformat(),
+        "observed_at": now.isoformat(), "max_age_seconds": 600,
+    }
     return {**meter, **changes}
 
 
 class Pool(Adapters):
     """Models in `stopped` report no meter; `failing` reviewers raise on their call."""
-    FAMILY = {name: spec["family"] for name, spec in MODELS.items()}
+    FAMILY: ClassVar[dict[str, str]] = {name: spec["family"] for name, spec in MODELS.items()}
 
-    def __init__(self, stopped=(), failing=(), gemini=None):
+    def __init__(
+        self,
+        stopped: Iterable[str] = (),
+        failing: Iterable[str] = (),
+        gemini: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__()
-        self.stopped, self.failing, self.gemini, self.reviews = set(stopped), set(failing), gemini, []
+        self.stopped: set[str] = set(stopped)
+        self.failing: set[str] = set(failing)
+        self.gemini = gemini
+        self.reviews: list[str] = []
 
-    def invoke(self, step, payload):
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         result = super().invoke(step, payload)
         if step == "budget":
             if "codex" in self.stopped:
@@ -47,25 +62,37 @@ class Pool(Adapters):
         return result
 
 
-def selected(ledger):  # noqa: F811
-    return ledger._execute("SELECT budget_metrics FROM praxis.sweep_day")[0]["budget_metrics"]["selection"]
+def selected(ledger: Ledger) -> dict[str, Any]:
+    row = ledger.execute("SELECT budget_metrics FROM praxis.sweep_day")[0]
+    selection: dict[str, Any] = row["budget_metrics"]["selection"]
+    return selection
 
 
-def run(ledger, pool, drafters=("claude-api",), reviewers=("codex", "gemini"), **kwargs):  # noqa: F811
-    return Runner(ledger, pool, lease_seconds=60, models=kwargs.pop("models", MODELS),
-                  drafters=list(drafters), reviewers=list(reviewers), **kwargs).once()
+def run(
+    ledger: Ledger,
+    pool: Pool,
+    drafters: Sequence[str] = ("claude-api",),
+    reviewers: Sequence[str] = ("codex", "gemini"),
+    *,
+    models: dict[str, dict[str, Any]] | None = None,
+    review_waiver: dict[str, Any] | None = None,
+) -> str:
+    return Runner(
+        ledger, pool, lease_seconds=60, models=models if models is not None else MODELS,
+        drafters=list(drafters), reviewers=list(reviewers), review_waiver=review_waiver,
+    ).once()
 
 
-def test_codex_allowed_reviews_the_claude_draft(ledger):  # noqa: F811
+def test_codex_allowed_reviews_the_claude_draft(ledger: Ledger) -> None:
     ledger.admit(issue())
     pool = Pool()
     assert run(ledger, pool) == "landed"
     assert pool.reviews == ["codex"]
-    assert ledger._execute("SELECT reviewer FROM praxis.runs")[0]["reviewer"] == "codex"
+    assert ledger.execute("SELECT reviewer FROM praxis.runs")[0]["reviewer"] == "codex"
     assert ledger.get("example/project", 1)["history"][3]["evidence"]["reviewer"] == "codex"
 
 
-def test_codex_stopped_falls_back_to_gemini(ledger):  # noqa: F811
+def test_codex_stopped_falls_back_to_gemini(ledger: Ledger) -> None:
     ledger.admit(issue())
     pool = Pool(stopped={"codex"})
     assert run(ledger, pool) == "landed"
@@ -75,7 +102,7 @@ def test_codex_stopped_falls_back_to_gemini(ledger):  # noqa: F811
     assert selection["reviewers_for_item"] == ["gemini"]
 
 
-def test_codex_usage_refusal_mid_item_moves_to_gemini(ledger):  # noqa: F811
+def test_codex_usage_refusal_mid_item_moves_to_gemini(ledger: Ledger) -> None:
     ledger.admit(issue())
     pool = Pool(failing={"codex"})
     assert run(ledger, pool) == "landed"
@@ -84,7 +111,7 @@ def test_codex_usage_refusal_mid_item_moves_to_gemini(ledger):  # noqa: F811
     assert evidence["reviewer"] == "gemini" and evidence["failed_reviewers"] == ["codex: RuntimeError"]
 
 
-def test_findings_are_never_reshopped_to_another_reviewer(ledger):  # noqa: F811
+def test_findings_are_never_reshopped_to_another_reviewer(ledger: Ledger) -> None:
     ledger.admit(issue())
     pool = Pool()
     pool.verdict = "findings"
@@ -92,7 +119,7 @@ def test_findings_are_never_reshopped_to_another_reviewer(ledger):  # noqa: F811
     assert pool.reviews == ["codex"]
 
 
-def test_both_reviewers_stopped_means_the_item_waits(ledger):  # noqa: F811
+def test_both_reviewers_stopped_means_the_item_waits(ledger: Ledger) -> None:
     ledger.admit(issue())
     pool = Pool(stopped={"codex", "gemini"})
     assert run(ledger, pool) == "budget_stop"
@@ -102,7 +129,7 @@ def test_both_reviewers_stopped_means_the_item_waits(ledger):  # noqa: F811
     assert selection["result"].startswith("wait")
 
 
-def test_drafter_family_is_never_its_own_reviewer(ledger):  # noqa: F811
+def test_drafter_family_is_never_its_own_reviewer(ledger: Ledger) -> None:
     ledger.admit(issue())
     pool = Pool()
     assert run(ledger, pool, drafters=("codex",), reviewers=("codex", "gemini")) == "landed"
@@ -110,19 +137,26 @@ def test_drafter_family_is_never_its_own_reviewer(ledger):  # noqa: F811
     assert select(["codex"], ["codex"], {"codex": None}, MODELS) == []
 
 
-def test_drafter_list_falls_through_to_the_next_allowed_drafter(ledger):  # noqa: F811
+def test_drafter_list_falls_through_to_the_next_allowed_drafter(ledger: Ledger) -> None:
     ledger.admit(issue())
     pool = Pool(stopped={"claude-api"})
     assert run(ledger, pool, drafters=("claude-api", "codex", "gemini"),
                reviewers=("codex", "gemini", "claude-api")) == "landed"
-    assert ledger._execute("SELECT lane FROM praxis.runs")[0]["lane"] == "codex"
+    assert ledger.execute("SELECT lane FROM praxis.runs")[0]["lane"] == "codex"
     assert pool.reviews == ["gemini"]
 
 
-def test_gemini_budget_unknown_or_exhausted_is_stopped(ledger):  # noqa: F811
+def test_gemini_budget_unknown_or_exhausted_is_stopped(ledger: Ledger) -> None:
     now = datetime.now(UTC)
-    def allowed(meter, own=0.0, today=0.0, daily=5.0):
-        return spend_allowed(meter, own, now, own_today=today, daily_usd=daily)["allowed"]
+
+    def allowed(
+        meter: dict[str, Any],
+        own: float | None = 0.0,
+        today: float | None = 0.0,
+        daily: float | None = 5.0,
+    ) -> bool:
+        return bool(spend_allowed(meter, own, now, own_today=today, daily_usd=daily)["allowed"])
+
     assert allowed(gemini_meter(now)) is True
     for changes in ({"spent_usd": None}, {"observed_at": (now - timedelta(hours=2)).isoformat()},
                     {"period_end": (now - timedelta(seconds=1)).isoformat()}, {"spent_usd": 9.1}):
@@ -136,14 +170,16 @@ def test_gemini_budget_unknown_or_exhausted_is_stopped(ledger):  # noqa: F811
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
-def test_gemini_own_recorded_spend_counts_against_its_line(ledger):  # noqa: F811
-    ledger._execute("""INSERT INTO nousergon.llm_trace_v1
+def test_gemini_own_recorded_spend_counts_against_its_line(ledger: Ledger) -> None:
+    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
         (call_id,trace_id,span_id,started_at,callsite,family,cost_usd_estimate,record)
         VALUES ('a','t','a',now(),'praxis-gemini','google',8.2,'{}'),
                ('b','t','b',now(),'praxis-gemini','google',NULL,'{}'),
                ('c','t','c',now(),'other-lane','google',50,'{}')""")
-    def spend(meter):
+
+    def spend(meter: dict[str, Any]) -> dict[str, Any]:
         return ledger.spend(meter, source="praxis-gemini", daily_usd=20.0, now=datetime.now(UTC))
+
     verdict = spend(gemini_meter(spent_usd=0.0))
     assert verdict["own_spent_usd"] == pytest.approx(8.7) and verdict["allowed"] is True
     assert verdict["own_today_usd"] == pytest.approx(8.7)
@@ -151,8 +187,8 @@ def test_gemini_own_recorded_spend_counts_against_its_line(ledger):  # noqa: F81
     assert verdict["allowed"] is False and verdict["reason"] == "period line reached"
 
 
-def test_a_spend_model_stops_at_its_own_daily_line(ledger):  # noqa: F811
-    ledger._execute("""INSERT INTO nousergon.llm_trace_v1
+def test_a_spend_model_stops_at_its_own_daily_line(ledger: Ledger) -> None:
+    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
         (call_id,trace_id,span_id,started_at,callsite,family,cost_usd_estimate,record)
         VALUES ('a','t','a',now(),'praxis-gemini','google',4.6,'{}'),
                ('b','t','b',now()-interval '1 day','praxis-gemini','google',3,'{}')""")
@@ -166,8 +202,7 @@ def test_a_spend_model_stops_at_its_own_daily_line(ledger):  # noqa: F811
     assert selected(ledger)["refusals"]["gemini"] == "daily stop reached"
 
 
-def test_private_item_waits_when_only_a_public_reviewer_is_allowed(ledger):  # noqa: F811
-    from dataclasses import replace
+def test_private_item_waits_when_only_a_public_reviewer_is_allowed(ledger: Ledger) -> None:
     ledger.admit(replace(issue(), visibility="private"))
     pool = Pool(stopped={"codex"})
     public = {**MODELS, "gemini": {**MODELS["gemini"], "visibility": ["public"]}}
@@ -175,8 +210,7 @@ def test_private_item_waits_when_only_a_public_reviewer_is_allowed(ledger):  # n
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
-def test_a_public_only_drafter_never_claims_a_private_item(ledger):  # noqa: F811
-    from dataclasses import replace
+def test_a_public_only_drafter_never_claims_a_private_item(ledger: Ledger) -> None:
     ledger.admit(replace(issue(), visibility="private"))
     public = {**MODELS, "claude-api": {**MODELS["claude-api"], "visibility": ["public"]}}
     pool = Pool()
@@ -185,22 +219,22 @@ def test_a_public_only_drafter_never_claims_a_private_item(ledger):  # noqa: F81
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
-LOW = {"active": True, "complexities": ["low"]}
+LOW: dict[str, Any] = {"active": True, "complexities": ["low"]}
 
 
-def test_review_waiver_lands_a_listed_complexity_on_checks_with_a_waived_review_row(ledger):  # noqa: F811
+def test_review_waiver_lands_a_listed_complexity_on_checks_with_a_waived_review_row(ledger: Ledger) -> None:
     ledger.admit(issue())
     pool = Pool(stopped={"codex", "gemini"})
     assert run(ledger, pool, review_waiver=LOW) == "landed"
     assert pool.reviews == [] and "check" in pool.effects
     review = ledger.get("example/project", 1)["history"][3]["evidence"]
     assert (review["review"], review["verdict"], review["complexity"]) == ("waived", "waived", "low")
-    assert ledger._execute("SELECT reviewer FROM praxis.runs")[0]["reviewer"] == "waived"
+    assert ledger.execute("SELECT reviewer FROM praxis.runs")[0]["reviewer"] == "waived"
     assert selected(ledger)["review_waived"] == {"complexities": ["low"], "drafters": []}
     assert selected(ledger)["waived"] is True
 
 
-def test_a_complexity_waiver_outlives_the_drafter_waivers_hard_stop(ledger):  # noqa: F811
+def test_a_complexity_waiver_outlives_the_drafter_waivers_hard_stop(ledger: Ledger) -> None:
     ledger.admit(issue())
     earlier = (datetime.now(UTC) - timedelta(days=1)).isoformat()
     waiver = {**LOW, "drafters": ["codex"], "until": earlier}
@@ -210,8 +244,7 @@ def test_a_complexity_waiver_outlives_the_drafter_waivers_hard_stop(ledger):  # 
     assert selected(ledger)["review_waived"] == {"complexities": ["low"], "drafters": []}
 
 
-def test_a_waived_complexity_lands_even_where_no_reviewer_may_see_the_item(ledger):  # noqa: F811
-    from dataclasses import replace
+def test_a_waived_complexity_lands_even_where_no_reviewer_may_see_the_item(ledger: Ledger) -> None:
     ledger.admit(replace(issue(), visibility="private"))
     public = {**MODELS, **{name: {**MODELS[name], "visibility": ["public"]} for name in ("codex", "gemini")}}
     pool = Pool()
@@ -220,8 +253,9 @@ def test_a_waived_complexity_lands_even_where_no_reviewer_may_see_the_item(ledge
 
 
 @pytest.mark.parametrize("complexity", ["mid", "high"])
-def test_an_unlisted_complexity_is_reviewed_by_another_family_under_a_waiver(ledger, complexity):  # noqa: F811
-    from dataclasses import replace
+def test_an_unlisted_complexity_is_reviewed_by_another_family_under_a_waiver(
+    ledger: Ledger, complexity: str,
+) -> None:
     ledger.admit(replace(issue(), complexity=complexity))
     models = {**MODELS, "claude-api": {**MODELS["claude-api"], "draft": ["low", "mid", "high"]}}
     pool = Pool()
@@ -231,8 +265,7 @@ def test_an_unlisted_complexity_is_reviewed_by_another_family_under_a_waiver(led
     assert selected(ledger)["waived"] is False
 
 
-def test_an_unlisted_complexity_waits_for_a_reviewer_under_a_waiver(ledger):  # noqa: F811
-    from dataclasses import replace
+def test_an_unlisted_complexity_waits_for_a_reviewer_under_a_waiver(ledger: Ledger) -> None:
     ledger.admit(replace(issue(), complexity="mid"))
     models = {**MODELS, "claude-api": {**MODELS["claude-api"], "draft": ["low", "mid", "high"]}}
     pool = Pool(stopped={"codex", "gemini"})
@@ -240,20 +273,22 @@ def test_an_unlisted_complexity_waits_for_a_reviewer_under_a_waiver(ledger):  # 
     assert "draft" not in pool.effects and ledger.get("example/project", 1)["stage"] == "ready"
 
 
-def test_an_item_with_no_complexity_is_never_waived(ledger):  # noqa: F811
+def test_an_item_with_no_complexity_is_never_waived(ledger: Ledger) -> None:
     ledger.admit(issue())
-    ledger._execute("UPDATE praxis.issue_ledger SET specification=specification-'complexity'")
+    ledger.execute("UPDATE praxis.issue_ledger SET specification=specification-'complexity'")
     every = {"active": True, "complexities": ["low", "mid", "high"]}
     pool = Pool(stopped={"codex", "gemini"})
     assert run(ledger, pool, review_waiver=every) == "idle"
     assert "draft" not in pool.effects and ledger.get("example/project", 1)["stage"] == "ready"
 
 
-MID_DRAFTER = {**MODELS, "claude-api": {**MODELS["claude-api"], "draft": ["low", "mid", "high"]}}
+MID_DRAFTER: dict[str, dict[str, Any]] = {
+    **MODELS,
+    "claude-api": {**MODELS["claude-api"], "draft": ["low", "mid", "high"]},
+}
 
 
-def test_a_listed_drafter_lands_any_complexity_on_checks_before_the_hard_stop(ledger):  # noqa: F811
-    from dataclasses import replace
+def test_a_listed_drafter_lands_any_complexity_on_checks_before_the_hard_stop(ledger: Ledger) -> None:
     ledger.admit(replace(issue(), complexity="high"))
     later = (datetime.now(UTC) + timedelta(days=1)).isoformat()
     waiver = {"active": True, "complexities": ["low"], "drafters": ["claude-api"], "until": later}
@@ -265,8 +300,7 @@ def test_a_listed_drafter_lands_any_complexity_on_checks_before_the_hard_stop(le
     assert selected(ledger)["review_waived"]["drafters"] == ["claude-api"]
 
 
-def test_a_drafter_waiver_stops_at_its_until_and_the_item_is_reviewed(ledger):  # noqa: F811
-    from dataclasses import replace
+def test_a_drafter_waiver_stops_at_its_until_and_the_item_is_reviewed(ledger: Ledger) -> None:
     ledger.admit(replace(issue(), complexity="mid"))
     earlier = (datetime.now(UTC) - timedelta(days=1)).isoformat()
     waiver = {**LOW, "drafters": ["claude-api"], "until": earlier}
@@ -279,8 +313,7 @@ def test_a_drafter_waiver_stops_at_its_until_and_the_item_is_reviewed(ledger):  
     assert "draft" not in pool.effects
 
 
-def test_an_unlisted_drafter_is_reviewed_under_a_drafter_waiver(ledger):  # noqa: F811
-    from dataclasses import replace
+def test_an_unlisted_drafter_is_reviewed_under_a_drafter_waiver(ledger: Ledger) -> None:
     ledger.admit(replace(issue(), complexity="mid"))
     waiver = {"active": True, "drafters": ["codex"], "until": "2999-01-01T00:00:00+00:00"}
     pool = Pool()
@@ -292,16 +325,16 @@ def test_an_unlisted_drafter_is_reviewed_under_a_drafter_waiver(ledger):  # noqa
     assert "draft" not in pool.effects and ledger.get("example/project", 2)["stage"] == "ready"
 
 
-def test_a_listed_drafter_never_lands_an_item_with_no_complexity(ledger):  # noqa: F811
+def test_a_listed_drafter_never_lands_an_item_with_no_complexity(ledger: Ledger) -> None:
     ledger.admit(issue())
-    ledger._execute("UPDATE praxis.issue_ledger SET specification=specification-'complexity'")
+    ledger.execute("UPDATE praxis.issue_ledger SET specification=specification-'complexity'")
     pool = Pool(stopped={"codex", "gemini"})
     waiver = {"active": True, "drafters": ["claude-api"], "until": "2999-01-01T00:00:00+00:00"}
     assert run(ledger, pool, review_waiver=waiver) == "idle"
     assert "draft" not in pool.effects
 
 
-def test_a_reviewer_answering_waived_is_no_pass(ledger):  # noqa: F811
+def test_a_reviewer_answering_waived_is_no_pass(ledger: Ledger) -> None:
     ledger.admit(issue())
     pool = Pool()
     pool.verdict = "waived"
@@ -333,39 +366,47 @@ def test_a_reviewer_answering_waived_is_no_pass(ledger):  # noqa: F811
     ["low"],
     "low",
 ])
-def test_off_expired_or_malformed_waiver_means_review_first(ledger, waiver):  # noqa: F811
+def test_off_expired_or_malformed_waiver_means_review_first(ledger: Ledger, waiver: object) -> None:
     ledger.admit(issue())
     pool = Pool(stopped={"codex", "gemini"})
-    assert run(ledger, pool, review_waiver=waiver) == "budget_stop"
+    runner = Runner(ledger, pool, lease_seconds=60, models=MODELS,
+                    drafters=["claude-api"], reviewers=["codex", "gemini"])
+    object.__setattr__(runner, "review_waiver", waiver)
+    assert runner.once() == "budget_stop"
     assert "draft" not in pool.effects
 
 
-def test_gemini_route_must_be_direct_loopback_egress_with_prices():
-    route = {"kind": "api", "provider": "gemini", "route": "egress_proxy", "wire": "openai",
-             "api_base_url": "http://127.0.0.1:8990", "deployment_id": "gemini-x",
-             "upstream_host": "provider.invalid",
-             "cache_pricing": {"cost_per_1m_input": 1.5, "cost_per_1m_output": 9,
-                               "cost_per_1m_cache_read": 0.15}}
+def test_gemini_route_must_be_direct_loopback_egress_with_prices() -> None:
+    route: dict[str, Any] = {
+        "kind": "api", "provider": "gemini", "route": "egress_proxy", "wire": "openai",
+        "api_base_url": "http://127.0.0.1:8990", "deployment_id": "gemini-x",
+        "upstream_host": "provider.invalid",
+        "cache_pricing": {"cost_per_1m_input": 1.5, "cost_per_1m_output": 9,
+                          "cost_per_1m_cache_read": 0.15},
+    }
     assert route_config(route, "gemini")["url"] == "http://127.0.0.1:8990/chat/completions"
-    for changes in ({"provider": "litellm", "route": "litellm_proxy"},
-                    {"api_base_url": "https://router.invalid"}, {"cache_pricing": {}},
-                    {"upstream_host": None}):
+    bad_changes: tuple[dict[str, object], ...] = (
+        {"provider": "litellm", "route": "litellm_proxy"},
+        {"api_base_url": "https://router.invalid"},
+        {"cache_pricing": {}},
+        {"upstream_host": None},
+    )
+    for changes in bad_changes:
         with pytest.raises(ValueError):
             route_config({**route, **changes}, "gemini")
     with pytest.raises(ValueError):
         route_config(route, "another-provider")
 
 
-def test_head_constant_is_shared():
+def test_head_constant_is_shared() -> None:
     assert len(HEAD) == 40
 
 
-def test_a_dated_draft_order_runs_until_its_until_then_the_standing_list():
-    from datetime import UTC, datetime
-
-    from praxis.run import draft_order
-    config = {"draft": ["codex", "claude-api", "gemini"],
-              "draft_until": {"order": ["claude-api"], "until": "2026-12-08T15:00:00+00:00"}}
+def test_a_dated_draft_order_runs_until_its_until_then_the_standing_list() -> None:
+    config: dict[str, Any] = {
+        "draft": ["codex", "claude-api", "gemini"],
+        "draft_until": {"order": ["claude-api"], "until": "2026-12-08T15:00:00+00:00"},
+    }
     assert draft_order(config, datetime(2026, 12, 8, 14, 59, tzinfo=UTC), MODELS) == ["claude-api"]
     standing = ["codex", "claude-api", "gemini"]
     assert draft_order(config, datetime(2026, 12, 8, 15, 0, tzinfo=UTC), MODELS) == standing
@@ -375,34 +416,32 @@ def test_a_dated_draft_order_runs_until_its_until_then_the_standing_list():
 @pytest.mark.parametrize("override", [{"order": ["claude-api"], "until": "2026-12-08T15:00:00"},
                                       {"order": ["unknown"], "until": "2026-12-08T15:00:00+00:00"},
                                       {"order": ["claude-api"]}])
-def test_a_malformed_dated_draft_order_is_a_configuration_error(override):
-    from datetime import UTC, datetime
-
-    from praxis.run import draft_order
+def test_a_malformed_dated_draft_order_is_a_configuration_error(override: dict[str, object]) -> None:
     with pytest.raises((ValueError, KeyError)):
         draft_order({"draft": ["codex"], "draft_until": override}, datetime(2026, 12, 8, tzinfo=UTC), MODELS)
 
 
-def test_spend_verdict_carries_the_headroom_a_call_may_use():
-    from praxis.budget import spend_allowed
+def test_spend_verdict_carries_the_headroom_a_call_may_use() -> None:
     now = datetime.now(UTC)
-    meter = {"line_usd": 10.0, "reserve_usd": 0.5, "spent_usd": 9.0, "next_call_usd": 0.1,
-             "max_age_seconds": 900, "period_start": (now - timedelta(days=1)).isoformat(),
-             "period_end": (now + timedelta(days=1)).isoformat(), "observed_at": now.isoformat()}
+    meter: dict[str, Any] = {
+        "line_usd": 10.0, "reserve_usd": 0.5, "spent_usd": 9.0, "next_call_usd": 0.1,
+        "max_age_seconds": 900, "period_start": (now - timedelta(days=1)).isoformat(),
+        "period_end": (now + timedelta(days=1)).isoformat(), "observed_at": now.isoformat(),
+    }
     daily = spend_allowed(meter, 0.0, now, own_today=0.1, daily_usd=0.32)
     assert daily["allowed"] is True and daily["left_usd"] == pytest.approx(0.22)
     period = spend_allowed(meter, 0.3, now, own_today=0.0, daily_usd=0.32)
     assert period["allowed"] is True and period["left_usd"] == pytest.approx(0.2)
 
 
-def test_two_rows_of_one_family_overspend_their_shared_period_line(ledger):  # noqa: F811
+def test_two_rows_of_one_family_overspend_their_shared_period_line(ledger: Ledger) -> None:
     """Two rows on one meter (two models of one provider) spend one period line between them. Each
     row counting only its own calls let each spend the whole line: twice the line in one period."""
     models = table({**{k: dict(v) for k, v in MODELS.items()},
                     "gemini-mid": {**MODELS["gemini"], "target": "chat-model-mid", "meter_key": "gemini",
                                    "daily_usd": 20.0}})
     models["gemini"]["daily_usd"] = 20.0
-    ledger._execute("""INSERT INTO nousergon.llm_trace_v1
+    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
         (call_id,trace_id,span_id,started_at,callsite,family,cost_usd_estimate,record)
         VALUES ('a','t','a',now(),'praxis-gemini','google',8.2,'{}')""")
     runner = Runner(ledger, Pool(), lease_seconds=60, models=models, drafters=["codex"],
@@ -420,6 +459,7 @@ def test_two_rows_of_one_family_overspend_their_shared_period_line(ledger):  # n
     # A hold by one row is headroom the other row cannot hold again.
     ledger.admit(issue(1))
     claim = ledger.claim(60)
+    assert claim is not None
     held = ledger.spend(gemini_meter(spent_usd=0.0), source="praxis-gemini", daily_usd=20.0,
                         now=datetime.now(UTC), hold=(claim.token, None),
                         line_sources=runner.line_sources("gemini"))["held_usd"]

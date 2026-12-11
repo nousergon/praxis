@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal, TypeGuard, assert_never
 from uuid import uuid4
 
 import psycopg2
@@ -15,6 +15,35 @@ from psycopg2.extras import Json, RealDictCursor
 
 from praxis.models import marks
 from praxis.sweep_day import SweepCalendar
+
+ReasonCode = Literal[
+    "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
+    "issue_unclear", "found_done_refused", "checks_red", "review_findings", "draft_failed",
+]
+ActionKind = Literal[
+    "retry_other_model", "uncounted", "park",
+    "to_agent: split", "to_agent: rewrite", "to_agent: close", "to_agent: fix",
+]
+ActiveStage = Literal["claimed", "drafted", "reviewed"]
+TerminalStage = Literal["landed", "found_done", "refiled", "needs_fix"]
+AdvanceStage = Literal["drafted", "reviewed", "landed", "found_done", "refiled", "needs_fix"]
+RequeueBucket = Literal["requeue", "stop", "park"]
+
+
+def _is_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _is_seq(value: object) -> TypeGuard[list[object] | tuple[object, ...]]:
+    return isinstance(value, (list, tuple))
+
+
+def _is_advance_stage(value: str) -> TypeGuard[AdvanceStage]:
+    return value in (*NEXT.values(), FOUND_DONE, REFILED, "needs_fix")
+
+
+def _nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 ENGINE = "praxis-run"
 #: A needs_fix reason from Praxis's own draft setup, before any model call: the setup hold's reason,
@@ -38,32 +67,35 @@ ATTEMPTS = 2
 #: the last drafter (`LAST_DRAFTER`), led by the code and its evidence. `UNCOUNTED`: the failure says
 #: nothing about the item and never counts toward ATTEMPTS. `PARK`: a person reconciles external
 #: effects first. A `TO_AGENT` action stops the item for an agent with what it should do.
-RETRY, UNCOUNTED, PARK, TO_AGENT = "retry_other_model", "uncounted", "park", "to_agent"
+RETRY: Literal["retry_other_model"] = "retry_other_model"
+UNCOUNTED: Literal["uncounted"] = "uncounted"
+PARK: Literal["park"] = "park"
+TO_AGENT = "to_agent"
 #: Leads the needs_fix reason of a claimed `TO_AGENT` item (an agent job, `Claim.job`) that ended
 #: without its action done: a person looks next, so an agent job never loops between lanes.
 AGENT_JOB_FAILED = "agent job failed: "
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
-REASONS: dict[str, tuple[str, str]] = {
+REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "agent_job_failed": ("^" + AGENT_JOB_FAILED, PARK),
     "reconcile": (r"^lease expired|landing uncertain|closing uncertain|filing uncertain|" + WAITING_ON_MERGE,
                   PARK),
     "setup_failed": (SETUP_FAILURE, UNCOUNTED),
     "gate_could_not_run": (GATE_NEVER_JUDGED, UNCOUNTED),
-    "token_limit": (r"hit the output token limit", TO_AGENT + ": split"),
-    "issue_unclear": (r"the (drafter|reviewer) says unclear", TO_AGENT + ": rewrite"),
-    "found_done_refused": (r"^found done refused by review", TO_AGENT + ": close"),
+    "token_limit": (r"hit the output token limit", "to_agent: split"),
+    "issue_unclear": (r"the (drafter|reviewer) says unclear", "to_agent: rewrite"),
+    "found_done_refused": (r"^found done refused by review", "to_agent: close"),
     "checks_red": (r"draft checks red|^checks did not pass at the exact head", RETRY),
     "review_findings": (r"^review did not pass at the exact head", RETRY),
 }
-OTHER = "draft_failed"
+OTHER: ReasonCode = "draft_failed"
 #: A failure code whose requeue backs off: the gate never judged the draft, so the next claim fails the
 #: same way until its cause clears (2026-12-11: three items whose box gate exited 2 in its image build
 #: were re-claimed every 3.5 minutes, each claim spending calls and holding a lane slot). The item
 #: waits BACKOFF doubled per consecutive such failure, up to BACKOFF_CAP, or until the operator's
 #: environment (its pin and route configuration, `requeue(environment=)`) differs from the one it
 #: failed under. The hold is recorded on the row (`hold`).
-BACKOFF_CODE = "gate_could_not_run"
+BACKOFF_CODE: ReasonCode = "gate_could_not_run"
 BACKOFF, BACKOFF_CAP = timedelta(minutes=15), timedelta(hours=4)
 #: A target repository is known not to run its gate while this many of its items are held for
 #: BACKOFF_CODE: its other ready items are not claimed, so no draft is spent on a gate that cannot run.
@@ -79,9 +111,12 @@ LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT e.h->>
                 "AND coalesce(e.h->>'reason','') !~ %s ORDER BY e.n DESC LIMIT 1))")
 
 
-def code(reason: str) -> str:
+def code(reason: str) -> ReasonCode:
     """Pure. A needs_fix reason's code: the first `REASONS` row it matches, else `OTHER`."""
-    return next((c for c, (pattern, _) in REASONS.items() if re.search(pattern, reason)), OTHER)
+    for reason_code, (pattern, _) in REASONS.items():
+        if re.search(pattern, reason):
+            return reason_code
+    return OTHER
 
 
 def backoff(history: list[dict[str, Any]], now: datetime, environment: str,
@@ -106,28 +141,57 @@ def backoff(history: list[dict[str, Any]], now: datetime, environment: str,
     return {"code": BACKOFF_CODE, "streak": streak, "until": until.isoformat(), "environment": held}
 
 
-def action(reason: str, failures: list[str] | tuple[str, ...]) -> tuple[str, str]:
+def action(reason: str, failures: list[str] | tuple[str, ...]) -> tuple[ActionKind, ReasonCode]:
     """Pure. What a needs_fix row calls for, with the code it acts on: its reason's own action, and
     for a counted failure (`failures`: the item's counted reasons, oldest first) a `TO_AGENT` fix at
     the ATTEMPTS-th."""
-    acted, then = code(reason), REASONS.get(code(reason), ("", RETRY))[1]
+    acted = code(reason)
+    then: ActionKind = REASONS[acted][1] if acted in REASONS else RETRY
     if then == RETRY and len(failures) >= ATTEMPTS:
-        return TO_AGENT + ": fix", acted
+        return "to_agent: fix", acted
     return then, acted
 
 
-ACTIVE = ("claimed", "drafted", "reviewed")
-NEXT = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
+def requeue_bucket(then: ActionKind) -> RequeueBucket:
+    """Pure. How `Ledger.requeue` disposes of a classified needs_fix action."""
+    match then:
+        case "retry_other_model" | "uncounted":
+            return "requeue"
+        case "to_agent: split" | "to_agent: rewrite" | "to_agent: close" | "to_agent: fix":
+            return "stop"
+        case "park":
+            return "park"
+        case _:
+            assert_never(then)
+
+
+ACTIVE: tuple[ActiveStage, ...] = ("claimed", "drafted", "reviewed")
+NEXT: dict[ActiveStage, AdvanceStage] = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
 #: The terminal stage of an item whose base already met its acceptance: a drafter's evidenced claim
 #: that an opposite-family reviewer passed at that exact base, the issue closed with both (Brian
 #: 2026-12-11 02:26Z). Reached from `claimed`: nothing was drafted.
-FOUND_DONE = "found_done"
+FOUND_DONE: Literal["found_done"] = "found_done"
 #: The terminal stage of an agent job whose split or rewrite an opposite-family reviewer passed at the
 #: exact base and the operator's file command filed as new issues, which intake admits. Reached from
 #: `claimed`: nothing was drafted.
-REFILED = "refiled"
+REFILED: Literal["refiled"] = "refiled"
 #: Each sweep day's terminal outcomes.
-TERMINAL = ("landed", FOUND_DONE, REFILED, "needs_fix")
+TERMINAL: tuple[TerminalStage, ...] = ("landed", FOUND_DONE, REFILED, "needs_fix")
+
+
+def previous_stages(stage: AdvanceStage) -> list[ActiveStage]:
+    """Pure. The active stage(s) a claim may legally advance from into `stage`."""
+    match stage:
+        case "needs_fix":
+            return list(ACTIVE)
+        case "found_done" | "refiled" | "drafted":
+            return ["claimed"]
+        case "reviewed":
+            return ["drafted"]
+        case "landed":
+            return ["reviewed"]
+        case _:
+            assert_never(stage)
 SHA = re.compile(r"[0-9a-f]{40}")
 #: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
 #: failure, and returned to ready by `admit` when intake admits the issue again.
@@ -199,8 +263,8 @@ class Issue:
             raise ValueError("issue must be a positive integer")
         # An empty `files` declares no edit surface: the route's gate is the bound.
         for name in ("files", "checks", "acceptance"):
-            values = getattr(self, name)
-            if not isinstance(values, list) or (name != "files" and not values) or any(
+            values: object = getattr(self, name)
+            if not _is_list(values) or (name != "files" and not values) or any(
                 not isinstance(v, str) or not v.strip() for v in values
             ):
                 raise ValueError(f"{name} must contain nonempty strings")
@@ -210,7 +274,8 @@ class Issue:
             raise ValueError("unknown visibility or complexity")
         if type(self.priority) is not int:
             raise ValueError("priority must be an integer")
-        if not isinstance(self.defaults, (list, tuple)) or not all(isinstance(d, str) for d in self.defaults):
+        defaults: object = self.defaults
+        if not _is_seq(defaults) or not all(isinstance(d, str) for d in defaults):
             raise ValueError("defaults must be a list of strings")
         if not marks(self.marks):
             raise ValueError("marks must be distinct lowercase names")
@@ -237,17 +302,19 @@ class Ledger:
         self.calendar = calendar or SweepCalendar()
 
     @contextmanager
-    def _cursor(self) -> Iterator[RealDictCursor]:
+    def _cursor(self) -> Generator[RealDictCursor, None, None]:
         """One transaction, committed on a clean exit."""
-        with closing(psycopg2.connect(self.dsn, connect_timeout=10)) as conn:
-            with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SET statement_timeout='30s'")
-                yield cur
+        with (closing(psycopg2.connect(self.dsn, connect_timeout=10)) as conn,
+              conn, conn.cursor(cursor_factory=RealDictCursor) as cur):
+            cur.execute("SET statement_timeout='30s'")
+            yield cur
 
-    def _execute(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+    def execute(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, Any]]:
         with self._cursor() as cur:
             cur.execute(sql, params)
             return [dict(r) for r in cur.fetchall()] if cur.description else []
+
+    _execute = execute
 
     def install(self) -> None:
         """Add columns only; preserve existing stages, rows, leases and callers."""
@@ -347,7 +414,7 @@ class Ledger:
         `admit` returns the row to ready once intake admits the issue again. Returns rows moved."""
         if not refused:
             return 0
-        if any(not isinstance(why, str) or not why.strip() for why in refused.values()):
+        if any(not _nonempty_str(why) for why in refused.values()):
             raise ValueError("withdraw requires a reason for each item")
         keys = list(refused)
         return len(self._execute("""
@@ -414,7 +481,7 @@ class Ledger:
                 visibility, why = decide(row["specification"])
             except Exception as exc:  # noqa: BLE001 - a check that cannot run is private, never public.
                 visibility, why = "private", f"private: publication check could not run: {type(exc).__name__}"
-            if visibility not in ("public", "private") or not isinstance(why, str) or not why:
+            if visibility not in ("public", "private") or not _nonempty_str(why):
                 visibility, why = "private", "private: publication check returned no verdict"
             written += len(self._execute("""
                 UPDATE praxis.issue_ledger SET publication=jsonb_build_object(
@@ -495,7 +562,7 @@ class Ledger:
     def advance(self, claim: Claim, stage: str, *, head: str = "", reason: str = "",
                 receipt: dict[str, Any] | None = None, chain_error: bool = False,
                 evidence: dict[str, Any] | None = None) -> None:
-        if stage not in (*NEXT.values(), FOUND_DONE, REFILED, "needs_fix"):
+        if not _is_advance_stage(stage):
             raise ValueError("invalid transition")
         if stage != "needs_fix" and not SHA.fullmatch(head):
             raise ValueError("exact head SHA required")
@@ -503,8 +570,7 @@ class Ledger:
             raise ValueError("needs_fix requires a reason")
         if stage == "needs_fix" and claim.job:
             reason = AGENT_JOB_FAILED + reason
-        previous = (list(ACTIVE) if stage == "needs_fix" else ["claimed"] if stage in (FOUND_DONE, REFILED)
-                    else [next(k for k, v in NEXT.items() if v == stage)])
+        previous = previous_stages(stage)
         terminal = stage in TERMINAL
         rows = self._execute("""
             WITH advanced AS (UPDATE praxis.issue_ledger SET
@@ -580,7 +646,7 @@ class Ledger:
                 AND (h->>'at')::timestamptz >= %s
                 AND (h->>'at')::timestamptz < %s)
             """, (ENGINE, start, end))
-        result = {name: sum(r["stage"] == name for r in rows) for name in TERMINAL}
+        result: dict[str, Any] = {name: sum(r["stage"] == name for r in rows) for name in TERMINAL}
         result["claimed"] = len(rows)
         # Each landing names its drafter: the run's lane is the model that drafted the claimed item.
         result["drafted_by"] = {r["item"]: r["drafter"] for r in rows if r["stage"] == "landed"}
@@ -621,7 +687,8 @@ class Ledger:
             cur.execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at)
                 VALUES (%s,%s,'open',now()) ON CONFLICT(day) DO NOTHING""", (day, start))
             cur.execute("SELECT budget_metrics FROM praxis.sweep_day WHERE day=%s FOR UPDATE", (day,))
-            previous = cur.fetchone()["budget_metrics"]
+            fetched = cur.fetchone()
+            previous: dict[str, Any] = fetched["budget_metrics"] if fetched is not None else {}
             results = {name: evaluate(meter, previous.get(name, {}), now) for name, meter in meters.items()}
             cur.execute("UPDATE praxis.sweep_day SET budget_metrics=%s WHERE day=%s",
                         (Json({**previous, **results}), day))
@@ -645,22 +712,24 @@ class Ledger:
         try:
             start, bound = datetime.fromisoformat(meter["period_start"]), meter["next_call_usd"]
             day_start, _ = self.calendar.bounds(self.calendar.day(now))
-            if start.tzinfo is None or type(bound) not in (int, float):
-                raise ValueError("unknown period or bound")
         except (KeyError, TypeError, ValueError):
+            return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
+                                 uncapped_until=uncapped_until)
+        if start.tzinfo is None or type(bound) not in (int, float):
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
                                  uncapped_until=uncapped_until)
         line = sorted({source, *line_sources})
         with self._cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (",".join(line),))
-            own = []
+            own: list[float] = []
             for since, sources in ((start, line), (day_start, [source])):
                 cur.execute("""SELECT (SELECT coalesce(sum(coalesce(cost_usd_estimate,%s)),0)
                       FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s)
                     + (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
                       WHERE hold_source=ANY(%s) AND lease_until>now()) AS usd""",
                             (bound, sources, since, sources))
-                own.append(float(cur.fetchone()["usd"]))
+                row = cur.fetchone()
+                own.append(float(row["usd"]) if row is not None else 0.0)
             verdict = spend_allowed(meter, own[0], now, own_today=own[1], daily_usd=daily_usd,
                                     uncapped_until=uncapped_until)
             if hold is not None and verdict["allowed"] is True:
@@ -686,7 +755,7 @@ class Ledger:
                   || jsonb_build_object('selection',%s::jsonb)""",
                 (day, start, Json(selection), Json(selection)))
             if selection.get("result") == "wait: no allowed drafter with an allowed reviewer":
-                refusals = selection.get("refusals") or {}
+                refusals: dict[str, Any] = selection.get("refusals") or {}
                 for lane in dict.fromkeys(selection["drafters"]):
                     if (lane not in refusals or refusals[lane] is not None
                             or lane in (selection.get("no_draft_adapter") or [])):
@@ -727,16 +796,16 @@ class Ledger:
         acted = [(r, *action(r["reason"], r["failures"])) for r in rows]
         now = datetime.now(UTC)
         holds = {(r["repo"], r["issue"]): backoff(r["history"], now, environment, r["hold"])
-                 for r, then, c in acted if c == BACKOFF_CODE}
+                 for r, _, c in acted if c == BACKOFF_CODE}
         self._rewrite("SET hold=s.why::jsonb", [(r, json.dumps(holds[(r["repo"], r["issue"])]))
                                                 for r, _, _ in acted if holds.get((r["repo"], r["issue"]))])
         acted = [a for a in acted if not holds.get((a[0]["repo"], a[0]["issue"]))]
-        stop = [(r, f"{then} ({c}): {r['reason']}") for r, then, c in acted if then.startswith(TO_AGENT)]
+        stop = [(r, f"{then} ({c}): {r['reason']}") for r, then, c in acted if requeue_bucket(then) == "stop"]
         self._rewrite("SET reason=s.why,updated_at=now()", stop)
         return len(self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
               chain_error=false,done_at=NULL,claim_token='',hold='{}'::jsonb,history=l.history
               || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why))""",
-                                 [(r, reason) for r, then, _ in acted if then in (RETRY, UNCOUNTED)]))
+                                 [(r, reason) for r, then, _ in acted if requeue_bucket(then) == "requeue"]))
 
     def _rewrite(self, assignments: str, rows: list[tuple[dict[str, Any], str]]) -> list[dict[str, Any]]:
         """Apply `assignments` to each unleased needs_fix row still at the reason it was read with,

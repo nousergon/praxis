@@ -1,10 +1,14 @@
 """The runner is exercised through real Postgres; only external adapters are substituted."""
 import dataclasses
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, ClassVar
 
 import pytest
-from test_runner_ledger import issue, later, ledger  # noqa: F401
+from test_runner_ledger import issue, later
+from test_runner_ledger import ledger as ledger
 
+from praxis.ledger import Ledger
 from praxis.models import table
 from praxis.run import Runner
 
@@ -22,16 +26,15 @@ MODELS = table({
 
 
 class Adapters:
-    def __init__(self, verdict="pass", reviewed_head=HEAD, checks=True):
+    def __init__(self, verdict: str = "pass", reviewed_head: str = HEAD, checks: bool = True) -> None:
         self.verdict = verdict
         self.reviewed_head = reviewed_head
         self.checks = checks
-        self.effects = []
+        self.effects: list[str | tuple[str, object]] = []
 
-    def invoke(self, step, payload):
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         self.effects.append(step)
         if step == "budget":
-            from datetime import datetime, timedelta
             now = datetime.now(UTC)
             day = now.replace(hour=0, minute=0, second=0, microsecond=0)
             record = {"usage_percent": 1, "observed_at": now.isoformat(),
@@ -53,7 +56,7 @@ class Adapters:
         raise AssertionError(step)
 
 
-def test_success_records_complete_chain(ledger):  # noqa: F811
+def test_success_records_complete_chain(ledger: Ledger) -> None:
     ledger.admit(issue())
     adapters = Adapters()
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "landed"
@@ -69,7 +72,9 @@ def test_success_records_complete_chain(ledger):  # noqa: F811
 @pytest.mark.parametrize("verdict,reviewed,checks", [
     ("findings", HEAD, True), ("pass", "c" * 40, True), ("pass", HEAD, False),
 ])
-def test_failed_or_wrong_head_evidence_never_lands(ledger, verdict, reviewed, checks):  # noqa: F811
+def test_failed_or_wrong_head_evidence_never_lands(
+    ledger: Ledger, verdict: str, reviewed: str, checks: bool
+) -> None:
     ledger.admit(issue())
     adapters = Adapters(verdict, reviewed, checks)
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
@@ -78,11 +83,11 @@ def test_failed_or_wrong_head_evidence_never_lands(ledger, verdict, reviewed, ch
     assert "land" not in adapters.effects
 
 
-def test_red_gate_is_needs_fix_with_its_detail_not_a_chain_error(ledger):  # noqa: F811
+def test_red_gate_is_needs_fix_with_its_detail_not_a_chain_error(ledger: Ledger) -> None:
     ledger.admit(issue())
 
     class Red(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "check":
                 self.effects.append(step)
                 return {"head": HEAD, "passed": False, "detail": "gate exited 1: FAILED test_y"}
@@ -97,11 +102,11 @@ def test_red_gate_is_needs_fix_with_its_detail_not_a_chain_error(ledger):  # noq
     assert "land" not in adapters.effects
 
 
-def test_a_refusal_before_push_is_a_requeueable_needs_fix(ledger):  # noqa: F811
+def test_a_refusal_before_push_is_a_requeueable_needs_fix(ledger: Ledger) -> None:
     ledger.admit(issue())
 
     class Moved(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "land":
                 self.effects.append(step)
                 return {"head": HEAD, "landed": False, "pushed": False, "target": "stage",
@@ -115,11 +120,11 @@ def test_a_refusal_before_push_is_a_requeueable_needs_fix(ledger):  # noqa: F811
     assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 1
 
 
-def test_a_landing_receipt_without_pushed_false_stays_uncertain(ledger):  # noqa: F811
+def test_a_landing_receipt_without_pushed_false_stays_uncertain(ledger: Ledger) -> None:
     ledger.admit(issue())
 
     class Odd(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "land":
                 return {"head": HEAD, "landed": False, "target": "stage", "reason": "?"}
             return super().invoke(step, payload)
@@ -130,7 +135,7 @@ def test_a_landing_receipt_without_pushed_false_stays_uncertain(ledger):  # noqa
     assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
 
 
-def test_dry_run_is_read_only_and_calls_no_adapter(ledger):  # noqa: F811
+def test_dry_run_is_read_only_and_calls_no_adapter(ledger: Ledger) -> None:
     ledger.admit(issue())
     adapters = Adapters()
     assert ledger.preview(3)[0]["issue"] == 1
@@ -138,11 +143,11 @@ def test_dry_run_is_read_only_and_calls_no_adapter(ledger):  # noqa: F811
     assert adapters.effects == []
 
 
-def test_adapter_error_is_recorded_without_leaking_error_text(ledger):  # noqa: F811
+def test_adapter_error_is_recorded_without_leaking_error_text(ledger: Ledger) -> None:
     ledger.admit(issue())
 
     class Fails(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "draft":
                 raise RuntimeError("secret from provider")
             return super().invoke(step, payload)
@@ -151,14 +156,14 @@ def test_adapter_error_is_recorded_without_leaking_error_text(ledger):  # noqa: 
     assert ledger.get("example/project", 1)["reason"] == "draft: RuntimeError"
 
 
-def test_command_failure_reason_names_the_masked_cause(ledger):  # noqa: F811
+def test_command_failure_reason_names_the_masked_cause(ledger: Ledger) -> None:
     from praxis.process import CommandFailed, failure_tail
 
     ledger.admit(issue())
     secret = "ghs_" + "A1b2C3d4" * 5
 
     class Fails(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "draft":
                 raise CommandFailed("git", 128, failure_tail(
                     f"fatal: could not read Username for 'https://{secret}@github.com'"))
@@ -170,11 +175,11 @@ def test_command_failure_reason_names_the_masked_cause(ledger):  # noqa: F811
     assert secret not in reason
 
 
-def test_unfunded_runner_claims_nothing(ledger):  # noqa: F811
+def test_unfunded_runner_claims_nothing(ledger: Ledger) -> None:
     ledger.admit(issue())
 
     class Stopped(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             assert step == "budget"
             return {"allowed": False}
 
@@ -182,7 +187,7 @@ def test_unfunded_runner_claims_nothing(ledger):  # noqa: F811
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
-def test_the_runner_claims_with_the_drafters_declined_marks(ledger):  # noqa: F811
+def test_the_runner_claims_with_the_drafters_declined_marks(ledger: Ledger) -> None:
     """A drafter row's `decline` reaches the claim: an item marked red_line is not its work."""
     ledger.admit(issue(marks=("red_line",)))
     models = {**MODELS, "codex": {**MODELS["codex"], "decline": ["red_line"]}}
@@ -191,11 +196,11 @@ def test_the_runner_claims_with_the_drafters_declined_marks(ledger):  # noqa: F8
     assert Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, drafters=["codex"]).once() == "landed"
 
 
-def test_wrong_family_is_rejected(ledger):  # noqa: F811
+def test_wrong_family_is_rejected(ledger: Ledger) -> None:
     ledger.admit(issue())
 
     class SameFamily(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             result = super().invoke(step, payload)
             if step == "review":
                 result["family"] = "openai"
@@ -205,7 +210,7 @@ def test_wrong_family_is_rejected(ledger):  # noqa: F811
 
 
 class CreditAdapters(Adapters):
-    def invoke(self, step, payload):
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         result = super().invoke(step, payload)
         if step == "budget":
             result["credit"] = {"claude-api": {"allowed": True}}
@@ -215,11 +220,11 @@ class CreditAdapters(Adapters):
         return result
 
 
-def credit_runner(ledger, adapters):  # noqa: F811
+def credit_runner(ledger: Ledger, adapters: Adapters) -> Runner:
     return Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["claude-api"])
 
 
-def test_credit_draft_requires_codex_review_and_same_landing(ledger):  # noqa: F811
+def test_credit_draft_requires_codex_review_and_same_landing(ledger: Ledger) -> None:
     ledger.admit(issue())
     assert credit_runner(ledger, CreditAdapters()).once() == "landed"
     row = ledger.get("example/project", 1)
@@ -227,10 +232,10 @@ def test_credit_draft_requires_codex_review_and_same_landing(ledger):  # noqa: F
     assert row["history"][3]["evidence"]["family"] == "openai"
 
 
-def test_claude_cannot_review_credit_draft(ledger):  # noqa: F811
+def test_claude_cannot_review_credit_draft(ledger: Ledger) -> None:
     ledger.admit(issue())
     class WrongReviewer(CreditAdapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             result = super().invoke(step, payload)
             if step == "review":
                 result["family"] = "anthropic"
@@ -240,11 +245,11 @@ def test_claude_cannot_review_credit_draft(ledger):  # noqa: F811
     assert "land" not in adapters.effects
 
 
-def test_credit_lane_does_not_claim_when_credit_admission_unknown(ledger):  # noqa: F811
+def test_credit_lane_does_not_claim_when_credit_admission_unknown(ledger: Ledger) -> None:
     ledger.admit(issue())
 
     class Unknown(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             result = super().invoke(step, payload)
             if step == "budget":
                 del result["credit"]
@@ -254,14 +259,15 @@ def test_credit_lane_does_not_claim_when_credit_admission_unknown(ledger):  # no
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
-def test_old_token_cannot_record_terminal_success(ledger):  # noqa: F811
+def test_old_token_cannot_record_terminal_success(ledger: Ledger) -> None:
     ledger.admit(issue())
     claim = ledger.claim(60)
+    assert claim is not None
     with pytest.raises(Exception, match="claim lost"):
         ledger.advance(dataclasses.replace(claim, token="stale"), "needs_fix", reason="stop")
 
 
-def test_command_timeout_is_bounded(tmp_path):
+def test_command_timeout_is_bounded(tmp_path: Path) -> None:
     import sys
 
     from praxis.run import CommandAdapters
@@ -282,7 +288,7 @@ def test_command_timeout_is_bounded(tmp_path):
     ("import sys; print('private-response-content', file=sys.stderr); sys.exit(3)",
      "unclassified child failure"),
 ])
-def test_real_child_failure_keeps_structure_without_response_text(failure, expected):
+def test_real_child_failure_keeps_structure_without_response_text(failure: str, expected: str) -> None:
     import sys
 
     from praxis.process import CommandFailed
@@ -298,7 +304,7 @@ def test_real_child_failure_keeps_structure_without_response_text(failure, expec
     assert "private" not in str(failed.value)
 
 
-def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger):  # noqa: F811
+def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger: Ledger) -> None:
     import json
     import sys
 
@@ -319,7 +325,7 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger):  #
     assert row["receipt"] == {}
 
 
-def test_outer_adapter_scrubs_every_runner_secret_from_every_step(monkeypatch):
+def test_outer_adapter_scrubs_every_runner_secret_from_every_step(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
 
     from praxis.run import CommandAdapters
@@ -334,12 +340,12 @@ def test_outer_adapter_scrubs_every_runner_secret_from_every_step(monkeypatch):
         assert adapter.invoke(step, {}) == {"dsn": False, "review_key": False}
 
 
-def test_recovery_records_a_reason_even_when_model_times_out(ledger):  # noqa: F811
+def test_recovery_records_a_reason_even_when_model_times_out(ledger: Ledger) -> None:
     import subprocess
     ledger.admit(issue())
 
     class Timeout(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "review":
                 raise subprocess.TimeoutExpired("review", 1)
             return super().invoke(step, payload)
@@ -351,7 +357,9 @@ def test_recovery_records_a_reason_even_when_model_times_out(ledger):  # noqa: F
 @pytest.mark.parametrize(("verdict", "reason"), [
     ("findings", "review did not pass at the exact head: review result"),
     ("unclear", "review did not pass at the exact head: the reviewer says unclear: review result")])
-def test_a_failed_review_records_its_verdict_and_evidence_in_the_reason(ledger, verdict, reason):  # noqa: F811
+def test_a_failed_review_records_its_verdict_and_evidence_in_the_reason(
+    ledger: Ledger, verdict: str, reason: str
+) -> None:
     """The next drafter's brief and the item's code read the reviewer's own evidence, and an
     `unclear` verdict stops the item for an agent (`ledger.REASONS`)."""
     ledger.admit(issue())
@@ -359,8 +367,7 @@ def test_a_failed_review_records_its_verdict_and_evidence_in_the_reason(ledger, 
     assert ledger.get("example/project", 1)["reason"] == reason
 
 
-def test_daily_metrics_come_from_terminal_records(ledger):  # noqa: F811
-    from datetime import datetime
+def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
     ledger.admit(issue())
     Runner(ledger, Adapters(), lease_seconds=60, models=MODELS).once()
     ledger.admit(issue(2))
@@ -375,11 +382,11 @@ def test_daily_metrics_come_from_terminal_records(ledger):  # noqa: F811
     assert report["complete_day"] is False
 
 
-def test_tracker_identity_is_distinct_from_code_repository(ledger):  # noqa: F811
+def test_tracker_identity_is_distinct_from_code_repository(ledger: Ledger) -> None:
     ledger.admit(dataclasses.replace(issue(), target_repo="example/code"))
 
     class Captures(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step != "budget":
                 assert payload["repo"] == "example/code"
                 assert payload["tracker_repo"] == "example/project"
@@ -390,11 +397,10 @@ def test_tracker_identity_is_distinct_from_code_repository(ledger):  # noqa: F81
     assert ledger.get("example/project", 1)["stage"] == "landed"
 
 
-def test_only_a_completed_utc_day_can_be_clean(ledger):  # noqa: F811
-    from datetime import datetime, timedelta
+def test_only_a_completed_utc_day_can_be_clean(ledger: Ledger) -> None:
     ledger.admit(issue())
     Runner(ledger, Adapters(), lease_seconds=60, models=MODELS).once()
-    ledger._execute("""UPDATE praxis.issue_ledger SET history=(
+    ledger.execute("""UPDATE praxis.issue_ledger SET history=(
         SELECT jsonb_agg(h || jsonb_build_object('at',
           ((h->>'at')::timestamptz - interval '1 day')))
         FROM jsonb_array_elements(history) h)""")
@@ -404,11 +410,11 @@ def test_only_a_completed_utc_day_can_be_clean(ledger):  # noqa: F811
     assert report["clean"] is True
 
 
-def test_a_draft_refused_before_push_is_needs_fix_with_its_reason_not_a_chain_error(ledger):  # noqa: F811
+def test_a_draft_refused_before_push_is_needs_fix_with_its_reason_not_a_chain_error(ledger: Ledger) -> None:
     ledger.admit(issue())
 
     class Outside(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "draft":
                 self.effects.append(step)
                 return {"drafted": False, "pushed": False, "family": "openai",
@@ -422,25 +428,25 @@ def test_a_draft_refused_before_push_is_needs_fix_with_its_reason_not_a_chain_er
     assert row["chain_error"] is False and "check" not in adapters.effects
 
 
-def test_a_draft_without_pushed_false_is_still_a_chain_error(ledger):  # noqa: F811
+def test_a_draft_without_pushed_false_is_still_a_chain_error(ledger: Ledger) -> None:
     ledger.admit(issue())
 
     class Odd(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             return {"drafted": False, "reason": "?"} if step == "draft" else super().invoke(step, payload)
 
     assert Runner(ledger, Odd(), lease_seconds=60, models=MODELS).once() == "needs_fix"
     assert ledger.get("example/project", 1)["chain_error"] is True
 
 
-def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idles(ledger):  # noqa: F811
+def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idles(ledger: Ledger) -> None:
     """2026-12-08 01:56-01:58Z: with $2.19 left against a $2 reserve, the budget step said the
     credit was open, and 25 items each ended as a chain error at their first call. A call the
     credit route refused before sending anything is a budget stop: the item stays ready."""
     ledger.admit(issue())
 
     class Closed(CreditAdapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "draft":
                 self.effects.append(step)
                 return {"drafted": False, "pushed": False, "unclaim": True, "family": "anthropic",
@@ -460,15 +466,15 @@ def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idle
 
 
 @pytest.mark.parametrize("ending", ["landed", "needs_fix", "chain_error"])
-def test_release_removes_every_claims_worktree_whatever_the_outcome(ledger, ending):  # noqa: F811
+def test_release_removes_every_claims_worktree_whatever_the_outcome(ledger: Ledger, ending: str) -> None:
     """2026-12-08: claim worktrees were never removed and filled the box's disk. Every claim's
     tree is released after its terminal row, and a failed release never changes the outcome."""
     ledger.admit(issue())
 
     class Releasing(Adapters):
-        commands = {"release": ["release"]}
+        commands: ClassVar[dict[str, list[str]]] = {"release": ["release"]}
 
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "release":
                 self.effects.append(("release", payload["claim"]))
                 raise RuntimeError("release failed")
@@ -483,14 +489,16 @@ def test_release_removes_every_claims_worktree_whatever_the_outcome(ledger, endi
     assert len(released) == 1 and adapters.effects[-1] == released[0] and released[0][1]
 
 
-def test_setup_failed_before_a_model_call_returns_the_item_to_ready_and_holds_the_lane(ledger):  # noqa: F811
+def test_setup_failed_before_a_model_call_returns_the_item_to_ready_and_holds_the_lane(
+    ledger: Ledger,
+) -> None:
     """2026-12-08 03:56-04:03Z: a Git failure in Praxis's own draft setup moved 134 items to
     needs_fix as chain errors, one per claim, before any model was called. A setup failure says
     nothing about the item: it goes back to ready, and the outcome holds the lane and names the step."""
     ledger.admit(issue())
 
     class Broken(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "draft":
                 self.effects.append(step)
                 return {"drafted": False, "pushed": False, "unclaim": True, "setup": "fetch",
@@ -505,7 +513,9 @@ def test_setup_failed_before_a_model_call_returns_the_item_to_ready_and_holds_th
     assert Runner(ledger, Adapters(), lease_seconds=60, models=MODELS).once() == "landed"
 
 
-def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(ledger, tmp_path):  # noqa: F811
+def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(
+    ledger: Ledger, tmp_path: Path
+) -> None:
     import json
     ledger.admit(issue())
     run = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, heartbeat=f"file://{tmp_path}/")
@@ -519,20 +529,23 @@ def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(ledger, tm
 
 
 BASE = "c" * 40
-FOUND = {"evidence": "src/example.py:3 already returns it; abc1234 made it",
-         "locations": ["src/example.py:3"], "excerpts": ["src/example.py:3: return expected"],
-         "commits": ["abc1234def56 Return it"], "pulls": []}
+FOUND: dict[str, Any] = {
+    "evidence": "src/example.py:3 already returns it; abc1234 made it",
+    "locations": ["src/example.py:3"], "excerpts": ["src/example.py:3: return expected"],
+    "commits": ["abc1234def56 Return it"], "pulls": [],
+}
 
 
 class FoundAdapters(Adapters):
     """The draft step reports an evidenced already-done claim; a close command is configured."""
-    commands = {"close": ["close-tool"]}
+    commands: ClassVar[dict[str, list[str]]] = {"close": ["close-tool"]}
 
-    def __init__(self, verdict="pass", closed=True):
+    def __init__(self, verdict: str = "pass", closed: bool = True) -> None:
         super().__init__(verdict=verdict, reviewed_head=BASE)
-        self.closed, self.payloads = closed, {}
+        self.closed = closed
+        self.payloads: dict[str, dict[str, Any]] = {}
 
-    def invoke(self, step, payload):
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         self.payloads[step] = dict(payload)
         if step == "draft":
             self.effects.append(step)
@@ -544,7 +557,7 @@ class FoundAdapters(Adapters):
         return super().invoke(step, payload)
 
 
-def test_found_done_closes_the_issue_with_the_evidence_and_the_reviewers_verdict(ledger):  # noqa: F811
+def test_found_done_closes_the_issue_with_the_evidence_and_the_reviewers_verdict(ledger: Ledger) -> None:
     """Brian 2026-12-11 02:26Z: an evidenced already-done claim goes to an opposite-family reviewer at the
     exact base; on its pass the issue closes with the evidence and the verdict, with no person needed."""
     ledger.admit(issue())
@@ -566,7 +579,7 @@ def test_found_done_closes_the_issue_with_the_evidence_and_the_reviewers_verdict
     assert (today["found_done"], today["needs_fix"], today["unresolved"]) == (1, 0, 0)
 
 
-def test_found_done_refused_by_review_is_a_needs_fix_with_the_reviewers_reason(ledger):  # noqa: F811
+def test_found_done_refused_by_review_is_a_needs_fix_with_the_reviewers_reason(ledger: Ledger) -> None:
     ledger.admit(issue())
     adapters = FoundAdapters(verdict="findings")
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
@@ -576,7 +589,9 @@ def test_found_done_refused_by_review_is_a_needs_fix_with_the_reviewers_reason(l
     assert row["chain_error"] is False
 
 
-def test_found_done_with_no_reviewer_of_another_family_is_a_needs_fix_and_closes_nothing(ledger):  # noqa: F811
+def test_found_done_with_no_reviewer_of_another_family_is_a_needs_fix_and_closes_nothing(
+    ledger: Ledger,
+) -> None:
     ledger.admit(issue())
     adapters = FoundAdapters()
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS,
@@ -588,7 +603,9 @@ def test_found_done_with_no_reviewer_of_another_family_is_a_needs_fix_and_closes
         "found done: no reviewer of another family")
 
 
-def test_found_done_no_close_command_is_a_needs_fix_before_any_review(ledger, monkeypatch):  # noqa: F811
+def test_found_done_no_close_command_is_a_needs_fix_before_any_review(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ledger.admit(issue())
     adapters = FoundAdapters()
     monkeypatch.setattr(FoundAdapters, "commands", {})
@@ -597,7 +614,7 @@ def test_found_done_no_close_command_is_a_needs_fix_before_any_review(ledger, mo
     assert ledger.get("example/project", 1)["reason"].endswith("; found done: no close command")
 
 
-def test_found_done_whose_close_receipt_does_not_say_closed_is_a_chain_error(ledger):  # noqa: F811
+def test_found_done_whose_close_receipt_does_not_say_closed_is_a_chain_error(ledger: Ledger) -> None:
     ledger.admit(issue())
     assert Runner(ledger, FoundAdapters(closed=False), lease_seconds=60, models=MODELS).once() == "needs_fix"
     row = ledger.get("example/project", 1)
@@ -611,13 +628,16 @@ SPLIT = {"action": "split", "reason": "two halves", "issues": [{"title": "One", 
 
 class JobAdapters(FoundAdapters):
     """An agent job's draft step proposes a split, or with `draft` returns that result instead."""
-    commands = {"close": ["close-tool"], "file": ["file-tool"]}
+    commands: ClassVar[dict[str, list[str]]] = {"close": ["close-tool"], "file": ["file-tool"]}
 
-    def __init__(self, verdict="pass", filed=True, draft=None):
+    def __init__(
+        self, verdict: str = "pass", filed: bool = True, draft: dict[str, Any] | None = None
+    ) -> None:
         super().__init__(verdict=verdict)
-        self.filed, self.draft = filed, draft
+        self.filed = filed
+        self.draft = draft
 
-    def invoke(self, step, payload):
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         if step == "draft" and payload["job"]:
             self.payloads[step] = dict(payload)
             self.effects.append(step)
@@ -630,16 +650,20 @@ class JobAdapters(FoundAdapters):
         return super().invoke(step, payload)
 
 
-def stop_for_an_agent(ledger):  # noqa: F811
+def stop_for_an_agent(ledger: Ledger) -> str:
     """Item 1 stopped `to_agent: split`, and a ready item 2 ahead of it by priority; its to_agent reason."""
     ledger.admit(issue(1))
-    ledger.advance(ledger.claim(60), "needs_fix", reason="draft response hit the output token limit")
+    claim = ledger.claim(60)
+    assert claim is not None
+    ledger.advance(claim, "needs_fix", reason="draft response hit the output token limit")
     ledger.requeue([("example/project", 1)], reason="retry", before=later())
     ledger.admit(issue(2, priority=0))
-    return ledger.get("example/project", 1)["reason"]
+    reason = ledger.get("example/project", 1)["reason"]
+    assert isinstance(reason, str)
+    return reason
 
 
-def test_an_agent_lane_files_a_reviewed_split_and_the_item_ends_refiled(ledger):  # noqa: F811
+def test_an_agent_lane_files_a_reviewed_split_and_the_item_ends_refiled(ledger: Ledger) -> None:
     """Brian 12-11 16:21Z: the agent lanes take the flagged items first; a split or rewrite goes through
     an opposite-family review at the exact base, then the operator's file command for intake."""
     job = stop_for_an_agent(ledger)
@@ -654,7 +678,7 @@ def test_an_agent_lane_files_a_reviewed_split_and_the_item_ends_refiled(ledger):
     assert ledger.get("example/project", 2)["stage"] == "ready"
 
 
-def test_a_lane_not_listed_as_an_agent_never_takes_an_agent_job(ledger):  # noqa: F811
+def test_a_lane_not_listed_as_an_agent_never_takes_an_agent_job(ledger: Ledger) -> None:
     stop_for_an_agent(ledger)
     adapters = JobAdapters()
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "found_done"
@@ -662,7 +686,7 @@ def test_a_lane_not_listed_as_an_agent_never_takes_an_agent_job(ledger):  # noqa
     assert ledger.get("example/project", 1)["stage"] == "needs_fix"
 
 
-def test_a_proposal_refused_by_review_parks_the_item_with_the_reviewers_reason(ledger):  # noqa: F811
+def test_a_proposal_refused_by_review_parks_the_item_with_the_reviewers_reason(ledger: Ledger) -> None:
     stop_for_an_agent(ledger)
     adapters = JobAdapters(verdict="findings")
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "needs_fix"
@@ -671,7 +695,9 @@ def test_a_proposal_refused_by_review_parks_the_item_with_the_reviewers_reason(l
         "agent job failed: proposal refused by review: review result")
 
 
-def test_a_proposal_with_no_file_command_is_a_needs_fix_before_any_review(ledger, monkeypatch):  # noqa: F811
+def test_a_proposal_with_no_file_command_is_a_needs_fix_before_any_review(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
     stop_for_an_agent(ledger)
     adapters = JobAdapters()
     monkeypatch.setattr(JobAdapters, "commands", {"close": ["close-tool"]})
@@ -680,7 +706,7 @@ def test_a_proposal_with_no_file_command_is_a_needs_fix_before_any_review(ledger
     assert ledger.get("example/project", 1)["reason"].endswith("; proposal: no file command")
 
 
-def test_an_agent_job_may_not_push_a_draft(ledger):  # noqa: F811
+def test_an_agent_job_may_not_push_a_draft(ledger: Ledger) -> None:
     stop_for_an_agent(ledger)
     adapters = JobAdapters(draft={"head": HEAD, "branch": "work/x", "family": "openai", "target": "stage"})
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "needs_fix"
@@ -688,7 +714,7 @@ def test_an_agent_job_may_not_push_a_draft(ledger):  # noqa: F811
     assert ledger.get("example/project", 1)["reason"] == "agent job failed: an agent job may not push a draft"
 
 
-def test_a_file_receipt_that_does_not_say_filed_leaves_filing_uncertain(ledger):  # noqa: F811
+def test_a_file_receipt_that_does_not_say_filed_leaves_filing_uncertain(ledger: Ledger) -> None:
     stop_for_an_agent(ledger)
     assert Runner(ledger, JobAdapters(filed=False), lease_seconds=60, models=MODELS,
                   agents=["codex"]).once() == "needs_fix"
@@ -696,3 +722,15 @@ def test_a_file_receipt_that_does_not_say_filed_leaves_filing_uncertain(ledger):
     assert row["chain_error"] is True
     assert row["reason"] == ("agent job failed: file: ValueError; filing uncertain; "
                              "reconcile the tracker before retry")
+
+
+def test_command_adapter_non_object_json_raises_type_error() -> None:
+    import sys
+
+    from praxis.run import CommandAdapters
+
+    cmd = [sys.executable, "-c", "print('[]')"]
+    adapters = CommandAdapters({step: cmd for step in ("budget", "draft", "review", "check", "land")}, 10)
+    with pytest.raises(TypeError, match="adapter must return a JSON object"):
+        adapters.invoke("budget", {})
+
