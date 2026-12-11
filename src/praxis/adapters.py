@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,19 @@ NO_CHANGE = ("If this issue needs no change at this base, or you cannot make the
              "shows it), unclear (the issue does not say what to change: name the open question) or "
              "blocked (the work needs a file, tool or decision you do not have: name it).\n")
 NO_CHANGE_LINE = re.compile(r"(?mi)^[\s`*>-]*NO-CHANGE:\s*(done|unclear|blocked)\b[\s`*:.,;-]*(.*?)[\s`*]*$")
+#: A CLI drafter has no shell and runs no gate itself, so the runner hands its red gate back: a new
+#: session in the same worktree, told what is red, at most SEND_BACKS times and only while the step has
+#: at least the last session's duration left. 2026-12-10 05:05-08:19Z: 9 of 60 subscription-CLI
+#: claims ended "draft checks red" on findings a second pass fixes (a missing return annotation, a
+#: format diff, S607), and 6 more changed nothing because the drafter could not run the gate. The
+#: tool-loop drafters already get the red gate back (credit_tools); this is the same contract.
+SEND_BACKS = 2
+CLI_GATE = ("You have no shell and need none: after you finish, the runner runs the gate and, while it "
+            f"is red, gives you its output to fix, up to {SEND_BACKS} times. Make the change; do not stop "
+            "only because you cannot run the tests yourself.\n")
+SEND_BACK = ("\nYour previous session's changes are in this worktree, and the runner's landing gate is "
+             "red on them. Fix the draft so the gate passes; every rule above still applies. The red "
+             "gate output:\n")
 #: Seconds of a draft step kept for the runner's own closing work after the last gate run.
 CLOSING_SECONDS = 60
 #: Characters of a red gate's masked output a drafter is shown.
@@ -384,8 +398,9 @@ class GitAdapters:
                   + NO_CHANGE
                   + json.dumps(payload["specification"]))
         checks = lambda: self.draft_checks(tree, base, payload, route)  # noqa: E731
+        files = payload["specification"]["files"]
         if spec["transport"] == "cli":
-            output, _ = self.native_call(name, tree, prompt, payload, "draft", timeout=self.remaining())
+            output = self.send_back(name, tree, prompt + CLI_GATE, payload, base, files, unpushable, checks)
             why, note = "", cli_note(cli_result(output))
             answer = final_answer(output, spec["output"])
         else:
@@ -401,16 +416,7 @@ class GitAdapters:
                 return {"drafted": False, "pushed": False, "unclaim": True, "family": spec["family"],
                         "reason": f"credit closed before a call was sent: {exc}"}
         family = spec["family"]
-        # Include untracked files; a gate run may already have committed them on base.
-        changed = set(self.git(tree, "diff", "--name-only", base).splitlines())
-        changed.update(self.git(tree, "ls-files", "--others", "--exclude-standard").splitlines())
-        # No declared files: the route's gate is the bound, not an edit surface.
-        files = payload["specification"]["files"]
-        outside = changed - set(files) if files else set()
-        blocked = sorted(path for path in changed if unpushable and path.startswith(unpushable))
-        why = why or (f"draft made no changes: {no_change(answer)}" if not changed else
-                      f"draft changed a path the runner cannot push: {blocked[0]}" if blocked else
-                      f"draft changed {len(outside)} file(s) outside the issue files" if outside else "")
+        why = why or self.surface(tree, base, files, unpushable, answer)
         if not why and self.commit_draft(tree, base, payload, route) == base:
             why = "draft produced no commit"
         if not why and (red := checks()):
@@ -425,6 +431,43 @@ class GitAdapters:
         head = self.git(tree, "rev-parse", "HEAD")
         self.git(tree, "push", "origin", f"HEAD:refs/heads/{branch}")
         return {"head": head, "base": base, "branch": branch, "target": target, "family": family}
+
+    def surface(self, tree: Path, base: str, files: list[str], unpushable: tuple[str, ...],
+                answer: str) -> str:
+        """Why the worktree's change may not be gated or pushed, or "": no change, a path the runner
+        cannot push, or a file outside the declared ones (no declared files: the gate is the bound)."""
+        # Include untracked files; a gate run may already have committed them on base.
+        changed = set(self.git(tree, "diff", "--name-only", base).splitlines())
+        changed.update(self.git(tree, "ls-files", "--others", "--exclude-standard").splitlines())
+        outside = changed - set(files) if files else set()
+        blocked = sorted(path for path in changed if unpushable and path.startswith(unpushable))
+        return (f"draft made no changes: {no_change(answer)}" if not changed else
+                f"draft changed a path the runner cannot push: {blocked[0]}" if blocked else
+                f"draft changed {len(outside)} file(s) outside the issue files" if outside else "")
+
+    def send_back(self, name: str, tree: Path, prompt: str, payload: dict[str, Any], base: str,
+                  files: list[str], unpushable: tuple[str, ...], checks: Callable[[], str]) -> str:
+        """A CLI drafter's sessions: the first, then one more per red gate on an in-bounds change
+        (`SEND_BACKS`), each given the red output, while the step has the last session's duration
+        left. Returns the last session's output; the caller judges the worktree as it stands."""
+        output = ""
+        for attempt in range(SEND_BACKS + 1):
+            red = checks() if attempt else ""
+            if attempt and not red:
+                break
+            started = time.monotonic()
+            try:
+                told = prompt + (SEND_BACK + red[-RED_CHARS:] if red else "")
+                output, _ = self.native_call(name, tree, told, payload, "draft", timeout=self.remaining())
+            except subprocess.TimeoutExpired:
+                if not attempt:
+                    raise
+                break  # A send-back that ran out of time: the draft is judged as it stands.
+            answer = final_answer(output, self.models[name]["output"])
+            if (self.remaining() < time.monotonic() - started
+                    or self.surface(tree, base, files, unpushable, answer)):
+                break
+        return output
 
     def review(self, payload: dict[str, Any]) -> dict[str, Any]:
         _, tree = self.pinned(payload)

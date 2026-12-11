@@ -849,3 +849,61 @@ def test_a_draft_that_changes_a_path_the_runner_cannot_push_is_refused_before_pu
     tree = Path(adapter.config["worktrees"]) / p["claim"]
     told = (tree / ".github/workflows/ci.yml").read_text()
     assert "the runner cannot push them:\n- .github/workflows/" in told
+
+
+#: A CLI drafter that writes `after`, then `fixed` once its prompt carries a red gate; it counts sessions.
+SEND_BACK_DRAFTER = [sys.executable, "-c",
+    "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
+    "calls = Path('../calls'); calls.write_text(calls.read_text() + 'x' if calls.exists() else 'x'); "
+    "Path('example.txt').write_text('fixed' if 'gate is red on them' in prompt else 'after\\n')"]
+FIXED_GATE = [sys.executable, "-c",
+    "import sys; from pathlib import Path; text = Path('example.txt').read_text(); "
+    "print('FAILED tests/test_x.py::test_y') if text != 'fixed' else None; sys.exit(text != 'fixed')"]
+
+
+def test_draft_checks_red_a_cli_drafter_gets_the_red_gate_back_and_lands_its_fix(repository):
+    """2026-12-10 05:05-08:19Z: 9 of 60 subscription-CLI claims ended "draft checks red" on findings a
+    second pass fixes (ANN202, a format diff, S607): a CLI drafter has no shell, and its first red gate
+    was final. The runner now starts a new session in the same worktree with the red output, as the
+    tool loop already does."""
+    adapter, repo, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = FIXED_GATE
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    assert git(repo, "show", p["head"] + ":example.txt") == "fixed"
+    assert git(repo, "rev-list", "--count", f"{p['base']}..{p['head']}") == "1"
+    assert (Path(adapter.config["worktrees"]) / "calls").read_text() == "xx"
+    assert adapter.invoke("check", p)["passed"] is True
+
+
+def test_draft_checks_red_after_every_send_back_is_refused_before_push(repository):
+    from praxis.adapters import SEND_BACKS
+    adapter, _, remote = repository
+    adapter.config["routes"]["example/project"]["check"] = RED_GATE
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    result = adapter.invoke("draft", payload())
+    assert result["pushed"] is False and result["reason"].startswith("draft checks red: ")
+    assert (Path(adapter.config["worktrees"]) / "calls").read_text() == "x" * (SEND_BACKS + 1)
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def test_draft_checks_red_with_no_time_left_for_another_session_sends_nothing_back(repository, monkeypatch):
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = RED_GATE
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    # The first session's timeout, then less time left than that session took, then the gate's timeout.
+    left = iter([600.0, 0.0])
+    monkeypatch.setattr(adapter, "remaining", lambda: next(left, 600.0))
+    result = adapter.invoke("draft", payload())
+    assert result["reason"].startswith("draft checks red: ")
+    assert (Path(adapter.config["worktrees"]) / "calls").read_text() == "x"
+
+
+def test_the_cli_drafter_is_told_the_runner_hands_back_a_red_gate(repository):
+    adapter, _, _ = repository
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    assert "You have no shell and need none" in git(repository[1], "show", p["head"] + ":example.txt")
