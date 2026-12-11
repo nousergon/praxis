@@ -9,7 +9,7 @@ description = "Deterministic control plane for multi-model coding-agent sweeps"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
-dependencies = ["psycopg2-binary>=2.9", "nousergon-lib>=0.124.253"]
+dependencies = ["psycopg2-binary>=2.9", "nousergon-lib>=0.124.253", "jsonschema>=4.18"]
 
 [project.scripts]
 praxis-run = "praxis.run:main"
@@ -20,6 +20,9 @@ postgres = ["psycopg2-binary>=2.9"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/praxis"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/praxis/work_policy.schema.json" = "praxis/work_policy.schema.json"
 
 [tool.ruff]
 line-length = 110
