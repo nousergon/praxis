@@ -227,3 +227,31 @@ def test_compaction_keeps_the_task_and_the_latest_exchange_and_every_call_id():
     assert [b["id"] for t in turns[1::2] for b in t["content"]] == ["c0", "c1", "c2", "c3"]
     assert turns[2]["content"][0] == {"type": "tool_result", "tool_use_id": "c0", "content": ELIDED}
     assert turns[1]["content"][0]["input"] == {"path": "a.py", "content": ELIDED}
+
+
+
+@pytest.mark.parametrize(("path", "files", "told"), [
+    ("big.py", [], "ToolRefused: file over the 150000 B cap for a complete read"),
+    ("other.py", ["example.py"], "ToolRefused: tool path outside declared files (read_file also reads "
+                                 "AGENTS.md, README.md, pyproject.toml)"),
+    ("missing.py", [], "FileNotFoundError"),  # a host error: its name only
+])
+def test_a_tool_refused_by_the_loops_rules_tells_the_model_which_rule(tmp_path, path, files, told):
+    """2026-12-11: a drafter read only "ValueError" for a file over the cap and one outside the
+    declared files, and reported itself blocked on a "reproducible ValueError". A rule's refusal now
+    names the rule; any other error still gives only its type, never host diagnostics."""
+    from praxis.credit_tools import FILE_CAP_BYTES, draft
+    (tmp_path / "big.py").write_text("x" * (FILE_CAP_BYTES + 1))
+    (tmp_path / "example.py").write_text("y")
+    replies = [{"stop_reason": "tool_use", "content": [
+                   {"type": "tool_use", "id": "r", "name": "read_file", "input": {"path": path}}]},
+               {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}]
+    seen = []
+    class Api:
+        def send(self, messages, **kwargs):
+            if len(replies) == 1:
+                seen.append(messages[-1]["content"][0])
+            return replies.pop(0)
+    draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": files}}, "task",
+          checks=lambda: "", deadline=float("inf"))
+    assert seen[0]["is_error"] is True and seen[0]["content"] == told
