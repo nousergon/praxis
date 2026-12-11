@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -136,7 +137,8 @@ class Runner:
                  models: dict[str, dict[str, Any]], trace_spool: Path | None = None,
                  drafters: list[str] | None = None, reviewers: list[str] | None = None,
                  review_waiver: dict[str, Any] | None = None, item: str | None = None,
-                 heartbeat: str | None = None) -> None:
+                 heartbeat: str | None = None,
+                 publish: Callable[[dict[str, Any]], tuple[str, str]] | None = None) -> None:
         self.models, self.item = models, item  # `item`: claim only this repo#issue (a canary)
         self.drafters = validate_order(drafters or list(models)[:1], "drafting", models)
         self.reviewers = validate_order(reviewers or list(models), "review", models)
@@ -154,6 +156,9 @@ class Runner:
         self.heartbeat, self.claimed_at = heartbeat, ""
         #: The last claim's terminal reason, printed with its outcome for the host's alarm.
         self.reason = ""
+        #: Each ready item's visibility verdict on its exact issue text (`publication.decide`), run
+        #: before every claim; None leaves each item at intake's visibility.
+        self.publish = publish
 
     def run_row(self, claim: Claim, step: str, *, terminal: bool = False, reason: str = "",
                 reviewer: str = "") -> None:
@@ -320,6 +325,8 @@ class Runner:
                                                           if not self.models[d]["draft"]]}
         pairs = select(self.drafters, [] if waiver else self.reviewers, refusals, self.models, bool(waiver))
         seen = {name: self.models[name]["visibility"] for name in self.models}
+        if self.publish is not None and pairs:
+            selection["published"] = self.ledger.publish(self.publish)
         for drafter, reviewers in pairs:
             visibilities = tuple(v for v in seen[drafter] if waiver or any(v in seen[r] for r in reviewers))
             row = self.models[drafter]
@@ -332,7 +339,7 @@ class Runner:
             selection["result"] = "idle" if pairs else "wait: no allowed drafter with an allowed reviewer"
             self.ledger.record_selection(now, selection)
             return "idle" if pairs else "budget_stop"
-        reviewers = [r for r in reviewers if claim.specification.get("visibility") in seen[r]]
+        reviewers = [r for r in reviewers if claim.visibility in seen[r]]
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers,
                          item=f"{claim.repo}#{claim.issue}")
@@ -513,7 +520,17 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
                   CommandAdapters(commands, timeout), lease_seconds=lease, models=models,
                   trace_spool=Path(spool) if spool else None, drafters=drafters, reviewers=reviewers,
                   item=args.item, review_waiver=waiver(config, models, args),
-                  heartbeat=config.get("heartbeat", {}).get("destination"))
+                  heartbeat=config.get("heartbeat", {}).get("destination"),
+                  publish=publisher(config.get("native", {})))
+
+
+def publisher(native: dict[str, Any]) -> Callable[[dict[str, Any]], tuple[str, str]] | None:
+    """The operator's visibility decision when it lists its public repositories, else None: every
+    item then keeps intake's visibility."""
+    if "public_repos" not in native:
+        return None
+    from praxis.publication import decide
+    return lambda specification: decide(specification, native)
 
 
 def main() -> int:

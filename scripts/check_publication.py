@@ -7,24 +7,19 @@ access-key shapes and private key blocks. It names no private system.
 """
 from __future__ import annotations
 
-import re
 import subprocess
 import sys
 from pathlib import Path
 
-PATTERNS: dict[str, re.Pattern[str]] = {
-    "cloud resource name": re.compile(r"arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:\d{12}:"),
-    "cloud account id": re.compile(r"(?i)account[^\n]{0,20}\b\d{12}\b"),
-    "access key id": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    "private key block": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    "instance id": re.compile(r"\bi-[0-9a-f]{17}\b"),
-}
+#: The patterns' one home is the package: they also guard the issue text a public-only model reads.
+from praxis import publication
+
 SKIP = {"scripts/check_publication.py", "tests/test_check_publication.py", "LICENSE"}
 
 
 def findings(text: str) -> list[str]:
     """Pure. The names of the patterns `text` matches."""
-    return [name for name, pat in PATTERNS.items() if pat.search(text)]
+    return publication.findings(text, publication.PATTERNS)
 
 
 def tracked() -> list[str]:

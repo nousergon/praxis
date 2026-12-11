@@ -8,6 +8,7 @@ import pytest
 from test_runner import MODELS
 
 from praxis.adapters import GitAdapters
+from praxis.ledger import SHA
 from praxis.process import CommandFailed, GateCouldNotRun
 
 
@@ -909,6 +910,34 @@ def test_the_cli_drafter_is_told_the_runner_hands_back_a_red_gate(repository):
     assert "You have no shell and need none" in git(repository[1], "show", p["head"] + ":example.txt")
 
 
+def test_a_public_only_model_may_not_read_this_issue_unless_it_passes_at_send_time(repository):
+    """The send-time check on the exact specification the prompt embeds: a public-only drafter is
+    refused before any worktree or model call when the item's target is not listed public or its
+    text fails the publication check, and drafts once both pass."""
+    adapter, _, _ = repository
+    adapter.models["codex"]["visibility"] = ["public"]
+    result = adapter.invoke("draft", payload())
+    assert (result["drafted"], result["pushed"], result["reason"]) == (
+        False, False, "a public-only model may not read this issue: private: public_repos is not configured")
+    adapter.config.update(public_repos=["example/project"],
+                          publication_patterns={"bucket name": "example-private-bucket"})
+    leaking = payload()
+    leaking["specification"] = {**leaking["specification"], "target_repo": "example/project",
+                                "acceptance": ["Write it to example-private-bucket"]}
+    assert adapter.invoke("draft", leaking)["reason"] == (
+        "a public-only model may not read this issue: private: publication check found bucket name")
+    assert not (Path(adapter.config["worktrees"]) / "test-claim").exists()
+    clean = payload()
+    clean["specification"] = {**clean["specification"], "target_repo": "example/project"}
+    assert SHA.fullmatch(adapter.invoke("draft", clean)["head"])
+    clean.update(head=git(Path(adapter.config["worktrees"]) / "test-claim", "rev-parse", "HEAD"),
+                 base=git(Path(adapter.config["worktrees"]) / "test-claim", "rev-parse", "HEAD^"),
+                 reviewer="codex", draft_family="anthropic", run_id="test-run")
+    clean["specification"] = leaking["specification"]
+    with pytest.raises(ValueError, match="a public-only model may not read this issue"):
+        adapter.invoke("review", clean)
+
+
 CLOSE_TOOL = [sys.executable, "-c", "import json, sys; from pathlib import Path; "
               "request = json.load(sys.stdin); "
               "Path('../closed.json').write_text(json.dumps(request)); "
@@ -998,3 +1027,69 @@ def test_no_close_command_configured_refuses_to_close_and_never_claims_found_don
     with pytest.raises(Exception, match="no close command configured"):
         adapter.invoke("close", {**p, "head": result["base"], "comment": "x"})
     assert "found_done" not in adapter.invoke("draft", {**payload(), "claim": "second-claim"})
+
+
+BOX = "/srv/example-box"
+
+
+def public_only(adapter):
+    """`codex` as a public-only model, the item's target listed public, and an operator box path."""
+    adapter.models["codex"]["visibility"] = ["public"]
+    adapter.config.update(public_repos=["example/project"], publication_patterns={"box path": BOX})
+    p = payload()
+    p["specification"] = {**p["specification"], "target_repo": "example/project"}
+    return p
+
+
+def test_a_prompt_carrying_an_operator_box_path_is_refused_for_a_public_only_model(repository):
+    """The issue text passes, but the prompt as sent would carry a box path (here in a gate argument
+    that is not itself a path): the whole prompt is checked, and nothing is set up or sent."""
+    adapter, _, _ = repository
+    p = public_only(adapter)
+    adapter.config["routes"]["example/project"]["check"] = [
+        sys.executable, "-c", "print('checks passed')", f"--root={BOX}/venv"]
+    result = adapter.invoke("draft", p)
+    assert (result["drafted"], result["pushed"], result["reason"]) == (
+        False, False, "a public-only model may not read this issue: "
+                      "private: publication check found box path in the prompt")
+    assert not (Path(adapter.config["worktrees"]) / "test-claim").exists()
+    adapter.models["codex"]["visibility"] = ["public", "private"]
+    assert SHA.fullmatch(adapter.invoke("draft", p)["head"])
+
+
+def test_the_gate_line_names_the_command_never_where_the_operator_installed_it(repository):
+    adapter, _, _ = repository
+    p = public_only(adapter)
+    adapter.config["routes"]["example/project"]["check"] = [f"{BOX}/venv/bin/python", f"{BOX}/gate.py",
+                                                            "--base", "{base}"]
+    adapter.gate = lambda route, base, head, tree, timeout=None: None
+    told = []
+    adapter.native_call = lambda name, tree, prompt, payload, step, timeout=None: (
+        told.append(prompt), Path(tree, "example.txt").write_text("after\n"), ("", {}))[-1]
+    assert SHA.fullmatch(adapter.invoke("draft", p)["head"])
+    assert "- python gate.py --base " in told[0] and BOX not in told[0]
+
+
+def test_a_red_gate_output_carrying_a_box_path_is_withheld_from_a_public_only_model(repository):
+    adapter, _, _ = repository
+    public_only(adapter)
+    red = f"checks red: tests\nTraceback: {BOX}/gate.py line 3"
+    assert adapter.shown("codex", red) == (
+        "the landing gate is red; its output is withheld from a public-only model "
+        "(private: publication check found box path in the prompt)")
+    assert adapter.shown("codex", "checks red: tests\nassert 1 == 2") == "checks red: tests\nassert 1 == 2"
+    assert adapter.shown("claude-api", red) == red
+    assert adapter.shown("codex", "") == ""
+
+
+def test_a_review_prompt_carrying_an_operator_box_path_is_refused_for_a_public_only_model(repository):
+    adapter, _, _ = repository
+    p = public_only(adapter)
+    adapter.models["codex"]["visibility"] = ["public", "private"]
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        f"from pathlib import Path; Path('example.txt').write_text('{BOX}\\n')"]
+    p.update(adapter.invoke("draft", p))
+    adapter.models["codex"]["visibility"] = ["public"]
+    with pytest.raises(ValueError, match="a public-only model may not read this issue: private: "
+                                         "publication check found box path in the prompt"):
+        adapter.invoke("review", {**p, "reviewer": "codex", "draft_family": "anthropic", "run_id": "r"})

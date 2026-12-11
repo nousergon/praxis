@@ -7,7 +7,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | Module | Owns |
 |---|---|
 | `__init__.py` | The package version |
-| `ledger.py` | The durable issue state machine: intake, withdrawal, claim, lease, advance, requeue, daily report, and the per-claim spend hold |
+| `ledger.py` | The durable issue state machine: intake, withdrawal, claim, lease, advance, requeue, daily report, the per-claim spend hold, and each ready item's recorded publication verdict |
 | `run.py` | The bounded loop (claim, draft, review, checks, land), model pairing and the CLI |
 | `adapters.py` | The native step adapters: worktree, draft, review prompt, model probe, checks, landing |
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
@@ -15,6 +15,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `credit.py` | The credit lane's thin caller of the router's `messages` command; the loopback route check and bounded read the chat client uses |
 | `credit_tools.py` | The credit-lane read, edit and test tool loop for drafting, and its conversation compaction |
 | `chat.py` | The router-resolved chat-wire client, spoken to callers in the Messages shape |
+| `publication.py` | Which items a public-only model may read: the target repository's visibility and the publication check on the exact issue text, and the generic deployment-fact patterns |
 | `budget.py` | Usage and spend pacing from meter records |
 | `process.py` | Child environments, output masking, failure summaries, the shared-checkout lock and `Refusal` |
 | `telemetry.py` | Content-free call receipts: each call's receipt, the spool and its drain to Postgres (the agent heartbeat and log line are `nousergon_lib.agent_heartbeat`) |

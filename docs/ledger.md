@@ -20,6 +20,28 @@ of the issue (its Files, Checks or `marks`) when that differs. Each appends a hi
 active and terminal rows remain untouched.
 Short tracker keys require an explicit target_repo. Stop legacy producers before adoption.
 
+## Visibility at claim
+
+Intake's `visibility` is the tracker's reading: a private tracker marks every item private, even
+work for a public repository. When the operator's native configuration lists `public_repos`, the
+runner decides each unleased ready row before every claim (`praxis.publication.decide`, no model
+call): `public` only when the item's target repository is listed and its issue text, exactly as the
+drafting prompt embeds it (`json.dumps` of the specification, and each raw string value), matches
+none of the generic deployment-fact patterns or the operator's `publication_patterns`. Anything
+else is `private`: an unlisted target, a finding, a missing list or a check that cannot run.
+
+The verdict is stored in the `publication` column with its reason and the MD5 digest of the exact
+specification it read, and is written only while the row still holds that specification. A claim
+takes the verdict only while the digest still matches, else intake's own visibility, and records
+the visibility and its reason on the claim's history entry.
+
+The adapters decide again at send time, and then check the whole prompt exactly as it would be
+sent, framing and gate line included, for a draft and for a review: a model whose row lacks
+`private` is refused before any worktree or call on any finding. The gate line names each
+absolute path in the route's `check` by its file name only, so the prompt never says where the
+operator installed it. A red gate's output goes back to such a drafter only when it passes the same
+check; otherwise a fixed line says the gate is red and its output was withheld.
+
 Claims use one atomic UPDATE with FOR UPDATE SKIP LOCKED. A random claim token fences every transition.
 Expired claims become needs_fix with a reconciliation reason. They never retry automatically:
 an interrupted external operation might already have pushed a branch or stage.
