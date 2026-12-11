@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -167,7 +168,7 @@ class Runner:
                  review_waiver: dict[str, Any] | None = None, item: str | None = None,
                  heartbeat: str | None = None,
                  publish: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
-                 agents: list[str] | None = None) -> None:
+                 agents: list[str] | None = None, work_policy: dict[str, Any] | None = None) -> None:
         self.models, self.item = models, item  # `item`: claim only this repo#issue (a canary)
         self.drafters = validate_order(drafters or list(models)[:1], "drafting", models)
         #: The lanes that take agent jobs (items stopped `TO_AGENT`) before ready items.
@@ -190,12 +191,17 @@ class Runner:
         #: Each ready item's visibility verdict on its exact issue text (`publication.decide`), run
         #: before every claim; None leaves each item at intake's visibility.
         self.publish = publish
+        self.work_policy = work_policy
+        self.policy_sha: str | None = None
 
     def run_row(self, claim: Claim, step: str, *, terminal: bool = False, reason: str = "",
                 reviewer: str = "") -> None:
         """A claim's run row, and its heartbeat: every claim and step writes both, whatever the model."""
         self.ledger.record_run(claim, lane=self.lane, step=step, terminal=terminal, reason=reason,
-                               reviewer=reviewer, family=self.draft_family)
+                               reviewer=reviewer, family=self.draft_family,
+                               policy_sha=self.policy_sha if step == "review" else None,
+                               policy_rule=("tests_alone" if reviewer == "waived" else "required")
+                               if step == "review" and self.policy_sha else None)
         self.beat(claim, step, "ended" if terminal else "working")
 
     def beat(self, claim: Claim, step: str, status: str) -> None:
@@ -366,6 +372,7 @@ class Runner:
             drain(self.ledger, self.trace_spool)
         self.ledger.recover()
         rule = self.waived(datetime.now(UTC))
+        self.record_policy(rule)
         names = list(dict.fromkeys(self.drafters + self.reviewers))
         budget = self.adapters.invoke("budget", {"lane": self.lane, "models": names})
         now = datetime.now(UTC)
@@ -407,6 +414,30 @@ class Runner:
         self.claimed_at = ""
         self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver
+
+    def record_policy(self, rule: tuple[tuple[str, ...], tuple[str, ...]]) -> None:
+        """Snapshot the policy read by this worker, including effective config review waivers.
+
+        The current work-policy format supplies no ruling metadata; those columns remain null.
+        Config-only workers have no policy provenance.
+        """
+        if self.work_policy is None:
+            self.policy_sha = None
+            return
+        rows = [{"model": name, "complexity": complexity, "visibility": visibility,
+                 "may_draft": name in self.work_policy["draft"] and complexity in model["draft"]
+                 and visibility in model["visibility"],
+                 "review": "tests_alone" if complexity in waivable(rule, name) else "required",
+                 "reviewers": [r for r in self.work_policy["review"]
+                               if self.models[r]["family"] != model["family"]
+                               and visibility in self.models[r]["visibility"]]}
+                for name, model in sorted(self.models.items())
+                for complexity in COMPLEXITIES for visibility in ("public", "private")]
+        digest = hashlib.sha256(json.dumps({"policy": self.work_policy, "rows": rows},
+                                          sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if digest != self.policy_sha:
+            self.ledger.record_policy(digest, rows)
+            self.policy_sha = digest
 
     def carry(self, claim: Claim, reviewers: list[str], waiver: bool) -> tuple[str, str]:
         """Draft, review, check and land one claimed item: (outcome, reason)."""
@@ -573,6 +604,8 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     allowed opposite-family reviewer runs."""
     from praxis.models import table
     from praxis.sweep_day import SweepCalendar
+    from praxis.work_policy import load
+    config = load(config)
     timeout, lease = int(config["command_timeout_seconds"]), int(config["lease_seconds"])
     # All four effectful commands must finish before this fixed lease expires.
     if lease < 4 * timeout + 60:
@@ -580,6 +613,10 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     commands = config.get("commands")
     if "native" in config:
         module = [sys.executable, "-m", "praxis.adapters", "--config", str(args.config.resolve())]
+        if "work_policy" in config:
+            module = [sys.executable, "-c",
+                      "from praxis.work_policy import adapter_main; adapter_main()",
+                      str(args.config.resolve())]
         commands = {step: [*module, step] for step in ("budget", "draft", "review", "check", "land", "probe",
                                                        "release", "close", "file")}
     models = table(config.get("models"))
@@ -594,7 +631,8 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
                   trace_spool=Path(spool) if spool else None, drafters=drafters, reviewers=reviewers,
                   item=args.item, review_waiver=waiver(config, models, args),
                   heartbeat=config.get("heartbeat", {}).get("destination"),
-                  publish=publisher(config.get("native", {})), agents=agents)
+                  publish=publisher(config.get("native", {})), agents=agents,
+                  work_policy=config.get("work_policy"))
 
 
 def publisher(native: dict[str, Any]) -> Callable[[dict[str, Any]], tuple[str, str]] | None:
