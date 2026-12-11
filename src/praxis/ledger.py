@@ -309,10 +309,12 @@ class Ledger:
             cur.execute("SET statement_timeout='30s'")
             yield cur
 
-    def _execute(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, Any]]:
+    def execute(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, Any]]:
         with self._cursor() as cur:
             cur.execute(sql, params)
             return [dict(r) for r in cur.fetchall()] if cur.description else []
+
+    _execute = execute
 
     def install(self) -> None:
         """Add columns only; preserve existing stages, rows, leases and callers."""

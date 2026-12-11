@@ -1,26 +1,36 @@
 """The model table drives every per-model decision; adding a model is a config row, not code."""
 import json
 import sys
+import urllib.request
+from argparse import Namespace
+from pathlib import Path
+from types import TracebackType
+from typing import Any, NoReturn, Self
 
 import pytest
-from test_adapters import git, payload, repository  # noqa: F401
+from test_adapters import Repository, payload
+from test_adapters import repository as repository
 from test_runner import MODELS, Adapters
-from test_runner_ledger import issue, ledger  # noqa: F401
+from test_runner_ledger import issue
+from test_runner_ledger import ledger as ledger
 
-from praxis.chat import ChatClient, answer, wire_messages
+from praxis.chat import MAX_BODY_BYTES, ChatClient, RequestTooLarge, answer, wire_messages
 from praxis.credit_tools import draft
-from praxis.models import probe, table
+from praxis.ledger import Ledger
+from praxis.models import canary, probe, table
 from praxis.process import Refusal
-from praxis.run import Runner
+from praxis.run import Runner, roles, waiver
 
-ROUTE = {"kind": "api", "provider": "chat-provider", "route": "egress_proxy", "wire": "openai",
-         "api_base_url": "http://127.0.0.1:8990", "deployment_id": "served-model",
-         "upstream_host": "provider.invalid",
-         "cache_pricing": {"cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0,
-                           "cost_per_1m_cache_read": 0.1}}
+ROUTE: dict[str, Any] = {
+    "kind": "api", "provider": "chat-provider", "route": "egress_proxy", "wire": "openai",
+    "api_base_url": "http://127.0.0.1:8990", "deployment_id": "served-model",
+    "upstream_host": "provider.invalid",
+    "cache_pricing": {"cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0,
+                      "cost_per_1m_cache_read": 0.1},
+}
 
 
-def agent(reply: dict) -> list[str]:
+def agent(reply: dict[str, Any]) -> list[str]:
     """A stand-in agent command printing one JSON result object, its prompt the last argument."""
     return [sys.executable, "-c", "import json,sys; assert sys.argv[1]; print(json.dumps("
             + repr(reply) + "))"]
@@ -33,7 +43,7 @@ def agent(reply: dict) -> list[str]:
     {"thinking": "low"},  # a cli row has no chat body to carry it
     {"reasoning_effort": "low"},  # replaced by `thinking`; never dropped in silence
 ])
-def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change):
+def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="invalid or incomplete row"):
         table({**MODELS, "codex": {**MODELS["codex"], **change}})
     with pytest.raises(ValueError, match="no model table"):
@@ -43,25 +53,25 @@ def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change):
 
 
 @pytest.mark.parametrize("window", ["2026-12-17T16:00:00", "next week", 1765987200])
-def test_an_uncapped_window_without_an_aware_time_is_refused(window):
+def test_an_uncapped_window_without_an_aware_time_is_refused(window: str | int) -> None:
     with pytest.raises(ValueError, match="invalid or incomplete row"):
         table({"gemini": {**MODELS["gemini"], "uncapped_until": window}})
 
 
-def test_an_uncapped_window_on_a_row_with_no_dollar_line_is_refused():
+def test_an_uncapped_window_on_a_row_with_no_dollar_line_is_refused() -> None:
     with pytest.raises(ValueError, match="invalid or incomplete row"):
         table({"codex": {**MODELS["codex"], "uncapped_until": "2026-12-17T16:00:00+00:00"}})
     row = table({"gemini": {**MODELS["gemini"], "uncapped_until": "2026-12-17T16:00:00+00:00"}})["gemini"]
     assert row["daily_usd"] == MODELS["gemini"]["daily_usd"]  # the line that returns at the window's end
 
 
-def test_a_spend_model_without_its_own_daily_line_is_refused():
+def test_a_spend_model_without_its_own_daily_line_is_refused() -> None:
     row = {key: value for key, value in MODELS["gemini"].items() if key != "daily_usd"}
     with pytest.raises(ValueError, match="invalid or incomplete row"):
         table({"gemini": row})
 
 
-def test_a_new_agent_model_is_one_config_row(repository):  # noqa: F811
+def test_a_new_agent_model_is_one_config_row(repository: Repository) -> None:
     """A result-object agent that takes its prompt as an argument reviews without new code."""
     adapter, _, _ = repository
     p = payload()
@@ -80,7 +90,7 @@ def test_a_new_agent_model_is_one_config_row(repository):  # noqa: F811
     assert result["usage"] == {"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 2}
 
 
-def test_drafter_is_not_configured_for_this_complexity(repository):  # noqa: F811
+def test_drafter_is_not_configured_for_this_complexity(repository: Repository) -> None:
     adapter, _, _ = repository
     p = payload()
     p["specification"]["complexity"] = "high"
@@ -89,11 +99,15 @@ def test_drafter_is_not_configured_for_this_complexity(repository):  # noqa: F81
         adapter.invoke("draft", p)
 
 
-def test_chat_wire_speaks_the_messages_shape_both_ways():
-    turns = [{"role": "user", "content": "task"},
-             {"role": "assistant", "content": [{"type": "text", "text": "reading"},
-                {"type": "tool_use", "id": "c1", "name": "read_file", "input": {"path": "a.py"}}]},
-             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "x"}]}]
+def test_chat_wire_speaks_the_messages_shape_both_ways() -> None:
+    turns: list[dict[str, Any]] = [
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "reading"},
+            {"type": "tool_use", "id": "c1", "name": "read_file", "input": {"path": "a.py"}},
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "x"}]},
+    ]
     wire = wire_messages(turns)
     assert wire[1]["tool_calls"][0]["function"] == {"name": "read_file", "arguments": '{"path": "a.py"}'}
     assert wire[2] == {"role": "tool", "tool_call_id": "c1", "content": "x"}
@@ -107,7 +121,7 @@ def test_chat_wire_speaks_the_messages_shape_both_ways():
         answer({"finish_reason": "stop", "message": {"content": None}})
 
 
-def test_a_chat_call_returns_the_providers_own_call_fields_on_the_next_turn():
+def test_a_chat_call_returns_the_providers_own_call_fields_on_the_next_turn() -> None:
     """2026-12-08: a provider that signs each call (a thought signature, in `extra_content`)
     refuses the next turn when the signature is not sent back with the call."""
     signed = {"id": "c3", "type": "function", "extra_content": {"google": {"thought_signature": "sig"}},
@@ -118,56 +132,83 @@ def test_a_chat_call_returns_the_providers_own_call_fields_on_the_next_turn():
     assert wire[0]["tool_calls"] == [signed]
 
 
-def test_a_chat_call_without_an_id_is_named_by_its_position():
+def test_a_chat_call_without_an_id_is_named_by_its_position() -> None:
     reply = answer({"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [
         {"function": {"name": "run_checks", "arguments": "{}"}}]}})
     assert reply["content"][0]["id"] == "call-0"
 
 
 @pytest.mark.parametrize("content", ["cut", None])
-def test_draft_response_hit_the_output_token_limit_on_the_chat_wire(tmp_path, content):
+def test_draft_response_hit_the_output_token_limit_on_the_chat_wire(
+    tmp_path: Path, content: str | None,
+) -> None:
     """A `length` finish, with or without text, is the token bound: a certain non-draft reason,
     not an incomplete response that fails the step as a chain error."""
     reply = answer({"finish_reason": "length", "message": {"content": content}})
     assert reply["stop_reason"] == "max_tokens"
 
     class Api:
-        def send(self, messages, **kwargs):
+        def send(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            run_id: str,
+            step: str,
+            tools: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any]:
+            del messages, run_id, step, tools
             return reply
+
     assert draft(Api(), tmp_path, {"run_id": "r", "specification": {"files": []}}, "task",
                  checks=lambda: "", deadline=float("inf")) == "draft response hit the output token limit"
 
 
-def test_a_chat_model_drafts_through_the_shared_tool_loop(tmp_path, monkeypatch):
-    replies = [
+def test_a_chat_model_drafts_through_the_shared_tool_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    replies: list[dict[str, Any]] = [
         {"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [{"id": "w", "function": {
             "name": "write_file", "arguments": json.dumps({"path": "a.txt", "content": "new"})}}]}},
         {"finish_reason": "stop", "message": {"content": "done"}},
     ]
-    sent, events = [], []
+    sent: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
 
     class Response:
-        def __init__(self, body):
+        def __init__(self, body: bytes) -> None:
             self.body = body
 
-        def __enter__(self):
+        def __enter__(self) -> Self:
             return self
 
-        def __exit__(self, *args):
-            pass
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc: BaseException | None,
+            tb: TracebackType | None,
+        ) -> None:
+            del exc_type, exc, tb
 
-        def read(self, limit):
+        def read(self, limit: int) -> bytes:
+            del limit
             return self.body
 
-    def respond(request, timeout):
+    def respond(request: urllib.request.Request, timeout: float) -> Response:
+        del timeout
+        assert isinstance(request.data, bytes)
         sent.append(json.loads(request.data))
         return Response(json.dumps({"id": "r", "choices": [replies.pop(0)], "usage": {
             "prompt_tokens": 10, "completion_tokens": 5}}).encode())
 
     class Opener:
-        open = staticmethod(respond)
+        @staticmethod
+        def open(request: urllib.request.Request, timeout: float) -> Response:
+            return respond(request, timeout)
 
-    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
+    def build_opener(*_args: object) -> Opener:
+        return Opener()
+
+    monkeypatch.setattr("urllib.request.build_opener", build_opener)
     client = ChatClient(ROUTE, provider="chat-provider", source="praxis-newcomer", family="another-family",
                         max_tokens=100, timeout=5, emit=events.append, left_usd=1.0)
     (tmp_path / "a.txt").write_text("old")
@@ -182,14 +223,14 @@ def test_a_chat_model_drafts_through_the_shared_tool_loop(tmp_path, monkeypatch)
     assert finals[0]["cost_usd"] == pytest.approx(2e-5)
 
 
-def test_probe_refuses_an_agent_command_not_installed(repository):  # noqa: F811
+def test_probe_refuses_an_agent_command_not_installed(repository: Repository) -> None:
     adapter, _, _ = repository
     adapter.models["codex"]["review_argv"] = ["no-such-agent-command"]
     with pytest.raises(Refusal, match=r"^agent command not installed$"):
         adapter.invoke("probe", {"model": "codex", "run_id": "probe-1", "claim": "probe-1"})
 
 
-def test_probe_makes_one_verdict_round_trip_only_when_asked(repository):  # noqa: F811
+def test_probe_makes_one_verdict_round_trip_only_when_asked(repository: Repository) -> None:
     adapter, _, _ = repository
     good = json.dumps({"head": "0" * 40, "verdict": "pass", "reason": "probe"})
     adapter.models["codex"].update(prompt="arg", output="result",
@@ -203,9 +244,9 @@ def test_probe_makes_one_verdict_round_trip_only_when_asked(repository):  # noqa
         adapter.invoke("probe", {**base, "send": True})
 
 
-def test_probe_reports_the_stop_and_sends_nothing_while_stopped(ledger):  # noqa: F811
+def test_probe_reports_the_stop_and_sends_nothing_while_stopped(ledger: Ledger) -> None:
     class Probed(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "probe":
                 self.effects.append(("probe", payload["send"]))
                 return {"model": payload["model"], "route": "resolved", "sent": payload["send"]}
@@ -222,38 +263,58 @@ def test_probe_reports_the_stop_and_sends_nothing_while_stopped(ledger):  # noqa
 
 
 # ── each chat call admitted at its own request's bound (aec#15209, red line 3) ──
-GEMINI_ROUTE = {**ROUTE, "provider": "gemini", "cache_pricing": {
-    "cost_per_1m_input": 1.5, "cost_per_1m_output": 9.0, "cost_per_1m_cache_read": 0.15}}
+GEMINI_ROUTE: dict[str, Any] = {
+    **ROUTE, "provider": "gemini",
+    "cache_pricing": {"cost_per_1m_input": 1.5, "cost_per_1m_output": 9.0,
+                      "cost_per_1m_cache_read": 0.15},
+}
 
 
-def chat_opener(monkeypatch, sent, usage, reply=None):
+def chat_opener(
+    monkeypatch: pytest.MonkeyPatch,
+    sent: list[int],
+    usage: dict[str, Any],
+    reply: dict[str, Any] | None = None,
+) -> None:
     class Response:
-        def __enter__(self):
+        def __enter__(self) -> Self:
             return self
 
-        def __exit__(self, *args):
-            pass
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc: BaseException | None,
+            tb: TracebackType | None,
+        ) -> None:
+            del exc_type, exc, tb
 
-        def read(self, limit):
+        def read(self, limit: int) -> bytes:
+            del limit
             return json.dumps({"id": "r", "usage": usage, "choices": [
                 reply or {"finish_reason": "stop", "message": {"content": "{}"}}]}).encode()
 
     class Opener:
         @staticmethod
-        def open(request, timeout):
+        def open(request: urllib.request.Request, timeout: float) -> Response:
+            del timeout
+            assert isinstance(request.data, bytes)
             sent.append(len(request.data))
             return Response()
 
-    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
+    def build_opener(*_args: object) -> Opener:
+        return Opener()
+
+    monkeypatch.setattr("urllib.request.build_opener", build_opener)
 
 
-def gemini(left, events):
+def gemini(left: float | None, events: list[dict[str, Any]]) -> ChatClient:
     return ChatClient(GEMINI_ROUTE, provider="gemini", source="praxis-gemini", family="google",
                       max_tokens=8192, timeout=5, emit=events.append, left_usd=left)
 
 
-def test_a_gemini_review_fits_a_32_cent_daily_line(monkeypatch):
-    sent, events = [], []
+def test_a_gemini_review_fits_a_32_cent_daily_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[int] = []
+    events: list[dict[str, Any]] = []
     chat_opener(monkeypatch, sent, {"prompt_tokens": 30000, "completion_tokens": 500})
     client = gemini(0.32, events)
     prompt = "x" * 100_000  # a 100 kB review prompt
@@ -262,9 +323,10 @@ def test_a_gemini_review_fits_a_32_cent_daily_line(monkeypatch):
     assert len(sent) == 1 and client.committed_usd == pytest.approx(0.0495)
 
 
-def test_an_oversized_call_is_refused_unsent_and_unrecorded(monkeypatch):
+def test_an_oversized_call_is_refused_unsent_and_unrecorded(monkeypatch: pytest.MonkeyPatch) -> None:
     """SpendLineReached: the bound does not fit the headroom, so nothing is sent or recorded."""
-    sent, events = [], []
+    sent: list[int] = []
+    events: list[dict[str, Any]] = []
     chat_opener(monkeypatch, sent, {"prompt_tokens": 1, "completion_tokens": 1})
     client = gemini(0.32, events)
     with pytest.raises(ValueError, match="exceeds the admitted spend line"):
@@ -272,21 +334,25 @@ def test_an_oversized_call_is_refused_unsent_and_unrecorded(monkeypatch):
     assert sent == [] and events == [] and client.committed_usd == 0
 
 
-def test_calls_in_one_step_draw_down_one_headroom(monkeypatch):
-    sent, events = [], []
+def test_calls_in_one_step_draw_down_one_headroom(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[int] = []
+    events: list[dict[str, Any]] = []
     chat_opener(monkeypatch, sent, {"prompt_tokens": 60000, "completion_tokens": 8192})
     client = gemini(0.32, events)
-    message = [{"role": "user", "content": "x" * 60_000}]
+    message: list[dict[str, Any]] = [{"role": "user", "content": "x" * 60_000}]
     client.send(message, run_id="r", step="draft")  # bound 0.177 fits; actual 0.164
     with pytest.raises(ValueError, match="exceeds the admitted spend line"):
         client.send(message, run_id="r", step="draft")  # 0.164 spent + 0.177 > 0.32
     assert len(sent) == 1
 
 
-def test_draft_stopped_at_the_admitted_spend_line_is_a_reason_not_a_chain_error(tmp_path, monkeypatch):
+def test_draft_stopped_at_the_admitted_spend_line_is_a_reason_not_a_chain_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A tool loop whose next turn does not fit the step's headroom ends with a certain reason; the
     call is never sent and the step never fails as an adapter error."""
-    sent, events = [], []
+    sent: list[int] = []
+    events: list[dict[str, Any]] = []
     chat_opener(monkeypatch, sent, {"prompt_tokens": 60000, "completion_tokens": 8192},
                 reply={"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [
                     {"id": "r", "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'}}]}})
@@ -296,11 +362,14 @@ def test_draft_stopped_at_the_admitted_spend_line_is_a_reason_not_a_chain_error(
     assert why == "draft stopped at the admitted spend line" and len(sent) == 1
 
 
-def test_draft_conversation_over_the_request_cap_is_a_reason_not_a_chain_error(tmp_path, monkeypatch):
+def test_draft_conversation_over_the_request_cap_is_a_reason_not_a_chain_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """2026-12-09: two Gemini drafts ended as chain errors reading only "ValueError" after 24 and 112
     calls. Compaction now elides old turns; a latest exchange alone over the body cap (three whole
     reads in one turn) is refused unsent, and the draft ends with that certain reason instead."""
-    sent, events = [], []
+    sent: list[int] = []
+    events: list[dict[str, Any]] = []
     read = {"function": {"name": "read_file", "arguments": '{"path": "a.txt"}'}}
     chat_opener(monkeypatch, sent, {"prompt_tokens": 40000, "completion_tokens": 100},
                 reply={"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [
@@ -309,18 +378,20 @@ def test_draft_conversation_over_the_request_cap_is_a_reason_not_a_chain_error(t
     why = draft(gemini(1000.0, events), tmp_path, {"run_id": "r", "specification": {"files": ["a.txt"]}},
                 "task", checks=lambda: "", deadline=float("inf"))
     assert why == "draft conversation outgrew the chat request cap" and len(sent) == 1
-    from praxis.chat import MAX_BODY_BYTES, RequestTooLarge
     with pytest.raises(RequestTooLarge):
         gemini(1000.0, events).send([{"role": "user", "content": "x" * MAX_BODY_BYTES}],
                                     run_id="r", step="draft")
     assert len(sent) == 1
 
 
-def test_declared_file_over_the_tool_loops_file_cap_is_refused_before_any_call(tmp_path, monkeypatch):
+def test_declared_file_over_the_tool_loops_file_cap_is_refused_before_any_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An item naming a file the tool loop can never read or write whole (2026-12-08: a 166 kB
     declared file) ends with that reason before the first call: no turn could finish it, so it
     spends nothing."""
-    sent, events = [], []
+    sent: list[int] = []
+    events: list[dict[str, Any]] = []
     chat_opener(monkeypatch, sent, {"prompt_tokens": 1, "completion_tokens": 1})
     (tmp_path / "small.py").write_text("x")
     (tmp_path / "big.py").write_text("x" * 150_001)
@@ -331,14 +402,17 @@ def test_declared_file_over_the_tool_loops_file_cap_is_refused_before_any_call(t
     assert sent == [] and events == []
 
 
-def test_a_turn_that_appends_to_a_priced_request_is_bounded_by_its_prompt_tokens(monkeypatch):
+def test_a_turn_that_appends_to_a_priced_request_is_bounded_by_its_prompt_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """2026-12-08: a draft turn after a 140 kB file read was refused at a 32-cent line because every
     byte of the whole conversation counted a token. The prefix the provider already counted is
     bounded by its own prompt_tokens; only appended bytes count a token each."""
-    sent, events = [], []
+    sent: list[int] = []
+    events: list[dict[str, Any]] = []
     chat_opener(monkeypatch, sent, {"prompt_tokens": 35000, "completion_tokens": 100})
     client = gemini(0.32, events)
-    turns = [{"role": "user", "content": "x" * 140_000}]
+    turns: list[dict[str, Any]] = [{"role": "user", "content": "x" * 140_000}]
     client.send(turns, run_id="r", step="draft")
     turns += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "y" * 1000}]
     assert client.committed_usd + client.bound_usd(sent[0] + 1000) > 0.32  # the whole-body bound refused it
@@ -346,8 +420,11 @@ def test_a_turn_that_appends_to_a_priced_request_is_bounded_by_its_prompt_tokens
     assert len(sent) == 2
 
 
-def test_a_request_that_does_not_extend_the_priced_one_is_bounded_whole(monkeypatch):
-    sent, events = [], []
+def test_a_request_that_does_not_extend_the_priced_one_is_bounded_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[int] = []
+    events: list[dict[str, Any]] = []
     chat_opener(monkeypatch, sent, {"prompt_tokens": 35000, "completion_tokens": 100})
     client = gemini(0.32, events)
     client.send([{"role": "user", "content": "x" * 140_000}], run_id="r", step="draft")
@@ -357,7 +434,9 @@ def test_a_request_that_does_not_extend_the_priced_one_is_bounded_whole(monkeypa
     assert len(sent) == 1
 
 
-def test_draft_response_hit_the_output_token_limit_on_thinking_is_capped_by_the_row(monkeypatch):
+def test_draft_response_hit_the_output_token_limit_on_thinking_is_capped_by_the_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """2026-12-08: a chat draft turn ended `draft response hit the output token limit` with 327 visible
     output tokens: the provider bills thinking as output and counts it against max_tokens. A chat row's
     `thinking` level goes to the router, and the fields it returns go on every request of that row."""
@@ -366,18 +445,26 @@ def test_draft_response_hit_the_output_token_limit_on_thinking_is_capped_by_the_
     for bad in ("", "Low", 3):
         with pytest.raises(ValueError, match="invalid or incomplete row"):
             table({"gemini": {**row, "thinking": bad}})
-    low = {"extra_body": {"google": {"thinking_config": {"thinking_level": "low"}}}}
-    routes = {"low": {**GEMINI_ROUTE, "thinking": {"level": "low", "params": low}},
-              None: {**GEMINI_ROUTE, "thinking": {"level": "medium", "params": {}}}}
-    bodies, events = [], []
+    low: dict[str, Any] = {"extra_body": {"google": {"thinking_config": {"thinking_level": "low"}}}}
+    routes: dict[str | None, dict[str, Any]] = {
+        "low": {**GEMINI_ROUTE, "thinking": {"level": "low", "params": low}},
+        None: {**GEMINI_ROUTE, "thinking": {"level": "medium", "params": {}}},
+    }
+    bodies: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
 
     class Opener:
         @staticmethod
-        def open(request, timeout):
+        def open(request: urllib.request.Request, timeout: float) -> NoReturn:
+            del timeout
+            assert isinstance(request.data, bytes)
             bodies.append(json.loads(request.data))
             raise OSError("not sent")
 
-    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
+    def build_opener(*_args: object) -> Opener:
+        return Opener()
+
+    monkeypatch.setattr("urllib.request.build_opener", build_opener)
     for level in ("low", None):
         client = ChatClient(routes[level], provider="gemini", source="praxis-gemini", family="google",
                             max_tokens=8192, timeout=5, emit=events.append, left_usd=1.0, thinking=level)
@@ -393,14 +480,15 @@ def test_draft_response_hit_the_output_token_limit_on_thinking_is_capped_by_the_
     {**GEMINI_ROUTE, "thinking": {"level": "medium", "params": {}}},  # chose another level
     {**GEMINI_ROUTE, "thinking": {"level": "low"}},  # no fields
 ])
-def test_router_did_not_apply_thinking_level_refuses_the_client(route):
+def test_router_did_not_apply_thinking_level_refuses_the_client(route: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="router did not apply thinking level 'low'"):
         ChatClient(route, provider="gemini", source="praxis-gemini", family="google",
-                   max_tokens=8192, timeout=5, emit=lambda e: None, left_usd=1.0, thinking="low")
+                   max_tokens=8192, timeout=5, emit=lambda _e: None, left_usd=1.0, thinking="low")
 
 
-def test_an_unpriced_call_counts_at_its_bound(monkeypatch):
-    sent, events = [], []
+def test_an_unpriced_call_counts_at_its_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[int] = []
+    events: list[dict[str, Any]] = []
     chat_opener(monkeypatch, sent, {})
     client = gemini(1.0, events)
     with pytest.raises(ValueError, match="unknown token usage"):
@@ -409,19 +497,20 @@ def test_an_unpriced_call_counts_at_its_bound(monkeypatch):
 
 
 @pytest.mark.parametrize("left", [None, 0.0])
-def test_no_admitted_headroom_sends_nothing(monkeypatch, left):
-    sent, events = [], []
+def test_no_admitted_headroom_sends_nothing(monkeypatch: pytest.MonkeyPatch, left: float | None) -> None:
+    sent: list[int] = []
+    events: list[dict[str, Any]] = []
     chat_opener(monkeypatch, sent, {"prompt_tokens": 1, "completion_tokens": 1})
     with pytest.raises(ValueError, match="exceeds the admitted spend line"):
         gemini(left, events).send([{"role": "user", "content": "hi"}], run_id="r", step="review")
     assert sent == []
 
 
-def test_every_step_carries_the_admitted_headroom(ledger):  # noqa: F811
-    seen = []
+def test_every_step_carries_the_admitted_headroom(ledger: Ledger) -> None:
+    seen: list[tuple[str, object]] = []
 
     class Seen(Adapters):
-        def invoke(self, step, payload):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             seen.append((step, payload.get("spend_left_usd")))
             return super().invoke(step, payload)
 
@@ -433,14 +522,14 @@ def test_every_step_carries_the_admitted_headroom(ledger):  # noqa: F811
 
 # ── the canary: a family's first switch-on (aec#15209) ──
 class Canaried(Adapters):
-    def invoke(self, step, payload):
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         if step == "probe":
             self.effects.append(("probe", payload["send"]))
             return {"model": payload["model"], "route": "resolved", "sent": payload["send"]}
         return super().invoke(step, payload)
 
 
-def test_a_runner_with_an_item_claims_only_that_item(ledger):  # noqa: F811
+def test_a_runner_with_an_item_claims_only_that_item(ledger: Ledger) -> None:
     ledger.admit(issue(1))
     ledger.admit(issue(2))
     runner = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, item="example/project#2")
@@ -449,8 +538,7 @@ def test_a_runner_with_an_item_claims_only_that_item(ledger):  # noqa: F811
     assert ledger.get("example/project", 2)["stage"] == "landed"
 
 
-def test_a_canary_sends_a_probe_then_lands_its_one_item(ledger):  # noqa: F811
-    from praxis.models import canary
+def test_a_canary_sends_a_probe_then_lands_its_one_item(ledger: Ledger) -> None:
     ledger.admit(issue(1))
     ledger.admit(issue(2))
     adapters = Canaried()
@@ -460,8 +548,7 @@ def test_a_canary_sends_a_probe_then_lands_its_one_item(ledger):  # noqa: F811
     assert ("probe", True) in adapters.effects and ledger.get("example/project", 1)["stage"] == "ready"
 
 
-def test_a_canary_whose_probe_is_stopped_claims_nothing(ledger):  # noqa: F811
-    from praxis.models import canary
+def test_a_canary_whose_probe_is_stopped_claims_nothing(ledger: Ledger) -> None:
     ledger.admit(issue(1))
     adapters = Canaried()
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, reviewers=["gemini"],
@@ -472,11 +559,8 @@ def test_a_canary_whose_probe_is_stopped_claims_nothing(ledger):  # noqa: F811
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
-def test_a_canary_takes_one_role_and_changes_no_order():
-    from argparse import Namespace
-
-    from praxis.run import roles
-    config = {"review": ["codex", "claude-api"]}
+def test_a_canary_takes_one_role_and_changes_no_order() -> None:
+    config: dict[str, Any] = {"review": ["codex", "claude-api"]}
     args = Namespace(canary="gemini", item="example/project#1", lane=None)
     assert roles(config, MODELS, args, ["codex"]) == (["codex"], ["gemini"])
     args.canary = "claude-api"
@@ -490,12 +574,9 @@ def test_a_canary_takes_one_role_and_changes_no_order():
             roles(config, MODELS, bad, ["codex"])
 
 
-def test_a_drafting_canary_reads_the_workers_review_waiver_and_a_reviewing_one_none():
-    from argparse import Namespace
-
-    from praxis.run import waiver
-    granted = {"active": True, "until": "2026-12-14T23:59:00+00:00"}
-    config = {"review_waiver": granted}
+def test_a_drafting_canary_reads_the_workers_review_waiver_and_a_reviewing_one_none() -> None:
+    granted: dict[str, Any] = {"active": True, "until": "2026-12-14T23:59:00+00:00"}
+    config: dict[str, Any] = {"review_waiver": granted}
     assert waiver(config, MODELS, Namespace(canary=None, item=None, lane=None)) == granted
     assert waiver(config, MODELS, Namespace(canary="claude-api", item="o/r#1", lane=None)) == granted
     assert waiver(config, MODELS, Namespace(canary="gemini", item="o/r#1", lane=None)) is None

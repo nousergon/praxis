@@ -1,25 +1,31 @@
 """Model tools cannot escape the declared edit surface or choose executable commands."""
 import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 
+from praxis.credit_tools import Messages
 
-def test_edit_and_test_loop_changes_only_declared_files(tmp_path):
+
+def test_edit_and_test_loop_changes_only_declared_files(tmp_path: Path) -> None:
     from praxis.credit_tools import GREEN, draft
     (tmp_path / "example.py").write_text("before")
-    replies = [
+    replies: list[dict[str, Any]] = [
         {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "edit", "name": "write_file",
           "input": {"path": "example.py", "content": "after"}}]},
         {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "checks", "name": "run_checks",
           "input": {}}]},
         {"stop_reason": "end_turn", "content": [{"type": "text", "text": "complete"}]},
     ]
-    checks = []
+    checks: list[bool] = []
+
     class Api:
-        def send(self, messages, **kwargs):
+        def send(self, messages: list[dict[str, Any]], **kwargs: object) -> dict[str, Any]:
             if len(replies) == 1:
                 assert messages[-1]["content"][0]["content"] == GREEN
             return replies.pop(0)
+
     draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
           checks=lambda: checks.append(True) or "", deadline=float("inf"))
     assert (tmp_path / "example.py").read_text() == "after"
@@ -28,14 +34,14 @@ def test_edit_and_test_loop_changes_only_declared_files(tmp_path):
 
 
 @pytest.mark.parametrize("path", ["../outside", ".git/config", "/tmp/outside", "other.py"])
-def test_tool_refuses_undeclared_paths(tmp_path, path):
+def test_tool_refuses_undeclared_paths(tmp_path: Path, path: str) -> None:
     from praxis.credit_tools import execute
     with pytest.raises(ValueError):
         execute("write_file", {"path": path, "content": "bad"}, tmp_path, ["example.py"], lambda: "ok")
 
 
 @pytest.mark.parametrize("path", ["../outside", ".git/config", "/tmp/outside"])
-def test_no_declared_files_bounds_tools_by_the_worktree_only(tmp_path, path):
+def test_no_declared_files_bounds_tools_by_the_worktree_only(tmp_path: Path, path: str) -> None:
     """An empty Files list declares no edit surface (the route's gate is the bound): any worktree
     path is open, and the worktree, `.git` and absolute paths stay closed."""
     from praxis.credit_tools import execute
@@ -46,7 +52,7 @@ def test_no_declared_files_bounds_tools_by_the_worktree_only(tmp_path, path):
         execute("write_file", {"path": path, "content": "bad"}, tmp_path, [], lambda: "ok")
 
 
-def test_symlink_cannot_escape_tree(tmp_path):
+def test_symlink_cannot_escape_tree(tmp_path: Path) -> None:
     from praxis.credit_tools import execute
     (tmp_path / "escape").symlink_to(tmp_path.parent)
     with pytest.raises(ValueError):
@@ -54,13 +60,13 @@ def test_symlink_cannot_escape_tree(tmp_path):
                 ["escape/payload"], lambda: "ok")
 
 
-def test_model_cannot_choose_a_shell_command(tmp_path):
+def test_model_cannot_choose_a_shell_command(tmp_path: Path) -> None:
     from praxis.credit_tools import execute
     with pytest.raises(ValueError):
         execute("run_checks", {"command": "arbitrary shell"}, tmp_path, [], lambda: pytest.fail("ran"))
 
 
-def test_declared_symlink_cannot_edit_undeclared_file_inside_tree(tmp_path):
+def test_declared_symlink_cannot_edit_undeclared_file_inside_tree(tmp_path: Path) -> None:
     from praxis.credit_tools import execute
     (tmp_path / ".git").write_text("worktree metadata")
     (tmp_path / "example.py").symlink_to(tmp_path / ".git")
@@ -70,48 +76,61 @@ def test_declared_symlink_cannot_edit_undeclared_file_inside_tree(tmp_path):
     assert (tmp_path / ".git").read_text() == "worktree metadata"
 
 
-def test_each_turn_goes_back_to_the_router_unchanged(tmp_path):
+def test_each_turn_goes_back_to_the_router_unchanged(tmp_path: Path) -> None:
     # Field filtering and refusal of unfunded blocks are the router's (krepis credit_messages):
     # the loop hands the router each answer's content as returned.
     from praxis.credit_tools import draft
     (tmp_path / "example.py").write_text("before")
-    turn = [{"type": "tool_use", "id": "edit", "name": "write_file", "caller": {"type": "direct"},
-             "input": {"path": "example.py", "content": "after"}}]
-    replies = [{"stop_reason": "tool_use", "content": turn},
-               {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}]
-    seen = []
+    turn: list[dict[str, Any]] = [
+        {"type": "tool_use", "id": "edit", "name": "write_file", "caller": {"type": "direct"},
+         "input": {"path": "example.py", "content": "after"}},
+    ]
+    replies: list[dict[str, Any]] = [
+        {"stop_reason": "tool_use", "content": turn},
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
+    ]
+    seen: list[list[dict[str, Any]]] = []
+
     class Api:
-        def send(self, messages, **kwargs):
+        def send(self, messages: list[dict[str, Any]], **kwargs: object) -> dict[str, Any]:
             seen.append(json.loads(json.dumps(messages)))
             return replies.pop(0)
+
     assert draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
                  checks=lambda: "", deadline=float("inf")) == ""
     assert seen[1][1] == {"role": "assistant", "content": turn}
     assert (tmp_path / "example.py").read_text() == "after"
 
 
-@pytest.mark.parametrize("replies, why", [
+REJECTED_REPLIES: list[tuple[list[dict[str, Any]], str]] = [
     ([{"stop_reason": "pause_turn", "content": [{"type": "text", "text": "cut"}]}], "incomplete tool turn"),
     ([{"stop_reason": "end_turn", "content": []}], "invalid tool response"),
     ([{"stop_reason": "max_tokens", "content": [{"type": "tool_use", "id": "w", "name": "write_file",
        "input": {"path": "example.py"}}]}], "draft response hit the output token limit"),
-])
-def test_a_model_output_the_rules_turn_down_is_a_reason_not_a_chain_error(tmp_path, replies, why):
+]
+
+
+@pytest.mark.parametrize(("replies", "why"), REJECTED_REPLIES)
+def test_a_model_output_the_rules_turn_down_is_a_reason_not_a_chain_error(
+    tmp_path: Path, replies: list[dict[str, Any]], why: str,
+) -> None:
     # 2026-12-07: these raised, so a draft the model got wrong counted as a broken chain.
     from praxis.credit_tools import draft
     (tmp_path / "example.py").write_text("x")
+
     class Api:
-        def send(self, messages, **kwargs):
+        def send(self, messages: list[dict[str, Any]], **kwargs: object) -> dict[str, Any]:
             return replies.pop(0)
+
     assert draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
                  checks=lambda: "", deadline=float("inf")) == why
 
 
-def test_an_edit_replaces_one_exact_occurrence_and_costs_only_the_change(tmp_path):
+def test_an_edit_replaces_one_exact_occurrence_and_costs_only_the_change(tmp_path: Path) -> None:
     # 2026-12-07: 5 of 25 Claude needs_fix hit the output token limit rewriting whole files.
     from praxis.credit_tools import execute
     (tmp_path / "example.py").write_text("a = 1\nb = 1\n")
-    edit = {"path": "example.py", "old": "a = 1", "new": "a = 2"}
+    edit: dict[str, Any] = {"path": "example.py", "old": "a = 1", "new": "a = 2"}
     assert execute("edit_file", edit, tmp_path, ["example.py"], lambda: "") == "written"
     assert (tmp_path / "example.py").read_text() == "a = 2\nb = 1\n"
     for old in (" = ", "missing", ""):
@@ -121,26 +140,33 @@ def test_an_edit_replaces_one_exact_occurrence_and_costs_only_the_change(tmp_pat
         execute("edit_file", {**edit, "path": "README.md"}, tmp_path, ["example.py"], lambda: "")
 
 
-def model(replies, seen=None):
+def model(
+    replies: list[dict[str, Any]],
+    seen: list[list[dict[str, Any]]] | None = None,
+) -> Messages:
     class Api:
-        def send(self, messages, **kwargs):
+        def send(self, messages: list[dict[str, Any]], **kwargs: object) -> dict[str, Any]:
             if seen is not None:
                 seen.append(json.loads(json.dumps(messages)))
             return replies.pop(0)
     return Api()
 
 
-FINISH = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}
-PAYLOAD = {"run_id": "run", "specification": {"files": ["example.py"]}}
-WRITE = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "w", "name": "write_file",
-         "input": {"path": "example.py", "content": "after"}}]}
+FINISH: dict[str, Any] = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}
+PAYLOAD: dict[str, Any] = {"run_id": "run", "specification": {"files": ["example.py"]}}
+WRITE: dict[str, Any] = {
+    "stop_reason": "tool_use",
+    "content": [{"type": "tool_use", "id": "w", "name": "write_file",
+                 "input": {"path": "example.py", "content": "after"}}],
+}
 
 
-def test_a_finish_while_the_landing_gate_is_red_goes_back_to_the_model(tmp_path):
+def test_a_finish_while_the_landing_gate_is_red_goes_back_to_the_model(tmp_path: Path) -> None:
     """2026-12-08: four drafts finished on the model's word with red tests and every one failed at
     the landing gate. The runner runs the gate on each finish; red goes back as the next turn."""
     from praxis.credit_tools import RED, draft
-    verdicts, seen = ["tests red\nFAILED tests/test_x.py::test_y", ""], []
+    verdicts = ["tests red\nFAILED tests/test_x.py::test_y", ""]
+    seen: list[list[dict[str, Any]]] = []
     assert draft(model([WRITE, FINISH, FINISH], seen), tmp_path, PAYLOAD, "task",
                  checks=lambda: verdicts.pop(0), deadline=float("inf")) == ""
     assert verdicts == []
@@ -148,15 +174,23 @@ def test_a_finish_while_the_landing_gate_is_red_goes_back_to_the_model(tmp_path)
     assert seen[2][-2] == {"role": "assistant", "content": FINISH["content"]}
 
 
-def test_draft_step_deadline_reached_before_the_landing_gate_ran_green(tmp_path):
+def test_draft_step_deadline_reached_before_the_landing_gate_ran_green(tmp_path: Path) -> None:
     from praxis.credit_tools import draft
     assert draft(model([]), tmp_path, PAYLOAD, "task", checks=lambda: pytest.fail("ran"), deadline=0.0) == (
         "draft step deadline reached before the landing gate ran green")
 
 
-@pytest.mark.parametrize("turn", [FINISH, {"stop_reason": "tool_use", "content": [
-    {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}])
-def test_draft_step_deadline_reached_with_the_landing_gate_red(tmp_path, monkeypatch, turn):
+DEADLINE_TURNS: list[dict[str, Any]] = [
+    FINISH,
+    {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]},
+]
+
+
+@pytest.mark.parametrize("turn", DEADLINE_TURNS)
+def test_draft_step_deadline_reached_with_the_landing_gate_red(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turn: dict[str, Any],
+) -> None:
     """The step's time runs out while the gate is red, by the runner's run on a finish or by the
     model's run_checks: a needs_fix whose reason names the red checks, never a killed step."""
     import praxis.credit_tools as tools
@@ -168,20 +202,20 @@ def test_draft_step_deadline_reached_with_the_landing_gate_red(tmp_path, monkeyp
                    "tests red: failing: tests/test_x.py::test_y")
 
 
-def test_a_finish_with_nothing_written_ends_without_a_gate_run_and_keeps_its_answer(tmp_path):
+def test_a_finish_with_nothing_written_ends_without_a_gate_run_and_keeps_its_answer(tmp_path: Path) -> None:
     """2026-12-09: a drafter that changed nothing ended "draft made no changes" with its own words
     lost. A finish with nothing written returns at once (the gate would re-test the base only), and
     its text reaches the runner, which names the cause from it."""
     from praxis.credit_tools import draft
     said: list[str] = []
-    finish = {"stop_reason": "end_turn", "content": [
+    finish: dict[str, Any] = {"stop_reason": "end_turn", "content": [
         {"type": "text", "text": "Already in place.\nNO-CHANGE: done: scripts/x.py:12 holds it"}]}
     assert draft(model([finish]), tmp_path, PAYLOAD, "task", checks=lambda: pytest.fail("ran"),
                  deadline=float("inf"), answer=said) == ""
     assert said == ["Already in place.\nNO-CHANGE: done: scripts/x.py:12 holds it"]
 
 
-def test_draft_conversation_outgrew_the_chat_request_cap_is_compacted_not_ended(tmp_path):
+def test_draft_conversation_outgrew_the_chat_request_cap_is_compacted_not_ended(tmp_path: Path) -> None:
     """2026-12-09: every whole-file read stayed in the conversation, so long drafts ended "draft
     conversation outgrew the chat request cap" (Gemini after 24 and 112 calls, another provider after
     31). Old tool results and large call arguments are elided once the conversation passes
@@ -190,28 +224,36 @@ def test_draft_conversation_outgrew_the_chat_request_cap_is_compacted_not_ended(
     from praxis.credit_tools import COMPACT_AT, ELIDED, TOOLS, draft
     body = 'line = "quoted\\path"\n' * 5_000  # ~120 kB that escapes larger on the wire
     (tmp_path / "example.py").write_text(body)
-    read = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "r", "name": "read_file",
-            "input": {"path": "example.py"}}]}
-    write = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "w", "name": "write_file",
-             "input": {"path": "example.py", "content": body + "done = True\n"}}]}
-    replies = [json.loads(json.dumps(t)) for t in [read, write] * 20 + [FINISH]]
-    seen = []
+    read: dict[str, Any] = {
+        "stop_reason": "tool_use",
+        "content": [{"type": "tool_use", "id": "r", "name": "read_file",
+                     "input": {"path": "example.py"}}],
+    }
+    write: dict[str, Any] = {
+        "stop_reason": "tool_use",
+        "content": [{"type": "tool_use", "id": "w", "name": "write_file",
+                     "input": {"path": "example.py", "content": body + "done = True\n"}}],
+    }
+    replies: list[dict[str, Any]] = [json.loads(json.dumps(t)) for t in [read, write] * 20 + [FINISH]]
+    seen: list[int] = []
+
     class Api:
-        def send(self, messages, **kwargs):
+        def send(self, messages: list[dict[str, Any]], **kwargs: object) -> dict[str, Any]:
             seen.append(len(json.dumps({"messages": wire_messages(messages), "tools": TOOLS})))
             assert messages[0]["content"].endswith("task")
             assert len(messages) == 1 or messages[-1]["content"][0]["content"] != ELIDED
             return replies.pop(0)
+
     assert draft(Api(), tmp_path, PAYLOAD, "task", checks=lambda: "", deadline=float("inf")) == ""
     assert replies == [] and len(seen) == 41
     assert max(seen) < MAX_BODY_BYTES and max(seen) > COMPACT_AT // 2  # compacted, never over the cap
     assert (tmp_path / "example.py").read_text().endswith("done = True\n")
 
 
-def test_compaction_keeps_the_task_and_the_latest_exchange_and_every_call_id():
+def test_compaction_keeps_the_task_and_the_latest_exchange_and_every_call_id() -> None:
     from praxis.credit_tools import COMPACT_AT, COMPACT_TO, ELIDED, compact
     big = "x" * 100_000
-    turns = [{"role": "user", "content": "task " + big}]
+    turns: list[dict[str, Any]] = [{"role": "user", "content": "task " + big}]
     for n in range(4):
         turns += [{"role": "assistant", "content": [{"type": "tool_use", "id": f"c{n}", "name": "write_file",
                    "input": {"path": "a.py", "content": big}}]},
@@ -229,29 +271,37 @@ def test_compaction_keeps_the_task_and_the_latest_exchange_and_every_call_id():
     assert turns[1]["content"][0]["input"] == {"path": "a.py", "content": ELIDED}
 
 
-
-@pytest.mark.parametrize(("path", "files", "told"), [
+REFUSAL_CASES: list[tuple[str, list[str], str]] = [
     ("big.py", [], "ToolRefused: file over the 150000 B cap for a complete read"),
     ("other.py", ["example.py"], "ToolRefused: tool path outside declared files (read_file also reads "
                                  "AGENTS.md, README.md, pyproject.toml)"),
     ("missing.py", [], "FileNotFoundError"),  # a host error: its name only
-])
-def test_a_tool_refused_by_the_loops_rules_tells_the_model_which_rule(tmp_path, path, files, told):
+]
+
+
+@pytest.mark.parametrize(("path", "files", "told"), REFUSAL_CASES)
+def test_a_tool_refused_by_the_loops_rules_tells_the_model_which_rule(
+    tmp_path: Path, path: str, files: list[str], told: str,
+) -> None:
     """2026-12-11: a drafter read only "ValueError" for a file over the cap and one outside the
     declared files, and reported itself blocked on a "reproducible ValueError". A rule's refusal now
     names the rule; any other error still gives only its type, never host diagnostics."""
     from praxis.credit_tools import FILE_CAP_BYTES, draft
     (tmp_path / "big.py").write_text("x" * (FILE_CAP_BYTES + 1))
     (tmp_path / "example.py").write_text("y")
-    replies = [{"stop_reason": "tool_use", "content": [
-                   {"type": "tool_use", "id": "r", "name": "read_file", "input": {"path": path}}]},
-               {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}]
-    seen = []
+    replies: list[dict[str, Any]] = [
+        {"stop_reason": "tool_use", "content": [
+            {"type": "tool_use", "id": "r", "name": "read_file", "input": {"path": path}}]},
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
+    ]
+    seen: list[dict[str, Any]] = []
+
     class Api:
-        def send(self, messages, **kwargs):
+        def send(self, messages: list[dict[str, Any]], **kwargs: object) -> dict[str, Any]:
             if len(replies) == 1:
                 seen.append(messages[-1]["content"][0])
             return replies.pop(0)
+
     draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": files}}, "task",
           checks=lambda: "", deadline=float("inf"))
     assert seen[0]["is_error"] is True and seen[0]["content"] == told

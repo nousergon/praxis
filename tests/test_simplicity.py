@@ -25,7 +25,7 @@ def trees() -> list[tuple[str, ast.AST]]:
     return [(p.name, ast.parse(p.read_text())) for p in SOURCES]
 
 
-def test_every_module_has_one_row_in_the_architecture_map():
+def test_every_module_has_one_row_in_the_architecture_map() -> None:
     rows = set(re.findall(r"^\| `([\w.]+\.py)` \|", (ROOT / "ARCHITECTURE.md").read_text(), re.M))
     assert rows == {p.name for p in SOURCES}
 
@@ -38,15 +38,20 @@ def label(node: ast.AST) -> str:
 
 
 def special_cases(name: str, tree: ast.AST) -> list[tuple[str, object]]:
-    found = []
+    found: list[tuple[str, object]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Compare):
-            operands = [node.left, *node.comparators]
-        elif isinstance(node, ast.Call) and getattr(node.func, "attr", "") in ("startswith", "endswith"):
+            operands: list[ast.expr] = [node.left, *node.comparators]
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr in ("startswith", "endswith")):
             operands = [node.func.value, *node.args]
         else:
             continue
-        values = [e.value for o in operands for e in getattr(o, "elts", [o]) if isinstance(e, ast.Constant)]
+        values = [
+            e.value for o in operands
+            for e in (o.elts if isinstance(o, (ast.Tuple, ast.List, ast.Set)) else [o])
+            if isinstance(e, ast.Constant)
+        ]
         names = [label(o) for o in operands]
         strings = [v for v in values if isinstance(v, str)]
         found += [(name, v) for v in strings if MODEL.search(v)]
@@ -57,7 +62,7 @@ def special_cases(name: str, tree: ast.AST) -> list[tuple[str, object]]:
     return found
 
 
-def test_no_behaviour_keys_on_a_specific_repository_issue_or_model():
+def test_no_behaviour_keys_on_a_specific_repository_issue_or_model() -> None:
     probe = 'if repo == "acme/app" or issue == 1234 or m.startswith("gpt-"): pass'
     assert len(special_cases("x.py", ast.parse(probe))) == 3
     found = {hit for name, tree in trees() for hit in special_cases(name, tree)}
@@ -75,7 +80,7 @@ def lead(node: ast.AST | None) -> str:
 
 
 def reason_codes() -> set[str]:
-    codes = set()
+    codes: set[str] = set()
     for _, tree in trees():
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and any(EXCEPTION.search(label(b)) for b in node.bases):
@@ -91,7 +96,7 @@ def reason_codes() -> set[str]:
     return codes - {""}
 
 
-def test_every_reason_code_is_named_by_a_test():
+def test_every_reason_code_is_named_by_a_test() -> None:
     others = [p for p in (ROOT / "tests").glob("test_*.py") if p.name != Path(__file__).name]
     tests = "".join(p.read_text() for p in others)
     codes = reason_codes()
@@ -100,7 +105,7 @@ def test_every_reason_code_is_named_by_a_test():
     assert untested >= UNTESTED, "now tested or gone: remove from UNTESTED"
 
 
-def test_no_timer_unit_is_shipped():
+def test_no_timer_unit_is_shipped() -> None:
     """The sweep is an always-on per-lane worker; a timer would bring back the 20-minute slot."""
     timers = [p for p in ROOT.rglob("*.timer") if ".git" not in p.parts]
     assert timers == []

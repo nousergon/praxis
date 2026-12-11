@@ -14,12 +14,12 @@ import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypeGuard, assert_never
 
 from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
 from praxis.ledger import SHA, code
-from praxis.models import table
+from praxis.models import Meter, Transport, table
 from praxis.process import (
     GATE_NOT_STARTED,
     GATE_STARTED,
@@ -34,12 +34,33 @@ from praxis.process import (
 )
 from praxis.publication import decide, sent
 from praxis.telemetry import Spool, receipt
-from praxis.verdict import VERDICT_TOOL, VERDICTS, cli_text, one_object, verdict_object
+from praxis.verdict import VERDICT_TOOL, VERDICTS, OutputForm, cli_text, one_object, verdict_object
+
+AdapterStep = Literal["budget", "draft", "review", "check", "land", "probe", "release", "close", "file"]
+ADAPTER_STEPS: tuple[AdapterStep, ...] = (
+    "budget", "draft", "review", "check", "land", "probe", "release", "close", "file",
+)
+
+
+def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def _is_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _is_output_form(value: object) -> TypeGuard[OutputForm]:
+    return value in ("events", "result")
+
+
+def _is_adapter_step(value: str) -> TypeGuard[AdapterStep]:
+    return value in ADAPTER_STEPS
 
 
 def bullets(header: str, lines: object) -> str:
     """`header` then one bullet per line, or "" unless `lines` is a list of nonempty strings."""
-    if not isinstance(lines, list) or not lines or not all(isinstance(x, str) and x for x in lines):
+    if not _is_list(lines) or not lines or not all(isinstance(x, str) and x for x in lines):
         return ""
     return header + "\n".join(f"- {line}" for line in lines) + "\n"
 
@@ -178,18 +199,23 @@ def cli_result(output: str) -> dict[str, Any]:
     """Pure. A CLI session's own account of itself, from its final `result` row: its subtype,
     error flag, turn count and permission denials (the denied tools' names only, never their
     inputs, which may hold paths or file text). Empty when there is no result row."""
-    rows: list[Any] = []
+    rows: list[object] = []
     with suppress(ValueError):
         rows = [json.loads(output)]
-    for line in reversed(output.splitlines()) if not rows else []:
-        with suppress(ValueError):
-            rows.append(json.loads(line))
-    row = next((r for r in rows if isinstance(r, dict) and r.get("type") == "result"), None)
+    if not rows:
+        for line in reversed(output.splitlines()):
+            with suppress(ValueError):
+                rows.append(json.loads(line))
+    row: dict[str, Any] | None = None
+    for candidate in rows:
+        if _is_dict(candidate) and candidate.get("type") == "result":
+            row = candidate
+            break
     if row is None:
         return {}
-    denials = row.get("permission_denials")
-    denials = denials if isinstance(denials, list) else []
-    tools = sorted({str(d.get("tool_name")) for d in denials if isinstance(d, dict)
+    raw_denials = row.get("permission_denials")
+    denials = raw_denials if _is_list(raw_denials) else []
+    tools = sorted({str(d.get("tool_name")) for d in denials if _is_dict(d)
                     and TOOL_NAME.fullmatch(str(d.get("tool_name")))})
     subtype = str(row.get("subtype") or "unknown")
     return {"subtype": subtype if TOOL_NAME.fullmatch(subtype) else "unknown",
@@ -251,21 +277,27 @@ def proposal(answer: str) -> tuple[dict[str, Any] | None, str]:
         offer = one_object(answer or "", "issues")
     except ValueError as exc:
         return None, str(exc)
-    action, issues = offer.get("action"), offer.get("issues")
-    if action not in ("split", "rewrite") or not isinstance(issues, list):
+    action, raw_issues = offer.get("action"), offer.get("issues")
+    if action not in ("split", "rewrite") or not _is_list(raw_issues):
         return None, "the proposal names no split or rewrite"
-    if not (2 <= len(issues) <= PROPOSAL_ISSUES if action == "split" else len(issues) == 1):
-        return None, f"a {action} of {len(issues)} issue(s)"
-    if not all(isinstance(i, dict) and isinstance(i.get("title"), str) and isinstance(i.get("body"), str)
-               and 0 < len(i["title"].strip()) <= TITLE_CHARS and 0 < len(i["body"].strip()) <= BODY_CHARS
-               for i in issues):
-        return None, "a proposed issue has no title or body, or one over its bound"
-    return {"action": action, "issues": [{"title": i["title"].strip(), "body": i["body"]} for i in issues],
-            "reason": failure_tail(str(offer.get("reason") or ""))}, ""
+    if not (2 <= len(raw_issues) <= PROPOSAL_ISSUES if action == "split" else len(raw_issues) == 1):
+        return None, f"a {action} of {len(raw_issues)} issue(s)"
+    parsed: list[dict[str, str]] = []
+    for item in raw_issues:
+        if not _is_dict(item):
+            return None, "a proposed issue has no title or body, or one over its bound"
+        title, body = item.get("title"), item.get("body")
+        if (not isinstance(title, str) or not isinstance(body, str)
+                or not 0 < len(title.strip()) <= TITLE_CHARS or not 0 < len(body.strip()) <= BODY_CHARS):
+            return None, "a proposed issue has no title or body, or one over its bound"
+        parsed.append({"title": title.strip(), "body": body})
+    return {"action": action, "issues": parsed, "reason": failure_tail(str(offer.get("reason") or ""))}, ""
 
 
 def final_answer(output: str, form: str) -> str:
     """A CLI drafter's final answer (`verdict.cli_text`), or "" when its output holds none."""
+    if not _is_output_form(form):
+        return ""
     try:
         return cli_text(output, form)
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -283,9 +315,9 @@ def red_detail(exc: CommandFailed) -> str:
         verdict = json.loads(output[output.index("{"):]) if "{" in output else None
     except ValueError:
         verdict = None
-    if isinstance(verdict, dict) and verdict.get("failed_step"):
+    if _is_dict(verdict) and verdict.get("failed_step"):
         failing = verdict.get("failing")
-        names = ([str(x) for x in failing[:5]] if isinstance(failing, list) else [])
+        names = [str(x) for x in failing[:5]] if _is_list(failing) else []
         parts = [f"{verdict['failed_step']} red"]
         if names:
             parts.append("failing: " + ", ".join(names))
@@ -354,16 +386,19 @@ class GitAdapters:
             argv = [*self.config["router_command"], *args, "--exec-context", self.config["router_context"]]
             registry = {"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}
             return self.command(argv, Path.cwd(), text, environment=registry)
-        common = {"source": "praxis-" + name, "family": spec["family"], "timeout": self.timeout,
-                  "emit": Spool(Path(self.config["trace_spool"])).emit}
+        source, family = "praxis-" + name, str(spec["family"])
+        emit = Spool(Path(self.config["trace_spool"])).emit
         if spec["transport"] == "credit":
-            return CreditClient(router, self.config["credit"], plan=spec["target"], **common)
+            return CreditClient(router, self.config["credit"], plan=spec["target"], source=source,
+                                family=family, timeout=self.timeout, emit=emit)
         level = spec.get("thinking")
         route = json.loads(router(["resolve-target", spec["target"], "--wire", "openai",
                                    *(["--thinking", level] if level else [])]))
-        common["provider"] = spec["provider"]
-        left = ((payload or {}).get("spend_left_usd") or {}).get(name)
-        return ChatClient(route, max_tokens=spec["max_tokens"], left_usd=left, thinking=level, **common)
+        raw_left = (payload or {}).get("spend_left_usd")
+        left = raw_left.get(name) if _is_dict(raw_left) else None
+        return ChatClient(route, provider=spec["provider"], source=source, family=family,
+                          max_tokens=spec["max_tokens"], timeout=self.timeout, emit=emit,
+                          left_usd=left, thinking=level)
 
     def native_call(self, name: str, tree: Path, prompt: str, payload: dict[str, Any],
                     step: str, timeout: float | None = None) -> tuple[str, dict[str, Any]]:
@@ -374,21 +409,28 @@ class GitAdapters:
         with receipt(emit, run_id=payload.get("run_id", payload["claim"]), source="praxis-" + name,
                      family=spec["family"], step=step, granularity="cli-session", model=None) as event:
             output = self.command(argv, tree, "" if spec["prompt"] == "arg" else prompt, timeout=timeout)
-            turns = []
+            turns: list[dict[str, Any]] = []
             for line in output.splitlines():
                 with suppress(ValueError):
                     row = json.loads(line)
-                    if isinstance(row, dict) and row.get("type") in ("turn.completed", "result"):
-                        turns.append(row.get("usage") or {})
+                    if _is_dict(row) and row.get("type") in ("turn.completed", "result"):
+                        raw_usage = row.get("usage")
+                        turns.append(raw_usage if _is_dict(raw_usage) else {})
             event["cli"] = cli_result(output)
             if turns:
-                values = {target: [turn.get(source, turn.get(target)) for turn in turns]
-                          for source, target in CLI_USAGE}
-                event["usage"] = {k: sum(v) if all(type(x) is int and x >= 0 for x in v) else None
-                                  for k, v in values.items()}
+                values: dict[str, list[object]] = {
+                    target: [turn.get(source, turn.get(target)) for turn in turns]
+                    for source, target in CLI_USAGE
+                }
+                event["usage"] = {
+                    k: sum(x for x in v if type(x) is int)
+                    if all(type(x) is int and x >= 0 for x in v) else None
+                    for k, v in values.items()
+                }
                 outputs = values["output_tokens"]
-                event.update(turns=len(turns), max_turn_output_tokens=max(outputs) if all(
-                    type(x) is int for x in outputs) else None)
+                event.update(turns=len(turns), max_turn_output_tokens=(
+                    max(x for x in outputs if type(x) is int)
+                    if all(type(x) is int for x in outputs) else None))
             event["status"] = "success"
             return output, event.get("usage", {})
 
@@ -405,7 +447,7 @@ class GitAdapters:
         """The next drafter's brief on each earlier counted failure (EARLIER): `failed <code>:
         <evidence>`. A public-only model gets the evidence only when it passes the publication
         check, else the codes alone, so a private fact never turns an item away from a public lane."""
-        reasons = [str(f) for f in failures if f] if isinstance(failures, list) else []
+        reasons = [str(f) for f in failures if f] if _is_list(failures) else []
         note = bullets(EARLIER, [f"failed {code(r)}: {r[:FAILURE_CHARS]}" for r in reasons])
         if not note or "private" in self.models[name]["visibility"] or not (why := sent(note, self.config)):
             return note
@@ -457,9 +499,9 @@ class GitAdapters:
         the branch a draft is cut from, the branch it lands on (`{claim}` names a per-claim
         branch) and the gate argv. Landing on the base branch itself is a fast-forward."""
         route = self.config.get("routes", {}).get(payload["repo"])
-        if (not isinstance(route, dict) or not all(isinstance(route.get(k), str) and route[k]
-                                                   for k in ("base", "target"))
-                or not isinstance(route.get("check"), list) or not route["check"]):
+        if (not _is_dict(route) or not all(isinstance(route.get(k), str) and route[k]
+                                           for k in ("base", "target"))
+                or not _is_list(route.get("check")) or not route["check"]):
             raise Refusal("no landing route configured for the repository")
         return route, route["target"].replace("{claim}", payload["claim"])
 
@@ -568,7 +610,7 @@ class GitAdapters:
             return {"drafted": False, "pushed": False, "unclaim": True, "setup": step,
                     "family": spec["family"], "reason": f"setup failed before a model call: {step}: {detail}"}
 
-        def checks() -> list[dict[str, Any]]:
+        def checks() -> str:
             return self.shown(name, self.draft_checks(tree, base, payload, route))
 
         files = payload["specification"]["files"]
@@ -578,7 +620,8 @@ class GitAdapters:
             answer = final_answer(output, spec["output"])
         else:
             from praxis.credit_tools import draft
-            note, said = "", []
+            note = ""
+            said: list[str] = []
             try:
                 why = draft(self.client(name, payload), tree, payload, prompt, checks=checks,
                             deadline=self.deadline, answer=said)
@@ -684,7 +727,7 @@ class GitAdapters:
         request = {"repo": payload["tracker_repo"], "issue": payload["tracker_issue"],
                    "comment": payload["comment"]}
         receipt = json.loads(self.command(list(argv), tree, json.dumps(request)))
-        if not isinstance(receipt, dict) or receipt.get("closed") is not True:
+        if not _is_dict(receipt) or receipt.get("closed") is not True:
             raise ValueError("close receipt is missing or does not say closed")
         return receipt
 
@@ -699,7 +742,7 @@ class GitAdapters:
         request = {"repo": payload["tracker_repo"], "issue": payload["tracker_issue"],
                    "stop": payload["job"], "proposal": payload["proposal"]}
         receipt = json.loads(self.command(list(argv), tree, json.dumps(request)))
-        if not isinstance(receipt, dict) or receipt.get("filed") is not True:
+        if not _is_dict(receipt) or receipt.get("filed") is not True:
             raise ValueError("file receipt is missing or does not say filed")
         return receipt
 
@@ -710,7 +753,7 @@ class GitAdapters:
         # Include untracked files; a gate run may already have committed them on base.
         changed = set(self.git(tree, "diff", "--name-only", base).splitlines())
         changed.update(self.git(tree, "ls-files", "--others", "--exclude-standard").splitlines())
-        outside = changed - set(files) if files else set()
+        outside: set[str] = changed - set(files) if files else set()
         blocked = sorted(path for path in changed if unpushable and path.startswith(unpushable))
         return (f"draft made no changes: {no_change(answer)}" if not changed else
                 f"draft changed a path the runner cannot push: {blocked[0]}" if blocked else
@@ -784,21 +827,30 @@ class GitAdapters:
             payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str | None]:
         """One reviewer call by the row's transport: (verdict, usage, served model)."""
         spec, run_id = self.models[name], payload.get("run_id", payload["claim"])
-        if spec["transport"] == "cli":
-            output, usage = self.native_call(name, tree, prompt, payload, "review")
-            return verdict_object(cli_text(output, spec["output"])), usage, None
-        if spec["transport"] == "chat":
-            result = self.client(name, payload).send([{"role": "user", "content": prompt}],
-                                                     run_id=run_id, step="review")
-            text = "".join(b["text"] for b in result["content"] if b["type"] == "text")
-            return verdict_object(text), result["usage"], result["model"]
-        result = self.client(name).send([{"role": "user", "content": prompt}], run_id=run_id,
-            step="review", tools=[VERDICT_TOOL], tool_choice={"type": "tool", "name": VERDICT_TOOL["name"]})
-        calls = [b.get("input") for b in result["content"]
-                 if b.get("type") == "tool_use" and b.get("name") == VERDICT_TOOL["name"]]
-        if len(calls) != 1 or not isinstance(calls[0], dict):
-            raise ValueError("review returned no single verdict call")
-        return calls[0], result["usage"], result["model"]
+        transport: Transport = spec["transport"]
+        match transport:
+            case "cli":
+                output, usage = self.native_call(name, tree, prompt, payload, "review")
+                return verdict_object(cli_text(output, spec["output"])), usage, None
+            case "chat":
+                result = self.client(name, payload).send([{"role": "user", "content": prompt}],
+                                                         run_id=run_id, step="review")
+                text = "".join(b["text"] for b in result["content"] if b["type"] == "text")
+                return verdict_object(text), result["usage"], result["model"]
+            case "credit":
+                api = self.client(name)
+                if isinstance(api, ChatClient):
+                    raise TypeError("credit transport requires a credit client")
+                result = api.send([{"role": "user", "content": prompt}], run_id=run_id,
+                    step="review", tools=[VERDICT_TOOL],
+                    tool_choice={"type": "tool", "name": VERDICT_TOOL["name"]})
+                calls = [b.get("input") for b in result["content"]
+                         if b.get("type") == "tool_use" and b.get("name") == VERDICT_TOOL["name"]]
+                if len(calls) != 1 or not _is_dict(calls[0]):
+                    raise ValueError("review returned no single verdict call")
+                return calls[0], result["usage"], result["model"]
+            case _:
+                assert_never(transport)
 
     def refusal(self, payload: dict[str, Any], tree: Path) -> str | None:
         """The authority check's refusal on this exact head with its reason, or None. A refusal (a
@@ -862,7 +914,7 @@ class GitAdapters:
         name = payload["model"]
         spec = self.models[name]
         if spec["transport"] == "cli":
-            if shutil.which(spec["review_argv"][0]) is None:
+            if shutil.which(str(spec["review_argv"][0])) is None:
                 raise Refusal("agent command not installed")
         else:
             self.client(name)
@@ -886,23 +938,42 @@ class GitAdapters:
         One model's outage or missing route stops only that model, and is recorded as a refusal.
         """
         result = json.loads(self.command(self.config["budget_command"], Path.cwd()))
-        if not isinstance(result, dict):
+        if not _is_dict(result):
             raise TypeError("invalid budget result")
         for name in names:
             spec = self.models.get(name)
-            if spec is None or spec["meter"] == "pace":
+            if spec is None:
                 continue
-            try:
-                client = self.client(name)
-                if spec["meter"] == "credit":
-                    result.setdefault("credit", {})[name] = {"allowed": client.admitted()}
-                elif isinstance(meter := result.get("models", {}).get(spec["meter_key"]), dict) and meter:
-                    # Admission needs room for the smallest call, a review holds its largest; each
-                    # real call is then admitted at its own request's bound against the hold (chat.send).
-                    meter.update(next_call_usd=client.bound_usd(0),
-                                 max_call_usd=client.bound_usd(MAX_BODY_BYTES))
-            except Exception as exc:  # noqa: BLE001 - recorded as a refusal, never headroom.
-                result.setdefault("unavailable", {})[name] = type(exc).__name__
+            meter_kind: Meter = spec["meter"]
+            match meter_kind:
+                case "pace":
+                    continue
+                case "credit":
+                    try:
+                        client = self.client(name)
+                        if isinstance(client, ChatClient):
+                            result.setdefault("unavailable", {})[name] = "TypeError"
+                        else:
+                            result.setdefault("credit", {})[name] = {"allowed": client.admitted()}
+                    except Exception as exc:  # noqa: BLE001 - recorded as a refusal, never headroom.
+                        result.setdefault("unavailable", {})[name] = type(exc).__name__
+                case "spend":
+                    try:
+                        client = self.client(name)
+                        if isinstance(client, CreditClient):
+                            result.setdefault("unavailable", {})[name] = "TypeError"
+                            continue
+                        raw_models = result.get("models")
+                        meter = raw_models.get(spec["meter_key"]) if _is_dict(raw_models) else None
+                        if _is_dict(meter) and meter:
+                            # Admission needs room for the smallest call, a review holds its largest;
+                            # each real call is admitted at its own bound against the hold (chat.send).
+                            meter.update(next_call_usd=client.bound_usd(0),
+                                         max_call_usd=client.bound_usd(MAX_BODY_BYTES))
+                    except Exception as exc:  # noqa: BLE001 - recorded as a refusal, never headroom.
+                        result.setdefault("unavailable", {})[name] = type(exc).__name__
+                case _:
+                    assert_never(meter_kind)
         return result
 
     def release(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -923,11 +994,29 @@ class GitAdapters:
         return {"released": True, "claim": payload["claim"]}
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if step == "budget":
-            return self.budget(payload.get("models") or [payload["lane"]])
-        if step not in ("draft", "review", "check", "land", "probe", "release", "close", "file"):
+        if not _is_adapter_step(step):
             raise ValueError("unknown step")
-        return getattr(self, step)(payload)
+        match step:
+            case "budget":
+                return self.budget(payload.get("models") or [payload["lane"]])
+            case "draft":
+                return self.draft(payload)
+            case "review":
+                return self.review(payload)
+            case "check":
+                return self.check(payload)
+            case "land":
+                return self.land(payload)
+            case "probe":
+                return self.probe(payload)
+            case "release":
+                return self.release(payload)
+            case "close":
+                return self.close(payload)
+            case "file":
+                return self.file(payload)
+            case _:
+                assert_never(step)
 
 
 def main() -> int:

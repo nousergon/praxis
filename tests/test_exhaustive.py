@@ -1,9 +1,11 @@
 """Closed-set exhaustiveness: unknown members raise AssertionError and fail static type checks."""
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
 
+from praxis.adapters import GitAdapters
 from praxis.ledger import Claim, Ledger, previous_stages, requeue_bucket
 from praxis.run import Runner
 from praxis.verdict import cli_text
@@ -87,3 +89,40 @@ def test_runner_settle_rejects_unknown_settled_kind() -> None:
     bad_kind: Any = "duplicate"
     with pytest.raises(KeyError):
         runner.settle(bad_kind, _claim(), {}, {}, [], False)
+
+
+def _adapter(tmp_path: Path, **extra: object) -> GitAdapters:
+    valid_models: dict[str, dict[str, Any]] = {
+        "m": {
+            "family": "a", "transport": "cli", "meter": "pace",
+            "draft": ["low"], "visibility": ["public"],
+            "draft_argv": ["true"], "review_argv": ["true"],
+        },
+    }
+    return GitAdapters({"worktrees": str(tmp_path), "timeout_seconds": 5, "models": valid_models, **extra})
+
+
+def test_git_adapters_ask_rejects_unknown_transport(tmp_path: Path) -> None:
+    adapters = _adapter(tmp_path)
+    adapters.models["m"]["transport"] = "grpc"
+    with pytest.raises(AssertionError):
+        adapters.ask("m", tmp_path, "prompt", {"claim": "c1"})
+
+
+def test_git_adapters_budget_rejects_unknown_meter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    adapters = _adapter(tmp_path, budget_command=["true"])
+    adapters.models["m"]["meter"] = "unknown_meter"
+
+    def _empty_budget(*_args: object, **_kwargs: object) -> str:
+        return "{}"
+
+    monkeypatch.setattr(adapters, "command", _empty_budget)
+    with pytest.raises(AssertionError):
+        adapters.budget(["m"])
+
+
+def test_git_adapters_invoke_rejects_unknown_step(tmp_path: Path) -> None:
+    adapters = _adapter(tmp_path)
+    with pytest.raises(ValueError, match="unknown step"):
+        adapters.invoke("archive", {})
+

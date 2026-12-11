@@ -4,24 +4,31 @@ Request shaping, the credit health gate, refusal naming, receipt checks and cost
 (krepis credit_messages, with its own offline replay suite); here the router is a recorded fake.
 """
 import json
+from typing import Any
 
 import pytest
 
 from praxis.credit import CreditClient
 from praxis.process import CommandFailed, Refusal
 
-ANSWER = {"id": "msg-test", "model": "claude-sonnet-4-6", "stop_reason": "end_turn",
-          "content": [{"type": "text", "text": "OK"}], "cost_usd": 0.000075,
-          "usage": {"input_tokens": 10, "output_tokens": 3, "cache_read_input_tokens": 0,
-                    "cache_creation_input_tokens": 0}}
+ANSWER: dict[str, Any] = {
+    "id": "msg-test", "model": "claude-sonnet-4-6", "stop_reason": "end_turn",
+    "content": [{"type": "text", "text": "OK"}], "cost_usd": 0.000075,
+    "usage": {"input_tokens": 10, "output_tokens": 3, "cache_read_input_tokens": 0,
+              "cache_creation_input_tokens": 0},
+}
 
 
-def client(*answers, **bounds):
+def client(
+    *answers: dict[str, Any] | tuple[int, str], **bounds: int
+) -> tuple[CreditClient, list[tuple[list[str], dict[str, Any] | None]], list[dict[str, Any]]]:
     """A credit client whose router replays `answers`: a dict is printed (exit 0), a
     `(code, stdout)` pair is a router exit."""
-    calls, events, replies = [], [], list(answers)
+    calls: list[tuple[list[str], dict[str, Any] | None]] = []
+    events: list[dict[str, Any]] = []
+    replies: list[dict[str, Any] | tuple[int, str]] = list(answers)
 
-    def router(args, text=""):
+    def router(args: list[str], text: str = "") -> str:
         calls.append((args, json.loads(text) if text else None))
         reply = replies.pop(0)
         if isinstance(reply, tuple):
@@ -34,11 +41,12 @@ def client(*answers, **bounds):
     return api, calls, events
 
 
-def test_a_call_hands_the_router_the_plan_bounds_and_attribution_and_records_the_answer():
+def test_a_call_hands_the_router_the_plan_bounds_and_attribution_and_records_the_answer() -> None:
     api, calls, events = client(ANSWER)
-    tools = [{"name": "read_file", "description": "d", "input_schema": {}}]
+    tools: list[dict[str, Any]] = [{"name": "read_file", "description": "d", "input_schema": {}}]
     assert api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft", tools=tools) == ANSWER
     args, request = calls[0]
+    assert request is not None
     assert args == ["messages", "claude-api", "--reserve-microusd", "2000", "--timeout", "10"]
     assert request["max_tokens"] == 1000 and request["tools"] == tools
     assert request["user_id"] == "praxis-claude-api:run:draft"
@@ -49,7 +57,7 @@ def test_a_call_hands_the_router_the_plan_bounds_and_attribution_and_records_the
         "model": "claude-sonnet-4-6", "cost_usd": 0.000075, "duration_ms": 0}
 
 
-def test_a_router_refusal_is_a_named_refusal_the_needs_fix_reason_can_carry():
+def test_a_router_refusal_is_a_named_refusal_the_needs_fix_reason_can_carry() -> None:
     api, _, events = client((3, json.dumps({"refused": "credit is closed or at its reserve; nothing sent"})))
     with pytest.raises(Refusal, match=r"^credit is closed or at its reserve; nothing sent$"):
         api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
@@ -57,13 +65,13 @@ def test_a_router_refusal_is_a_named_refusal_the_needs_fix_reason_can_carry():
 
 
 @pytest.mark.parametrize("code,stdout", [(2, ""), (1, "Traceback"), (3, "not json"), (3, "{}")])
-def test_any_other_router_failure_is_not_a_refusal(code, stdout):
+def test_any_other_router_failure_is_not_a_refusal(code: int, stdout: str) -> None:
     api, _, _ = client((code, stdout))
     with pytest.raises((CommandFailed, ValueError)):
         api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
 
 
-def test_admission_is_the_routers_own_check_and_sends_nothing():
+def test_admission_is_the_routers_own_check_and_sends_nothing() -> None:
     api, calls, _ = client({"open": True}, (3, json.dumps({"refused": "credit is closed"})))
     assert api.admitted() is True
     assert api.admitted() is False
@@ -73,7 +81,7 @@ def test_admission_is_the_routers_own_check_and_sends_nothing():
 
 @pytest.mark.parametrize("config", [{"reserve_microusd": 0, "max_tokens": 1000},
                                     {"reserve_microusd": 2000, "max_tokens": "1000"}])
-def test_invalid_bounds_refuse_at_construction(config):
+def test_invalid_bounds_refuse_at_construction(config: dict[str, int | str]) -> None:
     with pytest.raises(ValueError):
         CreditClient(lambda args, text="": "", config, plan="p", source="s", family="f",
                      timeout=1, emit=lambda event: None)
@@ -81,7 +89,7 @@ def test_invalid_bounds_refuse_at_construction(config):
 
 @pytest.mark.parametrize("refused", ["credit is closed or at its reserve; nothing sent",
                                      "HTTP 502: credit proxy refused admission; no upstream request sent"])
-def test_a_refusal_before_anything_was_sent_is_credit_closed(refused):
+def test_a_refusal_before_anything_was_sent_is_credit_closed(refused: str) -> None:
     from praxis.credit import CreditClosed
     api, _, _ = client((3, json.dumps({"refused": refused})))
     with pytest.raises(CreditClosed, match=refused):
@@ -93,17 +101,20 @@ def test_a_refusal_before_anything_was_sent_is_credit_closed(refused):
     assert not isinstance(raised.value, CreditClosed)
 
 
-def test_read_rejects_non_object_json_with_type_error(monkeypatch):
+def test_read_rejects_non_object_json_with_type_error(monkeypatch: pytest.MonkeyPatch) -> None:
     import io
     import urllib.request
 
     from praxis.credit import read
 
     class Opener:
-        def open(self, request, timeout):
+        def open(self, request: urllib.request.Request | str, timeout: int) -> io.BytesIO:
             return io.BytesIO(b"[]")
 
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: Opener())
+    def build_opener(*handlers: object) -> Opener:
+        return Opener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
     with pytest.raises(TypeError, match="invalid response"):
         read("http://127.0.0.1:1/test", timeout=1)
 

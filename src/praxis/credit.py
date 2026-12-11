@@ -6,15 +6,19 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from email.message import Message
-from typing import Any, BinaryIO
+from typing import IO, Any, TypeGuard
 from urllib.parse import urlsplit
 
 from praxis.process import CommandFailed, Refusal
 from praxis.telemetry import receipt
 
 
+def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: urllib.request.Request, fp: BinaryIO, code: int, msg: str,
+    def redirect_request(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str,
                          headers: Message, newurl: str) -> None:
         raise urllib.error.HTTPError(req.full_url, code, "credit redirects refused", headers, fp)
 
@@ -22,15 +26,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def loopback(route: dict[str, Any], expected: dict[str, str]) -> str:
     """A router-resolved route's base address: only a direct loopback egress route that matches
     `expected` and names its deployment and upstream host, never an arbitrary API URL."""
-    address = urlsplit(route.get("api_base_url", ""))
-    if (any(route.get(k) != v for k, v in {"kind": "api", "route": "egress_proxy", **expected}.items())
+    raw_url = route.get("api_base_url", "")
+    address = urlsplit(raw_url) if isinstance(raw_url, str) else None
+    if (address is None
+            or any(route.get(k) != v for k, v in {"kind": "api", "route": "egress_proxy", **expected}.items())
             or address.scheme != "http" or address.hostname not in ("localhost", "127.0.0.1", "::1")
             or not address.port or address.username or address.password or address.query
             or address.fragment or address.path not in ("", "/")
             or any(not isinstance(route.get(k), str) or not route[k] or any(c.isspace() for c in route[k])
                    for k in ("deployment_id", "upstream_host"))):
         raise ValueError("router did not resolve a direct loopback egress route")
-    return route["api_base_url"].rstrip("/")
+    return str(raw_url).rstrip("/")
 
 
 def read(request: urllib.request.Request | str, timeout: int) -> dict[str, Any]:
@@ -42,7 +48,7 @@ def read(request: urllib.request.Request | str, timeout: int) -> dict[str, Any]:
     if len(data) > 1024 * 1024:
         raise ValueError("response too large")
     result = json.loads(data)
-    if not isinstance(result, dict):
+    if not _is_dict(result):
         raise TypeError("invalid response")
     return result
 
