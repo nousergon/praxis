@@ -82,9 +82,9 @@ def reason_codes() -> set[str]:
                 codes.add(node.name)
             elif isinstance(node, ast.Call) and label(node.func) == "Refusal" and node.args:
                 codes.add(lead(node.args[0]))
-            elif isinstance(node, ast.keyword) and node.arg == "reason":
-                codes.add(lead(node.value))
-            elif isinstance(node, ast.Assign) and any(label(t) == "reason" for t in node.targets):
+            elif (isinstance(node, ast.keyword) and node.arg == "reason") or (
+                isinstance(node, ast.Assign) and any(label(t) == "reason" for t in node.targets)
+            ):
                 codes.add(lead(node.value))
             elif isinstance(node, ast.Dict):
                 codes |= {lead(v) for k, v in zip(node.keys, node.values, strict=True) if lead(k) == "reason"}
@@ -97,7 +97,7 @@ def test_every_reason_code_is_named_by_a_test():
     codes = reason_codes()
     untested = {c for c in codes if c not in tests}
     assert untested <= UNTESTED, "add a regression test named for each new reason"
-    assert UNTESTED <= untested, "now tested or gone: remove from UNTESTED"
+    assert untested >= UNTESTED, "now tested or gone: remove from UNTESTED"
 
 
 def test_no_timer_unit_is_shipped():

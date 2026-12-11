@@ -43,7 +43,7 @@ def read(request: urllib.request.Request | str, timeout: int) -> dict[str, Any]:
         raise ValueError("response too large")
     result = json.loads(data)
     if not isinstance(result, dict):
-        raise ValueError("invalid response")
+        raise TypeError("invalid response")
     return result
 
 

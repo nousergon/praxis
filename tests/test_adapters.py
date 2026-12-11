@@ -67,7 +67,7 @@ def test_draft_checks_and_fast_forward_stage(repository):
 
 
 def test_a_land_command_route_hands_the_exact_head_to_the_operator_and_returns_its_receipt(repository):
-    adapter, repo, remote = repository
+    adapter, _, remote = repository
     landing = ("import json,sys; p=json.load(sys.stdin); print(json.dumps(dict(head=p['head'], landed=True, "
                "target=p['target'], commit=p['head'], branch=p['branch'], issue=p['issue'])))")
     adapter.config["routes"]["example/project"].update(
@@ -142,7 +142,7 @@ def test_draft_outside_issue_files_is_refused_before_push(repository):
 
 
 def test_a_draft_with_no_declared_files_is_bounded_by_the_route_gate_only(repository):
-    adapter, repo, remote = repository
+    adapter, repo, _ = repository
     adapter.models["codex"]["draft_argv"] = [
         sys.executable, "-c", "from pathlib import Path; Path('outside.txt').write_text('fine')"]
     p = payload()
@@ -181,7 +181,7 @@ def test_host_git_uses_registered_metadata_and_keeps_hooks(repository, monkeypat
 
 
 def test_review_uses_exact_diff_and_records_usage(repository, monkeypatch):
-    adapter, repo, _ = repository
+    adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
     from test_credit import ANSWER, client
@@ -901,7 +901,7 @@ def test_a_draft_that_changes_a_path_the_runner_cannot_push_is_refused_before_pu
     """2026-12-09: three subscription-CLI drafts edited workflow files and the remote rejected each push,
     after the draft was paid for, as a chain error. The operator's unpushable paths are told before
     the task, and a change under one is a needs_fix naming the path, before any push."""
-    adapter, repo, remote = repository
+    adapter, _, remote = repository
     adapter.config["unpushable"] = [".github/workflows/"]
     adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
         "import sys; from pathlib import Path; Path('.github/workflows').mkdir(parents=True); "
@@ -1029,7 +1029,7 @@ def test_found_done_evidence_is_read_from_the_base_with_the_commit_that_made_it(
 
 
 def test_found_done_cites_a_test_and_a_pull_request(repository):
-    adapter, repo, remote = repository
+    adapter, repo, _ = repository
     (repo / "test_x.py").write_text("import os\n\n\ndef test_it():\n    assert True\n")
     git(repo, "add", ".")
     git(repo, "commit", "-m", "test")
@@ -1119,7 +1119,7 @@ def agent_job(adapter, answer):
 
 def test_an_agent_job_is_briefed_with_its_stop_and_proposes_a_split_without_pushing(repository):
     adapter, repo, remote = repository
-    p, result = agent_job(adapter, "I split it.\n" + json.dumps(SPLIT))
+    _, result = agent_job(adapter, "I split it.\n" + json.dumps(SPLIT))
     assert result["proposal"] == SPLIT and result["pushed"] is False
     assert result["base"] == git(repo, "rev-parse", "origin/stage")
     assert not git(remote, "branch", "--list", "praxis/*")
@@ -1285,3 +1285,11 @@ def test_a_failure_note_carrying_a_private_fact_is_withheld_from_a_public_only_m
     assert SHA.fullmatch(adapter.invoke("draft", p)["head"])
     assert BOX not in told[0]
     assert "- failed draft_failed (evidence withheld from a public-only model" in told[0]
+
+
+def test_non_object_budget_result_raises_type_error(repository):
+    adapter, _, _ = repository
+    adapter.config["budget_command"] = [sys.executable, "-c", "print('[]')"]
+    with pytest.raises(TypeError, match="invalid budget result"):
+        adapter.budget(["codex"])
+

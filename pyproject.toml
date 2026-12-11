@@ -26,7 +26,10 @@ line-length = 110
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "ANN"]
+select = ["E", "F", "I", "B", "UP", "ANN", "BLE", "RET", "TRY", "PGH", "SIM", "RUF"]
+# TRY003 flags inline message strings on raise; Praxis passes literal reason strings directly to
+# Refusal and ValueError (and tests/test_simplicity.py parses those literals by AST).
+ignore = ["TRY003"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["ANN"]

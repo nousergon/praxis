@@ -85,6 +85,7 @@ def decide(specification: dict[str, Any], config: dict[str, Any]) -> tuple[str, 
             return "private", f"private: target repository {target} is not listed public"
         if found := text_findings(specification, config.get("publication_patterns", {})):
             return "private", "private: publication check found " + ", ".join(found)
-        return "public", f"public: target repository {target} is public and the issue text passed"
     except (re.error, ValueError, TypeError) as exc:
         return "private", f"private: publication check could not run: {type(exc).__name__}"
+    else:
+        return "public", f"public: target repository {target} is public and the issue text passed"

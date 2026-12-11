@@ -49,7 +49,7 @@ def argv(value: object) -> bool:
 def check(name: str, spec: object) -> dict[str, Any]:
     """One validated model row. Anything missing or unknown refuses the whole table."""
     if not isinstance(spec, dict):
-        raise ValueError(f"model {name}: not an object")
+        raise TypeError(f"model {name}: not an object")
     transport, meter = spec.get("transport"), spec.get("meter")
     problems = [
         not isinstance(spec.get("family"), str) or not spec["family"],
@@ -107,7 +107,7 @@ def probe(runner: Runner, name: str, send: bool) -> dict[str, Any]:
     try:
         report = runner.invoke("probe", {"model": name, "lane": name, "run_id": run_id, "claim": run_id,
                                          "send": send and refusal is None})
-    except (RuntimeError, ValueError, OSError) as exc:
+    except (RuntimeError, ValueError, TypeError, OSError) as exc:
         report = {"model": name, "route": "refused: " + (str(exc) if isinstance(exc, CommandFailed)
                                                           else type(exc).__name__)}
     ok = refusal is None and report.get("route") == "resolved" and report.get("sent") is send

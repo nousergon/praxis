@@ -38,6 +38,8 @@ def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change):
         table({**MODELS, "codex": {**MODELS["codex"], **change}})
     with pytest.raises(ValueError, match="no model table"):
         table({})
+    with pytest.raises(TypeError, match="not an object"):
+        table({"codex": "not-a-dict"})
 
 
 @pytest.mark.parametrize("window", ["2026-12-17T16:00:00", "next week", 1765987200])
@@ -83,7 +85,7 @@ def test_drafter_is_not_configured_for_this_complexity(repository):  # noqa: F81
     p = payload()
     p["specification"]["complexity"] = "high"
     p["lane"] = "claude-api"
-    with pytest.raises(Refusal, match="^drafter is not configured for this complexity$"):
+    with pytest.raises(Refusal, match=r"^drafter is not configured for this complexity$"):
         adapter.invoke("draft", p)
 
 
@@ -183,7 +185,7 @@ def test_a_chat_model_drafts_through_the_shared_tool_loop(tmp_path, monkeypatch)
 def test_probe_refuses_an_agent_command_not_installed(repository):  # noqa: F811
     adapter, _, _ = repository
     adapter.models["codex"]["review_argv"] = ["no-such-agent-command"]
-    with pytest.raises(Refusal, match="^agent command not installed$"):
+    with pytest.raises(Refusal, match=r"^agent command not installed$"):
         adapter.invoke("probe", {"model": "codex", "run_id": "probe-1", "claim": "probe-1"})
 
 
@@ -197,7 +199,7 @@ def test_probe_makes_one_verdict_round_trip_only_when_asked(repository):  # noqa
     assert adapter.invoke("probe", {**base, "send": True})["sent"] is True
     wrong = good.replace("0" * 40, "1" * 40)
     adapter.models["codex"]["review_argv"] = agent({"type": "result", "result": wrong})
-    with pytest.raises(Refusal, match="^probe answer was not the requested verdict$"):
+    with pytest.raises(Refusal, match=r"^probe answer was not the requested verdict$"):
         adapter.invoke("probe", {**base, "send": True})
 
 

@@ -16,10 +16,9 @@ DSN = os.environ.get("PRAXIS_TEST_DSN")
 @pytest.fixture
 def ledger():
     assert DSN, "Set PRAXIS_TEST_DSN to a disposable database; SQL tests must not skip"
-    with psycopg2.connect(DSN) as conn:
-        with conn.cursor() as cur:
-            cur.execute("DROP SCHEMA IF EXISTS praxis CASCADE")
-            cur.execute("DROP SCHEMA IF EXISTS nousergon CASCADE")
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("DROP SCHEMA IF EXISTS praxis CASCADE")
+        cur.execute("DROP SCHEMA IF EXISTS nousergon CASCADE")
     store = Ledger(DSN)
     store.install()
     return store
@@ -61,9 +60,8 @@ def test_expired_claim_ends_needs_fix_and_cannot_land(ledger):
     ledger.admit(issue())
     claim = ledger.claim(60)
     assert ledger._execute("SELECT run_id FROM praxis.runs")[0]["run_id"] == claim.token
-    with psycopg2.connect(DSN) as conn:
-        with conn.cursor() as cur:
-            cur.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
     assert ledger.recover() == 1
     with pytest.raises(LostLease):
         ledger.advance(claim, "drafted", head="a" * 40)
@@ -91,22 +89,20 @@ def test_order_fit_and_preview_do_not_claim(ledger):
 
 
 def test_reuse_schema_preserves_legacy_rows(ledger):
-    with psycopg2.connect(DSN) as conn:
-        with conn.cursor() as cur:
-            cur.execute("""INSERT INTO praxis.issue_ledger
-                (repo,issue,stage,lane,owner,reason,since,updated_at)
-                VALUES ('example/legacy',99,'building','old','sweep','held',now(),now())""")
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("""INSERT INTO praxis.issue_ledger
+            (repo,issue,stage,lane,owner,reason,since,updated_at)
+            VALUES ('example/legacy',99,'building','old','sweep','held',now(),now())""")
     ledger.install()
     assert ledger.claim(60) is None
     assert ledger.get("example/legacy", 99)["stage"] == "building"
 
 
 def test_explicit_adoption_only_takes_free_legacy_ready_row(ledger):
-    with psycopg2.connect(DSN) as conn:
-        with conn.cursor() as cur:
-            cur.execute("""INSERT INTO praxis.issue_ledger
-                (repo,issue,stage,lane,owner,reason,since,updated_at)
-                VALUES ('tracker',77,'ready','','sweep','prepared',now(),now())""")
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("""INSERT INTO praxis.issue_ledger
+            (repo,issue,stage,lane,owner,reason,since,updated_at)
+            VALUES ('tracker',77,'ready','','sweep','prepared',now(),now())""")
     row = Issue("tracker", 77, ["src/example.py"], ["pytest"], ["Works"], "private", "mid",
                 target_repo="example/code")
     assert ledger.admit(row) == ""
@@ -336,12 +332,11 @@ def test_a_pull_request_waiting_on_merge_is_never_requeued_or_readmitted(ledger)
 
 
 def legacy(number, stage, *, holder="", lease="NULL", engine=""):
-    with psycopg2.connect(DSN) as conn:
-        with conn.cursor() as cur:
-            cur.execute(f"""INSERT INTO praxis.issue_ledger
-                (repo,issue,stage,lane,owner,reason,since,updated_at,holder,lease_until,engine,head_sha)
-                VALUES ('tracker',%s,%s,'old','sweep','frozen',now(),now(),%s,{lease},%s,'abc')""",
-                (number, stage, holder, engine))
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute(f"""INSERT INTO praxis.issue_ledger
+            (repo,issue,stage,lane,owner,reason,since,updated_at,holder,lease_until,engine,head_sha)
+            VALUES ('tracker',%s,%s,'old','sweep','frozen',now(),now(),%s,{lease},%s,'abc')""",
+            (number, stage, holder, engine))
 
 
 def tracked(number):

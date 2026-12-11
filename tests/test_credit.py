@@ -51,7 +51,7 @@ def test_a_call_hands_the_router_the_plan_bounds_and_attribution_and_records_the
 
 def test_a_router_refusal_is_a_named_refusal_the_needs_fix_reason_can_carry():
     api, _, events = client((3, json.dumps({"refused": "credit is closed or at its reserve; nothing sent"})))
-    with pytest.raises(Refusal, match="^credit is closed or at its reserve; nothing sent$"):
+    with pytest.raises(Refusal, match=r"^credit is closed or at its reserve; nothing sent$"):
         api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
     assert events[-1]["status"] == "failed" and events[-1]["error_type"] == "CreditClosed"
 
@@ -91,3 +91,19 @@ def test_a_refusal_before_anything_was_sent_is_credit_closed(refused):
     with pytest.raises(Refusal) as raised:
         api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
     assert not isinstance(raised.value, CreditClosed)
+
+
+def test_read_rejects_non_object_json_with_type_error(monkeypatch):
+    import io
+    import urllib.request
+
+    from praxis.credit import read
+
+    class Opener:
+        def open(self, request, timeout):
+            return io.BytesIO(b"[]")
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: Opener())
+    with pytest.raises(TypeError, match="invalid response"):
+        read("http://127.0.0.1:1/test", timeout=1)
+

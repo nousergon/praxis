@@ -1,6 +1,7 @@
 """The runner is exercised through real Postgres; only external adapters are substituted."""
 import dataclasses
 from datetime import UTC, datetime
+from typing import ClassVar
 
 import pytest
 from test_runner_ledger import issue, later, ledger  # noqa: F401
@@ -466,7 +467,7 @@ def test_release_removes_every_claims_worktree_whatever_the_outcome(ledger, endi
     ledger.admit(issue())
 
     class Releasing(Adapters):
-        commands = {"release": ["release"]}
+        commands: ClassVar[dict[str, list[str]]] = {"release": ["release"]}
 
         def invoke(self, step, payload):
             if step == "release":
@@ -526,7 +527,7 @@ FOUND = {"evidence": "src/example.py:3 already returns it; abc1234 made it",
 
 class FoundAdapters(Adapters):
     """The draft step reports an evidenced already-done claim; a close command is configured."""
-    commands = {"close": ["close-tool"]}
+    commands: ClassVar[dict[str, list[str]]] = {"close": ["close-tool"]}
 
     def __init__(self, verdict="pass", closed=True):
         super().__init__(verdict=verdict, reviewed_head=BASE)
@@ -611,7 +612,7 @@ SPLIT = {"action": "split", "reason": "two halves", "issues": [{"title": "One", 
 
 class JobAdapters(FoundAdapters):
     """An agent job's draft step proposes a split, or with `draft` returns that result instead."""
-    commands = {"close": ["close-tool"], "file": ["file-tool"]}
+    commands: ClassVar[dict[str, list[str]]] = {"close": ["close-tool"], "file": ["file-tool"]}
 
     def __init__(self, verdict="pass", filed=True, draft=None):
         super().__init__(verdict=verdict)
@@ -696,3 +697,15 @@ def test_a_file_receipt_that_does_not_say_filed_leaves_filing_uncertain(ledger):
     assert row["chain_error"] is True
     assert row["reason"] == ("agent job failed: file: ValueError; filing uncertain; "
                              "reconcile the tracker before retry")
+
+
+def test_command_adapter_non_object_json_raises_type_error():
+    import sys
+
+    from praxis.run import CommandAdapters
+
+    cmd = [sys.executable, "-c", "print('[]')"]
+    adapters = CommandAdapters({step: cmd for step in ("budget", "draft", "review", "check", "land")}, 10)
+    with pytest.raises(TypeError, match="adapter must return a JSON object"):
+        adapters.invoke("budget", {})
+

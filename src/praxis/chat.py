@@ -90,7 +90,7 @@ def answer(choice: dict[str, Any]) -> dict[str, Any]:
         if wire := {k: v for k, v in call.items() if k not in CALL_FIELDS}:
             block["wire"] = wire
         content.append(block)
-    if stop is None or not content and stop != "max_tokens":
+    if stop is None or (not content and stop != "max_tokens"):
         raise ValueError("incomplete chat response")
     return {"stop_reason": stop, "content": content}
 

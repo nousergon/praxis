@@ -83,7 +83,7 @@ class CommandAdapters:
             output.seek(0)
             result = json.load(output)
         if not isinstance(result, dict):
-            raise ValueError("adapter must return a JSON object")
+            raise TypeError("adapter must return a JSON object")
         return result
 
 
@@ -327,7 +327,7 @@ class Runner:
                 review = self.call(claim, "review", {**payload, "reviewer": reviewer}, reviewer)
             except LostLease:
                 raise
-            except (RuntimeError, ValueError, OSError) as exc:
+            except (RuntimeError, ValueError, TypeError, OSError) as exc:
                 failures.append(f"{reviewer}: " + (str(exc) if isinstance(exc, CommandFailed)
                                                    else type(exc).__name__))
             else:
@@ -517,7 +517,7 @@ class Runner:
             # Never write through a superseded token or claim that an uncertain merge failed.
             self.ledger.recover()
             outcome, reason = "lease_lost", "claim lost; inspect external effects"
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - claim boundary; records chain_error and releases lease.
             reason = (f"{self.step}: {exc}" if isinstance(exc, (CommandFailed, ReviewUnavailable))
                       else f"{self.step}: {type(exc).__name__}")
             reason += UNCERTAIN.get(self.step, "")
@@ -537,11 +537,9 @@ class Runner:
         changes the outcome; the host's pruner removes what it leaves."""
         if "release" not in getattr(self.adapters, "commands", {}):
             return
-        try:
+        with suppress(Exception):
             self.invoke("release", {"repo": claim.specification.get("target_repo") or claim.repo,
                                     "claim": claim.token, "run_id": claim.token})
-        except Exception:  # noqa: BLE001 - cleanup only; the invoke log line records the failure.
-            pass
 
 
 def roles(config: dict[str, Any], models: dict[str, dict[str, Any]], args: argparse.Namespace,

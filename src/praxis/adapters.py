@@ -567,7 +567,10 @@ class GitAdapters:
             detail = str(exc) if isinstance(exc, CommandFailed) else type(exc).__name__
             return {"drafted": False, "pushed": False, "unclaim": True, "setup": step,
                     "family": spec["family"], "reason": f"setup failed before a model call: {step}: {detail}"}
-        checks = lambda: self.shown(name, self.draft_checks(tree, base, payload, route))  # noqa: E731
+
+        def checks() -> list[dict[str, Any]]:
+            return self.shown(name, self.draft_checks(tree, base, payload, route))
+
         files = payload["specification"]["files"]
         if spec["transport"] == "cli":
             output = self.send_back(name, tree, told, payload, base, files, unpushable, checks)
@@ -884,7 +887,7 @@ class GitAdapters:
         """
         result = json.loads(self.command(self.config["budget_command"], Path.cwd()))
         if not isinstance(result, dict):
-            raise ValueError("invalid budget result")
+            raise TypeError("invalid budget result")
         for name in names:
             spec = self.models.get(name)
             if spec is None or spec["meter"] == "pace":

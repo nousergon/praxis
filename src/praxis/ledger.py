@@ -239,10 +239,10 @@ class Ledger:
     @contextmanager
     def _cursor(self) -> Iterator[RealDictCursor]:
         """One transaction, committed on a clean exit."""
-        with closing(psycopg2.connect(self.dsn, connect_timeout=10)) as conn:
-            with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SET statement_timeout='30s'")
-                yield cur
+        with (closing(psycopg2.connect(self.dsn, connect_timeout=10)) as conn,
+              conn, conn.cursor(cursor_factory=RealDictCursor) as cur):
+            cur.execute("SET statement_timeout='30s'")
+            yield cur
 
     def _execute(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
         with self._cursor() as cur:
@@ -626,9 +626,10 @@ class Ledger:
         try:
             start, bound = datetime.fromisoformat(meter["period_start"]), meter["next_call_usd"]
             day_start, _ = self.calendar.bounds(self.calendar.day(now))
-            if start.tzinfo is None or type(bound) not in (int, float):
-                raise ValueError("unknown period or bound")
         except (KeyError, TypeError, ValueError):
+            return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
+                                 uncapped_until=uncapped_until)
+        if start.tzinfo is None or type(bound) not in (int, float):
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
                                  uncapped_until=uncapped_until)
         line = sorted({source, *line_sources})

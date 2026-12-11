@@ -1,5 +1,6 @@
 """Ordered drafter and reviewer lists: first allowed wins, never same family, unknown stops."""
 from datetime import UTC, datetime, timedelta
+from typing import ClassVar
 
 import pytest
 from test_runner import HEAD, MODELS, Adapters
@@ -22,7 +23,7 @@ def gemini_meter(now=None, **changes):
 
 class Pool(Adapters):
     """Models in `stopped` report no meter; `failing` reviewers raise on their call."""
-    FAMILY = {name: spec["family"] for name, spec in MODELS.items()}
+    FAMILY: ClassVar[dict[str, str]] = {name: spec["family"] for name, spec in MODELS.items()}
 
     def __init__(self, stopped=(), failing=(), gemini=None):
         super().__init__()
