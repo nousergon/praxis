@@ -573,6 +573,8 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     allowed opposite-family reviewer runs."""
     from praxis.models import table
     from praxis.sweep_day import SweepCalendar
+    from praxis.work_policy import load
+    config = load(config)
     timeout, lease = int(config["command_timeout_seconds"]), int(config["lease_seconds"])
     # All four effectful commands must finish before this fixed lease expires.
     if lease < 4 * timeout + 60:
@@ -580,6 +582,10 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     commands = config.get("commands")
     if "native" in config:
         module = [sys.executable, "-m", "praxis.adapters", "--config", str(args.config.resolve())]
+        if "work_policy" in config:
+            module = [sys.executable, "-c",
+                      "from praxis.work_policy import adapter_main; adapter_main()",
+                      str(args.config.resolve())]
         commands = {step: [*module, step] for step in ("budget", "draft", "review", "check", "land", "probe",
                                                        "release", "close", "file")}
     models = table(config.get("models"))
