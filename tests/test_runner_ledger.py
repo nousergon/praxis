@@ -102,9 +102,10 @@ def test_no_reviewer_waits_count_each_selection_per_lane_and_sweep_day(ledger):
     day = ledger.calendar.day(now)
     ledger.record_selection(now, {"result": "idle", "drafters": ["codex"]})
     ledger.record_selection(now, {"result": "wait: no allowed drafter with an allowed reviewer",
-                                  "drafters": ["other", "other"]})
+                                  "drafters": ["other", "other"], "refusals": {"other": None}})
     ledger.record_selection(now - timedelta(days=1), {
-        "result": "wait: no allowed drafter with an allowed reviewer", "drafters": ["codex"]})
+        "result": "wait: no allowed drafter with an allowed reviewer",
+        "drafters": ["codex"], "refusals": {"codex": None}})
     report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0)
     assert report["no_reviewer_waits"] == {"codex": 2, "other": 1}
     assert ledger.daily(day - timedelta(days=1))["no_reviewer_waits"] == {"codex": 1}
@@ -112,7 +113,8 @@ def test_no_reviewer_waits_count_each_selection_per_lane_and_sweep_day(ledger):
 
 def test_no_reviewer_waits_are_not_lost_between_concurrent_workers(ledger):
     now = datetime.now(UTC)
-    selection = {"result": "wait: no allowed drafter with an allowed reviewer", "drafters": ["lane"]}
+    selection = {"result": "wait: no allowed drafter with an allowed reviewer", "drafters": ["lane"],
+                 "refusals": {"lane": None}}
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda _: ledger.record_selection(now, selection), range(6)))
     assert ledger.daily(ledger.calendar.day(now))["no_reviewer_waits"] == {"lane": 6}
@@ -628,3 +630,12 @@ def test_policy_metadata_is_archived_and_changes_digest_without_rewriting_histor
     assert ledger._execute("SELECT * FROM praxis.model_policy WHERE policy_sha=%s "
                            "AND model='codex' AND complexity='low' AND visibility='public'",
                            (first_sha,)) == [first]
+
+
+def test_no_reviewer_waits_exclude_own_budget_refused_and_missing_draft_adapter(ledger):
+    now = datetime.now(UTC)
+    ledger.record_selection(now, {"result": "wait: no allowed drafter with an allowed reviewer",
+                                  "drafters": ["allowed", "budget", "adapter", "unknown"],
+                                  "no_draft_adapter": ["adapter"],
+                                  "refusals": {"allowed": None, "budget": "budget closed", "adapter": None}})
+    assert ledger.daily(ledger.calendar.day(now))["no_reviewer_waits"] == {"allowed": 1}

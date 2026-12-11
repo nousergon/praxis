@@ -686,7 +686,11 @@ class Ledger:
                   || jsonb_build_object('selection',%s::jsonb)""",
                 (day, start, Json(selection), Json(selection)))
             if selection.get("result") == "wait: no allowed drafter with an allowed reviewer":
+                refusals = selection.get("refusals") or {}
                 for lane in dict.fromkeys(selection["drafters"]):
+                    if (lane not in refusals or refusals[lane] is not None
+                            or lane in (selection.get("no_draft_adapter") or [])):
+                        continue
                     cur.execute("""UPDATE praxis.sweep_day SET budget_metrics=jsonb_set(
                         budget_metrics,'{no_reviewer_waits}',
                         coalesce(budget_metrics->'no_reviewer_waits','{}'::jsonb) ||
