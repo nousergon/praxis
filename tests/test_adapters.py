@@ -1072,7 +1072,7 @@ def test_found_done_review_is_of_the_base_with_the_claim_and_no_diff(repository)
     assert (review["verdict"], review["head"], review["family"]) == ("pass", result["base"], "anthropic")
     assert seen[0].startswith("A drafter claims this issue needs no change") and "Diff:" not in seen[0]
     assert "example.txt:1: before" in seen[0]
-    with pytest.raises(ValueError, match="a found-done review is of the base itself"):
+    with pytest.raises(ValueError, match="a found-done or proposal review is of the base itself"):
         adapter.invoke("review", {**p, "head": "d" * 40})
 
 
@@ -1092,6 +1092,101 @@ def test_no_close_command_configured_refuses_to_close_and_never_claims_found_don
     with pytest.raises(Exception, match="no close command configured"):
         adapter.invoke("close", {**p, "head": result["base"], "comment": "x"})
     assert "found_done" not in adapter.invoke("draft", {**payload(), "claim": "second-claim"})
+
+
+FILE_TOOL = [sys.executable, "-c", "import json, sys; from pathlib import Path; "
+             "request = json.load(sys.stdin); "
+             "Path('../filed.json').write_text(json.dumps(request)); "
+             "print(json.dumps({'filed': True, 'issues': [7, 8]}))"]
+JOB = "to_agent: split (token_limit): draft refused before push: draft response hit the output token limit"
+SPLIT = {"action": "split", "reason": "two halves", "issues": [
+    {"title": "Return the total", "body": "Files: example.txt"},
+    {"title": "Test the total", "body": "Files: test_x.py"}]}
+
+
+def agent_job(adapter, answer):
+    """A codex agent job on the stopped item, its answer `answer`; the payload and the draft result."""
+    adapter.config.update(close_command=CLOSE_TOOL, file_command=FILE_TOOL)
+    rows = [{"type": "item.completed", "item": {"type": "agent_message", "text": answer}},
+            {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}]
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c", (
+        "import json, sys; from pathlib import Path; Path('../prompt.txt').write_text(sys.stdin.read()); "
+        "[print(json.dumps(r)) for r in " + repr(rows) + "]")]
+    p = payload()
+    p.update(lane="codex", run_id="test-run", tracker_repo="tracker", tracker_issue=1, job=JOB)
+    return p, adapter.invoke("draft", p)
+
+
+def test_an_agent_job_is_briefed_with_its_stop_and_proposes_a_split_without_pushing(repository):
+    adapter, repo, remote = repository
+    p, result = agent_job(adapter, "I split it.\n" + json.dumps(SPLIT))
+    assert result["proposal"] == SPLIT and result["pushed"] is False
+    assert result["base"] == git(repo, "rev-parse", "origin/stage")
+    assert not git(remote, "branch", "--list", "praxis/*")
+    prompt = (Path(adapter.config["worktrees"]) / "prompt.txt").read_text()
+    assert prompt.startswith("This issue stopped for an agent. Do not implement it") and JOB in prompt
+    assert "Implement only this issue" not in prompt
+
+
+@pytest.mark.parametrize(("answer", "wrong"), [
+    ("I could not decide.", "the answer holds no single issues object"),
+    (json.dumps({**SPLIT, "issues": SPLIT["issues"][:1]}), "a split of 1 issue(s)"),
+    (json.dumps({**SPLIT, "action": "rewrite"}), "a rewrite of 2 issue(s)"),
+    (json.dumps({**SPLIT, "issues": [{"title": "", "body": "x"}, {"title": "y", "body": "z"}]}),
+     "a proposed issue has no title or body, or one over its bound"),
+])
+def test_an_agent_job_with_no_valid_proposal_names_what_is_wrong(repository, answer, wrong):
+    adapter, _, _ = repository
+    _, result = agent_job(adapter, answer)
+    assert "proposal" not in result
+    assert result["reason"].startswith("draft made no changes")
+    assert f"; proposal not valid: {wrong}" in result["reason"]
+
+
+def test_an_agent_job_that_changes_files_is_refused_and_pushes_nothing(repository):
+    adapter, _, remote = repository
+    adapter.config.update(file_command=FILE_TOOL)  # the fixture's codex writes example.txt
+    p = payload()
+    p.update(lane="codex", run_id="test-run", job=JOB)
+    result = adapter.invoke("draft", p)
+    assert (result["pushed"], result["reason"]) == (False, "an agent job changed files")
+    assert not git(remote, "branch", "--list", "praxis/*")
+
+
+def test_an_agent_job_can_close_through_the_found_done_line(repository):
+    adapter, _, _ = repository
+    _, result = agent_job(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    assert result["found_done"]["locations"] == ["example.txt:1"]
+
+
+def test_a_proposal_review_is_of_the_base_with_the_stop_and_the_proposal(repository):
+    adapter, _, _ = repository
+    p, result = agent_job(adapter, json.dumps(SPLIT))
+    p.update(head=result["base"], base=result["base"], proposal=result["proposal"],
+             draft_family="openai", reviewer="claude-api")
+    seen = []
+
+    class Api:
+        def send(self, messages, **kwargs):
+            seen.append(messages[0]["content"])
+            return {"content": [{"type": "tool_use", "name": "verdict", "input": {
+                "verdict": "pass", "reason": "covers it"}}], "usage": {}, "model": "m"}
+    adapter.client = lambda name, payload=None: Api()
+    assert adapter.invoke("review", p)["verdict"] == "pass"
+    assert seen[0].startswith("An agent proposes replacing this stopped issue") and "Diff:" not in seen[0]
+    assert f"Stop: {JOB}" in seen[0] and "Return the total" in seen[0]
+
+
+def test_file_sends_the_stop_and_proposal_to_the_file_command(repository):
+    adapter, _, _ = repository
+    p, result = agent_job(adapter, json.dumps(SPLIT))
+    p.update(head=result["base"], proposal=result["proposal"])
+    assert adapter.invoke("file", p)["issues"] == [7, 8]
+    sent = json.loads((Path(adapter.config["worktrees"]) / "filed.json").read_text())
+    assert sent == {"repo": "tracker", "issue": 1, "stop": JOB, "proposal": SPLIT}
+    del adapter.config["file_command"]
+    with pytest.raises(Exception, match="no file command configured"):
+        adapter.invoke("file", p)
 
 
 BOX = "/srv/example-box"
