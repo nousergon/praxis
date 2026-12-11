@@ -907,3 +907,94 @@ def test_the_cli_drafter_is_told_the_runner_hands_back_a_red_gate(repository):
     p = payload()
     p.update(adapter.invoke("draft", p))
     assert "You have no shell and need none" in git(repository[1], "show", p["head"] + ":example.txt")
+
+
+CLOSE_TOOL = [sys.executable, "-c", "import json, sys; from pathlib import Path; "
+              "request = json.load(sys.stdin); "
+              "Path('../closed.json').write_text(json.dumps(request)); "
+              "print(json.dumps({'closed': True, 'comment_url': 'https://example.invalid/c/1'}))"]
+
+
+def found_done_draft(adapter, line):
+    adapter.config["close_command"] = CLOSE_TOOL
+    adapter.models["codex"]["draft_argv"] = events("I read the files.\n" + line)
+    p = payload()
+    p.update(lane="codex", run_id="test-run", tracker_repo="tracker", tracker_issue=1)
+    return p, adapter.invoke("draft", p)
+
+
+def test_found_done_evidence_is_read_from_the_base_with_the_commit_that_made_it(repository):
+    """A `done` claim's location is read at the base and `git blame` names the commit behind it, so the
+    claim carries a commit even when the drafter could not run git (a CLI drafter has no shell)."""
+    adapter, repo, _ = repository
+    _, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    found = result["found_done"]
+    assert result["pushed"] is False and result["base"] == git(repo, "rev-parse", "origin/stage")
+    assert found["locations"] == ["example.txt:1"] and found["excerpts"] == ["example.txt:1: before"]
+    assert found["commits"] == [git(repo, "rev-parse", "--short=12", "HEAD") + " initial"]
+
+
+def test_found_done_cites_a_test_and_a_pull_request(repository):
+    adapter, repo, remote = repository
+    (repo / "test_x.py").write_text("import os\n\n\ndef test_it():\n    assert True\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "test")
+    git(repo, "push", "origin", "HEAD:stage")
+    _, result = found_done_draft(adapter, "NO-CHANGE: done: test_x.py::test_it covers it (PR #42)")
+    assert result["found_done"]["locations"] == ["test_x.py::test_it"]
+    assert result["found_done"]["pulls"] == ["#42"]
+    assert result["found_done"]["excerpts"][0] == "test_x.py:4: def test_it():"
+
+
+@pytest.mark.parametrize("line", [
+    "NO-CHANGE: done: missing.py:4 already has it (abc1234)",
+    "NO-CHANGE: done: example.txt:9 is past the end of the file",
+    "NO-CHANGE: done: the base already meets the acceptance",
+])
+def test_done_evidence_not_verifiable_is_an_ordinary_needs_fix(repository, line):
+    """Fail closed: a claim with no location that exists at the base is never sent for review."""
+    adapter, _, _ = repository
+    _, result = found_done_draft(adapter, line)
+    assert "found_done" not in result
+    assert result["reason"].startswith("draft made no changes: the drafter says done")
+    assert result["reason"].endswith(
+        "; done evidence not verifiable: a location at this base, a commit or pull request")
+
+
+def test_found_done_review_is_of_the_base_with_the_claim_and_no_diff(repository):
+    adapter, _, _ = repository
+    p, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    p.update(head=result["base"], base=result["base"], found_done=result["found_done"],
+             draft_family="openai", reviewer="claude-api")
+    seen = []
+
+    class Api:
+        def send(self, messages, **kwargs):
+            seen.append(messages[0]["content"])
+            return {"content": [{"type": "tool_use", "name": "verdict", "input": {
+                "verdict": "pass", "reason": "line 1 says it"}}], "usage": {}, "model": "m"}
+    adapter.client = lambda name, payload=None: Api()
+    review = adapter.invoke("review", p)
+    assert (review["verdict"], review["head"], review["family"]) == ("pass", result["base"], "anthropic")
+    assert seen[0].startswith("A drafter claims this issue needs no change") and "Diff:" not in seen[0]
+    assert "example.txt:1: before" in seen[0]
+    with pytest.raises(ValueError, match="a found-done review is of the base itself"):
+        adapter.invoke("review", {**p, "head": "d" * 40})
+
+
+def test_found_done_close_sends_the_tracker_issue_and_comment_to_the_close_command(repository):
+    adapter, _, _ = repository
+    p, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    p.update(head=result["base"], comment="Found already done.")
+    assert adapter.invoke("close", p)["closed"] is True
+    sent = json.loads((Path(adapter.config["worktrees"]) / "closed.json").read_text())
+    assert sent == {"repo": "tracker", "issue": 1, "comment": "Found already done."}
+
+
+def test_no_close_command_configured_refuses_to_close_and_never_claims_found_done(repository):
+    adapter, _, _ = repository
+    p, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    del adapter.config["close_command"]
+    with pytest.raises(Exception, match="no close command configured"):
+        adapter.invoke("close", {**p, "head": result["base"], "comment": "x"})
+    assert "found_done" not in adapter.invoke("draft", {**payload(), "claim": "second-claim"})
