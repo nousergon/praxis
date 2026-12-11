@@ -507,15 +507,15 @@ class Runner:
         step read from the base, or an agent job's split or rewrite proposal. An opposite-family
         reviewer checks it at that exact base; on a pass the operator's command closes the tracker
         issue with the evidence and the verdict, or files the proposed issues, and the item ends at
-        its terminal stage. Fails closed: no allowed reviewer (a review waiver included), no command,
-        or a reviewer's findings is a needs_fix with the drafter's or reviewer's reason; a found done
-        refused by review stops for an agent (`REASONS`)."""
+        its terminal stage. Fails closed: no allowed reviewer, no command, or a reviewer's findings
+        is a needs_fix with the drafter's or reviewer's reason; a found done refused by review stops
+        for an agent (`REASONS`). A review waiver does not remove the reviewer requirement here."""
         step, said, stage, name = SETTLED[kind]
         base, found = draft.get("base", ""), draft[kind]
         if not isinstance(base, str) or not SHA.fullmatch(base):
             raise ValueError(f"{name} requires the exact base it was made at")
         claimed = str(draft.get("reason") or "draft made no changes")
-        if waiver or not reviewers:
+        if not reviewers:
             return "needs_fix", self.fail(claim, draft,
                                           reason=claimed + f"; {name}: no reviewer of another family")
         if step not in getattr(self.adapters, "commands", {}):
