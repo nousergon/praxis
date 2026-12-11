@@ -34,14 +34,19 @@ def issue_text(specification: dict[str, Any]) -> str:
     return json.dumps(specification)
 
 
+def operator_patterns(operator: object) -> dict[str, str]:
+    """The generic patterns plus the operator's configured ones; a malformed table raises."""
+    if not isinstance(operator, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                                 for k, v in operator.items()):
+        raise ValueError("publication_patterns must map names to patterns")
+    return {**PATTERNS, **operator}
+
+
 def text_findings(specification: dict[str, Any], operator: object) -> list[str]:
     """The generic and the operator's patterns found in the issue text, read twice: as the prompt
     embeds it, and as each string value's raw text, since JSON escaping (`\\n10.0.0.1`) can hide a
     word boundary a pattern needs. Either reading finding a pattern is a finding."""
-    if not isinstance(operator, dict) or not all(isinstance(k, str) and isinstance(v, str)
-                                                 for k, v in operator.items()):
-        raise ValueError("publication_patterns must map names to patterns")
-    patterns = {**PATTERNS, **operator}
+    patterns = operator_patterns(operator)
     raw: list[str] = []
 
     def strings(value: object) -> None:
@@ -56,6 +61,16 @@ def text_findings(specification: dict[str, Any], operator: object) -> list[str]:
     strings(specification)
     found = set(findings(issue_text(specification), patterns)) | set(findings("\n".join(raw), patterns))
     return sorted(found)
+
+
+def sent(text: str, config: dict[str, Any]) -> str:
+    """Pure. Why `text`, exactly as it would be sent to a public-only model, may not be sent, or "":
+    the generic and the operator's patterns over the whole text. A check that cannot run refuses."""
+    try:
+        found = findings(text, operator_patterns(config.get("publication_patterns", {})))
+    except (re.error, ValueError, TypeError) as exc:
+        return f"private: publication check could not run: {type(exc).__name__}"
+    return "private: publication check found " + ", ".join(found) + " in the prompt" if found else ""
 
 
 def decide(specification: dict[str, Any], config: dict[str, Any]) -> tuple[str, str]:

@@ -33,8 +33,14 @@ else is `private`: an unlisted target, a finding, a missing list or a check that
 The verdict is stored in the `publication` column with its reason and the MD5 digest of the exact
 specification it read, and is written only while the row still holds that specification. A claim
 takes the verdict only while the digest still matches, else intake's own visibility, and records
-the visibility and its reason on the claim's history entry. The adapters decide again at send
-time: a model whose row lacks `private` is never sent an issue the decision keeps private.
+the visibility and its reason on the claim's history entry.
+
+The adapters decide again at send time, and then check the whole prompt exactly as it would be
+sent, framing and gate line included, for a draft and for a review: a model whose row lacks
+`private` is refused before any worktree or call on any finding. The gate line names each
+absolute path in the route's `check` by its file name only, so the prompt never says where the
+operator installed it. A red gate's output goes back to such a drafter only when it passes the same
+check; otherwise a fixed line says the gate is red and its output was withheld.
 
 Claims use one atomic UPDATE with FOR UPDATE SKIP LOCKED. A random claim token fences every transition.
 Expired claims become needs_fix with a reconciliation reason. They never retry automatically:
