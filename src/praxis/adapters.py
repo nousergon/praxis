@@ -79,6 +79,14 @@ CLI_GATE = ("You have no shell and need none: after you finish, the runner runs 
 SEND_BACK = ("\nYour previous session's changes are in this worktree, and the runner's landing gate is "
              "red on them. Fix the draft so the gate passes; every rule above still applies. The red "
              "gate output:\n")
+#: An item back in the shared ready queue after a counted failure: its next drafter, of any lane,
+#: starts in a fresh worktree from the base and is told what failed before (the failure note), so
+#: it does not repeat it. Each line is one earlier attempt's needs_fix reason, oldest first, cut to
+#: FAILURE_CHARS; for a public-only model the whole prompt, note included, passes the publication
+#: check first.
+EARLIER = ("Earlier attempts at this issue failed; their changes are not in this worktree. Do not "
+           "repeat what failed. Each earlier failure, oldest first:\n")
+FAILURE_CHARS = 1500
 #: Seconds of a draft step kept for the runner's own closing work after the last gate run.
 CLOSING_SECONDS = 60
 #: Characters of a red gate's masked output a drafter is shown.
@@ -351,6 +359,17 @@ class GitAdapters:
         visibility, why = decide(specification, self.config)
         return sent(prompt, self.config) if visibility == "public" else why
 
+    def earlier(self, name: str, failures: object) -> str:
+        """The failure note for the next drafter: each earlier counted failure (EARLIER). A
+        public-only model gets it only when it passes the publication check, else a fixed line,
+        so a private fact in a failure reason never turns an item away from a public lane."""
+        lines = [str(f)[:FAILURE_CHARS] for f in failures if f] if isinstance(failures, list) else []
+        note = bullets(EARLIER, lines)
+        if not note or "private" in self.models[name]["visibility"] or not (why := sent(note, self.config)):
+            return note
+        return ("Earlier attempts at this issue failed; their reasons are withheld from a public-only "
+                f"model ({why}).\n")
+
     def shown(self, name: str, red: str) -> str:
         """A red gate's output as a drafter may be sent it: whole to a model cleared for private
         items; to a public-only model only when it passes the publication check, else a fixed red
@@ -490,6 +509,7 @@ class GitAdapters:
                       + bullets(UNPUSHABLE, list(unpushable))
                       + bullets(GATE, [gate_line(route["check"], base)])
                       + NO_CHANGE
+                      + self.earlier(name, payload.get("failures"))
                       + json.dumps(payload["specification"]))
             told = prompt + CLI_GATE if spec["transport"] == "cli" else prompt
             if why := self.unreadable(name, payload["specification"], told):

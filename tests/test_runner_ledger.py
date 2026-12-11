@@ -138,7 +138,11 @@ def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(le
     assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 1
 
 
-def test_first_failure_requeues_once_and_second_stays(ledger):
+def test_a_failed_draft_goes_back_to_the_shared_queue_until_its_third_attempt_stays(ledger):
+    """The operator's send-back design: a failed draft returns to the shared ready queue, any lane
+    takes the next attempt, and the third counted failure stays needs_fix with its reason."""
+    from praxis.ledger import ATTEMPTS
+    assert ATTEMPTS == 3
     ledger.admit(issue())
     keys = [("example/project", 1)]
     claim = ledger.claim(60)
@@ -146,10 +150,32 @@ def test_first_failure_requeues_once_and_second_stays(ledger):
     assert ledger.requeue(keys, reason="requeued after one failure", before=later()) == 1
     row = ledger.get("example/project", 1)
     assert row["stage"] == "ready" and row["history"][-1]["reason"] == "requeued after one failure"
-    claim = ledger.claim(60)
-    ledger.advance(claim, "needs_fix", reason="draft: ValueError")
+    ledger.advance(ledger.claim(60, lane="deepseek"), "needs_fix", reason="draft: ValueError")
+    assert ledger.requeue(keys, reason="requeued after two failures", before=later()) == 1
+    review = "review did not pass at the exact head"
+    ledger.advance(ledger.claim(60, lane="gemini"), "needs_fix", reason=review)
     assert ledger.requeue(keys, reason="again", before=later()) == 0
-    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix" and row["reason"] == "review did not pass at the exact head"
+
+
+def test_the_next_claim_carries_the_earlier_counted_failures_oldest_first(ledger):
+    """The failure note: the next drafter, of any lane, is told what failed before. A failure that
+    says nothing about the draft (NO_RETRY_SPENT) is not part of it."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    claim = ledger.claim(60)
+    assert claim.failures == ()
+    first = "draft refused before push: draft checks red: lint red | failing: Ruff check"
+    ledger.advance(claim, "needs_fix", reason=first)
+    ledger.requeue(keys, reason="retry", before=later())
+    gate = "draft: adapter command failed: python exited 1: TimeoutExpired"
+    ledger.advance(ledger.claim(60, lane="deepseek"), "needs_fix", reason=gate)
+    ledger.requeue(keys, reason="retry", before=later())
+    second = "review did not pass at the exact head"
+    ledger.advance(ledger.claim(60, lane="gemini"), "needs_fix", reason=second)
+    ledger.requeue(keys, reason="retry", before=later())
+    assert ledger.claim(60, lane="codex").failures == (first, second)
 
 
 @pytest.mark.parametrize("setup", [
@@ -157,7 +183,7 @@ def test_first_failure_requeues_once_and_second_stays(ledger):
     "draft: adapter command failed: python exited 1: CommandFailed: git exited 128",
     "draft: adapter command failed: python exited 1: OSError",
 ])
-def test_a_setup_failed_before_a_model_call_never_spends_the_items_one_retry(ledger, setup):
+def test_a_setup_failed_before_a_model_call_never_spends_one_of_the_items_attempts(ledger, setup):
     """2026-12-08: a full disk failed Praxis's own Git setup on every claim, and 176 items that had
     already used their one requeue stayed needs_fix. A setup failure says nothing about the item:
     it never counts, so the item keeps its retry, and a real failure still counts."""
@@ -168,6 +194,8 @@ def test_a_setup_failed_before_a_model_call_never_spends_the_items_one_retry(led
     ledger.advance(ledger.claim(60), "needs_fix", reason=setup)
     assert ledger.requeue(keys, reason="setup retry", before=later()) == 1
     assert ledger.get("example/project", 1)["stage"] == "ready"
+    ledger.advance(ledger.claim(60), "needs_fix", reason="draft: ValueError")
+    assert ledger.requeue(keys, reason="second retry", before=later()) == 1
     ledger.advance(ledger.claim(60), "needs_fix", reason="draft: ValueError")
     assert ledger.requeue(keys, reason="again", before=later()) == 0
 
@@ -182,7 +210,7 @@ def test_a_setup_failed_before_a_model_call_never_spends_the_items_one_retry(led
     "checks did not pass at the exact head: the landing gate did not start before the step deadline",
     "draft: adapter command failed: python exited 1: TimeoutExpired",
 ])
-def test_a_gate_that_never_judged_the_draft_never_spends_the_items_one_retry(ledger, never_judged):
+def test_a_gate_that_never_judged_the_draft_never_spends_one_of_the_items_attempts(ledger, never_judged):
     """2026-12-11: gates sharing one memory-capped service timed out, waited out their host permit
     or crashed, and 14 ready items that had already used their one requeue on such a failure stayed
     needs_fix while the ready queue sat at zero. A gate that never judged the draft says nothing
@@ -194,6 +222,8 @@ def test_a_gate_that_never_judged_the_draft_never_spends_the_items_one_retry(led
     ledger.advance(ledger.claim(60), "needs_fix", reason=never_judged)
     assert ledger.requeue(keys, reason="gate retry", before=later()) == 1
     red = "draft refused before push: draft checks red: tests red"
+    ledger.advance(ledger.claim(60), "needs_fix", reason=red)
+    assert ledger.requeue(keys, reason="second retry", before=later()) == 1
     ledger.advance(ledger.claim(60), "needs_fix", reason=red)
     assert ledger.requeue(keys, reason="again", before=later()) == 0
 

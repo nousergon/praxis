@@ -28,8 +28,16 @@ SETUP_FAILURE = (r"^(setup failed before a model call|draft: adapter command fai
 #: failed this way on 31 of 229 ready needs_fix rows, 14 of which had already spent their retry).
 GATE_NEVER_JUDGED = (r"(GateCouldNotRun: |the landing gate did not (finish before|start)"
                      r"|^draft: adapter command failed: python exited 1: TimeoutExpired$)")
-#: The needs_fix reasons that never count toward the requeue-once rule, matched in SQL.
+#: The needs_fix reasons that never count toward an item's attempts, matched in SQL.
 NO_RETRY_SPENT = f"({SETUP_FAILURE})|({GATE_NEVER_JUDGED})"
+#: How many counted attempts an item gets: a failed draft goes back to the shared ready queue with
+#: its failure note until its ATTEMPTS-th counted failure, which stays needs_fix for a person or an
+#: agent (the operator's send-back design: any lane may take the next attempt, reviewed by a family
+#: other than its author's).
+ATTEMPTS = 3
+#: The counted failures of an item, oldest first: the send-back note its next drafter is given.
+FAILURES = ("(SELECT coalesce(jsonb_agg(h->>'reason'),'[]'::jsonb) FROM jsonb_array_elements(history) h "
+            "WHERE h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s)")
 ACTIVE = ("claimed", "drafted", "reviewed")
 NEXT = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
 #: The terminal stage of an item whose base already met its acceptance: a drafter's evidenced claim
@@ -136,6 +144,8 @@ class Claim:
     specification: dict[str, Any]
     #: The visibility the item was claimed at (`VISIBILITY`), which its reviewers must be cleared for.
     visibility: str
+    #: The reasons of the item's earlier counted failures, oldest first (`FAILURES`).
+    failures: tuple[str, ...] = ()
 
 
 class Ledger:
@@ -351,16 +361,18 @@ class Ledger:
                 AND (cardinality(%s::text[])=0 OR jsonb_typeof(specification->'marks')='array'
                      AND NOT (specification->'marks') ?| %s::text[])
               ORDER BY priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
-            RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility), recorded AS (
+            RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
+              """ + FAILURES + """ AS failures),
+            recorded AS (
               INSERT INTO praxis.runs
                 (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
             (ENGINE, token, lease_seconds, ENGINE, list(complexities), list(visibilities), item, item,
-             list(declined), list(declined), token, lane, "praxis-" + lane))
+             list(declined), list(declined), NO_RETRY_SPENT, token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
-                     rows[0]["visibility"]) if rows else None
+                     rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"])) if rows else None
 
     def assert_owned(self, claim: Claim) -> None:
         rows = self._execute("""
@@ -556,12 +568,14 @@ class Ledger:
             (day, start, Json(selection), Json(selection)))
 
     def requeue(self, keys: list[tuple[str, int]], *, reason: str, before: datetime | None = None) -> int:
-        """Return a first-failure needs_fix row of a still-ready issue to ready, once.
+        """Return a needs_fix row of a still-ready issue to the shared ready queue until its
+        ATTEMPTS-th counted failure; its next claim carries the failures (`Claim.failures`).
 
         Only a failure from before ``before`` (default: the start of the current sweep day) is
         requeued, so every item claimed in a day ends that day landed or needs_fix with its
         reason; a same-day requeue left it in ready, counted unresolved (2026-12-07: 14 of 34).
-        A second needs_fix stays needs_fix; a setup failure or a gate that never judged the draft
+        The ATTEMPTS-th counted needs_fix stays needs_fix; a setup failure or a gate that never
+        judged the draft
         (NO_RETRY_SPENT; SETUP_FAILURE: Praxis's own Git or
         OS step before any model call) says nothing about the item and never counts toward it.
         An expired lease or an uncertain landing is never requeued: its external effects need
@@ -582,6 +596,6 @@ class Ledger:
               AND reason NOT LIKE 'lease expired%%' AND reason NOT LIKE '%%landing uncertain%%'
               AND strpos(reason, %s) = 0 AND updated_at < %s
               AND (SELECT count(*) FROM jsonb_array_elements(history) h
-                   WHERE h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s) < 2
+                   WHERE h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s) < %s
             RETURNING issue""", (reason, reason, ENGINE, [k[0] for k in keys], [k[1] for k in keys],
-                                 WAITING_ON_MERGE, before, NO_RETRY_SPENT)))
+                                 WAITING_ON_MERGE, before, NO_RETRY_SPENT, ATTEMPTS)))

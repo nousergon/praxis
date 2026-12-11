@@ -354,7 +354,8 @@ class Runner:
                                    "tracker_repo": claim.repo, "tracker_issue": claim.issue,
                                    "issue": claim.issue, "claim": claim.token,
                                    "specification": claim.specification, "lane": self.lane,
-                                   "run_id": claim.token, "draft_family": self.draft_family}
+                                   "run_id": claim.token, "draft_family": self.draft_family,
+                                   "failures": list(claim.failures)}
         started = time.monotonic()
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started
