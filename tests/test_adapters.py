@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -702,6 +703,70 @@ def test_the_landing_gate_did_not_finish_before_the_draft_step_deadline(reposito
     result = adapter.invoke("draft", payload())
     assert result["reason"] == ("draft checks red: the landing gate did not finish before the draft "
                                 "step deadline") and result["pushed"] is False
+
+
+def gate_script(queue: float, run: float, *, start: bool = True, code: int = 0, said: str = "") -> list[str]:
+    """A route check that waits `queue` seconds for its host, says it started, then runs `run`."""
+    from praxis.process import GATE_STARTED
+    return [sys.executable, "-c",
+            f"import sys, time; time.sleep({queue}); "
+            + (f"sys.stderr.write({GATE_STARTED!r} + '\\n'); sys.stderr.flush(); " if start else "")
+            + f"time.sleep({run}); sys.stderr.write({said!r}); sys.exit({code})"]
+
+
+def test_a_gate_queued_for_a_host_permit_is_not_charged_its_own_limit_for_the_wait(repository):
+    """2026-12-11: with host-wide gate permits live, a gate queued for a permit was charged the
+    wait against its own limit, so gates timed out on time they never ran. The limit now runs
+    from the gate's start line: 1.5s queued plus 1s running passes a 2s limit."""
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["routes"]["example/project"]["check"] = gate_script(1.5, 1.0)
+    adapter.timeout = 2
+    assert adapter.invoke("check", p)["passed"] is True
+
+
+def test_a_started_gate_still_times_out_on_its_own_limit(repository):
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["routes"]["example/project"]["check"] = gate_script(0.0, 30.0)
+    adapter.timeout = 1
+    with pytest.raises(subprocess.TimeoutExpired):
+        adapter.invoke("check", p)
+
+
+def test_a_gate_that_never_started_by_the_step_deadline_is_not_a_gate_timeout(repository):
+    """Queued past the step's deadline, the gate judged nothing: GateNotStarted, never the gate's
+    own timeout and never a chain error. The step's deadline still bounds the whole run."""
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["routes"]["example/project"]["check"] = gate_script(30.0, 0.0, start=False)
+    adapter.step_seconds = 62  # A two-second step after the closing reserve.
+    started = time.monotonic()
+    result = adapter.invoke("check", p)
+    assert time.monotonic() - started < 10
+    assert result["passed"] is False
+    assert result["detail"] == "the landing gate did not start before the step deadline"
+    fresh = GitAdapters(adapter.config)  # One process per step: no verdict carried from the draft above.
+    fresh.step_seconds = 62
+    result = fresh.invoke("draft", {**payload(), "claim": "queued-claim"})
+    assert result["reason"] == "draft checks red: the landing gate did not start before the step deadline"
+
+
+def test_a_host_that_gave_up_queueing_is_a_gate_not_started_not_a_chain_error(repository):
+    """The host's own permit wait ran out (exit 75, GATE_NOT_STARTED): the gate never started, so
+    the check is not passed and names why, never a GateCouldNotRun chain error."""
+    from praxis.process import GATE_NOT_STARTED
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["routes"]["example/project"]["check"] = gate_script(
+        0.0, 0.0, start=False, code=GATE_NOT_STARTED, said="gate_permit_wait_expired: waited 420s")
+    result = adapter.invoke("check", p)
+    assert result["passed"] is False
+    assert result["detail"] == "the landing gate did not start: gate_permit_wait_expired: waited 420s"
 
 
 def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(repository, monkeypatch):
