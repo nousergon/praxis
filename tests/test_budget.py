@@ -76,3 +76,20 @@ def test_daily_start_does_not_rise_with_each_pass(ledger):  # noqa: F811
 
 def test_missing_model_records_stop(ledger):  # noqa: F811
     assert ledger.budget({}, NOW)["allowed"] is False
+
+
+def test_meter_window_changed_reconcile_daily_start_restarts_from_zero_not_a_day_long_stop():
+    """Regression for the reason "meter window changed; reconcile daily start" (2026-12-11: a
+    weekly reset inside the sweep day stranded a pace model until the day rolled). The frozen
+    start belongs to a window that is gone, so the new window's start is 0: everything it has
+    used was used today. That is the strictest true value, never the current reading."""
+    row = meter(usage=3, elapsed=2)
+    old = {"start_usage": 90, "window_start": (NOW - timedelta(days=7)).isoformat()}
+    result = evaluate(row, old, NOW)
+    assert result["allowed"] is True and result["start_usage"] == 0
+    assert result["window_start"] == row["window_start"]
+    assert result["window_reset_from"] == old["window_start"]
+    over = evaluate(meter(usage=8, elapsed=2), old, NOW)
+    assert over["allowed"] is False and over["stop"] == 7 and over["reason"] == "daily stop reached"
+    again = evaluate(meter(usage=5, elapsed=2), {k: result[k] for k in ("start_usage", "window_start")}, NOW)
+    assert again["start_usage"] == 0 and "window_reset_from" not in again
