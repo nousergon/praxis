@@ -10,7 +10,13 @@ def evaluate(meter: dict[str, Any], previous: dict[str, Any], now: datetime) -> 
     try:
         usage, allowance, age_limit, pace_cap, pace_hours = (meter[k] for k in (
             "usage_percent", "daily_allowance_points", "max_age_seconds", "pace_cap_percent", "pace_hours"))
-        start = usage if previous.get("start_usage") is None else previous["start_usage"]
+        # A new meter window (a weekly reset inside the sweep day) makes the frozen start a
+        # reading of a window that no longer exists. Everything the new window has used was used
+        # since it began, inside this day, so its start is 0: the strictest true value, never
+        # the forgiving current reading. Refusing until the day rolled stranded the model for
+        # up to a whole sweep day after every reset.
+        moved = previous.get("window_start") not in (None, meter["window_start"])
+        start = 0 if moved else usage if previous.get("start_usage") is None else previous["start_usage"]
         for value in (usage, allowance, age_limit, start, pace_cap, pace_hours):
             if type(value) not in (int, float) or not math.isfinite(value):
                 return result
@@ -23,8 +29,6 @@ def evaluate(meter: dict[str, Any], previous: dict[str, Any], now: datetime) -> 
             return result
         if not (0 <= (now-observed).total_seconds() <= age_limit and window_start <= now < window_end):
             return result
-        if previous.get("window_start") not in (None, meter["window_start"]):
-            return {**result, "reason": "meter window changed; reconcile daily start"}
         pace = min(pace_cap, pace_cap * ((now-window_start).total_seconds() / 3600) / pace_hours)
         daily = start + allowance
         stop = max(pace, daily)
@@ -32,7 +36,8 @@ def evaluate(meter: dict[str, Any], previous: dict[str, Any], now: datetime) -> 
                 "start_usage": start, "usage_percent": usage, "pace": pace, "stop": stop,
                 "rule": "pace" if pace >= daily else "daily_allowance",
                 "pace_cap_percent": pace_cap, "pace_hours": pace_hours,
-                "window_start": meter["window_start"], "observed_at": meter["observed_at"]}
+                "window_start": meter["window_start"], "observed_at": meter["observed_at"],
+                **({"window_reset_from": previous["window_start"]} if moved else {})}
     except (KeyError, ValueError, TypeError, OverflowError):
         return result
 
