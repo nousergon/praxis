@@ -46,3 +46,19 @@ def test_cli_cannot_enable_disabled_credit_lane(ledger, tmp_path, monkeypatch): 
                                     "--lane", "claude-api", "--dry-run"])
     with pytest.raises(ValueError, match="enabled"):
         main()
+
+
+@pytest.mark.parametrize(("native", "agents", "error"), [
+    ({}, ["codex"], "agent lanes need the native close_command and file_command"),
+    ({"close_command": ["c"], "file_command": ["f"]}, ["nobody"], "invalid agent order"),
+])
+def test_agent_lanes_are_listed_models_with_both_commands(ledger, tmp_path, monkeypatch, native, agents,  # noqa: F811
+                                                          error):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"dsn_env": "PRAXIS_TEST_DSN", "command_timeout_seconds": 1,
+        "lease_seconds": 64, "sweep_day": {"timezone_name": "UTC", "start_hour": 0}, "native": native,
+        "agent_lanes": agents, **ORDERS}))
+    monkeypatch.setenv("PRAXIS_TEST_DSN", DSN)
+    monkeypatch.setattr(sys, "argv", ["praxis-run", "--config", str(config), "--dry-run"])
+    with pytest.raises(ValueError, match=error):
+        main()

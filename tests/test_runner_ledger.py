@@ -140,6 +140,7 @@ def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(le
 
 #: One example needs_fix reason per reason code (Brian 12-11 16:18Z question; Adviser proposal).
 REASON_EXAMPLES = {
+    "agent_job_failed": "agent job failed: proposal refused by review: the split leaves out refunds",
     "reconcile": "land: ValueError; landing uncertain; reconcile remote before retry",
     "setup_failed": "draft: adapter command failed: python exited 1: OSError",
     "gate_could_not_run": "draft: adapter command failed: python exited 1: TimeoutExpired",
@@ -191,6 +192,57 @@ def test_an_item_level_failure_stops_for_an_agent_with_no_retry(ledger, reason_c
     assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
     reason = REASON_EXAMPLES[reason_code]
     assert ledger.get("example/project", 1)["reason"] == f"{then} ({reason_code}): {reason}"
+
+
+def stopped(ledger, number=1, reason_code="token_limit", **kwargs):
+    """An admitted item stopped for an agent with `reason_code`'s example; its to_agent reason."""
+    ledger.admit(issue(number, **kwargs))
+    ledger.advance(ledger.claim(60, item=f"example/project#{number}"), "needs_fix",
+                   reason=REASON_EXAMPLES[reason_code])
+    ledger.requeue([("example/project", number)], reason="retry", before=later())
+    return ledger.get("example/project", number)["reason"]
+
+
+def test_an_agent_lane_takes_an_item_stopped_for_an_agent_before_any_ready_item(ledger):
+    """Brian 12-11 16:21Z: the next agent addresses the specific flagged issue. Only an agent lane
+    claims a to_agent row, ahead of ready work, and its job brief is the stop itself."""
+    job = stopped(ledger, 1)
+    ledger.admit(issue(2, priority=0))
+    assert ledger.claim(60, lane="deepseek", item="example/project#1") is None
+    claim = ledger.claim(60, lane="codex", agent=True)
+    assert (claim.issue, claim.job) == (1, job)
+    assert job.startswith("to_agent: split (token_limit): ")
+    ready = ledger.claim(60, lane="codex", agent=True)
+    assert (ready.issue, ready.job) == (2, "")
+
+
+def test_an_agent_job_that_fails_waits_for_a_person_never_another_agent(ledger):
+    """agent_job_failed: a job that ends without its action done is parked, so it never loops."""
+    stopped(ledger, 1)
+    claim = ledger.claim(60, lane="codex", agent=True)
+    ledger.advance(claim, "needs_fix", reason="proposal refused by review: the split leaves out refunds")
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == REASON_EXAMPLES["agent_job_failed"]
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert ledger.claim(60, lane="claude-api", agent=True) is None
+    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+
+
+def test_an_agent_job_unclaimed_before_a_call_stays_stopped_for_the_next_agent(ledger):
+    job = stopped(ledger, 1)
+    ledger.unclaim(ledger.claim(60, lane="codex", agent=True), reason="credit closed before a call was sent")
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"], row["holder"]) == ("needs_fix", job, "")
+    assert ledger.claim(60, lane="claude-api", agent=True).job == job
+
+
+def test_a_refiled_agent_job_is_terminal_with_its_receipt(ledger):
+    stopped(ledger, 1)
+    claim = ledger.claim(60, lane="codex", agent=True)
+    ledger.advance(claim, "refiled", head="c" * 40, receipt={"filed": True, "issues": [7, 8]})
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reviewed_sha"], row["receipt"]["issues"]) == ("refiled", "c" * 40, [7, 8])
+    assert ledger.daily(ledger.calendar.day(datetime.now(UTC)))["refiled"] == 1
 
 
 def test_the_next_claim_carries_the_earlier_counted_failures_oldest_first(ledger):
