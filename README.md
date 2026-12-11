@@ -64,3 +64,16 @@ python scripts/check_publication.py
 ## License
 
 Apache-2.0. See `LICENSE`.
+
+Policy snapshots may carry optional display annotations in `work_policy.metadata`:
+
+```json
+[{"model": "example", "complexity": "low", "visibility": "public",
+  "ruling": "example approval", "ruled_at": "2026-01-02T00:00:00Z",
+  "validator_flag": null}]
+```
+
+Each cell is unique and names a configured policy lane. `ruled_at` must include a
+time zone; annotation values may be absent or null. Annotations do not change
+pairing or waivers. They are included in the policy digest and archived in
+`praxis.model_policy`, so a changed annotation preserves the previous snapshot.

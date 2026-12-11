@@ -10,7 +10,7 @@ from typing import Any, TypeGuard
 from jsonschema import Draft202012Validator
 from jsonschema.protocols import Validator
 
-from praxis.models import table
+from praxis.models import aware, table
 
 
 def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
@@ -56,6 +56,16 @@ def load(config: dict[str, Any]) -> dict[str, Any]:
                       **{key: value for key, value in rule.items() if key != "lane"}}
     if any(name not in rows for key in ("draft", "review") for name in policy[key]):
         raise ValueError("work policy order names an unknown lane")
+    cells: set[tuple[str, str, str]] = set()
+    for cell in policy.get("metadata", []):
+        key = cell["model"], cell["complexity"], cell["visibility"]
+        if cell["model"] not in rows:
+            raise ValueError("policy metadata names an unknown lane")
+        if key in cells:
+            raise ValueError("duplicate policy metadata cell")
+        if cell.get("ruled_at") is not None and not aware(cell["ruled_at"]):
+            raise ValueError("policy metadata needs an aware ruling time")
+        cells.add(key)
     raw_agents: object = config.get("agent_lanes")
     agent_lanes = [name for name in raw_agents if name in rows] if _is_str_list(raw_agents) else []
     # A policy supersedes the old orders, including a dated drafting override.

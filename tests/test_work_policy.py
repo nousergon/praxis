@@ -176,3 +176,35 @@ def test_select_equivalence_for_all_refusals_complexities_and_visibilities(confi
                 reviewers = [n for n in source["review"] if visibility in models[n]["visibility"]]
                 results.append(select(drafters, reviewers, refusals, models, waived))
             assert results[0] == results[1]
+
+
+def test_policy_metadata_preserves_cell_annotations_without_changing_pairing(config: dict[str, Any]) -> None:
+    supplied = policy_config(config)
+    supplied["work_policy"]["metadata"] = [{
+        "model": "first", "complexity": "low", "visibility": "public",
+        "ruling": "example approval", "ruled_at": "2026-01-02T00:00:00Z",
+        "validator_flag": "example warning"}]
+    assert load(supplied)["models"] == load(policy_config(config))["models"]
+
+
+@pytest.mark.parametrize("change", [
+    {"model": "missing"}, {"complexity": "unknown"}, {"visibility": "unknown"},
+    {"ruled_at": "2026-01-02"}, {"ruled_at": "invalid"}, {"ruling": 1},
+    {"validator_flag": False}, {"unexpected": "ignored"},
+])
+def test_malformed_policy_metadata_refuses_whole_table(
+    config: dict[str, Any], change: dict[str, Any],
+) -> None:
+    supplied = policy_config(config)
+    supplied["work_policy"]["metadata"] = [{
+        "model": "first", "complexity": "low", "visibility": "public", **change}]
+    with pytest.raises(ValueError):
+        load(supplied)
+
+
+def test_duplicate_policy_metadata_cell_refuses_whole_table(config: dict[str, Any]) -> None:
+    supplied = policy_config(config)
+    cell = {"model": "first", "complexity": "low", "visibility": "public"}
+    supplied["work_policy"]["metadata"] = [cell, {**cell, "ruling": "different"}]
+    with pytest.raises(ValueError, match="duplicate policy metadata cell"):
+        load(supplied)

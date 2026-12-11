@@ -455,7 +455,7 @@ class Runner:
     def record_policy(self, rule: tuple[tuple[str, ...], tuple[str, ...]]) -> None:
         """Snapshot the policy read by this worker, including effective config review waivers.
 
-        The current work-policy format supplies no ruling metadata; those columns remain null.
+        Optional cell annotations are archived with the effective rules, never inferred.
         Config-only workers have no policy provenance.
         """
         if self.work_policy is None:
@@ -470,6 +470,11 @@ class Runner:
                                and visibility in self.models[r]["visibility"]]}
                 for name, model in sorted(self.models.items())
                 for complexity in COMPLEXITIES for visibility in ("public", "private")]
+        metadata = {(cell["model"], cell["complexity"], cell["visibility"]): cell
+                    for cell in self.work_policy.get("metadata", [])}
+        for row in rows:
+            cell = metadata.get((row["model"], row["complexity"], row["visibility"]), {})
+            row.update({key: cell.get(key) for key in ("ruling", "ruled_at", "validator_flag")})
         digest = hashlib.sha256(json.dumps({"policy": self.work_policy, "rows": rows},
                                           sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         if digest != self.policy_sha:

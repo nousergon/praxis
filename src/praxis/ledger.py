@@ -362,10 +362,11 @@ class Ledger:
         with self._cursor() as cur:
             for row in rows:
                 cur.execute("""INSERT INTO praxis.model_policy
-                    (policy_sha,model,complexity,visibility,may_draft,review,reviewers)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                    (policy_sha,model,complexity,visibility,may_draft,review,reviewers,ruling,ruled_at,validator_flag)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
                     (policy_sha, row["model"], row["complexity"], row["visibility"],
-                     row["may_draft"], row["review"], row["reviewers"]))
+                     row["may_draft"], row["review"], row["reviewers"], row.get("ruling"),
+                     row.get("ruled_at"), row.get("validator_flag")))
 
     def admit(self, issue: Issue, *, adopt_ready: bool = False) -> str:
         """Insert new work, explicitly adopt an unleased legacy ready issue, refresh the
@@ -754,7 +755,11 @@ class Ledger:
                   || jsonb_build_object('selection',%s::jsonb)""",
                 (day, start, Json(selection), Json(selection)))
             if selection.get("result") == "wait: no allowed drafter with an allowed reviewer":
+                refusals: dict[str, Any] = selection.get("refusals") or {}
                 for lane in dict.fromkeys(selection["drafters"]):
+                    if (lane not in refusals or refusals[lane] is not None
+                            or lane in (selection.get("no_draft_adapter") or [])):
+                        continue
                     cur.execute("""UPDATE praxis.sweep_day SET budget_metrics=jsonb_set(
                         budget_metrics,'{no_reviewer_waits}',
                         coalesce(budget_metrics->'no_reviewer_waits','{}'::jsonb) ||
