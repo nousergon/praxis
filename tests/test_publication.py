@@ -113,7 +113,7 @@ def test_unknown_target_visibility_is_private():
 def test_each_generic_deployment_fact_keeps_the_issue_private():
     facts = {"cloud resource name": "arn:aws:iam::" + "1" * 12 + ":role/x",
              "cloud account id": "account " + "2" * 12, "access key id": "AKIA" + "A" * 16,
-             "private key block": "-----BEGIN RSA PRIVATE KEY-----", "instance id": "i-" + "0" * 17}
+             "private key block": "-----BEGIN RSA " + "PRIVATE KEY-----", "instance id": "i-" + "0" * 17}
     assert set(facts) == set(PATTERNS)
     for name, fact in facts.items():
         assert decide(specification(acceptance=[fact]), CONFIG) == (

@@ -17,7 +17,7 @@ from typing import Any, Protocol
 
 from praxis.ledger import SHA, Claim, Issue, Ledger, LostLease
 from praxis.models import argv, uncapped_until
-from praxis.process import CommandFailed, child_environment, failure_summary
+from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
 
 
 def source_lines(paths: list[Path]) -> int:
@@ -42,9 +42,10 @@ class CommandAdapters:
     """
     def __init__(self, commands: dict[str, list[str]], timeout_seconds: int) -> None:
         required = {"budget", "draft", "review", "check", "land"}
-        optional = {"probe", "release"}
+        optional = {"probe", "release", "close"}
         if not required <= set(commands) <= required | optional or not all(map(argv, commands.values())):
-            raise ValueError("five step argv command lists, and optionally probe and release, are required")
+            raise ValueError("five step argv command lists, and optionally probe, release and close, "
+                             "are required")
         if not 1 <= timeout_seconds <= 3600:
             raise ValueError("invalid command timeout")
         self.commands = commands
@@ -73,6 +74,21 @@ class CommandAdapters:
         if not isinstance(result, dict):
             raise ValueError("adapter must return a JSON object")
         return result
+
+
+def found_done_comment(claim: Claim, found: dict[str, Any], review: dict[str, Any], lane: str) -> str:
+    """Pure. The closing comment of a found-done item: where it was found, the evidence the runner
+    read from the base, the reviewer's verdict, and the Generated-by footer."""
+    target = claim.specification.get("target_repo") or claim.repo
+    lines = [f"Found already done at `{review['head']}` in {target}, and checked by a reviewer of another "
+             "family. Closed by Praxis with this evidence.", "", "**Drafter's evidence:** "
+             + str(found.get("evidence") or ""), ""]
+    for title, key in (("Locations", "locations"), ("Commits", "commits"), ("Pull requests", "pulls")):
+        if found.get(key):
+            lines += [f"**{title}:**", *(f"- `{item}`" for item in found[key]), ""]
+    lines += [f"**Review verdict:** {review.get('verdict')}: {review.get('reason')}", "",
+              f"Generated-by: Praxis (drafted by {lane}, reviewed by {review.get('reviewer', '')})"]
+    return "\n".join(lines)
 
 
 def validate_order(names: object, kind: str, models: dict[str, dict[str, Any]]) -> list[str]:
@@ -349,6 +365,8 @@ class Runner:
             reason = str(draft.get("reason") or "credit closed before a call was sent")
             self.ledger.unclaim(claim, reason=reason)
             return ("setup_hold" if draft.get("setup") else "budget_stop"), reason
+        if isinstance(draft.get("found_done"), dict) and draft.get("pushed") is False:
+            return self.found_done(claim, payload, draft, reviewers, waiver)
         if reason := self.refused(claim, "draft", draft):
             return "needs_fix", reason
         head, branch = drafted(draft, self.draft_family)
@@ -384,6 +402,37 @@ class Runner:
                             evidence={"check": check, "receipt": receipt})
         return "landed", ""
 
+    def found_done(self, claim: Claim, payload: dict[str, Any], draft: dict[str, Any],
+                   reviewers: list[str], waiver: str | None) -> tuple[str, str]:
+        """A drafter's already-done claim, with evidence the draft step read from the base: an
+        opposite-family reviewer checks it at that exact base; on a pass the tracker issue is closed
+        with the evidence and the verdict, and the item ends `found_done`. Fails closed: no allowed
+        reviewer (a review waiver included), no close command, or a reviewer's findings is a needs_fix
+        with the drafter's or reviewer's reason, requeued like any other."""
+        base, found = draft.get("base", ""), draft["found_done"]
+        if not isinstance(base, str) or not SHA.fullmatch(base):
+            raise ValueError("found done requires the exact base it was found at")
+        claimed = str(draft.get("reason") or "draft made no changes: the drafter says done")
+        if waiver or not reviewers:
+            return "needs_fix", self.fail(claim, draft,
+                                          reason=claimed + "; found done: no reviewer of another family")
+        if "close" not in getattr(self.adapters, "commands", {}):
+            return "needs_fix", self.fail(claim, draft, reason=claimed + "; found done: no close command")
+        payload.update(head=base, base=base, found_done=found)
+        review = self.review(claim, payload, reviewers)
+        if (review.get("head") != base or review.get("family") != self.review_family
+                or review.get("family") == self.draft_family or review.get("verdict") != "pass"):
+            why = review.get("reason")
+            detail = ": " + failure_tail(why) if isinstance(why, str) and why else ""
+            return "needs_fix", self.fail(claim, review, reason="found done refused by review" + detail)
+        payload["comment"] = found_done_comment(claim, found, review, self.lane)
+        receipt = self.call(claim, "close", payload)
+        if receipt.get("closed") is not True:
+            raise ValueError("close receipt is missing or does not say closed")
+        self.ledger.advance(claim, "found_done", head=base, receipt=receipt,
+                            evidence={"found": found, "review": review})
+        return "found_done", ""
+
     def once(self) -> str:
         picked = self.pick()
         if isinstance(picked, str):
@@ -401,6 +450,8 @@ class Runner:
                       else f"{self.step}: {type(exc).__name__}")
             if self.step == "land":
                 reason += "; landing uncertain; reconcile remote before retry"
+            elif self.step == "close":
+                reason += "; closing uncertain; reconcile the issue before retry"
             try:
                 self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True)
             except LostLease:
@@ -461,7 +512,7 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     if "native" in config:
         module = [sys.executable, "-m", "praxis.adapters", "--config", str(args.config.resolve())]
         commands = {step: [*module, step] for step in ("budget", "draft", "review", "check", "land", "probe",
-                                                       "release")}
+                                                       "release", "close")}
     models = table(config.get("models"))
     drafters, reviewers = roles(config, models, args, draft_order(config, datetime.now(UTC), models))
     spool = config.get("native", {}).get("trace_spool")

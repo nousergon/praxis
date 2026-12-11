@@ -1,6 +1,6 @@
 """The runner is exercised through real Postgres; only external adapters are substituted."""
 import dataclasses
-from datetime import UTC
+from datetime import UTC, datetime
 
 import pytest
 from test_runner_ledger import issue, later, ledger  # noqa: F401
@@ -505,3 +505,90 @@ def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(ledger, tm
     assert rec["step"] == "landed"
     assert rec["issue_ref"] == "example/project#1" and rec["session_id"] == beat.parent.name
     assert beat.parent.parent.name == "praxis" and beat.name == "main.json"
+
+
+BASE = "c" * 40
+FOUND = {"evidence": "src/example.py:3 already returns it; abc1234 made it",
+         "locations": ["src/example.py:3"], "excerpts": ["src/example.py:3: return expected"],
+         "commits": ["abc1234def56 Return it"], "pulls": []}
+
+
+class FoundAdapters(Adapters):
+    """The draft step reports an evidenced already-done claim; a close command is configured."""
+    commands = {"close": ["close-tool"]}
+
+    def __init__(self, verdict="pass", closed=True):
+        super().__init__(verdict=verdict, reviewed_head=BASE)
+        self.closed, self.payloads = closed, {}
+
+    def invoke(self, step, payload):
+        self.payloads[step] = dict(payload)
+        if step == "draft":
+            self.effects.append(step)
+            return {"drafted": False, "pushed": False, "found_done": FOUND, "base": BASE, "family": "openai",
+                    "reason": "draft made no changes: the drafter says done: src/example.py:3"}
+        if step == "close":
+            self.effects.append(step)
+            return {"closed": self.closed, "comment_url": "https://example.invalid/c/1"}
+        return super().invoke(step, payload)
+
+
+def test_found_done_closes_the_issue_with_the_evidence_and_the_reviewers_verdict(ledger):  # noqa: F811
+    """Brian 2026-12-11 02:26Z: an evidenced already-done claim goes to an opposite-family reviewer at the
+    exact base; on its pass the issue closes with the evidence and the verdict, with no person needed."""
+    ledger.admit(issue())
+    adapters = FoundAdapters()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS)
+    assert runner.once() == "found_done"
+    assert adapters.effects[-3:] == ["draft", "review", "close"]
+    review = adapters.payloads["review"]
+    assert (review["head"], review["base"], review["found_done"]) == (BASE, BASE, FOUND)
+    comment = adapters.payloads["close"]["comment"]
+    assert f"`{BASE}`" in comment and FOUND["evidence"] in comment and "`src/example.py:3`" in comment
+    assert "**Review verdict:** pass: review result" in comment
+    assert comment.endswith("Generated-by: Praxis (drafted by codex, reviewed by claude-api)")
+    row = ledger.get("example/project", 1)
+    assert [h["stage"] for h in row["history"]] == ["ready", "claimed", "found_done"]
+    assert (row["stage"], row["reviewed_sha"], row["receipt"]["closed"]) == ("found_done", BASE, True)
+    assert row["done_at"] is not None and row["holder"] == ""
+    today = ledger.daily(ledger.calendar.day(datetime.now(UTC)))
+    assert (today["found_done"], today["needs_fix"], today["unresolved"]) == (1, 0, 0)
+
+
+def test_found_done_refused_by_review_is_a_needs_fix_with_the_reviewers_reason(ledger):  # noqa: F811
+    ledger.admit(issue())
+    adapters = FoundAdapters(verdict="findings")
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert "close" not in adapters.effects
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"]) == ("needs_fix", "found done refused by review: review result")
+    assert row["chain_error"] is False
+
+
+def test_found_done_with_no_reviewer_of_another_family_is_a_needs_fix_and_closes_nothing(ledger):  # noqa: F811
+    ledger.admit(issue())
+    adapters = FoundAdapters()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS,
+                    review_waiver={"active": True, "until": "2999-01-01T00:00:00+00:00"})
+    assert runner.once() == "needs_fix"
+    assert adapters.effects[-1] == "draft"
+    assert ledger.get("example/project", 1)["reason"] == (
+        "draft made no changes: the drafter says done: src/example.py:3; "
+        "found done: no reviewer of another family")
+
+
+def test_found_done_no_close_command_is_a_needs_fix_before_any_review(ledger, monkeypatch):  # noqa: F811
+    ledger.admit(issue())
+    adapters = FoundAdapters()
+    monkeypatch.setattr(FoundAdapters, "commands", {})
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert "review" not in adapters.effects
+    assert ledger.get("example/project", 1)["reason"].endswith("; found done: no close command")
+
+
+def test_found_done_whose_close_receipt_does_not_say_closed_is_a_chain_error(ledger):  # noqa: F811
+    ledger.admit(issue())
+    assert Runner(ledger, FoundAdapters(closed=False), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["chain_error"] is True
+    assert row["reason"] == "close: ValueError; closing uncertain; reconcile the issue before retry"

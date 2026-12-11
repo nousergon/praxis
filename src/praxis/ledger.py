@@ -23,6 +23,12 @@ SETUP_FAILURE = (r"^(setup failed before a model call|draft: adapter command fai
                  r"(CommandFailed: git exited [0-9]{1,3}|OSError)$)")
 ACTIVE = ("claimed", "drafted", "reviewed")
 NEXT = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
+#: The terminal stage of an item whose base already met its acceptance: a drafter's evidenced claim
+#: that an opposite-family reviewer passed at that exact base, the issue closed with both (Brian
+#: 2026-12-11 02:26Z). Reached from `claimed`: nothing was drafted.
+FOUND_DONE = "found_done"
+#: Each sweep day's terminal outcomes.
+TERMINAL = ("landed", FOUND_DONE, "needs_fix")
 SHA = re.compile(r"[0-9a-f]{40}")
 #: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
 #: failure, and returned to ready by `admit` when intake admits the issue again.
@@ -358,20 +364,21 @@ class Ledger:
     def advance(self, claim: Claim, stage: str, *, head: str = "", reason: str = "",
                 receipt: dict[str, Any] | None = None, chain_error: bool = False,
                 evidence: dict[str, Any] | None = None) -> None:
-        if stage not in (*NEXT.values(), "needs_fix"):
+        if stage not in (*NEXT.values(), FOUND_DONE, "needs_fix"):
             raise ValueError("invalid transition")
         if stage != "needs_fix" and not SHA.fullmatch(head):
             raise ValueError("exact head SHA required")
         if stage == "needs_fix" and not reason.strip():
             raise ValueError("needs_fix requires a reason")
-        previous = list(ACTIVE) if stage == "needs_fix" else [next(k for k, v in NEXT.items() if v == stage)]
-        terminal = stage in ("landed", "needs_fix")
+        previous = (list(ACTIVE) if stage == "needs_fix" else ["claimed"] if stage == FOUND_DONE
+                    else [next(k for k, v in NEXT.items() if v == stage)])
+        terminal = stage in TERMINAL
         rows = self._execute("""
             WITH advanced AS (UPDATE praxis.issue_ledger SET
               stage=%s,reason=%s,chain_error=%s,updated_at=now(),
               head_sha=CASE WHEN %s='drafted' THEN %s ELSE head_sha END,
-              reviewed_sha=CASE WHEN %s='reviewed' THEN %s ELSE reviewed_sha END,
-              receipt=CASE WHEN %s='landed' THEN %s ELSE receipt END,
+              reviewed_sha=CASE WHEN %s IN ('reviewed','found_done') THEN %s ELSE reviewed_sha END,
+              receipt=CASE WHEN %s IN ('landed','found_done') THEN %s ELSE receipt END,
               holder=CASE WHEN %s THEN '' ELSE holder END,
               lease_until=CASE WHEN %s THEN NULL ELSE lease_until END,
               done_at=CASE WHEN %s THEN now() ELSE done_at END,
@@ -379,7 +386,7 @@ class Ledger:
                 'stage',%s,'at',now(),'reason',%s,'evidence',%s::jsonb,'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage=ANY(%s)
-              AND (%s=ANY(ARRAY['drafted','needs_fix']) OR head_sha=%s)
+              AND (%s=ANY(ARRAY['drafted','needs_fix','found_done']) OR head_sha=%s)
               AND (%s<>'landed' OR reviewed_sha=%s)
             RETURNING claim_token), observed AS (
               UPDATE praxis.runs SET doing=%s,last_seen=now(),updated_at=now(),
@@ -437,11 +444,11 @@ class Ledger:
                 AND (h->>'at')::timestamptz >= %s
                 AND (h->>'at')::timestamptz < %s)
             """, (ENGINE, start, end))
-        result = {name: sum(r["stage"] == name for r in rows) for name in ("landed", "needs_fix")}
+        result = {name: sum(r["stage"] == name for r in rows) for name in TERMINAL}
         result["claimed"] = len(rows)
         # Each landing names its drafter: the run's lane is the model that drafted the claimed item.
         result["drafted_by"] = {r["item"]: r["drafter"] for r in rows if r["stage"] == "landed"}
-        result["unresolved"] = sum(r["stage"] not in ("landed", "needs_fix") for r in rows)
+        result["unresolved"] = sum(r["stage"] not in TERMINAL for r in rows)
         result["chain_errors"] = sum(bool(r["chain_error"]) for r in rows)
         result["expired_leases"] = sum(any(
             str(h.get("reason", "")).startswith("lease expired") for h in r["history"]) for r in rows)
