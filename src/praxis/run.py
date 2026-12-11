@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from praxis.ledger import SHA, Claim, Issue, Ledger, LostLease
-from praxis.models import argv, uncapped_until
+from praxis.models import COMPLEXITIES, argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
 
 
@@ -193,19 +193,26 @@ class Runner:
             self.heartbeat)
         log(claim.token, "heartbeat", outcome, "praxis-" + self.lane)
 
-    def waived(self, now: datetime) -> str | None:
-        """The operator's review waiver while it is switched on and before its hard stop.
+    def waived(self, now: datetime) -> tuple[str, ...]:
+        """The complexities the operator's review waiver lands on checks alone: `{"active": true,
+        "complexities": [...]}`, with an optional aware `until` as a hard stop. An item is waived only
+        when its own complexity is listed, so a missing or unknown one is reviewed (fail closed).
 
-        Anything malformed is no waiver: review-first is the default and the fallback.
+        Off, expired or malformed waives nothing: review-first is the default and the fallback.
         """
         waiver = self.review_waiver
         try:
-            until = datetime.fromisoformat(waiver["until"])
-            if waiver.get("active") is True and until.tzinfo is not None and now < until:
-                return waiver["until"]
-        except (KeyError, TypeError, ValueError):
-            pass
-        return None
+            listed, until = waiver["complexities"], waiver.get("until")
+            if (waiver.get("active") is not True or type(listed) is not list or not listed
+                    or not all(isinstance(c, str) and c in COMPLEXITIES for c in listed)):
+                return ()
+            if until is not None:
+                stop = datetime.fromisoformat(until)
+                if stop.tzinfo is None or now >= stop:
+                    return ()
+            return tuple(dict.fromkeys(listed))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return ()
 
     def refusals(self, budget: dict[str, Any], now: datetime,
                  names: list[str]) -> dict[str, str | None]:
@@ -317,33 +324,39 @@ class Runner:
         self.ledger.advance(claim, "needs_fix", reason=reason, evidence=evidence)
         return reason
 
-    def pick(self) -> tuple[Claim, list[str], str | None] | str:
-        """Claim the first ready item for the first allowed drafter with an allowed reviewer, and
-        record that pairing with every refusal; or the idle or budget_stop outcome."""
+    def pick(self) -> tuple[Claim, list[str], bool] | str:
+        """Claim the first ready item for the first allowed drafter with an allowed reviewer (or, under
+        a review waiver, of a waived complexity), and record that pairing with every refusal and
+        whether the item's review is waived; or the idle or budget_stop outcome."""
         if self.trace_spool is not None:
             from praxis.telemetry import drain
             drain(self.ledger, self.trace_spool)
         self.ledger.recover()
-        waiver = self.waived(datetime.now(UTC))
-        names = list(dict.fromkeys(self.drafters + ([] if waiver else self.reviewers)))
+        waivable = self.waived(datetime.now(UTC))
+        names = list(dict.fromkeys(self.drafters + self.reviewers))
         budget = self.adapters.invoke("budget", {"lane": self.lane, "models": names})
         now = datetime.now(UTC)
         refusals = self.refusals(budget if isinstance(budget, dict) else {}, now, names)
         selection: dict[str, Any] = {"at": now.isoformat(), "drafters": self.drafters,
                                      "reviewers": self.reviewers, "refusals": refusals,
-                                     "review_waived_until": waiver,
+                                     "review_waived": list(waivable),
                                      "no_draft_adapter": [d for d in self.drafters
                                                           if not self.models[d]["draft"]]}
-        pairs = select(self.drafters, [] if waiver else self.reviewers, refusals, self.models, bool(waiver))
+        pairs = select(self.drafters, self.reviewers, refusals, self.models, bool(waivable))
         seen = {name: self.models[name]["visibility"] for name in self.models}
         if self.publish is not None and pairs:
             selection["published"] = self.ledger.publish(self.publish)
         for drafter, reviewers in pairs:
-            visibilities = tuple(v for v in seen[drafter] if waiver or any(v in seen[r] for r in reviewers))
+            # First an item a reviewer may see; else, under a waiver, an item of a waived complexity.
             row = self.models[drafter]
-            claim = self.ledger.claim(self.lease_seconds, complexities=tuple(row["draft"]), lane=drafter,
-                                      visibilities=visibilities, item=self.item,
-                                      declined=tuple(row["decline"])) if visibilities else None
+            reviewed = tuple(v for v in seen[drafter] if any(v in seen[r] for r in reviewers))
+            lanes = ((tuple(row["draft"]), reviewed),
+                     (tuple(c for c in row["draft"] if c in waivable), tuple(seen[drafter])))
+            claim = next((c for complexities, visibilities in lanes if complexities and visibilities
+                          and (c := self.ledger.claim(self.lease_seconds, complexities=complexities,
+                                                      lane=drafter, visibilities=visibilities,
+                                                      item=self.item, declined=tuple(row["decline"])))
+                          is not None), None)
             if claim is not None:
                 break
         else:
@@ -351,15 +364,16 @@ class Runner:
             self.ledger.record_selection(now, selection)
             return "idle" if pairs else "budget_stop"
         reviewers = [r for r in reviewers if claim.visibility in seen[r]]
+        waiver = claim.specification.get("complexity") in waivable
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
-        selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers,
+        selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers, waived=waiver,
                          item=f"{claim.repo}#{claim.issue}")
         self.ledger.record_selection(now, selection)
         self.claimed_at = ""
         self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver
 
-    def carry(self, claim: Claim, reviewers: list[str], waiver: str | None) -> tuple[str, str]:
+    def carry(self, claim: Claim, reviewers: list[str], waiver: bool) -> tuple[str, str]:
         """Draft, review, check and land one claimed item: (outcome, reason)."""
         payload: dict[str, Any] = {"repo": claim.specification.get("target_repo") or claim.repo,
                                    "tracker_repo": claim.repo, "tracker_issue": claim.issue,
@@ -385,16 +399,17 @@ class Runner:
         payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
         if waiver:
-            # Operator waiver: land on checks alone; a red line's merge is still held.
+            # Operator waiver for this complexity: land on checks alone, recorded as waived, never as
+            # a pass; a red line's merge is still held.
             self.step, self.review_family = "review", ""
             self.run_row(claim, "review", reviewer="waived")
-            review = {"head": head, "review": "waived", "waived_until": waiver, "family": "",
-                      "verdict": "pass"}
+            review = {"head": head, "review": "waived", "family": "", "verdict": "waived",
+                      "complexity": claim.specification["complexity"]}
         else:
             review = self.review(claim, payload, reviewers)
         if (review.get("head") != head or review.get("family") != self.review_family
                 or (not waiver and review.get("family") == self.draft_family)
-                or review.get("verdict") != "pass"):
+                or review.get("verdict") != ("waived" if waiver else "pass")):
             return "needs_fix", self.fail(claim, review, reason="review did not pass at the exact head"
                                           + review_evidence(review))
         self.ledger.advance(claim, "reviewed", head=head, evidence=review)
@@ -416,7 +431,7 @@ class Runner:
         return "landed", ""
 
     def found_done(self, claim: Claim, payload: dict[str, Any], draft: dict[str, Any],
-                   reviewers: list[str], waiver: str | None) -> tuple[str, str]:
+                   reviewers: list[str], waiver: bool) -> tuple[str, str]:
         """A drafter's already-done claim, with evidence the draft step read from the base: an
         opposite-family reviewer checks it at that exact base; on a pass the tracker issue is closed
         with the evidence and the verdict, and the item ends `found_done`. Fails closed: no allowed

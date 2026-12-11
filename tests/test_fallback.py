@@ -185,27 +185,96 @@ def test_a_public_only_drafter_never_claims_a_private_item(ledger):  # noqa: F81
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
-def test_review_waiver_lands_on_checks_until_its_hard_stop(ledger):  # noqa: F811
+LOW = {"active": True, "complexities": ["low"]}
+
+
+def test_review_waiver_lands_a_listed_complexity_on_checks_with_a_waived_review_row(ledger):  # noqa: F811
     ledger.admit(issue())
     pool = Pool(stopped={"codex", "gemini"})
-    later = (datetime.now(UTC) + timedelta(days=1)).isoformat()
-    assert run(ledger, pool, review_waiver={"active": True, "until": later}) == "landed"
+    assert run(ledger, pool, review_waiver=LOW) == "landed"
     assert pool.reviews == [] and "check" in pool.effects
-    row = ledger.get("example/project", 1)
-    assert row["history"][3]["evidence"]["review"] == "waived"
+    review = ledger.get("example/project", 1)["history"][3]["evidence"]
+    assert (review["review"], review["verdict"], review["complexity"]) == ("waived", "waived", "low")
     assert ledger._execute("SELECT reviewer FROM praxis.runs")[0]["reviewer"] == "waived"
+    assert (selected(ledger)["review_waived"], selected(ledger)["waived"]) == (["low"], True)
+
+
+def test_review_waiver_lands_on_checks_before_its_optional_hard_stop(ledger):  # noqa: F811
+    ledger.admit(issue())
+    later = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    pool = Pool(stopped={"codex", "gemini"})
+    assert run(ledger, pool, review_waiver={**LOW, "until": later}) == "landed"
+    assert pool.reviews == []
+
+
+def test_a_waived_complexity_lands_even_where_no_reviewer_may_see_the_item(ledger):  # noqa: F811
+    from dataclasses import replace
+    ledger.admit(replace(issue(), visibility="private"))
+    public = {**MODELS, **{name: {**MODELS[name], "visibility": ["public"]} for name in ("codex", "gemini")}}
+    pool = Pool()
+    assert run(ledger, pool, models=public, review_waiver=LOW) == "landed"
+    assert pool.reviews == []
+
+
+@pytest.mark.parametrize("complexity", ["mid", "high"])
+def test_an_unlisted_complexity_is_reviewed_by_another_family_under_a_waiver(ledger, complexity):  # noqa: F811
+    from dataclasses import replace
+    ledger.admit(replace(issue(), complexity=complexity))
+    models = {**MODELS, "claude-api": {**MODELS["claude-api"], "draft": ["low", "mid", "high"]}}
+    pool = Pool()
+    assert run(ledger, pool, models=models, review_waiver=LOW) == "landed"
+    assert pool.reviews == ["codex"]
+    assert ledger.get("example/project", 1)["history"][3]["evidence"]["verdict"] == "pass"
+    assert selected(ledger)["waived"] is False
+
+
+def test_an_unlisted_complexity_waits_for_a_reviewer_under_a_waiver(ledger):  # noqa: F811
+    from dataclasses import replace
+    ledger.admit(replace(issue(), complexity="mid"))
+    models = {**MODELS, "claude-api": {**MODELS["claude-api"], "draft": ["low", "mid", "high"]}}
+    pool = Pool(stopped={"codex", "gemini"})
+    assert run(ledger, pool, models=models, review_waiver=LOW) == "idle"
+    assert "draft" not in pool.effects and ledger.get("example/project", 1)["stage"] == "ready"
+
+
+def test_an_item_with_no_complexity_is_never_waived(ledger):  # noqa: F811
+    ledger.admit(issue())
+    ledger._execute("UPDATE praxis.issue_ledger SET specification=specification-'complexity'")
+    every = {"active": True, "complexities": ["low", "mid", "high"]}
+    pool = Pool(stopped={"codex", "gemini"})
+    assert run(ledger, pool, review_waiver=every) == "idle"
+    assert "draft" not in pool.effects and ledger.get("example/project", 1)["stage"] == "ready"
+
+
+def test_a_reviewer_answering_waived_is_no_pass(ledger):  # noqa: F811
+    ledger.admit(issue())
+    pool = Pool()
+    pool.verdict = "waived"
+    assert run(ledger, pool) == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix" and "check" not in pool.effects
 
 
 @pytest.mark.parametrize("waiver", [
-    {"active": False, "until": "2099-01-01T00:00:00+00:00"},
-    {"active": True, "until": "2000-01-01T00:00:00+00:00"},
-    {"active": True, "until": "2099-01-01"},
+    {"active": False, "complexities": ["low"]},
+    {"active": "true", "complexities": ["low"]},
+    {"active": True, "until": "2099-01-01T00:00:00+00:00"},
     {"active": True},
+    {"active": True, "complexities": []},
+    {"active": True, "complexities": "low"},
+    {"active": True, "complexities": ["low", "trivial"]},
+    {"active": True, "complexities": [["low"]]},
+    {"active": True, "complexities": ["low"], "until": "2000-01-01T00:00:00+00:00"},
+    {"active": True, "complexities": ["low"], "until": "2099-01-01"},
+    {"active": True, "complexities": ["low"], "until": "soon"},
+    ["low"],
+    "low",
 ])
 def test_off_expired_or_malformed_waiver_means_review_first(ledger, waiver):  # noqa: F811
     ledger.admit(issue())
     pool = Pool(stopped={"codex", "gemini"})
     assert run(ledger, pool, review_waiver=waiver) == "budget_stop"
+    assert "draft" not in pool.effects
 
 
 def test_gemini_route_must_be_direct_loopback_egress_with_prices():
