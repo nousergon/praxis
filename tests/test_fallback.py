@@ -200,12 +200,14 @@ def test_review_waiver_lands_a_listed_complexity_on_checks_with_a_waived_review_
     assert selected(ledger)["waived"] is True
 
 
-def test_review_waiver_lands_on_checks_before_its_optional_hard_stop(ledger):  # noqa: F811
+def test_a_complexity_waiver_outlives_the_drafter_waivers_hard_stop(ledger):  # noqa: F811
     ledger.admit(issue())
-    later = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    earlier = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    waiver = {**LOW, "drafters": ["codex"], "until": earlier}
     pool = Pool(stopped={"codex", "gemini"})
-    assert run(ledger, pool, review_waiver={**LOW, "until": later}) == "landed"
+    assert run(ledger, pool, review_waiver=waiver) == "landed"
     assert pool.reviews == []
+    assert selected(ledger)["review_waived"] == {"complexities": ["low"], "drafters": []}
 
 
 def test_a_waived_complexity_lands_even_where_no_reviewer_may_see_the_item(ledger):  # noqa: F811
@@ -263,10 +265,24 @@ def test_a_listed_drafter_lands_any_complexity_on_checks_before_the_hard_stop(le
     assert selected(ledger)["review_waived"]["drafters"] == ["claude-api"]
 
 
+def test_a_drafter_waiver_stops_at_its_until_and_the_item_is_reviewed(ledger):  # noqa: F811
+    from dataclasses import replace
+    ledger.admit(replace(issue(), complexity="mid"))
+    earlier = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    waiver = {**LOW, "drafters": ["claude-api"], "until": earlier}
+    pool = Pool()
+    assert run(ledger, pool, models=MID_DRAFTER, review_waiver=waiver) == "landed"
+    assert pool.reviews == ["codex"] and selected(ledger)["waived"] is False
+    ledger.admit(replace(issue(2), complexity="mid"))
+    pool = Pool(stopped={"codex", "gemini"})
+    assert run(ledger, pool, models=MID_DRAFTER, review_waiver=waiver) == "idle"
+    assert "draft" not in pool.effects
+
+
 def test_an_unlisted_drafter_is_reviewed_under_a_drafter_waiver(ledger):  # noqa: F811
     from dataclasses import replace
     ledger.admit(replace(issue(), complexity="mid"))
-    waiver = {"active": True, "drafters": ["codex"]}
+    waiver = {"active": True, "drafters": ["codex"], "until": "2999-01-01T00:00:00+00:00"}
     pool = Pool()
     assert run(ledger, pool, models=MID_DRAFTER, review_waiver=waiver) == "landed"
     assert pool.reviews == ["codex"]
@@ -280,7 +296,8 @@ def test_a_listed_drafter_never_lands_an_item_with_no_complexity(ledger):  # noq
     ledger.admit(issue())
     ledger._execute("UPDATE praxis.issue_ledger SET specification=specification-'complexity'")
     pool = Pool(stopped={"codex", "gemini"})
-    assert run(ledger, pool, review_waiver={"active": True, "drafters": ["claude-api"]}) == "idle"
+    waiver = {"active": True, "drafters": ["claude-api"], "until": "2999-01-01T00:00:00+00:00"}
+    assert run(ledger, pool, review_waiver=waiver) == "idle"
     assert "draft" not in pool.effects
 
 
@@ -302,17 +319,17 @@ def test_a_reviewer_answering_waived_is_no_pass(ledger):  # noqa: F811
     {"active": True, "complexities": "low"},
     {"active": True, "complexities": ["low", "trivial"]},
     {"active": True, "complexities": [["low"]]},
-    {"active": True, "complexities": ["low"], "until": "2000-01-01T00:00:00+00:00"},
-    {"active": True, "complexities": ["low"], "until": "2099-01-01"},
-    {"active": True, "complexities": ["low"], "until": "soon"},
+    {"active": True, "complexities": ["low"], "until": "2099-01-01T00:00:00+00:00"},
+    {"active": True, "complexities": ["low"], "drafters": ["claude-api"], "until": "2099-01-01"},
+    {"active": True, "complexities": ["low"], "drafters": ["claude-api"], "until": "soon"},
+    {"active": True, "complexities": ["low"], "drafters": ["claude-api"]},
+    {"active": True, "drafters": ["claude-api"]},
     {"active": True, "drafters": ["claude-api"], "until": "2000-01-01T00:00:00+00:00"},
-    {"active": True, "complexities": ["low"], "drafters": ["claude-api"], "until": "2000-01-01T00:00:00Z"},
-    {"active": True, "drafters": ["claude-api"], "until": "2099-01-01"},
-    {"active": True, "drafters": []},
-    {"active": True, "drafters": "claude-api"},
-    {"active": True, "drafters": ["claude-api", "nobody"]},
-    {"active": True, "complexities": ["low"], "drafters": []},
-    {"active": False, "drafters": ["claude-api"]},
+    {"active": True, "drafters": [], "until": "2099-01-01T00:00:00Z"},
+    {"active": True, "drafters": "claude-api", "until": "2099-01-01T00:00:00Z"},
+    {"active": True, "drafters": ["claude-api", "nobody"], "until": "2099-01-01T00:00:00Z"},
+    {"active": True, "complexities": ["low"], "drafters": [], "until": "2099-01-01T00:00:00Z"},
+    {"active": False, "drafters": ["claude-api"], "until": "2099-01-01T00:00:00Z"},
     ["low"],
     "low",
 ])

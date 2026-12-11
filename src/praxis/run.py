@@ -201,16 +201,19 @@ class Runner:
 
     def waived(self, now: datetime) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """The operator's review waiver as (complexities, drafters): `{"active": true, "complexities":
-        [...], "drafters": [...]}`, either list optional but not both, with an optional aware `until`
-        as a hard stop on the whole waiver. An item lands on checks alone when its own complexity is
-        listed or its drafter is (`waivable`); a missing or unknown complexity is always reviewed.
+        [...], "drafters": [...], "until": <aware ISO time>}`, either list optional but not both. An
+        item lands on checks alone when its own complexity is listed or its drafter is (`waivable`);
+        a missing or unknown complexity is always reviewed. `complexities` is standing; `drafters` is
+        dated and needs `until`, its hard stop, after which only the complexities stay waived.
 
-        Off, expired or malformed (an empty list, an unknown complexity or model) waives nothing:
-        review-first is the default and the fallback.
+        Off or malformed (an empty list, an unknown complexity or model, `drafters` without an aware
+        `until` or `until` without `drafters`) waives nothing: review-first is the default and the
+        fallback.
         """
         waiver, none = self.review_waiver, ((), ())
         try:
-            if waiver.get("active") is not True or not ({"complexities", "drafters"} & waiver.keys()):
+            if (waiver.get("active") is not True or not ({"complexities", "drafters"} & waiver.keys())
+                    or ("drafters" in waiver) != ("until" in waiver)):
                 return none
             known = {"complexities": COMPLEXITIES, "drafters": tuple(self.models)}
             rule = []
@@ -220,11 +223,12 @@ class Runner:
                         isinstance(v, str) and v in allowed for v in listed):
                     return none
                 rule.append(tuple(dict.fromkeys(listed)))
-            until = waiver.get("until")
-            if until is not None:
-                stop = datetime.fromisoformat(until)
-                if stop.tzinfo is None or now >= stop:
+            if "until" in waiver:
+                stop = datetime.fromisoformat(waiver["until"])
+                if stop.tzinfo is None:
                     return none
+                if now >= stop:
+                    rule[1] = ()
             return rule[0], rule[1]
         except (AttributeError, KeyError, TypeError, ValueError):
             return none
