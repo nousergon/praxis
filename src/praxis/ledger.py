@@ -256,7 +256,8 @@ class Ledger:
         self._execute(telemetry_schema)
 
     def record_run(self, claim: Claim, *, lane: str, step: str, reason: str = "",
-                   terminal: bool = False, reviewer: str = "", family: str = "") -> None:
+                   terminal: bool = False, reviewer: str = "", family: str = "",
+                   policy_rule: str | None = None, policy_sha: str | None = None) -> None:
         """The run row with its call totals from the trace rows: every call's count and cost, and the
         draft step's turns, output tokens and largest single turn, and the largest request."""
         source = "praxis-" + lane
@@ -271,19 +272,33 @@ class Ledger:
             INSERT INTO praxis.runs
             (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,state_changed_at,ended_at,
              outcome,reason,source,updated_at,call_count,cost_usd,reviewer,family,turns,tokens_out,
-             max_turn_tokens_out,max_request_tokens)
+             max_turn_tokens_out,max_request_tokens,policy_rule,policy_sha)
             SELECT %s,%s,'issue',%s,%s,%s,%s,%s,now(),now(),now(),CASE WHEN %s THEN now() END,
-                   %s,%s,%s,now(),c.n,c.usd,%s,%s,c.turns,c.tokens_out,c.max_turn,c.max_request FROM c
+                   %s,%s,%s,now(),c.n,c.usd,%s,%s,c.turns,c.tokens_out,c.max_turn,c.max_request,%s,%s FROM c
             ON CONFLICT(run_id) DO UPDATE SET doing=EXCLUDED.doing,last_seen=now(),state_changed_at=now(),
              ended_at=EXCLUDED.ended_at,outcome=EXCLUDED.outcome,reason=EXCLUDED.reason,
              updated_at=now(),call_count=EXCLUDED.call_count,cost_usd=EXCLUDED.cost_usd,
              reviewer=CASE WHEN EXCLUDED.reviewer='' THEN praxis.runs.reviewer ELSE EXCLUDED.reviewer END,
              family=CASE WHEN EXCLUDED.family='' THEN praxis.runs.family ELSE EXCLUDED.family END,
+             policy_rule=CASE WHEN EXCLUDED.doing='review' THEN EXCLUDED.policy_rule
+               ELSE praxis.runs.policy_rule END,
+             policy_sha=CASE WHEN EXCLUDED.doing='review' THEN EXCLUDED.policy_sha
+               ELSE praxis.runs.policy_sha END,
              turns=EXCLUDED.turns,tokens_out=EXCLUDED.tokens_out,
              max_turn_tokens_out=EXCLUDED.max_turn_tokens_out,max_request_tokens=EXCLUDED.max_request_tokens""",
             (claim.token, claim.token, f"{claim.repo}#{claim.issue}", f"Issue #{claim.issue}", lane,
              claim.repo, claim.issue, step, terminal, step if terminal else None, reason, source,
-             reviewer, family))
+             reviewer, family, policy_rule, policy_sha))
+
+    def record_policy(self, policy_sha: str, rows: list[dict[str, Any]]) -> None:
+        """Archive a policy atomically; repeated reads never rewrite its original copy."""
+        with self._cursor() as cur:
+            for row in rows:
+                cur.execute("""INSERT INTO praxis.model_policy
+                    (policy_sha,model,complexity,visibility,may_draft,review,reviewers)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                    (policy_sha, row["model"], row["complexity"], row["visibility"],
+                     row["may_draft"], row["review"], row["reviewers"]))
 
     def admit(self, issue: Issue, *, adopt_ready: bool = False) -> str:
         """Insert new work, explicitly adopt an unleased legacy ready issue, refresh the
@@ -575,6 +590,9 @@ class Ledger:
         result["ready"] = self._execute("SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND "
                                         "stage='ready'", (ENGINE,))[0]["n"]
         result["complete_day"] = end <= datetime.now(UTC)
+        metrics = self._execute("SELECT budget_metrics FROM praxis.sweep_day WHERE day=%s", (day,))
+        result["no_reviewer_waits"] = (metrics[0]["budget_metrics"].get("no_reviewer_waits", {})
+                                       if metrics else {})
         result["clean"] = bool(result["complete_day"] and result["landed"] >= 1 and not any(
             result[k] for k in ("unresolved", "chain_errors", "expired_leases")))
         return result
@@ -661,11 +679,20 @@ class Ledger:
         """The latest pairing decision and every refusal reason, beside the day's meters."""
         day = self.calendar.day(now)
         start, _ = self.calendar.bounds(day)
-        self._execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at,budget_metrics)
-            VALUES (%s,%s,'open',now(),jsonb_build_object('selection',%s::jsonb))
-            ON CONFLICT(day) DO UPDATE SET budget_metrics=praxis.sweep_day.budget_metrics
-              || jsonb_build_object('selection',%s::jsonb)""",
-            (day, start, Json(selection), Json(selection)))
+        with self._cursor() as cur:
+            cur.execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at,budget_metrics)
+                VALUES (%s,%s,'open',now(),jsonb_build_object('selection',%s::jsonb))
+                ON CONFLICT(day) DO UPDATE SET budget_metrics=praxis.sweep_day.budget_metrics
+                  || jsonb_build_object('selection',%s::jsonb)""",
+                (day, start, Json(selection), Json(selection)))
+            if selection.get("result") == "wait: no allowed drafter with an allowed reviewer":
+                for lane in dict.fromkeys(selection["drafters"]):
+                    cur.execute("""UPDATE praxis.sweep_day SET budget_metrics=jsonb_set(
+                        budget_metrics,'{no_reviewer_waits}',
+                        coalesce(budget_metrics->'no_reviewer_waits','{}'::jsonb) ||
+                        jsonb_build_object(%s::text,
+                          coalesce((budget_metrics->'no_reviewer_waits'->>%s)::int,0)+1))
+                        WHERE day=%s""", (lane, lane, day))
 
     def requeue(self, keys: list[tuple[str, int]], *, reason: str, before: datetime | None = None,
                 environment: str = "") -> int:

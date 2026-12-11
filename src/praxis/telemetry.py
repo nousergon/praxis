@@ -41,6 +41,13 @@ ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS family text NOT NULL DEFAULT ''
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS tokens_out bigint;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_turn_tokens_out bigint;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_request_tokens bigint;
+ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS policy_rule text;
+ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS policy_sha text;
+CREATE TABLE IF NOT EXISTS praxis.model_policy (
+ policy_sha text NOT NULL, model text NOT NULL, complexity text NOT NULL, visibility text NOT NULL,
+ may_draft boolean NOT NULL, review text NOT NULL CHECK (review IN ('required','tests_alone')),
+ reviewers text[] NOT NULL, ruling text, ruled_at timestamptz, validator_flag text,
+ written_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(policy_sha,model,complexity,visibility));
 """
 
 
