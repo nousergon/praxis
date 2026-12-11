@@ -589,34 +589,57 @@ def test_found_done_refused_by_review_is_a_needs_fix_with_the_reviewers_reason(l
     assert row["chain_error"] is False
 
 
-def test_found_done_with_no_reviewer_of_another_family_is_a_needs_fix_and_closes_nothing(
-    ledger: Ledger,
+@pytest.mark.parametrize("reviewers", [["claude-api"], ["codex"]])
+def test_draft_failed_done_under_review_waiver_is_found_done_and_not_requeued(
+    ledger: Ledger, reviewers: list[str],
 ) -> None:
+    """A no-change done claim must not become draft_failed under an active review waiver."""
     ledger.admit(issue())
     adapters = FoundAdapters()
-    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS,
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, reviewers=reviewers,
+                    work_policy={"draft": ["codex"], "review": reviewers},
                     review_waiver={"active": True, "complexities": ["low"]})
-    assert runner.once() == "needs_fix"
-    assert adapters.effects[-1] == "draft"
-    assert ledger.get("example/project", 1)["reason"] == (
-        "draft made no changes: the drafter says done: src/example.py:3; "
-        "found done: no reviewer of another family")
+    assert runner.once() == "found_done"
+    assert adapters.effects == ["budget", "draft", "close"]
+    comment = adapters.payloads["close"]["comment"]
+    assert FOUND["evidence"] in comment and f"`{BASE}`" in comment
+    assert "Review verdict:** waived: review waived by the active policy" in comment
+    assert "checked by a reviewer" not in comment
+    row = ledger.get("example/project", 1)
+    assert [h["stage"] for h in row["history"]] == ["ready", "claimed", "found_done"]
+    assert row["history"][-1]["evidence"]["found"] == FOUND
+    assert row["history"][-1]["evidence"]["review"]["verdict"] == "waived"
+    assert row["receipt"]["closed"] is True and row["done_at"] is not None
+    run = ledger.execute("SELECT outcome,reviewer,policy_rule,policy_sha FROM praxis.runs WHERE run_id=%s",
+                         (row["claim_token"],))[0]
+    assert (run["outcome"], run["reviewer"], run["policy_rule"]) == ("found_done", "waived", "tests_alone")
+    assert run["policy_sha"] == runner.policy_sha
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert ledger.get("example/project", 1)["stage"] == "found_done"
+    today = ledger.daily(ledger.calendar.day(datetime.now(UTC)))
+    assert (today["found_done"], today["needs_fix"], today["unresolved"]) == (1, 0, 0)
 
 
+@pytest.mark.parametrize("waived", [False, True])
 def test_found_done_no_close_command_is_a_needs_fix_before_any_review(
-    ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch, waived: bool,
 ) -> None:
     ledger.admit(issue())
     adapters = FoundAdapters()
     monkeypatch.setattr(FoundAdapters, "commands", {})
-    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS,
+                  review_waiver={"active": waived, "complexities": ["low"]}).once() == "needs_fix"
     assert "review" not in adapters.effects
     assert ledger.get("example/project", 1)["reason"].endswith("; found done: no close command")
 
 
-def test_found_done_whose_close_receipt_does_not_say_closed_is_a_chain_error(ledger: Ledger) -> None:
+@pytest.mark.parametrize("waived", [False, True])
+def test_found_done_whose_close_receipt_does_not_say_closed_is_a_chain_error(
+    ledger: Ledger, waived: bool,
+) -> None:
     ledger.admit(issue())
-    assert Runner(ledger, FoundAdapters(closed=False), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert Runner(ledger, FoundAdapters(closed=False), lease_seconds=60, models=MODELS,
+                  review_waiver={"active": waived, "complexities": ["low"]}).once() == "needs_fix"
     row = ledger.get("example/project", 1)
     assert row["chain_error"] is True
     assert row["reason"] == "close: ValueError; closing uncertain; reconcile the issue before retry"
