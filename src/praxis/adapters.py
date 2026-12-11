@@ -9,8 +9,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -20,8 +21,11 @@ from praxis.credit import CreditClient, CreditClosed
 from praxis.ledger import SHA
 from praxis.models import table
 from praxis.process import (
+    GATE_NOT_STARTED,
+    GATE_STARTED,
     CommandFailed,
     GateCouldNotRun,
+    GateNotStarted,
     Refusal,
     child_environment,
     failure_tail,
@@ -79,6 +83,46 @@ SEND_BACK = ("\nYour previous session's changes are in this worktree, and the ru
 CLOSING_SECONDS = 60
 #: Characters of a red gate's masked output a drafter is shown.
 RED_CHARS = 20000
+#: Seconds between a running gate's checks of its start line and its two clocks.
+GATE_POLL_SECONDS = 0.2
+
+
+def started_run(proc: subprocess.Popen[str], text: str, limit: float, deadline: float) -> tuple[str, str]:
+    """A gate's (stdout, stderr), its own `limit` charged from its GATE_STARTED line and the step's
+    `deadline` over the whole run. Queued time counts only against the deadline: at the deadline a
+    gate that has not started raises GateNotStarted, one that has raises TimeoutExpired."""
+    out: list[str] = []
+    err: list[str] = []
+    started: list[float] = []
+
+    def read(stream: Iterable[str], into: list[str], watch: bool) -> None:
+        for line in stream:
+            if watch and not started and line.strip() == GATE_STARTED:
+                started.append(time.monotonic())
+            else:
+                into.append(line)
+    readers = [threading.Thread(target=read, args=(proc.stdout, out, False), daemon=True),
+               threading.Thread(target=read, args=(proc.stderr, err, True), daemon=True)]
+    for reader in readers:
+        reader.start()
+    if proc.stdin is not None:
+        with suppress(BrokenPipeError):
+            proc.stdin.write(text)
+        proc.stdin.close()
+    while True:
+        end = min(deadline, started[0] + limit) if started else deadline
+        try:
+            proc.wait(timeout=max(0.0, min(end - time.monotonic(), GATE_POLL_SECONDS)))
+            break
+        except subprocess.TimeoutExpired:
+            if time.monotonic() < end:
+                continue
+            if not started:
+                raise GateNotStarted("the landing gate did not start before the step deadline") from None
+            raise
+    for reader in readers:
+        reader.join()
+    return "".join(out), "".join(err)
 
 
 def commit_message(payload: dict[str, Any], route: dict[str, Any]) -> str:
@@ -229,12 +273,16 @@ class GitAdapters:
         self.verdicts: dict[str, str] = {}
 
     def command(self, argv: list[str], cwd: Path, text: str = "", *,
-                environment: dict[str, str] | None = None, timeout: float | None = None) -> str:
+                environment: dict[str, str] | None = None, timeout: float | None = None,
+                deadline: float | None = None) -> str:
+        """`argv`'s stdout. With a `deadline` it is a landing gate: `timeout` runs from its start
+        line (`started_run`), never past the deadline."""
         with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True,
                               env={**child_environment(), **(environment or {})}) as proc:
             try:
-                output, errors = proc.communicate(text, timeout=timeout or self.timeout)
+                output, errors = (proc.communicate(text, timeout=timeout or self.timeout) if deadline is None
+                                  else started_run(proc, text, timeout or self.timeout, deadline))
             except BaseException:
                 proc.kill()
                 proc.wait()
@@ -367,15 +415,18 @@ class GitAdapters:
             raise Refusal("worktree changed after drafting")
         return repo, tree
 
-    def gate(self, route: dict[str, Any], base: str, head: str, tree: Path,
-             timeout: float | None = None) -> CommandFailed | None:
+    def gate(self, route: dict[str, Any], base: str, head: str, tree: Path) -> CommandFailed | None:
         """The route's landing gate on `head`, the one command both the drafter and the check step
         run: None when green, its red verdict (exit 1) otherwise. Any other status means the gate
-        could not run, and stays a chain error that carries the gate's stderr (GateCouldNotRun)."""
+        could not run, and stays a chain error that carries the gate's stderr (GateCouldNotRun).
+        Its own time limit (`timeout_seconds`) runs from its start (GATE_STARTED), never past the
+        step's deadline; a gate that never started raises GateNotStarted."""
         argv = [str(a).replace("{head}", head).replace("{base}", base) for a in route["check"]]
         try:
-            self.command(argv, tree, timeout=timeout)
+            self.command(argv, tree, timeout=self.timeout, deadline=self.deadline)
         except CommandFailed as exc:
+            if exc.returncode == GATE_NOT_STARTED:
+                raise GateNotStarted(f"the landing gate did not start: {exc.detail}") from exc
             if exc.returncode != 1:
                 raise GateCouldNotRun(exc.program, exc.returncode, exc.detail) from exc
             return exc
@@ -406,11 +457,13 @@ class GitAdapters:
         key = self.git(tree, "rev-parse", "HEAD^{tree}")
         if key not in self.verdicts:
             try:
-                red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree, self.remaining())
+                red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree)
                 self.verdicts[key] = (f"{red_detail(red)}\n{masked(red.output)[-RED_CHARS:]}\n{red.detail}"
                                       if red else "")
             except subprocess.TimeoutExpired:
                 self.verdicts[key] = "the landing gate did not finish before the draft step deadline"
+            except GateNotStarted as exc:
+                self.verdicts[key] = str(exc)
         return self.verdicts[key]
 
     def draft(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -674,11 +727,15 @@ class GitAdapters:
             return {"error": type(exc).__name__}
 
     def check(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self.deadline = time.monotonic() + self.step_seconds - CLOSING_SECONDS
         _, tree = self.pinned(payload)
         if why := self.refusal(payload, tree):
             return {"head": payload["head"], "passed": False, "detail": why}
         measures = self.measure(payload, tree)
-        red = self.gate(self.route(payload)[0], payload["base"], payload["head"], tree)
+        try:
+            red = self.gate(self.route(payload)[0], payload["base"], payload["head"], tree)
+        except GateNotStarted as exc:
+            return {"head": payload["head"], "passed": False, "detail": str(exc), "measures": measures}
         self.pinned(payload)
         if red:
             return {"head": payload["head"], "passed": False, "detail": red_detail(red), "measures": measures}

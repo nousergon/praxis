@@ -122,6 +122,21 @@ class GateCouldNotRun(CommandFailed):
     (2026-12-09: alpha-engine-config#14276 recorded only "CommandFailed: python exited 2")."""
 
 
+#: The landing gate's start contract. A route's `check` command may queue for its host first (a
+#: host-wide permit); it writes this line on stderr once it starts judging. The gate's own time
+#: limit is charged from that line, the wait only against the step's deadline (2026-12-11: gates
+#: queued for one of the host's permits timed out on time they spent waiting, never running).
+GATE_STARTED = "praxis-gate: started"
+#: The gate's exit status when its host gave up queueing (EX_TEMPFAIL): it never started.
+GATE_NOT_STARTED = 75
+
+
+class GateNotStarted(RuntimeError):
+    """The landing gate never started: still queued for its host at the step's deadline, or its
+    host gave up queueing (GATE_NOT_STARTED). It judged nothing, so it is neither a red verdict,
+    a gate that ran out of its own time, nor a gate that could not run."""
+
+
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
     names = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP")
     return {name: os.environ[name] for name in (*names, *extra) if name in os.environ}
