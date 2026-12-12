@@ -22,7 +22,8 @@ def test_schema_install_never_starts_a_cycle(
     config.write_text(json.dumps({
         "dsn_env": "PRAXIS_TEST_DSN", "command_timeout_seconds": 1, "lease_seconds": 64,
         "sweep_day": {"timezone_name": "UTC", "start_hour": 0},
-        "commands": {step: command for step in ("budget", "draft", "review", "check", "land")}, **ORDERS,
+        "commands": {step: command for step in ("budget", "draft", "review", "check", "land", "state")},
+        **ORDERS,
     }))
     monkeypatch.setenv("PRAXIS_TEST_DSN", ledger.dsn)
     monkeypatch.setattr(sys, "argv", ["praxis-run", "--config", str(config), "--install-schema"])

@@ -7,9 +7,10 @@ module in `src/praxis/` has no row here, or a row names no module.
 | Module | Owns |
 |---|---|
 | `__init__.py` | The package version |
-| `ledger.py` | The durable issue state machine: intake, withdrawal, claim (agent jobs first for agent lanes), lease, advance, requeue, the failure reason codes and their actions (`REASONS`), daily report, the per-claim spend hold, and each ready item's recorded publication verdict |
-| `run.py` | The bounded loop (claim, draft, review, checks, land, or a reviewed close or refile), model pairing and the CLI |
-| `adapters.py` | The native step adapters: worktree, draft, review prompt, model probe, checks, landing |
+| `ledger.py` | The durable issue state machine: intake, withdrawal, claim (agent jobs first for agent lanes), lease, advance, requeue, the failure reason codes and their actions (`REASONS`), daily report, the per-claim spend hold, each ready item's recorded publication verdict, and the pending-merge wait settled only by GitHub's reported pull request state |
+| `run.py` | The bounded loop (claim, draft, review, checks, open the pull request, or a reviewed close or refile), model pairing and the CLI |
+| `adapters.py` | The native step adapters: worktree, draft, review prompt, model probe, checks, pull request opening and the GitHub state read |
+| `github.py` | The GitHub REST calls: open a pull request, hand it to the repository's merge queue, and read its state; no deployment facts |
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
 | `work_policy.py` | Structural validation of inline work policies and their lane scopes and orders over configured execution settings, shared by the runner and native adapters |
 | `verdict.py` | Reviewer answers: the forced verdict tool, agent output and the one verdict object in text |
@@ -26,10 +27,11 @@ module in `src/praxis/` has no row here, or a row names no module.
 
 The ledger is the queue; the operator's lease-queue design is the contract. The operator runs
 one always-on worker per drafting lane, with a configured number of parallel slots per lane.
-Each slot loops: `run.py --lane <lane>` claims one item and carries it through draft, review,
-checks and landing, then the slot claims the next. When the queue is empty a slot waits for an
-intake or requeue notice, with a slow fallback poll; at a budget stop it idles rather than
-exits. There is no timer: `tests/test_simplicity.py` fails if a timer unit is shipped. Slots
+Each slot loops: `run.py --lane <lane>` settles any pull request GitHub has merged or refused,
+claims one item, and carries it through draft, review, checks and a pull request opened against
+the repository's native merge queue, then the slot claims the next. When the queue is empty a slot
+waits for an intake or requeue notice, with a slow fallback poll; at a budget stop it idles rather
+than exits. There is no timer: `tests/test_simplicity.py` fails if a timer unit is shipped. Slots
 share one repository checkout, so parent-repository Git commands take `process.locked` in turn.
 
 ## Simplicity guards

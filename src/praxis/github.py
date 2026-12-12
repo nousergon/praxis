@@ -1,0 +1,104 @@
+"""The GitHub calls that open a pull request and settle it through the native merge queue."""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from typing import Any, Literal, TypeGuard
+
+#: The public GitHub REST endpoint. A private deployment may name another one in its config.
+API = "https://api.github.com"
+#: A pull request's merge state as the ledger acts on it. `open` is still waiting; `unknown` is a
+#: refusal, never a landing.
+PullState = Literal["merged", "closed", "ejected", "open", "unknown"]
+#: One GitHub call: method, path, optional JSON body; the decoded JSON answer or an empty mapping.
+Transport = Callable[[str, str, dict[str, Any] | None], object]
+
+
+class GitHubError(RuntimeError):
+    """A GitHub call failed. Only its status or error class is recorded, never the response body."""
+
+
+def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def _is_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def http_transport(token: str, api: str = API) -> Transport:
+    """The real transport: one request to GitHub with the operator's token, its JSON answer decoded."""
+
+    def send(method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        request = urllib.request.Request(api + path, data=data, method=method, headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2026-03-10",
+        })
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            raise GitHubError(f"HTTP {exc.code}") from None
+        except urllib.error.URLError as exc:
+            raise GitHubError(type(exc.reason).__name__) from None
+        return json.loads(raw) if raw else {}
+
+    return send
+
+
+def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, title: str,
+                      body: str, auto_merge: bool) -> dict[str, Any]:
+    """Open the pull request from `head` to `base` and, unless `auto_merge` is false, ask GitHub to
+    merge it through the repository's configured merge action. A red line passes `auto_merge=False`:
+    its pull request stays open for a person to merge."""
+    created = transport("POST", f"/repos/{repo}/pulls",
+                        {"title": title, "head": head, "base": base, "body": body})
+    if not _is_dict(created):
+        raise GitHubError("the create response was not a pull request")
+    number = created.get("number")
+    if type(number) is not int or number < 1:
+        raise GitHubError("the create response carried no pull number")
+    url = created.get("html_url")
+    result: dict[str, Any] = {"number": number, "url": url if isinstance(url, str) else "",
+                              "auto_merge": False}
+    if auto_merge:
+        # The asynchronous merge is the REST call that hands the pull request to the repository's
+        # own merge queue; it is a request, not a merge, and GitHub's queue decides when it lands.
+        queued = transport("PUT", f"/repos/{repo}/pulls/{number}/merge-async", {"merge_action": "default"})
+        status = queued.get("status") if _is_dict(queued) else None
+        if status not in ("pending", "enqueued", "merged"):
+            raise GitHubError("GitHub did not accept the merge request")
+        result["auto_merge"] = True
+    return result
+
+
+def pull_state(transport: Transport, *, repo: str, number: int) -> PullState:
+    """A pull request's state: merged, closed unmerged, ejected from the merge queue, still open, or
+    unknown. Ejection is the last merge-queue timeline event being a removal, not an addition."""
+    pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+    if not _is_dict(pull):
+        return "unknown"
+    merged_at = pull.get("merged_at")
+    if pull.get("merged") is True or (isinstance(merged_at, str) and merged_at):
+        return "merged"
+    state = pull.get("state")
+    if state == "closed":
+        return "closed"
+    if state != "open":
+        return "unknown"
+    timeline = transport("GET", f"/repos/{repo}/issues/{number}/timeline?per_page=100", None)
+    if not _is_list(timeline):
+        return "unknown"
+    events = [event for event in timeline if _is_dict(event)]
+
+    def latest(name: str) -> str:
+        return max((str(event.get("created_at") or "") for event in events
+                    if event.get("event") == name), default="")
+
+    removed, added = latest("removed_from_merge_queue"), latest("added_to_merge_queue")
+    return "ejected" if removed and removed >= added else "open"

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
 import shutil
@@ -18,6 +19,8 @@ from typing import Any, Literal, TypeGuard, assert_never
 
 from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
+from praxis.github import API, http_transport, open_pull_request, pull_state
+from praxis.github import Transport as GitHubTransport
 from praxis.ledger import SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
@@ -36,10 +39,13 @@ from praxis.publication import decide, sent
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, VERDICTS, OutputForm, cli_text, one_object, verdict_object
 
-AdapterStep = Literal["budget", "draft", "review", "check", "land", "probe", "release", "close", "file"]
+AdapterStep = Literal["budget", "draft", "review", "check", "land", "state", "probe", "release", "close",
+                      "file"]
 ADAPTER_STEPS: tuple[AdapterStep, ...] = (
-    "budget", "draft", "review", "check", "land", "probe", "release", "close", "file",
+    "budget", "draft", "review", "check", "land", "state", "probe", "release", "close", "file",
 )
+#: The item mark whose pull request is never handed to auto-merge: a person merges it.
+RED_LINE_MARK = "red_line"
 
 
 def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
@@ -353,6 +359,8 @@ class GitAdapters:
         self.step_seconds = int(config.get("step_seconds", self.timeout))
         self.deadline = float("inf")
         self.verdicts: dict[str, str] = {}
+        #: The GitHub transport, built from the operator's config on first use; a test replaces it.
+        self.github: GitHubTransport | None = None
 
     def command(self, argv: list[str], cwd: Path, text: str = "", *,
                 environment: dict[str, str] | None = None, timeout: float | None = None,
@@ -495,9 +503,9 @@ class GitAdapters:
         return repo, tree
 
     def route(self, payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
-        """The repository's landing route and the branch this claim lands on. A route is data:
-        the branch a draft is cut from, the branch it lands on (`{claim}` names a per-claim
-        branch) and the gate argv. Landing on the base branch itself is a fast-forward."""
+        """The repository's landing route and the branch its pull request is opened against. A route
+        is data: the branch a draft is cut from (`base`), the branch whose native merge queue lands
+        it (`target`; `{claim}` names a per-claim branch) and the gate argv."""
         route = self.config.get("routes", {}).get(payload["repo"])
         if (not _is_dict(route) or not all(isinstance(route.get(k), str) and route[k]
                                            for k in ("base", "target"))
@@ -905,26 +913,47 @@ class GitAdapters:
             return {"head": payload["head"], "passed": False, "detail": red_detail(red), "measures": measures}
         return {"head": payload["head"], "passed": True, "measures": measures}
 
+    def github_transport(self) -> GitHubTransport:
+        """The operator's GitHub client: a token from the configured environment variable, sent to
+        the configured API. A missing client or token is a refusal before any pull request exists."""
+        if self.github is not None:
+            return self.github
+        github = self.config.get("github")
+        token_env = github.get("token_env") if _is_dict(github) else None
+        if not isinstance(token_env, str) or not token_env:
+            raise Refusal("no GitHub client configured")
+        token = os.environ.get(token_env, "")
+        if not token:
+            raise Refusal("no GitHub token in the configured environment")
+        api = github.get("api") if _is_dict(github) else None
+        return http_transport(token, api=api if isinstance(api, str) and api else API)
+
     def land(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Open the reviewed draft as a pull request and, unless the item is a red line, hand it to
+        the repository's native merge queue. The item waits at `pending_merge`; the runner never
+        pushes to the target branch."""
         route, target = self.route(payload)
-        repo, tree = self.pinned(payload)
-        # Refused before any push: nothing landed, so this is a certain outcome, not an
+        _, tree = self.pinned(payload)
+        # Refused before any effect: nothing was opened, so this is a certain outcome, not an
         # uncertain landing. The runner records needs_fix and intake may requeue it once.
-        landing = route.get("land_command")
-        why = self.refusal(payload, tree) or (
-            f"{target} moved since review; new review required" if not landing
-            and target == route["base"] and self.fetched(repo, target) != payload["base"] else "")
-        if why:
+        if why := self.refusal(payload, tree):
             return dict(head=payload["head"], landed=False, pushed=False, target=target, reason=why)
-        if landing:  # An operator landing, e.g. a pull request merged on green.
-            return json.loads(self.command(landing, tree, json.dumps({**payload, "target": target})))
-        self.git(tree, "merge-base", "--is-ancestor", payload["base"], payload["head"])
-        # Never forced: a per-claim branch is new, and the base branch only fast-forwards.
-        self.git(tree, "push", "origin", f"{payload['head']}:refs/heads/{target}")
-        remote = self.git(repo, "ls-remote", "origin", f"refs/heads/{target}").split()
-        if not remote or remote[0] != payload["head"]:
-            raise ValueError("landing push could not be verified")
-        return {"head": payload["head"], "landed": True, "target": target, "commit": remote[0]}
+        marks = payload["specification"].get("marks")
+        auto_merge = RED_LINE_MARK not in tuple(marks) if _is_list(marks) else True
+        message = commit_message(payload, route)
+        opened = open_pull_request(
+            self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,
+            title=message.splitlines()[0], body=message, auto_merge=auto_merge)
+        return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],
+                "url": opened["url"], "auto_merge": opened["auto_merge"], "repo": payload["repo"],
+                "target": target}
+
+    def state(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """GitHub's own state for one pending pull request: merged, closed, ejected, open or unknown."""
+        repo, pull = payload.get("repo"), payload.get("pull")
+        if not isinstance(repo, str) or not repo or type(pull) is not int or pull < 1:
+            raise ValueError("state requires a repository and pull number")
+        return {"state": pull_state(self.github_transport(), repo=repo, number=pull)}
 
     def probe(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Prove one model's route before it is listed: resolve it (an agent command must be
@@ -1025,6 +1054,8 @@ class GitAdapters:
                 return self.check(payload)
             case "land":
                 return self.land(payload)
+            case "state":
+                return self.state(payload)
             case "probe":
                 return self.probe(payload)
             case "release":
@@ -1040,8 +1071,8 @@ class GitAdapters:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("step", choices=("budget", "draft", "review", "check", "land", "probe", "release",
-                                                "close", "file"))
+    parser.add_argument("step", choices=("budget", "draft", "review", "check", "land", "state", "probe",
+                                         "release", "close", "file"))
     args = parser.parse_args()
     config, data = json.loads(args.config.read_text()), json.load(sys.stdin)
     adapters = GitAdapters({**config["native"], "models": config["models"],

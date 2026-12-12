@@ -18,7 +18,8 @@ from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
     "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
-    "issue_unclear", "found_done_refused", "checks_red", "review_findings", "draft_failed",
+    "issue_unclear", "found_done_refused", "checks_red", "review_findings", "merge_closed",
+    "merge_ejected", "merge_unknown", "draft_failed",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -32,6 +33,10 @@ RequeueBucket = Literal["requeue", "stop", "park"]
 
 def _is_list(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
+
+
+def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
 
 
 def _is_seq(value: object) -> TypeGuard[list[object] | tuple[object, ...]]:
@@ -87,6 +92,9 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "found_done_refused": (r"^found done refused by review", "to_agent: close"),
     "checks_red": (r"draft checks red|^checks did not pass at the exact head", RETRY),
     "review_findings": (r"^review did not pass at the exact head", RETRY),
+    "merge_closed": (r"^pull request closed unmerged", PARK),
+    "merge_ejected": (r"^merge queue ejected the pull request", RETRY),
+    "merge_unknown": (r"^pull request state unknown", PARK),
 }
 OTHER: ReasonCode = "draft_failed"
 #: A failure code whose requeue backs off: the gate never judged the draft, so the next claim fails the
@@ -226,6 +234,7 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold_source text NOT NU
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold_usd double precision NOT NULL DEFAULT 0;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS publication jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS pull integer;
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
@@ -619,6 +628,94 @@ class Ledger:
                                  claim.token, ENGINE))
         if not rows:
             raise LostLease("claim lost, expired, or already past drafting")
+
+    def pending_merge(self, claim: Claim, *, head: str, pull: int, receipt: dict[str, Any],
+                      evidence: dict[str, Any] | None = None) -> None:
+        """Record the pull request a reviewed draft opened and release its claim: the item waits at
+        `pending_merge` until GitHub reports the pull request merged (or its refusal). Nothing was
+        pushed to a target branch; the repository's own merge queue performs the landing."""
+        if not SHA.fullmatch(head):
+            raise ValueError("exact head SHA required")
+        if type(pull) is not int or pull < 1:
+            raise ValueError("pending_merge requires a pull number")
+        rows = self._execute("""
+            WITH advanced AS (UPDATE praxis.issue_ledger SET
+              stage='pending_merge',reason='',chain_error=false,updated_at=now(),
+              receipt=%s,pull=%s,holder='',lease_until=NULL,
+              history=history || jsonb_build_array(jsonb_build_object(
+                'stage','pending_merge','at',now(),'reason','','evidence',%s::jsonb,'run',claim_token))
+            WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
+              AND lease_until>now() AND stage='reviewed' AND head_sha=%s
+            RETURNING claim_token), observed AS (
+              UPDATE praxis.runs SET doing='pending_merge',last_seen=now(),updated_at=now(),
+                outcome='pending_merge',ended_at=now(),reason=''
+              WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)
+            SELECT claim_token FROM advanced
+            """, (Json(receipt), pull, Json(evidence or {}), claim.repo, claim.issue, ENGINE,
+                  claim.token, ENGINE, head))
+        if not rows:
+            raise LostLease("claim lost, expired, or not a reviewed draft")
+
+    def pending(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Each item waiting at `pending_merge`, oldest first: its repo, issue, pull number and the
+        receipt that names the repository the pull request lives in."""
+        if not 1 <= limit <= 10000:
+            raise ValueError("limit must be between 1 and 10000")
+        return self._execute("""
+            SELECT repo,issue,pull,receipt,claim_token FROM praxis.issue_ledger
+            WHERE engine=%s AND stage='pending_merge' AND holder='' AND lease_until IS NULL
+            ORDER BY updated_at,repo,issue LIMIT %s""", (ENGINE, limit))
+
+    def settle_merges(self, read: Callable[[str, int], str], limit: int = 100) -> dict[str, int]:
+        """Act on each pending pull request from GitHub's own state (`read(repo, pull)`): merged is
+        landed; closed unmerged is needs_fix; a queue ejection is needs_fix; still open waits; an
+        unknown state, a missing pull number or a read that cannot answer is a refusal with its
+        reason, never landed. Returns the count of each state acted on (open included)."""
+        counts = {"merged": 0, "closed": 0, "ejected": 0, "unknown": 0, "open": 0}
+        for row in self.pending(limit):
+            receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
+            repo = str(receipt.get("repo") or row["repo"])
+            url = str(receipt.get("url") or "")
+            pull = row["pull"]
+            if type(pull) is not int or pull < 1:
+                state, why = "unknown", "no pull number recorded"
+            else:
+                try:
+                    state, why = str(read(repo, pull)), ""
+                except Exception as exc:  # noqa: BLE001 - an unanswered read is unknown, never landed.
+                    state, why = "unknown", type(exc).__name__
+            if state == "open":
+                counts["open"] += 1
+            elif state == "merged":
+                counts["merged"] += self._settle_merge(row, "landed", "merged", "merged")
+            elif state == "closed":
+                why = f"pull request closed unmerged: {url}"
+                counts["closed"] += self._settle_merge(row, "needs_fix", why, "closed")
+            elif state == "ejected":
+                why = f"merge queue ejected the pull request: {url}"
+                counts["ejected"] += self._settle_merge(row, "needs_fix", why, "ejected")
+            else:
+                why = f"pull request state unknown: {why or state}"
+                counts["unknown"] += self._settle_merge(row, "needs_fix", why, "unknown")
+        return counts
+
+    def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str) -> int:
+        """Move one pending row to its settled stage and record the reason and its run outcome."""
+        rows = self._execute("""
+            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,updated_at=now(),since=now(),
+              done_at=CASE WHEN %s='landed' THEN now() ELSE done_at END,holder='',lease_until=NULL,
+              history=history || jsonb_build_array(jsonb_build_object(
+                'stage',%s,'at',now(),'reason',%s,'state',%s,'pull',pull,'run',claim_token))
+            WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge'
+            RETURNING claim_token""", (stage, why, stage, stage, why, state,
+                                       row["repo"], row["issue"], ENGINE))
+        if not rows:
+            return 0
+        token = rows[0]["claim_token"]
+        if isinstance(token, str) and token:
+            self._execute("""UPDATE praxis.runs SET outcome=%s,reason=%s,updated_at=now(),
+                ended_at=coalesce(ended_at,now()) WHERE run_id=%s""", (stage, why, token))
+        return 1
 
     def recover(self) -> int:
         """Expired runs require reconciliation, never blind retries of external effects."""
