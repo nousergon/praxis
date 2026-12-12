@@ -382,8 +382,9 @@ class GitAdapters:
                 # Kept for the caller only; a gate prints its verdict on stdout, not stderr.
                 failed.output = output[-65536:]
                 raise failed
-        if len(output.encode()) > 1024 * 1024:
-            raise ValueError("command output too large")
+        size = len(output.encode())
+        if size > 1024 * 1024:
+            raise ValueError(f"stdout over limit: {size} bytes")
         return output.strip()
 
     def client(self, name: str, payload: dict[str, Any] | None = None) -> CreditClient | ChatClient:

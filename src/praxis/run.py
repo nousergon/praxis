@@ -97,8 +97,9 @@ class CommandAdapters:
                     errors.seek(max(0, errors.tell() - 65536))
                     summary = failure_summary(errors.read(65536).decode("utf-8", errors="replace"))
                     raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode, summary)
-            if output.tell() > 1024 * 1024:
-                raise ValueError("adapter response too large")
+            size = output.tell()
+            if size > 1024 * 1024:
+                raise ValueError(f"stdout over limit: {size} bytes")
             output.seek(0)
             result = json.load(output)
         if not _is_dict(result):
