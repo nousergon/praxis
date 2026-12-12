@@ -12,7 +12,7 @@ import psycopg2
 import psycopg2.extras
 import pytest
 
-from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode
+from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode, code
 
 if TYPE_CHECKING:
     from praxis.run import Runner
@@ -283,6 +283,9 @@ REASON_EXAMPLES: dict[ReasonCode, str] = {
     "found_done_refused": "found done refused by review: the total is still wrong",
     "checks_red": "draft refused before push: draft checks red: tests red | failing: test_total",
     "review_findings": "review did not pass at the exact head: the total skips refunds",
+    "merge_closed": "pull request closed unmerged: https://github.example/pull/7",
+    "merge_ejected": "merge queue ejected the pull request: https://github.example/pull/7",
+    "merge_unknown": "pull request state unknown: GitHubError",
     "draft_failed": "draft: ValueError",
 }
 
@@ -487,6 +490,79 @@ def test_a_pull_request_waiting_on_merge_is_never_requeued_or_readmitted(ledger:
     assert ledger.admit(issue(), adopt_ready=True) == ""
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix" and row["reason"] == why
+
+
+def waiting(ledger: Ledger, number: int = 1, pull: int = 7) -> Claim:
+    """Carry one item to `pending_merge` with a pull request recorded."""
+    ledger.admit(issue(number))
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=pull,
+                         receipt={"repo": "example/project", "url": f"https://github.example/pull/{pull}"})
+    return claim
+
+
+def test_pending_merge_records_the_pull_request_and_leaves_no_lease(ledger: Ledger) -> None:
+    waiting(ledger)
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["pull"], row["holder"], row["lease_until"], row["done_at"]) == (
+        "pending_merge", 7, "", None, None)
+    assert ledger.recover() == 0  # an expired-claim sweep never touches a waiting merge
+    assert ledger.get("example/project", 1)["stage"] == "pending_merge"
+
+
+def test_a_merged_pull_request_lands_the_item_only_after_github_reports_it(ledger: Ledger) -> None:
+    waiting(ledger)
+    counts = ledger.settle_merges(lambda _repo, _pull: "open")
+    assert counts["open"] == 1 and ledger.get("example/project", 1)["stage"] == "pending_merge"
+    counts = ledger.settle_merges(lambda _repo, _pull: "merged")
+    row = ledger.get("example/project", 1)
+    assert counts["merged"] == 1 and row["stage"] == "landed" and row["done_at"] is not None
+    assert row["receipt"]["url"] == "https://github.example/pull/7"
+    assert ledger.execute("SELECT outcome FROM praxis.runs WHERE run_id=%s",
+                          (row["claim_token"],))[0]["outcome"] == "landed"
+
+
+def test_a_pull_request_closed_unmerged_is_needs_fix(ledger: Ledger) -> None:
+    waiting(ledger)
+    assert ledger.settle_merges(lambda _repo, _pull: "closed")["closed"] == 1
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix"
+    assert row["reason"].startswith("pull request closed unmerged: https://github.example/pull/7")
+    assert code(row["reason"]) == "merge_closed"
+
+
+def test_a_merge_queue_ejection_is_needs_fix(ledger: Ledger) -> None:
+    waiting(ledger)
+    assert ledger.settle_merges(lambda _repo, _pull: "ejected")["ejected"] == 1
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix"
+    assert row["reason"].startswith("merge queue ejected the pull request: https://github.example/pull/7")
+    assert code(row["reason"]) == "merge_ejected"
+
+
+def test_an_unknown_pull_request_state_is_a_refusal(ledger: Ledger) -> None:
+    waiting(ledger)
+    assert ledger.settle_merges(lambda _repo, _pull: "")["unknown"] == 1
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix"
+    assert row["reason"].startswith("pull request state unknown: ")
+    assert code(row["reason"]) == "merge_unknown"
+
+
+def test_a_github_api_error_is_an_unknown_state_never_landed(ledger: Ledger) -> None:
+    from praxis.github import GitHubError
+    waiting(ledger)
+
+    def failing(_repo: str, _pull: int) -> str:
+        raise GitHubError("HTTP 503")
+
+    assert ledger.settle_merges(failing)["unknown"] == 1
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix"
+    assert row["reason"] == "pull request state unknown: GitHubError"
 
 
 def legacy(number: int, stage: str, *, holder: str = "", lease: str = "NULL", engine: str = "") -> None:

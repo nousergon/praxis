@@ -69,10 +69,10 @@ class CommandAdapters:
     """
     def __init__(self, commands: dict[str, list[str]], timeout_seconds: int) -> None:
         required = {"budget", "draft", "review", "check", "land"}
-        optional = {"probe", "release", "close", "file"}
+        optional = {"state", "probe", "release", "close", "file"}
         if not required <= set(commands) <= required | optional or not all(map(argv, commands.values())):
-            raise ValueError("five step argv command lists, and optionally probe, release, close and file, "
-                             "are required")
+            raise ValueError("five step argv command lists, and optionally state, probe, release, close "
+                             "and file, are required")
         if not 1 <= timeout_seconds <= 3600:
             raise ValueError("invalid command timeout")
         self.commands = commands
@@ -536,14 +536,15 @@ class Runner:
         receipt = self.call(claim, "land", payload)
         if reason := self.refused(claim, "land", receipt):
             return "needs_fix", reason
-        commit = receipt.get("commit", "")
-        if (receipt.get("head") != head or receipt.get("landed") is not True
-                or not receipt.get("target") or receipt.get("target") != payload["target"]
-                or not isinstance(commit, str) or not SHA.fullmatch(commit)):
-            raise ValueError("landing receipt is missing or inconsistent")
-        self.ledger.advance(claim, "landed", head=head, receipt=receipt,
-                            evidence={"check": check, "receipt": receipt})
-        return "landed", ""
+        pull = receipt.get("pull")
+        if (receipt.get("head") != head or receipt.get("pending_merge") is not True
+                or type(pull) is not int or pull < 1
+                or not isinstance(receipt.get("url"), str) or not receipt["url"]
+                or not receipt.get("target") or receipt.get("target") != payload["target"]):
+            raise ValueError("pull request receipt is missing or inconsistent")
+        self.ledger.pending_merge(claim, head=head, pull=pull, receipt=receipt,
+                                  evidence={"check": check, "receipt": receipt})
+        return "pending_merge", ""
 
     def settle(self, kind: SettledKind, claim: Claim, payload: dict[str, Any], draft: dict[str, Any],
                reviewers: list[str], waiver: bool) -> tuple[str, str]:
@@ -588,7 +589,18 @@ class Runner:
         self.ledger.advance(claim, stage, head=base, receipt=receipt, reason=reason, evidence=evidence)
         return stage, reason
 
+    def reconcile(self) -> dict[str, int]:
+        """Settle every item waiting at `pending_merge` from the operator's `state` step: merged lands
+        it, a closed or ejected pull request is needs_fix, an unknown state is a refusal. Absent the
+        step, nothing is settled and the items keep waiting."""
+        if "state" not in getattr(self.adapters, "commands", {}):
+            return {}
+        return self.ledger.settle_merges(
+            lambda repo, pull: str(self.adapters.invoke("state", {"repo": repo, "pull": pull})
+                                   .get("state", "")))
+
     def once(self) -> str:
+        self.reconcile()
         picked = self.pick()
         if isinstance(picked, str):
             return picked
@@ -613,6 +625,13 @@ class Runner:
             self.run_row(claim, outcome, reason=reason, terminal=True)
             self.reason = reason
             self.release(claim)
+        if outcome == "pending_merge" and self.reconcile():
+            row = self.ledger.get(claim.repo, claim.issue)
+            if row["stage"] in ("landed", "needs_fix"):
+                outcome = str(row["stage"])
+                reason = str(row["reason"]) if outcome == "needs_fix" else ""
+                self.run_row(claim, outcome, reason=reason, terminal=True)
+                self.reason = reason
         return outcome
 
     def release(self, claim: Claim) -> None:
@@ -667,8 +686,8 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
             module = [sys.executable, "-c",
                       "from praxis.work_policy import adapter_main; adapter_main()",
                       str(args.config.resolve())]
-        commands = {step: [*module, step] for step in ("budget", "draft", "review", "check", "land", "probe",
-                                                       "release", "close", "file")}
+        commands = {step: [*module, step] for step in ("budget", "draft", "review", "check", "land",
+                                                       "state", "probe", "release", "close", "file")}
     else:
         raw_commands = config.get("commands")
         if not _is_dict(raw_commands):

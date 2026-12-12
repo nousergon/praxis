@@ -13,7 +13,7 @@ from test_runner import MODELS
 from praxis.adapters import GitAdapters
 from praxis.credit import CreditClient
 from praxis.ledger import SHA
-from praxis.process import CommandFailed, GateCouldNotRun
+from praxis.process import CommandFailed, GateCouldNotRun, Refusal
 
 Repository = tuple[GitAdapters, Path, Path]
 
@@ -59,6 +59,32 @@ def _stub_client(
     monkeypatch.setattr(adapter, "client", get_client)
 
 
+class FakeGitHub:
+    """A fake GitHub transport: the calls it received, and the states a test asks it to answer."""
+    PULL = 7
+    URL = "https://github.example.test/example/project/pull/7"
+
+    def __init__(self, state: str = "open") -> None:
+        self.state = state
+        self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        self.calls.append((method, path, body))
+        if method == "POST" and path == "/repos/example/project/pulls":
+            return {"number": self.PULL, "html_url": self.URL, "state": "open"}
+        if method == "PUT" and path == f"/repos/example/project/pulls/{self.PULL}/merge-async":
+            return {"status": "enqueued"}
+        if method == "GET" and "/timeline" in path:
+            return [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"},
+                    *([{"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:01:00Z"}]
+                      if self.state == "ejected" else [])]
+        if method == "GET" and "/pulls/" in path:
+            merged = self.state == "merged"
+            return {"state": "closed" if self.state == "closed" else "open", "merged": merged,
+                    "merged_at": "2026-01-01T00:02:00Z" if merged else None}
+        return {}
+
+
 def git(path: Path | str, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
 
@@ -90,7 +116,9 @@ def repository(tmp_path: Path) -> Repository:
                            "import json,sys; p=json.load(sys.stdin); "
                            "print(json.dumps(dict(allowed=True,head=p[\"head\"])))"],
     }
-    return GitAdapters(config), repo, remote
+    adapter = GitAdapters(config)
+    adapter.github = FakeGitHub()
+    return adapter, repo, remote
 
 
 def payload() -> dict[str, Any]:
@@ -99,59 +127,71 @@ def payload() -> dict[str, Any]:
                               "acceptance": ["File has the new value"]}}
 
 
-def test_draft_checks_and_fast_forward_stage(repository: Repository) -> None:
+def test_a_reviewed_draft_opens_a_pull_request_and_hands_it_to_the_merge_queue(
+    repository: Repository,
+) -> None:
     adapter, repo, remote = repository
-    p = payload()
+    p = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
     p.update(adapter.invoke("draft", p))
     assert git(repo, "show", p["head"] + ":example.txt") == "after"
     assert adapter.invoke("check", p)["passed"] is True
+    github = FakeGitHub()
+    adapter.github = github
     receipt = adapter.invoke("land", p)
-    assert receipt["landed"] is True
-    assert git(remote, "rev-parse", "stage") == p["head"]
-    assert git(remote, "rev-parse", "main") == p["base"]
-    assert git(repo, "status", "--porcelain") == ""
+    assert receipt == {"head": p["head"], "pending_merge": True, "pull": 7,
+                       "url": FakeGitHub.URL, "auto_merge": True, "repo": "example/project",
+                       "target": "stage"}
+    # The adapter never pushes to the target: the repository's queue is the only landing path.
+    assert git(remote, "rev-parse", "stage") != p["head"]
+    assert github.calls[:2] == [
+        ("POST", "/repos/example/project/pulls",
+         {"title": "Implement project-I1", "head": "praxis/test-claim", "base": "stage",
+          "body": "Implement project-I1\n\nTracker: project-I1\nDrafted-by: codex"}),
+        ("PUT", "/repos/example/project/pulls/7/merge-async", {"merge_action": "default"}),
+    ]
 
 
-def test_a_land_command_route_hands_the_exact_head_to_the_operator_and_returns_its_receipt(
+def test_a_red_line_item_opens_its_pull_request_without_auto_merge(repository: Repository) -> None:
+    adapter, _, _ = repository
+    github = FakeGitHub()
+    adapter.github = github
+    p = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1,
+         "specification": {**payload()["specification"], "marks": ["red_line"]}}
+    p.update(adapter.invoke("draft", p))
+    receipt = adapter.invoke("land", p)
+    assert receipt["pending_merge"] is True and receipt["auto_merge"] is False
+    assert [call[:2] for call in github.calls] == [
+        ("POST", "/repos/example/project/pulls")]  # no merge request: a person merges it
+
+
+@pytest.mark.parametrize("state", ["open", "merged", "closed", "ejected"])
+def test_the_state_step_reads_the_pull_request_through_github(
+    repository: Repository, state: str,
+) -> None:
+    adapter, _, _ = repository
+    adapter.github = FakeGitHub(state=state)
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7}) == {"state": state}
+
+
+def test_a_missing_github_client_is_a_refusal_before_opening_a_pull_request(
     repository: Repository,
 ) -> None:
-    adapter, _, remote = repository
-    landing = ("import json,sys; p=json.load(sys.stdin); print(json.dumps(dict(head=p['head'], landed=True, "
-               "target=p['target'], commit=p['head'], branch=p['branch'], issue=p['issue'])))")
-    adapter.config["routes"]["example/project"].update(
-        base="main", target="main", trailer="Closes #{issue}", land_command=[sys.executable, "-c", landing])
-    p = {**payload(), "tracker_repo": "tracker"}
-    p.update(adapter.invoke("draft", p))
-    assert (git(remote, "log", "-1", "--format=%B", p["head"])
-            == "Implement tracker-I1\n\nCloses #1\nDrafted-by: codex")
-    receipt = adapter.invoke("land", p)
-    assert receipt == {"head": p["head"], "landed": True, "target": "main", "commit": p["head"],
-                       "branch": p["branch"], "issue": 1}
-    # The operator lands it; the adapter itself never pushes to the target.
-    assert git(remote, "rev-parse", "main") == p["base"]
+    adapter, _, _ = repository
+    adapter.github = None
+    adapter.config.pop("github", None)
+    with pytest.raises(Refusal, match="no GitHub client configured"):
+        adapter.invoke("state", {"repo": "example/project", "pull": 7})
 
 
-def test_a_per_claim_route_lands_on_its_own_branch_cut_from_its_base(repository: Repository) -> None:
-    adapter, repo, remote = repository
-    adapter.config["routes"]["example/project"].update(base="main", target="batch/praxis-{claim}")
-    (repo / "main-only.txt").write_text("main ahead")
-    git(repo, "add", ".")
-    git(repo, "commit", "-m", "main ahead")
-    git(repo, "push", "origin", "main")
-    p = {**payload(), "tracker_repo": "tracker"}
-    p.update(adapter.invoke("draft", p))
-    assert p["base"] == git(remote, "rev-parse", "main") and p["target"] == "batch/praxis-test-claim"
-    assert (git(remote, "log", "-1", "--format=%B", p["head"])
-            == "Implement tracker-I1\n\nTracker: tracker-I1\nDrafted-by: codex")
-    assert adapter.invoke("check", p)["passed"] is True
-    git(repo, "commit", "--allow-empty", "-m", "main moved")
-    git(repo, "push", "origin", "main")
-    # Only a landing on the base branch itself needs the base unmoved.
-    receipt = adapter.invoke("land", p)
-    assert receipt == {"head": p["head"], "landed": True, "target": "batch/praxis-test-claim",
-                       "commit": p["head"]}
-    assert git(remote, "rev-parse", "batch/praxis-test-claim") == p["head"]
-    assert git(remote, "rev-parse", "stage") != p["head"]
+def test_a_missing_github_token_is_a_refusal_before_opening_a_pull_request(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, _, _ = repository
+    adapter.github = None
+    adapter.config["github"] = {"token_env": "PRAXIS_ABSENT_GITHUB_TOKEN"}
+    monkeypatch.delenv("PRAXIS_ABSENT_GITHUB_TOKEN", raising=False)
+    with pytest.raises(Refusal, match="no GitHub token in the configured environment"):
+        adapter.invoke("state", {"repo": "example/project", "pull": 7})
 
 
 @pytest.mark.parametrize("route", [None, {"base": "main", "target": ""}, {"base": "main", "target": "x"}])
@@ -163,21 +203,6 @@ def test_a_repository_with_no_landing_route_is_refused_before_any_effect(
     with pytest.raises(Exception, match="no landing route configured for the repository"):
         adapter.invoke("draft", payload())
     assert "praxis/" not in git(remote, "for-each-ref", "--format=%(refname)")
-
-
-def test_stage_movement_refuses_landing(repository: Repository) -> None:
-    adapter, repo, remote = repository
-    p = payload()
-    p.update(adapter.invoke("draft", p))
-    (repo / "another.txt").write_text("concurrent")
-    git(repo, "add", ".")
-    git(repo, "commit", "-m", "concurrent")
-    git(repo, "push", "origin", "HEAD:stage")
-    moved = git(remote, "rev-parse", "stage")
-    receipt = adapter.invoke("land", p)
-    assert receipt == {"head": p["head"], "landed": False, "pushed": False, "target": "stage",
-                       "reason": "stage moved since review; new review required"}
-    assert git(remote, "rev-parse", "stage") == moved
 
 
 def test_draft_outside_issue_files_is_refused_before_push(repository: Repository) -> None:

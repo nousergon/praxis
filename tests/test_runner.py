@@ -26,11 +26,16 @@ MODELS = table({
 
 
 class Adapters:
+    #: The landing steps this fake implements: `state` answers from `self.pull_state` (merged unless a
+    #: test says otherwise), so an opened pull request settles in the same run.
+    commands: ClassVar[dict[str, list[str]]] = {"state": ["fake"]}
+
     def __init__(self, verdict: str = "pass", reviewed_head: str = HEAD, checks: bool = True) -> None:
         self.verdict = verdict
         self.reviewed_head = reviewed_head
         self.checks = checks
         self.effects: list[str | tuple[str, object]] = []
+        self.pull_state = "merged"
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         self.effects.append(step)
@@ -52,7 +57,11 @@ class Adapters:
         if step == "check":
             return {"head": HEAD, "passed": self.checks}
         if step == "land":
-            return {"head": HEAD, "landed": True, "target": "stage", "commit": "b" * 40}
+            return {"head": HEAD, "pending_merge": True, "pull": 3,
+                    "url": "https://github.example.test/example/project/pull/3",
+                    "auto_merge": True, "repo": "example/project", "target": "stage"}
+        if step == "state":
+            return {"state": self.pull_state}
         raise AssertionError(step)
 
 
@@ -62,11 +71,12 @@ def test_success_records_complete_chain(ledger: Ledger) -> None:
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "landed"
     row = ledger.get("example/project", 1)
     assert [r["stage"] for r in row["history"]] == [
-        "ready", "claimed", "drafted", "reviewed", "landed"]
+        "ready", "claimed", "drafted", "reviewed", "pending_merge", "landed"]
     assert row["reviewed_sha"] == HEAD
     assert row["receipt"]["target"] == "stage"
+    assert row["pull"] == 3
     assert row["lease_until"] is None
-    assert adapters.effects == ["budget", "draft", "review", "check", "land"]
+    assert adapters.effects == ["budget", "draft", "review", "check", "land", "state"]
 
 
 @pytest.mark.parametrize("verdict,reviewed,checks", [
@@ -387,7 +397,7 @@ def test_tracker_identity_is_distinct_from_code_repository(ledger: Ledger) -> No
 
     class Captures(Adapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
-            if step != "budget":
+            if step not in ("budget", "state"):
                 assert payload["repo"] == "example/code"
                 assert payload["tracker_repo"] == "example/project"
                 assert payload["tracker_issue"] == 1
@@ -472,7 +482,7 @@ def test_release_removes_every_claims_worktree_whatever_the_outcome(ledger: Ledg
     ledger.admit(issue())
 
     class Releasing(Adapters):
-        commands: ClassVar[dict[str, list[str]]] = {"release": ["release"]}
+        commands: ClassVar[dict[str, list[str]]] = {**Adapters.commands, "release": ["release"]}
 
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "release":
@@ -486,7 +496,9 @@ def test_release_removes_every_claims_worktree_whatever_the_outcome(ledger: Ledg
     outcome = Runner(ledger, adapters, lease_seconds=60, models=MODELS).once()
     assert outcome == ("landed" if ending == "landed" else "needs_fix")
     released = [e for e in adapters.effects if isinstance(e, tuple)]
-    assert len(released) == 1 and adapters.effects[-1] == released[0] and released[0][1]
+    assert len(released) == 1 and released[0][1]
+    if "land" in adapters.effects:
+        assert adapters.effects.index(released[0]) > adapters.effects.index("land")
 
 
 def test_setup_failed_before_a_model_call_returns_the_item_to_ready_and_holds_the_lane(

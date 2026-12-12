@@ -10,7 +10,8 @@ The runner reuses `praxis.issue_ledger`, keyed by the actual tracker `(repo, iss
 Schema installation is additive and does not adopt, reset or rewrite legacy rows.
 Only rows with `engine = 'praxis-run'` can be claimed by this implementation.
 
-Stages are ready, claimed, drafted, reviewed, needs_fix, landed, found_done, refiled and withdrawn.
+Stages are ready, claimed, drafted, reviewed, pending_merge, needs_fix, landed, found_done, refiled
+and withdrawn.
 Admission validates nonempty Files, Checks and Acceptance plus known visibility and complexity.
 The operator must establish that the issue is open, dependency-free and authorized before admission.
 Admission returns what it wrote: `admitted`, `adopted`, `refreshed`, or nothing. It overwrites
@@ -118,15 +119,19 @@ adapter, claiming work or changing the schema.
 Configuration supplies command_timeout_seconds, lease_seconds, old_engine_files,
 sweep_day (timezone_name as an IANA timezone and start_hour as a local hour), the model
 table with its draft and review orders ([the model table](credit-lane.md#the-model-table)), and either:
-- commands: budget, draft, review, check and land (optionally probe), each an argv list; or
+- commands: budget, draft, review, check and land (optionally state, probe), each an argv list; or
 - native: repositories (target identity to existing checkout path), worktrees directory,
-  routes, policy_command, budget_command and timeout_seconds.
+  routes, policy_command, budget_command, timeout_seconds, and github (token_env naming the
+  environment variable that holds the token, and optionally api for a non-public endpoint).
 
 Every command consumes JSON on stdin and emits one JSON object. No shell is involved.
 The outer command deadline kills the process group. The fixed lease must cover all four
 effectful command deadlines plus at least 60 seconds. Worktrees remain available for diagnosis.
+The optional `state` step receives `{"repo", "pull"}` and answers `{"state"}` from GitHub; the
+runner runs it before claiming, so a merged pull request becomes the day's landing and a closed,
+ejected or unknown one becomes its recorded reason.
 
-Only draft and review may call a model. Budget, policy, checks and landing must be deterministic.
+Only draft and review may call a model. Budget, policy, checks, landing and state must be deterministic.
 Budget returns a `models` object keyed by `draft` and `review`, each containing usage_percent,
 observed_at, window_start, window_end (timezone-aware ISO timestamps), daily_allowance_points,
 max_age_seconds, pace_cap_percent and pace_hours. The pace line is
@@ -144,21 +149,23 @@ Private configuration sets the allowance and normalizes the operator's existing 
 Policy consumes the pinned payload and returns allowed:true plus the same head only for work
 inside the operator's merge authority; it must enforce reserved paths and holds.
 Each target repository has one route, as data: `base` (the branch a draft is cut from),
-`target` (the branch it lands on; `{claim}` makes a per-claim branch) and `check` (the
-repository's actual gate argv; `{base}` and `{head}` are substituted). Exit 1 is a red verdict.
-A repository with no route is refused before any effect.
-Optional route fields: `trailer` (the commit's anchored line; `{tracker}` and `{issue}` are
-substituted, default `Tracker: {tracker}`) and `land_command` (an operator argv that receives the
-reviewed, checked payload on stdin and lands it, for example as a pull request merged on green;
-it returns the landing receipt, or `landed: false, pushed: false` with a reason for a certain
-non-landing, which the runner records as needs_fix).
+`target` (the branch the pull request is opened against, whose native merge queue lands it;
+`{claim}` makes a per-claim branch) and `check` (the repository's actual gate argv; `{base}` and
+`{head}` are substituted). Exit 1 is a red verdict. A repository with no route is refused before
+any effect.
+Optional route field: `trailer` (the commit's anchored line; `{tracker}` and `{issue}` are
+substituted, default `Tracker: {tracker}`).
 
 The native adapter cuts a `praxis/` branch directly from the fetched base commit before drafting.
 It rejects changes outside the issue's Files, commits with a `Tracker:` trailer naming the tracker
 issue, pushes the isolated branch, asks the API reviewer about the complete pinned diff, runs
-policy and checks, then pushes the exact head to the target without forcing. When the target is
-the base branch itself it fast-forwards, and if that branch moved it refuses; it never silently
-changes the reviewed commit.
+policy and checks, then opens a pull request from that branch to the route's target and asks
+GitHub to merge it through the repository's configured merge action. A red-line item opens the
+same pull request but is never handed to auto-merge: a person merges it. Praxis never pushes to
+the target branch. The item records the pull request and waits at `pending_merge`; a later loop
+reads GitHub's state. Merged is `landed`; closed unmerged or ejected from the merge queue is
+`needs_fix` with its reason; an unknown state, or a read that cannot answer, is a refusal with its
+reason and is never recorded as landed.
 Configure the draft command with workspace sandboxing and without network/production credentials.
 The reviewer uses the API key named by key_env and returns pass/findings with a reason.
 A review is only an input to the deterministic gates, never permission to widen authority.

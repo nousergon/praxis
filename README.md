@@ -26,8 +26,9 @@ decides, from recorded facts only.
    reviews which. The reviewer is always a different family from the author.
 3. **Reviews before new work.** A model takes no new item while it owes a review.
 4. **Verdict at the exact commit.** A review counts only for the commit it read.
-5. **Plain landing.** Base branch merged in, the other family's verdict at the
-   head, the repository's own checks green, then an ordinary merge.
+5. **Plain landing.** The other family's verdict at the head, the repository's
+   own checks green, then a pull request handed to the repository's native merge
+   queue. A red line's pull request is never handed to auto-merge.
 6. **One stop per model.** Each model runs to its own usage line or budget, then
    pauses until the next period.
 7. **Output per unit of usage is the measure.** Landed changes per usage point or
