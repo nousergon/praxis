@@ -229,6 +229,7 @@ def test_review_waiver_lands_a_listed_complexity_on_checks_with_a_waived_review_
     assert pool.reviews == [] and "check" in pool.effects
     review = ledger.get("example/project", 1)["history"][3]["evidence"]
     assert (review["review"], review["verdict"], review["complexity"]) == ("waived", "waived", "low")
+    assert review["reason"] == "review waived by the active policy"
     assert ledger.execute("SELECT reviewer FROM praxis.runs")[0]["reviewer"] == "waived"
     assert selected(ledger)["review_waived"] == {"complexities": ["low"], "drafters": []}
     assert selected(ledger)["waived"] is True
