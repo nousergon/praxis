@@ -294,6 +294,7 @@ def test_command_timeout_is_bounded(tmp_path: Path) -> None:
     ("import json; json.loads('private-response-content')", "JSONDecodeError line=1 column=1"),
     ("from urllib.error import HTTPError; raise HTTPError('https://private.invalid', 403, "
      "'private-response-content', {}, None)", "HTTPError status=403"),
+    ("from praxis.github import GitHubError; raise GitHubError('HTTP 503')", "GitHubError status=503"),
     ("raise ValueError('private-response-content')", "ValueError"),
     ("import sys; print('private-response-content', file=sys.stderr); sys.exit(3)",
      "unclassified child failure"),

@@ -75,7 +75,7 @@ def failure_summary(text: str) -> str:
         return f"Refusal: {message}" if message else kind
     if kind == "GateCouldNotRun" and name not in ("GateCouldNotRun", "praxis.process.GateCouldNotRun"):
         return "unclassified child failure"
-    if kind not in {"JSONDecodeError", "HTTPError", "URLError", "ValueError", "TypeError",
+    if kind not in {"JSONDecodeError", "HTTPError", "URLError", "GitHubError", "ValueError", "TypeError",
                     "KeyError", "RuntimeError", "CommandFailed", "GateCouldNotRun", "TimeoutError",
                     "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError"}:
         return "unclassified child failure"
@@ -97,6 +97,9 @@ def failure_summary(text: str) -> str:
         status = re.match(r" HTTP Error ([1-5][0-9]{2}):", detail)
         if status:
             return f"{kind} status={status[1]}"
+    if kind == "GitHubError":
+        status = re.match(r" HTTP ([1-5][0-9]{2})$", detail)
+        return f"{kind} status={status[1]}" if status else kind
     return kind
 
 

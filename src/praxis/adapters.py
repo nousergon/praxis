@@ -940,10 +940,10 @@ class GitAdapters:
             return dict(head=payload["head"], landed=False, pushed=False, target=target, reason=why)
         marks = payload["specification"].get("marks")
         auto_merge = RED_LINE_MARK not in tuple(marks) if _is_list(marks) else True
+        message = commit_message(payload, route)
         opened = open_pull_request(
             self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,
-            title=commit_message(payload, route).splitlines()[0],
-            body=commit_message(payload, route), auto_merge=auto_merge)
+            title=message.splitlines()[0], body=message, auto_merge=auto_merge)
         return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],
                 "url": opened["url"], "auto_merge": opened["auto_merge"], "repo": payload["repo"],
                 "target": target}

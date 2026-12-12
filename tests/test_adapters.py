@@ -131,7 +131,7 @@ def test_a_reviewed_draft_opens_a_pull_request_and_hands_it_to_the_merge_queue(
     repository: Repository,
 ) -> None:
     adapter, repo, remote = repository
-    p = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
+    p: dict[str, Any] = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
     p.update(adapter.invoke("draft", p))
     assert git(repo, "show", p["head"] + ":example.txt") == "after"
     assert adapter.invoke("check", p)["passed"] is True
