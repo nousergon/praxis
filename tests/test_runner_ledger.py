@@ -565,13 +565,28 @@ def test_a_github_api_error_is_an_unknown_state_never_landed(ledger: Ledger) -> 
     assert row["reason"] == "pull request state unknown: GitHubError"
 
 
-def test_a_closed_ejected_or_unknown_pull_request_is_never_requeued(ledger: Ledger) -> None:
+def test_a_closed_or_unknown_pull_request_is_never_requeued(ledger: Ledger) -> None:
     """Each already has a pull request; requeueing one would open a second for the same issue."""
-    for number, state in ((1, "closed"), (2, "ejected"), (3, "unknown")):
+    for number, state in ((1, "closed"), (3, "unknown")):
         waiting(ledger, number)
         ledger.settle_merges(lambda _repo, _pull, state=state: state)
-    keys = [("example/project", number) for number in (1, 2, 3)]
+    keys = [("example/project", number) for number in (1, 3)]
     assert ledger.requeue(keys, reason="retry", before=later()) == 0
+
+
+def test_a_merge_queue_ejection_retries_the_same_as_a_red_check(ledger: Ledger) -> None:
+    """An ejected PR failed its checks in the queue or conflicted with what merged ahead: the item
+    goes back for another draft, exactly as a red check does."""
+    from praxis.ledger import REASONS, action, requeue_bucket
+
+    waiting(ledger)
+    ledger.settle_merges(lambda _repo, _pull: "ejected")
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix"
+    assert REASONS["merge_ejected"][1] == REASONS["checks_red"][1]
+    assert requeue_bucket(action(row["reason"], [])[0]) == "requeue"
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 1
+    assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
 def legacy(number: int, stage: str, *, holder: str = "", lease: str = "NULL", engine: str = "") -> None:

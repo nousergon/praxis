@@ -93,7 +93,7 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "checks_red": (r"draft checks red|^checks did not pass at the exact head", RETRY),
     "review_findings": (r"^review did not pass at the exact head", RETRY),
     "merge_closed": (r"^pull request closed unmerged", PARK),
-    "merge_ejected": (r"^merge queue ejected the pull request", PARK),
+    "merge_ejected": (r"^merge queue ejected the pull request", RETRY),
     "merge_unknown": (r"^pull request state unknown", PARK),
 }
 OTHER: ReasonCode = "draft_failed"

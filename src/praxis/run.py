@@ -45,6 +45,9 @@ SETTLED: dict[SettledKind, tuple[str, str, TerminalStage, str]] = {
 UNCERTAIN = {"land": "; landing uncertain; reconcile remote before retry",
              "close": "; closing uncertain; reconcile the issue before retry",
              "file": "; filing uncertain; reconcile the tracker before retry"}
+#: A land step opens pull requests, so the adapter must also answer `state`: without it every item
+#: would wait at `pending_merge` with no signal. Refused at startup, never left waiting.
+NO_STATE_STEP = "land opens pull requests but no state step settles them"
 
 
 def source_lines(paths: list[Path]) -> int:
@@ -192,6 +195,9 @@ class Runner:
         self.reviewers = validate_order(reviewers or list(models), "review", models)
         self.review_waiver = review_waiver or {}
         self.ledger, self.adapters, self.trace_spool = ledger, adapters, trace_spool
+        commands = getattr(adapters, "commands", {})
+        if isinstance(commands, dict) and "land" in commands and "state" not in commands:
+            raise ValueError(NO_STATE_STEP)
         self.lease_seconds = lease_seconds
         self.lane = self.drafters[0]
         #: Each dollar-line model's admitted headroom from the latest refusals; sent with every step.

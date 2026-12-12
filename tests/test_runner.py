@@ -10,7 +10,7 @@ from test_runner_ledger import ledger as ledger
 
 from praxis.ledger import Ledger
 from praxis.models import table
-from praxis.run import Runner
+from praxis.run import NO_STATE_STEP, Runner
 
 HEAD = "a" * 40
 BOTH = ["public", "private"]
@@ -277,6 +277,20 @@ def test_old_token_cannot_record_terminal_success(ledger: Ledger) -> None:
         ledger.advance(dataclasses.replace(claim, token="stale"), "needs_fix", reason="stop")
 
 
+def test_land_with_no_state_step_is_refused_at_startup() -> None:
+    """Named reason: land opens pull requests but no state step settles them. Without it every
+    item would wait at pending_merge forever with no signal, so the runner refuses to start."""
+    import sys
+
+    from praxis.run import CommandAdapters
+
+    commands = {step: [sys.executable, "-c", "print('{}')"]
+                for step in ("budget", "draft", "review", "check", "land")}
+    with pytest.raises(ValueError, match=NO_STATE_STEP):
+        Runner(Ledger("postgresql://invalid"), CommandAdapters(commands, 5), lease_seconds=60,
+               models=MODELS)
+
+
 def test_command_timeout_is_bounded(tmp_path: Path) -> None:
     import sys
 
@@ -322,7 +336,7 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger: Led
     from praxis.run import CommandAdapters
 
     commands = {step: [sys.executable, "-c", "print(" + repr(json.dumps(Adapters().invoke(step, {}))) + ")"]
-                for step in ("budget", "draft", "review", "check", "land")}
+                for step in ("budget", "draft", "review", "check", "land", "state")}
     commands["review"] = [sys.executable, "-c", "import json,sys; "
                           "print('opaque-private-prompt', file=sys.stderr); "
                           "json.loads('private-response-content')"]
