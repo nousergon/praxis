@@ -27,10 +27,13 @@ rewrite, close, or fix after `ATTEMPTS` counted drafts) stopped for an agent. On
 the runner configuration's `agent_lanes` claims it, before any ready item and under the same
 complexity, visibility and mark filters, as an agent job: its draft step is briefed with that reason
 instead of the implementation task and changes no file. It ends one of three ways. A `NO-CHANGE:
-done` line takes the found-done path (an opposite-family reviewer at the exact base, then the
-`close_command`). A split or rewrite proposal, one JSON object of replacement issues, goes to an
-opposite-family reviewer at the exact base and then to the operator's native `file_command`, which
-receives the tracker repository, issue, stop and proposal as JSON and must answer `"filed": true`;
+done` line takes the found-done path: the deterministic landing gate checks the current base
+(`head == base`), then `close_command` must confirm closure. No reviewer model is called. The terminal
+`found_done` row records `found_done_gate_green`, the drafter's evidence and the gate verdict; the item
+is never requeued. A moved base or red or missing verdict prevents closure; an uncertain close parks
+the item for reconciliation without recording terminal success.
+A split or rewrite proposal, one JSON object of replacement issues, goes to an opposite-family
+reviewer at the exact base and then to the operator's native `file_command`, which receives the tracker repository, issue, stop and proposal as JSON and must answer `"filed": true`;
 it files the issues where intake admits them and retires the original, and the row ends `refiled`.
 Anything else ends needs_fix led by `agent job failed:`, which waits for a person and is never
 claimed by another agent. Agent lanes require both commands in the native configuration.

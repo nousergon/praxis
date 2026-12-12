@@ -549,74 +549,109 @@ class FoundAdapters(Adapters):
         self.payloads[step] = dict(payload)
         if step == "draft":
             self.effects.append(step)
-            return {"drafted": False, "pushed": False, "found_done": FOUND, "base": BASE, "family": "openai",
+            return {"drafted": False, "pushed": False, "found_done": FOUND, "base": BASE,
+                    "family": payload["draft_family"],
                     "reason": "draft made no changes: the drafter says done: src/example.py:3"}
+        if step == "check":
+            self.effects.append(step)
+            return {"head": BASE, "passed": self.checks}
         if step == "close":
             self.effects.append(step)
             return {"closed": self.closed, "comment_url": "https://example.invalid/c/1"}
         return super().invoke(step, payload)
 
 
-def test_found_done_closes_the_issue_with_the_evidence_and_the_reviewers_verdict(ledger: Ledger) -> None:
-    """Brian 2026-12-11 02:26Z: an evidenced already-done claim goes to an opposite-family reviewer at the
-    exact base; on its pass the issue closes with the evidence and the verdict, with no person needed."""
-    ledger.admit(issue())
-    adapters = FoundAdapters()
-    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS)
-    assert runner.once() == "found_done"
-    assert adapters.effects[-3:] == ["draft", "review", "close"]
-    review = adapters.payloads["review"]
-    assert (review["head"], review["base"], review["found_done"]) == (BASE, BASE, FOUND)
-    comment = adapters.payloads["close"]["comment"]
-    assert f"`{BASE}`" in comment and FOUND["evidence"] in comment and "`src/example.py:3`" in comment
-    assert "**Review verdict:** pass: review result" in comment
-    assert comment.endswith("Generated-by: Praxis (drafted by codex, reviewed by claude-api)")
-    row = ledger.get("example/project", 1)
-    assert [h["stage"] for h in row["history"]] == ["ready", "claimed", "found_done"]
-    assert (row["stage"], row["reviewed_sha"], row["receipt"]["closed"]) == ("found_done", BASE, True)
-    assert row["done_at"] is not None and row["holder"] == ""
-    today = ledger.daily(ledger.calendar.day(datetime.now(UTC)))
-    assert (today["found_done"], today["needs_fix"], today["unresolved"]) == (1, 0, 0)
-
-
-def test_found_done_refused_by_review_is_a_needs_fix_with_the_reviewers_reason(ledger: Ledger) -> None:
-    ledger.admit(issue())
-    adapters = FoundAdapters(verdict="findings")
-    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
-    assert "close" not in adapters.effects
-    row = ledger.get("example/project", 1)
-    assert (row["stage"], row["reason"]) == ("needs_fix", "found done refused by review: review result")
-    assert row["chain_error"] is False
-
-
-def test_found_done_with_no_reviewer_of_another_family_is_a_needs_fix_and_closes_nothing(
-    ledger: Ledger,
+@pytest.mark.parametrize("lane", ["codex", "claude-api"])
+@pytest.mark.parametrize("waiver", [False, True])
+def test_found_done_gate_green_closes_current_base_and_never_redrafts(
+    ledger: Ledger, lane: str, waiver: bool,
 ) -> None:
     ledger.admit(issue())
     adapters = FoundAdapters()
-    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS,
-                    review_waiver={"active": True, "complexities": ["low"]})
-    assert runner.once() == "needs_fix"
-    assert adapters.effects[-1] == "draft"
-    assert ledger.get("example/project", 1)["reason"] == (
-        "draft made no changes: the drafter says done: src/example.py:3; "
-        "found done: no reviewer of another family")
+    # A waiver admits a drafter without an available reviewer; the close never calls one.
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=[lane],
+                    reviewers=[lane] if waiver else list(MODELS),
+                    review_waiver={"active": waiver, "complexities": ["low"]})
+    assert runner.once() == "found_done"
+    assert adapters.effects == ["budget", "draft", "check", "close"]
+    checked = adapters.payloads["check"]
+    assert (checked["head"], checked["base"], checked["found_done"]) == (BASE, BASE, FOUND)
+    close = adapters.payloads["close"]
+    assert close["check"] == {"head": BASE, "passed": True}
+    comment = close["comment"]
+    assert f"`{BASE}`" in comment and FOUND["evidence"] in comment
+    assert "found_done_gate_green" in comment and "No reviewer model was called" in comment
+    row = ledger.get("example/project", 1)
+    assert [h["stage"] for h in row["history"]] == ["ready", "claimed", "found_done"]
+    assert (row["stage"], row["reason"], row["receipt"]["closed"]) == (
+        "found_done", "found_done_gate_green", True)
+    assert row["history"][-1]["evidence"] == {"found": FOUND, "check": close["check"]}
+    run = ledger.execute("SELECT outcome,reason FROM praxis.runs WHERE run_id=%s", (row["claim_token"],))[0]
+    assert (run["outcome"], run["reason"]) == ("found_done", "found_done_gate_green")
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert runner.once() == "idle"
+    assert adapters.effects.count("draft") == 1
 
 
+@pytest.mark.parametrize("check", [
+    {"head": BASE, "passed": False, "detail": "gate red"},
+    {"head": BASE, "passed": None},
+    {"head": HEAD, "passed": True},
+])
+def test_found_done_gate_green_requires_a_green_verdict_at_the_exact_base(
+    ledger: Ledger, check: dict[str, Any],
+) -> None:
+    class Checked(FoundAdapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "check":
+                self.effects.append(step)
+                return check
+            return super().invoke(step, payload)
+    ledger.admit(issue())
+    adapters = Checked()
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert "close" not in adapters.effects and "review" not in adapters.effects
+    assert ledger.get("example/project", 1)["reason"].startswith("checks did not pass at the exact head")
+
+
+def test_found_done_gate_green_refused_close_remains_retryable_without_uncertain_effect(
+    ledger: Ledger,
+) -> None:
+    class Moved(FoundAdapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "close":
+                self.effects.append(step)
+                return {"closed": False, "reason": "found done base moved since draft"}
+            return super().invoke(step, payload)
+    ledger.admit(issue())
+    adapters = Moved()
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == "found done refused before close: found done base moved since draft"
+    assert row["stage"] == "needs_fix" and row["chain_error"] is False
+    assert "review" not in adapters.effects
+
+
+@pytest.mark.parametrize("waived", [False, True])
 def test_found_done_no_close_command_is_a_needs_fix_before_any_review(
-    ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch, waived: bool,
 ) -> None:
     ledger.admit(issue())
     adapters = FoundAdapters()
     monkeypatch.setattr(FoundAdapters, "commands", {})
-    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS,
+                  review_waiver={"active": waived, "complexities": ["low"]}).once() == "needs_fix"
     assert "review" not in adapters.effects
     assert ledger.get("example/project", 1)["reason"].endswith("; found done: no close command")
 
 
-def test_found_done_whose_close_receipt_does_not_say_closed_is_a_chain_error(ledger: Ledger) -> None:
+@pytest.mark.parametrize("waived", [False, True])
+def test_found_done_whose_close_receipt_does_not_say_closed_is_a_chain_error(
+    ledger: Ledger, waived: bool,
+) -> None:
     ledger.admit(issue())
-    assert Runner(ledger, FoundAdapters(closed=False), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert Runner(ledger, FoundAdapters(closed=False), lease_seconds=60, models=MODELS,
+                  review_waiver={"active": waived, "complexities": ["low"]}).once() == "needs_fix"
     row = ledger.get("example/project", 1)
     assert row["chain_error"] is True
     assert row["reason"] == "close: ValueError; closing uncertain; reconcile the issue before retry"

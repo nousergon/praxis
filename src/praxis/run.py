@@ -33,8 +33,9 @@ def _is_list(value: object) -> TypeGuard[list[object]]:
 
 
 #: The no-change outcomes a draft step may end with instead of a draft: a found-done claim, or an agent
-#: job's split or rewrite proposal. Each is checked by an opposite-family reviewer at the exact base
-#: it was made at, then carried out by the operator's command: (step, receipt key, terminal stage,
+#: job's split or rewrite proposal. Found-done claims use the deterministic landing gate at the
+#: current base; proposals use an opposite-family reviewer. Then the operator carries out the
+#: command: (step, receipt key, terminal stage,
 #: the name its reasons give it).
 SETTLED: dict[SettledKind, tuple[str, str, TerminalStage, str]] = {
     "found_done": ("close", "closed", FOUND_DONE, "found done"),
@@ -113,18 +114,17 @@ def review_evidence(review: dict[str, Any]) -> str:
             + (": " + failure_tail(why) if isinstance(why, str) and why else ""))
 
 
-def found_done_comment(claim: Claim, found: dict[str, Any], review: dict[str, Any], lane: str) -> str:
-    """Pure. The closing comment of a found-done item: where it was found, the evidence the runner
-    read from the base, the reviewer's verdict, and the Generated-by footer."""
+def found_done_comment(claim: Claim, found: dict[str, Any], check: dict[str, Any], lane: str) -> str:
+    """The closing evidence and deterministic gate verdict, without attributing a model review."""
     target = claim.specification.get("target_repo") or claim.repo
-    lines = [f"Found already done at `{review['head']}` in {target}, and checked by a reviewer of another "
-             "family. Closed by Praxis with this evidence.", "", "**Drafter's evidence:** "
-             + str(found.get("evidence") or ""), ""]
+    lines = [f"Found already done at `{check['head']}` in {target}. The landing gate passed at the "
+             "current base. No reviewer model was called. Closed by Praxis with this evidence.",
+             "", "**Drafter's evidence:** " + str(found.get("evidence") or ""), ""]
     for title, key in (("Locations", "locations"), ("Commits", "commits"), ("Pull requests", "pulls")):
         if found.get(key):
             lines += [f"**{title}:**", *(f"- `{item}`" for item in found[key]), ""]
-    lines += [f"**Review verdict:** {review.get('verdict')}: {review.get('reason')}", "",
-              f"Generated-by: Praxis (drafted by {lane}, reviewed by {review.get('reviewer', '')})"]
+    lines += ["**Gate verdict:** green (`found_done_gate_green`).", "",
+              f"Generated-by: Praxis (drafted by {lane}, checked by the landing gate)"]
     return "\n".join(lines)
 
 
@@ -353,6 +353,14 @@ class Runner:
                 self.ledger.release(payload["claim"])
             log(payload.get("run_id", "admission"), step, outcome, "praxis-" + self.lane)
 
+    def waived_review(self, claim: Claim, head: str) -> dict[str, Any]:
+        """Record the active policy's waiver at the exact head, without claiming a review pass."""
+        self.step, self.review_family = "review", ""
+        self.run_row(claim, "review", reviewer="waived")
+        return {"head": head, "review": "waived", "family": "", "verdict": "waived",
+                "reviewer": "waived", "reason": "review waived by the active policy",
+                "complexity": claim.specification["complexity"], "drafter": self.lane}
+
     def review(self, claim: Claim, payload: dict[str, Any], reviewers: list[str]) -> dict[str, Any]:
         """The first listed reviewer that answers. A failed call (a usage refusal, an outage)
         moves to the next allowed opposite-family reviewer; a verdict is never re-asked."""
@@ -511,15 +519,9 @@ class Runner:
         head, branch = drafted(draft, self.draft_family)
         payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
-        if waiver:
-            # Operator waiver for this complexity or drafter: land on checks alone, recorded as
-            # waived, never as a pass; a red line's merge is still held.
-            self.step, self.review_family = "review", ""
-            self.run_row(claim, "review", reviewer="waived")
-            review = {"head": head, "review": "waived", "family": "", "verdict": "waived",
-                      "complexity": claim.specification["complexity"], "drafter": self.lane}
-        else:
-            review = self.review(claim, payload, reviewers)
+        # Operator waiver for this complexity or drafter: land on checks alone, recorded as
+        # waived, never as a pass; a red line's merge is still held.
+        review = self.waived_review(claim, head) if waiver else self.review(claim, payload, reviewers)
         if (review.get("head") != head or review.get("family") != self.review_family
                 or (not waiver and review.get("family") == self.draft_family)
                 or review.get("verdict") != ("waived" if waiver else "pass")):
@@ -545,44 +547,46 @@ class Runner:
 
     def settle(self, kind: SettledKind, claim: Claim, payload: dict[str, Any], draft: dict[str, Any],
                reviewers: list[str], waiver: bool) -> tuple[str, str]:
-        """A no-change outcome (`SETTLED`): a drafter's already-done claim, with evidence the draft
-        step read from the base, or an agent job's split or rewrite proposal. An opposite-family
-        reviewer checks it at that exact base; on a pass the operator's command closes the tracker
-        issue with the evidence and the verdict, or files the proposed issues, and the item ends at
-        its terminal stage. Fails closed: no allowed reviewer (a review waiver included), no command,
-        or a reviewer's findings is a needs_fix with the drafter's or reviewer's reason; a found done
-        refused by review stops for an agent (`REASONS`)."""
+        """Close an evidenced already-done claim on its current-base landing gate, without a model.
+        A split or rewrite proposal still requires an opposite-family review before filing."""
         step, said, stage, name = SETTLED[kind]
         base, found = draft.get("base", ""), draft[kind]
         if not isinstance(base, str) or not SHA.fullmatch(base):
             raise ValueError(f"{name} requires the exact base it was made at")
         claimed = str(draft.get("reason") or "draft made no changes")
-        if waiver or not reviewers:
-            return "needs_fix", self.fail(claim, draft,
-                                          reason=claimed + f"; {name}: no reviewer of another family")
         if step not in getattr(self.adapters, "commands", {}):
             return "needs_fix", self.fail(claim, draft, reason=claimed + f"; {name}: no {step} command")
         payload.update({"head": base, "base": base, kind: found})
-        review = self.review(claim, payload, reviewers)
-        if (review.get("head") != base or review.get("family") != self.review_family
-                or review.get("family") == self.draft_family or review.get("verdict") != "pass"):
-            why = review.get("reason")
-            detail = ": " + failure_tail(why) if isinstance(why, str) and why else ""
-            return "needs_fix", self.fail(claim, review, reason=f"{name} refused by review" + detail)
-        match kind:
-            case "found_done":
-                payload["comment"] = found_done_comment(claim, found, review, self.lane)
-                evidence_key = "found"
-            case "proposal":
-                evidence_key = "proposal"
-            case _:
-                assert_never(kind)
+        reason = ""
+        if kind == "found_done":
+            check = self.call(claim, "check", payload)
+            if check.get("head") != base or check.get("passed") is not True:
+                detail = check.get("detail")
+                return "needs_fix", self.fail(claim, check, reason="checks did not pass at the exact head"
+                                              + (": " + detail if isinstance(detail, str) and detail else ""))
+            payload["check"] = check
+            payload["comment"] = found_done_comment(claim, found, check, self.lane)
+            evidence = {"found": found, "check": check}
+            reason = "found_done_gate_green"
+        else:
+            if waiver or not reviewers:
+                return "needs_fix", self.fail(claim, draft,
+                                              reason=claimed + f"; {name}: no reviewer of another family")
+            review = self.review(claim, payload, reviewers)
+            if (review.get("head") != base or review.get("family") != self.review_family
+                    or review.get("family") == self.draft_family or review.get("verdict") != "pass"):
+                why = review.get("reason")
+                detail = ": " + failure_tail(why) if isinstance(why, str) and why else ""
+                return "needs_fix", self.fail(claim, review, reason=f"{name} refused by review" + detail)
+            evidence = {"proposal": found, "review": review}
         receipt = self.call(claim, step, payload)
+        if receipt.get(said) is False and isinstance(receipt.get("reason"), str):
+            return "needs_fix", self.fail(claim, receipt,
+                                          reason=f"{name} refused before {step}: {receipt['reason']}")
         if receipt.get(said) is not True:
             raise ValueError(f"{step} receipt is missing or does not say {said}")
-        self.ledger.advance(claim, stage, head=base, receipt=receipt,
-                            evidence={evidence_key: found, "review": review})
-        return stage, ""
+        self.ledger.advance(claim, stage, head=base, receipt=receipt, reason=reason, evidence=evidence)
+        return stage, reason
 
     def once(self) -> str:
         picked = self.pick()

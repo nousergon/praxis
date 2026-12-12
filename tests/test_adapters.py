@@ -1253,7 +1253,9 @@ def test_found_done_close_sends_the_tracker_issue_and_comment_to_the_close_comma
 ) -> None:
     adapter, _, _ = repository
     p, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
-    p.update(head=result["base"], comment="Found already done.")
+    p.update(head=result["base"], base=result["base"], found_done=result["found_done"],
+             comment="Found already done.")
+    p["check"] = adapter.invoke("check", p)
     assert adapter.invoke("close", p)["closed"] is True
     sent = json.loads((Path(adapter.config["worktrees"]) / "closed.json").read_text())
     assert sent == {"repo": "tracker", "issue": 1, "comment": "Found already done."}
@@ -1515,3 +1517,50 @@ def test_non_object_budget_result_raises_type_error(repository: Repository) -> N
     with pytest.raises(TypeError, match="invalid budget result"):
         adapter.budget(["codex"])
 
+
+
+@pytest.mark.parametrize("when", ["before_gate", "during_gate", "before_close"])
+def test_found_done_gate_green_refuses_a_moved_current_base(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, when: str,
+) -> None:
+    adapter, repo, _ = repository
+    p, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    p.update(head=result["base"], base=result["base"], found_done=result["found_done"], comment="Found done.")
+
+    def move() -> None:
+        (repo / "example.txt").write_text("base advanced\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", "advance base")
+        git(repo, "push", "origin", "HEAD:stage")
+    if when == "before_gate":
+        move()
+    elif when == "during_gate":
+        def gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path) -> CommandFailed | None:
+            move()
+            return None
+        monkeypatch.setattr(adapter, "gate", gate)
+    check = adapter.invoke("check", p)
+    if when == "before_close":
+        assert check["passed"] is True
+        p["check"] = check
+        move()
+        refused = adapter.invoke("close", p)
+        assert refused["closed"] is False
+        assert refused["reason"] == "found done base moved since draft"
+    else:
+        assert check["passed"] is False
+        assert check["detail"] == "found done base moved since draft"
+    assert not (Path(adapter.config["worktrees"]) / "closed.json").exists()
+
+
+@pytest.mark.parametrize("check", [None, {"passed": False}, {"passed": True, "head": "f" * 40}])
+def test_found_done_gate_green_requires_a_green_check_before_close(
+    repository: Repository, check: object,
+) -> None:
+    adapter, _, _ = repository
+    p, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    p.update(head=result["base"], base=result["base"], found_done=result["found_done"],
+             check=check, comment="x")
+    with pytest.raises(Exception, match="found_done_gate_green requires a green check at the exact base"):
+        adapter.invoke("close", p)
+    assert not (Path(adapter.config["worktrees"]) / "closed.json").exists()

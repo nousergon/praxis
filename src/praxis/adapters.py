@@ -723,7 +723,13 @@ class GitAdapters:
         argv = self.config.get("close_command")
         if not argv:
             raise Refusal("no close command configured")
-        _, tree = self.pinned(payload)
+        repo, tree = self.pinned(payload)
+        check = payload.get("check")
+        if (not isinstance(payload.get("found_done"), dict) or not _is_dict(check)
+                or check.get("head") != payload["head"] or check.get("passed") is not True):
+            raise Refusal("found_done_gate_green requires a green check at the exact base")
+        if why := self.done_base_moved(payload, repo):
+            return {"closed": False, "reason": why}
         request = {"repo": payload["tracker_repo"], "issue": payload["tracker_issue"],
                    "comment": payload["comment"]}
         receipt = json.loads(self.command(list(argv), tree, json.dumps(request)))
@@ -872,10 +878,20 @@ class GitAdapters:
         except (CommandFailed, ValueError) as exc:
             return {"error": type(exc).__name__}
 
+    def done_base_moved(self, payload: dict[str, Any], repo: Path) -> str:
+        """A found-done claim is checked and closed only while its exact base is current."""
+        if not isinstance(payload.get("found_done"), dict):
+            return ""
+        if payload["head"] != payload.get("base"):
+            return "found done requires head equal to base"
+        route, _ = self.route(payload)
+        return ("found done base moved since draft"
+                if self.fetched(repo, route["base"]) != payload["head"] else "")
+
     def check(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.deadline = time.monotonic() + self.step_seconds - CLOSING_SECONDS
-        _, tree = self.pinned(payload)
-        if why := self.refusal(payload, tree):
+        repo, tree = self.pinned(payload)
+        if why := self.done_base_moved(payload, repo) or self.refusal(payload, tree):
             return {"head": payload["head"], "passed": False, "detail": why}
         measures = self.measure(payload, tree)
         try:
@@ -883,6 +899,8 @@ class GitAdapters:
         except GateNotStarted as exc:
             return {"head": payload["head"], "passed": False, "detail": str(exc), "measures": measures}
         self.pinned(payload)
+        if why := self.done_base_moved(payload, repo):
+            return {"head": payload["head"], "passed": False, "detail": why, "measures": measures}
         if red:
             return {"head": payload["head"], "passed": False, "detail": red_detail(red), "measures": measures}
         return {"head": payload["head"], "passed": True, "measures": measures}
