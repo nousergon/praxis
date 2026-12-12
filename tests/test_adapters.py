@@ -595,6 +595,49 @@ def test_a_praxis_refusal_reaches_the_needs_fix_reason() -> None:
     assert failure_summary(child.stderr) == "ValueError"
 
 
+def test_value_error_from_praxis_keeps_its_message() -> None:
+    """A ValueError raised by Praxis's own code says which rule failed, not just "ValueError"."""
+    from praxis.process import failure_summary
+    child = subprocess.run([sys.executable, "-c",
+                            "from praxis.verdict import verdict_object; verdict_object('no json')"],
+                           capture_output=True, text=True)
+    assert failure_summary(child.stderr) == "ValueError: the answer holds no single verdict object"
+
+
+def test_a_praxis_message_is_masked_and_bounded() -> None:
+    """Own-code text is forwarded like a Refusal: masked over the whole line, then bounded."""
+    import praxis
+    from praxis.process import REFUSAL_CHARS, failure_summary
+    secret = "ghs_" + "A1b2C3d4" * 5
+    frame = Path(praxis.__file__ or "").resolve().parent / "run.py"
+    traceback = ('Traceback (most recent call last):\n'
+                 f'  File "{frame}", line 1, in draft\n')
+    summary = failure_summary(traceback + f"ValueError: token={secret} refused\n")
+    assert summary == "ValueError: token=[REDACTED] refused"
+    summary = failure_summary(traceback + "ValueError: " + "x" * 1000 + "\n")
+    assert len(summary) == len("ValueError: ") + REFUSAL_CHARS
+
+
+def test_value_error_from_a_host_path_named_praxis_is_not_own() -> None:
+    """A third-party frame under a praxis-named host path is not Praxis's own: its text stays out."""
+    from praxis.process import failure_summary
+    text = ('Traceback (most recent call last):\n'
+            '  File "/home/praxis/venv/lib/python3.12/site-packages/httpx/_models.py", '
+            'line 1, in send\n'
+            'ValueError: provider said secret-text\n')
+    assert failure_summary(text) == "ValueError"
+
+
+def test_stdout_over_limit_is_named(repository: Repository) -> None:
+    """A child over the 1 MiB stdout cap says how many bytes it wrote, never any of their content."""
+    adapter, repo, _ = repository
+    size = 1024 * 1024 + 1
+    argv = [sys.executable, "-c", f"import sys; sys.stdout.write('x' * {size})"]
+    with pytest.raises(ValueError) as over:
+        adapter.command(argv, repo)
+    assert str(over.value) == f"stdout over limit: {size} bytes"
+
+
 def test_a_draft_with_no_changes_says_so(repository: Repository) -> None:
     adapter, _, _ = repository
     adapter.models["codex"]["draft_argv"] = [sys.executable, "-c", "pass"]

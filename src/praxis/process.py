@@ -6,8 +6,13 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
+import praxis
+
 TAIL_LINES = 8
 TAIL_CHARS = 600
+#: The installed package directory: a traceback frame is Praxis's own only when it is inside this,
+#: never because a host path happens to have a segment named "praxis".
+PACKAGE_DIR = Path(praxis.__file__ or __file__).resolve().parent
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _SECRETS = (
     # Credentials embedded in a URL: https://user:token@host/...
@@ -62,10 +67,39 @@ class Refusal(ValueError):
 REFUSAL_CHARS = 200
 #: Programs whose failed stderr tail a failure summary forwards: Praxis's own tools, never a model CLI.
 FORWARDED_STDERR = frozenset({"git"})
+#: A traceback frame: Python writes the raising file and line before the exception's own line.
+_FRAME = re.compile(r'^\s*File "(?P<path>[^"]+)", line [0-9]{1,9}(?:, in .*)?$')
+_TRACEBACK = "Traceback (most recent call last):"
+
+
+def _raised_in_praxis(lines: list[str]) -> bool:
+    """True when the final traceback's deepest frame is a file in the installed praxis package.
+
+    A builtin exception such as ValueError prints only its class, so the text does not say where
+    it was raised. The frame does: Praxis's own code raises a fixed operator-written message, while
+    a provider or child frame (stdlib json, a `-c` script, an agent CLI) may carry their text. The
+    installed package directory decides ownership, never a path segment: a host user or venv named
+    praxis puts third-party frames under a path that merely contains "praxis".
+    """
+    start = max((n for n, line in enumerate(lines) if line.startswith(_TRACEBACK)), default=0)
+    for line in reversed(lines[start:]):
+        frame = _FRAME.match(line)
+        if frame:
+            raw = frame["path"]
+            if raw.startswith("<") and raw.endswith(">"):  # <string>, <stdin>: never a package file.
+                return False
+            try:
+                path = Path(raw).resolve()
+            except (OSError, RuntimeError, ValueError):
+                return False
+            return path.is_relative_to(PACKAGE_DIR)
+    return False
 
 
 def failure_summary(text: str) -> str:
-    """Classify child stderr without forwarding provider text, prompts or traceback source."""
+    """Classify child stderr without forwarding provider text, prompts or traceback source; an
+    exception the traceback shows was raised in praxis keeps its own fixed message, masked and
+    bounded like a Refusal's."""
     lines = text.rstrip().splitlines()
     name, _, detail = (lines[-1] if lines else "").partition(":")
     kind = name.rsplit(".", 1)[-1]
@@ -100,6 +134,10 @@ def failure_summary(text: str) -> str:
     if kind == "GitHubError":
         status = re.match(r" HTTP ([1-5][0-9]{2})$", detail)
         return f"{kind} status={status[1]}" if status else kind
+    if _raised_in_praxis(lines):
+        # Praxis's own fixed message (e.g. "stdout over limit: 1048577 bytes"); masked and bounded.
+        message = failure_tail(detail.strip())[:REFUSAL_CHARS]
+        return f"{kind}: {message}" if message else kind
     return kind
 
 
