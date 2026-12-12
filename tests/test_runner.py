@@ -8,7 +8,7 @@ import pytest
 from test_runner_ledger import issue, later
 from test_runner_ledger import ledger as ledger
 
-from praxis.ledger import Ledger
+from praxis.ledger import Ledger, code
 from praxis.models import table
 from praxis.run import NO_STATE_STEP, Runner
 
@@ -464,6 +464,103 @@ def test_a_draft_without_pushed_false_is_still_a_chain_error(ledger: Ledger) -> 
     assert ledger.get("example/project", 1)["chain_error"] is True
 
 
+def test_spec_blocked_records_the_drafters_text_and_refiles(ledger: Ledger) -> None:
+    """A drafter that needs a file outside the issue's Files, or an exception to a frozen area, says
+    so: the issue's specification must change, so the item stops for an agent rewrite, not another
+    draft."""
+    ledger.admit(issue())
+
+    class Blocked(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                self.effects.append(step)
+                return {"drafted": False, "pushed": False, "family": "openai",
+                        "reason": "spec_blocked: the drafter says blocked: needs "
+                                  ".github/workflows/ci.yml, which is not declared"}
+            return super().invoke(step, payload)
+
+    adapters = Blocked()
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == ("spec_blocked: the drafter says blocked: needs "
+                             ".github/workflows/ci.yml, which is not declared")
+    assert code(row["reason"]) == "spec_blocked"
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert ledger.get("example/project", 1)["reason"] == (
+        "to_agent: rewrite (spec_blocked): the drafter says blocked: needs "
+        ".github/workflows/ci.yml, which is not declared")
+
+
+def test_out_of_scope_files_lists_the_files_and_refiles(ledger: Ledger) -> None:
+    """A draft that changed files outside the issue's Files names them, so the rewritten issue can
+    declare its real edit surface; it stops for the refile path, never another draft."""
+    ledger.admit(issue())
+
+    class Outside(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                self.effects.append(step)
+                return {"drafted": False, "pushed": False, "family": "openai",
+                        "reason": "out_of_scope_files: draft changed 1 file(s) outside the issue "
+                                  "files: outside.txt"}
+            return super().invoke(step, payload)
+
+    adapters = Outside()
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == ("out_of_scope_files: draft changed 1 file(s) outside the issue "
+                             "files: outside.txt")
+    assert code(row["reason"]) == "out_of_scope_files"
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert ledger.get("example/project", 1)["reason"] == (
+        "to_agent: rewrite (out_of_scope_files): draft changed 1 file(s) outside the issue "
+        "files: outside.txt")
+
+
+def test_no_cross_family_reviewer_refuses_an_agent_job_before_any_draft(ledger: Ledger) -> None:
+    """An agent job may choose a split or rewrite, which needs an opposite-family reviewer. With no
+    such reviewer for the item, the claim refuses before any call: a draft would only spend the
+    item's attempt on a review that cannot run."""
+    stop_for_an_agent(ledger)
+    adapters = JobAdapters()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
+                    reviewers=["codex"], agents=["codex"],
+                    review_waiver={"active": True, "complexities": ["low"]})
+    assert runner.once() == "needs_fix"
+    assert "draft" not in adapters.effects and "review" not in adapters.effects
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix"
+    expected = "no_cross_family_reviewer: no reviewer of another family is configured for this item"
+    assert row["reason"] == expected
+    assert code(row["reason"]) == "no_cross_family_reviewer"
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert ledger.get("example/project", 1)["reason"] == row["reason"]
+
+
+def test_opposite_family_reviewers_unavailable_now_returns_the_agent_job_to_wait(
+    ledger: Ledger,
+) -> None:
+    """A configured reviewer that is stopped now is not a configuration gap: the agent job returns
+    to its stop unchanged with "opposite-family reviewers are unavailable now", ready for the next
+    claim when the reviewer is available, and spends no draft."""
+    job = stop_for_an_agent(ledger)
+
+    class Unavailable(JobAdapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            result = super().invoke(step, payload)
+            return {**result, "unavailable": {"claude-api": "outage"}} if step == "budget" else result
+
+    adapters = Unavailable()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
+                    reviewers=["claude-api"], agents=["codex"],
+                    review_waiver={"active": True, "complexities": ["low"]})
+    assert runner.once() == "budget_stop"
+    assert "draft" not in adapters.effects and "review" not in adapters.effects
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"]) == ("needs_fix", job)
+    assert code(row["reason"]) == "token_limit"
+
+
 def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idles(ledger: Ledger) -> None:
     """2026-12-08 01:56-01:58Z: with $2.19 left against a $2 reserve, the budget step said the
     credit was open, and 25 items each ended as a chain error at their first call. A call the
@@ -612,7 +709,7 @@ def test_found_done_gate_green_closes_current_base_and_never_redrafts(
     assert [h["stage"] for h in row["history"]] == ["ready", "claimed", "found_done"]
     assert (row["stage"], row["reason"], row["receipt"]["closed"]) == (
         "found_done", "found_done_gate_green", True)
-    assert row["history"][-1]["evidence"] == {"found": FOUND, "check": close["check"]}
+    assert row["history"][-1]["evidence"] == {"found": FOUND, "check": close["check"], "base": BASE}
     run = ledger.execute("SELECT outcome,reason FROM praxis.runs WHERE run_id=%s", (row["claim_token"],))[0]
     assert (run["outcome"], run["reason"]) == ("found_done", "found_done_gate_green")
     assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
@@ -625,7 +722,7 @@ def test_found_done_gate_green_closes_current_base_and_never_redrafts(
     {"head": BASE, "passed": None},
     {"head": HEAD, "passed": True},
 ])
-def test_found_done_gate_green_requires_a_green_verdict_at_the_exact_base(
+def test_claimed_done_gate_red_keeps_needs_fix_without_closing(
     ledger: Ledger, check: dict[str, Any],
 ) -> None:
     class Checked(FoundAdapters):
@@ -638,7 +735,11 @@ def test_found_done_gate_green_requires_a_green_verdict_at_the_exact_base(
     adapters = Checked()
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
     assert "close" not in adapters.effects and "review" not in adapters.effects
-    assert ledger.get("example/project", 1)["reason"].startswith("checks did not pass at the exact head")
+    row = ledger.get("example/project", 1)
+    assert row["reason"].startswith("claimed_done_gate_red")
+    assert code(row["reason"]) == "claimed_done_gate_red"
+    if isinstance(check.get("detail"), str):
+        assert check["detail"] in row["reason"]
 
 
 def test_found_done_gate_green_refused_close_remains_retryable_without_uncertain_effect(

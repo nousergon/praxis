@@ -36,8 +36,26 @@ the item for reconciliation without recording terminal success.
 A split or rewrite proposal, one JSON object of replacement issues, goes to an opposite-family
 reviewer at the exact base and then to the operator's native `file_command`, which receives the tracker repository, issue, stop and proposal as JSON and must answer `"filed": true`;
 it files the issues where intake admits them and retires the original, and the row ends `refiled`.
-Anything else ends needs_fix led by `agent job failed:`, which waits for a person and is never
-claimed by another agent. Agent lanes require both commands in the native configuration.
+An item with no reviewer of another family refuses at claim, before any draft, with
+`no_cross_family_reviewer`: a proposal always needs that review, and a draft that can only be waived
+still cannot file. Anything else ends needs_fix led by `agent job failed:`, which waits for a person
+and is never claimed by another agent. Agent lanes require both commands in the native configuration.
+
+## Outcome reasons
+
+Every non-landing outcome records what it is, so a failure is not re-drafted when its cause is the
+item's specification or the operator's configuration:
+
+- `claimed_done_gate_red`: the drafter's evidenced `NO-CHANGE: done` claim was checked at the
+  unchanged base, and the landing gate was red. No reviewer is called, no close runs, and the item
+  waits for a person; the evidence names the base and the gate's detail.
+- `spec_blocked`: the drafter says the work needs a file outside the issue's Files, a tool, or an
+  exception to a frozen area. Its text is kept, and the item stops for an agent rewrite that changes
+  the specification before the refile path.
+- `out_of_scope_files`: the draft changed files outside the issue's Files. The reason lists them, and
+  the item stops for an agent rewrite so the rewritten specification declares the real edit surface.
+- `no_cross_family_reviewer`: no reviewer of another family is configured for the item. The claim
+  refuses before any model call rather than spend a draft on a review that cannot pass.
 
 ## Gate backoff
 

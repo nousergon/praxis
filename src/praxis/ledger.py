@@ -18,8 +18,9 @@ from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
     "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
-    "issue_unclear", "found_done_refused", "checks_red", "review_findings", "merge_closed",
-    "merge_ejected", "merge_unknown", "draft_failed",
+    "issue_unclear", "found_done_refused", "claimed_done_gate_red", "spec_blocked",
+    "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_findings",
+    "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -90,6 +91,18 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "token_limit": (r"hit the output token limit", "to_agent: split"),
     "issue_unclear": (r"the (drafter|reviewer) says unclear", "to_agent: rewrite"),
     "found_done_refused": (r"^found done refused by review", "to_agent: close"),
+    #: A drafter's evidenced done claim whose landing gate is red at the unchanged base: nothing was
+    #: drafted, so no second draft is spent; a person fixes the base or the claim.
+    "claimed_done_gate_red": (r"^claimed_done_gate_red\b", PARK),
+    #: The drafter says the work needs a file outside the issue's Files or an exception to a frozen
+    #: area: the issue's specification needs changing, so an agent rewrites it for the refile path.
+    "spec_blocked": (r"^spec_blocked\b", "to_agent: rewrite"),
+    #: A draft changed files outside the issue's Files: the specification needs the full edit surface,
+    #: so an agent rewrites it for the refile path with the changed files named.
+    "out_of_scope_files": (r"^out_of_scope_files\b", "to_agent: rewrite"),
+    #: The item has no reviewer of another family: drafting it could only spend calls on a review that
+    #: cannot pass, so the claim refuses before any draft. A person configures the reviewer.
+    "no_cross_family_reviewer": (r"^no_cross_family_reviewer\b", PARK),
     "checks_red": (r"draft checks red|^checks did not pass at the exact head", RETRY),
     "review_findings": (r"^review did not pass at the exact head", RETRY),
     "merge_closed": (r"^pull request closed unmerged", PARK),
@@ -171,6 +184,12 @@ def requeue_bucket(then: ActionKind) -> RequeueBucket:
             return "park"
         case _:
             assert_never(then)
+
+
+def stopped(then: ActionKind, reason_code: ReasonCode, reason: str) -> str:
+    """Pure. The reason an item stops for an agent with: its action and code, then the evidence.
+    A reason that already leads with its own code is not repeated."""
+    return f"{then} ({reason_code}): {reason.removeprefix(f'{reason_code}: ')}"
 
 
 ACTIVE: tuple[ActiveStage, ...] = ("claimed", "drafted", "reviewed")
@@ -570,14 +589,14 @@ class Ledger:
 
     def advance(self, claim: Claim, stage: str, *, head: str = "", reason: str = "",
                 receipt: dict[str, Any] | None = None, chain_error: bool = False,
-                evidence: dict[str, Any] | None = None) -> None:
+                evidence: dict[str, Any] | None = None, job_failure: bool = True) -> None:
         if not _is_advance_stage(stage):
             raise ValueError("invalid transition")
         if stage != "needs_fix" and not SHA.fullmatch(head):
             raise ValueError("exact head SHA required")
         if stage == "needs_fix" and not reason.strip():
             raise ValueError("needs_fix requires a reason")
-        if stage == "needs_fix" and claim.job:
+        if stage == "needs_fix" and claim.job and job_failure:
             reason = AGENT_JOB_FAILED + reason
         previous = previous_stages(stage)
         terminal = stage in TERMINAL
@@ -897,7 +916,7 @@ class Ledger:
         self._rewrite("SET hold=s.why::jsonb", [(r, json.dumps(holds[(r["repo"], r["issue"])]))
                                                 for r, _, _ in acted if holds.get((r["repo"], r["issue"]))])
         acted = [a for a in acted if not holds.get((a[0]["repo"], a[0]["issue"]))]
-        stop = [(r, f"{then} ({c}): {r['reason']}") for r, then, c in acted if requeue_bucket(then) == "stop"]
+        stop = [(r, stopped(then, c, r["reason"])) for r, then, c in acted if requeue_bucket(then) == "stop"]
         self._rewrite("SET reason=s.why,updated_at=now()", stop)
         return len(self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
               chain_error=false,done_at=NULL,claim_token='',hold='{}'::jsonb,history=l.history

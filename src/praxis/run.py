@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeGuard, assert_never
 
-from praxis.ledger import FOUND_DONE, REFILED, SHA, Claim, Issue, Ledger, LostLease, TerminalStage
+from praxis.ledger import FOUND_DONE, REASONS, REFILED, SHA, Claim, Issue, Ledger, LostLease, TerminalStage
 from praxis.models import COMPLEXITIES, Meter, argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
 
@@ -407,11 +407,16 @@ class Runner:
                 assert_never(step)
         if result.get("pushed") is not False or result.get(done) is not False or not isinstance(why, str):
             return ""
-        return self.fail(claim, result, reason=f"{step} refused before push: {why}")
+        # A refusal that already leads with a reason code (an item-level outcome) is recorded as it
+        # stands, so the ledger routes it by that code; any other is a draft refusal.
+        coded = any(why.startswith(name + ": ") for name in REASONS)
+        return self.fail(claim, result, reason=why if coded else f"{step} refused before push: {why}")
 
-    def fail(self, claim: Claim, evidence: dict[str, Any], *, reason: str) -> str:
+    def fail(self, claim: Claim, evidence: dict[str, Any], *, reason: str,
+             job_failure: bool = True) -> str:
         """A certain needs_fix with its reason and evidence; returns the reason."""
-        self.ledger.advance(claim, "needs_fix", reason=reason, evidence=evidence)
+        self.ledger.advance(claim, "needs_fix", reason=reason, evidence=evidence,
+                            job_failure=job_failure)
         return reason
 
     def pick(self) -> tuple[Claim, list[str], bool] | str:
@@ -504,6 +509,21 @@ class Runner:
                                    "run_id": claim.token, "draft_family": self.draft_family,
                                    "failures": list(claim.failures), "job": claim.job}
         started = time.monotonic()
+        if not reviewers and (claim.job or not waiver):
+            # An agent job may choose a split or rewrite, which always needs an opposite-family
+            # reviewer; a draft that can only be reviewed needs one too. With none configured for the
+            # item, refuse the claim now, before any call: a draft would spend the item's one attempt
+            # on a review that can never run. A person configures the reviewer. A configured reviewer
+            # that is merely unavailable now returns the item to wait, never to a new draft.
+            configured = [r for r in self.reviewers
+                          if self.models[r]["family"] != self.draft_family
+                          and claim.visibility in self.models[r]["visibility"]]
+            if configured:
+                self.ledger.unclaim(claim, reason="opposite-family reviewers are unavailable now")
+                return "budget_stop", "no opposite-family reviewer available now"
+            return "needs_fix", self.fail(
+                claim, {}, job_failure=False,
+                reason="no_cross_family_reviewer: no reviewer of another family is configured for this item")
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started
         if draft.get("unclaim") is True and draft.get("pushed") is False:
@@ -516,7 +536,7 @@ class Runner:
         for kind in SETTLED:
             if isinstance(draft.get(kind), dict) and draft.get("pushed") is False and (
                     kind == "found_done" or claim.job):
-                return self.settle(kind, claim, payload, draft, reviewers, waiver)
+                return self.settle(kind, claim, payload, draft, reviewers)
         if reason := self.refused(claim, "draft", draft):
             return "needs_fix", reason
         if claim.job:
@@ -553,7 +573,7 @@ class Runner:
         return "pending_merge", ""
 
     def settle(self, kind: SettledKind, claim: Claim, payload: dict[str, Any], draft: dict[str, Any],
-               reviewers: list[str], waiver: bool) -> tuple[str, str]:
+               reviewers: list[str]) -> tuple[str, str]:
         """Close an evidenced already-done claim on its current-base landing gate, without a model.
         A split or rewrite proposal still requires an opposite-family review before filing."""
         step, said, stage, name = SETTLED[kind]
@@ -569,16 +589,15 @@ class Runner:
             check = self.call(claim, "check", payload)
             if check.get("head") != base or check.get("passed") is not True:
                 detail = check.get("detail")
-                return "needs_fix", self.fail(claim, check, reason="checks did not pass at the exact head"
-                                              + (": " + detail if isinstance(detail, str) and detail else ""))
+                return "needs_fix", self.fail(
+                    claim, check, job_failure=False,
+                    reason="claimed_done_gate_red" + (
+                        ": " + failure_tail(detail) if isinstance(detail, str) and detail else ""))
             payload["check"] = check
             payload["comment"] = found_done_comment(claim, found, check, self.lane)
-            evidence = {"found": found, "check": check}
+            evidence = {"found": found, "check": check, "base": base}
             reason = "found_done_gate_green"
         else:
-            if waiver or not reviewers:
-                return "needs_fix", self.fail(claim, draft,
-                                              reason=claimed + f"; {name}: no reviewer of another family")
             review = self.review(claim, payload, reviewers)
             if (review.get("head") != base or review.get("family") != self.review_family
                     or review.get("family") == self.draft_family or review.get("verdict") != "pass"):
