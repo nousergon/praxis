@@ -281,6 +281,12 @@ REASON_EXAMPLES: dict[ReasonCode, str] = {
     "token_limit": "draft refused before push: draft response hit the output token limit",
     "issue_unclear": "review did not pass at the exact head: the reviewer says unclear: which page?",
     "found_done_refused": "found done refused by review: the total is still wrong",
+    "claimed_done_gate_red": "claimed_done_gate_red: the landing gate exited 1",
+    "spec_blocked": "spec_blocked: the drafter says blocked: needs .github/workflows/ci.yml",
+    "out_of_scope_files": ("out_of_scope_files: draft changed 1 file(s) outside the issue files: "
+                           "outside.txt"),
+    "no_cross_family_reviewer": ("no_cross_family_reviewer: no reviewer of another family is "
+                                 "configured for this item"),
     "checks_red": "draft refused before push: draft checks red: tests red | failing: test_total",
     "review_findings": "review did not pass at the exact head: the total skips refunds",
     "merge_closed": "pull request closed unmerged: https://github.example/pull/7",
@@ -323,7 +329,8 @@ def test_a_fixable_failure_gets_one_more_draft_by_another_model_then_stops_for_a
 
 @pytest.mark.parametrize(("reason_code", "then"), [
     ("token_limit", "to_agent: split"), ("issue_unclear", "to_agent: rewrite"),
-    ("found_done_refused", "to_agent: close")])
+    ("found_done_refused", "to_agent: close"), ("spec_blocked", "to_agent: rewrite"),
+    ("out_of_scope_files", "to_agent: rewrite")])
 def test_an_item_level_failure_stops_for_an_agent_with_no_retry(
     ledger: Ledger, reason_code: ReasonCode, then: str,
 ) -> None:
@@ -332,7 +339,20 @@ def test_an_item_level_failure_stops_for_an_agent_with_no_retry(
     ledger.advance(_must_claim(ledger), "needs_fix", reason=REASON_EXAMPLES[reason_code])
     assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
     reason = REASON_EXAMPLES[reason_code]
-    assert ledger.get("example/project", 1)["reason"] == f"{then} ({reason_code}): {reason}"
+    evidence = reason.removeprefix(f"{reason_code}: ")
+    assert ledger.get("example/project", 1)["reason"] == f"{then} ({reason_code}): {evidence}"
+
+
+@pytest.mark.parametrize("reason_code", ["claimed_done_gate_red", "no_cross_family_reviewer"])
+def test_a_reason_that_waits_for_a_person_is_never_requeued(
+    ledger: Ledger, reason_code: ReasonCode,
+) -> None:
+    """A red gate at an unchanged base, or an item with no opposite-family reviewer, is fixed by a
+    person or the base, never by another draft."""
+    ledger.admit(issue())
+    ledger.advance(_must_claim(ledger), "needs_fix", reason=REASON_EXAMPLES[reason_code])
+    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert ledger.get("example/project", 1)["reason"] == REASON_EXAMPLES[reason_code]
 
 
 def stopped(

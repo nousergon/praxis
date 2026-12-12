@@ -208,11 +208,13 @@ def test_a_repository_with_no_landing_route_is_refused_before_any_effect(
 def test_draft_outside_issue_files_is_refused_before_push(repository: Repository) -> None:
     adapter, _, remote = repository
     adapter.models["codex"]["draft_argv"] = [
-        sys.executable, "-c", "from pathlib import Path; Path('outside.txt').write_text('bad')"]
+        sys.executable, "-c", "from pathlib import Path; "
+        "Path('outside.txt').write_text('bad'); Path('also.txt').write_text('bad')"]
     p = payload()
     assert adapter.invoke("draft", p) == {
         "drafted": False, "pushed": False, "family": "openai",
-        "reason": "draft changed 1 file(s) outside the issue files"}
+        "reason": "out_of_scope_files: draft changed 2 file(s) outside the issue files: also.txt, "
+                  "outside.txt"}
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
@@ -1017,7 +1019,7 @@ def events(text: str) -> list[str]:
     ("`NO-CHANGE: unclear: which of the two pages should own the total?`",
      "draft made no changes: the drafter says unclear: which of the two pages should own the total?"),
     ("**NO-CHANGE: blocked** - needs .github/workflows/ci.yml, which is not declared",
-     "draft made no changes: the drafter says blocked: "
+     "spec_blocked: the drafter says blocked: "
      "needs .github/workflows/ci.yml, which is not declared"),
 ])
 def test_a_draft_that_changed_nothing_names_the_drafters_own_reason(

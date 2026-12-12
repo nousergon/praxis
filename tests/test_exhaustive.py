@@ -88,7 +88,7 @@ def test_runner_settle_rejects_unknown_settled_kind() -> None:
     runner = Runner(Ledger("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models)
     bad_kind: Any = "duplicate"
     with pytest.raises(KeyError):
-        runner.settle(bad_kind, _claim(), {}, {}, [], False)
+        runner.settle(bad_kind, _claim(), {}, {}, [])
 
 
 def _adapter(tmp_path: Path, **extra: object) -> GitAdapters:

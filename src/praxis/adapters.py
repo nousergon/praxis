@@ -769,9 +769,13 @@ class GitAdapters:
         changed.update(self.git(tree, "ls-files", "--others", "--exclude-standard").splitlines())
         outside: set[str] = changed - set(files) if files else set()
         blocked = sorted(path for path in changed if unpushable and path.startswith(unpushable))
-        return (f"draft made no changes: {no_change(answer)}" if not changed else
+        kind, _ = no_change_line(answer)
+        return (f"spec_blocked: {no_change(answer)}" if not changed and kind == "blocked" else
+                f"draft made no changes: {no_change(answer)}" if not changed else
                 f"draft changed a path the runner cannot push: {blocked[0]}" if blocked else
-                f"draft changed {len(outside)} file(s) outside the issue files" if outside else "")
+                "out_of_scope_files: draft changed "
+                f"{len(outside)} file(s) outside the issue files: "
+                f"{failure_tail(', '.join(sorted(outside)))}" if outside else "")
 
     def send_back(self, name: str, tree: Path, prompt: str, payload: dict[str, Any], base: str,
                   files: list[str], unpushable: tuple[str, ...], checks: Callable[[], str]) -> str:
