@@ -606,14 +606,26 @@ def test_value_error_from_praxis_keeps_its_message() -> None:
 
 def test_a_praxis_message_is_masked_and_bounded() -> None:
     """Own-code text is forwarded like a Refusal: masked over the whole line, then bounded."""
+    import praxis
     from praxis.process import REFUSAL_CHARS, failure_summary
     secret = "ghs_" + "A1b2C3d4" * 5
+    frame = Path(praxis.__file__ or "").resolve().parent / "run.py"
     traceback = ('Traceback (most recent call last):\n'
-                 '  File "/srv/praxis/src/praxis/run.py", line 1, in draft\n')
+                 f'  File "{frame}", line 1, in draft\n')
     summary = failure_summary(traceback + f"ValueError: token={secret} refused\n")
     assert summary == "ValueError: token=[REDACTED] refused"
     summary = failure_summary(traceback + "ValueError: " + "x" * 1000 + "\n")
     assert len(summary) == len("ValueError: ") + REFUSAL_CHARS
+
+
+def test_value_error_from_a_host_path_named_praxis_is_not_own() -> None:
+    """A third-party frame under a praxis-named host path is not Praxis's own: its text stays out."""
+    from praxis.process import failure_summary
+    text = ('Traceback (most recent call last):\n'
+            '  File "/home/praxis/venv/lib/python3.12/site-packages/httpx/_models.py", '
+            'line 1, in send\n'
+            'ValueError: provider said secret-text\n')
+    assert failure_summary(text) == "ValueError"
 
 
 def test_stdout_over_limit_is_named(repository: Repository) -> None:

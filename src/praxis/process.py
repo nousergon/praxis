@@ -6,8 +6,13 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
+import praxis
+
 TAIL_LINES = 8
 TAIL_CHARS = 600
+#: The installed package directory: a traceback frame is Praxis's own only when it is inside this,
+#: never because a host path happens to have a segment named "praxis".
+PACKAGE_DIR = Path(praxis.__file__ or __file__).resolve().parent
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _SECRETS = (
     # Credentials embedded in a URL: https://user:token@host/...
@@ -68,17 +73,26 @@ _TRACEBACK = "Traceback (most recent call last):"
 
 
 def _raised_in_praxis(lines: list[str]) -> bool:
-    """True when the final traceback's deepest frame is a file in the praxis package.
+    """True when the final traceback's deepest frame is a file in the installed praxis package.
 
     A builtin exception such as ValueError prints only its class, so the text does not say where
     it was raised. The frame does: Praxis's own code raises a fixed operator-written message, while
-    a provider or child frame (stdlib json, a `-c` script, an agent CLI) may carry their text.
+    a provider or child frame (stdlib json, a `-c` script, an agent CLI) may carry their text. The
+    installed package directory decides ownership, never a path segment: a host user or venv named
+    praxis puts third-party frames under a path that merely contains "praxis".
     """
     start = max((n for n, line in enumerate(lines) if line.startswith(_TRACEBACK)), default=0)
     for line in reversed(lines[start:]):
         frame = _FRAME.match(line)
         if frame:
-            return "praxis" in frame["path"].replace("\\", "/").split("/")
+            raw = frame["path"]
+            if raw.startswith("<") and raw.endswith(">"):  # <string>, <stdin>: never a package file.
+                return False
+            try:
+                path = Path(raw).resolve()
+            except (OSError, RuntimeError, ValueError):
+                return False
+            return path.is_relative_to(PACKAGE_DIR)
     return False
 
 
