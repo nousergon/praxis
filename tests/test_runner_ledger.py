@@ -565,6 +565,15 @@ def test_a_github_api_error_is_an_unknown_state_never_landed(ledger: Ledger) -> 
     assert row["reason"] == "pull request state unknown: GitHubError"
 
 
+def test_a_closed_ejected_or_unknown_pull_request_is_never_requeued(ledger: Ledger) -> None:
+    """Each already has a pull request; requeueing one would open a second for the same issue."""
+    for number, state in ((1, "closed"), (2, "ejected"), (3, "unknown")):
+        waiting(ledger, number)
+        ledger.settle_merges(lambda _repo, _pull, state=state: state)
+    keys = [("example/project", number) for number in (1, 2, 3)]
+    assert ledger.requeue(keys, reason="retry", before=later()) == 0
+
+
 def legacy(number: int, stage: str, *, holder: str = "", lease: str = "NULL", engine: str = "") -> None:
     with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute(f"""INSERT INTO praxis.issue_ledger
