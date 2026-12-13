@@ -1,5 +1,7 @@
+import argparse
 import json
 import sys
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -49,9 +51,18 @@ def test_a_claimless_pass_does_not_publish_the_daily_record(
         def once(self) -> str:
             return "idle"
 
-    monkeypatch.setattr(run_mod, "runner", lambda config, args: Claimless())
-    monkeypatch.setattr(Ledger, "publish_daily",
-                        lambda self, day, old_engine_lines, package_lines: published.append(day))
+    def bare_runner(config: dict[str, object], args: argparse.Namespace) -> Claimless:
+        """`runner`'s signature; this pass never reaches the adapters it would build."""
+        return Claimless()
+
+    def record_day(self: Ledger, day: date, *, old_engine_lines: int,
+                   package_lines: int) -> dict[str, object]:
+        """`publish_daily`'s signature, recording the day it would have written."""
+        published.append(day)
+        return {}
+
+    monkeypatch.setattr(run_mod, "runner", bare_runner)
+    monkeypatch.setattr(Ledger, "publish_daily", record_day)
     config = tmp_path / "config.json"
     config.write_text(json.dumps({
         "dsn_env": "PRAXIS_TEST_DSN", "command_timeout_seconds": 1, "lease_seconds": 64,
