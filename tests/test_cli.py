@@ -31,6 +31,38 @@ def test_schema_install_never_starts_a_cycle(
     assert not marker.exists()
 
 
+def test_a_claimless_pass_does_not_publish_the_daily_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker pass that claims nothing must not rewrite its daily record: the
+    record is read off the queue database, and an always-on idle slot writing it
+    every poll is what keeps a scale-to-zero database awake."""
+    from praxis import run as run_mod
+
+    published: list[object] = []
+
+    class Claimless:
+        lane = "codex"
+        reason = ""
+        trace_spool = None
+        ledger = Ledger("postgres://unused-lazy")
+        def once(self) -> str:
+            return "idle"
+
+    monkeypatch.setattr(run_mod, "runner", lambda config, args: Claimless())
+    monkeypatch.setattr(Ledger, "publish_daily",
+                        lambda self, day, old_engine_lines, package_lines: published.append(day))
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({
+        "dsn_env": "PRAXIS_TEST_DSN", "command_timeout_seconds": 1, "lease_seconds": 64,
+        "sweep_day": {"timezone_name": "UTC", "start_hour": 0},
+        "commands": {}, "old_engine_files": [], **ORDERS}))
+    monkeypatch.setenv("PRAXIS_TEST_DSN", "postgres://unused-lazy")
+    monkeypatch.setattr(sys, "argv", ["praxis-run", "--config", str(config), "--lane", "codex"])
+    assert main() == 0
+    assert published == []
+
+
 def test_native_config_can_preview_without_runtime_fields(
     ledger: Ledger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
