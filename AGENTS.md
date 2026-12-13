@@ -44,5 +44,7 @@ private copy is deleted in the same change that starts using the package.
 - Every fixed failure gets a regression test named for its failure reason, and the fix
   goes in the shared path, never a special case. `tests/test_simplicity.py` checks that
   each reason code is named by a test.
-- A reviewer also answers whether the change could be smaller or should delete
-  something. A yes is a finding.
+- A reviewer checks the four pass conditions: the change fixes the whole class of
+  failure and adds the alarm that would have caught it; adds nothing existing code,
+  a standard or a tool already does; deletes what it replaces and anything left
+  unused; and keeps one home for each fact. A miss is a finding.
