@@ -65,10 +65,12 @@ def test_an_uncapped_window_on_a_row_with_no_dollar_line_is_refused() -> None:
     assert row["daily_usd"] == MODELS["gemini"]["daily_usd"]  # the line that returns at the window's end
 
 
-def test_a_spend_model_without_its_own_daily_line_is_refused() -> None:
+def test_a_spend_model_without_its_own_daily_line_reads_the_period_line() -> None:
     row = {key: value for key, value in MODELS["gemini"].items() if key != "daily_usd"}
-    with pytest.raises(ValueError, match="invalid or incomplete row"):
-        table({"gemini": row})
+    assert "daily_usd" not in table({"gemini": row})["gemini"]
+    for bad in (0, -1.0, "5", None, True):
+        with pytest.raises(ValueError, match="invalid or incomplete row"):
+            table({"gemini": {**row, "daily_usd": bad}})
 
 
 def test_a_new_agent_model_is_one_config_row(repository: Repository) -> None:

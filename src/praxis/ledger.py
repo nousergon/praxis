@@ -810,7 +810,7 @@ class Ledger:
                         (Json({**previous, **results}), day))
         return {"allowed": bool(results) and all(r["allowed"] for r in results.values()), "models": results}
 
-    def spend(self, meter: dict[str, Any], *, source: str, daily_usd: float, now: datetime,
+    def spend(self, meter: dict[str, Any], *, source: str, daily_usd: float | None, now: datetime,
               hold: tuple[str, float | None] | None = None,
               line_sources: tuple[str, ...] = (), uncapped_until: datetime | None = None) -> dict[str, Any]:
         """A dollar-line model's admission: the operator's reading plus this engine's own recorded

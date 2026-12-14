@@ -52,7 +52,8 @@ def spend_allowed(meter: dict[str, Any], own_spent: float | None, now: datetime,
                   uncapped_until: datetime | None = None) -> dict[str, Any]:
     """A dollar line per period and a daily line: the period line less every known spend and the
     next call's bound must still cover the reserve, and today's own spend plus that bound must fit
-    the daily line. Any missing, stale or malformed field, a missing daily line included, stops it.
+    the daily line. Any missing, stale or malformed field stops it. With no `daily_usd` the daily
+    line is the period line spread evenly over the period's days, so the line has one home.
 
     `spent_usd` is the operator's reading of other consumers of the same line; `own_spent` and
     `own_today` are this model's own recorded spend in the period and in the sweep day (an
@@ -69,12 +70,14 @@ def spend_allowed(meter: dict[str, Any], own_spent: float | None, now: datetime,
         if not (_nonneg_number(line) and _nonneg_number(reserve) and _nonneg_number(spent)
                 and _nonneg_number(nxt) and _nonneg_number(age)
                 and _nonneg_number(own_spent) and _nonneg_number(own_today)
-                and _nonneg_number(daily_usd)):
+                and (daily_usd is None or _nonneg_number(daily_usd))):
             return result
         start, end, observed = (datetime.fromisoformat(meter[k]) for k in (
             "period_start", "period_end", "observed_at"))
-        if any(t.tzinfo is None for t in (start, end, observed, now)):
+        if any(t.tzinfo is None for t in (start, end, observed, now)) or end <= start:
             return result
+        if daily_usd is None:
+            daily_usd = line / ((end - start).total_seconds() / 86400)
         if not (start <= now < end and 0 <= (now - observed).total_seconds() <= age and nxt > 0):
             return result
         if uncapped_until is not None and uncapped_until.tzinfo is None:
