@@ -33,13 +33,20 @@ done` line takes the found-done path: the deterministic landing gate checks the 
 `found_done` row records `found_done_gate_green`, the drafter's evidence and the gate verdict; the item
 is never requeued. A moved base or red or missing verdict prevents closure; an uncertain close parks
 the item for reconciliation without recording terminal success.
-A split or rewrite proposal, one JSON object of replacement issues, goes to an opposite-family
-reviewer at the exact base and then to the operator's native `file_command`, which receives the tracker repository, issue, stop and proposal as JSON and must answer `"filed": true`;
+A split or rewrite proposes one acceptance result per replacement issue. The proposer names the
+files to edit, the changes to make, any needed files at the current base, and a concrete file,
+named test, command or S3 object key with its expected result. Missing inputs or an invalid
+proposal produce `spec_blocked` before review or filing. Praxis renders the checked proposal into
+issue bodies, sends them to an opposite-family reviewer at the exact base, and uses the operator's
+native `file_command` on a pass. The command receives the tracker repository, issue, stop and
+proposal as JSON and must answer `"filed": true`;
 it files the issues where intake admits them and retires the original, and the row ends `refiled`.
 An item with no reviewer of another family refuses at claim, before any draft, with
 `no_cross_family_reviewer`: a proposal always needs that review, and a draft that can only be waived
 still cannot file. Anything else ends needs_fix led by `agent job failed:`, which waits for a person
-and is never claimed by another agent. Agent lanes require both commands in the native configuration.
+and is never claimed by another agent. Intake gives older proposal review refusals one repair
+through the new format if their issues are still admissible. Agent lanes require both commands in
+the native configuration.
 
 ## Outcome reasons
 

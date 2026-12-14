@@ -1348,8 +1348,10 @@ FILE_TOOL = [sys.executable, "-c", "import json, sys; from pathlib import Path; 
              "print(json.dumps({'filed': True, 'issues': [7, 8]}))"]
 JOB = "to_agent: split (token_limit): draft refused before push: draft response hit the output token limit"
 SPLIT: dict[str, Any] = {"action": "split", "reason": "two halves", "issues": [
-    {"title": "Return the total", "body": "Files: example.txt"},
-    {"title": "Test the total", "body": "Files: test_x.py"}]}
+    {"title": "Return the total", "changes": {"example.txt": "Write the total on line 1"}, "inputs": [],
+     "acceptance": {"kind": "file", "target": "example.txt", "expected": "line 1 equals 42"}},
+    {"title": "Check the input", "changes": {"test_x.py": "Test zero is a valid input"}, "inputs": [],
+     "acceptance": {"kind": "test", "target": "test_x.py::test_zero", "expected": "passes"}}]}
 
 
 def agent_job(adapter: GitAdapters, answer: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1370,7 +1372,14 @@ def test_an_agent_job_is_briefed_with_its_stop_and_proposes_a_split_without_push
 ) -> None:
     adapter, repo, remote = repository
     _, result = agent_job(adapter, "I split it.\n" + json.dumps(SPLIT))
-    assert result["proposal"] == SPLIT and result["pushed"] is False
+    offer = result["proposal"]
+    assert offer["action"] == "split" and offer["reason"] == SPLIT["reason"] and result["pushed"] is False
+    assert [item["title"] for item in offer["issues"]] == ["Return the total", "Check the input"]
+    assert offer["issues"][0]["body"] == (
+        "Repo: example/project\n\n## Files\n- `example.txt`\n\n## Checks\n- `example.txt`\n\n"
+        "## Acceptance\nDone when the file `example.txt` has this result: line 1 equals 42\n\n"
+        "### Implementation\n- `example.txt`: Write the total on line 1"
+    )
     assert result["base"] == git(repo, "rev-parse", "origin/stage")
     assert not git(remote, "branch", "--list", "praxis/*")
     prompt = (Path(adapter.config["worktrees"]) / "prompt.txt").read_text()
@@ -1382,8 +1391,8 @@ def test_an_agent_job_is_briefed_with_its_stop_and_proposes_a_split_without_push
     ("I could not decide.", "the answer holds no single issues object"),
     (json.dumps({**SPLIT, "issues": SPLIT["issues"][:1]}), "a split of 1 issue(s)"),
     (json.dumps({**SPLIT, "action": "rewrite"}), "a rewrite of 2 issue(s)"),
-    (json.dumps({**SPLIT, "issues": [{"title": "", "body": "x"}, {"title": "y", "body": "z"}]}),
-     "a proposed issue has no title or body, or one over its bound"),
+    (json.dumps({**SPLIT, "issues": [{**SPLIT["issues"][0], "title": ""}, SPLIT["issues"][1]]}),
+     "replacement title is missing or over its bound"),
 ])
 def test_an_agent_job_with_no_valid_proposal_names_what_is_wrong(
     repository: Repository, answer: str, wrong: str
@@ -1391,8 +1400,91 @@ def test_an_agent_job_with_no_valid_proposal_names_what_is_wrong(
     adapter, _, _ = repository
     _, result = agent_job(adapter, answer)
     assert "proposal" not in result
-    assert result["reason"].startswith("draft made no changes")
-    assert f"; proposal not valid: {wrong}" in result["reason"]
+    assert result["reason"].startswith(f"spec_blocked: proposal: {wrong}")
+
+
+def test_record_shows_prose_is_not_an_acceptance_check(repository: Repository) -> None:
+    adapter, _, _ = repository
+    candidate = {**SPLIT["issues"][0], "acceptance": "A run record shows the total was produced"}
+    _, result = agent_job(adapter, json.dumps({"action": "rewrite", "issues": [candidate]}))
+    assert "proposal" not in result
+    assert result["reason"].startswith(
+        "spec_blocked: proposal: each replacement needs exactly one acceptance")
+
+
+def test_bundled_acceptance_requires_independent_issues(repository: Repository) -> None:
+    adapter, _, _ = repository
+    candidate = {**SPLIT["issues"][0], "acceptance": [row["acceptance"] for row in SPLIT["issues"]]}
+    _, result = agent_job(adapter, json.dumps({"action": "rewrite", "issues": [candidate]}))
+    assert "proposal" not in result
+    assert result["reason"].startswith(
+        "spec_blocked: proposal: each replacement needs exactly one acceptance")
+
+
+@pytest.mark.parametrize(("fields", "missing"), [
+    ({"inputs": ["schemas/input.json"]}, "required input is missing at the base: schemas/input.json"),
+    ({"changes": {}}, "missing writable files and implementation instructions"),
+    ({"changes": {"example.txt": "Change the reader"}},
+     "acceptance file is absent at the base and missing from changes: test_x.py"),
+])
+def test_consumer_code_not_writable_from_the_spec_names_the_missing_fact(
+    repository: Repository, fields: dict[str, Any], missing: str,
+) -> None:
+    adapter, _, _ = repository
+    candidate = {**SPLIT["issues"][1], **fields}
+    _, result = agent_job(adapter, json.dumps({"action": "rewrite", "issues": [candidate]}))
+    assert "proposal" not in result
+    assert result["reason"].startswith(f"spec_blocked: proposal: {missing}")
+
+
+def test_placeholder_file_paths_are_not_draftable(repository: Repository) -> None:
+    adapter, _, _ = repository
+    candidate = {**SPLIT["issues"][0], "changes": {"docs/<topic>/report.md": "Record the total"}}
+    _, result = agent_job(adapter, json.dumps({"action": "rewrite", "issues": [candidate]}))
+    assert "proposal" not in result
+    assert "each change needs a concrete repository file" in result["reason"]
+
+
+def test_a_split_cannot_assume_an_unfiled_sibling_supplies_its_input(repository: Repository) -> None:
+    adapter, _, _ = repository
+    producer = {**SPLIT["issues"][0], "changes": {"schema.json": "Define the total field"},
+                "acceptance": {"kind": "file", "target": "schema.json", "expected": "total is an integer"}}
+    consumer = {**SPLIT["issues"][1], "inputs": ["schema.json"]}
+    _, result = agent_job(adapter, json.dumps({**SPLIT, "issues": [producer, consumer]}))
+    assert "proposal" not in result
+    assert "required input is missing at the base: schema.json" in result["reason"]
+
+
+def test_a_proposal_cannot_require_an_edit_the_drafter_cannot_push(repository: Repository) -> None:
+    adapter, _, _ = repository
+    adapter.config["unpushable"] = [".github/workflows/"]
+    candidate = {**SPLIT["issues"][0], "changes": {".github/workflows/ci.yml": "Add a required job"}}
+    _, result = agent_job(adapter, json.dumps({"action": "rewrite", "issues": [candidate]}))
+    assert "proposal" not in result
+    assert "file is not writable by the drafter: .github/workflows/ci.yml" in result["reason"]
+
+
+def test_an_unavailable_producer_fact_blocks_before_proposal_review(repository: Repository) -> None:
+    adapter, _, _ = repository
+    _, result = agent_job(adapter, "NO-CHANGE: blocked: missing the producer's version field and type")
+    assert "proposal" not in result
+    assert result["reason"].startswith("spec_blocked: the drafter says blocked: missing the producer's")
+
+
+@pytest.mark.parametrize(("kind", "target", "expected"), [
+    ("command", "python -m unittest test_reader", "exit status 0"),
+    ("s3", "s3://example-bucket/check.json", "status equals ok"),
+])
+def test_proposal_keeps_the_command_or_object_key_and_result(
+    repository: Repository, kind: str, target: str, expected: str,
+) -> None:
+    adapter, _, _ = repository
+    candidate = {**SPLIT["issues"][0], "inputs": ["example.txt"],
+                 "acceptance": {"kind": kind, "target": target, "expected": expected}}
+    _, result = agent_job(adapter, json.dumps({"action": "rewrite", "issues": [candidate]}))
+    body = result["proposal"]["issues"][0]["body"]
+    assert f"Done when the {kind} `{target}` has this result: {expected}" in body
+    assert "### Required base files\n- `example.txt`" in body
 
 
 def test_an_agent_job_that_changes_files_is_refused_and_pushes_nothing(
@@ -1439,7 +1531,7 @@ def test_file_sends_the_stop_and_proposal_to_the_file_command(repository: Reposi
     p.update(head=result["base"], proposal=result["proposal"])
     assert adapter.invoke("file", p)["issues"] == [7, 8]
     sent = json.loads((Path(adapter.config["worktrees"]) / "filed.json").read_text())
-    assert sent == {"repo": "tracker", "issue": 1, "stop": JOB, "proposal": SPLIT}
+    assert sent == {"repo": "tracker", "issue": 1, "stop": JOB, "proposal": result["proposal"]}
     del adapter.config["file_command"]
     with pytest.raises(Exception, match="no file command configured"):
         adapter.invoke("file", p)
