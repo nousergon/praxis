@@ -435,6 +435,21 @@ def test_spend_verdict_carries_the_headroom_a_call_may_use() -> None:
     assert period["allowed"] is True and period["left_usd"] == pytest.approx(0.2)
 
 
+def test_a_row_without_a_daily_line_spreads_the_period_line_over_its_days() -> None:
+    """The daily line is derived from the meter's own period line, so the line has one home."""
+    now = datetime.now(UTC)
+    meter: dict[str, Any] = {
+        "line_usd": 10.0, "reserve_usd": 0.0, "spent_usd": 0.0, "next_call_usd": 0.1,
+        "max_age_seconds": 900, "period_start": (now - timedelta(days=1)).isoformat(),
+        "period_end": (now + timedelta(days=4)).isoformat(), "observed_at": now.isoformat(),
+    }
+    verdict = spend_allowed(meter, 0.0, now, own_today=1.0)
+    assert verdict["daily_usd"] == pytest.approx(2.0) and verdict["left_usd"] == pytest.approx(1.0)
+    assert spend_allowed(meter, 0.0, now, own_today=1.95)["reason"] == "daily stop reached"
+    backwards = {**meter, "period_end": meter["period_start"]}
+    assert spend_allowed(backwards, 0.0, now, own_today=0.0)["allowed"] is False
+
+
 def test_two_rows_of_one_family_overspend_their_shared_period_line(ledger: Ledger) -> None:
     """Two rows on one meter (two models of one provider) spend one period line between them. Each
     row counting only its own calls let each spend the whole line: twice the line in one period."""

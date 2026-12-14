@@ -93,8 +93,8 @@ def check(name: str, spec: object) -> dict[str, Any]:
                                 or not THINKING_LEVEL.fullmatch(thinking)),
         # Replaced by `thinking`; a row still naming it would otherwise run with its cap dropped.
         "reasoning_effort" in spec,
-        meter == "spend" and (not isinstance(daily, (int, float)) or type(daily) not in (int, float)
-                              or daily <= 0),
+        meter == "spend" and "daily_usd" in spec and (not isinstance(daily, (int, float))
+                                                      or type(daily) not in (int, float) or daily <= 0),
         "uncapped_until" in spec and (meter != "spend" or not aware(spec["uncapped_until"])),
     ]
     if any(problems):

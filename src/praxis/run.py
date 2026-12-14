@@ -311,7 +311,7 @@ class Runner:
                         result[name] = "no spend meter"
                     else:
                         verdict = self.ledger.spend(
-                            meter, source="praxis-" + name, daily_usd=spec["daily_usd"], now=now,
+                            meter, source="praxis-" + name, daily_usd=spec.get("daily_usd"), now=now,
                             line_sources=self.line_sources(name), uncapped_until=uncapped_until(spec))
                         result[name] = None if verdict["allowed"] is True else verdict["reason"]
                         self.spend_left[name] = verdict["left_usd"] if verdict["allowed"] is True else 0.0
@@ -333,8 +333,9 @@ class Runner:
         meter's `max_call_usd`), a draft all the headroom. Worker slots never spend one headroom twice."""
         meter, admitted = self.meters[name]
         want = meter.get("max_call_usd") if step == "review" else None
-        verdict = self.ledger.spend(meter, source="praxis-" + name, daily_usd=self.models[name]["daily_usd"],
-                                    now=admitted, hold=(claim, want if type(want) in (int, float) else None),
+        verdict = self.ledger.spend(meter, source="praxis-" + name,
+                                    daily_usd=self.models[name].get("daily_usd"), now=admitted,
+                                    hold=(claim, want if type(want) in (int, float) else None),
                                     line_sources=self.line_sources(name),
                                     uncapped_until=uncapped_until(self.models[name]))
         return verdict.get("held_usd", 0.0)
