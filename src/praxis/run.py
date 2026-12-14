@@ -782,9 +782,20 @@ def main() -> int:
     paths = [Path(p) for p in config["old_engine_files"]]
     if any(not p.parent.is_dir() for p in paths):
         raise ValueError("old-engine source directory unavailable")
-    metrics = ledger.publish_daily(ledger.calendar.day(datetime.now(UTC)),
-                                   old_engine_lines=source_lines(paths),
-                                   package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))))
+    # A pass that claimed nothing must not wake the queue's database: no row changed, so the
+    # daily record it last wrote still holds. `idle` and `budget_stop` out of `pick()` mean no
+    # claim; `budget_stop` out of `carry()` unclaimed an item (ready -> claimed -> ready), which
+    # changes none of the counts `publish_daily` reports either. A landing or a failure changed
+    # rows and publishes. The caller's host reads ``metrics`` only to grade the claim; a pass that
+    # claimed nothing reports no metrics, which the caller treats as "no change", never as a
+    # failure.
+    if outcome not in ("idle", "budget_stop"):
+        metrics: dict[str, Any] | None = ledger.publish_daily(
+            ledger.calendar.day(datetime.now(UTC)),
+            old_engine_lines=source_lines(paths),
+            package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))))
+    else:
+        metrics = None
     print(json.dumps({"result": outcome, "results": {run.lane: outcome}, "reason": run.reason,
                       "metrics": metrics}))
     return int(outcome in ("needs_fix", "lease_lost"))
