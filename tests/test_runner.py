@@ -854,8 +854,11 @@ def test_a_proposal_refused_by_review_parks_the_item_with_the_reviewers_reason(l
     adapters = JobAdapters(verdict="findings")
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "needs_fix"
     assert "file" not in adapters.effects
-    assert ledger.get("example/project", 1)["reason"] == (
-        "agent job failed: proposal refused by review: review result")
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == "agent job failed: proposal refused by review: review result"
+    assert row["history"][-1]["evidence"]["proposal_checked"] is True
+    assert ledger.requeue([("example/project", 1)], reason="intake", before=later()) == 0
+    assert ledger.claim(60, lane="claude-api", item="example/project#1", agent=True) is None
 
 
 def test_a_proposal_with_no_file_command_is_a_needs_fix_before_any_review(

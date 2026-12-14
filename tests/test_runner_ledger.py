@@ -386,11 +386,31 @@ def test_an_agent_lane_takes_an_item_stopped_for_an_agent_before_any_ready_item(
     assert (ready.issue, ready.job) == (2, "")
 
 
+def test_legacy_proposal_review_refusal_receives_one_repair(ledger: Ledger) -> None:
+    stopped(ledger, 1)
+    claim = _must_claim(ledger, lane="codex", agent=True)
+    reason = "proposal refused by review: the split leaves out refunds"
+    ledger.advance(claim, "needs_fix", reason=reason, evidence={"verdict": "findings"})
+    keys = [("example/project", 1)]
+
+    result = ledger.requeue_outcomes(keys, reason="intake", before=later())
+    assert (result.ready, result.agent_jobs) == (0, 1)
+    assert ledger.claim(60, lane="codex", agent=False) is None
+    retry = _must_claim(ledger, lane="claude-api", agent=True)
+    assert retry.job == "to_agent: fix (agent_job_failed): " + REASON_EXAMPLES["agent_job_failed"]
+    ledger.advance(retry, "needs_fix", reason=reason, evidence={"proposal_checked": True})
+
+    assert ledger.requeue(keys, reason="intake", before=later()) == 0
+    assert ledger.claim(60, lane="codex", agent=True) is None
+    assert ledger.get(*keys[0])["reason"] == REASON_EXAMPLES["agent_job_failed"]
+
+
 def test_an_agent_job_that_fails_waits_for_a_person_never_another_agent(ledger: Ledger) -> None:
     """agent_job_failed: a job that ends without its action done is parked, so it never loops."""
     stopped(ledger, 1)
     claim = _must_claim(ledger, lane="codex", agent=True)
-    ledger.advance(claim, "needs_fix", reason="proposal refused by review: the split leaves out refunds")
+    ledger.advance(claim, "needs_fix", reason="proposal refused by review: the split leaves out refunds",
+                   evidence={"proposal_checked": True})
     row = ledger.get("example/project", 1)
     assert row["reason"] == REASON_EXAMPLES["agent_job_failed"]
     assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0

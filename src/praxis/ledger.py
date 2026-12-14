@@ -80,6 +80,7 @@ TO_AGENT = "to_agent"
 #: Leads the needs_fix reason of a claimed `TO_AGENT` item (an agent job, `Claim.job`) that ended
 #: without its action done: a person looks next, so an agent job never loops between lanes.
 AGENT_JOB_FAILED = "agent job failed: "
+PROPOSAL_REFUSED = "proposal refused by review"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
@@ -138,6 +139,18 @@ def code(reason: str) -> ReasonCode:
         if re.search(pattern, reason):
             return reason_code
     return OTHER
+
+
+def legacy_proposal_refusal(row: dict[str, Any]) -> bool:
+    """A pre-contract review refusal had no contract check in its evidence and never reached filing."""
+    reason = row["reason"]
+    history = row["history"]
+    if not reason.startswith(AGENT_JOB_FAILED + PROPOSAL_REFUSED) or not history:
+        return False
+    entry = history[-1]
+    evidence: object = entry.get("evidence")
+    checked = _is_dict(evidence) and evidence.get("proposal_checked") is True
+    return entry.get("stage") == "needs_fix" and entry.get("reason") == reason and not checked
 
 
 def backoff(history: list[dict[str, Any]], now: datetime, environment: str,
@@ -322,6 +335,12 @@ class Claim:
     #: An agent job: the `TO_AGENT` reason the item stopped with (its action, code and evidence),
     #: which is the job's brief; "" for an ordinary draft.
     job: str = ""
+
+
+@dataclass(frozen=True)
+class RequeueOutcome:
+    ready: int = 0
+    agent_jobs: int = 0
 
 
 class Ledger:
@@ -885,6 +904,11 @@ class Ledger:
 
     def requeue(self, keys: list[tuple[str, int]], *, reason: str, before: datetime | None = None,
                 environment: str = "") -> int:
+        """Return the number of rows moved to ready."""
+        return self.requeue_outcomes(keys, reason=reason, before=before, environment=environment).ready
+
+    def requeue_outcomes(self, keys: list[tuple[str, int]], *, reason: str, before: datetime | None = None,
+                         environment: str = "") -> RequeueOutcome:
         """Act on each needs_fix row of a still-ready issue by its reason code (`action`): a retry or
         an uncounted failure goes back to the shared ready queue, its next claim led by the code and
         evidence (`Claim.failures`) and drafted by another model (`LAST_DRAFTER`); a `TO_AGENT` row
@@ -892,24 +916,30 @@ class Ledger:
         console read; a `PARK` row (an expired lease, an uncertain landing or close, a pull request
         held for a person's merge) waits for a person. A BACKOFF_CODE failure waits out its
         `backoff`, recorded on the row, unless `environment` (the operator's digest of its pin and
-        route configuration) changed since it was held. Returns the rows requeued.
+        route configuration) changed since it was held. Report the rows requeued and new agent jobs
+        separately so an operator that idles workers can wake the lanes that may claim them.
 
         Only a failure from before ``before`` (default: the start of the current sweep day) is
         acted on, so every item claimed in a day ends that day landed or needs_fix with its
         reason; a same-day requeue left it in ready, counted unresolved (2026-12-07: 14 of 34).
         """
         if not keys:
-            return 0
+            return RequeueOutcome()
         if not reason.strip():
             raise ValueError("requeue requires a reason")
         before = before or self.calendar.bounds(self.calendar.day(datetime.now(UTC)))[0]
-        rows = self._execute("SELECT repo,issue,reason,history,hold," + FAILURES + """ AS failures
+        rows = self._execute("SELECT repo,issue,reason,history,hold,claim_token," + FAILURES + """ AS failures
             FROM praxis.issue_ledger
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
               AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[])) AND updated_at < %s
               AND reason NOT LIKE %s""", (NO_RETRY_SPENT, ENGINE, [k[0] for k in keys], [k[1] for k in keys],
                                           before, TO_AGENT + "%"))
-        acted = [(r, *action(r["reason"], r["failures"])) for r in rows]
+        # Give legacy review refusals one repair through the checked proposal path. A review
+        # refusal on that path records its contract check, so subsequent requeues leave it parked.
+        acted: list[tuple[dict[str, Any], ActionKind, ReasonCode]] = [
+            (r, "to_agent: fix", "agent_job_failed") if legacy_proposal_refusal(r)
+            else (r, *action(r["reason"], r["failures"])) for r in rows
+        ]
         now = datetime.now(UTC)
         holds = {(r["repo"], r["issue"]): backoff(r["history"], now, environment, r["hold"])
                  for r, _, c in acted if c == BACKOFF_CODE}
@@ -917,20 +947,23 @@ class Ledger:
                                                 for r, _, _ in acted if holds.get((r["repo"], r["issue"]))])
         acted = [a for a in acted if not holds.get((a[0]["repo"], a[0]["issue"]))]
         stop = [(r, stopped(then, c, r["reason"])) for r, then, c in acted if requeue_bucket(then) == "stop"]
-        self._rewrite("SET reason=s.why,updated_at=now()", stop)
-        return len(self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
+        agent_jobs = self._rewrite("SET reason=s.why,updated_at=now()", stop)
+        ready = self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
               chain_error=false,done_at=NULL,claim_token='',hold='{}'::jsonb,history=l.history
               || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why))""",
-                                 [(r, reason) for r, then, _ in acted if requeue_bucket(then) == "requeue"]))
+                                 [(r, reason) for r, then, _ in acted if requeue_bucket(then) == "requeue"])
+        return RequeueOutcome(ready=len(ready), agent_jobs=len(agent_jobs))
 
     def _rewrite(self, assignments: str, rows: list[tuple[dict[str, Any], str]]) -> list[dict[str, Any]]:
         """Apply `assignments` to each unleased needs_fix row still at the reason it was read with,
-        `s.why` its new reason."""
+        and claim token, using `s.why` as its new reason."""
         if not rows:
             return []
         return self._execute("UPDATE praxis.issue_ledger AS l " + assignments + """
-            FROM unnest(%s::text[], %s::int[], %s::text[], %s::text[]) AS s(repo,issue,was,why)
-            WHERE l.repo=s.repo AND l.issue=s.issue AND l.reason=s.was AND l.engine=%s
-              AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL RETURNING l.issue""",
+            FROM unnest(%s::text[], %s::int[], %s::text[], %s::text[], %s::text[])
+              AS s(repo,issue,was,token,why)
+            WHERE l.repo=s.repo AND l.issue=s.issue AND l.reason=s.was AND l.claim_token=s.token
+              AND l.engine=%s AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
+            RETURNING l.issue""",
             ([r["repo"] for r, _ in rows], [r["issue"] for r, _ in rows], [r["reason"] for r, _ in rows],
-             [why for _, why in rows], ENGINE))
+             [r["claim_token"] for r, _ in rows], [why for _, why in rows], ENGINE))

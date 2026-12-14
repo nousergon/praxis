@@ -16,7 +16,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeGuard, assert_never
 
-from praxis.ledger import FOUND_DONE, REASONS, REFILED, SHA, Claim, Issue, Ledger, LostLease, TerminalStage
+from praxis.ledger import (
+    FOUND_DONE,
+    PROPOSAL_REFUSED,
+    REASONS,
+    REFILED,
+    SHA,
+    Claim,
+    Issue,
+    Ledger,
+    LostLease,
+    TerminalStage,
+)
 from praxis.models import COMPLEXITIES, Meter, argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
 
@@ -605,7 +616,8 @@ class Runner:
                     or review.get("family") == self.draft_family or review.get("verdict") != "pass"):
                 why = review.get("reason")
                 detail = ": " + failure_tail(why) if isinstance(why, str) and why else ""
-                return "needs_fix", self.fail(claim, review, reason=f"{name} refused by review" + detail)
+                return "needs_fix", self.fail(claim, {**review, "proposal_checked": True},
+                                              reason=PROPOSAL_REFUSED + detail)
             evidence = {"proposal": found, "review": review}
         receipt = self.call(claim, step, payload)
         if receipt.get(said) is False and isinstance(receipt.get("reason"), str):
