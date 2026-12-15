@@ -249,6 +249,17 @@ def previous_stages(stage: AdvanceStage) -> list[ActiveStage]:
         case _:
             assert_never(stage)
 SHA = re.compile(r"[0-9a-f]{40}")
+#: A refused pushed draft as a review or checks failure names it (`rejected`): its exact head on its
+#: branch. The adapters read the draft's changes from it for the next drafter or agent job.
+REJECTED_DRAFT = re.compile(r" ([0-9a-f]{40}) on ([A-Za-z0-9][A-Za-z0-9._/-]{0,199})")
+
+
+def rejected(head: str, branch: str) -> str:
+    """Pure. Where a pushed draft that review or checks refused stays readable: its exact head on its
+    pushed branch. The findings cite that draft's lines, and the next drafter or agent job starts at
+    the base, so a reason without it asks for a fix to code no one can see (2026-12-15: an agent fix
+    job on alpha-engine-config-I14111 stopped spec_blocked asking for "the rejected head or diff")."""
+    return f" {head} on {branch}"
 #: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
 #: failure, and returned to ready by `admit` when intake admits the issue again.
 WITHDRAWN = "withdrawn"

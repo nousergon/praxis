@@ -28,6 +28,7 @@ from praxis.ledger import (
     Ledger,
     LostLease,
     TerminalStage,
+    rejected,
 )
 from praxis.models import COMPLEXITIES, Meter, argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
@@ -117,14 +118,6 @@ class CommandAdapters:
         if not _is_dict(result):
             raise TypeError("adapter must return a JSON object")
         return result
-
-
-def rejected(head: str, branch: str) -> str:
-    """Pure. Where a pushed draft that review or checks refused stays readable: its exact head on its
-    pushed branch. The findings cite that draft's lines, and the next drafter or agent job starts at
-    the base, so a reason without it asks for a fix to code no one can see (2026-12-15: an agent fix
-    job on alpha-engine-config-I14111 stopped spec_blocked asking for "the rejected head or diff")."""
-    return f" {head} on {branch}"
 
 
 def review_evidence(review: dict[str, Any]) -> str:

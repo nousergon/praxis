@@ -21,7 +21,7 @@ from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
 from praxis.github import API, http_transport, open_pull_request, pull_state
 from praxis.github import Transport as GitHubTransport
-from praxis.ledger import SHA, code
+from praxis.ledger import REJECTED_DRAFT, SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
     GATE_NOT_STARTED,
@@ -110,18 +110,24 @@ SEND_BACK = ("\nYour previous session's changes are in this worktree, and the ru
 #: than the last one, starts in a fresh worktree from the base, briefed first with each earlier
 #: failure's reason code and evidence (`ledger.REASONS`), cut to FAILURE_CHARS; for a public-only
 #: model the evidence passes the publication check first.
-#: How a drafter or agent job reads a refused draft that a failure names (`run.rejected`).
-REJECTED = ("A failure that names `<head> on <branch>` was pushed: `git fetch origin <branch>` and "
-            "`git diff HEAD <head>` show the draft its evidence cites. ")
-EARLIER = ("An earlier draft of this issue failed; its changes are not in this worktree. " + REJECTED
-           + "Fix the cause; do not repeat it. Each failure, as its code and evidence:\n")
+EARLIER = ("An earlier draft of this issue failed; its changes are not in this worktree. Fix the cause; "
+           "do not repeat it. Each failure, as its code and evidence:\n")
 FAILURE_CHARS = 1500
 #: An agent job (`ledger.Claim.job`): an item stopped for an agent, briefed with its stop instead of
 #: the implementation task. It changes no file. It closes the issue through the found-done line
 #: (NO_CHANGE `done`), or proposes replacement issues (PROPOSAL) that a reviewer of another family
 #: checks before the operator's `file_command` files them for intake.
-AGENT_JOB = ("This issue stopped for an agent. Do not implement it and change no files. " + REJECTED
-             + "Its stop, as `to_agent: <action> (<code>): <evidence>`:\n")
+AGENT_JOB = ("This issue stopped for an agent. Do not implement it and change no files. Its stop, as "
+             "`to_agent: <action> (<code>): <evidence>`:\n")
+#: The changes of each refused pushed draft a failure or stop names (`ledger.rejected`), which the
+#: runner reads from the remote with fixed Git commands and puts in the brief, so every lane sees
+#: what the evidence cites: a tool-loop lane has no Git (`credit_tools.TOOLS`). The latest
+#: REJECTED_DRAFTS drafts, each cut to REJECTED_CHARS.
+REJECTED = "The refused draft(s) that evidence names, as `git diff --stat --patch <base>...<head>`:\n"
+REJECTED_DRAFTS = 3
+REJECTED_CHARS = 12_000
+#: What stands for a named draft whose head the remote no longer serves.
+REJECTED_GONE = "its head is not readable from the remote"
 PROPOSAL = (
     "If the stop permits closing and the work is already done, use NO-CHANGE: done. Otherwise split into "
     "independent issues when there are multiple acceptance criteria, or rewrite one issue with one "
@@ -550,6 +556,28 @@ class GitAdapters:
         return bullets(EARLIER, [f"failed {code(r)} (evidence withheld from a public-only model: {why})"
                                  for r in reasons])
 
+    def rejected_changes(self, name: str, repo: Path, base: str, texts: list[str]) -> str:
+        """Deterministic. The brief on each refused pushed draft that `texts` (earlier failures, or an
+        agent job's stop) names (REJECTED): its changes against the base, read with fixed Git commands
+        in the parent repository, so a lane with no Git still sees the code its evidence cites
+        (2026-12-15: a review finding citing those lines reached a tool-loop lane as a Git command
+        it could not run). A public-only model gets them only when they pass the publication check."""
+        cited = list(dict.fromkeys(m.groups() for text in texts for m in REJECTED_DRAFT.finditer(text)))
+        parts: list[str] = []
+        for head, branch in cited[-REJECTED_DRAFTS:]:
+            with suppress(CommandFailed):  # A deleted branch may still be here from an earlier fetch.
+                self.git(repo, "fetch", "origin", "refs/heads/" + branch)
+            diff = REJECTED_GONE
+            with suppress(CommandFailed, ValueError):  # ValueError: a diff over the stdout bound.
+                diff = self.git(repo, "diff", "--stat", "--patch", f"{base}...{head}")
+            if len(diff) > REJECTED_CHARS:
+                diff = diff[:REJECTED_CHARS] + f"\n[cut at {REJECTED_CHARS} characters]"
+            parts.append(f"=== {head} on {branch}\n{diff}\n")
+        note = REJECTED + "".join(parts) if parts else ""
+        if not note or "private" in self.models[name]["visibility"] or not (why := sent(note, self.config)):
+            return note
+        return REJECTED + f"withheld from a public-only model ({why})\n"
+
     def shown(self, name: str, red: str) -> str:
         """A red gate's output as a drafter may be sent it: whole to a model cleared for private
         items; to a public-only model only when it passes the publication check, else a fixed red
@@ -707,7 +735,10 @@ class GitAdapters:
         unpushable = tuple(self.config.get("unpushable") or ())
         try:
             base = self.fetched(repo, route["base"])
-            prompt = (AGENT_JOB + job[:FAILURE_CHARS] + "\n" + PROPOSAL + NO_CHANGE
+            failures = payload.get("failures")
+            drafts = self.rejected_changes(name, repo, base, [job] if job else [
+                str(f) for f in failures if f] if _is_list(failures) else [])
+            prompt = (AGENT_JOB + job[:FAILURE_CHARS] + "\n" + drafts + PROPOSAL + NO_CHANGE
                       + bullets(UNPUSHABLE, list(unpushable)) if job else
                       "Implement only this issue in the current isolated worktree. Do not push, merge, "
                       "or change credentials. Leave changes for the runner to commit. "
@@ -716,7 +747,7 @@ class GitAdapters:
                       + bullets(UNPUSHABLE, list(unpushable))
                       + bullets(GATE, [gate_line(route["check"], base)])
                       + NO_CHANGE
-                      + self.earlier(name, payload.get("failures"))) + json.dumps(payload["specification"])
+                      + self.earlier(name, failures) + drafts) + json.dumps(payload["specification"])
             told = prompt + CLI_GATE if spec["transport"] == "cli" and not job else prompt
             if why := self.unreadable(name, payload["specification"], told):
                 return {"drafted": False, "pushed": False, "family": spec["family"],

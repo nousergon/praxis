@@ -1658,6 +1658,56 @@ def test_a_review_prompt_carrying_an_operator_box_path_is_refused_for_a_public_o
         adapter.invoke("review", {**p, "reviewer": "codex", "draft_family": "anthropic", "run_id": "r"})
 
 
+def _refused_draft(repo: Path, branch: str, text: str) -> str:
+    """Push a draft that review refused to `branch` on the remote, as the runner left it; its head."""
+    git(repo, "checkout", "-q", "-b", branch, "origin/stage")
+    (repo / "example.txt").write_text(text)
+    git(repo, "commit", "-qam", "refused draft")
+    git(repo, "push", "-q", "origin", branch)
+    head = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "branch", "-q", "-D", branch)
+    git(repo, "update-ref", "-d", "refs/remotes/origin/" + branch)
+    return head
+
+
+@pytest.mark.parametrize("job", [False, True])
+def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, job: bool
+) -> None:
+    """2026-12-15: review_findings named the refused draft and told the next drafter to run Git; a
+    tool-loop lane has only file tools and the landing gate, so it could not read what the findings
+    cite. The runner reads that draft's changes from the remote into the brief, so the model's own
+    turn holds them, and a draft the remote no longer serves is named as unreadable."""
+    adapter, repo, remote = repository
+    head = _refused_draft(repo, "praxis/old-claim", "refused line\n")
+    gone = "0" * 40
+    reason = (f"review did not pass at the exact head {head} on praxis/old-claim: "
+              "example.txt:1 writes the wrong value")
+    monkeypatch.setattr(adapter, "gate", _no_gate)
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run",
+             failures=[f"checks did not pass at the exact head {gone} on praxis/gone-claim", reason])
+    if job:
+        p["job"] = "to_agent: fix (review_findings): " + reason
+    p["specification"]["complexity"] = "mid"
+    sent: list[str] = []
+
+    def handle(messages: list[dict[str, Any]]) -> dict[str, Any]:
+        sent.append(str(messages[0]["content"]))
+        return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "read it"}]}
+
+    _stub_client(adapter, monkeypatch, handle)
+    adapter.invoke("draft", p)
+    brief = sent[0]
+    cited = brief.index(f"=== {head} on praxis/old-claim\n")
+    assert brief.index("The refused draft(s) that evidence names") < cited
+    assert "example.txt | 2 +-" in brief[cited:] and "-before\n+refused line\n" in brief[cited:]
+    assert (f"=== {gone} on praxis/gone-claim\nits head is not readable from the remote" in brief) is not job
+    assert "git fetch" not in brief  # No instruction the lane cannot carry out.
+    assert git(remote, "rev-parse", "praxis/old-claim") == head
+
+
 def test_a_failed_draft_back_in_the_shared_queue_is_drafted_with_its_failure_note(
     repository: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1674,7 +1724,6 @@ def test_a_failed_draft_back_in_the_shared_queue_is_drafted_with_its_failure_not
     note = prompt.index("An earlier draft of this issue failed")
     assert note < prompt.index("- failed checks_red: draft refused before push: draft checks red: lint red") \
         < prompt.index('"acceptance"')
-    assert prompt.index("`git fetch origin <branch>`") > note  # how to read a refused draft it names
     assert "earlier draft" not in adapter.earlier("codex", []) + adapter.earlier("codex", None)
 
 
