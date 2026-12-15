@@ -749,6 +749,35 @@ def test_a_ready_item_intake_no_longer_admits_is_withdrawn_and_readmitted_when_i
     assert _must_claim(ledger).issue == 1
 
 
+def test_a_retryable_needs_fix_intake_refuses_is_withdrawn_and_readmitted_to_needs_fix(
+    ledger: Ledger,
+) -> None:
+    """2026-12-15: 31 needs_fix rows whose issues intake refused never reached requeue, which only
+    acts on admitted issues, so they sat as if requeue had stalled. A retryable row from before the
+    sweep day is withdrawn with intake's reason; readmission returns it to needs_fix with its own
+    failure reason, so requeue applies the retry rules as before. A parked row, and a failure from
+    the current sweep day, stay needs_fix."""
+    first = REASON_EXAMPLES["checks_red"]
+    for number, why in ((1, first), (2, REASON_EXAMPLES["merge_closed"]), (3, first)):
+        ledger.admit(issue(number))
+        ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=why)
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE praxis.issue_ledger SET updated_at=now()-interval '2 days' WHERE issue IN (1,2)")
+    refused = {("example/project", n): "no Repo line" for n in (1, 2, 3)}
+    assert ledger.withdraw(refused) == 1
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"]) == ("withdrawn", "withdrawn: no Repo line")
+    assert (row["history"][-1]["from"], row["history"][-1]["held_reason"]) == ("needs_fix", first)
+    assert [ledger.get("example/project", n)["stage"] for n in (2, 3)] == ["needs_fix", "needs_fix"]
+    keys = [("example/project", 1)]
+    assert ledger.requeue(keys, reason="requeued", before=later()) == 0  # withdrawn is not requeued
+    assert ledger.admit(issue(1)) == "readmitted"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"]) == ("needs_fix", first)
+    assert ledger.requeue(keys, reason="requeued", before=later()) == 1
+    assert _must_claim(ledger, lane="deepseek").failures == (first,)
+
+
 def test_withdraw_never_moves_a_held_row_and_needs_a_reason(ledger: Ledger) -> None:
     ledger.admit(issue(1))
     assert _must_claim(ledger).issue == 1

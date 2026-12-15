@@ -20,6 +20,10 @@ its engine is empty and owner is sweep, and this engine's own ready row takes in
 of the issue (its Files, Checks or `marks`) when that differs. Each appends a history record;
 active and terminal rows remain untouched.
 Short tracker keys require an explicit target_repo. Stop legacy producers before adoption.
+Withdrawal rests an unleased row whose issue intake now refuses, with intake's reason: a ready row,
+or a needs_fix row from before the current sweep day that requeue would send back to ready. Agent
+jobs and parked rows stay needs_fix. Readmission returns the row to the stage it left, a needs_fix
+row with its own failure reason, so withdrawal never spends or refunds a retry.
 
 ## Agent jobs
 

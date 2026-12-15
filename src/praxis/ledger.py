@@ -423,9 +423,10 @@ class Ledger:
     def admit(self, issue: Issue, *, adopt_ready: bool = False) -> str:
         """Insert new work, explicitly adopt an unleased legacy ready issue, refresh the
         specification of this engine's own unleased ready row when intake reads it differently (its
-        Files, Checks or marks changed), or return this engine's withdrawn row to ready now that
-        intake admits it again. Returns "admitted", "adopted", "refreshed", "readmitted", or "" when
-        nothing was written."""
+        Files, Checks or marks changed), or return this engine's withdrawn row to the stage it was
+        withdrawn from now that intake admits it again: ready, or needs_fix with its own failure
+        reason, so `requeue` applies the retry rules to it as before. Returns "admitted", "adopted",
+        "refreshed", "readmitted", or "" when nothing was written."""
         issue.validate()
         rows = self._execute("""
             INSERT INTO praxis.issue_ledger
@@ -433,13 +434,17 @@ class Ledger:
             VALUES (%s,%s,'ready',%s,%s,'admitted',now(),now(),%s,%s,%s,
                     jsonb_build_array(jsonb_build_object('stage','ready','at',now())))
             ON CONFLICT (repo,issue) DO UPDATE SET
-              engine=EXCLUDED.engine, owner=EXCLUDED.owner, lane=EXCLUDED.lane, stage='ready',
+              engine=EXCLUDED.engine, owner=EXCLUDED.owner, lane=EXCLUDED.lane,
+              stage=CASE WHEN praxis.issue_ledger.history->-1->>'from'='needs_fix'
+                AND praxis.issue_ledger.stage=%s THEN 'needs_fix' ELSE 'ready' END,
               specification=EXCLUDED.specification, priority=EXCLUDED.priority, updated_at=now(),
-              reason=CASE WHEN praxis.issue_ledger.stage=%s THEN 'admitted again'
-                ELSE praxis.issue_ledger.reason END,
+              reason=CASE WHEN praxis.issue_ledger.stage<>%s THEN praxis.issue_ledger.reason
+                ELSE coalesce(praxis.issue_ledger.history->-1->>'held_reason','admitted again') END,
               since=CASE WHEN praxis.issue_ledger.stage=%s THEN now() ELSE praxis.issue_ledger.since END,
               history=praxis.issue_ledger.history || jsonb_build_array(jsonb_build_object(
-                'stage','ready','at',now(),'reason',CASE WHEN praxis.issue_ledger.engine=''
+                'stage',CASE WHEN praxis.issue_ledger.history->-1->>'from'='needs_fix'
+                  AND praxis.issue_ledger.stage=%s THEN 'readmitted' ELSE 'ready' END,
+                'at',now(),'reason',CASE WHEN praxis.issue_ledger.engine=''
                   THEN 'adopted legacy ready issue' WHEN praxis.issue_ledger.stage=%s
                   THEN 'admitted again' ELSE 'specification refreshed' END))
             WHERE praxis.issue_ledger.holder='' AND praxis.issue_ledger.lease_until IS NULL AND (
@@ -450,7 +455,8 @@ class Ledger:
                 OR praxis.issue_ledger.stage=%s AND praxis.issue_ledger.engine=%s)
             RETURNING (xmax=0) AS inserted, history->-1->>'reason' AS reason
             """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, Json(asdict(issue)),
-                  issue.priority, WITHDRAWN, WITHDRAWN, WITHDRAWN, adopt_ready, ENGINE, WITHDRAWN, ENGINE))
+                  issue.priority, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, adopt_ready, ENGINE,
+                  WITHDRAWN, ENGINE))
         if not rows:
             return ""
         if rows[0]["inserted"]:
@@ -459,25 +465,38 @@ class Ledger:
             rows[0]["reason"], "adopted")
 
     def withdraw(self, refused: dict[tuple[str, int], str]) -> int:
-        """Rest this engine's unleased ready rows whose issues intake no longer admits, each with
-        intake's own reason, so no lane claims what its push or gate must refuse (2026-12-09: three
+        """Rest this engine's unleased rows whose issues intake no longer admits, each with intake's
+        own reason, so no lane claims what its push or gate must refuse (2026-12-09: three
         subscription-CLI drafts of issues declaring workflow files, admitted before intake refused such
-        files, ended in pushes the remote rejected). Withdrawn is not a failure and spends no retry:
-        `admit` returns the row to ready once intake admits the issue again. Returns rows moved."""
+        files, ended in pushes the remote rejected). A ready row moves, and so does a needs_fix row
+        that `requeue` would send back to ready: requeue only acts on issues intake admits, so such a
+        row otherwise sat needs_fix as if a requeue had stalled (2026-12-15: 31 rows). Only a failure
+        from before the current sweep day moves, so the day's report still counts it needs_fix. An
+        agent job or a parked row stays where a person or agent reads it. Withdrawn is not a failure
+        and spends no retry: `admit` returns the row to the stage it left once intake admits the
+        issue again, a needs_fix row with its failure reason. Returns rows moved."""
         if not refused:
             return 0
         if any(not _nonempty_str(why) for why in refused.values()):
             raise ValueError("withdraw requires a reason for each item")
         keys = list(refused)
+        failed = self._execute("SELECT repo,issue,reason," + FAILURES + """ AS failures
+            FROM praxis.issue_ledger WHERE engine=%s AND stage='needs_fix' AND holder=''
+              AND lease_until IS NULL AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[]))
+              AND reason NOT LIKE %s AND updated_at < %s""", (
+            NO_RETRY_SPENT, ENGINE, [k[0] for k in keys], [k[1] for k in keys], TO_AGENT + "%",
+            self.calendar.bounds(self.calendar.day(datetime.now(UTC)))[0]))
+        held = {(r["repo"], r["issue"]): r["reason"] for r in failed
+                if requeue_bucket(action(r["reason"], r["failures"])[0]) == "requeue"}
         return len(self._execute("""
             UPDATE praxis.issue_ledger AS l SET stage=%s,reason='withdrawn: '||r.why,updated_at=now(),
-              since=now(),history=l.history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason','withdrawn: '||r.why))
-            FROM unnest(%s::text[], %s::int[], %s::text[]) AS r(repo,issue,why)
-            WHERE l.repo=r.repo AND l.issue=r.issue AND l.engine=%s AND l.stage='ready'
-              AND l.holder='' AND l.lease_until IS NULL
+              since=now(),history=l.history || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
+                'stage',%s,'at',now(),'reason','withdrawn: '||r.why,'from',l.stage,'held_reason',r.held)))
+            FROM unnest(%s::text[], %s::int[], %s::text[], %s::text[]) AS r(repo,issue,why,held)
+            WHERE l.repo=r.repo AND l.issue=r.issue AND l.engine=%s AND l.holder='' AND l.lease_until IS NULL
+              AND (l.stage='ready' AND r.held IS NULL OR l.stage='needs_fix' AND l.reason=r.held)
             RETURNING l.issue""", (WITHDRAWN, WITHDRAWN, [k[0] for k in keys], [k[1] for k in keys],
-                                   [refused[k] for k in keys], ENGINE)))
+                                   [refused[k] for k in keys], [held.get(k) for k in keys], ENGINE)))
 
     def adopt_frozen(self, issue: Issue, *, note: str) -> str | None:
         """Adopt an old-engine row frozen at any non-terminal stage into ``ready``.
