@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, TypeGuard, assert_never
@@ -250,16 +250,47 @@ def previous_stages(stage: AdvanceStage) -> list[ActiveStage]:
             assert_never(stage)
 SHA = re.compile(r"[0-9a-f]{40}")
 #: A refused pushed draft as a review or checks failure names it (`rejected`): its exact head on its
-#: branch. The adapters read the draft's changes from it for the next drafter or agent job.
+#: branch, then what the evidence cites in it. The adapters read the draft's changes from it for the
+#: next drafter or agent job, the cited hunks first.
 REJECTED_DRAFT = re.compile(rf" ({SHA.pattern}) on ([A-Za-z0-9][A-Za-z0-9._/-]{{0,199}})")
+#: One location the evidence cites in a refused draft: a path the draft changed, exactly as Git names
+#: it, and its first and last line; (path, 0, 0) cites the whole file (`path::test`).
+Cite = tuple[str, int, int]
+CITING = " citing "
 
 
-def rejected(head: str, branch: str) -> str:
+def cites(value: object) -> list[Cite]:
+    """Pure. The well-formed citations in `value` (a list of [path, first, last]); others dropped."""
+    found: list[Cite] = []
+    for c in value if _is_list(value) else []:
+        if _is_list(c) and len(c) == 3:
+            path, first, last = c
+            if isinstance(path, str) and type(first) is int and type(last) is int:
+                found.append((path, first, last))
+    return found
+
+
+def rejected(head: str, branch: str, cited: object = ()) -> str:
     """Pure. Where a pushed draft that review or checks refused stays readable: its exact head on its
-    pushed branch. The findings cite that draft's lines, and the next drafter or agent job starts at
-    the base, so a reason without it asks for a fix to code no one can see (2026-12-15: an agent fix
-    job on alpha-engine-config-I14111 stopped spec_blocked asking for "the rejected head or diff")."""
-    return f" {head} on {branch}"
+    pushed branch, and the locations its evidence cites as JSON, which keeps every path byte (a
+    display line folds a `\r` or `\n` in a path to ` | `). The findings cite that draft's lines,
+    and the next drafter or agent job starts at the base, so a reason without it asks for a fix to
+    code no one can see (2026-12-15: an agent fix job on alpha-engine-config-I14111 stopped
+    spec_blocked asking for "the rejected head or diff")."""
+    found = cites(cited)
+    return f" {head} on {branch}" + (CITING + json.dumps(found) if found else "")
+
+
+def rejected_drafts(text: str) -> list[tuple[str, str, list[Cite]]]:
+    """Pure. Each refused draft `text` names (`rejected`): its head, branch and citations."""
+    drafts: list[tuple[str, str, list[Cite]]] = []
+    for m in REJECTED_DRAFT.finditer(text):
+        found: list[Cite] = []
+        if text.startswith(CITING, m.end()):
+            with suppress(ValueError):
+                found = cites(json.JSONDecoder().raw_decode(text, m.end() + len(CITING))[0])
+        drafts.append((m[1], m[2], found))
+    return drafts
 #: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
 #: failure, and returned to ready by `admit` when intake admits the issue again.
 WITHDRAWN = "withdrawn"

@@ -15,9 +15,9 @@ from test_runner import MODELS, Adapters
 from test_runner_ledger import later, requeue
 from test_runner_ledger import ledger as ledger
 
-from praxis.adapters import PROPOSAL_REVIEW, REVIEW_DIFF_BYTES, GitAdapters, patch_brief
+from praxis.adapters import PROPOSAL_REVIEW, REVIEW_DIFF_BYTES, GitAdapters, citations, patch_brief
 from praxis.credit import CreditClient
-from praxis.ledger import SHA, Issue, Ledger, code, rejected
+from praxis.ledger import SHA, Issue, Ledger, code, rejected, rejected_drafts
 from praxis.models import table
 from praxis.process import CommandFailed, GateCouldNotRun, Refusal
 from praxis.run import Runner
@@ -1714,8 +1714,10 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
     assert (len(patch.encode()) > REVIEW_DIFF_BYTES) is over
     gone = "0" * 40
     # As the runner words it after a waived review, when the landing gate is red (`run.carry`).
-    reason = ("checks did not pass at the exact head" + rejected(head, "praxis/old-claim")
-              + f": FAILED test_cited - {CITED_FILE}:201 holds the wrong value")
+    evidence = f"FAILED test_cited - {CITED_FILE}:201 holds the wrong value"
+    reason = ("checks did not pass at the exact head"
+              + rejected(head, "praxis/old-claim", adapter.cited(repo, "origin/stage", head, evidence))
+              + ": " + evidence)
     monkeypatch.setattr(adapter, "gate", _no_gate)
     p = payload()
     p.update(lane="claude-api", run_id="test-run",
@@ -1747,14 +1749,24 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
     assert git(remote, "rev-parse", "praxis/old-claim") == head
 
 
+#: A landing gate that is green until its flag file exists, then red with a box-style JSON verdict
+#: on stdout whose detail cites argv[2]'s line 201: the production gate path and its formatting.
+RED_WHEN_FLAGGED = (
+    "import json, sys; from pathlib import Path\n"
+    "if Path(sys.argv[1]).exists():\n"
+    "    print(json.dumps({'failed_step': 'tests', 'failing': ['test_cited'],\n"
+    "                      'detail': sys.argv[2] + ':201: AssertionError: holds the wrong value'}))\n"
+    "    sys.exit(1)\n")
+
+
 class _WaivedRedRun(Adapters):
-    """The runner's adapters for a waived review whose landing gate is red: the real Git draft step
-    (credit lanes through a stub client), and a check that fails citing `cited`'s last line."""
+    """The runner's adapters for a waived review whose landing gate is red: the real Git draft and
+    check steps (credit lanes through a stub client), the gate going red at the check (`flag`)."""
     commands: ClassVar[dict[str, list[str]]] = {}
 
-    def __init__(self, git_adapters: GitAdapters, cited: str) -> None:
+    def __init__(self, git_adapters: GitAdapters, flag: Path) -> None:
         super().__init__()
-        self.git_adapters, self.cited = git_adapters, cited
+        self.git_adapters, self.flag = git_adapters, flag
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         if step == "draft":
@@ -1762,8 +1774,8 @@ class _WaivedRedRun(Adapters):
             return self.git_adapters.invoke("draft", payload)
         if step == "check":
             self.effects.append(step)
-            return {"head": payload["head"], "passed": False,
-                    "detail": f"gate exited 1: FAILED test_cited - {self.cited}:201 holds the wrong value"}
+            self.flag.touch()  # The draft's own gate run was green; the landing gate is red.
+            return self.git_adapters.invoke("check", payload)
         if step == "budget":
             return {**super().invoke(step, payload),
                     "credit": {name: {"allowed": True} for name in ("claude-api", "other-api")}}
@@ -1793,7 +1805,9 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
         "other-api": {**MODELS["claude-api"], "family": "google", "draft": ["low"], "target": "other-api"},
     })
     adapter.models = models
-    monkeypatch.setattr(adapter, "gate", _no_gate)
+    flag = repo.parent / "landing-gate-red"
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c", RED_WHEN_FLAGGED, str(flag),
+                                                            cited]
     first: list[str] = []
 
     def handle(messages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1812,7 +1826,7 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
     waiver = {"active": True, "complexities": ["low"]}
 
     def run(lane: str, **kwargs: Any) -> str:
-        return Runner(ledger, _WaivedRedRun(adapter, cited), lease_seconds=60, models=models, drafters=[lane],
+        return Runner(ledger, _WaivedRedRun(adapter, flag), lease_seconds=60, models=models, drafters=[lane],
                       reviewers=["codex"], review_waiver=waiver, **kwargs).once()
 
     assert run("claude-api") == "needs_fix"
@@ -1828,6 +1842,8 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
     assert len(patch.encode()) > REVIEW_DIFF_BYTES and section.endswith("+cited last line")
     assert code(row["reason"]) == "checks_red" and row["reason"].startswith(
         f"checks did not pass at the exact head {head} on praxis/")
+    # The display line folds the path's control characters; the recorded citation keeps them.
+    assert "test_cited" in row["reason"] and rejected_drafts(row["reason"])[0][2] == [(cited, 201, 201)]
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert run("other-api") == "needs_fix"  # The retry, by another model: it changes nothing.
     assert ledger.requeue_outcomes([("example/project", 1)], reason="retry", now=datetime.now(UTC),
@@ -1869,15 +1885,17 @@ def test_a_patch_over_the_bound_keeps_the_cited_hunks_then_whole_hunks_and_names
     b = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n" + hunk(1, "b1" * 40)
     patch = [("a.py", a), ("b.py", b)]
     assert patch_brief(patch, [], len(a + b)) == (a + b, len(a + b))
-    text, used = patch_brief(patch, ["FAILED a.py:50 is wrong"], 1)
+    assert citations(["a.py", "b.py"], "FAILED a.py:50 is wrong; b.py::test_b; a.py:5") == [
+        ["a.py", 50, 50], ["a.py", 5, 5], ["b.py", 0, 0]]
+    text, used = patch_brief(patch, [("a.py", 50, 50)], 1)
     assert "+a50" in text and "+a1\n" not in text and "+b1" not in text and used > 1
     assert text.endswith("[omitted past the brief's size bound: a.py (1 of 2 hunks, 25 B); "
                          "b.py (1 of 1 hunks, 103 B)]\n")
-    text, _ = patch_brief(patch, ["a.py:50"], len(a) + 5)
+    text, _ = patch_brief(patch, [("a.py", 50, 50)], len(a) + 5)
     assert "+a1\n" in text and "+a50" in text and "b.py (1 of 1 hunks" in text  # Cited file next.
-    text, _ = patch_brief(patch, ["nothing parseable"], len(a))
+    text, _ = patch_brief(patch, [], len(a))
     assert text.startswith(a) and "b.py (1 of 1 hunks" in text  # Newest-first fill in patch order.
-    text, _ = patch_brief(patch, ["FAILED b.py::test_b"], len(b))  # A test id cites its file.
+    text, _ = patch_brief(patch, [("b.py", 0, 0)], len(b))  # A test id cites its file.
     assert text.startswith(b.split("@@")[0]) and "+b1" in text and "a.py (2 of 2 hunks" in text
 
 

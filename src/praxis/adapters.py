@@ -21,7 +21,7 @@ from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
 from praxis.github import API, http_transport, open_pull_request, pull_state
 from praxis.github import Transport as GitHubTransport
-from praxis.ledger import REJECTED_DRAFT, SHA, code
+from praxis.ledger import SHA, Cite, code, rejected_drafts
 from praxis.models import Meter, Transport, table
 from praxis.process import (
     GATE_NOT_STARTED,
@@ -129,6 +129,8 @@ REVIEW_DIFF_BYTES = 150_000
 #: the rest of its files, then any other, and what did not fit is named with its size.
 REJECTED = ("The refused draft(s) that evidence names, newest first, as `git diff <base>...<head>`; "
             "past the size bound, the hunks the evidence cites first and the rest named:\n")
+#: The most locations one refusal records as cited (`citations`).
+MAX_CITES = 50
 #: What stands for a named draft whose head the remote no longer serves.
 REJECTED_GONE = "its head is not readable from the remote"
 PROPOSAL = (
@@ -292,25 +294,23 @@ CITED_PULL = re.compile(
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
 
 
-def patch_brief(files: list[tuple[str, str]], texts: list[str], room: int) -> tuple[str, int]:
+def patch_brief(files: list[tuple[str, str]], cited: list[Cite], room: int) -> tuple[str, int]:
     """Pure. A patch, given per file as (Git's path, that file's unified diff), as a brief within
     `room` bytes, and the bytes it used. A patch that fits is returned whole. Else it is cut only
-    between whole hunks, chosen in this order: every hunk covering a line that `texts` cite as
-    `<path>:<line>` or `<path>:<first>-<last>`, even past `room`, so no cited hunk is ever left out;
-    then the other hunks of a file cited that way or as `<path>::`; then any other hunk, in patch
-    order while they fit. A path is matched literally, as Git names it, so any valid path (spaces,
-    unicode, quotes) is cited. Each chosen file keeps its header; what was left out is named per file
-    with its hunk count and size (2026-12-15: a checks refusal after a waived review cited the last
-    line of a 161,846-byte patch, and the whole patch was omitted)."""
+    between whole hunks, chosen in this order: every hunk covering a line `cited` names (recorded
+    with the refusal, `citations`), even past `room`, so no cited hunk is ever left out; then the
+    other hunks of a cited file; then any other hunk, in patch order while they fit. Each chosen
+    file keeps its header; what was left out is named per file with its hunk count and size
+    (2026-12-15: a checks refusal after a waived review cited the last line of a 161,846-byte
+    patch, and the whole patch was omitted)."""
     patch = "".join(diff for _, diff in files)
     size = len(patch.encode())
     if size <= room:
         return patch, size
     ranked_files: list[tuple[str, str, list[tuple[int, str]]]] = []  # path, header, (rank, hunk)
     for path, diff in files:
-        lines = [(int(a), int(b or a)) for text in texts
-                 for a, b in re.findall(re.escape(path) + r":([0-9]{1,7})(?:-([0-9]{1,7}))?", text)]
-        named = bool(lines) or any(path + "::" in text for text in texts)
+        lines = [(first, last) for named_path, first, last in cited if named_path == path and first]
+        named = any(named_path == path for named_path, _, _ in cited)
         starts = [m.start() for m in re.finditer(r"(?m)^@@ ", diff)] or [len(diff)]
         ranked: list[tuple[int, str]] = []
         for a, b in zip(starts, [*starts[1:], len(diff)], strict=True):
@@ -458,18 +458,47 @@ def final_answer(output: str, form: str) -> str:
         return ""
 
 
+def gate_verdict(exc: CommandFailed) -> dict[str, Any] | None:
+    """A red gate's stdout verdict (`{"failed_step", "failing", "detail"}`), decoded, or None."""
+    output = exc.output
+    try:
+        verdict = json.loads(output[output.index("{"):]) if "{" in output else None
+    except ValueError:
+        return None
+    return verdict if _is_dict(verdict) and verdict.get("failed_step") else None
+
+
+def gate_evidence(exc: CommandFailed) -> str:
+    """Pure. What a red gate says, every byte intact, for `citations`: its decoded verdict's failing
+    names and detail, else its stdout. `red_detail` is the masked one-line display of it."""
+    verdict = gate_verdict(exc)
+    if verdict is None:
+        return exc.output
+    failing, detail = verdict.get("failing"), verdict.get("detail")
+    return "\n".join([*(map(str, failing) if _is_list(failing) else []), str(detail or "")])
+
+
+def citations(paths: list[str], text: str) -> list[list[str | int]]:
+    """Pure. The locations `text` cites among `paths` (a draft's changed paths, exactly as Git names
+    them): each literal `<path>:<line>`, `<path>:<first>-<last>` or `<path>::` (the whole file, as
+    lines 0-0), at most MAX_CITES. Matched on the raw evidence, never its display line, so any valid
+    path keeps its identity (2026-12-15: a gate citing `x\rcited.txt:201` reached the brief as
+    `x | cited.txt:201`, and the cited hunk was dropped as filler)."""
+    found: dict[Cite, None] = {}
+    for path in paths:
+        for m in re.finditer(re.escape(path) + r"(?::([0-9]{1,7})(?:-([0-9]{1,7}))?(?![0-9])|::)", text):
+            found[(path, int(m[1] or 0), int(m[2] or m[1] or 0))] = None
+    return [[path, first, last] for path, first, last in list(found)[:MAX_CITES]]
+
+
 def red_detail(exc: CommandFailed) -> str:
     """Why a gate said red, from its stdout verdict when it prints one, masked and bounded.
 
     A box-style gate prints `{"failed_step", "failing", "detail"}` on stdout and only a
     banner on stderr, so the stderr tail alone never names the failing step or test.
     """
-    output = exc.output
-    try:
-        verdict = json.loads(output[output.index("{"):]) if "{" in output else None
-    except ValueError:
-        verdict = None
-    if _is_dict(verdict) and verdict.get("failed_step"):
+    output, verdict = exc.output, gate_verdict(exc)
+    if verdict:
         failing = verdict.get("failing")
         names = [str(x) for x in failing[:5]] if _is_list(failing) else []
         parts = [f"{verdict['failed_step']} red"]
@@ -624,10 +653,13 @@ class GitAdapters:
         in the parent repository, so a lane with no Git still sees the code its evidence cites
         (2026-12-15: a review finding citing those lines reached a tool-loop lane as a Git command
         it could not run). A public-only model gets them only when they pass the publication check."""
-        cited = list(dict.fromkeys(m.groups() for text in texts for m in REJECTED_DRAFT.finditer(text)))
+        drafts: dict[tuple[str, str], dict[Cite, None]] = {}
+        for text in texts:
+            for head, branch, found in rejected_drafts(text):
+                drafts.setdefault((head, branch), {}).update(dict.fromkeys(found))
         parts: list[str] = []
         room = REVIEW_DIFF_BYTES
-        for head, branch in reversed(cited):
+        for (head, branch), cited in reversed(drafts.items()):
             with suppress(CommandFailed):  # A deleted branch may still be here from an earlier fetch.
                 self.git(repo, "fetch", "origin", "refs/heads/" + branch)
             diff = REJECTED_GONE
@@ -639,7 +671,7 @@ class GitAdapters:
                     self.git(repo, "diff", "--no-ext-diff", "--no-renames", f"--output={out}", span,
                              "--", ":(literal)" + path)
                     files.append((path, out.read_text(errors="replace")))
-                diff, used = patch_brief(files, texts, room)
+                diff, used = patch_brief(files, list(cited), room)
                 room -= used
             diff = diff.rstrip("\n")
             parts.append(f"=== {head} on {branch}\n{diff}\n")
@@ -1074,8 +1106,13 @@ class GitAdapters:
         if transport != "credit" and verdict.get("head") != payload["head"]:
             raise ValueError("review did not name the exact head")
         self.pinned(payload)
+        findings = verdict.get("findings")
+        evidence = "\n".join([*(map(str, findings) if _is_list(findings) else []),
+                               str(verdict.get("reason") or "")])
+        cites = ([] if found or offer or verdict.get("verdict") == "pass"
+                 else self.cited(tree, base, payload["head"], evidence))
         return {**verdict, "head": payload["head"], "family": family, "usage": usage, "model": model,
-                "proposal_checked": bool(offer)}
+                "proposal_checked": bool(offer), "cites": cites}
 
     def ask(self, name: str, tree: Path, prompt: str,
             payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str | None]:
@@ -1150,8 +1187,15 @@ class GitAdapters:
         if why := self.done_base_moved(payload, repo):
             return {"head": payload["head"], "passed": False, "detail": why, "measures": measures}
         if red:
-            return {"head": payload["head"], "passed": False, "detail": red_detail(red), "measures": measures}
+            return {"head": payload["head"], "passed": False, "detail": red_detail(red), "measures": measures,
+                    "cites": self.cited(tree, payload["base"], payload["head"], gate_evidence(red))}
         return {"head": payload["head"], "passed": True, "measures": measures}
+
+    def cited(self, tree: Path, base: str, head: str, evidence: str) -> list[list[str | int]]:
+        """The locations raw refusal `evidence` cites among the paths the draft changed (`citations`),
+        recorded with the refusal so the next brief selects their hunks (`ledger.rejected`)."""
+        return citations(self.names(tree, "diff", "--no-renames", "--name-only", f"{base}...{head}"),
+                         evidence) if evidence else []
 
     def github_transport(self) -> GitHubTransport:
         """The operator's GitHub client: a token from the configured environment variable, sent to

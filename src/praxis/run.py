@@ -645,13 +645,14 @@ class Runner:
                 or (not waiver and review.get("family") == self.draft_family)
                 or review.get("verdict") != ("waived" if waiver else "pass")):
             return "needs_fix", self.fail(claim, review, reason="review did not pass at the exact head"
-                                          + rejected(head, branch) + review_evidence(review))
+                                          + rejected(head, branch, review.get("cites"))
+                                          + review_evidence(review))
         self.ledger.advance(claim, "reviewed", head=head, evidence=review)
         check = self.call(claim, "check", payload)
         if check.get("head") != head or check.get("passed") is not True:
             detail = check.get("detail")
             return "needs_fix", self.fail(claim, check, reason="checks did not pass at the exact head"
-                                          + rejected(head, branch)
+                                          + rejected(head, branch, check.get("cites"))
                                           + (": " + detail if isinstance(detail, str) and detail else ""))
         receipt = self.call(claim, "land", payload)
         if reason := self.refused(claim, "land", receipt):
