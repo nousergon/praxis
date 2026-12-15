@@ -7,15 +7,16 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, get_args
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from praxis.process import CommandFailed
+from praxis.records import LANE_SCOPE, MARK, aware
 
 if TYPE_CHECKING:
     from praxis.run import Runner
 
 Transport = Literal["cli", "credit", "chat"]
 Meter = Literal["pace", "credit", "spend"]
-Complexity = Literal["low", "mid", "high"]
-Visibility = Literal["public", "private"]
 
 #: How a model is reached. `cli` runs a configured agent command; `credit` and `chat` call a
 #: router-resolved loopback egress route (the Anthropic Messages wire and the OpenAI chat wire).
@@ -23,16 +24,12 @@ TRANSPORTS: tuple[Transport, ...] = get_args(Transport)
 #: How a model is stopped. `pace` reads a usage meter with a daily allowance; `credit` asks the
 #: custodial proxy to admit the next call; `spend` is a dollar line per period plus a daily line.
 METERS: tuple[Meter, ...] = get_args(Meter)
-COMPLEXITIES: tuple[Complexity, ...] = get_args(Complexity)
 #: A chat row's optional `thinking`: a level its model declares in the router's registry. The router
 #: checks it and returns the request fields that level sends, so Praxis holds no per-provider mapping.
 #: A provider bills thinking as output and counts it against `max_tokens` (2026-12-08: a draft turn
 #: ended at the token bound with 327 visible tokens), so a row lowers thinking to leave the bound for
 #: the turn's own output.
 THINKING_LEVEL = re.compile(r"[a-z][a-z0-9_-]{0,31}")
-VISIBILITIES: tuple[Visibility, ...] = get_args(Visibility)
-#: A mark the operator's intake puts on an item (e.g. `red_line`), which a row's `decline` names.
-MARK = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: Fields each transport needs before it may be listed in an order.
 NEEDS: dict[Transport, tuple[str, ...]] = {"cli": ("review_argv",), "credit": ("target", "provider"),
                                            "chat": ("target", "provider", "max_tokens")}
@@ -65,6 +62,16 @@ def marks(value: object) -> bool:
             and len(value) == len(set(value)))
 
 
+def _scoped(spec: Mapping[object, object]) -> bool:
+    """The row's lane scope passes the record a work policy lane is validated by."""
+    try:
+        LANE_SCOPE.validate_python({"draft": spec.get("draft", []), "visibility": spec.get("visibility"),
+                                    "decline": spec.get("decline", [])})
+    except ValidationError:
+        return False
+    return True
+
+
 def argv(value: object) -> bool:
     return _is_list(value) and bool(value) and all(isinstance(a, str) and a for a in value)
 
@@ -81,9 +88,7 @@ def check(name: str, spec: object) -> dict[str, Any]:
     problems = [
         not isinstance(family, str) or not family,
         not _is_transport(transport), meter not in METERS,
-        not words(spec.get("draft", []), COMPLEXITIES),
-        not words(spec.get("visibility"), VISIBILITIES) or not spec.get("visibility"),
-        not marks(spec.get("decline", [])),
+        not _scoped(spec),
         spec.get("prompt", "stdin") not in ("stdin", "arg"),
         spec.get("output", "events") not in ("events", "result"),
         any(spec.get(key) in (None, "", []) for key in needs),
@@ -101,14 +106,6 @@ def check(name: str, spec: object) -> dict[str, Any]:
         raise ValueError(f"model {name}: invalid or incomplete row")
     return {"draft": [], "decline": [], "prompt": "stdin", "output": "events", "meter_key": name,
             **{str(k): v for k, v in spec.items()}}
-
-
-def aware(value: object) -> bool:
-    """An ISO time with a zone: the only form a dated window may take."""
-    try:
-        return isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None
-    except ValueError:
-        return False
 
 
 def uncapped_until(spec: dict[str, Any]) -> datetime | None:

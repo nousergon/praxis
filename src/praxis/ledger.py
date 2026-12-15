@@ -13,8 +13,8 @@ from uuid import uuid4
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
-from praxis.models import COMPLEXITIES, VISIBILITIES, marks, words
-from praxis.records import SHA, Issue
+from praxis.models import marks, words
+from praxis.records import COMPLEXITIES, SHA, VISIBILITIES, Issue
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[

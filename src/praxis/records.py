@@ -11,22 +11,53 @@ import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, NotRequired, TypeVar
+from typing import Annotated, Any, Literal, NotRequired, TypeVar, get_args
 
-from pydantic import AfterValidator, ConfigDict, Field, TypeAdapter, ValidationError, with_config
+from pydantic import (
+    AfterValidator,
+    ConfigDict,
+    Field,
+    GetCoreSchemaHandler,
+    GetJsonSchemaHandler,
+    TypeAdapter,
+    ValidationError,
+    with_config,
+)
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema, PydanticCustomError, SchemaValidator, core_schema
 from typing_extensions import TypedDict
-
-from praxis.models import MARK, Complexity, Visibility, aware
 
 T = TypeVar("T")
 
+Complexity = Literal["low", "mid", "high"]
+Visibility = Literal["public", "private"]
+COMPLEXITIES: tuple[Complexity, ...] = get_args(Complexity)
+VISIBILITIES: tuple[Visibility, ...] = get_args(Visibility)
+#: A mark the operator's intake puts on an item (e.g. `red_line`), which a row's `decline` names.
+MARK = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: An exact commit: the one declaration of a head SHA's form.
 SHA = re.compile(r"[0-9a-f]{40}")
+#: Every character `str.isspace` calls blank, spelled out: the shorthand `\s` means a different set
+#: in Python, ECMA-262 and the validator's own engine, so the published schema and the runtime would
+#: disagree about a value such as U+001C (`tests/test_records.py` checks this list against `isspace`).
+BLANKS = (r"\u0009\u000a\u000b\u000c\u000d\u001c\u001d\u001e\u001f\u0020\u0085\u00a0"
+          r"\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000")
+#: A path that leaves the repository: absolute, or with a `..` segment.
+ESCAPING_PATH = r"^/|(^|/)\.\.(/|$)"
 #: Fail closed: a field the record does not declare refuses the record, and a value of the wrong
 #: type is refused, never coerced, so the value validated is the value the ledger writes. A
 #: dataclass instance is validated, not trusted.
 CLOSED = ConfigDict(extra="forbid", strict=True, revalidate_instances="always")
+
+
+def aware(value: object) -> bool:
+    """An ISO time with a zone: the only form a dated window may take."""
+    try:
+        return isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
 
 
 def _whole(pattern: re.Pattern[str]) -> str:
@@ -34,15 +65,52 @@ def _whole(pattern: re.Pattern[str]) -> str:
     return f"^{pattern.pattern}$"
 
 
-Name = Annotated[str, Field(min_length=1)]
-Text = Annotated[str, Field(pattern=r"\S")]
-Mark = Annotated[str, Field(pattern=_whole(MARK))]
-
-
 def _distinct(values: Sequence[T]) -> Sequence[T]:
     if len(values) != len(set(values)):
-        raise ValueError("items must be distinct")
+        raise PydanticCustomError("unique_items", "items must be distinct")
     return values
+
+
+@dataclass(frozen=True)
+class _Unique:
+    """Distinct items, declared once: `uniqueItems` in the published schema and the same refusal at
+    runtime, so no field can carry one without the other."""
+
+    def __get_pydantic_core_schema__(self, source: object, handler: GetCoreSchemaHandler) -> CoreSchema:
+        return core_schema.no_info_after_validator_function(_distinct, handler(source))
+
+    def __get_pydantic_json_schema__(
+            self, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {**handler(schema), "uniqueItems": True}
+
+
+@dataclass(frozen=True)
+class _Refuses:
+    """A string `pattern` may not match, declared once: `not: {pattern}` in the published schema, and
+    at runtime the same pattern on the engine that runs every other `pattern` here."""
+    pattern: str
+    reason: str
+
+    def __get_pydantic_core_schema__(self, source: object, handler: GetCoreSchemaHandler) -> CoreSchema:
+        matches = SchemaValidator(core_schema.str_schema(pattern=self.pattern))
+
+        def refuse(value: str) -> str:
+            if matches.isinstance_python(value):
+                raise PydanticCustomError("pattern_refused", "{reason}", {"reason": self.reason})
+            return value
+        return core_schema.no_info_after_validator_function(refuse, handler(source))
+
+    def __get_pydantic_json_schema__(
+            self, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {**handler(schema), "not": {"pattern": self.pattern}}
+
+
+UNIQUE = _Unique()
+Name = Annotated[str, Field(min_length=1)]
+#: Text with at least one character that is not blank.
+Text = Annotated[str, Field(pattern=f"[^{BLANKS}]")]
+Mark = Annotated[str, Field(pattern=_whole(MARK))]
+RelativePath = Annotated[Text, _Refuses(ESCAPING_PATH, "files must be repository-relative")]
 
 
 def _aware(value: str | None) -> str | None:
@@ -51,22 +119,19 @@ def _aware(value: str | None) -> str | None:
     return value
 
 
-def _relative(path: str) -> str:
-    if path.startswith("/") or ".." in path.split("/"):
-        raise ValueError("files must be repository-relative")
-    return path
-
-
-Unique = Field(json_schema_extra={"uniqueItems": True})
+@with_config(CLOSED)
+class LaneScope(TypedDict):
+    """A lane's scope: the complexities it drafts, the visibilities it may read, marks it declines.
+    Both config entry points validate it: a model table row and a work policy lane."""
+    draft: Annotated[list[Complexity], UNIQUE]
+    visibility: Annotated[list[Visibility], UNIQUE, Field(min_length=1)]
+    decline: NotRequired[Annotated[list[Mark], UNIQUE]]
 
 
 @with_config(CLOSED)
-class LaneRule(TypedDict):
-    """One lane's scope: the complexities it drafts, the visibilities it may read, marks it declines."""
+class LaneRule(LaneScope):
+    """One work policy lane: its name and scope."""
     lane: Name
-    draft: Annotated[list[Complexity], Unique, AfterValidator(_distinct)]
-    visibility: Annotated[list[Visibility], Unique, Field(min_length=1), AfterValidator(_distinct)]
-    decline: NotRequired[Annotated[list[Mark], Unique, AfterValidator(_distinct)]]
 
 
 @with_config(CLOSED)
@@ -80,7 +145,7 @@ class PolicyCell(TypedDict):
     validator_flag: NotRequired[str | None]
 
 
-Order = Annotated[list[Name], Unique, Field(min_length=1), AfterValidator(_distinct)]
+Order = Annotated[list[Name], UNIQUE, Field(min_length=1)]
 
 
 @with_config(CLOSED)
@@ -125,7 +190,7 @@ class Issue:
     repo: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?$")]
     issue: Annotated[int, Field(ge=1)]
     #: An empty `files` declares no edit surface: the route's gate is the bound.
-    files: list[Annotated[Text, AfterValidator(_relative)]]
+    files: list[RelativePath]
     checks: Annotated[list[Text], Field(min_length=1)]
     acceptance: Annotated[list[Text], Field(min_length=1)]
     visibility: Visibility
@@ -135,7 +200,7 @@ class Issue:
     #: The intake defaults the operator applied, recorded for measurement.
     defaults: Sequence[str] = ()
     #: The operator's classes for this item (e.g. `red_line`); a model row's `decline` never claims them.
-    marks: Annotated[Sequence[Mark], Unique, AfterValidator(_distinct)] = ()
+    marks: Annotated[Sequence[Mark], UNIQUE] = ()
     adopt: Adoption | None = None
 
     def specification(self) -> dict[str, Any]:
@@ -161,6 +226,7 @@ def _issue(item: Issue) -> Issue:
 
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
+LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
 #: The published schemas, by file name; `tests/test_records.py` fails when a file drifts from its record.
 SCHEMAS: dict[str, TypeAdapter[Any]] = {"work_policy.schema.json": WORK_POLICY,
                                         "ledger_item.schema.json": ISSUE}

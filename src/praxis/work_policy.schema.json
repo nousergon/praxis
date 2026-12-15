@@ -2,7 +2,7 @@
   "$defs": {
     "LaneRule": {
       "additionalProperties": false,
-      "description": "One lane's scope: the complexities it drafts, the visibilities it may read, marks it declines.",
+      "description": "One work policy lane: its name and scope.",
       "properties": {
         "decline": {
           "items": {
@@ -46,9 +46,9 @@
         }
       },
       "required": [
-        "lane",
         "draft",
-        "visibility"
+        "visibility",
+        "lane"
       ],
       "title": "LaneRule",
       "type": "object"

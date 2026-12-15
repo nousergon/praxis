@@ -2,15 +2,15 @@
 import json
 import re
 from dataclasses import replace
+from functools import cache
 from importlib.resources import files
 from typing import Any
 
-import jsonschema
 import pytest
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
-from praxis.records import SCHEMAS, WORK_POLICY, Issue, schema, validated
+from praxis.records import BLANKS, SCHEMAS, WORK_POLICY, Issue, schema, validated
 
 HEAD = "a" * 40
 
@@ -94,19 +94,51 @@ def test_the_record_validated_is_the_record_written() -> None:
         "target_repo": "", "defaults": ["a"], "marks": ["red_line"]}
 
 
-VALID_ITEM: dict[str, Any] = {"repo": "example/project", "issue": 1, "files": ["src/example.py"],
-                              "checks": ["pytest"], "acceptance": ["Works"], "visibility": "public",
-                              "complexity": "low", "marks": ["red_line"],
-                              "adopt": {"pull": 1, "branch": "b", "head": HEAD, "author_family": "one"}}
-VALID_POLICY: dict[str, Any] = {
-    "lanes": [{"lane": "a", "draft": ["low"], "visibility": ["public"], "decline": ["red_line"]}],
-    "metadata": [{"model": "a", "complexity": "low", "visibility": "public",
-                  "ruled_at": "2026-01-02T00:00:00+00:00"}],
-    "draft": ["a"], "review": ["a"]}
-LANE = ("lanes", 0)
+#: One valid record per published schema, with every optional field present, so each field is mutated.
+VALID: dict[str, dict[str, Any]] = {
+    "ledger_item.schema.json": {
+        "repo": "example/project", "issue": 1, "files": ["src/example.py", "docs/a b.md"],
+        "checks": ["pytest"], "acceptance": ["Works"], "visibility": "public", "complexity": "low",
+        "priority": 1, "target_repo": "owner/name", "defaults": ["complexity defaulted to mid"],
+        "marks": ["red_line"], "adopt": {"pull": 1, "branch": "b", "head": HEAD, "author_family": "one"}},
+    "work_policy.schema.json": {
+        "lanes": [{"lane": "a", "draft": ["low"], "visibility": ["public"], "decline": ["red_line"]}],
+        "metadata": [{"model": "a", "complexity": "low", "visibility": "public", "ruling": "r",
+                      "ruled_at": "2026-01-02T00:00:00+00:00", "validator_flag": "v"}],
+        "draft": ["a"], "review": ["a"]},
+}
+#: Values every field is set to in turn: blanks under each regex dialect's idea of whitespace,
+#: escaping and near-escaping paths, mark, SHA and repository shapes, wrong types and the boundaries.
+#: A string ending in a newline is left out: Python's `re`, which `jsonschema` uses for `pattern`,
+#: lets `$` match before a final newline, while ECMA-262 and the runtime's engine do not.
+POOL: list[object] = [
+    "", " ", "\t", "\x1c", "\x85", "\u00a0", "\u2028", "\u3000", "x", "\u00e9", "a" * 300,
+    "../example.py", "/example.py", "a/../b", "a/..", "..", ".", "..example", "a..b/c", "a//b",
+    "red_line", "Red Line", "r" * 33, "owner/name", "owner", "a/b/c", "a" * 40, "A" * 40, "a" * 39,
+    "low", "huge", "public", "secret", "2026-01-02", "2026-01-02T00:00:00+00:00",
+    0, -1, 1, 2, 2**53, True, None, [], {}, ["x"],
+]
+Path_ = tuple[str | int, ...]
 
 
-def _set(record: dict[str, Any], path: tuple[str | int, ...], value: object) -> dict[str, Any]:
+def _mutations(value: object, path: Path_ = ()) -> list[tuple[Path_, object]]:
+    """Every (path, replacement) the matrix tries: each pool value at each field and item, an
+    unknown key on each object, each key removed, and each list emptied and given a duplicate."""
+    found: list[tuple[Path_, object]] = [(path, candidate) for candidate in POOL] if path else []
+    if isinstance(value, dict):
+        record: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
+        found.append(((*path, "unexpected"), "x"))
+        for key, child in record.items():
+            found.append(((*path, key), _DELETE))
+            found.extend(_mutations(child, (*path, key)))
+    elif isinstance(value, list) and value:
+        items: list[Any] = value  # pyright: ignore[reportUnknownVariableType]
+        found.append((path, [*items, items[0]]))
+        found.extend(_mutations(items[0], (*path, 0)))
+    return found
+
+
+def _set(record: dict[str, Any], path: Path_, value: object) -> dict[str, Any]:
     changed = json.loads(json.dumps(record))
     target = changed
     for part in path[:-1]:
@@ -120,72 +152,72 @@ def _set(record: dict[str, Any], path: tuple[str | int, ...], value: object) -> 
 
 _DELETE = object()
 
-#: Each constraint the published schema expresses, broken once; both validators must refuse it.
-PARITY: list[tuple[str, tuple[str | int, ...], object]] = [
-    ("ledger_item.schema.json", ("marks",), ["red_line", "red_line"]),
-    ("ledger_item.schema.json", ("marks", 0), "Red Line"),
-    ("ledger_item.schema.json", ("checks",), []),
-    ("ledger_item.schema.json", ("acceptance", 0), " "),
-    ("ledger_item.schema.json", ("issue",), 0),
-    ("ledger_item.schema.json", ("issue",), True),
-    ("ledger_item.schema.json", ("priority",), "1"),
-    ("ledger_item.schema.json", ("visibility",), "secret"),
-    ("ledger_item.schema.json", ("complexity",), "huge"),
-    ("ledger_item.schema.json", ("repo",), "a/b/c"),
-    ("ledger_item.schema.json", ("target_repo",), "owner"),
-    ("ledger_item.schema.json", ("defaults", ), [3]),
-    ("ledger_item.schema.json", ("files",), _DELETE),
-    ("ledger_item.schema.json", ("note",), "x"),
-    ("ledger_item.schema.json", ("adopt", "head"), "short"),
-    ("ledger_item.schema.json", ("adopt", "pull"), 0),
-    ("ledger_item.schema.json", ("adopt", "note"), "x"),
-    ("work_policy.schema.json", (*LANE, "draft"), ["low", "low"]),
-    ("work_policy.schema.json", (*LANE, "draft", 0), "huge"),
-    ("work_policy.schema.json", (*LANE, "visibility"), []),
-    ("work_policy.schema.json", (*LANE, "visibility"), ["public", "public"]),
-    ("work_policy.schema.json", (*LANE, "decline"), ["red_line", "red_line"]),
-    ("work_policy.schema.json", (*LANE, "decline", 0), "Red Line"),
-    ("work_policy.schema.json", (*LANE, "lane"), ""),
-    ("work_policy.schema.json", (*LANE, "transport"), "cli"),
-    ("work_policy.schema.json", ("lanes",), []),
-    ("work_policy.schema.json", ("draft",), ["a", "a"]),
-    ("work_policy.schema.json", ("review",), []),
-    ("work_policy.schema.json", ("metadata", 0, "visibility"), "secret"),
-    ("work_policy.schema.json", ("metadata", 0, "note"), "x"),
-    ("work_policy.schema.json", ("unexpected",), True),
-]
-VALID = {"ledger_item.schema.json": VALID_ITEM, "work_policy.schema.json": VALID_POLICY}
 
-
-def _runtime_refuses(name: str, record: dict[str, Any]) -> bool:
+def _runtime_errors(name: str, record: dict[str, Any]) -> set[str]:
+    """The runtime's refusal types; empty when it accepts."""
     try:
         SCHEMAS[name].validate_json(json.dumps(record))
-    except ValidationError:
-        return True
-    return False
+    except ValidationError as error:
+        return {e["type"] for e in error.errors()}
+    return set()
+
+
+@cache
+def _published(name: str) -> Draft202012Validator:
+    """The shipped schema file (not the record's export), checked once as a Draft 2020-12 schema."""
+    published = json.loads(files("praxis").joinpath(name).read_text())
+    Draft202012Validator.check_schema(published)
+    return Draft202012Validator(published)
 
 
 def _schema_refuses(name: str, record: dict[str, Any]) -> bool:
-    published = json.loads(files("praxis").joinpath(name).read_text())
-    try:
-        jsonschema.validate(record, published, cls=Draft202012Validator)
-    except jsonschema.ValidationError:
-        return True
-    return False
+    return not _published(name).is_valid(record)  # pyright: ignore[reportUnknownMemberType]
+
+
+def _disagreements(name: str) -> list[str]:
+    """Each mutation on which the runtime and the published schema disagree. The runtime may refuse
+    alone only by a named cross-field rule (`value_error`: a short key without target_repo, an
+    adoption of another pull, an unknown lane, a naive time), which no schema can express."""
+    found: list[str] = []
+    for path, value in _mutations(VALID[name]):
+        record = _set(VALID[name], path, value)
+        runtime, refused = _runtime_errors(name, record), _schema_refuses(name, record)
+        if (refused and not runtime) or (runtime - {"value_error"} and not refused):
+            found.append(f"{path}={value!r}: runtime {sorted(runtime) or 'accepts'}, "
+                         f"schema {'refuses' if refused else 'accepts'}")
+    return found
 
 
 @pytest.mark.parametrize("name", sorted(VALID))
 def test_the_runtime_and_the_published_schema_accept_the_same_valid_record(name: str) -> None:
-    assert not _runtime_refuses(name, VALID[name])
+    assert not _runtime_errors(name, VALID[name])
     assert not _schema_refuses(name, VALID[name])
 
 
-@pytest.mark.parametrize(("name", "path", "value"), PARITY)
-def test_the_runtime_and_the_published_schema_refuse_the_same_record(
-    name: str, path: tuple[str | int, ...], value: object,
-) -> None:
-    """The alarm for schema drift: a constraint enforced only at runtime (duplicate marks passed the
-    published schema) leaves an outside reader validating against a schema that admits it."""
+@pytest.mark.parametrize("name", sorted(VALID))
+def test_the_runtime_and_the_published_schema_refuse_the_same_records(name: str) -> None:
+    """The alarm for schema drift, generated from each record's fields rather than listed: duplicate
+    marks once passed the schema alone, and `../x` or a U+001C blank passed one side only."""
+    assert _disagreements(name) == []
+
+
+@pytest.mark.parametrize(("path", "value"), [
+    (("marks",), ["red_line", "red_line"]),
+    (("files", 0), "../example.py"),
+    (("files", 0), "/example.py"),
+    (("files", 0), "\x1c"),
+    (("checks", 0), "\x1c"),
+    (("acceptance", 0), "\x1c"),
+])
+def test_the_reviewed_drift_cases_are_in_the_matrix_and_refused_by_both(path: Path_, value: object) -> None:
+    name = "ledger_item.schema.json"
+    assert (path, value) in _mutations(VALID[name])
     record = _set(VALID[name], path, value)
-    assert _runtime_refuses(name, record)
-    assert _schema_refuses(name, record)
+    assert _runtime_errors(name, record) and _schema_refuses(name, record)
+
+
+def test_blanks_are_exactly_what_str_isspace_calls_blank() -> None:
+    """Main refused a value `str.strip()` emptied; the spelled-out class keeps that meaning."""
+    blank = re.compile(f"[{BLANKS}]")
+    assert [c for c in map(chr, range(0x110000)) if c.isspace()] == [
+        c for c in map(chr, range(0x110000)) if blank.fullmatch(c)]

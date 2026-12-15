@@ -14,7 +14,7 @@ import psycopg2.extras
 import pytest
 
 from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode, action, code
-from praxis.models import COMPLEXITIES
+from praxis.records import COMPLEXITIES
 
 if TYPE_CHECKING:
     from praxis.run import Runner

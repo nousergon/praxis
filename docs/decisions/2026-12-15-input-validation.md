@@ -62,8 +62,17 @@ is refused, never coerced, and the ledger writes the validated record's JSON dum
 (`Issue.specification`). Lax mode validated a converted copy (a set as a list, bytes as text) while
 the original was written, which then failed JSON serialization; the value validated is now the value
 written. Each format the records share (complexities, visibilities, mark syntax, the head SHA, an
-aware time) has one declaration, in `models.py` or `records.py`, that the ledger and the schema
-export import.
+aware time, the lane scope) has one declaration in `records.py` that `models.py`, the ledger and
+the schema export import; a model table row and a work policy lane validate their scope through the
+same `LaneScope` record.
+
+A constraint is declared once and carries both its schema keyword and its runtime check: `UNIQUE`
+(`uniqueItems`), `_Refuses` (`not: {pattern}`, run on the same engine as every other `pattern`), and
+`Field(pattern=...)`. Patterns use no `\s`/`\S` shorthand, whose meaning differs between Python,
+ECMA-262 and the validator's engine; non-blank text names `str.isspace`'s characters explicitly
+(`BLANKS`). `tests/test_records.py` sets every field of a full valid record to each value of a fixed
+pool, and fails when the runtime and the shipped schema disagree, unless the runtime refuses alone by
+a named cross-field rule.
 
 Why the others lost:
 
@@ -84,8 +93,7 @@ Refusal text never carries the input value (`records.refusal`), so it is safe to
   wheel. `tests/test_records.py` fails when a committed schema differs from its record; regenerate
   with `python -m praxis.records`.
 - `jsonschema` leaves the runtime dependency list; `pydantic>=2.11,<3` joins it explicitly.
-  `jsonschema` stays a `dev` dependency only: `tests/test_records.py` feeds each schema-expressible
-  constraint, broken, to both the runtime and the shipped schema, and fails when only one refuses.
+  `jsonschema` stays a `dev` dependency only, for that parity matrix.
 - `Issue` construction still never refuses; `Issue.validate()` does, so an intake batch still
   refuses one malformed item rather than all of them.
 - Remaining records, each its own change: the model row (`models.check`), whose unknown-field

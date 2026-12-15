@@ -10,7 +10,8 @@ from typing import Any
 
 import pytest
 
-from praxis.models import COMPLEXITIES, VISIBILITIES, table
+from praxis.models import table
+from praxis.records import COMPLEXITIES, VISIBILITIES
 from praxis.run import runner, select
 from praxis.work_policy import adapter_main, load
 

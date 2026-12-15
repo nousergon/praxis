@@ -29,8 +29,9 @@ from praxis.ledger import (
     LostLease,
     TerminalStage,
 )
-from praxis.models import COMPLEXITIES, VISIBILITIES, Meter, argv, uncapped_until
+from praxis.models import Meter, argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
+from praxis.records import COMPLEXITIES, VISIBILITIES
 
 SettledKind = Literal["found_done", "proposal"]
 RefusalStep = Literal["draft", "land"]
