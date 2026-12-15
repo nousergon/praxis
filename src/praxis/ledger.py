@@ -465,13 +465,13 @@ class Ledger:
             rows[0]["reason"], "adopted")
 
     def withdraw(self, refused: dict[tuple[str, int], str], *, environment: str,
-                 before: datetime | None = None) -> int:
+                 now: datetime, before: datetime | None = None) -> int:
         """Rest this engine's unleased rows whose issues intake no longer admits, each with intake's
         own reason, so no lane claims what its push or gate must refuse (2026-12-09: three
         subscription-CLI drafts of issues declaring workflow files, admitted before intake refused such
         files, ended in pushes the remote rejected). A ready row moves, and so does a needs_fix row
         that `requeue` would send back to ready (`_classified`, the one eligibility decision, with
-        requeue's `before` and `environment`; `environment` has no default, so a caller passes the
+        requeue's `before`, `now` and `environment`; `environment` has no default, so a caller passes the
         same gate-environment digest it passes `requeue_outcomes` and a gate failure held under an
         older environment is released here too): requeue only acts on issues intake admits, so such a
         row otherwise sat needs_fix as if a requeue had stalled (2026-12-15: 31 rows). An agent job, a
@@ -486,7 +486,7 @@ class Ledger:
         if any(not _nonempty_str(why) for why in refused.values()):
             raise ValueError("withdraw requires a reason for each item")
         keys = list(refused)
-        before = before or self.calendar.bounds(self.calendar.day(datetime.now(UTC)))[0]
+        before = before or self.calendar.bounds(self.calendar.day(now))[0]
         ready = self._execute("""
             UPDATE praxis.issue_ledger AS l SET stage=%s,reason='withdrawn: '||r.why,updated_at=now(),
               since=now(),history=l.history || jsonb_build_array(jsonb_build_object(
@@ -501,7 +501,8 @@ class Ledger:
                 'stage','""" + WITHDRAWN + """','at',now(),'reason','withdrawn: '||s.why,'from','needs_fix',
                 'held_reason',s.was))""",
             [(r, refused[(r["repo"], r["issue"])]) for r, then, _, hold in
-             self._classified(keys, before, environment) if not hold and requeue_bucket(then) == "requeue"],
+             self._classified(keys, before, environment, now)
+             if not hold and requeue_bucket(then) == "requeue"],
             before)
         return len(ready) + len(failed)
 
@@ -934,12 +935,13 @@ class Ledger:
                         WHERE day=%s""", (lane, lane, day))
 
     def requeue(self, keys: list[tuple[str, int]], *, reason: str, before: datetime | None = None,
-                environment: str = "") -> int:
+                environment: str = "", now: datetime | None = None) -> int:
         """Return the number of rows moved to ready."""
-        return self.requeue_outcomes(keys, reason=reason, before=before, environment=environment).ready
+        return self.requeue_outcomes(keys, reason=reason, before=before, environment=environment,
+                                     now=now).ready
 
     def requeue_outcomes(self, keys: list[tuple[str, int]], *, reason: str, before: datetime | None = None,
-                         environment: str = "") -> RequeueOutcome:
+                         environment: str = "", now: datetime | None = None) -> RequeueOutcome:
         """Act on each needs_fix row of a still-ready issue by its reason code (`action`): a retry or
         an uncounted failure goes back to the shared ready queue, its next claim led by the code and
         evidence (`Claim.failures`) and drafted by another model (`LAST_DRAFTER`); a `TO_AGENT` row
@@ -958,8 +960,9 @@ class Ledger:
             return RequeueOutcome()
         if not reason.strip():
             raise ValueError("requeue requires a reason")
-        before = before or self.calendar.bounds(self.calendar.day(datetime.now(UTC)))[0]
-        classified = self._classified(keys, before, environment)
+        now = now or datetime.now(UTC)
+        before = before or self.calendar.bounds(self.calendar.day(now))[0]
+        classified = self._classified(keys, before, environment, now)
         self._rewrite("SET hold=s.why::jsonb",
                       [(r, json.dumps(hold)) for r, _, _, hold in classified if hold], before)
         acted: list[tuple[dict[str, Any], ActionKind, ReasonCode]] = [
@@ -973,7 +976,7 @@ class Ledger:
                                  before)
         return RequeueOutcome(ready=len(ready), agent_jobs=len(agent_jobs))
 
-    def stale_needs_fix(self, *, before: datetime, environment: str) -> int:
+    def stale_needs_fix(self, *, before: datetime, environment: str, now: datetime) -> int:
         """This engine's unleased needs_fix rows failed before `before` that `requeue` would send
         back to ready now: `_classified`, the one eligibility decision `requeue_outcomes` and
         `withdraw` use, over every row, with no active hold, in the requeue bucket. `environment` has
@@ -982,17 +985,23 @@ class Ledger:
         on an admitted issue and `withdraw` moves a refused one, so a row here outlived the intake
         passes after `before` without either acting (2026-12-15: 31 refused rows sat needs_fix until
         `withdraw` took them). The operator, which knows its environment and its intake interval,
-        chooses `before` and reports the count."""
+        chooses `before` and reports the count.
+
+        `now` has no default either: it is the instant the same intake pass gave `requeue_outcomes`
+        and `withdraw`, so eligibility is judged at one instant. With a fresh clock, a row whose
+        backoff expired between requeue (held) and this scan counted as skipped though no pass had
+        seen it eligible (PR 3057 review)."""
         return sum(not hold and requeue_bucket(then) == "requeue"
-                   for _, then, _, hold in self._classified(None, before, environment))
+                   for _, then, _, hold in self._classified(None, before, environment, now))
 
     def _classified(self, keys: list[tuple[str, int]] | None, before: datetime, environment: str,
+                    now: datetime,
                     ) -> list[tuple[dict[str, Any], ActionKind, ReasonCode, dict[str, Any] | None]]:
         """The one retry-eligibility decision, shared by `requeue_outcomes`, `withdraw` and
         `stale_needs_fix`: each unleased needs_fix row of `keys` (None: every row) failed before
         `before`, other than an agent job, with what it calls for (`action`, or one repair through
         the checked proposal path for a legacy review refusal) and its active backoff hold, if any
-        (`backoff`)."""
+        (`backoff`) at `now`."""
         scope = "" if keys is None else "AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[]))"
         rows = self._execute("SELECT repo,issue,reason,history,hold,claim_token," + FAILURES + """ AS failures
             FROM praxis.issue_ledger
@@ -1006,7 +1015,6 @@ class Ledger:
             (r, "to_agent: fix", "agent_job_failed") if legacy_proposal_refusal(r)
             else (r, *action(r["reason"], r["failures"])) for r in rows
         ]
-        now = datetime.now(UTC)
         return [(r, then, c,
                  backoff(r["history"], now, environment, r["hold"]) if c == BACKOFF_CODE else None)
                 for r, then, c in acted]

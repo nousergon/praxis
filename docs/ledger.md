@@ -27,10 +27,12 @@ digest it gives requeue. Agent jobs, parked rows, rows in their backoff and lega
 proposal refusals stay needs_fix. A needs_fix row moves only while its reason, claim token and age
 are still those read, in one statement, so a newer failure is never withdrawn. Readmission returns the row to the stage it left, a needs_fix
 row with its own failure reason, so withdrawal never spends or refunds a retry.
-`stale_needs_fix(before=, environment=)` counts the needs_fix rows from before `before` that requeue
-would send back to ready now, by that same eligibility function over every row and with the same
-gate-environment digest: an admitted one is requeued at once and a refused one withdrawn, so any
-here means neither acted. The operator chooses `before` from its own intake interval and reports
+`stale_needs_fix(before=, environment=, now=)` counts the needs_fix rows from before `before` that
+requeue would send back to ready at `now`, by that same eligibility function over every row and with
+the same gate-environment digest: an admitted one is requeued at once and a refused one withdrawn, so
+any here means neither acted. `withdraw` and the count take `now` with no default: the caller passes
+the one instant its intake pass gave requeue, so a backoff that ends during the pass never counts a
+row that pass saw held. The operator chooses `before` from its own intake interval and reports
 the count; the runner's daily record does not carry it, because the runner does not know the
 operator's gate environment.
 
