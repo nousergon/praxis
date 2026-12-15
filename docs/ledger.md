@@ -41,6 +41,14 @@ issue bodies, sends them to an opposite-family reviewer at the exact base, and u
 native `file_command` on a pass. The command receives the tracker repository, issue, stop and
 proposal as JSON and must answer `"filed": true`;
 it files the issues where intake admits them and retires the original, and the row ends `refiled`.
+That reviewer decides only what the contract leaves open: whether the proposal answers the stop and
+its issues together cover the original acceptance, and whether each issue says what to change in its
+named files and how that is checked. The contract already settled the form (writable files, one
+structured acceptance, every input present at the base, the split's count), and the reviewer is told
+not to report those as findings; a finding names a question left unanswered or a contradiction in the
+proposal's own text. The review records `proposal_checked`, and a refusal of a proposal that met the
+contract leads its reason with `proposal refused by review of a contract-valid proposal: `, so a
+reviewer that dismisses a valid proposal is traceable on its own.
 An item with no reviewer of another family refuses at claim, before any draft, with
 `no_cross_family_reviewer`: a proposal always needs that review, and a draft that can only be waived
 still cannot file. Anything else ends needs_fix led by `agent job failed:`, which waits for a person
