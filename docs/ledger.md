@@ -140,6 +140,9 @@ The existing nightly table `praxis.sweep_day` receives `runner_metrics` and `bud
 No additional metrics table is needed: this is an aggregate of the issue ledger, and the nightly
 table already owns daily aggregates. The runner leaves other producers' columns unchanged.
 Fields: claimed, landed, needs_fix, unresolved, chain_errors, expired_leases, ready (item counts);
+stale_needs_fix (needs_fix rows older than the sweep day's start that requeue would send back to ready,
+other than agent jobs, parked rows and rows in their backoff: an admitted one is requeued at once and a
+refused one withdrawn, so any here means neither acted);
 old_engine_lines/package_lines (non-blank, non-comment source lines); clean/complete_day (booleans).
 A clean observation requires a completed configured sweep day and at least one landed item,
 all claims terminal, no chain error and no expired claim.

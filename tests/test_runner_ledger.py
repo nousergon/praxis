@@ -778,6 +778,22 @@ def test_a_retryable_needs_fix_intake_refuses_is_withdrawn_and_readmitted_to_nee
     assert _must_claim(ledger, lane="deepseek").failures == (first,)
 
 
+def test_a_refused_needs_fix_row_neither_requeued_nor_withdrawn_is_counted_stale(ledger: Ledger) -> None:
+    """praxis#91 review: the daily record counts needs_fix rows older than the sweep day that requeue
+    would send back, so a refused row that withdraw never moved (a host still calling the old
+    signature, 2026-12-15: 31 rows) is visible. A parked row and a current-day failure are not."""
+    first = REASON_EXAMPLES["checks_red"]
+    for number, why in ((1, first), (2, REASON_EXAMPLES["merge_closed"]), (3, first)):
+        ledger.admit(issue(number))
+        ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=why)
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE praxis.issue_ledger SET updated_at=now()-interval '2 days' WHERE issue IN (1,2)")
+    today = ledger.calendar.day(datetime.now(UTC))
+    assert ledger.daily(today)["stale_needs_fix"] == 1
+    assert ledger.withdraw({("example/project", 1): "no Repo line"}, environment="pin-a") == 1
+    assert ledger.daily(today)["stale_needs_fix"] == 0
+
+
 @pytest.mark.parametrize("before", ["sweep_day", "later"])
 def test_withdraw_never_moves_a_newer_failure_written_after_it_read_the_row(
     ledger: Ledger, before: str,

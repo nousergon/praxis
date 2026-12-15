@@ -822,6 +822,7 @@ class Ledger:
             str(h.get("reason", "")).startswith("lease expired") for h in r["history"]) for r in rows)
         result["ready"] = self._execute("SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND "
                                         "stage='ready'", (ENGINE,))[0]["n"]
+        result["stale_needs_fix"] = self.stale_needs_fix(start)
         result["complete_day"] = end <= datetime.now(UTC)
         metrics = self._execute("SELECT budget_metrics FROM praxis.sweep_day WHERE day=%s", (day,))
         result["no_reviewer_waits"] = (metrics[0]["budget_metrics"].get("no_reviewer_waits", {})
@@ -972,6 +973,20 @@ class Ledger:
                                  [(r, reason) for r, then, _ in acted if requeue_bucket(then) == "requeue"],
                                  before)
         return RequeueOutcome(ready=len(ready), agent_jobs=len(agent_jobs))
+
+    def stale_needs_fix(self, before: datetime) -> int:
+        """This engine's unleased, unheld needs_fix rows failed before `before` (the sweep day's start)
+        that `requeue` would send back to ready: by the same `action`/`requeue_bucket` decision, and
+        not an agent job, a parked row or one in its backoff. Requeue acts at once on an admitted
+        issue and `withdraw` moves a refused one, so a row here survived a whole sweep-day boundary
+        that neither acted on (2026-12-15: 31 refused rows sat needs_fix until `withdraw` took them)."""
+        rows = self._execute("SELECT reason,history,hold," + FAILURES + """ AS failures
+            FROM praxis.issue_ledger WHERE engine=%s AND stage='needs_fix' AND holder=''
+              AND lease_until IS NULL AND updated_at < %s AND reason NOT LIKE %s""",
+            (NO_RETRY_SPENT, ENGINE, before, TO_AGENT + "%"))
+        now = datetime.now(UTC)
+        return sum(not legacy_proposal_refusal(r) and backoff(r["history"], now, "", r["hold"]) is None
+                   and requeue_bucket(action(r["reason"], r["failures"])[0]) == "requeue" for r in rows)
 
     def _classified(self, keys: list[tuple[str, int]], before: datetime, environment: str,
                     ) -> list[tuple[dict[str, Any], ActionKind, ReasonCode, dict[str, Any] | None]]:
