@@ -1026,3 +1026,22 @@ def test_command_adapter_non_object_json_raises_type_error() -> None:
     with pytest.raises(TypeError, match="adapter must return a JSON object"):
         adapters.invoke("budget", {})
 
+
+
+def test_ready_reason_never_makes_an_adopted_claim_an_agent_job(ledger: Ledger) -> None:
+    """praxis PR 93 review: a public low adopted pull request and an opposite-family reviewer; one
+    exact-head review failure, then a requeue whose caller reason leads with `TO_AGENT`, put the row
+    in ready. The adoption claim took it, but `Claim.job` was re-read from the reason text, so the
+    next pass refused it as an agent job (`agent_job_failed`) before review. `Claim.job` is the
+    claim's own routing decision: a ready row is never a job, whatever its reason says."""
+    item = dataclasses.replace(issue(), adopt={"pull": 1, "branch": "work/existing",
+                                               "head": HEAD, "author_family": "openai"})
+    ledger.admit(item)
+    runner = Runner(ledger, Adapters(verdict="fail"), lease_seconds=60, models=MODELS, drafters=["codex"],
+                    reviewers=["claude-api"], agents=["codex"])
+    assert runner.once() == "needs_fix"
+    assert ledger.requeue_outcomes([(item.repo, item.issue)], reason="to_agent: retry note",
+                                   before=later()).ready == 1
+    assert ledger.get(item.repo, item.issue)["stage"] == "ready"
+    assert runner.once() == "needs_fix"
+    assert code(ledger.get(item.repo, item.issue)["reason"]) == "review_findings"

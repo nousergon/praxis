@@ -623,7 +623,11 @@ class Ledger:
         A lane given `jobs` (an agent lane) first takes an item stopped for an agent (a needs_fix whose
         reason leads with `TO_AGENT`) at one of those complexities, under the same visibility, mark and
         hold filters, as an agent job whose brief is that reason (`Claim.job`). `complexities` bounds
-        only the ready items it drafts: an agent job pushes no draft, so it is not one."""
+        only the ready items it drafts: an agent job pushes no draft, so it is not one.
+
+        `Claim.job` is the branch the pick matched, never a reading of the reason text: the only
+        needs_fix rows the pick admits are `agent_job` rows, so a ready row is never a job, whatever
+        reason a requeue left on it."""
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
             raise ValueError("invalid lease duration")
         if not (complexities or jobs) or not {*complexities, *jobs} <= {"low", "mid", "high"}:
@@ -653,7 +657,8 @@ class Ledger:
               lease_until=now()+%s*interval '1 second',updated_at=now(),done_at=NULL,
               history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now(),
                 'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """))
-            WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger c
+            FROM (SELECT repo AS pick_repo,issue AS pick_issue,
+                CASE WHEN stage='needs_fix' THEN reason ELSE '' END AS pick_job FROM praxis.issue_ledger c
               WHERE engine=%s AND holder='' AND lease_until IS NULL
                 AND (stage='ready' AND (%s OR """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
                        OR %s::jsonb IS NOT NULL AND NOT EXISTS (
@@ -672,9 +677,10 @@ class Ledger:
                      AND coalesce(h.specification->>'target_repo',h.repo)
                        =coalesce(c.specification->>'target_repo',c.repo))<%s
                 AND (%s::text IS NULL OR repo||'#'||issue=%s)
-              ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
+              ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1) p
+            WHERE (repo,issue)=(pick_repo,pick_issue)
             RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
-              """ + FAILURES + """ AS failures,CASE WHEN reason LIKE %s THEN reason ELSE '' END AS job),
+              """ + FAILURES + """ AS failures,pick_job AS job),
             recorded AS (
               INSERT INTO praxis.runs
                 (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
@@ -684,7 +690,7 @@ class Ledger:
             (ENGINE, token, lease_seconds, ENGINE, adopting, NO_RETRY_SPENT, lane, others, others,
              *own(complexities), *own(jobs), adopting, list(author_families),
              Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
-             NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
+             NO_RETRY_SPENT, token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
                      rows[0]["job"]) if rows else None
