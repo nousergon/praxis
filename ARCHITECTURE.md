@@ -49,8 +49,9 @@ The draft step pins the remote head in a detached worktree. The runner requires 
 different family and ignores drafting waivers for adoption.
 
 The operator owns the existing-PR landing route and supplies a reconciliation callback to the
-runner. It can use `github.refresh_adopted` to protect exact-head approval and merge the base
-into the head after disabling any stale automatic merge. A successful refresh returns
-`adopt_refreshed` with the new head, and the ledger invalidates the old receipt before the item
-can be reviewed again. A merged verdict must carry the verified head. The daily record counts
+runner. It can use `github.refresh_adopted` to protect exact-head approval and update the branch
+from its base after disabling any stale automatic merge, through GitHub's update-branch operation
+pinned to the approved head (`expected_head_sha`), so a head pushed in between is refused, not
+updated. A head that changed returns `adopt_refreshed` with that head, and the ledger invalidates
+the old receipt before the item can be reviewed again. A merged verdict must carry the verified head. The daily record counts
 distinct adopted items claimed that day.

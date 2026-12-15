@@ -112,7 +112,15 @@ def pull_state(transport: Transport, *, repo: str, number: int,
 def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
                     adoption: dict[str, Any], approved: Callable[[], bool],
                     before_update: Callable[[str], None] | None = None) -> dict[str, Any]:
-    """Invalidate stale evidence or ask GitHub to merge the base into the owned PR branch."""
+    """Invalidate stale evidence or ask GitHub to update the owned PR branch from its base.
+
+    The update is GitHub's pull request update-branch operation pinned to the head this read saw
+    (`expected_head_sha`), so a head pushed after the read is never updated past its approval
+    check: GitHub refuses it with 422. A 422 is then classified from a fresh read of the pull
+    request: a changed head is `adopt_refreshed` (re-review that head), an unchanged one could not
+    take the base (`adopt_conflicted`). GitHub accepts the update asynchronously (202), so the
+    merged head is not known here; the item keeps waiting and the next read sees it as a changed
+    head and refreshes."""
     source, target = pull.get("head"), pull.get("base")
     if not _is_dict(source) or not _is_dict(target):
         return {}
@@ -136,13 +144,19 @@ def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
     if before_update is not None:
         before_update(head)
     try:
-        # Resolve the base branch at the merge request, since it can advance after the PR read.
-        merged = transport("POST", f"/repos/{repo}/merges", {"base": branch, "head": base})
+        transport("PUT", f"/repos/{repo}/pulls/{adoption['pull']}/update-branch",
+                  {"expected_head_sha": head})
     except GitHubError as exc:
-        if str(exc) == "HTTP 409":
+        if str(exc) != "HTTP 422":
+            raise
+        current = transport("GET", f"/repos/{repo}/pulls/{adoption['pull']}", None)
+        moved = current.get("head") if _is_dict(current) else None
+        new_head = moved.get("sha") if _is_dict(moved) else None
+        if not isinstance(new_head, str) or not re.fullmatch(r"[0-9a-f]{40}", new_head):
+            raise GitHubError("HTTP 422") from None
+        if new_head == head:
             return {"state": "adopt_conflicted"}
-        raise
-    new_head = merged.get("sha") if _is_dict(merged) else None
-    if isinstance(new_head, str) and re.fullmatch(r"[0-9a-f]{40}", new_head) and new_head != head:
+        if before_update is not None:
+            before_update(new_head)
         return {"state": "adopt_refreshed", "head": new_head}
     return {"state": "open"}
