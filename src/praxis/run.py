@@ -119,6 +119,14 @@ class CommandAdapters:
         return result
 
 
+def rejected(head: str, branch: str) -> str:
+    """Pure. Where a pushed draft that review or checks refused stays readable: its exact head on its
+    pushed branch. The findings cite that draft's lines, and the next drafter or agent job starts at
+    the base, so a reason without it asks for a fix to code no one can see (2026-12-15: an agent fix
+    job on alpha-engine-config-I14111 stopped spec_blocked asking for "the rejected head or diff")."""
+    return f" {head} on {branch}"
+
+
 def review_evidence(review: dict[str, Any]) -> str:
     """Pure. A failed review's evidence for its needs_fix reason: an `unclear` verdict, then the
     reviewer's findings (else its reason), masked and bounded; "" for an answer that was no verdict."""
@@ -644,12 +652,13 @@ class Runner:
                 or (not waiver and review.get("family") == self.draft_family)
                 or review.get("verdict") != ("waived" if waiver else "pass")):
             return "needs_fix", self.fail(claim, review, reason="review did not pass at the exact head"
-                                          + review_evidence(review))
+                                          + rejected(head, branch) + review_evidence(review))
         self.ledger.advance(claim, "reviewed", head=head, evidence=review)
         check = self.call(claim, "check", payload)
         if check.get("head") != head or check.get("passed") is not True:
             detail = check.get("detail")
             return "needs_fix", self.fail(claim, check, reason="checks did not pass at the exact head"
+                                          + rejected(head, branch)
                                           + (": " + detail if isinstance(detail, str) and detail else ""))
         receipt = self.call(claim, "land", payload)
         if reason := self.refused(claim, "land", receipt):

@@ -1674,6 +1674,7 @@ def test_a_failed_draft_back_in_the_shared_queue_is_drafted_with_its_failure_not
     note = prompt.index("An earlier draft of this issue failed")
     assert note < prompt.index("- failed checks_red: draft refused before push: draft checks red: lint red") \
         < prompt.index('"acceptance"')
+    assert prompt.index("`git fetch origin <branch>`") > note  # how to read a refused draft it names
     assert "earlier draft" not in adapter.earlier("codex", []) + adapter.earlier("codex", None)
 
 

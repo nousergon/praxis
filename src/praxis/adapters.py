@@ -110,15 +110,18 @@ SEND_BACK = ("\nYour previous session's changes are in this worktree, and the ru
 #: than the last one, starts in a fresh worktree from the base, briefed first with each earlier
 #: failure's reason code and evidence (`ledger.REASONS`), cut to FAILURE_CHARS; for a public-only
 #: model the evidence passes the publication check first.
-EARLIER = ("An earlier draft of this issue failed; its changes are not in this worktree. Fix the cause; "
-           "do not repeat it. Each failure, as its code and evidence:\n")
+#: How a drafter or agent job reads a refused draft that a failure names (`run.rejected`).
+REJECTED = ("A failure that names `<head> on <branch>` was pushed: `git fetch origin <branch>` and "
+            "`git diff HEAD <head>` show the draft its evidence cites. ")
+EARLIER = ("An earlier draft of this issue failed; its changes are not in this worktree. " + REJECTED
+           + "Fix the cause; do not repeat it. Each failure, as its code and evidence:\n")
 FAILURE_CHARS = 1500
 #: An agent job (`ledger.Claim.job`): an item stopped for an agent, briefed with its stop instead of
 #: the implementation task. It changes no file. It closes the issue through the found-done line
 #: (NO_CHANGE `done`), or proposes replacement issues (PROPOSAL) that a reviewer of another family
 #: checks before the operator's `file_command` files them for intake.
-AGENT_JOB = ("This issue stopped for an agent. Do not implement it and change no files. Its stop, as "
-             "`to_agent: <action> (<code>): <evidence>`:\n")
+AGENT_JOB = ("This issue stopped for an agent. Do not implement it and change no files. " + REJECTED
+             + "Its stop, as `to_agent: <action> (<code>): <evidence>`:\n")
 PROPOSAL = (
     "If the stop permits closing and the work is already done, use NO-CHANGE: done. Otherwise split into "
     "independent issues when there are multiple acceptance criteria, or rewrite one issue with one "

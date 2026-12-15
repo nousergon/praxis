@@ -108,7 +108,8 @@ def test_red_gate_is_needs_fix_with_its_detail_not_a_chain_error(ledger: Ledger)
     adapters = Red()
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
     row = ledger.get("example/project", 1)
-    assert row["reason"] == "checks did not pass at the exact head: gate exited 1: FAILED test_y"
+    assert row["reason"] == (f"checks did not pass at the exact head {HEAD} on work/example: "
+                             "gate exited 1: FAILED test_y")
     assert row["chain_error"] is False
     assert row["history"][-1]["evidence"]["detail"] == "gate exited 1: FAILED test_y"
     assert "land" not in adapters.effects
@@ -382,8 +383,9 @@ def test_recovery_records_a_reason_even_when_model_times_out(ledger: Ledger) -> 
 
 
 @pytest.mark.parametrize(("verdict", "reason"), [
-    ("findings", "review did not pass at the exact head: review result"),
-    ("unclear", "review did not pass at the exact head: the reviewer says unclear: review result")])
+    ("findings", f"review did not pass at the exact head {HEAD} on work/example: review result"),
+    ("unclear", f"review did not pass at the exact head {HEAD} on work/example: the reviewer says unclear: "
+                "review result")])
 def test_a_failed_review_records_its_verdict_and_evidence_in_the_reason(
     ledger: Ledger, verdict: str, reason: str
 ) -> None:
@@ -392,6 +394,17 @@ def test_a_failed_review_records_its_verdict_and_evidence_in_the_reason(
     ledger.admit(issue())
     assert Runner(ledger, Adapters(verdict=verdict), lease_seconds=60, models=MODELS).once() == "needs_fix"
     assert ledger.get("example/project", 1)["reason"] == reason
+
+
+def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Ledger) -> None:
+    """2026-12-15: an agent fix job on a review_findings stop could not see the refused draft its
+    findings cite and stopped spec_blocked asking for "the rejected head or diff". The reason names
+    the pushed head and branch and keeps its code (the brief says how to read it: test_adapters)."""
+    ledger.admit(issue())
+    assert Runner(ledger, Adapters(verdict="findings"), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    reason = ledger.get("example/project", 1)["reason"]
+    assert code(reason) == "review_findings"
+    assert reason.startswith(f"review did not pass at the exact head {HEAD} on work/example: ")
 
 
 def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
