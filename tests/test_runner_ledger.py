@@ -790,17 +790,18 @@ def test_withdraw_never_moves_a_newer_failure_written_after_it_read_the_row(
     ledger.advance(_must_claim(ledger), "needs_fix", reason=first)
     with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute("UPDATE praxis.issue_ledger SET updated_at=now()-interval '2 days'")
-    read = ledger._classified
+    seam = "_classified"  # private seam: the race sits between its read and the update
+    read = getattr(ledger, seam)
     keys = [("example/project", 1)]
 
     def then_fail_again(*args: Any) -> Any:
         rows = read(*args)
-        ledger._classified = read  # type: ignore[method-assign]
+        setattr(ledger, seam, read)
         assert ledger.requeue(keys, reason="requeued", before=later()) == 1
         ledger.advance(_must_claim(ledger, lane="deepseek"), "needs_fix", reason=first)
         return rows
 
-    ledger._classified = then_fail_again  # type: ignore[method-assign]
+    setattr(ledger, seam, then_fail_again)
     assert ledger.withdraw({keys[0]: "no Repo line"}, before=later() if before == "later" else None) == 0
     row = ledger.get(*keys[0])
     assert (row["stage"], row["reason"]) == ("needs_fix", first)

@@ -960,7 +960,8 @@ class Ledger:
         classified = self._classified(keys, before, environment)
         self._rewrite("SET hold=s.why::jsonb",
                       [(r, json.dumps(hold)) for r, _, _, hold in classified if hold], before)
-        acted = [(r, then, c) for r, then, c, hold in classified if not hold]
+        acted: list[tuple[dict[str, Any], ActionKind, ReasonCode]] = [
+            (r, then, c) for r, then, c, hold in classified if not hold]
         stop = [(r, stopped(then, c, r["reason"])) for r, then, c in acted if requeue_bucket(then) == "stop"]
         agent_jobs = self._rewrite("SET reason=s.why,updated_at=now()", stop, before)
         ready = self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
