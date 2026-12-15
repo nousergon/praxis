@@ -1,20 +1,16 @@
 """One durable issue state machine; no deployment facts or model calls."""
 from __future__ import annotations
 
-import json
 import re
-from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, TypeGuard, assert_never
 from uuid import uuid4
 
-import psycopg2
-from psycopg2.extras import Json, RealDictCursor
-
 from praxis.models import marks, words
 from praxis.records import COMPLEXITIES, SHA, VISIBILITIES, Issue
+from praxis.store import DEFAULT_DSN, Store, open_store
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
@@ -131,13 +127,6 @@ BACKOFF, BACKOFF_CAP = timedelta(minutes=15), timedelta(hours=4)
 ROUTE_HELD = 2
 #: The needs_fix reasons that never count toward an item's attempts, matched in SQL.
 NO_RETRY_SPENT = "|".join(f"({pattern})" for pattern, action in REASONS.values() if action == UNCOUNTED)
-#: The counted failures of an item, oldest first: the send-back note its next drafter is given.
-FAILURES = ("(SELECT coalesce(jsonb_agg(h->>'reason'),'[]'::jsonb) FROM jsonb_array_elements(history) h "
-            "WHERE h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s)")
-#: The lane that drafted an item's last counted failure, or NULL: the retry goes to another model.
-LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT e.h->>'run' FROM "
-                "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE e.h->>'stage'='needs_fix' "
-                "AND coalesce(e.h->>'reason','') !~ %s ORDER BY e.n DESC LIMIT 1))")
 
 
 def code(reason: str) -> ReasonCode:
@@ -244,69 +233,6 @@ def previous_stages(stage: AdvanceStage) -> list[ActiveStage]:
 #: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
 #: failure, and returned to ready by `admit` when intake admits the issue again.
 WITHDRAWN = "withdrawn"
-#: An item's visibility as a lane claims it: the publication verdict while it is the verdict on the
-#: row's current specification (its digest still matches), else the specification's own. A
-#: specification refreshed after its verdict falls back to intake's reading until it is decided again.
-VISIBILITY = ("(CASE WHEN publication->>'digest'=md5(specification::text) THEN publication->>'visibility' "
-              "ELSE specification->>'visibility' END)")
-VISIBILITY_REASON = ("(CASE WHEN publication->>'digest'=md5(specification::text) THEN publication->>'reason' "
-                     "ELSE 'intake: the specification visibility' END)")
-def agent_job(complexities: str, visibilities: str, declined: str) -> str:
-    """SQL: this row is an agent job a lane whose job filters are the text[] expressions
-    `complexities`, `visibilities` and `declined` may claim: a needs_fix stopped `TO_AGENT`, not an
-    adopted pull request (`ADOPT_STOPPED`: no agent action reaches one, so no lane ever claims it),
-    that `lane_takes` admits. The one claimability predicate: `claim` takes agent jobs by it and
-    `unclaimable_agent_jobs` counts the rows it admits under no lane, so a row claim can never take
-    is always counted."""
-    return ("(stage='needs_fix' AND starts_with(reason,'" + TO_AGENT + "') AND NOT specification ? 'adopt'"
-            " AND " + lane_takes(complexities, visibilities, declined) + ")")
-
-
-def lane_takes(complexities: str, visibilities: str, declined: str) -> str:
-    """SQL: a lane whose filters are the text[] expressions `complexities`, `visibilities` and
-    `declined` may take this row: its complexity and visibility are listed and its marks name none
-    of the declined ones (a lane that declines marks takes only an item that lists its marks). The
-    one routing filter `claim` applies (its own filters, each alternate drafter's, and through
-    `agent_job` its agent-job filters, which `unclaimable_agent_jobs` counts against)."""
-    return ("specification->>'complexity'=ANY(" + complexities + ") AND " + VISIBILITY + "=ANY("
-            + visibilities + ") AND (cardinality(" + declined + ")=0 OR jsonb_typeof(specification->'marks')"
-            "='array' AND NOT (specification->'marks') ?| " + declined + ")")
-
-
-def lane_field(name: str) -> str:
-    """SQL: field `name` of a lane row `o` (a JSON object of string lists) as text[]."""
-    return "ARRAY(SELECT jsonb_array_elements_text(o->'" + name + "'))"
-
-
-SCHEMA = """
-CREATE SCHEMA IF NOT EXISTS praxis;
-CREATE TABLE IF NOT EXISTS praxis.issue_ledger (
- repo text NOT NULL, issue integer NOT NULL, stage text NOT NULL,
- lane text NOT NULL DEFAULT '', owner text NOT NULL DEFAULT '',
- reason text NOT NULL DEFAULT '', since timestamptz NOT NULL DEFAULT now(),
- updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(repo,issue));
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS holder text NOT NULL DEFAULT '';
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS lease_until timestamptz;
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS engine text NOT NULL DEFAULT '';
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS claim_token text NOT NULL DEFAULT '';
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS specification jsonb NOT NULL DEFAULT '{}';
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS priority integer NOT NULL DEFAULT 99;
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS head_sha text NOT NULL DEFAULT '';
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS reviewed_sha text NOT NULL DEFAULT '';
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS receipt jsonb NOT NULL DEFAULT '{}';
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS history jsonb NOT NULL DEFAULT '[]';
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS done_at timestamptz;
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS chain_error boolean NOT NULL DEFAULT false;
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold_source text NOT NULL DEFAULT '';
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold_usd double precision NOT NULL DEFAULT 0;
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS publication jsonb NOT NULL DEFAULT '{}';
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold jsonb NOT NULL DEFAULT '{}';
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS pull integer;
-CREATE TABLE IF NOT EXISTS praxis.sweep_day (
- day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
-ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
-ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS budget_metrics jsonb NOT NULL DEFAULT '{}';
-"""
 
 
 class LostLease(RuntimeError):
@@ -319,9 +245,9 @@ class Claim:
     issue: int
     token: str
     specification: dict[str, Any]
-    #: The visibility the item was claimed at (`VISIBILITY`), which its reviewers must be cleared for.
+    #: The visibility the item was claimed at, which its reviewers must be cleared for.
     visibility: str
-    #: The item's earlier counted failures, oldest first (`FAILURES`): its next draft's brief.
+    #: The item's earlier counted failures, oldest first: its next draft's brief.
     failures: tuple[str, ...] = ()
     #: An agent job: the `TO_AGENT` reason the item stopped with (its action, code and evidence),
     #: which is the job's brief; "" for an ordinary draft.
@@ -335,76 +261,31 @@ class RequeueOutcome:
 
 
 class Ledger:
-    def __init__(self, dsn: str, *, calendar: SweepCalendar | None = None) -> None:
-        self.dsn = dsn
+    def __init__(self, dsn: str | None = None, *, calendar: SweepCalendar | None = None,
+                 store: Store | None = None) -> None:
+        self.dsn = dsn or DEFAULT_DSN
+        self.store = store or open_store(self.dsn)
         self.calendar = calendar or SweepCalendar()
 
-    @contextmanager
-    def _cursor(self) -> Generator[RealDictCursor, None, None]:
-        """One transaction, committed on a clean exit."""
-        with (closing(psycopg2.connect(self.dsn, connect_timeout=10)) as conn,
-              conn, conn.cursor(cursor_factory=RealDictCursor) as cur):
-            cur.execute("SET statement_timeout='30s'")
-            yield cur
-
     def execute(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, Any]]:
-        with self._cursor() as cur:
-            cur.execute(sql, params)
-            return [dict(r) for r in cur.fetchall()] if cur.description else []
-
-    _execute = execute
+        return self.store.execute(sql, params)
 
     def install(self) -> None:
         """Add columns only; preserve existing stages, rows, leases and callers."""
-        self._execute(SCHEMA)
-        from praxis.telemetry import SCHEMA as telemetry_schema
-        self._execute(telemetry_schema)
+        self.store.install()
 
     def record_run(self, claim: Claim, *, lane: str, step: str, reason: str = "",
                    terminal: bool = False, reviewer: str = "", family: str = "",
                    policy_rule: str | None = None, policy_sha: str | None = None) -> None:
         """The run row with its call totals from the trace rows: every call's count and cost, and the
         draft step's turns, output tokens and largest single turn, and the largest request."""
-        source = "praxis-" + lane
-        self._execute("""WITH t AS (SELECT *,record->'krepis' k,record->'krepis'->>'step'='draft' d
-              FROM nousergon.llm_trace_v1 WHERE run_id=%s), c AS (SELECT count(*) n,
-              CASE WHEN count(cost_usd_estimate)=count(*) THEN sum(cost_usd_estimate) END usd,
-              sum(coalesce((k->>'turns')::int,1)) FILTER (WHERE d) turns,
-              sum(tokens_out) FILTER (WHERE d) tokens_out,
-              max(coalesce((k->>'max_turn_output_tokens')::bigint,tokens_out)) FILTER (WHERE d) max_turn,
-              max(tokens_in+CASE WHEN family='anthropic' THEN coalesce(tokens_cached,0) ELSE 0 END)
-                FILTER (WHERE k->>'granularity'<>'cli-session') max_request FROM t)
-            INSERT INTO praxis.runs
-            (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,state_changed_at,ended_at,
-             outcome,reason,source,updated_at,call_count,cost_usd,reviewer,family,turns,tokens_out,
-             max_turn_tokens_out,max_request_tokens,policy_rule,policy_sha)
-            SELECT %s,%s,'issue',%s,%s,%s,%s,%s,now(),now(),now(),CASE WHEN %s THEN now() END,
-                   %s,%s,%s,now(),c.n,c.usd,%s,%s,c.turns,c.tokens_out,c.max_turn,c.max_request,%s,%s FROM c
-            ON CONFLICT(run_id) DO UPDATE SET doing=EXCLUDED.doing,last_seen=now(),state_changed_at=now(),
-             ended_at=EXCLUDED.ended_at,outcome=EXCLUDED.outcome,reason=EXCLUDED.reason,
-             updated_at=now(),call_count=EXCLUDED.call_count,cost_usd=EXCLUDED.cost_usd,
-             reviewer=CASE WHEN EXCLUDED.reviewer='' THEN praxis.runs.reviewer ELSE EXCLUDED.reviewer END,
-             family=CASE WHEN EXCLUDED.family='' THEN praxis.runs.family ELSE EXCLUDED.family END,
-             policy_rule=CASE WHEN EXCLUDED.doing='review' THEN EXCLUDED.policy_rule
-               ELSE praxis.runs.policy_rule END,
-             policy_sha=CASE WHEN EXCLUDED.doing='review' THEN EXCLUDED.policy_sha
-               ELSE praxis.runs.policy_sha END,
-             turns=EXCLUDED.turns,tokens_out=EXCLUDED.tokens_out,
-             max_turn_tokens_out=EXCLUDED.max_turn_tokens_out,max_request_tokens=EXCLUDED.max_request_tokens""",
-            (claim.token, claim.token, f"{claim.repo}#{claim.issue}", f"Issue #{claim.issue}", lane,
-             claim.repo, claim.issue, step, terminal, step if terminal else None, reason, source,
-             reviewer, family, policy_rule, policy_sha))
+        self.store.record_run(token=claim.token, repo=claim.repo, issue=claim.issue, lane=lane,
+                              step=step, reason=reason, terminal=terminal, reviewer=reviewer,
+                              family=family, policy_rule=policy_rule, policy_sha=policy_sha)
 
     def record_policy(self, policy_sha: str, rows: list[dict[str, Any]]) -> None:
         """Archive a policy atomically; repeated reads never rewrite its original copy."""
-        with self._cursor() as cur:
-            for row in rows:
-                cur.execute("""INSERT INTO praxis.model_policy
-                    (policy_sha,model,complexity,visibility,may_draft,review,reviewers,ruling,ruled_at,validator_flag)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                    (policy_sha, row["model"], row["complexity"], row["visibility"],
-                     row["may_draft"], row["review"], row["reviewers"], row.get("ruling"),
-                     row.get("ruled_at"), row.get("validator_flag")))
+        self.store.record_policy(policy_sha, rows)
 
     def admit(self, issue: Issue, *, adopt_ready: bool = False) -> str:
         """Insert new work, explicitly adopt an unleased legacy ready issue, refresh the
@@ -413,42 +294,8 @@ class Ledger:
         withdrawn from now that intake admits it again: ready, or needs_fix with its own failure
         reason, so `requeue` applies the retry rules to it as before. Returns "admitted", "adopted",
         "refreshed", "readmitted", or "" when nothing was written."""
-        specification = Json(issue.specification())
-        rows = self._execute("""
-            INSERT INTO praxis.issue_ledger
-              (repo,issue,stage,lane,owner,reason,since,updated_at,engine,specification,priority,history)
-            VALUES (%s,%s,'ready',%s,%s,'admitted',now(),now(),%s,%s,%s,
-                    jsonb_build_array(jsonb_build_object('stage','ready','at',now())))
-            ON CONFLICT (repo,issue) DO UPDATE SET
-              engine=EXCLUDED.engine, owner=EXCLUDED.owner, lane=EXCLUDED.lane,
-              stage=CASE WHEN praxis.issue_ledger.history->-1->>'from'='needs_fix'
-                AND praxis.issue_ledger.stage=%s THEN 'needs_fix' ELSE 'ready' END,
-              specification=EXCLUDED.specification, priority=EXCLUDED.priority, updated_at=now(),
-              reason=CASE WHEN praxis.issue_ledger.stage<>%s THEN praxis.issue_ledger.reason
-                ELSE coalesce(praxis.issue_ledger.history->-1->>'held_reason','admitted again') END,
-              since=CASE WHEN praxis.issue_ledger.stage=%s THEN now() ELSE praxis.issue_ledger.since END,
-              history=praxis.issue_ledger.history || jsonb_build_array(jsonb_build_object(
-                'stage',CASE WHEN praxis.issue_ledger.history->-1->>'from'='needs_fix'
-                  AND praxis.issue_ledger.stage=%s THEN 'readmitted' ELSE 'ready' END,
-                'at',now(),'reason',CASE WHEN praxis.issue_ledger.engine=''
-                  THEN 'adopted legacy ready issue' WHEN praxis.issue_ledger.stage=%s
-                  THEN 'admitted again' ELSE 'specification refreshed' END))
-            WHERE praxis.issue_ledger.holder='' AND praxis.issue_ledger.lease_until IS NULL AND (
-                praxis.issue_ledger.stage='ready' AND (
-                  %s AND praxis.issue_ledger.engine='' AND praxis.issue_ledger.owner='sweep'
-                  OR praxis.issue_ledger.engine=%s
-                     AND praxis.issue_ledger.specification IS DISTINCT FROM EXCLUDED.specification)
-                OR praxis.issue_ledger.stage=%s AND praxis.issue_ledger.engine=%s)
-            RETURNING (xmax=0) AS inserted, history->-1->>'reason' AS reason
-            """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, specification,
-                  issue.priority, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, adopt_ready, ENGINE,
-                  WITHDRAWN, ENGINE))
-        if not rows:
-            return ""
-        if rows[0]["inserted"]:
-            return "admitted"
-        return {"specification refreshed": "refreshed", "admitted again": "readmitted"}.get(
-            rows[0]["reason"], "adopted")
+        specification = issue.specification()
+        return self.store.admit(issue, specification, adopt_ready=adopt_ready)
 
     def withdraw(self, refused: dict[tuple[str, int], str], *, environment: str,
                  now: datetime, before: datetime | None = None) -> int:
@@ -473,24 +320,13 @@ class Ledger:
             raise ValueError("withdraw requires a reason for each item")
         keys = list(refused)
         before = before or self.calendar.bounds(self.calendar.day(now))[0]
-        ready = self._execute("""
-            UPDATE praxis.issue_ledger AS l SET stage=%s,reason='withdrawn: '||r.why,updated_at=now(),
-              since=now(),history=l.history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason','withdrawn: '||r.why,'from','ready'))
-            FROM unnest(%s::text[], %s::int[], %s::text[]) AS r(repo,issue,why)
-            WHERE l.repo=r.repo AND l.issue=r.issue AND l.engine=%s AND l.stage='ready'
-              AND l.holder='' AND l.lease_until IS NULL
-            RETURNING l.issue""", (WITHDRAWN, WITHDRAWN, [k[0] for k in keys], [k[1] for k in keys],
-                                   [refused[k] for k in keys], ENGINE))
-        failed = self._rewrite("""SET stage='""" + WITHDRAWN + """',reason='withdrawn: '||s.why,
-              updated_at=now(),since=now(),history=l.history || jsonb_build_array(jsonb_build_object(
-                'stage','""" + WITHDRAWN + """','at',now(),'reason','withdrawn: '||s.why,'from','needs_fix',
-                'held_reason',s.was))""",
+        ready = self.store.withdraw_ready(keys, refused)
+        failed = self.store.rewrite_withdraw_failed(
             [(r, refused[(r["repo"], r["issue"])]) for r, then, _, hold in
              self._classified(keys, before, environment, now)
              if not hold and requeue_bucket(then) == "requeue"],
-            before)
-        return len(ready) + len(failed)
+            before, ENGINE)
+        return ready + len(failed)
 
     def adopt_frozen(self, issue: Issue, *, note: str) -> str | None:
         """Adopt an old-engine row frozen at any non-terminal stage into ``ready``.
@@ -500,33 +336,15 @@ class Ledger:
         engine of this package owns, that no live lease holds and that is not ``done``. The
         history records ``note`` and the stage the row left. Returns that stage, or None.
         """
-        specification = Json(issue.specification())
+        specification = issue.specification()
         if not note.strip():
             raise ValueError("adoption requires a note")
-        rows = self._execute("""
-            UPDATE praxis.issue_ledger AS l SET
-              stage='ready',engine=%s,owner=%s,lane=%s,specification=%s,priority=%s,reason=%s,
-              since=now(),updated_at=now(),holder='',lease_until=NULL,claim_token='',
-              chain_error=false,done_at=NULL,head_sha='',reviewed_sha='',receipt='{}'::jsonb,
-              history=l.history || jsonb_build_array(jsonb_build_object(
-                'stage','ready','at',now(),'reason',%s,'previous_stage',old.stage))
-            FROM (SELECT repo,issue,stage FROM praxis.issue_ledger
-                  WHERE repo=%s AND issue=%s FOR UPDATE) AS old
-            WHERE l.repo=old.repo AND l.issue=old.issue
-              AND l.engine='' AND l.stage NOT IN ('ready','done') AND l.holder<>%s
-              AND (l.lease_until IS NULL OR l.lease_until<=now())
-            RETURNING old.stage
-            """, (ENGINE, ENGINE, ENGINE, specification, issue.priority, note, note,
-                  issue.repo, issue.issue, ENGINE))
-        return str(rows[0]["stage"]) if rows else None
+        return self.store.adopt_frozen(issue, specification, note)
 
     def preview(self, limit: int = 3) -> list[dict[str, Any]]:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
-        return self._execute("""
-            SELECT repo,issue,specification FROM praxis.issue_ledger
-            WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
-            ORDER BY priority,since,repo,issue LIMIT %s""", (ENGINE, limit))
+        return self.store.preview(limit)
 
     def publish(self, decide: Callable[[dict[str, Any]], tuple[str, str]], limit: int = 500) -> int:
         """Decide the visibility of each unleased ready row whose current specification has no
@@ -535,11 +353,7 @@ class Ledger:
         after the decision never carries it (fail closed). Returns rows decided."""
         if not 1 <= limit <= 10000:
             raise ValueError("limit must be between 1 and 10000")
-        rows = self._execute("""
-            SELECT repo,issue,specification,md5(specification::text) AS digest FROM praxis.issue_ledger
-            WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
-              AND publication->>'digest' IS DISTINCT FROM md5(specification::text)
-            ORDER BY priority,since,repo,issue LIMIT %s""", (ENGINE, limit))
+        rows = self.store.publish_candidates(ENGINE, limit)
         written = 0
         for row in rows:
             try:
@@ -548,19 +362,15 @@ class Ledger:
                 visibility, why = "private", f"private: publication check could not run: {type(exc).__name__}"
             if visibility not in ("public", "private") or not _nonempty_str(why):
                 visibility, why = "private", "private: publication check returned no verdict"
-            written += len(self._execute("""
-                UPDATE praxis.issue_ledger SET publication=jsonb_build_object(
-                  'visibility',%s,'reason',%s,'digest',%s,'at',now())
-                WHERE repo=%s AND issue=%s AND engine=%s AND stage='ready' AND holder=''
-                  AND lease_until IS NULL AND md5(specification::text)=%s RETURNING issue""",
-                (visibility, why, row["digest"], row["repo"], row["issue"], ENGINE, row["digest"])))
+            written += self.store.publish_verdict(row["repo"], row["issue"], visibility, why,
+                                                  row["digest"], ENGINE)
         return written
 
     def get(self, repo: str, issue: int) -> dict[str, Any]:
-        rows = self._execute("SELECT * FROM praxis.issue_ledger WHERE repo=%s AND issue=%s", (repo, issue))
-        if not rows:
+        row = self.store.get(repo, issue)
+        if row is None:
             raise KeyError((repo, issue))
-        return rows[0]
+        return row
 
     def claim(self, lease_seconds: int, *,
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
@@ -603,64 +413,18 @@ class Ledger:
                 and words(a["visibility"], VISIBILITIES) and marks(a["decline"])
                 for a in alternates):
             raise ValueError("invalid alternate drafters")
-        others = None if alternates is None else json.dumps([{k: list(v) for k, v in a.items()}
-                                                             for a in alternates])
         token = str(uuid4())
-        adopting = adopt_reviewers is not None
-
-        def own(listed: tuple[str, ...]) -> tuple[list[str], ...]:
-            """This lane's `lane_takes` parameters with `listed` complexities."""
-            return list(listed), list(visibilities), list(declined), list(declined)
-
-        rows = self._execute("""
-            WITH claimed AS (UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
-              lease_until=now()+%s*interval '1 second',updated_at=now(),done_at=NULL,
-              history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now(),
-                'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """))
-            FROM (SELECT repo AS pick_repo,issue AS pick_issue,
-                CASE WHEN stage='needs_fix' THEN reason ELSE '' END AS pick_job FROM praxis.issue_ledger c
-              WHERE engine=%s AND holder='' AND lease_until IS NULL
-                AND (stage='ready' AND (%s OR """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
-                       OR %s::jsonb IS NOT NULL AND NOT EXISTS (
-                         SELECT 1 FROM jsonb_array_elements(%s::jsonb) o
-                         WHERE """ + lane_takes(lane_field("draft"), lane_field("visibility"),
-                                                lane_field("decline")) + """))
-                       AND """ + lane_takes("%s::text[]", "%s::text[]", "%s::text[]") + """
-                     OR """ + agent_job("%s::text[]", "%s::text[]", "%s::text[]") + """)
-                AND CASE WHEN %s THEN specification->'adopt'->>'author_family'=ANY(%s)
-                  AND specification->'adopt'->>'author_family' <> ANY(
-                  ARRAY(SELECT jsonb_array_elements_text(coalesce(
-                    %s::jsonb->(""" + VISIBILITY + """), '[]'::jsonb))))
-                  ELSE NOT specification ? 'adopt' END
-                AND (SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine
-                     AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()
-                     AND coalesce(h.specification->>'target_repo',h.repo)
-                       =coalesce(c.specification->>'target_repo',c.repo))<%s
-                AND (%s::text IS NULL OR repo||'#'||issue=%s)
-              ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1) p
-            WHERE (repo,issue)=(pick_repo,pick_issue)
-            RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
-              """ + FAILURES + """ AS failures,pick_job AS job),
-            recorded AS (
-              INSERT INTO praxis.runs
-                (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
-              SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
-              FROM claimed RETURNING run_id)
-            SELECT claimed.* FROM claimed CROSS JOIN recorded""",
-            (ENGINE, token, lease_seconds, ENGINE, adopting, NO_RETRY_SPENT, lane, others, others,
-             *own(complexities), *own(jobs), adopting, list(author_families),
-             Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
-             NO_RETRY_SPENT, token, lane, "praxis-" + lane))
-        return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
-                     rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
-                     rows[0]["job"]) if rows else None
+        row = self.store.claim(
+            engine=ENGINE, token=token, lease_seconds=lease_seconds, complexities=complexities,
+            visibilities=visibilities, lane=lane, item=item, declined=declined, jobs=jobs,
+            adopt_reviewers=adopt_reviewers, author_families=author_families,
+            alternates=alternates, no_retry_spent=NO_RETRY_SPENT)
+        return Claim(row["repo"], row["issue"], token, row["specification"],
+                     row["visibility"], tuple(str(r) for r in row["failures"]),
+                     row["job"]) if row else None
 
     def assert_owned(self, claim: Claim) -> None:
-        rows = self._execute("""
-            SELECT issue FROM praxis.issue_ledger WHERE repo=%s AND issue=%s AND engine=%s
-            AND claim_token=%s AND holder=%s AND lease_until>now() AND stage=ANY(%s)
-            """, (claim.repo, claim.issue, ENGINE, claim.token, ENGINE, list(ACTIVE)))
-        if not rows:
+        if not self.store.assert_owned(claim, engine=ENGINE, active=ACTIVE):
             raise LostLease("claim lost or expired")
 
     def advance(self, claim: Claim, stage: str, *, head: str = "", reason: str = "",
@@ -676,33 +440,10 @@ class Ledger:
             reason = AGENT_JOB_FAILED + reason
         previous = previous_stages(stage)
         terminal = stage in TERMINAL
-        rows = self._execute("""
-            WITH advanced AS (UPDATE praxis.issue_ledger SET
-              stage=%s,reason=%s,chain_error=%s,updated_at=now(),
-              head_sha=CASE WHEN %s='drafted' THEN %s ELSE head_sha END,
-              reviewed_sha=CASE WHEN %s IN ('reviewed','found_done','refiled') THEN %s ELSE reviewed_sha END,
-              receipt=CASE WHEN %s IN ('landed','found_done','refiled') THEN %s ELSE receipt END,
-              holder=CASE WHEN %s THEN '' ELSE holder END,
-              lease_until=CASE WHEN %s THEN NULL ELSE lease_until END,
-              done_at=CASE WHEN %s THEN now() ELSE done_at END,
-              history=history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason',%s,'evidence',%s::jsonb,'run',claim_token))
-            WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
-              AND lease_until>now() AND stage=ANY(%s)
-              AND (%s=ANY(ARRAY['drafted','needs_fix','found_done','refiled']) OR head_sha=%s)
-              AND (%s<>'landed' OR reviewed_sha=%s)
-            RETURNING claim_token), observed AS (
-              UPDATE praxis.runs SET doing=%s,last_seen=now(),updated_at=now(),
-                outcome=CASE WHEN %s THEN %s ELSE outcome END,
-                ended_at=CASE WHEN %s THEN now() ELSE ended_at END,reason=%s
-              WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)
-            SELECT claim_token FROM advanced
-            """, (stage, reason, chain_error, stage, head, stage, head, stage, Json(receipt or {}),
-                  terminal, terminal, terminal, stage, reason, Json(evidence or {}),
-                  claim.repo, claim.issue, ENGINE,
-                  claim.token, ENGINE, previous, stage, head, stage, head,
-                  stage, terminal, stage, terminal, reason))
-        if not rows:
+        if not self.store.advance(
+                claim, engine=ENGINE, stage=stage, head=head, reason=reason,
+                receipt=receipt or {}, evidence=evidence or {}, chain_error=chain_error,
+                previous=previous, terminal=terminal):
             raise LostLease("claim lost, expired, or transition/head mismatch")
 
     def unclaim(self, claim: Claim, *, reason: str) -> None:
@@ -712,16 +453,7 @@ class Ledger:
         if not reason.strip():
             raise ValueError("unclaim requires a reason")
         stage, why = ("needs_fix", claim.job) if claim.job else ("ready", reason)
-        rows = self._execute("""
-            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',
-              lease_until=NULL,updated_at=now(),since=now(),done_at=CASE WHEN %s THEN now() END,
-              history=history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason',%s,'run',claim_token))
-            WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
-              AND lease_until>now() AND stage='claimed'
-            RETURNING issue""", (stage, why, bool(claim.job), stage, reason, claim.repo, claim.issue, ENGINE,
-                                 claim.token, ENGINE))
-        if not rows:
+        if not self.store.unclaim(claim, engine=ENGINE, stage=stage, why=why, reason=reason):
             raise LostLease("claim lost, expired, or already past drafting")
 
     def pending_merge(self, claim: Claim, *, head: str, pull: int, receipt: dict[str, Any],
@@ -733,22 +465,8 @@ class Ledger:
             raise ValueError("exact head SHA required")
         if type(pull) is not int or pull < 1:
             raise ValueError("pending_merge requires a pull number")
-        rows = self._execute("""
-            WITH advanced AS (UPDATE praxis.issue_ledger SET
-              stage='pending_merge',reason='',chain_error=false,updated_at=now(),
-              receipt=%s,pull=%s,holder='',lease_until=NULL,
-              history=history || jsonb_build_array(jsonb_build_object(
-                'stage','pending_merge','at',now(),'reason','','evidence',%s::jsonb,'run',claim_token))
-            WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
-              AND lease_until>now() AND stage='reviewed' AND head_sha=%s
-            RETURNING claim_token), observed AS (
-              UPDATE praxis.runs SET doing='pending_merge',last_seen=now(),updated_at=now(),
-                outcome='pending_merge',ended_at=now(),reason=''
-              WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)
-            SELECT claim_token FROM advanced
-            """, (Json(receipt), pull, Json(evidence or {}), claim.repo, claim.issue, ENGINE,
-                  claim.token, ENGINE, head))
-        if not rows:
+        if not self.store.pending_merge(claim, engine=ENGINE, head=head, pull=pull,
+                                        receipt=receipt, evidence=evidence or {}):
             raise LostLease("claim lost, expired, or not a reviewed draft")
 
     def pending(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -756,10 +474,7 @@ class Ledger:
         receipt that names the repository the pull request lives in."""
         if not 1 <= limit <= 10000:
             raise ValueError("limit must be between 1 and 10000")
-        return self._execute("""
-            SELECT repo,issue,pull,receipt,claim_token,specification FROM praxis.issue_ledger
-            WHERE engine=%s AND stage='pending_merge' AND holder='' AND lease_until IS NULL
-            ORDER BY updated_at,repo,issue LIMIT %s""", (ENGINE, limit))
+        return self.store.pending(ENGINE, limit)
 
     def settle_merges(self, read: Callable[[str, int], str], limit: int = 100, *,
                       inspect: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, int]:
@@ -831,80 +546,30 @@ class Ledger:
 
     def _record_merge_wait(self, row: dict[str, Any], reason: str) -> None:
         """Keep a transient reconciliation problem visible without resetting the wait's age."""
-        self._execute("""
-            UPDATE praxis.issue_ledger SET reason=%s,updated_at=now()
-            WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
-              AND reason IS DISTINCT FROM %s
-            """, (reason, row["repo"], row["issue"], ENGINE, row["claim_token"], reason))
+        self.store.record_merge_wait(row["repo"], row["issue"], engine=ENGINE,
+                                     claim_token=row["claim_token"], reason=reason)
 
     def refresh_adopted(self, repo: str, pull: int, previous: str, head: str, *,
                         pending_token: str | None = None) -> int:
         """Requeue a changed head and invalidate every exact-head receipt from the old attempt."""
         if not SHA.fullmatch(head) or not SHA.fullmatch(previous) or head == previous:
             raise ValueError("adopted refresh requires a new exact head")
-        rows = self._execute("""
-            WITH refreshed AS (
-              UPDATE praxis.issue_ledger SET stage='ready',reason='adopt_refreshed',
-                specification=jsonb_set(specification,'{adopt,head}',to_jsonb(%s::text)),
-                head_sha='',reviewed_sha='',receipt='{}',pull=NULL,done_at=NULL,chain_error=false,
-                updated_at=now(),since=now(),history=history || jsonb_build_array(jsonb_build_object(
-                  'stage','ready','at',now(),'reason','adopt_refreshed','head',%s::text,'run',claim_token))
-              WHERE repo=%s AND issue=%s AND engine=%s AND holder='' AND lease_until IS NULL
-                AND specification->'adopt'->>'head'=%s
-                AND (stage='needs_fix' AND %s::text IS NULL OR stage='pending_merge' AND claim_token=%s)
-              RETURNING claim_token),
-            recorded AS (
-              UPDATE praxis.runs SET outcome='adopt_refreshed',reason='adopt_refreshed',updated_at=now(),
-                ended_at=coalesce(ended_at,now()) WHERE run_id IN (SELECT claim_token FROM refreshed))
-            SELECT claim_token FROM refreshed
-            """, (head, head, repo, pull, ENGINE, previous, pending_token, pending_token))
-        return len(rows)
+        return self.store.refresh_adopted(repo, pull, previous, head,
+                                          pending_token=pending_token, engine=ENGINE)
 
     def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str) -> int:
         """Move one pending row to its settled stage and record the reason and its run outcome."""
-        rows = self._execute("""
-            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,updated_at=now(),since=now(),
-              done_at=CASE WHEN %s='landed' THEN now() ELSE done_at END,holder='',lease_until=NULL,
-              history=history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason',%s,'state',%s,'pull',pull,'run',claim_token))
-            WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
-            RETURNING claim_token""", (stage, why, stage, stage, why, state,
-                                       row["repo"], row["issue"], ENGINE, row["claim_token"]))
-        if not rows:
-            return 0
-        token = rows[0]["claim_token"]
-        if isinstance(token, str) and token:
-            self._execute("""UPDATE praxis.runs SET outcome=%s,reason=%s,updated_at=now(),
-                ended_at=coalesce(ended_at,now()) WHERE run_id=%s""", (stage, why, token))
-        return 1
+        return self.store.settle_merge(row, stage, why, state, engine=ENGINE)
 
     def recover(self) -> int:
         """Expired runs require reconciliation, never blind retries of external effects."""
         reason = "lease expired; inspect external effects before retry"
-        return len(self._execute("""
-            WITH expired AS (UPDATE praxis.issue_ledger SET stage='needs_fix',holder='',lease_until=NULL,
-              reason=%s,updated_at=now(),done_at=now(),history=history || jsonb_build_array(
-                jsonb_build_object('stage','needs_fix','at',now(),'reason',%s))
-            WHERE engine=%s AND stage=ANY(%s) AND lease_until<=now() RETURNING claim_token)
-            , observed AS (UPDATE praxis.runs SET outcome='needs_fix',ended_at=now(),
-              last_seen=now(),updated_at=now(),reason=%s
-            WHERE run_id IN (SELECT claim_token FROM expired) RETURNING run_id)
-            SELECT claim_token FROM expired
-            """, (reason, reason, ENGINE, list(ACTIVE), reason)))
+        return self.store.recover(ENGINE, ACTIVE, reason)
 
     def daily(self, day: date) -> dict[str, Any]:
         """Sweep-day outcomes for claims made by this engine, never draft counts as output."""
         start, end = self.calendar.bounds(day)
-        rows = self._execute("""
-            SELECT l.repo||'#'||l.issue item,coalesce(r.lane,'unknown') drafter,stage,chain_error,history,
-                   specification->'adopt'->>'author_family' author_family
-            FROM praxis.issue_ledger l LEFT JOIN praxis.runs r ON r.run_id=l.claim_token
-            WHERE engine=%s AND EXISTS (
-              SELECT 1 FROM jsonb_array_elements(history) h
-              WHERE h->>'stage'='claimed'
-                AND (h->>'at')::timestamptz >= %s
-                AND (h->>'at')::timestamptz < %s)
-            """, (ENGINE, start, end))
+        rows = self.store.daily_rows(ENGINE, start, end)
         result: dict[str, Any] = {name: sum(r["stage"] == name for r in rows) for name in TERMINAL}
         result["claimed"] = len(rows)
         result["adopted"] = sum(bool(r["author_family"]) for r in rows)
@@ -914,12 +579,12 @@ class Ledger:
         result["chain_errors"] = sum(bool(r["chain_error"]) for r in rows)
         result["expired_leases"] = sum(any(
             str(h.get("reason", "")).startswith("lease expired") for h in r["history"]) for r in rows)
-        result["ready"] = self._execute("SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND "
-                                        "stage='ready'", (ENGINE,))[0]["n"]
+        result["ready"] = self.store.ready_count(ENGINE)
         result["complete_day"] = end <= datetime.now(UTC)
-        metrics = self._execute("SELECT budget_metrics FROM praxis.sweep_day WHERE day=%s", (day,))
-        result["no_reviewer_waits"] = (metrics[0]["budget_metrics"].get("no_reviewer_waits", {})
-                                       if metrics else {})
+        day_row = self.store.sweep_day_row(day)
+        budget_metrics = day_row.get("budget_metrics") if day_row else None
+        result["no_reviewer_waits"] = (
+            budget_metrics.get("no_reviewer_waits", {}) if _is_dict(budget_metrics) else {})
         result["clean"] = bool(result["complete_day"] and result["landed"] >= 1 and not any(
             result[k] for k in ("unresolved", "chain_errors", "expired_leases")))
         return result
@@ -935,13 +600,7 @@ class Ledger:
         if not all(set(lane) == {"jobs", "visibility", "decline"} and words(lane["jobs"], COMPLEXITIES)
                    and words(lane["visibility"], VISIBILITIES) and marks(lane["decline"]) for lane in lanes):
             raise ValueError("invalid agent lanes")
-        return self._execute("""
-            SELECT count(*) AS n FROM praxis.issue_ledger
-            WHERE engine=%s AND stage='needs_fix' AND starts_with(reason,%s) AND NOT EXISTS (
-              SELECT 1 FROM jsonb_array_elements(%s::jsonb) o
-              WHERE """ + agent_job(lane_field("jobs"), lane_field("visibility"),
-                                    lane_field("decline")) + """)
-            """, (ENGINE, TO_AGENT, json.dumps([dict(lane) for lane in lanes])))[0]["n"]
+        return self.store.unclaimable_agent_jobs(ENGINE, lanes, TO_AGENT)
 
     def publish_daily(self, day: date, *, old_engine_lines: int, package_lines: int,
                       agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, Any]:
@@ -953,29 +612,14 @@ class Ledger:
         report = {**self.daily(day), "old_engine_lines": old_engine_lines, "package_lines": package_lines,
                   "unclaimable_agent_jobs": self.unclaimable_agent_jobs(agent_lanes)}
         start, _ = self.calendar.bounds(day)
-        self._execute("""
-            INSERT INTO praxis.sweep_day (day,day_start,status,written_at,runner_metrics)
-            VALUES (%s,%s,'open',now(),%s)
-            ON CONFLICT (day) DO UPDATE SET runner_metrics=EXCLUDED.runner_metrics
-            """, (day, start, Json(report)))
+        self.store.upsert_runner_metrics(day, start, report)
         return report
 
     def budget(self, meters: dict[str, Any], now: datetime) -> dict[str, Any]:
         """Freeze each model's first valid daily usage under a row lock and record every stop."""
-        from praxis.budget import evaluate
-
         day = self.calendar.day(now)
         start, _ = self.calendar.bounds(day)
-        with self._cursor() as cur:
-            cur.execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at)
-                VALUES (%s,%s,'open',now()) ON CONFLICT(day) DO NOTHING""", (day, start))
-            cur.execute("SELECT budget_metrics FROM praxis.sweep_day WHERE day=%s FOR UPDATE", (day,))
-            fetched = cur.fetchone()
-            previous: dict[str, Any] = fetched["budget_metrics"] if fetched is not None else {}
-            results = {name: evaluate(meter, previous.get(name, {}), now) for name, meter in meters.items()}
-            cur.execute("UPDATE praxis.sweep_day SET budget_metrics=%s WHERE day=%s",
-                        (Json({**previous, **results}), day))
-        return {"allowed": bool(results) and all(r["allowed"] for r in results.values()), "models": results}
+        return self.store.budget(day, start, meters, now)
 
     def spend(self, meter: dict[str, Any], *, source: str, daily_usd: float | None, now: datetime,
               hold: tuple[str, float | None] | None = None,
@@ -1002,53 +646,27 @@ class Ledger:
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
                                  uncapped_until=uncapped_until)
         line = sorted({source, *line_sources})
-        with self._cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (",".join(line),))
-            own: list[float] = []
-            for since, sources in ((start, line), (day_start, [source])):
-                cur.execute("""SELECT (SELECT coalesce(sum(coalesce(cost_usd_estimate,%s)),0)
-                      FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s)
-                    + (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
-                      WHERE hold_source=ANY(%s) AND lease_until>now()) AS usd""",
-                            (bound, sources, since, sources))
-                row = cur.fetchone()
-                own.append(float(row["usd"]) if row is not None else 0.0)
-            verdict = spend_allowed(meter, own[0], now, own_today=own[1], daily_usd=daily_usd,
-                                    uncapped_until=uncapped_until)
-            if hold is not None and verdict["allowed"] is True:
-                held = verdict["left_usd"] if hold[1] is None else min(verdict["left_usd"], hold[1])
-                cur.execute("""UPDATE praxis.issue_ledger SET hold_source=%s,hold_usd=%s
-                    WHERE claim_token=%s AND holder=%s AND lease_until>now() RETURNING issue""",
-                            (source, 0.0 if verdict["uncapped"] else held, hold[0], ENGINE))
-                verdict["held_usd"] = held if cur.fetchall() else 0.0
-        return verdict
+        return self.store.spend(meter, source=source, daily_usd=daily_usd, now=now, hold=hold,
+                                line=line, start=start, day_start=day_start, bound=float(bound),
+                                uncapped_until=uncapped_until, engine=ENGINE)
 
     def release(self, token: str) -> None:
         """Drop a claim's spend hold once its step's receipts are recorded, or the step failed."""
-        self._execute("UPDATE praxis.issue_ledger SET hold_usd=0 WHERE claim_token=%s", (token,))
+        self.store.release(token)
 
     def record_selection(self, now: datetime, selection: dict[str, Any]) -> None:
         """The latest pairing decision and every refusal reason, beside the day's meters."""
         day = self.calendar.day(now)
         start, _ = self.calendar.bounds(day)
-        with self._cursor() as cur:
-            cur.execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at,budget_metrics)
-                VALUES (%s,%s,'open',now(),jsonb_build_object('selection',%s::jsonb))
-                ON CONFLICT(day) DO UPDATE SET budget_metrics=praxis.sweep_day.budget_metrics
-                  || jsonb_build_object('selection',%s::jsonb)""",
-                (day, start, Json(selection), Json(selection)))
-            if selection.get("result") == "wait: no allowed drafter with an allowed reviewer":
-                refusals: dict[str, Any] = selection.get("refusals") or {}
-                for lane in dict.fromkeys(selection["drafters"]):
-                    if (lane not in refusals or refusals[lane] is not None
-                            or lane in (selection.get("no_draft_adapter") or [])):
-                        continue
-                    cur.execute("""UPDATE praxis.sweep_day SET budget_metrics=jsonb_set(
-                        budget_metrics,'{no_reviewer_waits}',
-                        coalesce(budget_metrics->'no_reviewer_waits','{}'::jsonb) ||
-                        jsonb_build_object(%s::text,
-                          coalesce((budget_metrics->'no_reviewer_waits'->>%s)::int,0)+1))
-                        WHERE day=%s""", (lane, lane, day))
+        lanes: list[str] = []
+        if selection.get("result") == "wait: no allowed drafter with an allowed reviewer":
+            refusals: dict[str, Any] = selection.get("refusals") or {}
+            for lane in dict.fromkeys(selection["drafters"]):
+                if (lane not in refusals or refusals[lane] is not None
+                        or lane in (selection.get("no_draft_adapter") or [])):
+                    continue
+                lanes.append(lane)
+        self.store.record_selection(day, start, selection, tuple(lanes))
 
     def requeue_outcomes(self, keys: list[tuple[str, int]], *, reason: str, now: datetime, environment: str,
                          before: datetime | None = None) -> RequeueOutcome:
@@ -1074,20 +692,16 @@ class Ledger:
             raise ValueError("requeue requires a reason")
         before = before or self.calendar.bounds(self.calendar.day(now))[0]
         classified = self._classified(keys, before, environment, now)
-        self._rewrite("SET hold=s.why::jsonb",
-                      [(r, json.dumps(hold)) for r, _, _, hold in classified if hold], before)
+        self.store.rewrite_hold([(r, hold) for r, _, _, hold in classified if hold], before, ENGINE)
         acted: list[tuple[dict[str, Any], ActionKind, ReasonCode]] = [
             (r, then, c) for r, then, c, hold in classified if not hold]
         stop = [(r, stopped(then, c, r["reason"], adopted=r["adopted"]))
                 for r, then, c in acted if requeue_bucket(then) == "stop"]
-        stop_reason = "SET reason=s.why,updated_at=now()"
-        self._rewrite(stop_reason, [s for s in stop if s[0]["adopted"]], before)
-        agent_jobs = self._rewrite(stop_reason, [s for s in stop if not s[0]["adopted"]], before)
-        ready = self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
-              chain_error=false,done_at=NULL,claim_token='',hold='{}'::jsonb,history=l.history
-              || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why))""",
-                                 [(r, reason) for r, then, _ in acted if requeue_bucket(then) == "requeue"],
-                                 before)
+        self.store.rewrite_reason([s for s in stop if s[0]["adopted"]], before, ENGINE)
+        agent_jobs = self.store.rewrite_reason([s for s in stop if not s[0]["adopted"]], before, ENGINE)
+        ready = self.store.rewrite_requeue_ready(
+            [(r, reason) for r, then, _ in acted if requeue_bucket(then) == "requeue"],
+            before, ENGINE)
         return RequeueOutcome(ready=len(ready), agent_jobs=len(agent_jobs))
 
     def stale_needs_fix(self, *, before: datetime, environment: str, now: datetime) -> int:
@@ -1116,14 +730,7 @@ class Ledger:
         `before`, other than an agent job, with what it calls for (`action`, or one repair through
         the checked proposal path for a legacy review refusal) and its active backoff hold, if any
         (`backoff`) at `now`."""
-        scope = "" if keys is None else "AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[]))"
-        rows = self._execute("SELECT repo,issue,reason,history,hold,claim_token,"
-                             "specification ? 'adopt' AS adopted," + FAILURES + """ AS failures
-            FROM praxis.issue_ledger
-            WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
-              """ + scope + """ AND updated_at < %s AND reason NOT LIKE %s""",
-            (NO_RETRY_SPENT, ENGINE, *(() if keys is None else ([k[0] for k in keys], [k[1] for k in keys])),
-             before, TO_AGENT + "%"))
+        rows = self.store.needs_fix_rows(ENGINE, keys, before, NO_RETRY_SPENT, TO_AGENT)
         # Give legacy review refusals one repair through the checked proposal path. A review
         # refusal on that path records its contract check, so subsequent requeues leave it parked.
         acted: list[tuple[dict[str, Any], ActionKind, ReasonCode]] = [
@@ -1133,20 +740,3 @@ class Ledger:
         return [(r, then, c,
                  backoff(r["history"], now, environment, r["hold"]) if c == BACKOFF_CODE else None)
                 for r, then, c in acted]
-
-    def _rewrite(self, assignments: str, rows: list[tuple[dict[str, Any], str]],
-                 before: datetime) -> list[dict[str, Any]]:
-        """Apply `assignments` to each unleased needs_fix row still at the reason and claim token it
-        was read with, and still older than `before`, using `s.why` as its new reason and `s.was` as
-        the reason read: one statement, so a newer failure written since the read is never moved."""
-        if not rows:
-            return []
-        return self._execute("UPDATE praxis.issue_ledger AS l " + assignments + """
-            FROM unnest(%s::text[], %s::int[], %s::text[], %s::text[], %s::text[])
-              AS s(repo,issue,was,token,why)
-            WHERE l.repo=s.repo AND l.issue=s.issue AND l.reason=s.was AND l.claim_token=s.token
-              AND l.engine=%s AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
-              AND l.updated_at < %s
-            RETURNING l.issue""",
-            ([r["repo"] for r, _ in rows], [r["issue"] for r, _ in rows], [r["reason"] for r, _ in rows],
-             [r["claim_token"] for r, _ in rows], [why for _, why in rows], ENGINE, before))

@@ -208,7 +208,6 @@ class Runner:
                  models: dict[str, dict[str, Any]], trace_spool: Path | None = None,
                  drafters: list[str] | None = None, reviewers: list[str] | None = None,
                  review_waiver: dict[str, Any] | None = None, item: str | None = None,
-                 heartbeat: str | None = None,
                  publish: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
                  agents: list[str] | None = None, work_policy: dict[str, Any] | None = None,
                  configured: list[str] | None = None) -> None:
@@ -234,8 +233,8 @@ class Runner:
         self.meters: dict[str, tuple[dict[str, Any], datetime]] = {}
         self.draft_family = models[self.lane]["family"]
         self.review_family = ""
-        #: The heartbeat destination from config (nousergon_lib.agent_heartbeat); None writes none.
-        self.heartbeat, self.claimed_at = heartbeat, ""
+        #: When the current claim started, for the structured heartbeat log line.
+        self.claimed_at = ""
         #: The last claim's terminal reason, printed with its outcome for the host's alarm.
         self.reason = ""
         #: Each ready item's visibility verdict on its exact issue text (`publication.decide`), run
@@ -255,19 +254,14 @@ class Runner:
         self.beat(claim, step, "ended" if terminal else "working")
 
     def beat(self, claim: Claim, step: str, status: str) -> None:
-        if not self.heartbeat:
-            return
-        from nousergon_lib import agent_heartbeat as heartbeat
-        from nousergon_lib.agent_heartbeat import log
+        from praxis.telemetry import log_event
         now = datetime.now(UTC)
-        self.claimed_at = self.claimed_at or heartbeat.iso(now)
+        self.claimed_at = self.claimed_at or now.isoformat(timespec="seconds")
         ref = f"{claim.repo}#{claim.issue}"
-        outcome = heartbeat.send(heartbeat.record(
-            harness="praxis", session_id=claim.token, status=status, at=now, started_at=self.claimed_at,
-            agent_type=self.lane, model=self.lane, repo=claim.repo, doing=f"{step} {ref}", step=step,
-            ref=ref),
-            self.heartbeat)
-        log(claim.token, "heartbeat", outcome, "praxis-" + self.lane)
+        log_event("heartbeat", harness="praxis", session_id=claim.token, status=status,
+                  at=now.isoformat(timespec="seconds"), started_at=self.claimed_at,
+                  agent_type=self.lane, model=self.lane, repo=claim.repo,
+                  doing=f"{step} {ref}", step=step, issue_ref=ref, ref=ref)
 
     def waived(self, now: datetime) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """The operator's review waiver as (complexities, drafters): `{"active": true, "complexities":
@@ -368,9 +362,7 @@ class Runner:
         return verdict.get("held_usd", 0.0)
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
-        from nousergon_lib.agent_heartbeat import log
-
-        from praxis.telemetry import drain
+        from praxis.telemetry import drain, log_event
         # A claim's draft or review spends only what it held for its own model; nothing else.
         claimed, model = step in ("draft", "review"), payload.get("reviewer", self.lane)
         held, left = claimed and model in self.meters, {} if claimed else dict(self.spend_left)
@@ -386,7 +378,8 @@ class Runner:
                 drain(self.ledger, self.trace_spool, payload.get("run_id"))
             if held:  # Settled: the drained receipts now carry the step's actual cost. Released on failure.
                 self.ledger.release(payload["claim"])
-            log(payload.get("run_id", "admission"), step, outcome, "praxis-" + self.lane)
+            log_event("step", run_id=payload.get("run_id", "admission"), step=step,
+                      status=outcome, source="praxis-" + self.lane)
 
     def waived_review(self, claim: Claim, head: str) -> dict[str, Any]:
         """Record the active policy's waiver at the exact head, without claiming a review pass."""
@@ -828,11 +821,13 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     now = datetime.now(UTC)
     drafters, reviewers = roles(config, models, args, draft_order(config, now, models))
     spool = config.get("native", {}).get("trace_spool")
-    return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
+    from praxis.telemetry import configure_logging
+    configure_logging(config.get("heartbeat"))
+    dsn = os.environ[config["dsn_env"]] if config.get("dsn_env") else config.get("dsn")
+    return Runner(Ledger(dsn, calendar=SweepCalendar(**config["sweep_day"])),
                   CommandAdapters(commands, timeout), lease_seconds=lease, models=models,
                   trace_spool=Path(spool) if spool else None, drafters=drafters, reviewers=reviewers,
                   item=args.item, review_waiver=waiver(config, models, args),
-                  heartbeat=config.get("heartbeat", {}).get("destination"),
                   publish=publisher(config.get("native", {})), agents=agents,
                   work_policy=config.get("work_policy"),
                   configured=eligible_drafters(config, now, models))

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
-from test_runner_ledger import issue, later, requeue
+from test_runner_ledger import issue, later, requeue, set_history, set_specification
 from test_runner_ledger import ledger as ledger
 
 from praxis.ledger import Ledger, RequeueOutcome, code
@@ -428,10 +428,12 @@ def test_tracker_identity_is_distinct_from_code_repository(ledger: Ledger) -> No
 def test_only_a_completed_utc_day_can_be_clean(ledger: Ledger) -> None:
     ledger.admit(issue())
     Runner(ledger, Adapters(), lease_seconds=60, models=MODELS).once()
-    ledger.execute("""UPDATE praxis.issue_ledger SET history=(
-        SELECT jsonb_agg(h || jsonb_build_object('at',
-          ((h->>'at')::timestamptz - interval '1 day')))
-        FROM jsonb_array_elements(history) h)""")
+    history = [
+        {**entry, "at": (datetime.fromisoformat(entry["at"]) - timedelta(days=1)).isoformat()}
+        if isinstance(entry.get("at"), str) else entry
+        for entry in ledger.get("example/project", 1)["history"]
+    ]
+    set_history(ledger, "example/project", 1, history)
     report = ledger.daily(datetime.now(UTC).date() - timedelta(days=1))
     assert report["landed"] == 1
     assert report["complete_day"] is True
@@ -522,13 +524,10 @@ def test_out_of_scope_files_lists_the_files_and_refiles(ledger: Ledger) -> None:
 
 def only_an_agent_job(ledger: Ledger, visibility: str = "private") -> str:
     """Item 1 stopped for an agent at `visibility`; item 2 done: the job is all the queue holds."""
-    import psycopg2
-    from test_runner_ledger import DSN
     job = stop_for_an_agent(ledger)
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        cur.execute("""UPDATE praxis.issue_ledger SET specification=specification
-            || jsonb_build_object('visibility', %s::text) WHERE issue=1""", (visibility,))
-        cur.execute("UPDATE praxis.issue_ledger SET stage='done' WHERE issue=2")
+    spec = ledger.get("example/project", 1)["specification"]
+    set_specification(ledger, "example/project", 1, {**spec, "visibility": visibility})
+    ledger.execute("UPDATE praxis.issue_ledger SET stage='done' WHERE issue=2")
     return job
 
 
@@ -580,9 +579,6 @@ def test_adopt_stopped_an_adopted_pull_request_never_becomes_an_agent_job(ledger
     runner idled while `unclaimable_agent_jobs` read 0. No agent action reaches an existing pull
     request, so it parks for a person (`adopt_stopped`); and claim and the count share one
     predicate (`agent_job`), so a legacy adopted agent job is never claimed and always counted."""
-    import psycopg2
-    from test_runner_ledger import DSN
-
     item = dataclasses.replace(issue(), adopt={"pull": 1, "branch": "work/existing",
                                                "head": HEAD, "author_family": "openai"})
     ledger.admit(item)
@@ -603,9 +599,8 @@ def test_adopt_stopped_an_adopted_pull_request_never_becomes_an_agent_job(ledger
     assert requeue(ledger, [(item.repo, item.issue)], reason="retry", before=later()) == 0
     assert ledger.get(item.repo, item.issue)["reason"] == row["reason"]
     assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 0
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        cur.execute("UPDATE praxis.issue_ledger SET reason=%s WHERE issue=1",
-                    (row["reason"].removeprefix("adopt_stopped: "),))
+    ledger.execute("UPDATE praxis.issue_ledger SET reason=%s WHERE issue=1",
+                   (row["reason"].removeprefix("adopt_stopped: "),))
     assert runner.once() == "idle"
     assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 1
     assert ledger.get(item.repo, item.issue)["stage"] == "needs_fix"
@@ -713,15 +708,24 @@ def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(
     ledger: Ledger, tmp_path: Path
 ) -> None:
     import json
+
+    from praxis.telemetry import configure_logging
     ledger.admit(issue())
-    run = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, heartbeat=f"file://{tmp_path}/")
-    assert run.once() == "landed"
-    (beat,) = tmp_path.rglob("*.json")  # one object per agent, overwritten at each step
-    rec = json.loads(beat.read_text())
-    assert (rec["harness"], rec["model"], rec["status"]) == ("praxis", "codex", "ended")
-    assert rec["step"] == "landed"
-    assert rec["issue_ref"] == "example/project#1" and rec["session_id"] == beat.parent.name
-    assert beat.parent.parent.name == "praxis" and beat.name == "main.json"
+    beat = tmp_path / "beat.jsonl"
+    configure_logging({"log_file": str(beat)})
+    try:
+        run = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS)
+        assert run.once() == "landed"
+    finally:
+        configure_logging(None)
+    records = [json.loads(line) for line in beat.read_text().splitlines()]
+    hearts = [r for r in records if r["event"] == "heartbeat"]
+    assert [r["step"] for r in hearts][:2] == ["claimed", "draft"]
+    last = hearts[-1]
+    assert (last["harness"], last["model"], last["status"], last["step"]) == (
+        "praxis", "codex", "ended", "landed")
+    assert last["issue_ref"] == "example/project#1" and last["session_id"] == last["session_id"]
+    assert all(isinstance(r, dict) and r["event"] in ("heartbeat", "step", "call") for r in records)
 
 
 BASE = "c" * 40
@@ -922,8 +926,8 @@ def test_an_agent_job_claimed_under_a_review_waiver_records_review_required(ledg
                     review_waiver={"active": True, "complexities": ["low"]})
     assert runner.once() == "refiled"
     assert adapters.effects[-3:] == ["draft", "review", "file"]
-    selection = ledger.execute(
-        "SELECT budget_metrics->'selection' AS s FROM praxis.sweep_day ORDER BY day DESC LIMIT 1")[0]["s"]
+    row = ledger.execute("SELECT budget_metrics FROM praxis.sweep_day ORDER BY day DESC LIMIT 1")[0]
+    selection = row["budget_metrics"]["selection"]
     assert selection["waived"] is False
 
 

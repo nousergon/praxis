@@ -6,7 +6,7 @@ from typing import Any, ClassVar
 
 import pytest
 from test_runner import HEAD, MODELS, Adapters
-from test_runner_ledger import issue
+from test_runner_ledger import insert_trace, issue, set_specification
 from test_runner_ledger import ledger as ledger
 
 from praxis.budget import spend_allowed
@@ -171,11 +171,10 @@ def test_gemini_budget_unknown_or_exhausted_is_stopped(ledger: Ledger) -> None:
 
 
 def test_gemini_own_recorded_spend_counts_against_its_line(ledger: Ledger) -> None:
-    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
-        (call_id,trace_id,span_id,started_at,callsite,family,cost_usd_estimate,record)
-        VALUES ('a','t','a',now(),'praxis-gemini','google',8.2,'{}'),
-               ('b','t','b',now(),'praxis-gemini','google',NULL,'{}'),
-               ('c','t','c',now(),'other-lane','google',50,'{}')""")
+    now = datetime.now(UTC)
+    insert_trace(ledger, "a", started_at=now, callsite="praxis-gemini", cost=8.2)
+    insert_trace(ledger, "b", started_at=now, callsite="praxis-gemini", cost=None)
+    insert_trace(ledger, "c", started_at=now, callsite="other-lane", cost=50.0)
 
     def spend(meter: dict[str, Any]) -> dict[str, Any]:
         return ledger.spend(meter, source="praxis-gemini", daily_usd=20.0, now=datetime.now(UTC))
@@ -188,10 +187,9 @@ def test_gemini_own_recorded_spend_counts_against_its_line(ledger: Ledger) -> No
 
 
 def test_a_spend_model_stops_at_its_own_daily_line(ledger: Ledger) -> None:
-    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
-        (call_id,trace_id,span_id,started_at,callsite,family,cost_usd_estimate,record)
-        VALUES ('a','t','a',now(),'praxis-gemini','google',4.6,'{}'),
-               ('b','t','b',now()-interval '1 day','praxis-gemini','google',3,'{}')""")
+    now = datetime.now(UTC)
+    insert_trace(ledger, "a", started_at=now, callsite="praxis-gemini", cost=4.6)
+    insert_trace(ledger, "b", started_at=now - timedelta(days=1), callsite="praxis-gemini", cost=3.0)
     verdict = ledger.spend(gemini_meter(spent_usd=0.0), source="praxis-gemini", daily_usd=5.0,
                            now=datetime.now(UTC))
     assert verdict["allowed"] is False and verdict["reason"] == "daily stop reached"
@@ -276,7 +274,9 @@ def test_an_unlisted_complexity_waits_for_a_reviewer_under_a_waiver(ledger: Ledg
 
 def test_an_item_with_no_complexity_is_never_waived(ledger: Ledger) -> None:
     ledger.admit(issue())
-    ledger.execute("UPDATE praxis.issue_ledger SET specification=specification-'complexity'")
+    spec = ledger.get("example/project", 1)["specification"]
+    spec.pop("complexity", None)
+    set_specification(ledger, "example/project", 1, spec)
     every = {"active": True, "complexities": ["low", "mid", "high"]}
     pool = Pool(stopped={"codex", "gemini"})
     assert run(ledger, pool, review_waiver=every) == "idle"
@@ -328,7 +328,9 @@ def test_an_unlisted_drafter_is_reviewed_under_a_drafter_waiver(ledger: Ledger) 
 
 def test_a_listed_drafter_never_lands_an_item_with_no_complexity(ledger: Ledger) -> None:
     ledger.admit(issue())
-    ledger.execute("UPDATE praxis.issue_ledger SET specification=specification-'complexity'")
+    spec = ledger.get("example/project", 1)["specification"]
+    spec.pop("complexity", None)
+    set_specification(ledger, "example/project", 1, spec)
     pool = Pool(stopped={"codex", "gemini"})
     waiver = {"active": True, "drafters": ["claude-api"], "until": "2999-01-01T00:00:00+00:00"}
     assert run(ledger, pool, review_waiver=waiver) == "idle"
@@ -457,9 +459,7 @@ def test_two_rows_of_one_family_overspend_their_shared_period_line(ledger: Ledge
                     "gemini-mid": {**MODELS["gemini"], "target": "chat-model-mid", "meter_key": "gemini",
                                    "daily_usd": 20.0}})
     models["gemini"]["daily_usd"] = 20.0
-    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
-        (call_id,trace_id,span_id,started_at,callsite,family,cost_usd_estimate,record)
-        VALUES ('a','t','a',now(),'praxis-gemini','google',8.2,'{}')""")
+    insert_trace(ledger, "a", started_at=datetime.now(UTC), callsite="praxis-gemini", cost=8.2)
     runner = Runner(ledger, Pool(), lease_seconds=60, models=models, drafters=["codex"],
                     reviewers=["gemini-mid"])
     assert runner.line_sources("gemini-mid") == ("praxis-gemini", "praxis-gemini-mid")

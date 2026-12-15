@@ -3,11 +3,9 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
-import psycopg2
-import psycopg2.extras
 from test_fallback import Pool
 from test_runner import MODELS
-from test_runner_ledger import issue
+from test_runner_ledger import issue, set_specification
 from test_runner_ledger import ledger as ledger
 
 from praxis.ledger import Issue, Ledger
@@ -115,9 +113,8 @@ def test_a_verdict_is_never_written_over_a_text_it_did_not_read(ledger: Ledger) 
     ledger.admit(tracked())
 
     def decide_then_change(_spec: dict[str, Any]) -> tuple[str, str]:
-        with psycopg2.connect(ledger.dsn) as conn, conn.cursor() as cur:
-            cur.execute("UPDATE praxis.issue_ledger SET specification=specification||%s",
-                        (psycopg2.extras.Json({"acceptance": ["changed"]}),))
+        set_specification(ledger, "tracker", 1,
+                          {**ledger.get("tracker", 1)["specification"], "acceptance": ["changed"]})
         return "public", "public: test"
     assert ledger.publish(decide_then_change) == 0
     assert ledger.claim(60, lane="public-lane", visibilities=("public",)) is None

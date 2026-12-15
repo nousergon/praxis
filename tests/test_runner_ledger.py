@@ -1,16 +1,16 @@
-"""Integration tests require an explicitly supplied disposable Postgres database."""
+"""Ledger tests run on SQLite always and on Postgres when PRAXIS_TEST_DSN is set."""
 from __future__ import annotations
 
 import inspect
+import json
 import os
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import psycopg2
-import psycopg2.extras
 import pytest
 
 from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode, action, code
@@ -22,15 +22,97 @@ if TYPE_CHECKING:
 DSN: str | None = os.environ.get("PRAXIS_TEST_DSN")
 
 
-@pytest.fixture
-def ledger() -> Ledger:
-    assert DSN, "Set PRAXIS_TEST_DSN to a disposable database; SQL tests must not skip"
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        cur.execute("DROP SCHEMA IF EXISTS praxis CASCADE")
-        cur.execute("DROP SCHEMA IF EXISTS nousergon CASCADE")
-    store = Ledger(DSN)
+@pytest.fixture(params=("sqlite", "postgres") if DSN else ("sqlite",))
+def ledger(request: pytest.FixtureRequest, tmp_path: Path) -> Ledger:
+    if request.param == "postgres":
+        assert DSN, "Set PRAXIS_TEST_DSN to a disposable database; SQL tests must not skip"
+        import psycopg2
+        with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+            cur.execute("DROP SCHEMA IF EXISTS praxis CASCADE")
+            cur.execute("DROP SCHEMA IF EXISTS nousergon CASCADE")
+        store = Ledger(DSN)
+    else:
+        store = Ledger(f"sqlite:///{tmp_path / 'praxis.sqlite'}")
     store.install()
     return store
+
+
+def json_param(ledger: Ledger, value: object) -> object:
+    if ledger.store.backend == "sqlite":
+        return json.dumps(value)
+    import psycopg2.extras
+    return psycopg2.extras.Json(value)
+
+
+def set_specification(ledger: Ledger, repo: str, issue: int, specification: dict[str, Any]) -> None:
+    ledger.execute("UPDATE praxis.issue_ledger SET specification=%s WHERE repo=%s AND issue=%s",
+                   (json_param(ledger, specification), repo, issue))
+
+
+def set_history(ledger: Ledger, repo: str, issue: int, history: list[dict[str, Any]]) -> None:
+    ledger.execute("UPDATE praxis.issue_ledger SET history=%s WHERE repo=%s AND issue=%s",
+                   (json_param(ledger, history), repo, issue))
+
+
+def set_updated_at(ledger: Ledger, when: datetime, issues: tuple[int, ...] | None = None) -> None:
+    if issues is None:
+        ledger.execute("UPDATE praxis.issue_ledger SET updated_at=%s", (when,))
+    else:
+        placeholders = ",".join("%s" for _ in issues)
+        ledger.execute(f"UPDATE praxis.issue_ledger SET updated_at=%s WHERE issue IN ({placeholders})",
+                       (when, *issues))
+
+
+def set_last_history_at(ledger: Ledger, repo: str, issue: int, when: datetime) -> None:
+    history = list(ledger.get(repo, issue)["history"])
+    history[-1] = {**history[-1], "at": when.isoformat()}
+    set_history(ledger, repo, issue, history)
+
+
+def expire_leases(ledger: Ledger) -> None:
+    ledger.execute("UPDATE praxis.issue_ledger SET lease_until=%s",
+                   (datetime.now(UTC) - timedelta(seconds=1),))
+
+
+def insert_trace(ledger: Ledger, call_id: str, *, started_at: datetime, callsite: str,
+                 family: str = "google", cost: float | None = None) -> None:
+    ledger.store.record_trace({
+        "call_id": call_id, "trace_id": "t", "span_id": call_id, "started_at": started_at,
+        "duration_ms": None, "callsite": callsite, "lane": callsite, "family": family,
+        "provider": family, "request_model": None, "response_model": None, "status": "success",
+        "error_type": None, "tokens_in": None, "tokens_out": None, "tokens_cached": None,
+        "cost_usd_estimate": cost, "run_id": "run", "record": {},
+    })
+
+
+def test_core_imports_and_runs_a_claim_land_cycle_without_optional_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pip install praxis with no extras: no psycopg2 or nousergon_lib anywhere in the cycle."""
+    import sys
+
+    for name in list(sys.modules):
+        if name == "psycopg2" or name.startswith("psycopg2.") or name == "nousergon_lib" \
+                or name.startswith("nousergon_lib."):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setitem(sys.modules, "psycopg2", None)
+    monkeypatch.setitem(sys.modules, "nousergon_lib", None)
+    for name in [k for k in sys.modules if k == "praxis" or k.startswith("praxis.")]:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    from test_runner import MODELS, Adapters
+
+    import praxis
+    import praxis.adapters
+    import praxis.ledger
+    import praxis.run
+    import praxis.telemetry
+    store = praxis.ledger.Ledger(f"sqlite:///{tmp_path / 'core.sqlite'}")
+    store.install()
+    store.admit(issue())
+    assert praxis.run.Runner(store, Adapters(), lease_seconds=60, models=MODELS).once() == "landed"
+    assert store.get("example/project", 1)["stage"] == "landed"
+    assert praxis.telemetry is not None and praxis.adapters is not None
+    assert "praxis.credit" not in sys.modules and "praxis.chat" not in sys.modules
 
 
 def issue(
@@ -92,7 +174,8 @@ def policy_runner(ledger: Ledger, *, policy: bool = True, waived: bool = False) 
 def test_install_adds_policy_columns_without_replacing_existing_runs(ledger: Ledger) -> None:
     ledger.admit(issue())
     claim = _must_claim(ledger)
-    ledger.execute("ALTER TABLE praxis.runs DROP COLUMN policy_rule, DROP COLUMN policy_sha")
+    for column in ("policy_rule", "policy_sha"):
+        ledger.execute(f"ALTER TABLE praxis.runs DROP COLUMN {column}")
     ledger.install()
     ledger.install()
     row = ledger.execute("SELECT * FROM praxis.runs WHERE run_id=%s", (claim.token,))[0]
@@ -201,8 +284,7 @@ def test_expired_claim_ends_needs_fix_and_cannot_land(ledger: Ledger) -> None:
     ledger.admit(issue())
     claim = _must_claim(ledger)
     assert ledger.execute("SELECT run_id FROM praxis.runs")[0]["run_id"] == claim.token
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        cur.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
+    expire_leases(ledger)
     assert ledger.recover() == 1
     with pytest.raises(LostLease):
         ledger.advance(claim, "drafted", head="a" * 40)
@@ -230,20 +312,20 @@ def test_order_fit_and_preview_do_not_claim(ledger: Ledger) -> None:
 
 
 def test_reuse_schema_preserves_legacy_rows(ledger: Ledger) -> None:
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        cur.execute("""INSERT INTO praxis.issue_ledger
-            (repo,issue,stage,lane,owner,reason,since,updated_at)
-            VALUES ('example/legacy',99,'building','old','sweep','held',now(),now())""")
+    now = datetime.now(UTC)
+    ledger.execute("""INSERT INTO praxis.issue_ledger
+        (repo,issue,stage,lane,owner,reason,since,updated_at)
+        VALUES ('example/legacy',99,'building','old','sweep','held',%s,%s)""", (now, now))
     ledger.install()
     assert ledger.claim(60) is None
     assert ledger.get("example/legacy", 99)["stage"] == "building"
 
 
 def test_explicit_adoption_only_takes_free_legacy_ready_row(ledger: Ledger) -> None:
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        cur.execute("""INSERT INTO praxis.issue_ledger
-            (repo,issue,stage,lane,owner,reason,since,updated_at)
-            VALUES ('tracker',77,'ready','','sweep','prepared',now(),now())""")
+    now = datetime.now(UTC)
+    ledger.execute("""INSERT INTO praxis.issue_ledger
+        (repo,issue,stage,lane,owner,reason,since,updated_at)
+        VALUES ('tracker',77,'ready','','sweep','prepared',%s,%s)""", (now, now))
     row = Issue("tracker", 77, ["src/example.py"], ["pytest"], ["Works"], "private", "mid",
                 target_repo="example/code")
     assert ledger.admit(row) == ""
@@ -501,11 +583,10 @@ def test_agent_jobs_no_configured_agent_lane_may_claim_are_counted_in_the_run_me
     stopped(ledger, 1)
     stopped(ledger, 2, marks=("secrets",))
     stopped(ledger, 3)
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        cur.execute("""UPDATE praxis.issue_ledger SET specification=specification
-            || '{"complexity": "high"}' WHERE issue=1""")
-        cur.execute("""UPDATE praxis.issue_ledger SET specification=specification
-            || '{"visibility": "private"}' WHERE issue=3""")
+    spec = ledger.get("example/project", 1)["specification"]
+    set_specification(ledger, "example/project", 1, {**spec, "complexity": "high"})
+    spec = ledger.get("example/project", 3)["specification"]
+    set_specification(ledger, "example/project", 3, {**spec, "visibility": "private"})
     every: list[str] = list(COMPLEXITIES)
     public = {"jobs": every, "visibility": ["public"], "decline": ["secrets"]}
     assert ledger.unclaimable_agent_jobs(()) == 3
@@ -769,12 +850,13 @@ def test_a_merge_queue_ejection_retries_the_same_as_a_red_check(ledger: Ledger) 
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
-def legacy(number: int, stage: str, *, holder: str = "", lease: str = "NULL", engine: str = "") -> None:
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        cur.execute(f"""INSERT INTO praxis.issue_ledger
-            (repo,issue,stage,lane,owner,reason,since,updated_at,holder,lease_until,engine,head_sha)
-            VALUES ('tracker',%s,%s,'old','sweep','frozen',now(),now(),%s,{lease},%s,'abc')""",
-            (number, stage, holder, engine))
+def legacy(ledger: Ledger, number: int, stage: str, *, holder: str = "",
+           lease: datetime | None = None, engine: str = "") -> None:
+    now = datetime.now(UTC)
+    ledger.execute("""INSERT INTO praxis.issue_ledger
+        (repo,issue,stage,lane,owner,reason,since,updated_at,holder,lease_until,engine,head_sha)
+        VALUES ('tracker',%s,%s,'old','sweep','frozen',%s,%s,%s,%s,%s,'abc')""",
+        (number, stage, now, now, holder, lease, engine))
 
 
 def tracked(number: int) -> Issue:
@@ -784,7 +866,7 @@ def tracked(number: int) -> Issue:
 
 @pytest.mark.parametrize("stage", ["needs_fix", "intake", "reviewing", "landing", "building", "unknown"])
 def test_frozen_old_row_is_adopted_to_ready_with_its_previous_stage(ledger: Ledger, stage: str) -> None:
-    legacy(5, stage, holder="old-lane", lease="now()-interval '1 hour'")
+    legacy(ledger, 5, stage, holder="old-lane", lease=datetime.now(UTC) - timedelta(hours=1))
     assert ledger.adopt_frozen(tracked(5), note="adopted from frozen old sweep") == stage
     row = ledger.get("tracker", 5)
     assert (row["stage"], row["engine"], row["holder"], row["lease_until"], row["head_sha"]) == (
@@ -797,11 +879,11 @@ def test_frozen_old_row_is_adopted_to_ready_with_its_previous_stage(ledger: Ledg
 
 
 def test_frozen_adoption_refuses_live_lease_done_ready_and_own_rows(ledger: Ledger) -> None:
-    legacy(1, "reviewing", holder="old-lane", lease="now()+interval '1 hour'")
-    legacy(2, "done")
-    legacy(3, "ready")
-    legacy(4, "needs_fix", engine="praxis-run")
-    legacy(6, "reviewing", holder="praxis-run")
+    legacy(ledger, 1, "reviewing", holder="old-lane", lease=datetime.now(UTC) + timedelta(hours=1))
+    legacy(ledger, 2, "done")
+    legacy(ledger, 3, "ready")
+    legacy(ledger, 4, "needs_fix", engine="praxis-run")
+    legacy(ledger, 6, "reviewing", holder="praxis-run")
     for number in (1, 2, 3, 4, 6, 7):
         assert ledger.adopt_frozen(tracked(number), note="adopt") is None
     assert [ledger.get("tracker", n)["stage"] for n in (1, 2, 3, 4, 6)] == [
@@ -835,7 +917,7 @@ def test_a_lane_that_declines_a_mark_never_claims_a_marked_or_unmarked_item(ledg
     lanes, and an item admitted before marking says nothing about itself, so it is not claimed."""
     ledger.execute("INSERT INTO praxis.issue_ledger (repo,issue,stage,engine,specification,priority) "
                    "VALUES ('example/project',3,'ready','praxis-run',%s,0)",
-                   (psycopg2.extras.Json({"complexity": "low", "visibility": "public"}),))
+                   (json_param(ledger, {"complexity": "low", "visibility": "public"}),))
     ledger.admit(issue(1, marks=("red_line",), priority=1))
     ledger.admit(issue(2, priority=2))
     claim = ledger.claim(60, lane="declining", declined=("red_line",))
@@ -933,8 +1015,7 @@ def test_a_retryable_needs_fix_intake_refuses_is_withdrawn_and_readmitted_to_nee
     for number, why in ((1, first), (2, REASON_EXAMPLES["merge_closed"]), (3, first)):
         ledger.admit(issue(number))
         ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=why)
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        cur.execute("UPDATE praxis.issue_ledger SET updated_at=now()-interval '2 days' WHERE issue IN (1,2)")
+    set_updated_at(ledger, datetime.now(UTC) - timedelta(days=2), issues=(1, 2))
     refused = {("example/project", n): "no Repo line" for n in (1, 2, 3)}
     assert ledger.withdraw(refused, environment="pin-a", now=datetime.now(UTC)) == 1
     row = ledger.get("example/project", 1)
@@ -958,8 +1039,7 @@ def test_a_refused_needs_fix_row_neither_requeued_nor_withdrawn_is_counted_stale
     for number, why in ((1, first), (2, REASON_EXAMPLES["merge_closed"]), (3, first)):
         ledger.admit(issue(number))
         ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=why)
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        cur.execute("UPDATE praxis.issue_ledger SET updated_at=now()-interval '2 days' WHERE issue IN (1,2)")
+    set_updated_at(ledger, datetime.now(UTC) - timedelta(days=2), issues=(1, 2))
     day_start = ledger.calendar.bounds(ledger.calendar.day(datetime.now(UTC)))[0]
     assert ledger.stale_needs_fix(before=day_start, environment="pin-a", now=datetime.now(UTC)) == 1
     refused = {("example/project", 1): "no Repo line"}
@@ -978,8 +1058,7 @@ def test_withdraw_never_moves_a_newer_failure_written_after_it_read_the_row(
     first = REASON_EXAMPLES["checks_red"]
     ledger.admit(issue(1))
     ledger.advance(_must_claim(ledger), "needs_fix", reason=first)
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        cur.execute("UPDATE praxis.issue_ledger SET updated_at=now()-interval '2 days'")
+    set_updated_at(ledger, datetime.now(UTC) - timedelta(days=2))
     seam = "_classified"  # private seam: the race sits between its read and the update
     read = getattr(ledger, seam)
     keys = [("example/project", 1)]
@@ -1012,11 +1091,10 @@ def test_withdraw_leaves_what_requeue_would_not_send_to_ready_backoff_and_legacy
     ledger.advance(_must_claim(ledger, lane="codex", jobs=COMPLEXITIES), "needs_fix",
                    reason="proposal refused by review: the split leaves out refunds",
                    evidence={"verdict": "findings"})
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        # Issue 2's backoff has passed: its failure is a day old in the row and in its history.
-        cur.execute("""UPDATE praxis.issue_ledger SET updated_at=now()-interval '1 day',
-            history=jsonb_set(history, ARRAY[(jsonb_array_length(history)-1)::text,'at'],
-                              to_jsonb((now()-interval '1 day')::text)) WHERE issue=2""")
+    # Issue 2's backoff has passed: its failure is a day old in the row and in its history.
+    earlier = datetime.now(UTC) - timedelta(days=1)
+    set_updated_at(ledger, earlier, issues=(2,))
+    set_last_history_at(ledger, "example/project", 2, earlier)
     refused = {("example/project", n): "no Repo line" for n in (1, 2, 3)}
     assert ledger.withdraw(refused, environment="pin-a", now=datetime.now(UTC), before=later()) == 1
     assert [ledger.get("example/project", n)["stage"] for n in (1, 2, 3)] == [
@@ -1116,11 +1194,10 @@ def test_stale_needs_fix_judges_eligibility_at_the_instant_requeue_used(ledger: 
     ledger.admit(issue())
     keys = [("example/project", 1)]
     fail_gate(ledger)
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
-        # The first gate failure (15-minute backoff) is 14 minutes old: one minute of hold left.
-        cur.execute("""UPDATE praxis.issue_ledger SET updated_at=now()-interval '14 minutes',
-            history=jsonb_set(history, ARRAY[(jsonb_array_length(history)-1)::text,'at'],
-                              to_jsonb((now()-interval '14 minutes')::text)) WHERE issue=1""")
+    # The first gate failure (15-minute backoff) is 14 minutes old: one minute of hold left.
+    earlier = datetime.now(UTC) - timedelta(minutes=14)
+    set_updated_at(ledger, earlier, issues=(1,))
+    set_last_history_at(ledger, "example/project", 1, earlier)
     now = datetime.now(UTC)
     expired = now + timedelta(minutes=2)  # the backoff ends between requeue and a fresh-clock scan
     assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-a", now=now) == 0
@@ -1152,12 +1229,9 @@ def test_a_route_whose_gate_could_not_run_is_not_drafted_while_its_items_are_hel
 
 def policy_cells(ledger: Ledger, policy_sha: str) -> list[dict[str, Any]]:
     """Inspect persisted provenance through the database, without the ledger's private API."""
-    with psycopg2.connect(ledger.dsn) as conn, conn.cursor(
-        cursor_factory=psycopg2.extras.RealDictCursor,
-    ) as cur:
-        cur.execute("SELECT * FROM praxis.model_policy WHERE policy_sha=%s "
-                    "AND model='codex' AND complexity='low' AND visibility='public'", (policy_sha,))
-        return [dict(row) for row in cur.fetchall()]
+    return ledger.execute("SELECT * FROM praxis.model_policy WHERE policy_sha=%s "
+                          "AND model='codex' AND complexity='low' AND visibility='public'",
+                          (policy_sha,))
 
 
 def test_policy_metadata_is_archived_and_changes_digest_without_rewriting_history(ledger: Ledger) -> None:
