@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from praxis import records
 from praxis.models import table
 from praxis.records import COMPLEXITIES, VISIBILITIES
 from praxis.run import runner, select
@@ -218,3 +219,27 @@ def test_duplicate_policy_metadata_cell_refuses_whole_table(config: dict[str, An
     supplied["work_policy"]["metadata"] = [cell, {**cell, "ruling": "different"}]
     with pytest.raises(ValueError, match="duplicate policy metadata cell"):
         load(supplied)
+
+
+def test_the_model_table_accepts_a_tuple_of_decline_marks(config: dict[str, Any]) -> None:
+    """Main's Python entry point accepted any sequence of marks for `decline`."""
+    config["models"]["first"]["decline"] = ("restricted", "red_line")
+    assert tuple(table(config["models"])["first"]["decline"]) == ("restricted", "red_line")
+
+
+def test_a_policy_lane_scope_is_validated_once(
+    config: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The policy validates each lane's scope; the model table reuses it rather than checking again."""
+    checked: list[object] = []
+    distinct = records._distinct  # pyright: ignore[reportPrivateUsage]
+
+    def spy(values: Any) -> Any:
+        checked.append(values)
+        return distinct(values)
+    monkeypatch.setattr(records, "_distinct", spy)
+    supplied = policy_config(config)
+    load(supplied)
+    lanes = supplied["work_policy"]["lanes"]
+    # Each lane's draft, visibility and any decline, and the two orders: once each.
+    assert len(checked) == sum(2 + ("decline" in lane) for lane in lanes) + 2

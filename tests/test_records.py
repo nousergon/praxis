@@ -10,7 +10,7 @@ import pytest
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
-from praxis.records import BLANKS, SCHEMAS, WORK_POLICY, Issue, schema, validated
+from praxis.records import BLANKS, ISSUE, SCHEMAS, WORK_POLICY, Issue, schema, validated
 
 HEAD = "a" * 40
 
@@ -108,15 +108,16 @@ VALID: dict[str, dict[str, Any]] = {
         "draft": ["a"], "review": ["a"]},
 }
 #: Values every field is set to in turn: blanks under each regex dialect's idea of whitespace,
-#: escaping and near-escaping paths, mark, SHA and repository shapes, wrong types and the boundaries.
-#: A string ending in a newline is left out: Python's `re`, which `jsonschema` uses for `pattern`,
-#: lets `$` match before a final newline, while ECMA-262 and the runtime's engine do not.
+#: escaping and near-escaping paths, mark, SHA and repository shapes, final line feeds (where
+#: Python's `re`, which `jsonschema` uses, reads `$` differently from ECMA-262), integral and
+#: fractional floats (Draft 2020-12 counts `1.0` as an integer), wrong types and the boundaries.
 POOL: list[object] = [
     "", " ", "\t", "\x1c", "\x85", "\u00a0", "\u2028", "\u3000", "x", "\u00e9", "a" * 300,
     "../example.py", "/example.py", "a/../b", "a/..", "..", ".", "..example", "a..b/c", "a//b",
     "red_line", "Red Line", "r" * 33, "owner/name", "owner", "a/b/c", "a" * 40, "A" * 40, "a" * 39,
     "low", "huge", "public", "secret", "2026-01-02", "2026-01-02T00:00:00+00:00",
-    0, -1, 1, 2, 2**53, True, None, [], {}, ["x"],
+    "\n", "x\n", "red_line\n", "a" * 40 + "\n", "owner/name\n", "a/..\n", "src/example.py\n",
+    0, -1, 1, 2, 2**53, 0.0, 1.0, 2.0, -1.0, 1.5, True, None, [], {}, ["x"],
 ]
 Path_ = tuple[str | int, ...]
 
@@ -221,3 +222,26 @@ def test_blanks_are_exactly_what_str_isspace_calls_blank() -> None:
     blank = re.compile(f"[{BLANKS}]")
     assert [c for c in map(chr, range(0x110000)) if c.isspace()] == [
         c for c in map(chr, range(0x110000)) if blank.fullmatch(c)]
+
+
+@pytest.mark.parametrize(("value", "stored"), [(1.0, 1), (2.0, 2)])
+def test_an_integral_json_float_is_the_integer_the_schema_allows(value: float, stored: int) -> None:
+    record = {**VALID["ledger_item.schema.json"], "issue": value, "adopt": None}
+    assert not _schema_refuses("ledger_item.schema.json", record)
+    assert ISSUE.dump_python(ISSUE.validate_json(json.dumps(record)), mode="json")["issue"] == stored
+
+
+@pytest.mark.parametrize("value", [1.5, True])
+def test_a_fractional_or_boolean_issue_is_refused_by_both(value: object) -> None:
+    record = _set(VALID["ledger_item.schema.json"], ("issue",), value)
+    assert _runtime_errors("ledger_item.schema.json", record)
+    assert _schema_refuses("ledger_item.schema.json", record)
+
+
+@pytest.mark.parametrize(("path", "value"), [(("marks", 0), "red_line\n"), (("repo",), "owner/name\n"),
+                                             (("files", 0), "a/..\n")])
+def test_a_final_line_feed_is_refused_by_both_dialects(path: Path_, value: str) -> None:
+    name = "ledger_item.schema.json"
+    assert (path, value) in _mutations(VALID[name])
+    record = _set(VALID[name], path, value)
+    assert _runtime_errors(name, record) and _schema_refuses(name, record)

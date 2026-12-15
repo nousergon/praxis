@@ -17,6 +17,7 @@ from typing import Annotated, Any, Literal, NotRequired, TypeVar, get_args
 
 from pydantic import (
     AfterValidator,
+    BeforeValidator,
     ConfigDict,
     Field,
     GetCoreSchemaHandler,
@@ -77,40 +78,84 @@ class _Unique:
     runtime, so no field can carry one without the other."""
 
     def __get_pydantic_core_schema__(self, source: object, handler: GetCoreSchemaHandler) -> CoreSchema:
-        return core_schema.no_info_after_validator_function(_distinct, handler(source))
+        return core_schema.no_info_after_validator_function(self.check, handler(source))
+
+    @staticmethod
+    def check(values: Sequence[T]) -> Sequence[T]:
+        return _distinct(values)
 
     def __get_pydantic_json_schema__(
             self, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
         return {**handler(schema), "uniqueItems": True}
 
 
+#: The one place Python's `re` and ECMA-262 disagree on the patterns here: Python lets `$` match
+#: before a final line feed. A pattern that uses `$` therefore also refuses a final line feed, on
+#: both sides, so a validator in either dialect reads the published schema as the runtime does.
+FINAL_LF = r"\n$"
+
+
 @dataclass(frozen=True)
-class _Refuses:
-    """A string `pattern` may not match, declared once: `not: {pattern}` in the published schema, and
-    at runtime the same pattern on the engine that runs every other `pattern` here."""
+class _Pattern:
+    """A regex constraint declared once: its schema keyword and the same pattern at runtime, on the
+    engine that runs every other constraint here. `whole` patterns must match the entire value
+    (`pattern: ^...$`); otherwise `reason` names a value the pattern must not match anywhere."""
     pattern: str
-    reason: str
+    reason: str = ""
+
+    @property
+    def whole(self) -> bool:
+        return not self.reason
+
+    def _refusal(self, value: str, matches: SchemaValidator) -> PydanticCustomError | None:
+        if self.whole and not matches.isinstance_python(value):
+            return PydanticCustomError("string_pattern_mismatch", "String should match pattern '{pattern}'",
+                                       {"pattern": self.pattern})
+        if not self.whole and matches.isinstance_python(value):
+            return PydanticCustomError("pattern_refused", "{reason}", {"reason": self.reason})
+        if "$" in self.pattern and value.endswith("\n"):
+            return PydanticCustomError("pattern_refused", "ends in a line feed")
+        return None
 
     def __get_pydantic_core_schema__(self, source: object, handler: GetCoreSchemaHandler) -> CoreSchema:
         matches = SchemaValidator(core_schema.str_schema(pattern=self.pattern))
 
-        def refuse(value: str) -> str:
-            if matches.isinstance_python(value):
-                raise PydanticCustomError("pattern_refused", "{reason}", {"reason": self.reason})
+        def check(value: str) -> str:
+            refusal = self._refusal(value, matches)
+            if refusal is not None:
+                raise refusal
             return value
-        return core_schema.no_info_after_validator_function(refuse, handler(source))
+        return core_schema.no_info_after_validator_function(check, handler(source))
 
     def __get_pydantic_json_schema__(
             self, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        return {**handler(schema), "not": {"pattern": self.pattern}}
+        body = handler(schema)
+        refused = [] if self.whole else [self.pattern]
+        refused += [FINAL_LF] if "$" in self.pattern else []
+        if self.whole:
+            body["pattern"] = self.pattern
+        if len(refused) == 1:
+            body["not"] = {"pattern": refused[0]}
+        elif refused:
+            body["allOf"] = [{"not": {"pattern": pattern}} for pattern in refused]
+        return body
+
+
+def _integral(value: object) -> object:
+    """A JSON number with no fraction is an integer, as Draft 2020-12's `integer` reads it (`1.0`)."""
+    return int(value) if type(value) is float and value.is_integer() else value
 
 
 UNIQUE = _Unique()
 Name = Annotated[str, Field(min_length=1)]
 #: Text with at least one character that is not blank.
 Text = Annotated[str, Field(pattern=f"[^{BLANKS}]")]
-Mark = Annotated[str, Field(pattern=_whole(MARK))]
-RelativePath = Annotated[Text, _Refuses(ESCAPING_PATH, "files must be repository-relative")]
+Mark = Annotated[str, _Pattern(_whole(MARK))]
+Sha = Annotated[str, _Pattern(_whole(SHA))]
+RelativePath = Annotated[Text, _Pattern(ESCAPING_PATH, "files must be repository-relative")]
+#: An integer; an integral JSON float (`1.0`) is that integer, as the published schema allows.
+Whole = Annotated[int, BeforeValidator(_integral)]
+Positive = Annotated[int, Field(ge=1), BeforeValidator(_integral)]
 
 
 def _aware(value: str | None) -> str | None:
@@ -125,7 +170,8 @@ class LaneScope(TypedDict):
     Both config entry points validate it: a model table row and a work policy lane."""
     draft: Annotated[list[Complexity], UNIQUE]
     visibility: Annotated[list[Visibility], UNIQUE, Field(min_length=1)]
-    decline: NotRequired[Annotated[list[Mark], UNIQUE]]
+    #: Any sequence, as the model table's Python entry point has always accepted a tuple here.
+    decline: NotRequired[Annotated[Sequence[Mark], UNIQUE]]
 
 
 @with_config(CLOSED)
@@ -177,9 +223,9 @@ WorkPolicy = Annotated[WorkPolicySpec, AfterValidator(_policy)]
 @with_config(CLOSED)
 class Adoption(TypedDict):
     """An existing pull request an item adopts instead of drafting."""
-    pull: Annotated[int, Field(ge=1)]
+    pull: Positive
     branch: Text
-    head: Annotated[str, Field(pattern=_whole(SHA))]
+    head: Sha
     author_family: Text
 
 
@@ -187,16 +233,16 @@ class Adoption(TypedDict):
 @dataclass(frozen=True)
 class Issue:
     """A ledger item: one tracker issue's specification as intake admits it."""
-    repo: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?$")]
-    issue: Annotated[int, Field(ge=1)]
+    repo: Annotated[str, _Pattern(r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?$")]
+    issue: Positive
     #: An empty `files` declares no edit surface: the route's gate is the bound.
     files: list[RelativePath]
     checks: Annotated[list[Text], Field(min_length=1)]
     acceptance: Annotated[list[Text], Field(min_length=1)]
     visibility: Visibility
     complexity: Complexity
-    priority: int = 99
-    target_repo: Annotated[str, Field(pattern=r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?$")] = ""
+    priority: Whole = 99
+    target_repo: Annotated[str, _Pattern(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?$")] = ""
     #: The intake defaults the operator applied, recorded for measurement.
     defaults: Sequence[str] = ()
     #: The operator's classes for this item (e.g. `red_line`); a model row's `decline` never claims them.

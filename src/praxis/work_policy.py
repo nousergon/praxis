@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, TypeGuard
 
 from praxis.models import table
-from praxis.records import WORK_POLICY, validated
+from praxis.records import WORK_POLICY, LaneScope, validated
 
 
 def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
@@ -38,17 +38,19 @@ def load(config: dict[str, Any]) -> dict[str, Any]:
     if not _is_dict(configured):
         raise ValueError("no model table configured")
     rows: dict[str, dict[str, Any]] = {}
+    scopes: dict[str, LaneScope] = {}
     for rule in policy["lanes"]:
         name = rule["lane"]
         raw_row = configured.get(name)
         if not _is_dict(raw_row):
             raise ValueError("work policy lane has no config row")
-        rows[name] = {**raw_row, "decline": [],
-                      **{key: value for key, value in rule.items() if key != "lane"}}
+        rows[name] = raw_row
+        scopes[name] = {"draft": rule["draft"], "visibility": rule["visibility"],
+                        "decline": rule.get("decline", [])}
     raw_agents: object = config.get("agent_lanes")
     agent_lanes = [name for name in raw_agents if name in rows] if _is_str_list(raw_agents) else []
     # A policy supersedes the old orders, including a dated drafting override.
-    return {**config, "models": table(rows), "draft": policy["draft"], "review": policy["review"],
+    return {**config, "models": table(rows, scopes), "draft": policy["draft"], "review": policy["review"],
             "draft_until": None, "agent_lanes": agent_lanes}
 
 

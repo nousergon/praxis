@@ -10,7 +10,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from praxis.process import CommandFailed
-from praxis.records import LANE_SCOPE, MARK, aware
+from praxis.records import LANE_SCOPE, MARK, LaneScope, aware
 
 if TYPE_CHECKING:
     from praxis.run import Runner
@@ -62,24 +62,27 @@ def marks(value: object) -> bool:
             and len(value) == len(set(value)))
 
 
-def _scoped(spec: Mapping[object, object]) -> bool:
-    """The row's lane scope passes the record a work policy lane is validated by."""
+def _scope(spec: Mapping[object, object]) -> LaneScope | None:
+    """The row's lane scope as the record a work policy lane is validated by, or None."""
     try:
-        LANE_SCOPE.validate_python({"draft": spec.get("draft", []), "visibility": spec.get("visibility"),
-                                    "decline": spec.get("decline", [])})
+        return LANE_SCOPE.validate_python({"draft": spec.get("draft", []),
+                                           "visibility": spec.get("visibility"),
+                                           "decline": spec.get("decline", [])})
     except ValidationError:
-        return False
-    return True
+        return None
 
 
 def argv(value: object) -> bool:
     return _is_list(value) and bool(value) and all(isinstance(a, str) and a for a in value)
 
 
-def check(name: str, spec: object) -> dict[str, Any]:
-    """One validated model row. Anything missing or unknown refuses the whole table."""
+def check(name: str, spec: object, scope: LaneScope | None = None) -> dict[str, Any]:
+    """One validated model row. Anything missing or unknown refuses the whole table. A `scope` the
+    caller already validated (a work policy lane) replaces the row's own and is not validated again."""
     if not _is_dict(spec):
         raise TypeError(f"model {name}: not an object")
+    scope = _scope(spec) if scope is None else scope
+    spec = {**spec, **(scope or {})}
     transport, meter = spec.get("transport"), spec.get("meter")
     needs = NEEDS[transport] if _is_transport(transport) else ()
     daily = spec.get("daily_usd")
@@ -88,7 +91,7 @@ def check(name: str, spec: object) -> dict[str, Any]:
     problems = [
         not isinstance(family, str) or not family,
         not _is_transport(transport), meter not in METERS,
-        not _scoped(spec),
+        scope is None,
         spec.get("prompt", "stdin") not in ("stdin", "arg"),
         spec.get("output", "events") not in ("events", "result"),
         any(spec.get(key) in (None, "", []) for key in needs),
@@ -115,11 +118,12 @@ def uncapped_until(spec: dict[str, Any]) -> datetime | None:
     return None if value is None else datetime.fromisoformat(value)
 
 
-def table(config: object) -> dict[str, dict[str, Any]]:
-    """The validated model table; an empty or malformed table means no model may run."""
+def table(config: object, scopes: Mapping[str, LaneScope] | None = None) -> dict[str, dict[str, Any]]:
+    """The validated model table; an empty or malformed table means no model may run. `scopes` are
+    lane scopes already validated (a work policy's), which replace those rows' own."""
     if not _is_dict(config) or not config:
         raise ValueError("no model table configured")
-    return {str(name): check(str(name), spec) for name, spec in config.items()}
+    return {str(name): check(str(name), spec, (scopes or {}).get(str(name))) for name, spec in config.items()}
 
 
 def probe(runner: Runner, name: str, send: bool) -> dict[str, Any]:

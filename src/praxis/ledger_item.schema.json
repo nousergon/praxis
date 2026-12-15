@@ -15,6 +15,9 @@
           "type": "string"
         },
         "head": {
+          "not": {
+            "pattern": "\\n$"
+          },
           "pattern": "^[0-9a-f]{40}$",
           "title": "Head",
           "type": "string"
@@ -87,9 +90,18 @@
     },
     "files": {
       "items": {
-        "not": {
-          "pattern": "^/|(^|/)\\.\\.(/|$)"
-        },
+        "allOf": [
+          {
+            "not": {
+              "pattern": "^/|(^|/)\\.\\.(/|$)"
+            }
+          },
+          {
+            "not": {
+              "pattern": "\\n$"
+            }
+          }
+        ],
         "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
         "type": "string"
       },
@@ -104,6 +116,9 @@
     "marks": {
       "default": [],
       "items": {
+        "not": {
+          "pattern": "\\n$"
+        },
         "pattern": "^[a-z][a-z0-9_-]{0,31}$",
         "type": "string"
       },
@@ -117,12 +132,18 @@
       "type": "integer"
     },
     "repo": {
+      "not": {
+        "pattern": "\\n$"
+      },
       "pattern": "^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?$",
       "title": "Repo",
       "type": "string"
     },
     "target_repo": {
       "default": "",
+      "not": {
+        "pattern": "\\n$"
+      },
       "pattern": "^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?$",
       "title": "Target Repo",
       "type": "string"
