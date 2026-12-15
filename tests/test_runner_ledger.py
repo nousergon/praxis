@@ -328,6 +328,101 @@ def test_a_fixable_failure_gets_one_more_draft_by_another_model_then_stops_for_a
     assert (row["stage"], row["reason"]) == ("needs_fix", "to_agent: fix (review_findings): " + review)
 
 
+def test_an_item_only_its_last_drafter_may_draft_is_retried_there_once_not_stranded(
+    ledger: Ledger,
+) -> None:
+    """A counted failure waits for another model only while one can claim: when its last drafter is
+    the only lane that may draft it, the runner retries it there, and the second counted failure
+    still stops it for an agent (2026-12-15: three high items sat ready for 3 days)."""
+    run = policy_runner(ledger)  # codex alone drafts
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    first = REASON_EXAMPLES["checks_red"]
+    ledger.advance(_must_claim(ledger, lane="codex"), "needs_fix", reason=first)
+    assert ledger.requeue(keys, reason="requeued after one failure", before=later()) == 1
+    assert ledger.claim(60, lane="codex") is None
+    picked = run.pick()
+    assert not isinstance(picked, str)
+    claim = picked[0]
+    assert (claim.issue, claim.failures) == (1, (first,))
+    ledger.advance(claim, "needs_fix", reason=first)
+    assert ledger.requeue(keys, reason="again", before=later()) == 0
+    assert ledger.get("example/project", 1)["reason"].startswith("to_agent: fix (checks_red): ")
+
+
+def two_drafter_runner(ledger: Ledger, *, gated: bool, decline: tuple[str, ...] = (),
+                       configured: list[str] | None = None) -> Runner:
+    """A codex worker while claude-api, also configured to draft low and mid, is gated (its credit
+    refused; codex then lands low items on checks alone) or busy (it runs in its own lane worker)."""
+    from test_runner import MODELS, Adapters
+
+    from praxis.run import Runner
+
+    class Gated(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            result = super().invoke(step, payload)
+            return {**result, "credit": {"claude-api": {"allowed": False}}} if step == "budget" else result
+
+    models = {**MODELS, "claude-api": {**MODELS["claude-api"], "decline": list(decline)}}
+    return Runner(ledger, Gated() if gated else Adapters(), lease_seconds=60, models=models,
+                  drafters=["codex", "claude-api"] if gated else ["codex"], reviewers=["claude-api"],
+                  configured=configured or ["codex", "claude-api"],
+                  review_waiver={"active": True, "complexities": ["low"]} if gated else None)
+
+
+def _fail_once_on_codex(ledger: Ledger, item: Issue) -> None:
+    ledger.admit(item)
+    ledger.advance(_must_claim(ledger, lane="codex"), "needs_fix", reason=REASON_EXAMPLES["checks_red"])
+    assert ledger.requeue([("example/project", 1)], reason="requeued", before=later()) == 1
+
+
+@pytest.mark.parametrize("gated", [True, False], ids=["other_drafter_gated", "other_drafter_busy"])
+def test_a_drafter_does_not_retry_its_own_failure_while_another_configured_drafter_may_draft_it(
+    ledger: Ledger, gated: bool,
+) -> None:
+    """The same-drafter retry is for an item no other configured drafter may ever draft; one that is
+    only gated or busy now still may, so the item waits for it (praxis#90 review)."""
+    _fail_once_on_codex(ledger, issue())  # low: claude-api is configured to draft it
+    assert two_drafter_runner(ledger, gated=gated).pick() == "idle"
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+
+
+def test_an_alternate_omitted_only_by_an_unexpired_draft_until_still_blocks_the_same_lane_retry(
+    ledger: Ledger,
+) -> None:
+    """A dated override narrows tonight's order, not who may draft: claude-api, in the standing list
+    but omitted until tomorrow, drafts the item when the override expires, so codex does not spend
+    the item's last attempt on its own failure meanwhile (praxis#90 second review)."""
+    from test_runner import MODELS
+
+    from praxis.run import draft_order, eligible_drafters
+
+    now = datetime.now(UTC)
+    config = {"draft": ["codex", "claude-api"],
+              "draft_until": {"order": ["codex"], "until": (now + timedelta(days=1)).isoformat()}}
+    assert draft_order(config, now, MODELS) == ["codex"]
+    assert eligible_drafters(config, now, MODELS) == ["codex", "claude-api"]
+    _fail_once_on_codex(ledger, issue())  # low: claude-api's row drafts it
+    run = two_drafter_runner(ledger, gated=False, configured=eligible_drafters(config, now, MODELS))
+    assert run.pick() == "idle"
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+    expired = {**config, "draft_until": {"order": ["codex"], "until": (now - timedelta(days=1)).isoformat()}}
+    assert draft_order(expired, now, MODELS) == eligible_drafters(expired, now, MODELS)
+
+
+@pytest.mark.parametrize(("complexity", "marks", "decline"), [
+    ("high", (), ()),  # claude-api's row never drafts high
+    ("low", ("secrets",), ("secrets",)),  # claude-api's row declines the item's mark
+], ids=["complexity", "declined_mark"])
+def test_a_drafter_retries_its_own_failure_when_no_other_configured_drafter_may_draft_it(
+    ledger: Ledger, complexity: str, marks: tuple[str, ...], decline: tuple[str, ...],
+) -> None:
+    _fail_once_on_codex(ledger, replace(issue(marks=marks), complexity=complexity))
+    picked = two_drafter_runner(ledger, gated=False, decline=decline).pick()
+    assert not isinstance(picked, str)
+    assert (picked[0].issue, picked[0].failures) == (1, (REASON_EXAMPLES["checks_red"],))
+
+
 @pytest.mark.parametrize(("reason_code", "then"), [
     ("token_limit", "to_agent: split"), ("issue_unclear", "to_agent: rewrite"),
     ("found_done_refused", "to_agent: close"), ("spec_blocked", "to_agent: rewrite"),

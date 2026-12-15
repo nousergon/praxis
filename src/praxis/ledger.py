@@ -13,7 +13,7 @@ from uuid import uuid4
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
-from praxis.models import VISIBILITIES, marks, words
+from praxis.models import COMPLEXITIES, VISIBILITIES, marks, words
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
@@ -552,10 +552,18 @@ class Ledger:
     def claim(self, lease_seconds: int, *,
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
               visibilities: tuple[str, ...] = ("public", "private"), item: str | None = None,
-              declined: tuple[str, ...] = (), jobs: tuple[str, ...] = ()) -> Claim | None:
+              declined: tuple[str, ...] = (), jobs: tuple[str, ...] = (),
+              alternates: tuple[dict[str, Any], ...] | None = None) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
         item whose specification lists its marks and names none of them: an item admitted before
         marking says nothing about itself, so it waits for intake to refresh it (fail closed).
+
+        A ready item whose last counted failure this lane drafted (`LAST_DRAFTER`) is left for
+        another model. With `alternates`, the static rows (`draft`, `visibility`, `decline`) of
+        every other drafter the configuration names, this lane also takes such an item when none of
+        them may ever draft it (its complexity, visibility and marks), so an item only this lane may
+        draft is retried here, once (`ATTEMPTS`), instead of waiting for a model that does not
+        exist. An alternate that is only gated or busy now still may draft it, so the item waits.
 
         A lane given `jobs` (an agent lane) first takes an item stopped for an agent (a needs_fix whose
         reason leads with `TO_AGENT`) at one of those complexities, under the same visibility, mark and
@@ -571,6 +579,13 @@ class Ledger:
             raise ValueError("invalid declined marks")
         if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", lane):
             raise ValueError("invalid lane name")
+        if alternates is not None and not all(
+                set(a) == {"draft", "visibility", "decline"} and words(a["draft"], COMPLEXITIES)
+                and words(a["visibility"], VISIBILITIES) and marks(a["decline"])
+                for a in alternates):
+            raise ValueError("invalid alternate drafters")
+        others = None if alternates is None else json.dumps([{k: list(v) for k, v in a.items()}
+                                                             for a in alternates])
         token = str(uuid4())
         rows = self._execute("""
             WITH claimed AS (UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
@@ -579,7 +594,15 @@ class Ledger:
                 'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """))
             WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger c
               WHERE engine=%s AND holder='' AND lease_until IS NULL
-                AND (stage='ready' AND """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
+                AND (stage='ready' AND (""" + LAST_DRAFTER + """ IS DISTINCT FROM %s
+                       OR %s::jsonb IS NOT NULL AND NOT EXISTS (
+                         SELECT 1 FROM jsonb_array_elements(%s::jsonb) o
+                         WHERE o->'draft' ? (specification->>'complexity')
+                           AND o->'visibility' ? """ + VISIBILITY + """
+                           AND (jsonb_array_length(o->'decline')=0
+                                OR jsonb_typeof(specification->'marks')='array'
+                                   AND NOT (specification->'marks')
+                                     ?| ARRAY(SELECT jsonb_array_elements_text(o->'decline')))))
                        AND specification->>'complexity'=ANY(%s)
                      OR stage='needs_fix' AND reason LIKE %s AND specification->>'complexity'=ANY(%s))
                 AND (SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine
@@ -599,8 +622,8 @@ class Ledger:
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
-            (ENGINE, token, lease_seconds, ENGINE, NO_RETRY_SPENT, lane, list(complexities), TO_AGENT + "%",
-             list(jobs), BACKOFF_CODE, ROUTE_HELD, list(visibilities), item, item,
+            (ENGINE, token, lease_seconds, ENGINE, NO_RETRY_SPENT, lane, others, others, list(complexities),
+             TO_AGENT + "%", list(jobs), BACKOFF_CODE, ROUTE_HELD, list(visibilities), item, item,
              list(declined), list(declined), NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
