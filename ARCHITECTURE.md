@@ -39,3 +39,19 @@ share one repository checkout, so parent-repository Git commands take `process.l
 - `tests/test_simplicity.py`: this map, no behaviour keyed on a specific repository,
   issue number or model id, and a test naming every reason code.
 - A weekly dead-code report (`.github/workflows/dead-code.yml`), report-only.
+
+
+### Adopting an existing pull request
+
+An operator can admit an item keyed by repository and pull request number with
+`adopt: {pull, branch, head, author_family}`. The family must match a configured model family.
+The draft step pins the remote head in a detached worktree. The runner requires review from a
+different family and ignores drafting waivers for adoption.
+
+The operator owns the existing-PR landing route and supplies a reconciliation callback to the
+runner. It can use `github.refresh_adopted` to protect exact-head approval and update the branch
+from its base after disabling any stale automatic merge, through GitHub's update-branch operation
+pinned to the approved head (`expected_head_sha`), so a head pushed in between is refused, not
+updated. A head that changed returns `adopt_refreshed` with that head, and the ledger invalidates
+the old receipt before the item can be reviewed again. A merged verdict must carry the verified head. The daily record counts
+distinct adopted items claimed that day.

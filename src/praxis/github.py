@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -77,11 +78,15 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
     return result
 
 
-def pull_state(transport: Transport, *, repo: str, number: int) -> PullState:
+def pull_state(transport: Transport, *, repo: str, number: int,
+               expected_head: str | None = None) -> PullState:
     """A pull request's state: merged, closed unmerged, ejected from the merge queue, still open, or
     unknown. Ejection is the last merge-queue timeline event being a removal, not an addition."""
     pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
     if not _is_dict(pull):
+        return "unknown"
+    source = pull.get("head")
+    if expected_head is not None and (not _is_dict(source) or source.get("sha") != expected_head):
         return "unknown"
     merged_at = pull.get("merged_at")
     if pull.get("merged") is True or (isinstance(merged_at, str) and merged_at):
@@ -102,3 +107,56 @@ def pull_state(transport: Transport, *, repo: str, number: int) -> PullState:
 
     removed, added = latest("removed_from_merge_queue"), latest("added_to_merge_queue")
     return "ejected" if removed and removed >= added else "open"
+
+
+def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
+                    adoption: dict[str, Any], approved: Callable[[], bool],
+                    before_update: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """Invalidate stale evidence or ask GitHub to update the owned PR branch from its base.
+
+    The update is GitHub's pull request update-branch operation pinned to the head this read saw
+    (`expected_head_sha`), so a head pushed after the read is never updated past its approval
+    check: GitHub refuses it with 422. A 422 is then classified from a fresh read of the pull
+    request: a changed head is `adopt_refreshed` (re-review that head), an unchanged one could not
+    take the base (`adopt_conflicted`). GitHub accepts the update asynchronously (202), so the
+    merged head is not known here; the item keeps waiting and the next read sees it as a changed
+    head and refreshes."""
+    source, target = pull.get("head"), pull.get("base")
+    if not _is_dict(source) or not _is_dict(target):
+        return {}
+    source_repo = source.get("repo")
+    head, branch, base = source.get("sha"), source.get("ref"), target.get("ref")
+    if (pull.get("state") != "open" or pull.get("draft") is not False
+            or pull.get("number") != adoption["pull"] or branch != adoption["branch"]
+            or not _is_dict(source_repo) or source_repo.get("full_name") != repo
+            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+            or not isinstance(base, str) or not base or base == branch):
+        return {}
+    if head != adoption["head"]:
+        if before_update is not None:
+            before_update(head)
+        return {"state": "adopt_refreshed", "head": head}
+    conflicted = pull.get("mergeable") is False or pull.get("mergeable_state") == "dirty"
+    if not conflicted and pull.get("mergeable_state") != "behind":
+        return {}
+    if approved():
+        return {"state": "adopt_conflicted"} if conflicted else {}
+    if before_update is not None:
+        before_update(head)
+    try:
+        transport("PUT", f"/repos/{repo}/pulls/{adoption['pull']}/update-branch",
+                  {"expected_head_sha": head})
+    except GitHubError as exc:
+        if str(exc) != "HTTP 422":
+            raise
+        current = transport("GET", f"/repos/{repo}/pulls/{adoption['pull']}", None)
+        moved = current.get("head") if _is_dict(current) else None
+        new_head = moved.get("sha") if _is_dict(moved) else None
+        if not isinstance(new_head, str) or not re.fullmatch(r"[0-9a-f]{40}", new_head):
+            raise GitHubError("HTTP 422") from None
+        if new_head == head:
+            return {"state": "adopt_conflicted"}
+        if before_update is not None:
+            before_update(new_head)
+        return {"state": "adopt_refreshed", "head": new_head}
+    return {"state": "open"}

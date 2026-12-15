@@ -1752,3 +1752,141 @@ def test_found_done_gate_green_requires_a_green_check_before_close(
     with pytest.raises(Exception, match="found_done_gate_green requires a green check at the exact base"):
         adapter.invoke("close", p)
     assert not (Path(adapter.config["worktrees"]) / "closed.json").exists()
+
+
+def test_adopt_draft_pins_existing_head_without_calling_a_model(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, repo, remote = repository
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "example.txt").write_text("from existing pull request\n")
+    git(repo, "commit", "-am", "existing commit")
+    head = git(repo, "rev-parse", "HEAD")
+    branch = "manual/existing"
+    git(repo, "push", "origin", f"HEAD:refs/heads/{branch}")
+    request = payload()
+    request["specification"]["adopt"] = {"pull": 1, "head": head, "branch": branch,
+                                          "author_family": "another-family"}
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("adopted draft called a model")
+
+    monkeypatch.setattr(adapter, "ask", unexpected)
+    result = adapter.draft(request)
+    assert result == {"drafted": True, "pushed": False, "head": head, "branch": branch,
+                      "family": "another-family", "base": base, "target": "stage"}
+    _, tree = adapter.pinned({**request, "head": result["head"]})
+    assert (tree / "example.txt").read_text() == "from existing pull request\n"
+    assert git(remote, "rev-parse", f"refs/heads/{branch}") == head
+    adapter.release(request)
+    request["specification"]["adopt"]["head"] = base
+    assert adapter.draft(request)["reason"] == "adopted pull request head changed"
+    request["specification"]["adopt"]["branch"] = "stage"
+    with pytest.raises(Refusal, match="invalid adopted head or branch"):
+        adapter.draft(request)
+    request["specification"]["adopt"].update(branch=branch, head=head)
+    adapter.draft(request)
+    message = "adoption requires an operator landing adapter for existing pull requests"
+    with pytest.raises(Refusal, match=message):
+        adapter.land({**request, "head": head})
+
+
+def adopted_pull(state: str, head: str) -> dict[str, Any]:
+    return {"number": 7, "state": "open", "draft": False, "mergeable_state": state,
+            "head": {"sha": head, "ref": "manual/branch", "repo": {"full_name": "example/project"}},
+            "base": {"ref": "main", "sha": "b" * 40}}
+
+
+@pytest.mark.parametrize(("state", "approved", "conflict", "attempted"), [
+    ("behind", False, False, True),
+    ("dirty", False, True, True),
+    ("behind", True, False, False),
+    ("dirty", True, True, False),
+    ("clean", False, False, False),
+])
+def test_adopt_refresh_uses_update_branch_pinned_to_the_read_head_and_preserves_current_approval(
+    state: str, approved: bool, conflict: bool, attempted: bool,
+) -> None:
+    from praxis.github import GitHubError, refresh_adopted
+
+    old = "a" * 40
+    pr = adopted_pull(state, old)
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def send(method: str, path: str, body: dict[str, Any] | None) -> object:
+        calls.append((method, path, body))
+        if method == "GET":
+            return pr  # the head did not move: GitHub could not take the base into it
+        if conflict:
+            raise GitHubError("HTTP 422")
+        return {"message": "Updating pull request branch."}  # 202: GitHub merges asynchronously
+
+    result = refresh_adopted(send, repo="example/project", pull=pr, approved=lambda: approved,
+                             adoption={"pull": 7, "branch": "manual/branch", "head": old})
+    update = ("PUT", "/repos/example/project/pulls/7/update-branch", {"expected_head_sha": old})
+    reread = ("GET", "/repos/example/project/pulls/7", None)
+    assert calls == (([update, reread] if conflict else [update]) if attempted else [])
+    expected = {"state": "adopt_conflicted"} if conflict else ({"state": "open"} if attempted else {})
+    assert result == expected
+
+
+def test_adopt_refresh_never_updates_a_head_pushed_after_the_approval_check() -> None:
+    """praxis#92 review: the author pushes a new head between the read and the write. The update is
+    pinned to the read head, GitHub refuses it (422), and the refresh reports the new head for
+    re-review instead of updating a revision that never passed the approval check."""
+    from praxis.github import GitHubError, refresh_adopted
+
+    old, pushed = "a" * 40, "d" * 40
+    live = {"sha": old}
+    disabled: list[str] = []
+
+    def send(method: str, path: str, body: dict[str, Any] | None) -> object:
+        if method == "PUT":
+            assert body == {"expected_head_sha": old}
+            if live["sha"] != old:
+                raise GitHubError("HTTP 422")
+            raise AssertionError("updated a head that moved")
+        return adopted_pull("behind", live["sha"])
+
+    def approved() -> bool:
+        live["sha"] = pushed  # the push lands after the approval check, before the write
+        return False
+
+    result = refresh_adopted(send, repo="example/project", pull=adopted_pull("behind", old),
+                             approved=approved, before_update=disabled.append,
+                             adoption={"pull": 7, "branch": "manual/branch", "head": old})
+    assert result == {"state": "adopt_refreshed", "head": pushed}
+    assert disabled == [old, pushed]
+
+
+@pytest.mark.parametrize("answer", [{"head": {}}, None])
+def test_adopt_refresh_raises_a_422_it_cannot_classify(answer: dict[str, Any] | None) -> None:
+    from praxis.github import GitHubError, refresh_adopted
+
+    def send(method: str, _path: str, _body: dict[str, Any] | None) -> object:
+        if method == "PUT":
+            raise GitHubError("HTTP 422")
+        return answer
+
+    with pytest.raises(GitHubError, match="HTTP 422"):
+        refresh_adopted(send, repo="example/project", pull=adopted_pull("behind", "a" * 40),
+                        approved=lambda: False,
+                        adoption={"pull": 7, "branch": "manual/branch", "head": "a" * 40})
+
+
+@pytest.mark.parametrize("merged", [True, False])
+@pytest.mark.parametrize("source", [{"sha": "b" * 40}, {}, None])
+def test_merge_unknown_when_pull_head_differs_from_expected_head(
+    merged: bool, source: dict[str, Any] | None,
+) -> None:
+    from praxis.github import pull_state
+
+    pull = {"merged": merged, "state": "closed" if merged else "open", "head": source}
+
+    def send(_method: str, path: str, _body: dict[str, Any] | None) -> object:
+        return pull if path.endswith("/pulls/7") else []
+
+    assert pull_state(send, repo="example/project", number=7, expected_head="a" * 40) == "unknown"
+    pull["head"] = {"sha": "a" * 40}
+    assert pull_state(send, repo="example/project", number=7, expected_head="a" * 40) == (
+        "merged" if merged else "open")
