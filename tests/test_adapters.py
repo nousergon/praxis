@@ -1387,6 +1387,14 @@ def test_an_agent_job_is_briefed_with_its_stop_and_proposes_a_split_without_push
     assert "Implement only this issue" not in prompt
 
 
+def test_agent_job_outside_the_drafters_complexities_is_not_refused(repository: Repository) -> None:
+    """The draft complexity guard bounds drafts the runner pushes; an agent job pushes none."""
+    adapter, _, _ = repository
+    adapter.models["codex"]["draft"] = ["high"]
+    _, result = agent_job(adapter, json.dumps(SPLIT))
+    assert result["proposal"]["action"] == "split" and result["pushed"] is False
+
+
 @pytest.mark.parametrize(("answer", "wrong"), [
     ("I could not decide.", "the answer holds no single issues object"),
     (json.dumps({**SPLIT, "issues": SPLIT["issues"][:1]}), "a split of 1 issue(s)"),

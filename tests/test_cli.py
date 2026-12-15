@@ -33,12 +33,13 @@ def test_schema_install_never_starts_a_cycle(
     assert not marker.exists()
 
 
-def test_a_claimless_pass_does_not_publish_the_daily_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def test_a_claimless_pass_publishes_the_daily_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A worker pass that claims nothing must not rewrite its daily record: the
-    record is read off the queue database, and an always-on idle slot writing it
-    every poll is what keeps a scale-to-zero database awake."""
+    """praxis PR 93 review: with only stranded agent jobs queued every pass idles, and a pass
+    that claimed nothing published no metrics, so the stranded count went unreported exactly
+    when it mattered. Every pass publishes; an idle pass already writes its selection to the
+    same daily row, so publishing wakes no database."""
     from praxis import run as run_mod
 
     published: list[object] = []
@@ -51,15 +52,18 @@ def test_a_claimless_pass_does_not_publish_the_daily_record(
         def once(self) -> str:
             return "idle"
 
+        def agent_lanes(self) -> tuple[dict[str, list[str]], ...]:
+            return ()
+
     def bare_runner(config: dict[str, object], args: argparse.Namespace) -> Claimless:
         """`runner`'s signature; this pass never reaches the adapters it would build."""
         return Claimless()
 
-    def record_day(self: Ledger, day: date, *, old_engine_lines: int,
-                   package_lines: int) -> dict[str, object]:
+    def record_day(self: Ledger, day: date, *, old_engine_lines: int, package_lines: int,
+                   agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, object]:
         """`publish_daily`'s signature, recording the day it would have written."""
         published.append(day)
-        return {}
+        return {"unclaimable_agent_jobs": 1}
 
     monkeypatch.setattr(run_mod, "runner", bare_runner)
     monkeypatch.setattr(Ledger, "publish_daily", record_day)
@@ -71,7 +75,8 @@ def test_a_claimless_pass_does_not_publish_the_daily_record(
     monkeypatch.setenv("PRAXIS_TEST_DSN", "postgres://unused-lazy")
     monkeypatch.setattr(sys, "argv", ["praxis-run", "--config", str(config), "--lane", "codex"])
     assert main() == 0
-    assert published == []
+    assert len(published) == 1
+    assert json.loads(capsys.readouterr().out)["metrics"] == {"unclaimable_agent_jobs": 1}
 
 
 def test_native_config_can_preview_without_runtime_fields(

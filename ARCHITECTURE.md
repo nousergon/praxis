@@ -46,7 +46,8 @@ share one repository checkout, so parent-repository Git commands take `process.l
 An operator can admit an item keyed by repository and pull request number with
 `adopt: {pull, branch, head, author_family}`. The family must match a configured model family.
 The draft step pins the remote head in a detached worktree. The runner requires review from a
-different family and ignores drafting waivers for adoption.
+different family and ignores drafting waivers for adoption. An adopted item is never an agent job:
+a failure that would stop it for an agent parks it for a person (`adopt_stopped`).
 
 The operator owns the existing-PR landing route and supplies a reconciliation callback to the
 runner. It can use `github.refresh_adopted` to protect exact-head approval and update the branch

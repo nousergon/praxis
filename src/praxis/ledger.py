@@ -17,7 +17,7 @@ from praxis.models import COMPLEXITIES, VISIBILITIES, marks, words
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
-    "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
+    "adopt_stopped", "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
     "issue_unclear", "found_done_refused", "claimed_done_gate_red", "spec_blocked",
     "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_findings",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
@@ -80,6 +80,12 @@ TO_AGENT = "to_agent"
 #: Leads the needs_fix reason of a claimed `TO_AGENT` item (an agent job, `Claim.job`) that ended
 #: without its action done: a person looks next, so an agent job never loops between lanes.
 AGENT_JOB_FAILED = "agent job failed: "
+#: Leads the needs_fix reason of an adopted pull request (`Issue.adopt`) whose action would stop it
+#: for an agent. An agent job briefs a drafter to split, rewrite or close a tracker issue in a fresh
+#: worktree at the base (`adapters.AGENT_JOB`), while an adopted item's draft step only pins the
+#: operator's existing head and the operator owns its landing route: no agent action reaches that
+#: pull request, so a person decides, with the stop it would have had after this prefix.
+ADOPT_STOPPED = "adopt_stopped: "
 PROPOSAL_REFUSED = "proposal refused by review"
 #: The prefix of a review refusal of a proposal that met the contract. A proposal only reaches a
 #: reviewer after `proposal_issue` accepted it, so every such refusal is a reviewer's second opinion:
@@ -89,6 +95,7 @@ PROPOSAL_REFUSED_VALID = PROPOSAL_REFUSED + " of a contract-valid proposal: "
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
+    "adopt_stopped": ("^" + ADOPT_STOPPED, PARK),
     "adopt_refreshed": (r"^adopt_refreshed$", UNCOUNTED),
     "adopt_conflicted": (r"^adopt_conflicted: ", PARK),
     "agent_job_failed": ("^" + AGENT_JOB_FAILED, PARK),
@@ -206,10 +213,12 @@ def requeue_bucket(then: ActionKind) -> RequeueBucket:
             assert_never(then)
 
 
-def stopped(then: ActionKind, reason_code: ReasonCode, reason: str) -> str:
+def stopped(then: ActionKind, reason_code: ReasonCode, reason: str, *, adopted: bool = False) -> str:
     """Pure. The reason an item stops for an agent with: its action and code, then the evidence.
-    A reason that already leads with its own code is not repeated."""
-    return f"{then} ({reason_code}): {reason.removeprefix(f'{reason_code}: ')}"
+    A reason that already leads with its own code is not repeated. An adopted pull request is never
+    agent work (`ADOPT_STOPPED`), so its stop leads with that code and parks for a person."""
+    stop = f"{then} ({reason_code}): {reason.removeprefix(f'{reason_code}: ')}"
+    return ADOPT_STOPPED + stop if adopted else stop
 
 
 ACTIVE: tuple[ActiveStage, ...] = ("claimed", "drafted", "reviewed")
@@ -250,6 +259,33 @@ VISIBILITY = ("(CASE WHEN publication->>'digest'=md5(specification::text) THEN p
               "ELSE specification->>'visibility' END)")
 VISIBILITY_REASON = ("(CASE WHEN publication->>'digest'=md5(specification::text) THEN publication->>'reason' "
                      "ELSE 'intake: the specification visibility' END)")
+def agent_job(complexities: str, visibilities: str, declined: str) -> str:
+    """SQL: this row is an agent job a lane whose job filters are the text[] expressions
+    `complexities`, `visibilities` and `declined` may claim: a needs_fix stopped `TO_AGENT`, not an
+    adopted pull request (`ADOPT_STOPPED`: no agent action reaches one, so no lane ever claims it),
+    that `lane_takes` admits. The one claimability predicate: `claim` takes agent jobs by it and
+    `unclaimable_agent_jobs` counts the rows it admits under no lane, so a row claim can never take
+    is always counted."""
+    return ("(stage='needs_fix' AND starts_with(reason,'" + TO_AGENT + "') AND NOT specification ? 'adopt'"
+            " AND " + lane_takes(complexities, visibilities, declined) + ")")
+
+
+def lane_takes(complexities: str, visibilities: str, declined: str) -> str:
+    """SQL: a lane whose filters are the text[] expressions `complexities`, `visibilities` and
+    `declined` may take this row: its complexity and visibility are listed and its marks name none
+    of the declined ones (a lane that declines marks takes only an item that lists its marks). The
+    one routing filter `claim` applies (its own filters, each alternate drafter's, and through
+    `agent_job` its agent-job filters, which `unclaimable_agent_jobs` counts against)."""
+    return ("specification->>'complexity'=ANY(" + complexities + ") AND " + VISIBILITY + "=ANY("
+            + visibilities + ") AND (cardinality(" + declined + ")=0 OR jsonb_typeof(specification->'marks')"
+            "='array' AND NOT (specification->'marks') ?| " + declined + ")")
+
+
+def lane_field(name: str) -> str:
+    """SQL: field `name` of a lane row `o` (a JSON object of string lists) as text[]."""
+    return "ARRAY(SELECT jsonb_array_elements_text(o->'" + name + "'))"
+
+
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS praxis;
 CREATE TABLE IF NOT EXISTS praxis.issue_ledger (
@@ -596,7 +632,7 @@ class Ledger:
     def claim(self, lease_seconds: int, *,
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
               visibilities: tuple[str, ...] = ("public", "private"), item: str | None = None,
-              declined: tuple[str, ...] = (), agent: bool = False,
+              declined: tuple[str, ...] = (), jobs: tuple[str, ...] = (),
               adopt_reviewers: dict[str, list[str]] | None = None,
               author_families: tuple[str, ...] = (),
               alternates: tuple[dict[str, Any], ...] | None = None) -> Claim | None:
@@ -611,11 +647,17 @@ class Ledger:
         draft is retried here, once (`ATTEMPTS`), instead of waiting for a model that does not
         exist. An alternate that is only gated or busy now still may draft it, so the item waits.
 
-        An `agent` lane first takes an item stopped for an agent (a needs_fix whose reason leads with
-        `TO_AGENT`), under the same filters, as an agent job whose brief is that reason (`Claim.job`)."""
+        A lane given `jobs` (an agent lane) first takes an item stopped for an agent (a needs_fix whose
+        reason leads with `TO_AGENT`) at one of those complexities, under the same visibility, mark and
+        hold filters, as an agent job whose brief is that reason (`Claim.job`). `complexities` bounds
+        only the ready items it drafts: an agent job pushes no draft, so it is not one.
+
+        `Claim.job` is the branch the pick matched, never a reading of the reason text: the only
+        needs_fix rows the pick admits are `agent_job` rows, so a ready row is never a job, whatever
+        reason a requeue left on it."""
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
             raise ValueError("invalid lease duration")
-        if not complexities or not set(complexities) <= {"low", "mid", "high"}:
+        if not (complexities or jobs) or not {*complexities, *jobs} <= {"low", "mid", "high"}:
             raise ValueError("invalid complexity filter")
         if not visibilities or not set(visibilities) <= {"public", "private"}:
             raise ValueError("invalid visibility filter")
@@ -631,23 +673,27 @@ class Ledger:
         others = None if alternates is None else json.dumps([{k: list(v) for k, v in a.items()}
                                                              for a in alternates])
         token = str(uuid4())
+        adopting = adopt_reviewers is not None
+
+        def own(listed: tuple[str, ...]) -> tuple[list[str], ...]:
+            """This lane's `lane_takes` parameters with `listed` complexities."""
+            return list(listed), list(visibilities), list(declined), list(declined)
+
         rows = self._execute("""
             WITH claimed AS (UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
               lease_until=now()+%s*interval '1 second',updated_at=now(),done_at=NULL,
               history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now(),
                 'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """))
-            WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger c
+            FROM (SELECT repo AS pick_repo,issue AS pick_issue,
+                CASE WHEN stage='needs_fix' THEN reason ELSE '' END AS pick_job FROM praxis.issue_ledger c
               WHERE engine=%s AND holder='' AND lease_until IS NULL
                 AND (stage='ready' AND (%s OR """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
                        OR %s::jsonb IS NOT NULL AND NOT EXISTS (
                          SELECT 1 FROM jsonb_array_elements(%s::jsonb) o
-                         WHERE o->'draft' ? (specification->>'complexity')
-                           AND o->'visibility' ? """ + VISIBILITY + """
-                           AND (jsonb_array_length(o->'decline')=0
-                                OR jsonb_typeof(specification->'marks')='array'
-                                   AND NOT (specification->'marks')
-                                     ?| ARRAY(SELECT jsonb_array_elements_text(o->'decline')))))
-                     OR %s AND stage='needs_fix' AND reason LIKE %s)
+                         WHERE """ + lane_takes(lane_field("draft"), lane_field("visibility"),
+                                                lane_field("decline")) + """))
+                       AND """ + lane_takes("%s::text[]", "%s::text[]", "%s::text[]") + """
+                     OR """ + agent_job("%s::text[]", "%s::text[]", "%s::text[]") + """)
                 AND CASE WHEN %s THEN specification->'adopt'->>'author_family'=ANY(%s)
                   AND specification->'adopt'->>'author_family' <> ANY(
                   ARRAY(SELECT jsonb_array_elements_text(coalesce(
@@ -657,24 +703,21 @@ class Ledger:
                      AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()
                      AND coalesce(h.specification->>'target_repo',h.repo)
                        =coalesce(c.specification->>'target_repo',c.repo))<%s
-                AND specification->>'complexity'=ANY(%s) AND """ + VISIBILITY + """=ANY(%s)
                 AND (%s::text IS NULL OR repo||'#'||issue=%s)
-                AND (cardinality(%s::text[])=0 OR jsonb_typeof(specification->'marks')='array'
-                     AND NOT (specification->'marks') ?| %s::text[])
-              ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
+              ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1) p
+            WHERE (repo,issue)=(pick_repo,pick_issue)
             RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
-              """ + FAILURES + """ AS failures,CASE WHEN reason LIKE %s THEN reason ELSE '' END AS job),
+              """ + FAILURES + """ AS failures,pick_job AS job),
             recorded AS (
               INSERT INTO praxis.runs
                 (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
-            (ENGINE, token, lease_seconds, ENGINE, adopt_reviewers is not None, NO_RETRY_SPENT, lane,
-             others, others, agent, TO_AGENT + "%", adopt_reviewers is not None, list(author_families),
-             Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, list(complexities), list(visibilities),
-             item, item,
-             list(declined), list(declined), NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
+            (ENGINE, token, lease_seconds, ENGINE, adopting, NO_RETRY_SPENT, lane, others, others,
+             *own(complexities), *own(jobs), adopting, list(author_families),
+             Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
+             NO_RETRY_SPENT, token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
                      rows[0]["job"]) if rows else None
@@ -948,11 +991,34 @@ class Ledger:
             result[k] for k in ("unresolved", "chain_errors", "expired_leases")))
         return result
 
-    def publish_daily(self, day: date, *, old_engine_lines: int, package_lines: int) -> dict[str, Any]:
-        """Write to the shared nightly table without replacing another producer's columns."""
+    def unclaimable_agent_jobs(self, lanes: tuple[dict[str, list[str]], ...]) -> int:
+        """Agent jobs (needs_fix rows whose reason leads with `TO_AGENT`) that no agent-job filter
+        may ever claim: `lanes` is every (`jobs` complexities, `visibility`, `decline`) filter an
+        agent lane passes `claim` for agent jobs (`Runner.agent_lanes`: the reviewer routing `pick`
+        applies), and a job counts when `agent_job`, the predicate `claim` itself applies, admits it
+        under none (an adopted pull request stopped `TO_AGENT` before `ADOPT_STOPPED` always
+        counts). A hold or backoff is transient, so it is not counted. With
+        no filter every agent job is stranded."""
+        if not all(set(lane) == {"jobs", "visibility", "decline"} and words(lane["jobs"], COMPLEXITIES)
+                   and words(lane["visibility"], VISIBILITIES) and marks(lane["decline"]) for lane in lanes):
+            raise ValueError("invalid agent lanes")
+        return self._execute("""
+            SELECT count(*) AS n FROM praxis.issue_ledger
+            WHERE engine=%s AND stage='needs_fix' AND starts_with(reason,%s) AND NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(%s::jsonb) o
+              WHERE """ + agent_job(lane_field("jobs"), lane_field("visibility"),
+                                    lane_field("decline")) + """)
+            """, (ENGINE, TO_AGENT, json.dumps([dict(lane) for lane in lanes])))[0]["n"]
+
+    def publish_daily(self, day: date, *, old_engine_lines: int, package_lines: int,
+                      agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, Any]:
+        """Write to the shared nightly table without replacing another producer's columns.
+        `agent_lanes` (`Runner.agent_lanes`: every agent-job filter the routing allows) has no
+        default: the stranded agent-job count (`unclaimable_agent_jobs`) is only true against them."""
         if old_engine_lines < 0 or package_lines < 0:
             raise ValueError("line counts must be measured nonnegative integers")
-        report = {**self.daily(day), "old_engine_lines": old_engine_lines, "package_lines": package_lines}
+        report = {**self.daily(day), "old_engine_lines": old_engine_lines, "package_lines": package_lines,
+                  "unclaimable_agent_jobs": self.unclaimable_agent_jobs(agent_lanes)}
         start, _ = self.calendar.bounds(day)
         self._execute("""
             INSERT INTO praxis.sweep_day (day,day_start,status,written_at,runner_metrics)
@@ -1057,11 +1123,13 @@ class Ledger:
         an uncounted failure goes back to the shared ready queue, its next claim led by the code and
         evidence (`Claim.failures`) and drafted by another model (`LAST_DRAFTER`); a `TO_AGENT` row
         stays needs_fix with its action and code leading its reason, the state an agent and the
-        console read; a `PARK` row (an expired lease, an uncertain landing or close, a pull request
-        held for a person's merge) waits for a person. A BACKOFF_CODE failure waits out its
-        `backoff`, recorded on the row, unless `environment` (the operator's digest of its pin and
-        route configuration) changed since it was held. Report the rows requeued and new agent jobs
-        separately so an operator that idles workers can wake the lanes that may claim them.
+        console read, except on an adopted pull request, which no agent action reaches: it stays
+        needs_fix led by `ADOPT_STOPPED` for a person; a `PARK` row (an expired lease, an uncertain
+        landing or close, a pull request held for a person's merge) waits for a person. A
+        BACKOFF_CODE failure waits out its `backoff`, recorded on the row, unless `environment` (the
+        operator's digest of its pin and route configuration) changed since it was held. Report the
+        rows requeued and new agent jobs separately so an operator that idles workers can wake the
+        lanes that may claim them.
 
         Only a failure from before ``before`` (default: the start of the current sweep day) is
         acted on, so every item claimed in a day ends that day landed or needs_fix with its
@@ -1077,8 +1145,11 @@ class Ledger:
                       [(r, json.dumps(hold)) for r, _, _, hold in classified if hold], before)
         acted: list[tuple[dict[str, Any], ActionKind, ReasonCode]] = [
             (r, then, c) for r, then, c, hold in classified if not hold]
-        stop = [(r, stopped(then, c, r["reason"])) for r, then, c in acted if requeue_bucket(then) == "stop"]
-        agent_jobs = self._rewrite("SET reason=s.why,updated_at=now()", stop, before)
+        stop = [(r, stopped(then, c, r["reason"], adopted=r["adopted"]))
+                for r, then, c in acted if requeue_bucket(then) == "stop"]
+        stop_reason = "SET reason=s.why,updated_at=now()"
+        self._rewrite(stop_reason, [s for s in stop if s[0]["adopted"]], before)
+        agent_jobs = self._rewrite(stop_reason, [s for s in stop if not s[0]["adopted"]], before)
         ready = self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
               chain_error=false,done_at=NULL,claim_token='',hold='{}'::jsonb,history=l.history
               || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why))""",
@@ -1113,7 +1184,8 @@ class Ledger:
         the checked proposal path for a legacy review refusal) and its active backoff hold, if any
         (`backoff`) at `now`."""
         scope = "" if keys is None else "AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[]))"
-        rows = self._execute("SELECT repo,issue,reason,history,hold,claim_token," + FAILURES + """ AS failures
+        rows = self._execute("SELECT repo,issue,reason,history,hold,claim_token,"
+                             "specification ? 'adopt' AS adopted," + FAILURES + """ AS failures
             FROM praxis.issue_ledger
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
               """ + scope + """ AND updated_at < %s AND reason NOT LIKE %s""",

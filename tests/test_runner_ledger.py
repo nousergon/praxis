@@ -14,6 +14,7 @@ import psycopg2.extras
 import pytest
 
 from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode, action, code
+from praxis.models import COMPLEXITIES
 
 if TYPE_CHECKING:
     from praxis.run import Runner
@@ -55,7 +56,7 @@ def _must_claim(
     visibilities: tuple[str, ...] = ("public", "private"),
     item: str | None = None,
     declined: tuple[str, ...] = (),
-    agent: bool = False,
+    jobs: tuple[str, ...] = (),
 ) -> Claim:
     claim = ledger.claim(
         lease_seconds,
@@ -64,7 +65,7 @@ def _must_claim(
         visibilities=visibilities,
         item=item,
         declined=declined,
-        agent=agent,
+        jobs=jobs,
     )
     assert claim is not None
     return claim
@@ -148,7 +149,7 @@ def test_no_reviewer_waits_count_each_selection_per_lane_and_sweep_day(ledger: L
     ledger.record_selection(now - timedelta(days=1), {
         "result": "wait: no allowed drafter with an allowed reviewer",
         "drafters": ["codex"], "refusals": {"codex": None}})
-    report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0)
+    report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0, agent_lanes=())
     assert report["no_reviewer_waits"] == {"codex": 2, "other": 1}
     assert ledger.daily(day - timedelta(days=1))["no_reviewer_waits"] == {"codex": 1}
 
@@ -281,6 +282,7 @@ def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(le
 
 #: One example needs_fix reason per reason code (Brian 12-11 16:18Z question; Adviser proposal).
 REASON_EXAMPLES: dict[ReasonCode, str] = {
+    "adopt_stopped": "adopt_stopped: to_agent: fix (review_findings): the total skips refunds",
     "adopt_refreshed": "adopt_refreshed",
     "adopt_conflicted": "adopt_conflicted: GitHub could not merge the base into the head",
     "agent_job_failed": "agent job failed: proposal refused by review: the split leaves out refunds",
@@ -483,16 +485,49 @@ def test_an_agent_lane_takes_an_item_stopped_for_an_agent_before_any_ready_item(
     job = stopped(ledger, 1)
     ledger.admit(issue(2, priority=0))
     assert ledger.claim(60, lane="deepseek", item="example/project#1") is None
-    claim = _must_claim(ledger, lane="codex", agent=True)
+    claim = _must_claim(ledger, lane="codex", jobs=COMPLEXITIES)
     assert (claim.issue, claim.job) == (1, job)
     assert job.startswith("to_agent: split (token_limit): ")
-    ready = _must_claim(ledger, lane="codex", agent=True)
+    ready = _must_claim(ledger, lane="codex", jobs=COMPLEXITIES)
     assert (ready.issue, ready.job) == (2, "")
+
+
+def test_agent_jobs_no_configured_agent_lane_may_claim_are_counted_in_the_run_metrics(
+    ledger: Ledger,
+) -> None:
+    """praxis#93 review: agent lanes take agent jobs at every complexity, so what can strand one is a
+    visibility or mark no agent lane takes. The run metrics count such jobs next to `ready`, so a
+    stranded job shows as a number, not as silence."""
+    stopped(ledger, 1)
+    stopped(ledger, 2, marks=("secrets",))
+    stopped(ledger, 3)
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("""UPDATE praxis.issue_ledger SET specification=specification
+            || '{"complexity": "high"}' WHERE issue=1""")
+        cur.execute("""UPDATE praxis.issue_ledger SET specification=specification
+            || '{"visibility": "private"}' WHERE issue=3""")
+    every: list[str] = list(COMPLEXITIES)
+    public = {"jobs": every, "visibility": ["public"], "decline": ["secrets"]}
+    assert ledger.unclaimable_agent_jobs(()) == 3
+    assert ledger.unclaimable_agent_jobs((public,)) == 2  # the declined mark and the private item
+    private = {"jobs": every, "visibility": ["private"], "decline": []}
+    assert ledger.unclaimable_agent_jobs((public, private)) == 1
+    # A filter that takes only some complexities (a waiver's) strands the others, as claim does.
+    assert ledger.unclaimable_agent_jobs(({**public, "jobs": ["low", "mid"]},)) == 3
+    assert _must_claim(ledger, lane="codex", visibilities=("public",), declined=("secrets",),
+                       jobs=COMPLEXITIES).issue == 1  # the high job is claimable, so not counted
+    day = ledger.calendar.day(datetime.now(UTC))
+    report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0, agent_lanes=(public,))
+    assert (report["unclaimable_agent_jobs"], report["ready"]) == (2, 0)
+    with pytest.raises(ValueError, match="agent lanes"):
+        ledger.unclaimable_agent_jobs(({"jobs": every, "visibility": ["everyone"], "decline": []},))
+    with pytest.raises(ValueError, match="agent lanes"):
+        ledger.unclaimable_agent_jobs(({"visibility": ["public"], "decline": []},))
 
 
 def test_legacy_proposal_review_refusal_receives_one_repair(ledger: Ledger) -> None:
     stopped(ledger, 1)
-    claim = _must_claim(ledger, lane="codex", agent=True)
+    claim = _must_claim(ledger, lane="codex", jobs=COMPLEXITIES)
     reason = "proposal refused by review: the split leaves out refunds"
     ledger.advance(claim, "needs_fix", reason=reason, evidence={"verdict": "findings"})
     keys = [("example/project", 1)]
@@ -500,41 +535,41 @@ def test_legacy_proposal_review_refusal_receives_one_repair(ledger: Ledger) -> N
     result = ledger.requeue_outcomes(keys, reason="intake", before=later(), now=datetime.now(UTC),
                                      environment="")
     assert (result.ready, result.agent_jobs) == (0, 1)
-    assert ledger.claim(60, lane="codex", agent=False) is None
-    retry = _must_claim(ledger, lane="claude-api", agent=True)
+    assert ledger.claim(60, lane="codex", jobs=()) is None
+    retry = _must_claim(ledger, lane="claude-api", jobs=COMPLEXITIES)
     assert retry.job == "to_agent: fix (agent_job_failed): " + REASON_EXAMPLES["agent_job_failed"]
     ledger.advance(retry, "needs_fix", reason=reason, evidence={"proposal_checked": True})
 
     assert requeue(ledger, keys, reason="intake", before=later()) == 0
-    assert ledger.claim(60, lane="codex", agent=True) is None
+    assert ledger.claim(60, lane="codex", jobs=COMPLEXITIES) is None
     assert ledger.get(*keys[0])["reason"] == REASON_EXAMPLES["agent_job_failed"]
 
 
 def test_an_agent_job_that_fails_waits_for_a_person_never_another_agent(ledger: Ledger) -> None:
     """agent_job_failed: a job that ends without its action done is parked, so it never loops."""
     stopped(ledger, 1)
-    claim = _must_claim(ledger, lane="codex", agent=True)
+    claim = _must_claim(ledger, lane="codex", jobs=COMPLEXITIES)
     ledger.advance(claim, "needs_fix", reason="proposal refused by review: the split leaves out refunds",
                    evidence={"proposal_checked": True})
     row = ledger.get("example/project", 1)
     assert row["reason"] == REASON_EXAMPLES["agent_job_failed"]
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
-    assert ledger.claim(60, lane="claude-api", agent=True) is None
+    assert ledger.claim(60, lane="claude-api", jobs=COMPLEXITIES) is None
     assert ledger.get("example/project", 1)["stage"] == "needs_fix"
 
 
 def test_an_agent_job_unclaimed_before_a_call_stays_stopped_for_the_next_agent(ledger: Ledger) -> None:
     job = stopped(ledger, 1)
-    ledger.unclaim(_must_claim(ledger, lane="codex", agent=True),
+    ledger.unclaim(_must_claim(ledger, lane="codex", jobs=COMPLEXITIES),
                    reason="credit closed before a call was sent")
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reason"], row["holder"]) == ("needs_fix", job, "")
-    assert _must_claim(ledger, lane="claude-api", agent=True).job == job
+    assert _must_claim(ledger, lane="claude-api", jobs=COMPLEXITIES).job == job
 
 
 def test_a_refiled_agent_job_is_terminal_with_its_receipt(ledger: Ledger) -> None:
     stopped(ledger, 1)
-    claim = _must_claim(ledger, lane="codex", agent=True)
+    claim = _must_claim(ledger, lane="codex", jobs=COMPLEXITIES)
     ledger.advance(claim, "refiled", head="c" * 40, receipt={"filed": True, "issues": [7, 8]})
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reviewed_sha"], row["receipt"]["issues"]) == ("refiled", "c" * 40, [7, 8])
@@ -942,7 +977,7 @@ def test_withdraw_leaves_what_requeue_would_not_send_to_ready_backoff_and_legacy
         ledger.admit(issue(number))
         ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=gate)
     stopped(ledger, 3)
-    ledger.advance(_must_claim(ledger, lane="codex", agent=True), "needs_fix",
+    ledger.advance(_must_claim(ledger, lane="codex", jobs=COMPLEXITIES), "needs_fix",
                    reason="proposal refused by review: the split leaves out refunds",
                    evidence={"verdict": "findings"})
     with psycopg2.connect(DSN) as conn, conn.cursor() as cur:

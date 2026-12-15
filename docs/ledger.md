@@ -40,9 +40,10 @@ operator's gate environment.
 
 A needs_fix row whose reason leads with `to_agent: <action> (<code>):` (`ledger.REASONS`: split,
 rewrite, close, or fix after `ATTEMPTS` counted drafts) stopped for an agent. Only a lane listed in
-the runner configuration's `agent_lanes` claims it, before any ready item and under the same
-complexity, visibility and mark filters, as an agent job: its draft step is briefed with that reason
-instead of the implementation task and changes no file. It ends one of three ways. A `NO-CHANGE:
+the runner configuration's `agent_lanes` claims it, before any ready item, at any complexity (its
+model's `draft` complexities bound only the ready items it drafts, since an agent job pushes no
+draft) and under the same visibility, mark and hold filters, as an agent job: its draft step is
+briefed with that reason instead of the implementation task and changes no file. It ends one of three ways. A `NO-CHANGE:
 done` line takes the found-done path: the deterministic landing gate checks the current base
 (`head == base`), then `close_command` must confirm closure. No reviewer model is called. The terminal
 `found_done` row records `found_done_gate_green`, the drafter's evidence and the gate verdict; the item
@@ -64,9 +65,10 @@ not to report those as findings; a finding names a question left unanswered or a
 proposal's own text. The review records `proposal_checked`, and a refusal of a proposal that met the
 contract leads its reason with `proposal refused by review of a contract-valid proposal: `, so a
 reviewer that dismisses a valid proposal is traceable on its own.
-An item with no reviewer of another family refuses at claim, before any draft, with
-`no_cross_family_reviewer`: a proposal always needs that review, and a draft that can only be waived
-still cannot file. Anything else ends needs_fix led by `agent job failed:`, which waits for a person
+A proposal always needs a reviewer of another family, and a waiver cannot file one, so an agent
+lane claims an agent job only at a visibility such a reviewer sees, waiver or not. A job no reviewer
+may see is never claimed: it stays queued and counts in `unclaimable_agent_jobs` until a person
+configures one. Anything else ends needs_fix led by `agent job failed:`, which waits for a person
 and is never claimed by another agent. Intake gives older proposal review refusals one repair
 through the new format if their issues are still admissible. Agent lanes require both commands in
 the native configuration.
@@ -84,8 +86,9 @@ item's specification or the operator's configuration:
   the specification before the refile path.
 - `out_of_scope_files`: the draft changed files outside the issue's Files. The reason lists them, and
   the item stops for an agent rewrite so the rewritten specification declares the real edit surface.
-- `no_cross_family_reviewer`: no reviewer of another family is configured for the item. The claim
-  refuses before any model call rather than spend a draft on a review that cannot pass.
+- `no_cross_family_reviewer`: no reviewer of another family was configured for the item. The
+  runner no longer records it (such an agent job is never claimed); rows that carry it still wait
+  for a person.
 
 ## Gate backoff
 
@@ -147,7 +150,13 @@ appends names its claim as `run`, the run row's `run_id`, so evidence joins to i
 The existing nightly table `praxis.sweep_day` receives `runner_metrics` and `budget_metrics` JSONB columns.
 No additional metrics table is needed: this is an aggregate of the issue ledger, and the nightly
 table already owns daily aggregates. The runner leaves other producers' columns unchanged.
-Fields: claimed, landed, needs_fix, unresolved, chain_errors, expired_leases, ready (item counts);
+Every runner pass writes `runner_metrics`, idle or not, so a ledger whose every pass idles still
+reports its counts.
+Fields: claimed, landed, needs_fix, unresolved, chain_errors, expired_leases, ready,
+unclaimable_agent_jobs (item counts; the last counts agent jobs no configured agent lane may claim:
+`Runner.agent_lanes` builds every agent-job filter from the routing `pick` claims with, a reviewer
+of another family that sees the visibility (no waiver claims an agent job), and `ledger.lane_takes`, the
+filter `claim` applies, decides each job against them);
 old_engine_lines/package_lines (non-blank, non-comment source lines); clean/complete_day (booleans).
 A clean observation requires a completed configured sweep day and at least one landed item,
 all claims terminal, no chain error and no expired claim.

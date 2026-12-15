@@ -8,8 +8,8 @@ import pytest
 from test_runner_ledger import issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
-from praxis.ledger import Ledger, code
-from praxis.models import table
+from praxis.ledger import Ledger, RequeueOutcome, code
+from praxis.models import COMPLEXITIES, table
 from praxis.run import NO_STATE_STEP, Runner
 
 HEAD = "a" * 40
@@ -519,33 +519,102 @@ def test_out_of_scope_files_lists_the_files_and_refiles(ledger: Ledger) -> None:
         "files: outside.txt")
 
 
-def test_no_cross_family_reviewer_refuses_an_agent_job_before_any_draft(ledger: Ledger) -> None:
-    """An agent job may choose a split or rewrite, which needs an opposite-family reviewer. With no
-    such reviewer for the item, the claim refuses before any call: a draft would only spend the
-    item's attempt on a review that cannot run."""
-    stop_for_an_agent(ledger)
-    adapters = JobAdapters()
-    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
-                    reviewers=["codex"], agents=["codex"],
-                    review_waiver={"active": True, "complexities": ["low"]})
-    assert runner.once() == "needs_fix"
-    assert "draft" not in adapters.effects and "review" not in adapters.effects
-    row = ledger.get("example/project", 1)
-    assert row["stage"] == "needs_fix"
-    expected = "no_cross_family_reviewer: no reviewer of another family is configured for this item"
-    assert row["reason"] == expected
-    assert code(row["reason"]) == "no_cross_family_reviewer"
-    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
-    assert ledger.get("example/project", 1)["reason"] == row["reason"]
-
-
-def test_opposite_family_reviewers_unavailable_now_returns_the_agent_job_to_wait(
-    ledger: Ledger,
-) -> None:
-    """A configured reviewer that is stopped now is not a configuration gap: the agent job returns
-    to its stop unchanged with "opposite-family reviewers are unavailable now", ready for the next
-    claim when the reviewer is available, and spends no draft."""
+def only_an_agent_job(ledger: Ledger, visibility: str = "private") -> str:
+    """Item 1 stopped for an agent at `visibility`; item 2 done: the job is all the queue holds."""
+    import psycopg2
+    from test_runner_ledger import DSN
     job = stop_for_an_agent(ledger)
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("""UPDATE praxis.issue_ledger SET specification=specification
+            || jsonb_build_object('visibility', %s::text) WHERE issue=1""", (visibility,))
+        cur.execute("UPDATE praxis.issue_ledger SET stage='done' WHERE issue=2")
+    return job
+
+
+PUBLIC_REVIEWER = {**MODELS, "claude-api": {**MODELS["claude-api"], "visibility": ("public",)}}
+
+
+@pytest.mark.parametrize(("models", "reviewers", "waiver"), [
+    (PUBLIC_REVIEWER, ["claude-api"], None),
+    # praxis PR 93 review: the waiver for the job's complexity made the count read zero while the
+    # runner claimed the job and refused it for want of a reviewer before any draft.
+    (PUBLIC_REVIEWER, ["claude-api"], {"active": True, "complexities": ["low"]}),
+    (MODELS, ["codex"], {"active": True, "complexities": ["low"]}),
+])
+def test_an_agent_job_no_reviewer_may_see_stays_queued_and_counted(
+    ledger: Ledger, models: dict[str, dict[str, Any]], reviewers: list[str], waiver: dict[str, Any] | None,
+) -> None:
+    """An agent job may file a split or rewrite, which always needs a reviewer of another family,
+    so `pick` claims one only at a visibility the agent lane and such a reviewer both see, waiver
+    or not. A private job only a public reviewer (or only the agent's own family) may see is never
+    claimed: no pass changes it, and `unclaimable_agent_jobs` over `Runner.agent_lanes`, the same
+    routing, counts it until a person configures a reviewer."""
+    job = only_an_agent_job(ledger)
+    adapters = JobAdapters()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=models, drafters=["codex"],
+                    reviewers=reviewers, agents=["codex"], review_waiver=waiver)
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 1
+    assert runner.once() == "idle"
+    assert "draft" not in adapters.effects
+    assert (ledger.get("example/project", 1)["stage"], ledger.get("example/project", 1)["reason"]) == (
+        "needs_fix", job)
+
+
+def test_an_agent_job_a_reviewer_may_see_is_claimable_and_not_counted(ledger: Ledger) -> None:
+    """A reviewer of another family that sees private items makes the private job claimable."""
+    only_an_agent_job(ledger)
+    runner = Runner(ledger, JobAdapters(), lease_seconds=60, models=MODELS, drafters=["codex"],
+                    reviewers=["claude-api"], agents=["codex"])
+    assert runner.agent_lanes() == ({"jobs": list(COMPLEXITIES), "visibility": ["public", "private"],
+                                     "decline": []},)
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 0
+    claim = ledger.claim(60, lane="codex", complexities=(), jobs=("low",), visibilities=("public", "private"))
+    assert claim is not None and claim.issue == 1
+
+
+def test_adopt_stopped_an_adopted_pull_request_never_becomes_an_agent_job(ledger: Ledger) -> None:
+    """praxis PR 93 review: a public low adopted pull request, an opposite-family reviewer and an
+    eligible agent lane; two exact-head review failures and a requeue made it `to_agent: fix`, which
+    the adoption claim (no job filter) and the agent claim (no adopted rows) both refused, so the
+    runner idled while `unclaimable_agent_jobs` read 0. No agent action reaches an existing pull
+    request, so it parks for a person (`adopt_stopped`); and claim and the count share one
+    predicate (`agent_job`), so a legacy adopted agent job is never claimed and always counted."""
+    import psycopg2
+    from test_runner_ledger import DSN
+
+    item = dataclasses.replace(issue(), adopt={"pull": 1, "branch": "work/existing",
+                                               "head": HEAD, "author_family": "openai"})
+    ledger.admit(item)
+    adapters = Adapters(verdict="fail")
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
+                    reviewers=["claude-api"], agents=["codex"])
+    outcomes: list[RequeueOutcome] = []
+    for _ in range(2):
+        assert runner.once() == "needs_fix"
+        assert code(ledger.get(item.repo, item.issue)["reason"]) == "review_findings"
+        outcomes.append(ledger.requeue_outcomes([(item.repo, item.issue)], reason="retry", before=later(),
+                                                now=datetime.now(UTC), environment=""))
+    assert [(o.ready, o.agent_jobs) for o in outcomes] == [(1, 0), (0, 0)]
+    row = ledger.get(item.repo, item.issue)
+    assert row["stage"] == "needs_fix"
+    assert row["reason"].startswith("adopt_stopped: to_agent: fix (review_findings): ")
+    assert code(row["reason"]) == "adopt_stopped"
+    assert requeue(ledger, [(item.repo, item.issue)], reason="retry", before=later()) == 0
+    assert ledger.get(item.repo, item.issue)["reason"] == row["reason"]
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 0
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE praxis.issue_ledger SET reason=%s WHERE issue=1",
+                    (row["reason"].removeprefix("adopt_stopped: "),))
+    assert runner.once() == "idle"
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 1
+    assert ledger.get(item.repo, item.issue)["stage"] == "needs_fix"
+
+
+def test_opposite_family_reviewers_unavailable_now_leave_the_agent_job_waiting(ledger: Ledger) -> None:
+    """A configured reviewer that is stopped now is not a configuration gap: no pass claims the
+    agent job, even under a waiver, so it waits unchanged for the reviewer, spends no draft, and is
+    not counted unclaimable (a refusal is transient)."""
+    job = only_an_agent_job(ledger, "public")
 
     class Unavailable(JobAdapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -556,11 +625,11 @@ def test_opposite_family_reviewers_unavailable_now_returns_the_agent_job_to_wait
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
                     reviewers=["claude-api"], agents=["codex"],
                     review_waiver={"active": True, "complexities": ["low"]})
-    assert runner.once() == "budget_stop"
+    assert runner.once() == "idle"
     assert "draft" not in adapters.effects and "review" not in adapters.effects
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reason"]) == ("needs_fix", job)
-    assert code(row["reason"]) == "token_limit"
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 0
 
 
 def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idles(ledger: Ledger) -> None:
@@ -843,6 +912,34 @@ def test_an_agent_lane_files_a_reviewed_split_and_the_item_ends_refiled(ledger: 
     assert ledger.get("example/project", 2)["stage"] == "ready"
 
 
+def test_an_agent_job_claimed_under_a_review_waiver_records_review_required(ledger: Ledger) -> None:
+    """A low agent job under an active low waiver was recorded `waived=True` although its split went
+    through cross-family review: the waiver never applies to an agent job."""
+    stop_for_an_agent(ledger)
+    adapters = JobAdapters()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"],
+                    review_waiver={"active": True, "complexities": ["low"]})
+    assert runner.once() == "refiled"
+    assert adapters.effects[-3:] == ["draft", "review", "file"]
+    selection = ledger.execute(
+        "SELECT budget_metrics->'selection' AS s FROM praxis.sweep_day ORDER BY day DESC LIMIT 1")[0]["s"]
+    assert selection["waived"] is False
+
+
+def test_agent_lane_claims_low_mid_agent_jobs(ledger: Ledger) -> None:
+    """An agent lane whose model drafts only high items left every low and mid item stopped for an
+    agent without a lane. An agent job pushes no draft, so the lane takes it at any complexity, while
+    its ready claims keep the model's own draft complexities."""
+    job = stop_for_an_agent(ledger)
+    models = {**MODELS, "codex": {**MODELS["codex"], "draft": ["high"]}}
+    adapters = JobAdapters()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=models, agents=["codex"])
+    assert runner.once() == "refiled"
+    assert adapters.payloads["draft"]["job"] == job
+    assert runner.once() == "idle"
+    assert ledger.get("example/project", 2)["stage"] == "ready"
+
+
 def test_a_lane_not_listed_as_an_agent_never_takes_an_agent_job(ledger: Ledger) -> None:
     stop_for_an_agent(ledger)
     adapters = JobAdapters()
@@ -861,7 +958,7 @@ def test_a_proposal_refused_by_review_parks_the_item_with_the_reviewers_reason(l
                              "proposal: review result")
     assert row["history"][-1]["evidence"]["proposal_checked"] is True
     assert requeue(ledger, [("example/project", 1)], reason="intake", before=later()) == 0
-    assert ledger.claim(60, lane="claude-api", item="example/project#1", agent=True) is None
+    assert ledger.claim(60, lane="claude-api", item="example/project#1", jobs=COMPLEXITIES) is None
 
 
 def test_a_refused_proposal_says_it_met_the_contract(ledger: Ledger) -> None:
@@ -930,3 +1027,22 @@ def test_command_adapter_non_object_json_raises_type_error() -> None:
     with pytest.raises(TypeError, match="adapter must return a JSON object"):
         adapters.invoke("budget", {})
 
+
+
+def test_ready_reason_never_makes_an_adopted_claim_an_agent_job(ledger: Ledger) -> None:
+    """praxis PR 93 review: a public low adopted pull request and an opposite-family reviewer; one
+    exact-head review failure, then a requeue whose caller reason leads with `TO_AGENT`, put the row
+    in ready. The adoption claim took it, but `Claim.job` was re-read from the reason text, so the
+    next pass refused it as an agent job (`agent_job_failed`) before review. `Claim.job` is the
+    claim's own routing decision: a ready row is never a job, whatever its reason says."""
+    item = dataclasses.replace(issue(), adopt={"pull": 1, "branch": "work/existing",
+                                               "head": HEAD, "author_family": "openai"})
+    ledger.admit(item)
+    runner = Runner(ledger, Adapters(verdict="fail"), lease_seconds=60, models=MODELS, drafters=["codex"],
+                    reviewers=["claude-api"], agents=["codex"])
+    assert runner.once() == "needs_fix"
+    assert ledger.requeue_outcomes([(item.repo, item.issue)], reason="to_agent: retry note",
+                                   before=later(), now=datetime.now(UTC), environment="").ready == 1
+    assert ledger.get(item.repo, item.issue)["stage"] == "ready"
+    assert runner.once() == "needs_fix"
+    assert code(ledger.get(item.repo, item.issue)["reason"]) == "review_findings"
