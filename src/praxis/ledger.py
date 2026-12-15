@@ -1051,8 +1051,8 @@ class Ledger:
                           coalesce((budget_metrics->'no_reviewer_waits'->>%s)::int,0)+1))
                         WHERE day=%s""", (lane, lane, day))
 
-    def requeue_outcomes(self, keys: list[tuple[str, int]], *, reason: str, now: datetime,
-                         before: datetime | None = None, environment: str = "") -> RequeueOutcome:
+    def requeue_outcomes(self, keys: list[tuple[str, int]], *, reason: str, now: datetime, environment: str,
+                         before: datetime | None = None) -> RequeueOutcome:
         """Act on each needs_fix row of a still-ready issue by its reason code (`action`): a retry or
         an uncounted failure goes back to the shared ready queue, its next claim led by the code and
         evidence (`Claim.failures`) and drafted by another model (`LAST_DRAFTER`); a `TO_AGENT` row

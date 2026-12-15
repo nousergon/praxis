@@ -265,7 +265,8 @@ def later() -> datetime:
 
 def requeue(ledger: Ledger, keys: list[tuple[str, int]], **kwargs: Any) -> int:
     """`requeue_outcomes` at the test's current instant, counting the rows moved to ready."""
-    return ledger.requeue_outcomes(keys, now=kwargs.pop("now", datetime.now(UTC)), **kwargs).ready
+    return ledger.requeue_outcomes(keys, now=kwargs.pop("now", datetime.now(UTC)),
+                                   environment=kwargs.pop("environment", ""), **kwargs).ready
 
 
 def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(ledger: Ledger) -> None:
@@ -495,7 +496,8 @@ def test_legacy_proposal_review_refusal_receives_one_repair(ledger: Ledger) -> N
     ledger.advance(claim, "needs_fix", reason=reason, evidence={"verdict": "findings"})
     keys = [("example/project", 1)]
 
-    result = ledger.requeue_outcomes(keys, reason="intake", before=later(), now=datetime.now(UTC))
+    result = ledger.requeue_outcomes(keys, reason="intake", before=later(), now=datetime.now(UTC),
+                                     environment="")
     assert (result.ready, result.agent_jobs) == (0, 1)
     assert ledger.claim(60, lane="codex", agent=False) is None
     retry = _must_claim(ledger, lane="claude-api", agent=True)
