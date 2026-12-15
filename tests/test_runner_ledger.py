@@ -778,6 +778,60 @@ def test_a_retryable_needs_fix_intake_refuses_is_withdrawn_and_readmitted_to_nee
     assert _must_claim(ledger, lane="deepseek").failures == (first,)
 
 
+@pytest.mark.parametrize("before", ["sweep_day", "later"])
+def test_withdraw_never_moves_a_newer_failure_written_after_it_read_the_row(
+    ledger: Ledger, before: str,
+) -> None:
+    """praxis#91 review: between withdraw's read and its update, a worker requeues, claims and fails
+    the item again with the same reason. The update is guarded by the claim token (and the age
+    cutoff) it read, so the newer failure stays needs_fix for the day's report."""
+    first = REASON_EXAMPLES["checks_red"]
+    ledger.admit(issue(1))
+    ledger.advance(_must_claim(ledger), "needs_fix", reason=first)
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE praxis.issue_ledger SET updated_at=now()-interval '2 days'")
+    read = ledger._classified
+    keys = [("example/project", 1)]
+
+    def then_fail_again(*args: Any) -> Any:
+        rows = read(*args)
+        ledger._classified = read  # type: ignore[method-assign]
+        assert ledger.requeue(keys, reason="requeued", before=later()) == 1
+        ledger.advance(_must_claim(ledger, lane="deepseek"), "needs_fix", reason=first)
+        return rows
+
+    ledger._classified = then_fail_again  # type: ignore[method-assign]
+    assert ledger.withdraw({keys[0]: "no Repo line"}, before=later() if before == "later" else None) == 0
+    row = ledger.get(*keys[0])
+    assert (row["stage"], row["reason"]) == ("needs_fix", first)
+    assert [h["stage"] for h in row["history"]][-1] == "needs_fix"
+
+
+def test_withdraw_leaves_what_requeue_would_not_send_to_ready_backoff_and_legacy_refusal(
+    ledger: Ledger,
+) -> None:
+    """Withdrawal reuses requeue's one eligibility decision: a row in its backoff and a legacy
+    proposal refusal (requeue makes it an agent job) stay needs_fix; a row past its backoff moves."""
+    gate = REASON_EXAMPLES["gate_could_not_run"]
+    for number in (1, 2):
+        ledger.admit(issue(number))
+        ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=gate)
+    stopped(ledger, 3)
+    ledger.advance(_must_claim(ledger, lane="codex", agent=True), "needs_fix",
+                   reason="proposal refused by review: the split leaves out refunds",
+                   evidence={"verdict": "findings"})
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        # Issue 2's backoff has passed: its failure is a day old in the row and in its history.
+        cur.execute("""UPDATE praxis.issue_ledger SET updated_at=now()-interval '1 day',
+            history=jsonb_set(history, ARRAY[(jsonb_array_length(history)-1)::text,'at'],
+                              to_jsonb((now()-interval '1 day')::text)) WHERE issue=2""")
+    refused = {("example/project", n): "no Repo line" for n in (1, 2, 3)}
+    assert ledger.withdraw(refused, before=later()) == 1
+    assert [ledger.get("example/project", n)["stage"] for n in (1, 2, 3)] == [
+        "needs_fix", "withdrawn", "needs_fix"]
+    assert ledger.get("example/project", 1)["hold"] == {}  # withdrawal records no hold
+
+
 def test_withdraw_never_moves_a_held_row_and_needs_a_reason(ledger: Ledger) -> None:
     ledger.admit(issue(1))
     assert _must_claim(ledger).issue == 1

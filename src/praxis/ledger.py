@@ -464,39 +464,44 @@ class Ledger:
         return {"specification refreshed": "refreshed", "admitted again": "readmitted"}.get(
             rows[0]["reason"], "adopted")
 
-    def withdraw(self, refused: dict[tuple[str, int], str]) -> int:
+    def withdraw(self, refused: dict[tuple[str, int], str], *, before: datetime | None = None,
+                 environment: str = "") -> int:
         """Rest this engine's unleased rows whose issues intake no longer admits, each with intake's
         own reason, so no lane claims what its push or gate must refuse (2026-12-09: three
         subscription-CLI drafts of issues declaring workflow files, admitted before intake refused such
         files, ended in pushes the remote rejected). A ready row moves, and so does a needs_fix row
-        that `requeue` would send back to ready: requeue only acts on issues intake admits, so such a
-        row otherwise sat needs_fix as if a requeue had stalled (2026-12-15: 31 rows). Only a failure
-        from before the current sweep day moves, so the day's report still counts it needs_fix. An
-        agent job or a parked row stays where a person or agent reads it. Withdrawn is not a failure
-        and spends no retry: `admit` returns the row to the stage it left once intake admits the
-        issue again, a needs_fix row with its failure reason. Returns rows moved."""
+        that `requeue` would send back to ready (`_classified`, the one eligibility decision, with
+        requeue's `before` and `environment`): requeue only acts on issues intake admits, so such a
+        row otherwise sat needs_fix as if a requeue had stalled (2026-12-15: 31 rows). An agent job, a
+        parked row, a row in its backoff, a legacy proposal refusal (requeue makes it an agent job)
+        and a failure from the current sweep day stay needs_fix. Each needs_fix row moves only while
+        it is still the failure that was read (`_rewrite`: its reason, claim token and age), so a
+        newer failure written in between is never withdrawn. Withdrawn is not a failure and spends no
+        retry: `admit` returns the row to the stage it left once intake admits the issue again, a
+        needs_fix row with its failure reason. Returns rows moved."""
         if not refused:
             return 0
         if any(not _nonempty_str(why) for why in refused.values()):
             raise ValueError("withdraw requires a reason for each item")
         keys = list(refused)
-        failed = self._execute("SELECT repo,issue,reason," + FAILURES + """ AS failures
-            FROM praxis.issue_ledger WHERE engine=%s AND stage='needs_fix' AND holder=''
-              AND lease_until IS NULL AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[]))
-              AND reason NOT LIKE %s AND updated_at < %s""", (
-            NO_RETRY_SPENT, ENGINE, [k[0] for k in keys], [k[1] for k in keys], TO_AGENT + "%",
-            self.calendar.bounds(self.calendar.day(datetime.now(UTC)))[0]))
-        held = {(r["repo"], r["issue"]): r["reason"] for r in failed
-                if requeue_bucket(action(r["reason"], r["failures"])[0]) == "requeue"}
-        return len(self._execute("""
+        before = before or self.calendar.bounds(self.calendar.day(datetime.now(UTC)))[0]
+        ready = self._execute("""
             UPDATE praxis.issue_ledger AS l SET stage=%s,reason='withdrawn: '||r.why,updated_at=now(),
-              since=now(),history=l.history || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
-                'stage',%s,'at',now(),'reason','withdrawn: '||r.why,'from',l.stage,'held_reason',r.held)))
-            FROM unnest(%s::text[], %s::int[], %s::text[], %s::text[]) AS r(repo,issue,why,held)
-            WHERE l.repo=r.repo AND l.issue=r.issue AND l.engine=%s AND l.holder='' AND l.lease_until IS NULL
-              AND (l.stage='ready' AND r.held IS NULL OR l.stage='needs_fix' AND l.reason=r.held)
+              since=now(),history=l.history || jsonb_build_array(jsonb_build_object(
+                'stage',%s,'at',now(),'reason','withdrawn: '||r.why,'from','ready'))
+            FROM unnest(%s::text[], %s::int[], %s::text[]) AS r(repo,issue,why)
+            WHERE l.repo=r.repo AND l.issue=r.issue AND l.engine=%s AND l.stage='ready'
+              AND l.holder='' AND l.lease_until IS NULL
             RETURNING l.issue""", (WITHDRAWN, WITHDRAWN, [k[0] for k in keys], [k[1] for k in keys],
-                                   [refused[k] for k in keys], [held.get(k) for k in keys], ENGINE)))
+                                   [refused[k] for k in keys], ENGINE))
+        failed = self._rewrite("""SET stage='""" + WITHDRAWN + """',reason='withdrawn: '||s.why,
+              updated_at=now(),since=now(),history=l.history || jsonb_build_array(jsonb_build_object(
+                'stage','""" + WITHDRAWN + """','at',now(),'reason','withdrawn: '||s.why,'from','needs_fix',
+                'held_reason',s.was))""",
+            [(r, refused[(r["repo"], r["issue"])]) for r, then, _, hold in
+             self._classified(keys, before, environment) if not hold and requeue_bucket(then) == "requeue"],
+            before)
+        return len(ready) + len(failed)
 
     def adopt_frozen(self, issue: Issue, *, note: str) -> str | None:
         """Adopt an old-engine row frozen at any non-terminal stage into ``ready``.
@@ -952,6 +957,25 @@ class Ledger:
         if not reason.strip():
             raise ValueError("requeue requires a reason")
         before = before or self.calendar.bounds(self.calendar.day(datetime.now(UTC)))[0]
+        classified = self._classified(keys, before, environment)
+        self._rewrite("SET hold=s.why::jsonb",
+                      [(r, json.dumps(hold)) for r, _, _, hold in classified if hold], before)
+        acted = [(r, then, c) for r, then, c, hold in classified if not hold]
+        stop = [(r, stopped(then, c, r["reason"])) for r, then, c in acted if requeue_bucket(then) == "stop"]
+        agent_jobs = self._rewrite("SET reason=s.why,updated_at=now()", stop, before)
+        ready = self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
+              chain_error=false,done_at=NULL,claim_token='',hold='{}'::jsonb,history=l.history
+              || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why))""",
+                                 [(r, reason) for r, then, _ in acted if requeue_bucket(then) == "requeue"],
+                                 before)
+        return RequeueOutcome(ready=len(ready), agent_jobs=len(agent_jobs))
+
+    def _classified(self, keys: list[tuple[str, int]], before: datetime, environment: str,
+                    ) -> list[tuple[dict[str, Any], ActionKind, ReasonCode, dict[str, Any] | None]]:
+        """The one retry-eligibility decision, shared by `requeue_outcomes` and `withdraw`: each
+        unleased needs_fix row of `keys` failed before `before`, other than an agent job, with what
+        it calls for (`action`, or one repair through the checked proposal path for a legacy review
+        refusal) and its active backoff hold, if any (`backoff`)."""
         rows = self._execute("SELECT repo,issue,reason,history,hold,claim_token," + FAILURES + """ AS failures
             FROM praxis.issue_ledger
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
@@ -965,22 +989,15 @@ class Ledger:
             else (r, *action(r["reason"], r["failures"])) for r in rows
         ]
         now = datetime.now(UTC)
-        holds = {(r["repo"], r["issue"]): backoff(r["history"], now, environment, r["hold"])
-                 for r, _, c in acted if c == BACKOFF_CODE}
-        self._rewrite("SET hold=s.why::jsonb", [(r, json.dumps(holds[(r["repo"], r["issue"])]))
-                                                for r, _, _ in acted if holds.get((r["repo"], r["issue"]))])
-        acted = [a for a in acted if not holds.get((a[0]["repo"], a[0]["issue"]))]
-        stop = [(r, stopped(then, c, r["reason"])) for r, then, c in acted if requeue_bucket(then) == "stop"]
-        agent_jobs = self._rewrite("SET reason=s.why,updated_at=now()", stop)
-        ready = self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
-              chain_error=false,done_at=NULL,claim_token='',hold='{}'::jsonb,history=l.history
-              || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why))""",
-                                 [(r, reason) for r, then, _ in acted if requeue_bucket(then) == "requeue"])
-        return RequeueOutcome(ready=len(ready), agent_jobs=len(agent_jobs))
+        return [(r, then, c,
+                 backoff(r["history"], now, environment, r["hold"]) if c == BACKOFF_CODE else None)
+                for r, then, c in acted]
 
-    def _rewrite(self, assignments: str, rows: list[tuple[dict[str, Any], str]]) -> list[dict[str, Any]]:
-        """Apply `assignments` to each unleased needs_fix row still at the reason it was read with,
-        and claim token, using `s.why` as its new reason."""
+    def _rewrite(self, assignments: str, rows: list[tuple[dict[str, Any], str]],
+                 before: datetime) -> list[dict[str, Any]]:
+        """Apply `assignments` to each unleased needs_fix row still at the reason and claim token it
+        was read with, and still older than `before`, using `s.why` as its new reason and `s.was` as
+        the reason read: one statement, so a newer failure written since the read is never moved."""
         if not rows:
             return []
         return self._execute("UPDATE praxis.issue_ledger AS l " + assignments + """
@@ -988,6 +1005,7 @@ class Ledger:
               AS s(repo,issue,was,token,why)
             WHERE l.repo=s.repo AND l.issue=s.issue AND l.reason=s.was AND l.claim_token=s.token
               AND l.engine=%s AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
+              AND l.updated_at < %s
             RETURNING l.issue""",
             ([r["repo"] for r, _ in rows], [r["issue"] for r, _ in rows], [r["reason"] for r, _ in rows],
-             [r["claim_token"] for r, _ in rows], [why for _, why in rows], ENGINE))
+             [r["claim_token"] for r, _ in rows], [why for _, why in rows], ENGINE, before))
