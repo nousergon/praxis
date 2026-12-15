@@ -779,19 +779,20 @@ def test_a_retryable_needs_fix_intake_refuses_is_withdrawn_and_readmitted_to_nee
 
 
 def test_a_refused_needs_fix_row_neither_requeued_nor_withdrawn_is_counted_stale(ledger: Ledger) -> None:
-    """praxis#91 review: the daily record counts needs_fix rows older than the sweep day that requeue
+    """praxis#91 review: stale_needs_fix counts needs_fix rows older than `before` that requeue
     would send back, so a refused row that withdraw never moved (a host still calling the old
-    signature, 2026-12-15: 31 rows) is visible. A parked row and a current-day failure are not."""
+    signature, 2026-12-15: 31 rows) is visible. A parked row and a newer failure are not."""
     first = REASON_EXAMPLES["checks_red"]
     for number, why in ((1, first), (2, REASON_EXAMPLES["merge_closed"]), (3, first)):
         ledger.admit(issue(number))
         ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=why)
     with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute("UPDATE praxis.issue_ledger SET updated_at=now()-interval '2 days' WHERE issue IN (1,2)")
-    today = ledger.calendar.day(datetime.now(UTC))
-    assert ledger.daily(today)["stale_needs_fix"] == 1
+    day_start = ledger.calendar.bounds(ledger.calendar.day(datetime.now(UTC)))[0]
+    assert ledger.stale_needs_fix(before=day_start, environment="pin-a") == 1
     assert ledger.withdraw({("example/project", 1): "no Repo line"}, environment="pin-a") == 1
-    assert ledger.daily(today)["stale_needs_fix"] == 0
+    assert ledger.stale_needs_fix(before=day_start, environment="pin-a") == 0
+    assert "stale_needs_fix" not in ledger.daily(ledger.calendar.day(datetime.now(UTC)))
 
 
 @pytest.mark.parametrize("before", ["sweep_day", "later"])
@@ -918,6 +919,20 @@ def test_withdraw_releases_a_gate_failure_held_under_an_old_environment(ledger: 
     row = ledger.get(*keys[0])
     assert (row["stage"], row["reason"]) == ("withdrawn", "withdrawn: no Repo line")
 
+
+
+def test_stale_needs_fix_counts_a_held_gate_failure_once_the_environment_changes(ledger: Ledger) -> None:
+    """praxis#91 third review: stale_needs_fix classifies with the caller's gate environment, by the
+    one decision requeue and withdraw use, so a gate failure held under an older environment is
+    counted as the requeue it now is, and not while its environment still holds it."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    fail_gate(ledger)
+    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-a") == 0
+    assert ledger.stale_needs_fix(before=later(), environment="pin-a") == 0
+    assert ledger.stale_needs_fix(before=later(), environment="pin-b") == 1
+    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-b") == 1
+    assert ledger.stale_needs_fix(before=later(), environment="pin-b") == 0
 
 def test_a_route_whose_gate_could_not_run_is_not_drafted_while_its_items_are_held(ledger: Ledger) -> None:
     """gate_could_not_run on two items of one target: its other ready items are not claimed, so no

@@ -27,6 +27,12 @@ digest it gives requeue. Agent jobs, parked rows, rows in their backoff and lega
 proposal refusals stay needs_fix. A needs_fix row moves only while its reason, claim token and age
 are still those read, in one statement, so a newer failure is never withdrawn. Readmission returns the row to the stage it left, a needs_fix
 row with its own failure reason, so withdrawal never spends or refunds a retry.
+`stale_needs_fix(before=, environment=)` counts the needs_fix rows from before `before` that requeue
+would send back to ready now, by that same eligibility function over every row and with the same
+gate-environment digest: an admitted one is requeued at once and a refused one withdrawn, so any
+here means neither acted. The operator chooses `before` from its own intake interval and reports
+the count; the runner's daily record does not carry it, because the runner does not know the
+operator's gate environment.
 
 ## Agent jobs
 
@@ -140,9 +146,6 @@ The existing nightly table `praxis.sweep_day` receives `runner_metrics` and `bud
 No additional metrics table is needed: this is an aggregate of the issue ledger, and the nightly
 table already owns daily aggregates. The runner leaves other producers' columns unchanged.
 Fields: claimed, landed, needs_fix, unresolved, chain_errors, expired_leases, ready (item counts);
-stale_needs_fix (needs_fix rows older than the sweep day's start that requeue would send back to ready,
-other than agent jobs, parked rows and rows in their backoff: an admitted one is requeued at once and a
-refused one withdrawn, so any here means neither acted);
 old_engine_lines/package_lines (non-blank, non-comment source lines); clean/complete_day (booleans).
 A clean observation requires a completed configured sweep day and at least one landed item,
 all claims terminal, no chain error and no expired claim.
