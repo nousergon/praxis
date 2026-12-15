@@ -472,6 +472,21 @@ class Runner:
         seen = {name: self.models[name]["visibility"] for name in self.models}
         if self.publish is not None and pairs:
             selection["published"] = self.ledger.publish(self.publish)
+        eligible = [r for r in self.reviewers if refusals.get(r, "not evaluated") is None]
+        families = {v: [self.models[r]["family"] for r in eligible if v in seen[r]]
+                    for v in ("public", "private")}
+        if eligible and (adopted := self.ledger.claim(
+                self.lease_seconds, lane=self.lane, item=self.item, adopt_reviewers=families)):
+            family = adopted.specification["adopt"]["author_family"]
+            self.draft_family = family
+            reviewers = [r for r in eligible if adopted.visibility in seen[r]
+                         and self.models[r]["family"] != family]
+            selection.update(result="claimed", author_family=family, reviewers_for_item=reviewers,
+                             waived=False, item=f"{adopted.repo}#{adopted.issue}")
+            self.ledger.record_selection(now, selection)
+            self.claimed_at = ""
+            self.beat(adopted, "claimed", "working")
+            return adopted, reviewers, False
         for drafter, reviewers in pairs:
             # First an item a reviewer may see; else, under a waiver, an item it may land unreviewed.
             row = self.models[drafter]
@@ -592,7 +607,9 @@ class Runner:
         if reason := self.refused(claim, "land", receipt):
             return "needs_fix", reason
         pull = receipt.get("pull")
+        adopt = claim.specification.get("adopt")
         if (receipt.get("head") != head or receipt.get("pending_merge") is not True
+                or (adopt and pull != adopt["pull"])
                 or type(pull) is not int or pull < 1
                 or not isinstance(receipt.get("url"), str) or not receipt["url"]
                 or not receipt.get("target") or receipt.get("target") != payload["target"]):
@@ -643,15 +660,16 @@ class Runner:
         self.ledger.advance(claim, stage, head=base, receipt=receipt, reason=reason, evidence=evidence)
         return stage, reason
 
-    def reconcile(self) -> dict[str, int]:
+    def reconcile(self, inspect: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, int]:
         """Settle every item waiting at `pending_merge` from the operator's `state` step: merged lands
         it, a closed or ejected pull request is needs_fix, an unknown state is a refusal. Absent the
         step, nothing is settled and the items keep waiting."""
         if "state" not in getattr(self.adapters, "commands", {}):
             return {}
-        return self.ledger.settle_merges(
-            lambda repo, pull: str(self.adapters.invoke("state", {"repo": repo, "pull": pull})
-                                   .get("state", "")))
+        def state(repo: str, pull: int) -> str:
+            return str(self.adapters.invoke("state", {"repo": repo, "pull": pull}).get("state", ""))
+
+        return self.ledger.settle_merges(state, inspect=inspect)
 
     def once(self) -> str:
         self.reconcile()

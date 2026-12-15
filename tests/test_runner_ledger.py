@@ -274,6 +274,7 @@ def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(le
 
 #: One example needs_fix reason per reason code (Brian 12-11 16:18Z question; Adviser proposal).
 REASON_EXAMPLES: dict[ReasonCode, str] = {
+    "adopt_refreshed": "adopt_refreshed",
     "agent_job_failed": "agent job failed: proposal refused by review: the split leaves out refunds",
     "reconcile": "land: ValueError; landing uncertain; reconcile remote before retry",
     "setup_failed": "draft: adapter command failed: python exited 1: OSError",
@@ -856,3 +857,47 @@ def test_no_reviewer_waits_exclude_own_budget_refused_and_missing_draft_adapter(
                                   "no_draft_adapter": ["adapter"],
                                   "refusals": {"allowed": None, "budget": "budget closed", "adapter": None}})
     assert ledger.daily(ledger.calendar.day(now))["no_reviewer_waits"] == {"allowed": 1}
+
+
+def test_adopt_refreshed_requires_a_new_review_at_the_new_head(ledger: Ledger) -> None:
+    from test_runner import HEAD, MODELS, Adapters
+
+    from praxis.run import Runner
+
+    second = "b" * 40 if HEAD != "b" * 40 else "c" * 40
+    item = replace(issue(), adopt={"pull": 1, "branch": "work/existing",
+                                  "head": HEAD, "author_family": "openai"})
+    ledger.admit(item)
+
+    class Adopted(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                adoption = payload["specification"]["adopt"]
+                return {"head": adoption["head"], "base": "c" * 40, "branch": adoption["branch"],
+                        "family": adoption["author_family"], "target": "main",
+                        "drafted": True, "pushed": False}
+            if step == "review":
+                assert payload["draft_family"] == "openai"
+                assert payload["reviewer"] == "claude-api"
+                return {"head": payload["head"], "family": "anthropic", "verdict": "pass"}
+            if step == "check":
+                return {"head": payload["head"], "passed": True}
+            if step == "land":
+                return {"head": payload["head"], "pull": 1, "repo": item.repo, "target": "main",
+                        "pending_merge": True, "url": "https://example.com/pull/1"}
+            if step == "state":
+                return {"state": "open"}
+            return super().invoke(step, payload)
+
+    runner = Runner(ledger, Adopted(), lease_seconds=60, models=MODELS,
+                    drafters=["claude-api"], reviewers=["codex", "claude-api"],
+                    review_waiver={"active": True, "complexities": ["low"]})
+    assert runner.once() == "pending_merge"
+    assert runner.reconcile(lambda _: {"state": "adopt_refreshed", "head": second})["adopt_refreshed"] == 1
+    row = ledger.get(item.repo, item.issue)
+    assert row["stage"] == "ready"
+    assert code(row["reason"]) == "adopt_refreshed"
+    assert row["reviewed_sha"] == "" and row["receipt"] == {}
+    assert runner.once() == "pending_merge"
+    assert ledger.get(item.repo, item.issue)["reviewed_sha"] == second
+    assert ledger.daily(ledger.calendar.day(datetime.now(UTC)))["adopted"] == 1

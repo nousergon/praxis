@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -102,3 +103,38 @@ def pull_state(transport: Transport, *, repo: str, number: int) -> PullState:
 
     removed, added = latest("removed_from_merge_queue"), latest("added_to_merge_queue")
     return "ejected" if removed and removed >= added else "open"
+
+
+def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
+                    adoption: dict[str, Any], approved: Callable[[], bool]) -> dict[str, Any]:
+    """Invalidate stale evidence or ask GitHub to merge the base into the owned PR branch."""
+    source, target = pull.get("head"), pull.get("base")
+    if not _is_dict(source) or not _is_dict(target):
+        return {}
+    source_repo = source.get("repo")
+    head, branch, base = source.get("sha"), source.get("ref"), target.get("ref")
+    if (pull.get("state") != "open" or pull.get("draft") is not False
+            or pull.get("number") != adoption["pull"] or branch != adoption["branch"]
+            or not _is_dict(source_repo) or source_repo.get("full_name") != repo
+            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+            or not isinstance(base, str) or not base or base == branch):
+        return {}
+    if head != adoption["head"]:
+        return {"state": "adopt_refreshed", "head": head}
+    if pull.get("mergeable") is not False and pull.get("mergeable_state") not in ("behind", "dirty"):
+        return {}
+    if approved():
+        return {}
+    base_head = target.get("sha")
+    if not isinstance(base_head, str) or not re.fullmatch(r"[0-9a-f]{40}", base_head):
+        return {}
+    try:
+        merged = transport("POST", f"/repos/{repo}/merges", {"base": branch, "head": base_head})
+    except GitHubError as exc:
+        if str(exc) == "HTTP 409":
+            return {}  # GitHub cannot resolve overlapping edits automatically.
+        raise
+    new_head = merged.get("sha") if _is_dict(merged) else None
+    if isinstance(new_head, str) and re.fullmatch(r"[0-9a-f]{40}", new_head) and new_head != head:
+        return {"state": "adopt_refreshed", "head": new_head}
+    return {}
