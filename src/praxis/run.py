@@ -524,7 +524,7 @@ class Runner:
             self.ledger.record_selection(now, selection)
             return "idle" if pairs else "budget_stop"
         reviewers = [r for r in reviewers if claim.visibility in seen[r]]
-        waiver = claim.specification.get("complexity") in waivable(rule, drafter)
+        waiver = claim.specification.get("complexity") in self.lands_unreviewed(rule, drafter, job=claim.job)
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers, waived=waiver,
                          item=f"{claim.repo}#{claim.issue}")
@@ -545,8 +545,18 @@ class Runner:
         row, seen = self.models[drafter], {name: self.models[name]["visibility"] for name in self.models}
         reviewed = tuple(v for v in seen[drafter] if any(v in seen[r] for r in reviewers))
         lanes = ((tuple(row["draft"]), COMPLEXITIES if drafter in self.agents else (), reviewed),
-                 (tuple(c for c in row["draft"] if c in waivable(rule, drafter)), (), tuple(seen[drafter])))
+                 (tuple(c for c in row["draft"] if c in self.lands_unreviewed(rule, drafter, job="")), (),
+                  tuple(seen[drafter])))
         return [lane for lane in lanes if (lane[0] or lane[1]) and lane[2]]
+
+    @staticmethod
+    def lands_unreviewed(rule: tuple[tuple[str, ...], tuple[str, ...]], drafter: str, *,
+                         job: str) -> tuple[str, ...]:
+        """Pure. The complexities whose claim by `drafter` lands on checks alone under the waiver
+        `rule`: none for an agent job (`Claim.job`), whose split or rewrite no waiver lands
+        unreviewed. The one home for that rule: `claim_filters` claims by it and `pick` records the
+        claim's waiver by it."""
+        return () if job else waivable(rule, drafter)
 
     def agent_lanes(self) -> tuple[dict[str, list[str]], ...]:
         """Every agent-job filter any configured agent lane may ever claim with, for the stranded

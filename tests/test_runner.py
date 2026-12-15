@@ -874,6 +874,20 @@ def test_an_agent_lane_files_a_reviewed_split_and_the_item_ends_refiled(ledger: 
     assert ledger.get("example/project", 2)["stage"] == "ready"
 
 
+def test_an_agent_job_claimed_under_a_review_waiver_records_review_required(ledger: Ledger) -> None:
+    """A low agent job under an active low waiver was recorded `waived=True` although its split went
+    through cross-family review: the waiver never applies to an agent job."""
+    stop_for_an_agent(ledger)
+    adapters = JobAdapters()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"],
+                    review_waiver={"active": True, "complexities": ["low"]})
+    assert runner.once() == "refiled"
+    assert adapters.effects[-3:] == ["draft", "review", "file"]
+    selection = ledger.execute(
+        "SELECT budget_metrics->'selection' AS s FROM praxis.sweep_day ORDER BY day DESC LIMIT 1")[0]["s"]
+    assert selection["waived"] is False
+
+
 def test_agent_lane_claims_low_mid_agent_jobs(ledger: Ledger) -> None:
     """An agent lane whose model drafts only high items left every low and mid item stopped for an
     agent without a lane. An agent job pushes no draft, so the lane takes it at any complexity, while
