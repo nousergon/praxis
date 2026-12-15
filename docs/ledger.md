@@ -78,7 +78,7 @@ the native configuration.
 Every non-landing outcome records what it is, so a failure is not re-drafted when its cause is the
 item's specification or the operator's configuration:
 
-- `claimed_done_gate_red`: the drafter's evidenced `NO-CHANGE: done` claim was checked at the
+- `claimed_done_gate_red`: the drafter's typed done claim (`records.DoneClaim`) was checked at the
   unchanged base, and the landing gate was red. No reviewer is called, no close runs, and the item
   waits for a person; the evidence names the base and the gate's detail.
 - `spec_blocked`: the drafter says the work needs a file outside the issue's Files, a tool, or an

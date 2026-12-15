@@ -26,6 +26,7 @@ packages = ["src/praxis"]
 "src/praxis/ledger_item.schema.json" = "praxis/ledger_item.schema.json"
 "src/praxis/review_verdict.schema.json" = "praxis/review_verdict.schema.json"
 "src/praxis/gate_verdict.schema.json" = "praxis/gate_verdict.schema.json"
+"src/praxis/drafter_answer.schema.json" = "praxis/drafter_answer.schema.json"
 
 [tool.ruff]
 line-length = 110

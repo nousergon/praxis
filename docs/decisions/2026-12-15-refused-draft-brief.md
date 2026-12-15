@@ -23,8 +23,9 @@ to fix.
    reason leads with `REVIEW_REFUSED` or `CHECKS_REFUSED` (`ledger.REJECTED`). Reason text only
    displays head and branch and is never parsed, because it repeats a reviewer's or gate's words.
 3. **Bounded by the review bound, cut only between hunks.** The brief fits `REVIEW_DIFF_BYTES`,
-   the bound the reviewer is held to. Past it, `patch_brief` takes every located hunk, then the
-   rest of the located files, then other hunks in patch order, and names what it left out.
+   the bound the reviewer is held to, located hunks included. Past it, `patch_brief` takes, each
+   while it fits, the located hunks, then the rest of the located files, then other hunks in patch
+   order, and names what it left out.
 4. **Locations are structured data, never read from prose.** See below.
 
 ## Locations: SARIF-style structured data
@@ -41,17 +42,27 @@ verdicts that carry it:
   `--outputjson` (`file`, `range.start.line`, `range.end.line`, zero-based), pytest junit XML or
   `--report-log` (`file`, `line`). `properties` is SARIF's property bag for a gate's own extras.
 - `records.ReviewVerdict` with `records.Finding` (a SARIF result: `message` and `locations`): a
-  reviewer's answer on every transport, parsed only by `model_validate_json`. Its JSON Schema is
-  the credit transport's forced tool input and is shipped as `review_verdict.schema.json` for a
-  CLI that takes an output schema.
+  reviewer's whole answer on every transport, parsed only by `model_validate_json`. Its JSON
+  Schema is the credit transport's forced tool input, an `events` (codex exec) reviewer's
+  `--output-schema` (the shipped `review_verdict.schema.json`), and told in full to any other
+  transport, whose whole reply must be the object.
+- `records.DoneClaim` (or `records.Proposal`, told apart by `action`, `records.DRAFTER_ANSWER`):
+  a drafter's whole answer when it changes nothing. A done claim's `locations` reuse
+  `records.Location` (a test is the lines of its function, so no test-id field is needed),
+  with typed `commits` and `pulls`; `evidence` is shown, never searched.
 
-A verdict that fails its contract is refused with the failed fields named (fail closed): a review
-is not accepted, and a red gate's refusal records why (`dropped: {"invalid_verdict": 1}`). Nothing
-falls back to reading text. `adapters.locate` keeps a location only when its path is byte-equal to
+No answer is searched for JSON: a verdict or claim inside a fence or prose is refused. A verdict
+that fails its contract is refused with the failed fields named (fail closed): a review answer is
+no verdict, recorded and counted, and the next reviewer is asked; a red gate's refusal records why
+(`dropped: {"invalid_verdict": 1}`); a drafter's answer is no claim. Nothing falls back to reading
+text. `adapters.locate` keeps a location only when its path is byte-equal to
 one the draft changed (`git diff --name-only -z`, read as bytes), records it once, caps the record
 at 50, and counts each dropped location by reason. With no location, the brief keeps patch order:
-nothing is guessed. The daily report (`ledger.refused_drafts`) counts located and unlocated
-refusals and dropped locations by reason, so an emitter that gives none, or wrong ones, shows.
+nothing is guessed. Each refused draft's record holds the filtered locations once; history keeps
+only the findings' messages for display. The daily report (`ledger.refused_drafts`) counts, on the
+day each entry was written, located and unlocated refusals and dropped locations by reason, with
+reviewer answers that were no verdict under `invalid_verdict`, so an emitter that gives none, or
+wrong ones, shows.
 
 ## Rejected: free-text location matching
 
@@ -67,7 +78,9 @@ this change, and each round found another class of false or missed location:
 | Non-overlapping search per path | `xa.py a.py a.py:7`: an invalid occurrence consumed the valid one |
 | Every candidate, longest overall wins | `a.py:7, b.py:9` with `7, b.py` changed replaced both true ones |
 | POSIX leftmost-longest tokenizer | still a heuristic: prose decides what a location is |
+| One verdict object searched for in a reply | a verdict-shaped example in prose was taken as the answer |
+| `path:line` and `path::test` read from a `NO-CHANGE: done` line | the same class, on the done path |
 
 A location is a fact the tool that found the failure already knows; recovering it from prose that
-tool or a model wrote is guessing. The tokenizer, its tests and every text reader of evidence were
-deleted.
+tool or a model wrote is guessing. The tokenizer, the JSON scavenger, the done-line extractor, their
+tests and every text reader of evidence were deleted.

@@ -362,16 +362,20 @@ class RequeueOutcome:
 
 
 def refused_drafts(evidence: list[object]) -> dict[str, Any]:
-    """Pure. How the refused drafts' records (`records.RejectedDraft`) among history `evidence`
-    were located: `located` with at least one structured location, `unlocated` with none (their
-    brief falls back to patch order, `adapters.patch_brief`), and the given locations not recorded,
-    by reason (`adapters.locate`). A rise in `dropped` means a gate or reviewer gives locations the
-    draft did not change or the record refuses: fix its emitter."""
-    records = [validated(REJECTED_DRAFT, e["rejected"]) for e in evidence if _is_dict(e) and "rejected" in e]
+    """Pure. How the refused drafts' records (`records.RejectedDraft`) among one day's history
+    `evidence` were located: `located` with at least one structured location, `unlocated` with none
+    (their brief keeps patch order, `adapters.patch_brief`), and the given locations not recorded,
+    by reason (`adapters.locate`). `invalid_verdict` also counts each reviewer answer that was no
+    valid verdict (`invalid_verdicts`). A rise in `unlocated` or `dropped` means a gate or reviewer
+    gives no locations, or wrong ones: fix its emitter."""
+    entries = [e for e in evidence if _is_dict(e)]
+    records = [validated(REJECTED_DRAFT, e["rejected"]) for e in entries if "rejected" in e]
     dropped: dict[str, int] = {}
     for record in records:
         for reason, n in record["dropped"].items():
             dropped[reason] = dropped.get(reason, 0) + n
+    if invalid := sum(int(e["invalid_verdicts"]) for e in entries if "invalid_verdicts" in e):
+        dropped["invalid_verdict"] = dropped.get("invalid_verdict", 0) + invalid
     located = sum(bool(record["locations"]) for record in records)
     return {"located": located, "unlocated": len(records) - located, "dropped": dropped}
 
@@ -956,7 +960,12 @@ class Ledger:
         result["chain_errors"] = sum(bool(r["chain_error"]) for r in rows)
         result["expired_leases"] = sum(any(
             str(h.get("reason", "")).startswith("lease expired") for h in r["history"]) for r in rows)
-        result["refused_drafts"] = refused_drafts([h.get("evidence") for r in rows for h in r["history"]])
+        # Each refusal once, on the day its entry was written, whatever day its item was claimed.
+        result["refused_drafts"] = refused_drafts([row["evidence"] for row in self._execute("""
+            SELECT h->'evidence' evidence FROM praxis.issue_ledger, jsonb_array_elements(history) h
+            WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
+              AND (h->'evidence' ? 'rejected' OR h->'evidence' ? 'invalid_verdicts')
+            """, (ENGINE, start, end))])
         result["ready"] = self._execute("SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND "
                                         "stage='ready'", (ENGINE,))[0]["n"]
         result["complete_day"] = end <= datetime.now(UTC)

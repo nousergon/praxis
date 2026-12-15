@@ -42,6 +42,8 @@ VISIBILITIES: tuple[Visibility, ...] = get_args(Visibility)
 MARK = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: An exact commit: the one declaration of a head SHA's form.
 SHA = re.compile(r"[0-9a-f]{40}")
+#: A commit as a person names it: 7 to 40 lowercase hex digits.
+COMMIT = re.compile(r"[0-9a-f]{7,40}")
 #: Every character `str.isspace` calls blank, spelled out: the shorthand `\s` means a different set
 #: in Python, ECMA-262 and the validator's own engine, so the published schema and the runtime would
 #: disagree about a value such as U+001C (`tests/test_records.py` checks this list against `isspace`).
@@ -329,6 +331,52 @@ class GateVerdict(BaseModel):
     properties: dict[str, object] = {}
 
 
+class DoneClaim(BaseModel):
+    """A drafter's claim that the base already meets the issue's acceptance: its whole final answer,
+    parsed only through `DRAFTER_ANSWER` (`adapters.drafter_answer`). `evidence` is for people;
+    `locations` (a test is the lines of its function), `commits` and `pulls` are what the runner
+    checks at the base (`adapters.done_evidence`)."""
+    model_config = CONTRACT
+    action: Literal["done"]
+    evidence: Text
+    locations: list[Location] = []
+    commits: list[Annotated[str, _Pattern(_whole(COMMIT))]] = []
+    pulls: list[Positive] = []
+
+
+class Acceptance(BaseModel):
+    """A proposed issue's one observable acceptance: a file, a named test (`path::test`), a
+    command or an S3 object, and its expected result."""
+    model_config = CONTRACT
+    kind: Literal["file", "test", "command", "s3"]
+    target: str
+    expected: str
+
+
+class ProposedIssue(BaseModel):
+    """One replacement issue an agent job proposes: its title, each file to change with its
+    instruction, the base files it reads, and its acceptance (`adapters.proposal_issue`)."""
+    model_config = CONTRACT
+    title: str
+    changes: dict[str, str]
+    inputs: list[str]
+    acceptance: Acceptance
+
+
+class Proposal(BaseModel):
+    """An agent job's split (2 or more issues) or rewrite (one issue): its whole final answer,
+    parsed only through `DRAFTER_ANSWER`."""
+    model_config = CONTRACT
+    action: Literal["split", "rewrite"]
+    issues: list[ProposedIssue]
+    reason: str = ""
+
+
+#: A drafter's structured final answer when it changes nothing: a done claim or a proposal, told
+#: apart by `action`. Anything else is not one (a `NO-CHANGE:` line says why it changed nothing).
+DrafterAnswer = Annotated[DoneClaim | Proposal, Field(discriminator="action")]
+
+
 @with_config(CLOSED)
 class RejectedDraft(TypedDict):
     """A pushed draft that review or checks refused, as the runner records it in that refusal's
@@ -343,6 +391,7 @@ class RejectedDraft(TypedDict):
 
 
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
+DRAFTER_ANSWER: TypeAdapter[DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
 REJECTED_DRAFT: TypeAdapter[RejectedDraft] = TypeAdapter(RejectedDraft)
 REJECTED_DRAFTS: TypeAdapter[list[RejectedDraft]] = TypeAdapter(list[RejectedDraft])
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
@@ -351,7 +400,8 @@ LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
 SCHEMAS: dict[str, TypeAdapter[Any]] = {"work_policy.schema.json": WORK_POLICY,
                                         "ledger_item.schema.json": ISSUE,
                                         "review_verdict.schema.json": TypeAdapter(ReviewVerdict),
-                                        "gate_verdict.schema.json": TypeAdapter(GateVerdict)}
+                                        "gate_verdict.schema.json": TypeAdapter(GateVerdict),
+                                        "drafter_answer.schema.json": DRAFTER_ANSWER}
 
 
 def _location(loc: tuple[int | str, ...]) -> str:

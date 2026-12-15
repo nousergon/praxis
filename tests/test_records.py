@@ -109,6 +109,9 @@ VALID: dict[str, dict[str, Any]] = {
     "review_verdict.schema.json": {
         "head": HEAD, "verdict": "findings", "reason": "r",
         "findings": [{"message": "m", "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}]},
+    "drafter_answer.schema.json": {
+        "action": "done", "evidence": "e", "locations": [{"path": "src/a.py", "startLine": 1, "endLine": 2}],
+        "commits": ["abc1234"], "pulls": [42]},
     "gate_verdict.schema.json": {
         "failed_step": "lint", "ok": False, "failing": ["t"], "detail": "d",
         "locations": [{"path": "src/a.py", "startLine": 1, "endLine": 1}], "properties": {"k": "v"}},

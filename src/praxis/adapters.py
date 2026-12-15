@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
+from importlib import resources
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TypeGuard, assert_never
 
@@ -39,16 +40,19 @@ from praxis.process import (
 )
 from praxis.publication import decide, sent
 from praxis.records import (
+    DRAFTER_ANSWER,
     REJECTED_DRAFTS,
+    DoneClaim,
     DropReason,
     GateVerdict,
     Location,
-    ReviewVerdict,
+    Proposal,
+    ProposedIssue,
     refusal,
     validated,
 )
 from praxis.telemetry import Spool, receipt
-from praxis.verdict import VERDICT_TOOL, OutputForm, cli_text, one_object, review_verdict
+from praxis.verdict import VERDICT_TOOL, OutputForm, cli_text, review_verdict
 
 AdapterStep = Literal["budget", "draft", "review", "check", "land", "state", "probe", "release", "close",
                       "file"]
@@ -92,17 +96,29 @@ GATE = ("When you finish, the runner commits your changes and runs the repositor
 #: The paths the runner cannot push (the operator's `unpushable` prefixes, e.g. its token holds no
 #: workflows permission): told before the task, and a change under one is refused before any push.
 UNPUSHABLE = "Never change files under these paths; the runner cannot push them:\n"
+#: The drafter's structured answers' JSON Schemas (`records.DoneClaim`, `records.Proposal`), told in
+#: the prompt: one home for each shape.
+DONE_SCHEMA = json.dumps(DoneClaim.model_json_schema(), separators=(",", ":"))
+PROPOSAL_SCHEMA = json.dumps(Proposal.model_json_schema(), separators=(",", ":"))
+#: The shipped review verdict schema (`records.ReviewVerdict`), given to an `events` (codex exec)
+#: reviewer as its structured-output schema (`native_call`).
+#: Why a prose `NO-CHANGE: done` line closes nothing.
+DONE_LINE = "a done claim is the whole answer as one JSON object (records.DoneClaim), never a line"
+REVIEW_SCHEMA = str(resources.files("praxis") / "review_verdict.schema.json")
 #: A drafter that changes nothing says why, so its needs_fix names a cause with its own fix: the base
-#: already meets the acceptance (`done`), the issue does not say what to change (`unclear`), or the
-#: work needs a file, tool or decision the draft does not have (`blocked`). 2026-12-09: 17 of 60
+#: already meets the acceptance (a typed done claim, `records.DoneClaim`, its whole answer), the
+#: issue does not say what to change (`unclear`), or the work needs a file, tool or decision the
+#: draft does not have (`blocked`). 2026-12-09: 17 of 60
 #: subscription-CLI claims ended "draft made no changes", and nothing said which of the three it was.
-NO_CHANGE = ("If this issue needs no change at this base, or you cannot make the change, change nothing "
-             "and end your answer with exactly one line `NO-CHANGE: <kind>: <evidence>`, where <kind> is "
-             "done (the base already meets the acceptance: name each file and line that shows it as "
-             "`path:line` or `path:first-last`, or a test as `path::test_name`, and the commit or pull "
-             "request that made the change if you know it), unclear (the issue does not say what to change: "
-             "name the open question) or "
-             "blocked (the work needs a file, tool or decision you do not have: name it).\n")
+NO_CHANGE = ("If this issue needs no change at this base, or you cannot make the change, change nothing. "
+             "If the base already meets the acceptance, your whole final answer is one JSON object, "
+             "nothing before or after it, matching this JSON Schema (a done claim; give each file and "
+             "line range that shows it as a location, a test as the lines of its function, and the "
+             "commits or pull requests that made the change): " + DONE_SCHEMA + "\nOtherwise end your "
+             "answer with exactly one line `NO-CHANGE: <kind>: <evidence>`, where <kind> is unclear (the "
+             "issue does not say what to change: name the open question) or blocked (the work needs a "
+             "file, tool or decision you do not have: name it).\n")
+#: A `done` line is still shown in the reason, but it claims nothing: a done claim is typed.
 NO_CHANGE_LINE = re.compile(r"(?mi)^[\s`*>-]*NO-CHANGE:\s*(done|unclear|blocked)\b[\s`*:.,;-]*(.*?)[\s`*]*$")
 #: A CLI drafter has no shell and runs no gate itself, so the runner hands its red gate back: a new
 #: session in the same worktree, told what is red, at most SEND_BACKS times and only while the step has
@@ -125,8 +141,8 @@ EARLIER = ("An earlier draft of this issue failed; its changes are not in this w
            "do not repeat it. Each failure, as its code and evidence:\n")
 FAILURE_CHARS = 1500
 #: An agent job (`ledger.Claim.job`): an item stopped for an agent, briefed with its stop instead of
-#: the implementation task. It changes no file. It closes the issue through the found-done line
-#: (NO_CHANGE `done`), or proposes replacement issues (PROPOSAL) that a reviewer of another family
+#: the implementation task. It changes no file. It closes the issue through a typed done claim
+#: (NO_CHANGE), or proposes replacement issues (PROPOSAL) that a reviewer of another family
 #: checks before the operator's `file_command` files them for intake.
 AGENT_JOB = ("This issue stopped for an agent. Do not implement it and change no files. Its stop, as "
              "`to_agent: <action> (<code>): <evidence>`:\n")
@@ -146,9 +162,9 @@ MAX_LOCATIONS = 50
 #: What stands for a named draft whose head the remote no longer serves.
 REJECTED_GONE = "its head is not readable from the remote"
 PROPOSAL = (
-    "If the stop permits closing and the work is already done, use NO-CHANGE: done. Otherwise split into "
-    "independent issues when there are multiple acceptance criteria, or rewrite one issue with one "
-    "criterion. Each issue must be draftable at this base. List every file to edit or "
+    "If the stop permits closing and the work is already done, answer with a done claim. Otherwise "
+    "split into independent issues when there are multiple acceptance criteria, or rewrite one issue "
+    "with one criterion. Each issue must be draftable at this base. List every file to edit or "
     "create under changes, with precise implementation instructions. List required read-only source "
     "files under inputs. Check that the required inputs (such as the exact producer schema, field "
     "values and versions) are readable at this base or supplied in the specification. Carry supplied "
@@ -156,7 +172,8 @@ PROPOSAL = (
     "first, stop with NO-CHANGE: blocked and name the missing fact or prerequisite. Do not invent it. "
     "Give one observable expected result for one concrete file, named test, command or S3 object key "
     "per issue. For production evidence, name the code the drafter can change and the exact result "
-    "that will be observed. End a split or rewrite with one JSON object of this form:\n"
+    "that will be observed. Your whole final answer for a split or rewrite is one JSON object, nothing "
+    "before or after it, matching this JSON Schema: " + PROPOSAL_SCHEMA + "\nFor example:\n"
     '{"action":"rewrite","issues":[{"title":"Validate the input version",'
     '"changes":{"src/reader.py":"Require version 2","tests/test_reader.py":"Assert version 2 is accepted"},'
     '"inputs":["schemas/input.json"],'
@@ -297,22 +314,15 @@ def cli_note(result: dict[str, Any]) -> str:
             + (", error" if result["is_error"] else "") + ")")
 
 
-#: A drafter's `done` evidence: a location (`path:line`, `path:first-last` or `path::test_name`), a
-#: commit (7-40 hex) and a pull request (`#N`, `PR N`, `/pull/N`).
-CITED_LINES = re.compile(r"([\w./-]+\.[A-Za-z0-9]+):([0-9]{1,6})(?:-([0-9]{1,6}))?")
-CITED_TEST = re.compile(r"([\w./-]+\.py)::(test_\w+)")
-CITED_COMMIT = re.compile(r"\b[0-9a-f]{7,40}\b")
-CITED_PULL = re.compile(
-    r"(?:\bPR\s?#?|/pull/|(?<![\w/])#)([0-9]{1,7})\b")
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
 
 
 def patch_brief(files: list[tuple[str, str]], cited: list[Location], room: int) -> tuple[str, int]:
     """Pure. A patch, given per file as (Git's path, that file's unified diff), as a brief within
     `room` bytes, and the bytes it used. A patch that fits is returned whole. Else it is cut only
-    between whole hunks, chosen in this order: every hunk covering a line `cited` names (recorded
-    with the refusal, `locate`), even past `room`, so no cited hunk is ever left out; then the
-    other hunks of a cited file; then any other hunk, in patch order while they fit. Each chosen
+    between whole hunks, chosen within `room` in this order: every hunk covering a line `cited`
+    names (recorded with the refusal, `locate`); then the other hunks of a cited file; then any
+    other hunk, in patch order, each while it fits. Each chosen
     file keeps its header; what was left out is named per file with its hunk count and size
     (2026-12-15: a checks refusal after a waived review cited the last line of a 161,846-byte
     patch, and the whole patch was omitted)."""
@@ -340,7 +350,7 @@ def patch_brief(files: list[tuple[str, str]], cited: list[Location], room: int) 
         for f, (_, header, ranked) in enumerate(ranked_files):
             for h, (hunk_rank, hunk) in enumerate(ranked):
                 cost = len(hunk.encode()) + (0 if f in opened else len(header.encode()))
-                if hunk_rank == rank and (rank == 0 or used + cost <= room):
+                if hunk_rank == rank and used + cost <= room:
                     chosen.add((f, h))
                     opened.add(f)
                     used += cost
@@ -393,15 +403,14 @@ def proposal_path(value: object) -> TypeGuard[str]:
             and ".." not in value.split("/") and PurePosixPath(value).as_posix() == value and value != ".")
 
 
-def proposal_issue(item: object, repo: str, source_exists: Callable[[str], bool],
+def proposal_issue(item: ProposedIssue, repo: str, source_exists: Callable[[str], bool],
                    unpushable: tuple[str, ...]) -> dict[str, str]:
-    """Render the validated replacement into the existing issue filing and intake format."""
-    if not _is_dict(item) or set(item) != {"title", "changes", "inputs", "acceptance"}:
-        raise ValueError("each replacement needs title, changes, inputs and one structured acceptance")
-    title, changes, inputs, check = (item[k] for k in ("title", "changes", "inputs", "acceptance"))
+    """Render the validated replacement (`records.ProposedIssue`) into the existing issue filing and
+    intake format, after the checks its schema cannot state (the base, the drafter's paths)."""
+    title, changes, inputs = item.title, item.changes, item.inputs
     if not proposal_line(title) or len(title.strip()) > TITLE_CHARS:
         raise ValueError("replacement title is missing or over its bound")
-    if not _is_dict(changes) or not changes:
+    if not changes:
         raise ValueError("missing writable files and implementation instructions")
     edits: list[str] = []
     for path, instruction in changes.items():
@@ -410,8 +419,6 @@ def proposal_issue(item: object, repo: str, source_exists: Callable[[str], bool]
         if path.startswith(unpushable):
             raise ValueError(f"file is not writable by the drafter: {path}")
         edits.append(f"- `{path}`: {instruction.strip()}")
-    if not _is_list(inputs):
-        raise ValueError("inputs must list the required base files")
     sources: list[str] = []
     for path in inputs:
         if not proposal_path(path):
@@ -419,11 +426,8 @@ def proposal_issue(item: object, repo: str, source_exists: Callable[[str], bool]
         if not source_exists(path):
             raise ValueError(f"required input is missing at the base: {path}")
         sources.append(f"- `{path}`")
-    if not _is_dict(check) or set(check) != {"kind", "target", "expected"}:
-        raise ValueError("each replacement needs exactly one acceptance with kind, target and expected")
-    kind, target, expected = (check[k] for k in ("kind", "target", "expected"))
-    if (kind not in ("file", "test", "command", "s3") or not proposal_line(target) or "`" in target
-            or not proposal_line(expected)):
+    kind, target, expected = item.acceptance.kind, item.acceptance.target, item.acceptance.expected
+    if not proposal_line(target) or "`" in target or not proposal_line(expected):
         raise ValueError("acceptance needs a file, test, command or S3 key and a concrete expected result")
     target = target.strip()
     if kind in ("file", "test"):
@@ -445,20 +449,27 @@ def proposal_issue(item: object, repo: str, source_exists: Callable[[str], bool]
     return {"title": title.strip(), "body": body}
 
 
-def proposal(answer: str, repo: str, source_exists: Callable[[str], bool],
-             unpushable: tuple[str, ...]) -> tuple[dict[str, Any] | None, str]:
-    """Validate a split or rewrite before a reviewer sees it, or name the missing requirement."""
+def drafter_answer(answer: str) -> DoneClaim | Proposal | str:
+    """A drafter's whole final answer as its structured contract (`records.DRAFTER_ANSWER`: a done
+    claim or a proposal), parsed only by `validate_json`, or why it is not one. Nothing is searched
+    for inside the answer: a claim wrapped in prose or a fence is refused."""
     try:
-        offer = one_object(answer or "", "issues")
-        action, raw_issues = offer.get("action"), offer.get("issues")
-        if action not in ("split", "rewrite") or not _is_list(raw_issues):
-            return None, "the proposal names no split or rewrite"
-        if not (2 <= len(raw_issues) <= PROPOSAL_ISSUES if action == "split" else len(raw_issues) == 1):
-            return None, f"a {action} of {len(raw_issues)} issue(s)"
-        parsed = [proposal_issue(item, repo, source_exists, unpushable) for item in raw_issues]
+        return DRAFTER_ANSWER.validate_json(answer)
+    except ValidationError as error:
+        return "the answer is not one done claim or proposal: " + refusal(error)
+
+
+def proposal(offer: Proposal, repo: str, source_exists: Callable[[str], bool],
+             unpushable: tuple[str, ...]) -> tuple[dict[str, Any] | None, str]:
+    """Check a validated split or rewrite before a reviewer sees it, or name the missing requirement."""
+    count = len(offer.issues)
+    if not (2 <= count <= PROPOSAL_ISSUES if offer.action == "split" else count == 1):
+        return None, f"a {offer.action} of {count} issue(s)"
+    try:
+        parsed = [proposal_issue(item, repo, source_exists, unpushable) for item in offer.issues]
     except ValueError as exc:
         return None, str(exc)
-    return {"action": action, "issues": parsed, "reason": failure_tail(str(offer.get("reason") or ""))}, ""
+    return {"action": offer.action, "issues": parsed, "reason": failure_tail(offer.reason)}, ""
 
 
 def final_answer(output: str, form: str) -> str:
@@ -507,13 +518,14 @@ def locate(changed: set[bytes], given: list[Location]) -> tuple[list[Location], 
     return found, dropped
 
 
-def red_detail(exc: CommandFailed) -> str:
-    """Why a gate said red, from its stdout verdict when it prints one, masked and bounded.
+def red_detail(exc: CommandFailed, verdict: GateVerdict | str) -> str:
+    """Why a gate said red, from its parsed stdout verdict (`gate_verdict`), masked and bounded, or
+    its refusal and stdout tail when it gave none.
 
     A box-style gate prints `{"failed_step", "failing", "detail"}` on stdout and only a
     banner on stderr, so the stderr tail alone never names the failing step or test.
     """
-    output, verdict = exc.output, gate_verdict(exc)
+    output = exc.output
     if isinstance(verdict, GateVerdict):
         parts = [f"{verdict.failed_step} red"]
         if verdict.failing:
@@ -610,7 +622,8 @@ class GitAdapters:
                     step: str, timeout: float | None = None) -> tuple[str, dict[str, Any]]:
         """One configured agent command: its prompt on stdin or as the last argument."""
         spec = self.models[name]
-        argv = spec[step + "_argv"] + ([prompt] if spec["prompt"] == "arg" else [])
+        schema = ["--output-schema", REVIEW_SCHEMA] if step == "review" and spec["output"] == "events" else []
+        argv = spec[step + "_argv"] + schema + ([prompt] if spec["prompt"] == "arg" else [])
         emit = Spool(Path(self.config["trace_spool"])).emit
         with receipt(emit, run_id=payload.get("run_id", payload["claim"]), source="praxis-" + name,
                      family=spec["family"], step=step, granularity="cli-session", model=None) as event:
@@ -810,8 +823,8 @@ class GitAdapters:
         if key not in self.verdicts:
             try:
                 red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree)
-                self.verdicts[key] = (f"{red_detail(red)}\n{masked(red.output)[-RED_CHARS:]}\n{red.detail}"
-                                      if red else "")
+                self.verdicts[key] = (f"{red_detail(red, gate_verdict(red))}\n"
+                                      f"{masked(red.output)[-RED_CHARS:]}\n{red.detail}" if red else "")
             except subprocess.TimeoutExpired:
                 self.verdicts[key] = "the landing gate did not finish before the draft step deadline"
             except GateNotStarted as exc:
@@ -910,9 +923,14 @@ class GitAdapters:
                         "reason": f"credit closed before a call was sent: {exc}"}
         family = spec["family"]
         why = why or self.surface(tree, base, files, unpushable, answer)
-        kind, evidence = no_change_line(answer)
-        if why.startswith("draft made no changes") and kind == "done" and self.config.get("close_command"):
-            found, missing = self.done_evidence(tree, base, evidence)
+        kind, _ = no_change_line(answer)
+        # A drafter that changed nothing and gave no NO-CHANGE line may have answered with its typed
+        # claim (`records.DRAFTER_ANSWER`): its whole answer, or why it is none.
+        claim = drafter_answer(answer) if why.startswith("draft made no changes") and not kind else None
+        if kind == "done":
+            why += "; " + DONE_LINE
+        if isinstance(claim, DoneClaim) and self.config.get("close_command"):
+            found, missing = self.done_evidence(tree, base, claim)
             if not missing:
                 return {"drafted": False, "pushed": False, "found_done": found, "base": base,
                         "family": family, "reason": why + note}
@@ -920,10 +938,10 @@ class GitAdapters:
         if job:
             # An agent job never pushes: a proposal goes to review and the file command, else it ends
             # with why it proposed nothing.
-            offer, wrong = None, ""
-            if why.startswith("draft made no changes") and not kind:
+            offer, wrong = None, claim if isinstance(claim, str) else ""
+            if isinstance(claim, Proposal):
                 offer, wrong = proposal(
-                    answer, payload["repo"],
+                    claim, payload["repo"],
                     lambda path: self.git(tree, "ls-tree", "--format=%(objecttype)",
                                           base, "--", path) == "blob",
                     unpushable,
@@ -949,18 +967,19 @@ class GitAdapters:
         self.git(tree, "push", "origin", f"HEAD:refs/heads/{branch}")
         return {"head": head, "base": base, "branch": branch, "target": target, "family": family}
 
-    def done_evidence(self, tree: Path, base: str, evidence: str) -> tuple[dict[str, Any], str]:
-        """Deterministic. A `done` claim's evidence read from the base itself: the cited locations
-        that exist, their excerpts, the commits that last changed those lines (`git blame`) plus any
-        cited commit that is in the base's history, and any cited pull request. Returns the evidence
-        and "" when it has at least one location and one commit or pull request, else what is missing
-        (fail closed: the claim is then an ordinary needs_fix)."""
+    def done_evidence(self, tree: Path, base: str, claim: DoneClaim) -> tuple[dict[str, Any], str]:
+        """Deterministic. A done claim (`records.DoneClaim`) checked at the base itself: its locations
+        that exist there, their excerpts, the commits that last changed those lines (`git blame`) plus
+        each claimed commit that is in the base's history, and the claimed pull requests. Returns the
+        evidence and "" when it has at least one location and one commit or pull request, else what
+        is missing (fail closed: the claim is then an ordinary needs_fix). Only the claim's typed
+        fields are read; its `evidence` text is shown, never searched."""
         excerpts: list[str] = []
         locations: list[str] = []
         commits: dict[str, str] = {}
-        for path, first, last in CITED_LINES.findall(evidence):
+        for location in claim.locations:
+            path, start, end = location.path, location.startLine, location.endLine
             lines = self.read_base(tree, path)
-            start, end = int(first), int(last or first)
             if lines is None or not 1 <= start <= end <= len(lines):
                 continue
             locations.append(f"{path}:{start}" + (f"-{end}" if end != start else ""))
@@ -971,24 +990,18 @@ class GitAdapters:
                 blame = self.git(tree, "blame", "--porcelain", "-L", f"{start},{end}", base, "--", path)
             for sha in re.findall(r"(?m)^([0-9a-f]{40}) [0-9]+ [0-9]+", blame):
                 commits.setdefault(sha, "")
-        for path, test in CITED_TEST.findall(evidence):
-            lines = self.read_base(tree, path)
-            at = next((n for n, line in enumerate(lines or [], 1)
-                       if re.match(rf"\s*(?:async\s+)?def {test}\(", line)), None)
-            if at is not None and lines is not None:
-                locations.append(f"{path}::{test}")
-                excerpts += [f"{path}:{n}: {lines[n - 1]}" for n in range(at, min(len(lines), at + 10) + 1)]
-        for sha in CITED_COMMIT.findall(evidence):
+        for sha in claim.commits:
             with suppress(CommandFailed):
                 full = self.git(tree, "rev-parse", "--verify", "--quiet", sha + "^{commit}")
                 self.git(tree, "merge-base", "--is-ancestor", full, base)
                 commits.setdefault(full, "")
         for sha in list(commits)[:10]:
             commits[sha] = self.git(tree, "log", "-1", "--format=%s", sha)
-        pulls = sorted({f"#{n}" for n in CITED_PULL.findall(evidence)})
+        pulls = [f"#{n}" for n in sorted(set(claim.pulls))]
         missing = ", ".join(name for name, ok in (("a location at this base", locations),
                                                   ("a commit or pull request", commits or pulls)) if not ok)
-        return ({"evidence": evidence, "locations": locations, "excerpts": excerpts[:EXCERPT_LINES],
+        return ({"evidence": failure_tail(claim.evidence), "locations": locations,
+                 "excerpts": excerpts[:EXCERPT_LINES],
                  "commits": [f"{sha[:12]} {subject}" for sha, subject in list(commits.items())[:10]],
                  "pulls": pulls}, missing)
 
@@ -1093,8 +1106,9 @@ class GitAdapters:
             raise ValueError("same-family or unknown review refused")
         family, transport = spec["family"], spec["transport"]
         answer = ("Answer only by calling the verdict tool. " if transport == "credit" else
-                  "Return one JSON object matching this JSON Schema, naming the exact head; give each "
-                  "finding the changed lines it concerns as locations: "
+                  "Your whole answer is one JSON object, nothing before or after it, matching this JSON "
+                  "Schema, naming the exact head; give each finding the changed lines it concerns as "
+                  "locations: "
                   + json.dumps(VERDICT_TOOL["input_schema"], separators=(",", ":")) + " ")
         prompt = (FOUND_DONE_REVIEW + answer + f"\nHead: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
@@ -1116,30 +1130,44 @@ class GitAdapters:
                   f"Specification: {json.dumps(payload['specification'])}\nDiff:\n{diff}")
         if why := self.unreadable(name, payload["specification"], prompt):
             raise Refusal(f"a public-only model may not read this issue: {why}")
-        verdict, usage, model = self.ask(name, tree, prompt, payload)
+        answer_text, usage, model = self.ask(name, tree, prompt, payload)
+        called = {"head": payload["head"], "family": family, "usage": usage, "model": model,
+                  "proposal_checked": bool(offer)}
+        try:
+            verdict = review_verdict(answer_text)
+        except ValueError as exc:
+            # Fail closed with the reason recorded: no verdict, so the runner asks the next reviewer
+            # and counts it (`ledger.refused_drafts`).
+            return {**called, "invalid_verdict": failure_tail(str(exc))}
         if transport != "credit" and verdict.head != payload["head"]:
             raise ValueError("review did not name the exact head")
         self.pinned(payload)
-        given = [] if found or offer else [loc for finding in verdict.findings for loc in finding.locations]
-        located = self.located(tree, base, payload["head"], given)
-        return {**verdict.model_dump(mode="json"), "head": payload["head"], "family": family, "usage": usage,
-                "model": model, "proposal_checked": bool(offer), **located}
+        # History keeps the findings' messages for display; their locations live only in the
+        # refused draft's record, filtered once (`located`, then `run.refused_draft`).
+        result = {**called, "verdict": verdict.verdict, "reason": verdict.reason,
+                  "findings": [finding.message for finding in verdict.findings]}
+        if found or offer or verdict.verdict == "pass":
+            return result
+        return {**result, **self.located(tree, base, payload["head"],
+                                         [loc for finding in verdict.findings for loc in finding.locations])}
 
     def ask(self, name: str, tree: Path, prompt: str,
-            payload: dict[str, Any]) -> tuple[ReviewVerdict, dict[str, Any], str | None]:
-        """One reviewer call by the row's transport: (verdict, usage, served model). Every transport's
-        answer is parsed only through the findings contract (`verdict.review_verdict`)."""
+            payload: dict[str, Any]) -> tuple[str, dict[str, Any], str | None]:
+        """One reviewer call by the row's transport: (its whole answer, usage, served model). The
+        caller parses the answer only through the findings contract (`verdict.review_verdict`): a
+        CLI's final message, a chat reply's text, or the forced tool call's input as the JSON it came
+        as. An `events` (codex exec) CLI is given the shipped schema as its output schema."""
         spec, run_id = self.models[name], payload.get("run_id", payload["claim"])
         transport: Transport = spec["transport"]
         match transport:
             case "cli":
                 output, usage = self.native_call(name, tree, prompt, payload, "review")
-                return review_verdict(cli_text(output, spec["output"])), usage, None
+                return cli_text(output, spec["output"]), usage, None
             case "chat":
                 result = self.client(name, payload).send([{"role": "user", "content": prompt}],
                                                          run_id=run_id, step="review")
                 text = "".join(b["text"] for b in result["content"] if b["type"] == "text")
-                return review_verdict(text), result["usage"], result["model"]
+                return text, result["usage"], result["model"]
             case "credit":
                 api = self.client(name)
                 if isinstance(api, ChatClient):
@@ -1152,7 +1180,7 @@ class GitAdapters:
                 if len(calls) != 1 or not _is_dict(calls[0]):
                     raise ValueError("review returned no single verdict call")
                 # The client hands the tool input decoded; it is read back as the JSON it came as.
-                return review_verdict(json.dumps(calls[0])), result["usage"], result["model"]
+                return json.dumps(calls[0]), result["usage"], result["model"]
             case _:
                 assert_never(transport)
 
@@ -1200,10 +1228,12 @@ class GitAdapters:
         if why := self.done_base_moved(payload, repo):
             return {"head": payload["head"], "passed": False, "detail": why, "measures": measures}
         if red:
-            return {"head": payload["head"], "passed": False, "detail": red_detail(red), "measures": measures,
-                    **self.located(tree, payload["base"], payload["head"],
-                                   verdict.locations if isinstance(verdict := gate_verdict(red), GateVerdict)
-                                   else [], invalid=not isinstance(verdict, GateVerdict))}
+            verdict = gate_verdict(red)
+            parsed = isinstance(verdict, GateVerdict)
+            located = self.located(tree, payload["base"], payload["head"],
+                                   verdict.locations if parsed else [], invalid=not parsed)
+            return {"head": payload["head"], "passed": False, "detail": red_detail(red, verdict),
+                    "measures": measures, **located}
         return {"head": payload["head"], "passed": True, "measures": measures}
 
     def located(self, tree: Path, base: str, head: str, given: list[Location],
@@ -1283,7 +1313,8 @@ class GitAdapters:
             prompt = ("This is a connectivity probe. Reply with only this JSON object: "
                       + json.dumps({"head": head, "verdict": "pass", "reason": "probe"}))
             with tempfile.TemporaryDirectory() as tree:
-                verdict, usage, model = self.ask(name, Path(tree), prompt, payload)
+                answer_text, usage, model = self.ask(name, Path(tree), prompt, payload)
+            verdict = review_verdict(answer_text)
             named = spec["transport"] == "credit" or verdict.head == head
             if verdict.verdict != "pass" or not named:
                 raise Refusal("probe answer was not the requested verdict")

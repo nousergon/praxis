@@ -313,20 +313,18 @@ def test_review_uses_exact_diff_and_records_usage(
 @pytest.mark.parametrize("text", [
     '```json\n{"verdict": "findings", "reason": "missing test"}\n```\nThe test for X is absent.',
     'Here is my review.\n{"verdict": "findings", "reason": "missing test"}',
-])
-def test_text_verdict_tolerates_fences_and_prose(text: str) -> None:
-    from praxis.verdict import review_verdict
-    assert review_verdict(text) == ReviewVerdict(verdict="findings", reason="missing test")
-
-
-@pytest.mark.parametrize("text", [
+    '{"verdict": "findings", "reason": "missing test"} Also see a.py:3.',
     "no json here",
     '{"verdict": "pass", "reason": "a"} {"verdict": "findings", "reason": "b"}',
 ])
-def test_text_verdict_refuses_missing_or_ambiguous_objects(text: str) -> None:
+def test_a_verdict_embedded_in_prose_is_refused(text: str) -> None:
+    """The whole answer is one verdict or none: a verdict-shaped object in a fence, after a preamble
+    or before a note is not searched for (`verdict.review_verdict`)."""
     from praxis.verdict import review_verdict
-    with pytest.raises(ValueError, match="single verdict"):
+    with pytest.raises(ValueError, match="review verdict refused: "):
         review_verdict(text)
+    assert review_verdict(' {"verdict": "findings", "reason": "missing test"}\n') == ReviewVerdict(
+        verdict="findings", reason="missing test")
 
 
 @pytest.mark.parametrize(("answer", "refused"), [
@@ -633,7 +631,7 @@ def test_value_error_from_praxis_keeps_its_message() -> None:
     child = subprocess.run([sys.executable, "-c",
                             "from praxis.verdict import review_verdict; review_verdict('no json')"],
                            capture_output=True, text=True)
-    assert failure_summary(child.stderr) == "ValueError: the answer holds no single verdict object"
+    assert failure_summary(child.stderr).startswith("ValueError: review verdict refused: Invalid JSON")
 
 
 def test_a_praxis_message_is_masked_and_bounded() -> None:
@@ -1094,7 +1092,8 @@ def events(text: str) -> list[str]:
 
 @pytest.mark.parametrize(("line", "reason"), [
     ("NO-CHANGE: done: scripts/x.py:12 already reads the meter",
-     "draft made no changes: the drafter says done: scripts/x.py:12 already reads the meter"),
+     "draft made no changes: the drafter says done: scripts/x.py:12 already reads the meter; "
+     "a done claim is the whole answer as one JSON object (records.DoneClaim), never a line"),
     ("`NO-CHANGE: unclear: which of the two pages should own the total?`",
      "draft made no changes: the drafter says unclear: which of the two pages should own the total?"),
     ("**NO-CHANGE: blocked** - needs .github/workflows/ci.yml, which is not declared",
@@ -1121,7 +1120,8 @@ def test_a_claude_result_drafters_no_change_line_reaches_the_reason(repository: 
     adapter.models["codex"] = {**adapter.models["codex"], "output": "result", "draft_argv": [
         sys.executable, "-c", f"import json; print(json.dumps({answer!r}))"]}
     assert adapter.invoke("draft", payload())["reason"] == (
-        "draft made no changes: the drafter says done: the baseline holds no entry for scripts/x.py "
+        "draft made no changes: the drafter says done: the baseline holds no entry for scripts/x.py; "
+        "a done claim is the whole answer as one JSON object (records.DoneClaim), never a line "
         "(cli: success, 4 turns, 0 permission denial(s))")
 
 
@@ -1283,9 +1283,19 @@ CLOSE_TOOL = [sys.executable, "-c", "import json, sys; from pathlib import Path;
               "print(json.dumps({'closed': True, 'comment_url': 'https://example.invalid/c/1'}))"]
 
 
-def found_done_draft(adapter: GitAdapters, line: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def done(evidence: str, *locations: tuple[str, int, int], commits: tuple[str, ...] = (),
+         pulls: tuple[int, ...] = ()) -> str:
+    """A drafter's whole answer as a typed done claim (`records.DoneClaim`)."""
+    return json.dumps({"action": "done", "evidence": evidence, "commits": list(commits), "pulls": list(pulls),
+                       "locations": [{"path": p, "startLine": a, "endLine": b} for p, a, b in locations]})
+
+
+EXAMPLE_DONE = done("example.txt:1 already says it", ("example.txt", 1, 1))
+
+
+def found_done_draft(adapter: GitAdapters, answer: str) -> tuple[dict[str, Any], dict[str, Any]]:
     adapter.config["close_command"] = CLOSE_TOOL
-    adapter.models["codex"]["draft_argv"] = events("I read the files.\n" + line)
+    adapter.models["codex"]["draft_argv"] = events(answer)
     p = payload()
     p.update(lane="codex", run_id="test-run", tracker_repo="tracker", tracker_issue=1)
     return p, adapter.invoke("draft", p)
@@ -1294,10 +1304,10 @@ def found_done_draft(adapter: GitAdapters, line: str) -> tuple[dict[str, Any], d
 def test_found_done_evidence_is_read_from_the_base_with_the_commit_that_made_it(
     repository: Repository,
 ) -> None:
-    """A `done` claim's location is read at the base and `git blame` names the commit behind it, so the
+    """A done claim's location is read at the base and `git blame` names the commit behind it, so the
     claim carries a commit even when the drafter could not run git (a CLI drafter has no shell)."""
     adapter, repo, _ = repository
-    _, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    _, result = found_done_draft(adapter, EXAMPLE_DONE)
     found = result["found_done"]
     assert result["pushed"] is False and result["base"] == git(repo, "rev-parse", "origin/stage")
     assert found["locations"] == ["example.txt:1"] and found["excerpts"] == ["example.txt:1: before"]
@@ -1310,32 +1320,50 @@ def test_found_done_cites_a_test_and_a_pull_request(repository: Repository) -> N
     git(repo, "add", ".")
     git(repo, "commit", "-m", "test")
     git(repo, "push", "origin", "HEAD:stage")
-    _, result = found_done_draft(adapter, "NO-CHANGE: done: test_x.py::test_it covers it (PR #42)")
-    assert result["found_done"]["locations"] == ["test_x.py::test_it"]
+    _, result = found_done_draft(adapter, done("test_it covers it", ("test_x.py", 4, 5), pulls=(42,)))
+    assert result["found_done"]["locations"] == ["test_x.py:4-5"]
     assert result["found_done"]["pulls"] == ["#42"]
-    assert result["found_done"]["excerpts"][0] == "test_x.py:4: def test_it():"
+    assert "test_x.py:4: def test_it():" in result["found_done"]["excerpts"]
 
 
-@pytest.mark.parametrize("line", [
-    "NO-CHANGE: done: missing.py:4 already has it (abc1234)",
-    "NO-CHANGE: done: example.txt:9 is past the end of the file",
-    "NO-CHANGE: done: the base already meets the acceptance",
+@pytest.mark.parametrize("answer", [
+    done("missing.py:4 already has it", ("missing.py", 4, 4), commits=("abc1234",)),
+    done("example.txt:9 is past the end of the file", ("example.txt", 9, 9)),
+    done("the base already meets the acceptance: example.txt:1, commit abc1234, PR #42"),
 ])
-def test_done_evidence_not_verifiable_is_an_ordinary_needs_fix(repository: Repository, line: str) -> None:
-    """Fail closed: a claim with no location that exists at the base is never sent for review."""
+def test_done_evidence_not_verifiable_is_an_ordinary_needs_fix(repository: Repository, answer: str) -> None:
+    """Fail closed: a claim with no location that exists at the base is never sent for review, and
+    locations, commits or pull requests named only in its evidence text are never read."""
     adapter, _, _ = repository
-    _, result = found_done_draft(adapter, line)
+    _, result = found_done_draft(adapter, answer)
     assert "found_done" not in result
-    assert result["reason"].startswith("draft made no changes: the drafter says done")
+    assert result["reason"].startswith("draft made no changes: the drafter gave no reason")
     assert result["reason"].endswith(
         "; done evidence not verifiable: a location at this base, a commit or pull request")
+
+
+@pytest.mark.parametrize("answer", [
+    "I read the files.\n" + EXAMPLE_DONE,
+    "```json\n" + EXAMPLE_DONE + "\n```",
+    "NO-CHANGE: done: example.txt:1 already says it",
+    EXAMPLE_DONE.replace('"startLine": 1', '"startLine": "1"'),
+])
+def test_a_done_claim_in_prose_or_off_its_contract_closes_nothing(
+    repository: Repository, answer: str
+) -> None:
+    """The done claim is the drafter's whole answer, validated as `records.DoneClaim`: one in prose
+    or a fence, a NO-CHANGE line, or a claim off its schema is no claim, and nothing is read out of it."""
+    adapter, _, _ = repository
+    _, result = found_done_draft(adapter, answer)
+    assert "found_done" not in result and result["pushed"] is False
+    assert result["reason"].startswith("draft made no changes: ")
 
 
 def test_found_done_review_is_of_the_base_with_the_claim_and_no_diff(
     repository: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     adapter, _, _ = repository
-    p, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    p, result = found_done_draft(adapter, EXAMPLE_DONE)
     p.update(head=result["base"], base=result["base"], found_done=result["found_done"],
              draft_family="openai", reviewer="claude-api")
     seen: list[str] = []
@@ -1358,7 +1386,7 @@ def test_found_done_close_sends_the_tracker_issue_and_comment_to_the_close_comma
     repository: Repository,
 ) -> None:
     adapter, _, _ = repository
-    p, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    p, result = found_done_draft(adapter, EXAMPLE_DONE)
     p.update(head=result["base"], base=result["base"], found_done=result["found_done"],
              comment="Found already done.")
     p["check"] = adapter.invoke("check", p)
@@ -1371,7 +1399,7 @@ def test_no_close_command_configured_refuses_to_close_and_never_claims_found_don
     repository: Repository,
 ) -> None:
     adapter, _, _ = repository
-    p, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    p, result = found_done_draft(adapter, EXAMPLE_DONE)
     del adapter.config["close_command"]
     with pytest.raises(Exception, match="no close command configured"):
         adapter.invoke("close", {**p, "head": result["base"], "comment": "x"})
@@ -1407,7 +1435,7 @@ def test_an_agent_job_is_briefed_with_its_stop_and_proposes_a_split_without_push
     repository: Repository,
 ) -> None:
     adapter, repo, remote = repository
-    _, result = agent_job(adapter, "I split it.\n" + json.dumps(SPLIT))
+    _, result = agent_job(adapter, json.dumps(SPLIT))
     offer = result["proposal"]
     assert offer["action"] == "split" and offer["reason"] == SPLIT["reason"] and result["pushed"] is False
     assert [item["title"] for item in offer["issues"]] == ["Return the total", "Check the input"]
@@ -1432,7 +1460,8 @@ def test_agent_job_outside_the_drafters_complexities_is_not_refused(repository: 
 
 
 @pytest.mark.parametrize(("answer", "wrong"), [
-    ("I could not decide.", "the answer holds no single issues object"),
+    ("I could not decide.", "the answer is not one done claim or proposal: Invalid JSON"),
+    ("I split it.\n" + json.dumps(SPLIT), "the answer is not one done claim or proposal: Invalid JSON"),
     (json.dumps({**SPLIT, "issues": SPLIT["issues"][:1]}), "a split of 1 issue(s)"),
     (json.dumps({**SPLIT, "action": "rewrite"}), "a rewrite of 2 issue(s)"),
     (json.dumps({**SPLIT, "issues": [{**SPLIT["issues"][0], "title": ""}, SPLIT["issues"][1]]}),
@@ -1452,8 +1481,8 @@ def test_record_shows_prose_is_not_an_acceptance_check(repository: Repository) -
     candidate = {**SPLIT["issues"][0], "acceptance": "A run record shows the total was produced"}
     _, result = agent_job(adapter, json.dumps({"action": "rewrite", "issues": [candidate]}))
     assert "proposal" not in result
-    assert result["reason"].startswith(
-        "spec_blocked: proposal: each replacement needs exactly one acceptance")
+    assert result["reason"].startswith("spec_blocked: proposal: the answer is not one done claim or "
+                                       "proposal: rewrite.issues[0].acceptance")
 
 
 def test_bundled_acceptance_requires_independent_issues(repository: Repository) -> None:
@@ -1461,8 +1490,8 @@ def test_bundled_acceptance_requires_independent_issues(repository: Repository) 
     candidate = {**SPLIT["issues"][0], "acceptance": [row["acceptance"] for row in SPLIT["issues"]]}
     _, result = agent_job(adapter, json.dumps({"action": "rewrite", "issues": [candidate]}))
     assert "proposal" not in result
-    assert result["reason"].startswith(
-        "spec_blocked: proposal: each replacement needs exactly one acceptance")
+    assert result["reason"].startswith("spec_blocked: proposal: the answer is not one done claim or "
+                                       "proposal: rewrite.issues[0].acceptance")
 
 
 @pytest.mark.parametrize(("fields", "missing"), [
@@ -1543,9 +1572,9 @@ def test_an_agent_job_that_changes_files_is_refused_and_pushes_nothing(
     assert not git(remote, "branch", "--list", "praxis/*")
 
 
-def test_an_agent_job_can_close_through_the_found_done_line(repository: Repository) -> None:
+def test_an_agent_job_can_close_through_a_done_claim(repository: Repository) -> None:
     adapter, _, _ = repository
-    _, result = agent_job(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    _, result = agent_job(adapter, EXAMPLE_DONE)
     assert result["found_done"]["locations"] == ["example.txt:1"]
 
 
@@ -1769,7 +1798,7 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
         assert section + "\n" in brief[cited:]  # The located hunk, through its last line.
         omitted = r"\[omitted past the brief's size bound: part\d\d\.txt \(1 of 1 hunks, \d+ B\)"
         assert re.search(omitted, brief)
-        assert len(brief.encode()) < REVIEW_DIFF_BYTES + len(section.encode()) + 20_000
+        assert len(brief.encode()) < REVIEW_DIFF_BYTES + 20_000  # The bound holds the located hunk too.
     else:
         assert f"=== {head} on praxis/old-claim\n{patch}\n" in brief  # Whole, through its last hunk.
     # A fix job is briefed with every draft its item's history names, as a retry is.
@@ -1935,8 +1964,9 @@ def _at(path: str, first: int, last: int | None = None) -> Location:
 
 
 def test_a_patch_over_the_bound_keeps_the_located_hunks_then_whole_hunks_and_names_the_rest() -> None:
-    """Pure: the located hunk first even past the room, then the located file's other hunks, then
-    any other whole hunk that fits; a patch within the room is returned as it is."""
+    """Pure: within the room, the located hunk first, then the located file's other hunks, then any
+    other whole hunk that fits; nothing past the room, and what is left out is named. A patch within
+    the room is returned as it is."""
     def hunk(start: int, body: str) -> str:
         return f"@@ -{start},1 +{start},1 @@\n-old\n+{body}\n"
     a = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n" + hunk(1, "a1") + hunk(50, "a50")
@@ -1944,7 +1974,11 @@ def test_a_patch_over_the_bound_keeps_the_located_hunks_then_whole_hunks_and_nam
     patch = [("a.py", a), ("b.py", b)]
     assert patch_brief(patch, [], len(a + b)) == (a + b, len(a + b))
     text, used = patch_brief(patch, [_at("a.py", 50)], 1)
-    assert "+a50" in text and "+a1\n" not in text and "+b1" not in text and used > 1
+    assert used == 0 and text == ("[omitted past the brief's size bound: a.py (2 of 2 hunks, 53 B); "
+                                  "b.py (1 of 1 hunks, 103 B)]\n")  # No exemption from the bound.
+    head_a = len(a.split("@@")[0])
+    text, used = patch_brief(patch, [_at("a.py", 50)], head_a + 28)
+    assert "+a50" in text and "+a1\n" not in text and "+b1" not in text and used == head_a + 28
     assert text.endswith("[omitted past the brief's size bound: a.py (1 of 2 hunks, 25 B); "
                          "b.py (1 of 1 hunks, 103 B)]\n")
     text, _ = patch_brief(patch, [_at("a.py", 50)], len(a) + 5)
@@ -1954,7 +1988,7 @@ def test_a_patch_over_the_bound_keeps_the_located_hunks_then_whole_hunks_and_nam
     # Lines 0-0 locate the whole file; a range locates each hunk it overlaps.
     text, _ = patch_brief(patch, [_at("b.py", 0)], len(b))
     assert text.startswith(b.split("@@")[0]) and "+b1" in text and "a.py (2 of 2 hunks" in text
-    text, _ = patch_brief(patch, [_at("a.py", 1, LINE_MAX)], 1)
+    text, _ = patch_brief(patch, [_at("a.py", 1, LINE_MAX)], len(a))
     assert "+a1\n" in text and "+a50" in text and "b.py (1 of 1 hunks" in text
 
 
@@ -2002,37 +2036,87 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     result = adapter.invoke("review", p)
     assert result["locations"] == [{"path": "example.txt", "startLine": 1, "endLine": 1}]
     assert result["dropped"] == {"not_changed": 1}
-    assert result["findings"] == [located, {**prose, "locations": []}]
+    # One home: history keeps the findings' messages; their locations only in the filtered record.
+    assert result["findings"] == [located["message"], prose["message"]]
     body = calls[0][1]
     assert body is not None
     assert body["tools"][0]["input_schema"] == ReviewVerdict.model_json_schema()
+    # An answer off the contract is no verdict: recorded with its reason, never read for meaning.
+    loose = {**answer, "findings": ["example.txt:1 holds the old value"]}
+    api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": loose}]})
+    invalid = adapter.invoke("review", p)
+    assert "verdict" not in invalid and "locations" not in invalid
+    assert invalid["invalid_verdict"].startswith("review verdict refused: findings[0]")
+
+
+def test_a_codex_reviewer_is_given_the_shipped_verdict_schema(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An `events` (codex exec) CLI reviewer gets the shipped `review_verdict.schema.json` as its
+    structured-output schema; a draft step does not."""
+    from praxis.adapters import REVIEW_SCHEMA
+    adapter, repo, _ = repository
+    seen: list[list[str]] = []
+
+    def command(argv: list[str], *_args: Any, **_kwargs: Any) -> str:
+        seen.append(argv)
+        return ""
+
+    monkeypatch.setattr(adapter, "command", command)
+    for step in ("review", "draft"):
+        adapter.native_call("codex", repo, "prompt", {"claim": "c", "run_id": "r"}, step)
+    assert seen[0][-2:] == ["--output-schema", REVIEW_SCHEMA] and "--output-schema" not in seen[1]
+    assert json.loads(Path(REVIEW_SCHEMA).read_text())["title"] == "ReviewVerdict"
 
 
 def test_no_brief_builder_reads_a_prose_field() -> None:
-    """Since praxis#94, locations come only from the typed contract's `locations`, never
-    out of a prose or summary field. Every function that turns a refusal into the next brief (its
-    record, its locations, its patch selection) is read here, and none may touch a prose field:
-    a finding's `message`, a verdict's `reason`, a gate's `detail` or `failing`, or a refusal's
-    reason text. The retired text matchers are gone."""
+    """Since praxis#94, locations come only from the typed contracts' fields, never out of a prose or
+    summary field, and an answer is parsed whole or not at all. Every function that turns a refusal
+    or a done claim into the next brief (its record, its locations, its patch selection, its
+    excerpts) is read here, and none may touch a prose field (a finding's `message`, a verdict's
+    `reason`, a gate's `detail` or `failing`, a claim's `evidence`, a refusal's reason text) except
+    to mask it for display. No ingress (a reviewer's, gate's or drafter's answer) searches a reply
+    for JSON. The retired text matchers are gone."""
     import ast
     import inspect
     import textwrap
 
     import praxis.adapters
+    import praxis.verdict
     from praxis import run
     prose = {"message", "reason", "detail", "failing", "findings", "evidence", "output"}
     builders = [praxis.adapters.locate, praxis.adapters.patch_brief, GitAdapters.located,
-                GitAdapters.rejected_changes, run.refused_draft]
+                GitAdapters.rejected_changes, GitAdapters.done_evidence, run.refused_draft]
+    ingress = [praxis.verdict.review_verdict, praxis.adapters.gate_verdict, praxis.adapters.drafter_answer,
+               GitAdapters.ask, GitAdapters.review, GitAdapters.check]
+    scavenging = {"raw_decode", "JSONDecoder", "loads", "find", "index", "findall", "finditer", "search"}
+
+    def tree_of(function: Callable[..., Any]) -> ast.AST:
+        return ast.parse(textwrap.dedent(inspect.getsource(function)))
+
     for builder in builders:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(builder)))
-        names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
-        keys = {node.value for node in ast.walk(tree)
-                if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in prose}
-        calls = {ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+        tree = tree_of(builder)
+        masked = {id(node) for call in ast.walk(tree) if isinstance(call, ast.Call)
+                  and ast.unparse(call.func) == "failure_tail" for node in ast.walk(call)}
+        names = {node.attr for node in ast.walk(tree)
+                 if isinstance(node, ast.Attribute) and id(node) not in masked}
+        # A prose key read: `x["reason"]`, `x.get("reason")` or `"reason" in x`.
+        read = [node.slice for node in ast.walk(tree) if isinstance(node, ast.Subscript)]
+        read += [node.args[0] for node in ast.walk(tree) if isinstance(node, ast.Call) and node.args
+                 and isinstance(node.func, ast.Attribute) and node.func.attr == "get"]
+        read += [node.left for node in ast.walk(tree) if isinstance(node, ast.Compare)]
+        keys = {node.value for node in read if isinstance(node, ast.Constant) and node.value in prose}
         assert not (names & prose) and not keys, builder.__name__
-        assert not any(call.startswith(("cited", "citations", "gate_evidence")) for call in calls)
-    for retired in ("citations", "cited_lines", "CITED_LINE", "gate_evidence", "_path_char"):
-        assert not hasattr(praxis.adapters, retired)
+    for function in ingress:
+        calls = {ast.unparse(node.func).rsplit(".", 1)[-1] for node in ast.walk(tree_of(function))
+                 if isinstance(node, ast.Call)}
+        assert not (calls & scavenging), (function.__name__, calls & scavenging)
+    for retired in ("citations", "cited_lines", "CITED_LINE", "gate_evidence", "_path_char", "CITED_LINES",
+                    "CITED_TEST", "CITED_COMMIT", "CITED_PULL", "one_object"):
+        assert not hasattr(praxis.adapters, retired), retired
+    for retired in ("object_text", "one_object", "verdict_object", "VERDICTS"):
+        assert not hasattr(praxis.verdict, retired), retired
     # The gate's verdict is the contract or a refusal: its prose is display only.
     def red(output: str) -> CommandFailed:
         exc = CommandFailed("gate", 1, "")
@@ -2109,7 +2193,7 @@ def test_found_done_gate_green_refuses_a_moved_current_base(
     repository: Repository, monkeypatch: pytest.MonkeyPatch, when: str,
 ) -> None:
     adapter, repo, _ = repository
-    p, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    p, result = found_done_draft(adapter, EXAMPLE_DONE)
     p.update(head=result["base"], base=result["base"], found_done=result["found_done"], comment="Found done.")
 
     def move() -> None:
@@ -2143,7 +2227,7 @@ def test_found_done_gate_green_requires_a_green_check_before_close(
     repository: Repository, check: object,
 ) -> None:
     adapter, _, _ = repository
-    p, result = found_done_draft(adapter, "NO-CHANGE: done: example.txt:1 already says it")
+    p, result = found_done_draft(adapter, EXAMPLE_DONE)
     p.update(head=result["base"], base=result["base"], found_done=result["found_done"],
              check=check, comment="x")
     with pytest.raises(Exception, match="found_done_gate_green requires a green check at the exact base"):

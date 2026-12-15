@@ -73,7 +73,12 @@ def source_lines(paths: list[Path]) -> int:
 
 
 class ReviewUnavailable(RuntimeError):
-    """Every allowed reviewer failed; the item waits with each reviewer's reason."""
+    """Every allowed reviewer failed; the item waits with each reviewer's reason, and the count of
+    answers that were no valid verdict (`invalid_verdicts`), recorded with the chain error."""
+
+    def __init__(self, reason: str, invalid_verdicts: int = 0) -> None:
+        super().__init__(reason)
+        self.invalid_verdicts = invalid_verdicts
 
 
 class Adapters(Protocol):
@@ -143,8 +148,7 @@ def review_evidence(review: dict[str, Any]) -> str:
     if review.get("verdict") not in ("findings", "unclear"):
         return ""
     found: object = review.get("findings")
-    messages = [str(f["message"]) for f in found if _is_dict(f) and "message" in f] if _is_list(found) else []
-    why = "\n".join(messages) if messages else review.get("reason")
+    why = "\n".join(map(str, found)) if _is_list(found) and found else review.get("reason")
     return ((": the reviewer says unclear" if review.get("verdict") == "unclear" else "")
             + (": " + failure_tail(why) if isinstance(why, str) and why else ""))
 
@@ -418,6 +422,7 @@ class Runner:
         """The first listed reviewer that answers. A failed call (a usage refusal, an outage)
         moves to the next allowed opposite-family reviewer; a verdict is never re-asked."""
         failures: list[str] = []
+        invalid = 0
         for reviewer in reviewers:
             self.review_family = self.models[reviewer]["family"]
             started = time.monotonic()
@@ -429,10 +434,15 @@ class Runner:
                 failures.append(f"{reviewer}: " + (str(exc) if isinstance(exc, CommandFailed)
                                                    else type(exc).__name__))
             else:
+                if "invalid_verdict" in review:
+                    # No verdict to keep: the next reviewer is asked, and the answer is counted.
+                    failures.append(f"{reviewer}: {review['invalid_verdict']}")
+                    invalid += 1
+                    continue
                 review.update(seconds=time.monotonic() - started, reviewer=reviewer,
-                              failed_reviewers=failures)
+                              failed_reviewers=failures, **({"invalid_verdicts": invalid} if invalid else {}))
                 return review
-        raise ReviewUnavailable("; ".join(failures) or "no allowed reviewer for this item")
+        raise ReviewUnavailable("; ".join(failures) or "no allowed reviewer for this item", invalid)
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
         """One step of a held claim: its run row, the lease check, then the adapter."""
@@ -771,7 +781,9 @@ class Runner:
                       else f"{self.step}: {type(exc).__name__}")
             reason += UNCERTAIN.get(self.step, "")
             try:
-                self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True)
+                self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True, evidence=(
+                    {"invalid_verdicts": exc.invalid_verdicts}
+                    if isinstance(exc, ReviewUnavailable) and exc.invalid_verdicts else None))
             except LostLease:
                 self.ledger.recover()
                 outcome = "lease_lost"

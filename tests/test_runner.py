@@ -436,6 +436,30 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert job is not None and job.job and job.rejected == (record,)
 
 
+def test_an_answer_that_is_no_verdict_is_counted_once_on_its_day(ledger: Ledger) -> None:
+    """A reviewer answer off the findings contract is no verdict: the next reviewer is asked, and
+    with none left the chain error records the count, which the day's report shows once, under
+    `invalid_verdict`, however often the item is claimed again."""
+
+    class Invalid(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "review":
+                return {"head": HEAD, "family": "anthropic", "invalid_verdict": "review verdict refused: x"}
+            return super().invoke(step, payload)
+
+    ledger.admit(issue())
+    Runner(ledger, Invalid(), lease_seconds=60, models=MODELS).once()
+    row = ledger.get("example/project", 1)
+    assert row["chain_error"] is True and "review verdict refused: x" in row["reason"]
+    assert row["history"][-1]["evidence"] == {"invalid_verdicts": 1}
+    today = datetime.now(UTC).date()
+    assert ledger.daily(today)["refused_drafts"]["dropped"] == {"invalid_verdict": 1}
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+    ledger.claim(60, complexities=("low",), lane="claude-api", visibilities=("public", "private"))
+    assert ledger.daily(today)["refused_drafts"]["dropped"] == {"invalid_verdict": 1}
+    assert ledger.daily(today - timedelta(days=1))["refused_drafts"]["dropped"] == {}
+
+
 def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
     ledger.admit(issue())
     Runner(ledger, Adapters(), lease_seconds=60, models=MODELS).once()
