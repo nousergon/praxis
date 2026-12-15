@@ -504,6 +504,12 @@ class Runner:
         self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver
 
+    def agent_lanes(self) -> tuple[dict[str, list[str]], ...]:
+        """The static rows (`visibility`, `decline`) of every configured agent lane, for the
+        stranded agent-job count (`Ledger.unclaimable_agent_jobs`)."""
+        return tuple({key: list(self.models[name][key]) for key in ("visibility", "decline")}
+                     for name in sorted(self.agents))
+
     def record_policy(self, rule: tuple[tuple[str, ...], tuple[str, ...]]) -> None:
         """Snapshot the policy read by this worker, including effective config review waivers.
 
@@ -825,7 +831,8 @@ def main() -> int:
         metrics: dict[str, Any] | None = ledger.publish_daily(
             ledger.calendar.day(datetime.now(UTC)),
             old_engine_lines=source_lines(paths),
-            package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))))
+            package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))),
+            agent_lanes=run.agent_lanes())
     else:
         metrics = None
     print(json.dumps({"result": outcome, "results": {run.lane: outcome}, "reason": run.reason,

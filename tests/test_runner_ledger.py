@@ -148,7 +148,7 @@ def test_no_reviewer_waits_count_each_selection_per_lane_and_sweep_day(ledger: L
     ledger.record_selection(now - timedelta(days=1), {
         "result": "wait: no allowed drafter with an allowed reviewer",
         "drafters": ["codex"], "refusals": {"codex": None}})
-    report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0)
+    report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0, agent_lanes=())
     assert report["no_reviewer_waits"] == {"codex": 2, "other": 1}
     assert ledger.daily(day - timedelta(days=1))["no_reviewer_waits"] == {"codex": 1}
 
@@ -385,6 +385,33 @@ def test_an_agent_lane_takes_an_item_stopped_for_an_agent_before_any_ready_item(
     assert job.startswith("to_agent: split (token_limit): ")
     ready = _must_claim(ledger, lane="codex", jobs=COMPLEXITIES)
     assert (ready.issue, ready.job) == (2, "")
+
+
+def test_agent_jobs_no_configured_agent_lane_may_claim_are_counted_in_the_run_metrics(
+    ledger: Ledger,
+) -> None:
+    """praxis#93 review: agent lanes take agent jobs at every complexity, so what can strand one is a
+    visibility or mark no agent lane takes. The run metrics count such jobs next to `ready`, so a
+    stranded job shows as a number, not as silence."""
+    stopped(ledger, 1)
+    stopped(ledger, 2, marks=("secrets",))
+    stopped(ledger, 3)
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("""UPDATE praxis.issue_ledger SET specification=specification
+            || '{"complexity": "high"}' WHERE issue=1""")
+        cur.execute("""UPDATE praxis.issue_ledger SET specification=specification
+            || '{"visibility": "private"}' WHERE issue=3""")
+    public = {"visibility": ["public"], "decline": ["secrets"]}
+    assert ledger.unclaimable_agent_jobs(()) == 3
+    assert ledger.unclaimable_agent_jobs((public,)) == 2  # the declined mark and the private item
+    assert ledger.unclaimable_agent_jobs((public, {"visibility": ["private"], "decline": []})) == 1
+    assert _must_claim(ledger, lane="codex", visibilities=("public",), declined=("secrets",),
+                       jobs=COMPLEXITIES).issue == 1  # the high job is claimable, so not counted
+    day = ledger.calendar.day(datetime.now(UTC))
+    report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0, agent_lanes=(public,))
+    assert (report["unclaimable_agent_jobs"], report["ready"]) == (2, 0)
+    with pytest.raises(ValueError, match="agent lanes"):
+        ledger.unclaimable_agent_jobs(({"visibility": ["everyone"], "decline": []},))
 
 
 def test_legacy_proposal_review_refusal_receives_one_repair(ledger: Ledger) -> None:

@@ -13,7 +13,7 @@ from uuid import uuid4
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
-from praxis.models import marks
+from praxis.models import VISIBILITIES, marks, words
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
@@ -807,11 +807,35 @@ class Ledger:
             result[k] for k in ("unresolved", "chain_errors", "expired_leases")))
         return result
 
-    def publish_daily(self, day: date, *, old_engine_lines: int, package_lines: int) -> dict[str, Any]:
-        """Write to the shared nightly table without replacing another producer's columns."""
+    def unclaimable_agent_jobs(self, lanes: tuple[dict[str, list[str]], ...]) -> int:
+        """Agent jobs (needs_fix rows whose reason leads with `TO_AGENT`) that no configured agent
+        lane may ever claim: none of `lanes` (each agent lane's static `visibility` and `decline`
+        rows) sees the item's visibility and takes its marks, by the filters `claim` applies. An
+        agent lane takes a job at every complexity, so complexity strands none; a hold or backoff
+        is transient, so it is not counted. With no agent lane every agent job is stranded."""
+        if not all(set(lane) == {"visibility", "decline"} and words(lane["visibility"], VISIBILITIES)
+                   and marks(lane["decline"]) for lane in lanes):
+            raise ValueError("invalid agent lanes")
+        return self._execute("""
+            SELECT count(*) AS n FROM praxis.issue_ledger
+            WHERE engine=%s AND stage='needs_fix' AND reason LIKE %s AND NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(%s::jsonb) o
+              WHERE o->'visibility' ? """ + VISIBILITY + """
+                AND (jsonb_array_length(o->'decline')=0
+                     OR jsonb_typeof(specification->'marks')='array'
+                        AND NOT (specification->'marks')
+                          ?| ARRAY(SELECT jsonb_array_elements_text(o->'decline'))))
+            """, (ENGINE, TO_AGENT + "%", json.dumps([dict(lane) for lane in lanes])))[0]["n"]
+
+    def publish_daily(self, day: date, *, old_engine_lines: int, package_lines: int,
+                      agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, Any]:
+        """Write to the shared nightly table without replacing another producer's columns.
+        `agent_lanes` (each configured agent lane's `visibility` and `decline`) has no default: the
+        stranded agent-job count (`unclaimable_agent_jobs`) is only true against the real lanes."""
         if old_engine_lines < 0 or package_lines < 0:
             raise ValueError("line counts must be measured nonnegative integers")
-        report = {**self.daily(day), "old_engine_lines": old_engine_lines, "package_lines": package_lines}
+        report = {**self.daily(day), "old_engine_lines": old_engine_lines, "package_lines": package_lines,
+                  "unclaimable_agent_jobs": self.unclaimable_agent_jobs(agent_lanes)}
         start, _ = self.calendar.bounds(day)
         self._execute("""
             INSERT INTO praxis.sweep_day (day,day_start,status,written_at,runner_metrics)
