@@ -799,8 +799,10 @@ class GitAdapters:
         try:
             base = self.fetched(repo, route["base"])
             failures = payload.get("failures")
-            drafts = self.rejected_changes(name, repo, base, [job] if job else [
-                str(f) for f in failures if f] if _is_list(failures) else [])
+            # Every counted failure, and an agent job's stop: a fix job is briefed with each refused
+            # draft its item's history names, not only one its stop's evidence happens to name.
+            drafts = self.rejected_changes(name, repo, base, [
+                *(str(f) for f in failures if f), job] if _is_list(failures) else [job])
             prompt = (AGENT_JOB + job[:FAILURE_CHARS] + "\n" + drafts + PROPOSAL + NO_CHANGE
                       + bullets(UNPUSHABLE, list(unpushable)) if job else
                       "Implement only this issue in the current isolated worktree. Do not push, merge, "

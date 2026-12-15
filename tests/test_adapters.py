@@ -5,16 +5,21 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
-from test_runner import MODELS
+from test_runner import MODELS, Adapters
+from test_runner_ledger import later, requeue
+from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import PROPOSAL_REVIEW, REVIEW_DIFF_BYTES, GitAdapters, patch_brief
 from praxis.credit import CreditClient
-from praxis.ledger import SHA, rejected
+from praxis.ledger import SHA, Issue, Ledger, code, rejected
+from praxis.models import table
 from praxis.process import CommandFailed, GateCouldNotRun, Refusal
+from praxis.run import Runner
 
 Repository = tuple[GitAdapters, Path, Path]
 
@@ -1729,9 +1734,97 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
         assert len(brief.encode()) < REVIEW_DIFF_BYTES + len(section.encode()) + 20_000
     else:
         assert f"=== {head} on praxis/old-claim\n{patch}\n" in brief  # Whole, through its last hunk.
-    assert (f"=== {gone} on praxis/gone-claim\nits head is not readable from the remote" in brief) is not job
+    # A fix job is briefed with every draft its item's history names, as a retry is.
+    assert f"=== {gone} on praxis/gone-claim\nits head is not readable from the remote" in brief
     assert "git fetch" not in brief  # No instruction the lane cannot carry out.
     assert git(remote, "rev-parse", "praxis/old-claim") == head
+
+
+class _WaivedRedRun(Adapters):
+    """The runner's adapters for a waived review whose landing gate is red: the real Git draft step
+    (credit lanes through a stub client), and a check that fails citing the last line."""
+    commands: ClassVar[dict[str, list[str]]] = {}
+
+    def __init__(self, git_adapters: GitAdapters) -> None:
+        super().__init__()
+        self.git_adapters = git_adapters
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if step == "draft":
+            self.effects.append(step)
+            return self.git_adapters.invoke("draft", payload)
+        if step == "check":
+            self.effects.append(step)
+            return {"head": payload["head"], "passed": False,
+                    "detail": f"gate exited 1: FAILED test_cited - {CITED_FILE}:201 holds the wrong value"}
+        if step == "budget":
+            return {**super().invoke(step, payload),
+                    "credit": {name: {"allowed": True} for name in ("claude-api", "other-api")}}
+        if step == "review":
+            raise AssertionError("a waived review calls no reviewer")
+        return super().invoke(step, payload)
+
+
+def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_the_fix_job(
+    repository: Repository, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex's regression for praxis PR 94, through the real runner: a credit draft whose single patch
+    is over the review bound lands on a waived review, its checks go red citing the patch's last
+    line, and both the retry (another family's credit lane) and then the fix job are briefed, in
+    their first model turn, with the cited hunk."""
+    adapter, repo, _ = repository
+    filler = {f"part{n:02}.txt": "".join(f"filler {n} line {k}\n" for k in range(250)) for n in range(40)}
+    files = {**filler, CITED_FILE: CITED_TEXT}
+    models = table({
+        **{k: v for k, v in MODELS.items() if k == "codex"},
+        "claude-api": {**MODELS["claude-api"], "draft": ["low"]},
+        "other-api": {**MODELS["claude-api"], "family": "google", "draft": ["low"], "target": "other-api"},
+    })
+    adapter.models = models
+    monkeypatch.setattr(adapter, "gate", _no_gate)
+    first: list[str] = []
+
+    def handle(messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if len(messages) == 1:
+            first.append(str(messages[0]["content"]))
+        if len(first) == 1 and len(messages) == 1:  # The first draft writes the over-bound patch.
+            return {"stop_reason": "tool_use", "content": [
+                {"type": "tool_use", "id": f"w{n}", "name": "write_file",
+                 "input": {"path": path, "content": text}} for n, (path, text) in enumerate(files.items())]}
+        return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "nothing to change"}]}
+
+    _stub_client(adapter, monkeypatch, handle)
+    item = Issue(repo="example/project", issue=1, files=sorted(files), checks=["python -m pytest"],
+                 acceptance=["Returns the expected result"], visibility="public", complexity="low")
+    ledger.admit(item)
+    waiver = {"active": True, "complexities": ["low"]}
+
+    def run(lane: str, **kwargs: Any) -> str:
+        return Runner(ledger, _WaivedRedRun(adapter), lease_seconds=60, models=models, drafters=[lane],
+                      reviewers=["codex"], review_waiver=waiver, **kwargs).once()
+
+    assert run("claude-api") == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert [h["stage"] for h in row["history"][-3:]] == ["drafted", "reviewed", "needs_fix"]
+    assert row["history"][-2]["evidence"]["verdict"] == "waived"  # Review waived, then checks red.
+    head = row["history"][-3]["evidence"]["head"]
+    patch = git(repo, "diff", "--no-ext-diff", f"origin/stage...{head}")
+    section = git(repo, "diff", "--no-ext-diff", f"origin/stage...{head}", "--", CITED_FILE)
+    assert len(patch.encode()) > REVIEW_DIFF_BYTES and patch.endswith("+cited last line")
+    assert code(row["reason"]) == "checks_red" and row["reason"].startswith(
+        f"checks did not pass at the exact head {head} on praxis/")
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+    assert run("other-api") == "needs_fix"  # The retry, by another model: it changes nothing.
+    assert ledger.requeue_outcomes([("example/project", 1)], reason="retry", now=datetime.now(UTC),
+                                   environment="", before=later()).agent_jobs == 1
+    assert ledger.get("example/project", 1)["reason"].startswith("to_agent: fix")
+    run("claude-api", agents=["claude-api"])  # The fix job.
+    assert len(first) == 3
+    for brief in first[1:]:  # The retry's first turn, then the fix job's.
+        cited = brief.index(f"=== {head} on praxis/")
+        assert section + "\n" in brief[cited:]  # The cited hunk, through its last line.
+        assert "[omitted past the brief's size bound: part" in brief[cited:]
+    assert first[2].startswith("Work only through") and "This issue stopped for an agent" in first[2]
 
 
 def test_an_older_refused_draft_that_does_not_fit_beside_newer_ones_is_named_not_cut(
