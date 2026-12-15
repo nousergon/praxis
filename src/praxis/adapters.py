@@ -513,24 +513,31 @@ class GitAdapters:
     def command(self, argv: list[str], cwd: Path, text: str = "", *,
                 environment: dict[str, str] | None = None, timeout: float | None = None,
                 deadline: float | None = None, raw: bool = False) -> str:
-        """`argv`'s stdout, stripped unless `raw`. With a `deadline` it is a landing gate: `timeout`
-        runs from its start line (`started_run`), never past the deadline."""
+        """`argv`'s stdout. With a `deadline` it is a landing gate: `timeout` runs from its start
+        line (`started_run`), never past the deadline. `raw` keeps the child's bytes: no newline
+        translation and no strip, decoded with `os.fsdecode`, so a `-z` listing splits on NUL
+        exactly as the child wrote it (a text pipe turns a `\r` in a path into `\n`)."""
+        if raw and deadline is not None:
+            raise ValueError("a raw command is never a landing gate")
         with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True,
+                              stderr=subprocess.PIPE, text=not raw,
                               env={**child_environment(), **(environment or {})}) as proc:
             try:
-                output, errors = (proc.communicate(text, timeout=timeout or self.timeout) if deadline is None
-                                  else started_run(proc, text, timeout or self.timeout, deadline))
+                sent_text: str | bytes = os.fsencode(text) if raw else text
+                got: tuple[str | bytes, str | bytes] = (
+                    proc.communicate(sent_text, timeout=timeout or self.timeout) if deadline is None
+                    else started_run(proc, text, timeout or self.timeout, deadline))
             except BaseException:
                 proc.kill()
                 proc.wait()
                 raise
+            output, errors = (os.fsdecode(part) if isinstance(part, bytes) else part for part in got)
             if proc.returncode:
                 failed = CommandFailed(Path(argv[0]).name, proc.returncode, failure_tail(errors))
                 # Kept for the caller only; a gate prints its verdict on stdout, not stderr.
                 failed.output = output[-65536:]
                 raise failed
-        size = len(output.encode())
+        size = len(os.fsencode(output))
         if size > 1024 * 1024:
             raise ValueError(f"stdout over limit: {size} bytes")
         return output if raw else output.strip()
@@ -650,9 +657,10 @@ class GitAdapters:
         return f"the landing gate is red; its output is withheld from a public-only model ({why})"
 
     def names(self, repo: Path, *args: str) -> list[str]:
-        """The paths a Git listing command names, verbatim: `-z` output, never quoted or stripped,
-        so any valid path (spaces, non-ASCII, quotes) keeps its identity (2026-12-15: a non-ASCII
-        path came back quoted and a draft that changed only declared files read as out of scope)."""
+        """The paths a Git listing command names, verbatim: `-z` output read as bytes, never quoted,
+        translated or stripped, so any valid path (spaces, non-ASCII, quotes, `\r`, `\n`) keeps its
+        identity (2026-12-15: a non-ASCII path came back quoted and a draft that changed only
+        declared files read as out of scope; a text pipe read `x\rname` as `x\nname`)."""
         return [name for name in self.git(repo, *args, "-z", raw=True).split("\0") if name]
 
     def git(self, repo: Path, *args: str, raw: bool = False) -> str:

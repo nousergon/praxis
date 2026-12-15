@@ -1,5 +1,6 @@
 """Real local Git repositories exercise landing, not mocked Git return values."""
 import json
+import os
 import re
 import subprocess
 import sys
@@ -1772,7 +1773,7 @@ class _WaivedRedRun(Adapters):
 
 
 @pytest.mark.parametrize("cited", ["zz_cited.txt", "zz cited.txt", "zz_cit\u00e9d.txt",
-                                   "zz/nested/cited.txt"])
+                                   "zz/nested/cited.txt", "zz/x\rcited.txt", "zz/x\ncited.txt"])
 def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_the_fix_job(
     repository: Repository, ledger: Ledger, monkeypatch: pytest.MonkeyPatch, cited: str
 ) -> None:
@@ -1780,10 +1781,12 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
     is over the review bound lands on a waived review, its checks go red citing the patch's last
     line, and both the retry (another family's credit lane) and then the fix job are briefed, in
     their first model turn, with the cited hunk. The cited path is any valid Git path: an underscore,
-    a space, a non-ASCII character, a nested directory (a space dropped the hunk as filler)."""
+    a space, a non-ASCII character, a nested directory (a space dropped the hunk as filler), and a
+    `\r` or `\n` beside its twin: a text pipe read `x\rcited.txt` as `x\ncited.txt`."""
     adapter, repo, _ = repository
     filler = {f"part{n:02}.txt": "".join(f"filler {n} line {k}\n" for k in range(250)) for n in range(40)}
-    files = {**filler, cited: CITED_TEXT}
+    twin = {"zz/x\rcited.txt": "zz/x\ncited.txt", "zz/x\ncited.txt": "zz/x\rcited.txt"}.get(cited)
+    files = {**filler, **({twin: "the other twin\n"} if twin else {}), cited: CITED_TEXT}
     models = table({
         **{k: v for k, v in MODELS.items() if k == "codex"},
         "claude-api": {**MODELS["claude-api"], "draft": ["low"]},
@@ -1818,8 +1821,11 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
     assert row["history"][-2]["evidence"]["verdict"] == "waived"  # Review waived, then checks red.
     head = row["history"][-3]["evidence"]["head"]
     patch = git(repo, "diff", "--no-ext-diff", f"origin/stage...{head}")
-    section = git(repo, "diff", "--no-ext-diff", f"origin/stage...{head}", "--", ":(literal)" + cited)
-    assert len(patch.encode()) > REVIEW_DIFF_BYTES and patch.endswith("+cited last line")
+    section = os.fsdecode(subprocess.check_output(  # Bytes: a text pipe would turn `\r` into `\n`.
+        ["git", "-C", str(repo), "diff", "--no-ext-diff", f"origin/stage...{head}", "--",
+         ":(literal)" + cited])).strip()
+    # Over the bound, the cited file sorted after all the filler, its cited line its last.
+    assert len(patch.encode()) > REVIEW_DIFF_BYTES and section.endswith("+cited last line")
     assert code(row["reason"]) == "checks_red" and row["reason"].startswith(
         f"checks did not pass at the exact head {head} on praxis/")
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
