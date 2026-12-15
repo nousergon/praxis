@@ -645,7 +645,8 @@ class Ledger:
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
             (ENGINE, token, lease_seconds, ENGINE, adopt_reviewers is not None, NO_RETRY_SPENT, lane,
              others, others, agent, TO_AGENT + "%", adopt_reviewers is not None, list(author_families),
-             Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, list(complexities), list(visibilities), item, item,
+             Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, list(complexities), list(visibilities),
+             item, item,
              list(declined), list(declined), NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
