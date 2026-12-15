@@ -901,3 +901,12 @@ def test_adopt_refreshed_requires_a_new_review_at_the_new_head(ledger: Ledger) -
     assert runner.once() == "pending_merge"
     assert ledger.get(item.repo, item.issue)["reviewed_sha"] == second
     assert ledger.daily(ledger.calendar.day(datetime.now(UTC)))["adopted"] == 1
+
+
+@pytest.mark.parametrize("family", ["openai", "OpenAI"])
+def test_adopt_waits_without_a_known_opposite_author_family(ledger: Ledger, family: str) -> None:
+    ledger.admit(replace(issue(), adopt={"pull": 1, "branch": "manual/change",
+                                         "head": "a" * 40, "author_family": family}))
+    assert ledger.claim(60, adopt_reviewers={"public": ["openai"]},
+                        author_families=("openai", "anthropic")) is None
+    assert ledger.get("example/project", 1)["stage"] == "ready"

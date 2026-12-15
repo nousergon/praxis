@@ -78,11 +78,15 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
     return result
 
 
-def pull_state(transport: Transport, *, repo: str, number: int) -> PullState:
+def pull_state(transport: Transport, *, repo: str, number: int,
+               expected_head: str | None = None) -> PullState:
     """A pull request's state: merged, closed unmerged, ejected from the merge queue, still open, or
     unknown. Ejection is the last merge-queue timeline event being a removal, not an addition."""
     pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
     if not _is_dict(pull):
+        return "unknown"
+    source = pull.get("head")
+    if expected_head is not None and (not _is_dict(source) or source.get("sha") != expected_head):
         return "unknown"
     merged_at = pull.get("merged_at")
     if pull.get("merged") is True or (isinstance(merged_at, str) and merged_at):
@@ -106,7 +110,8 @@ def pull_state(transport: Transport, *, repo: str, number: int) -> PullState:
 
 
 def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
-                    adoption: dict[str, Any], approved: Callable[[], bool]) -> dict[str, Any]:
+                    adoption: dict[str, Any], approved: Callable[[], bool],
+                    before_update: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Invalidate stale evidence or ask GitHub to merge the base into the owned PR branch."""
     source, target = pull.get("head"), pull.get("base")
     if not _is_dict(source) or not _is_dict(target):
@@ -120,6 +125,8 @@ def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
             or not isinstance(base, str) or not base or base == branch):
         return {}
     if head != adoption["head"]:
+        if before_update is not None:
+            before_update(head)
         return {"state": "adopt_refreshed", "head": head}
     if pull.get("mergeable") is not False and pull.get("mergeable_state") not in ("behind", "dirty"):
         return {}
@@ -128,13 +135,15 @@ def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
     base_head = target.get("sha")
     if not isinstance(base_head, str) or not re.fullmatch(r"[0-9a-f]{40}", base_head):
         return {}
+    if before_update is not None:
+        before_update(head)
     try:
         merged = transport("POST", f"/repos/{repo}/merges", {"base": branch, "head": base_head})
     except GitHubError as exc:
         if str(exc) == "HTTP 409":
-            return {}  # GitHub cannot resolve overlapping edits automatically.
+            return {"state": "open", "reason": "base merge conflicted"}
         raise
     new_head = merged.get("sha") if _is_dict(merged) else None
     if isinstance(new_head, str) and re.fullmatch(r"[0-9a-f]{40}", new_head) and new_head != head:
         return {"state": "adopt_refreshed", "head": new_head}
-    return {}
+    return {"state": "open"}

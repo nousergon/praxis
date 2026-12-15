@@ -569,7 +569,8 @@ class Ledger:
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
               visibilities: tuple[str, ...] = ("public", "private"), item: str | None = None,
               declined: tuple[str, ...] = (), agent: bool = False,
-              adopt_reviewers: dict[str, list[str]] | None = None) -> Claim | None:
+              adopt_reviewers: dict[str, list[str]] | None = None,
+              author_families: tuple[str, ...] = ()) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
         item whose specification lists its marks and names none of them: an item admitted before
         marking says nothing about itself, so it waits for intake to refresh it (fail closed).
@@ -596,7 +597,8 @@ class Ledger:
               WHERE engine=%s AND holder='' AND lease_until IS NULL
                 AND (stage='ready' AND (%s OR """ + LAST_DRAFTER + """ IS DISTINCT FROM %s)
                      OR %s AND stage='needs_fix' AND reason LIKE %s)
-                AND CASE WHEN %s THEN specification->'adopt'->>'author_family' <> ANY(
+                AND CASE WHEN %s THEN specification->'adopt'->>'author_family'=ANY(%s)
+                  AND specification->'adopt'->>'author_family' <> ANY(
                   ARRAY(SELECT jsonb_array_elements_text(coalesce(
                     %s::jsonb->(""" + VISIBILITY + """), '[]'::jsonb))))
                   ELSE NOT specification ? 'adopt' END
@@ -618,8 +620,8 @@ class Ledger:
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
             (ENGINE, token, lease_seconds, ENGINE, adopt_reviewers is not None, NO_RETRY_SPENT, lane, agent,
-             TO_AGENT + "%", adopt_reviewers is not None, Json(adopt_reviewers), BACKOFF_CODE,
-             ROUTE_HELD, list(complexities), list(visibilities), item, item,
+             TO_AGENT + "%", adopt_reviewers is not None, list(author_families), Json(adopt_reviewers),
+             BACKOFF_CODE, ROUTE_HELD, list(complexities), list(visibilities), item, item,
              list(declined), list(declined), NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
@@ -746,19 +748,22 @@ class Ledger:
             if type(pull) is not int or pull < 1:
                 state, why = "unknown", "no pull number recorded"
             else:
+                adoption = row.get("specification", {}).get("adopt")
+                status: dict[str, Any] = {}
                 try:
-                    adoption = row.get("specification", {}).get("adopt")
                     status = (inspect({**receipt, "repo": repo, "pull": pull, "adopt": adoption})
                               if inspect is not None else {"state": read(repo, pull)})
                     state, why = str(status.get("state", "")), ""
-                    if adoption and state == "adopt_refreshed":
-                        counts.setdefault("adopt_refreshed", 0)
-                        counts["adopt_refreshed"] += self.refresh_adopted(
-                            row["repo"], row["issue"], adoption["head"], status["head"],
-                            pending_token=row["claim_token"])
-                        continue
+                    if adoption and state == "merged" and status.get("head") != adoption["head"]:
+                        state, why = "unknown", "merge did not verify the adopted head"
                 except Exception as exc:  # noqa: BLE001 - an unanswered read is unknown, never landed.
-                    state, why = "unknown", type(exc).__name__
+                    state, why = "open" if adoption else "unknown", type(exc).__name__
+                if adoption and state == "adopt_refreshed":
+                    counts.setdefault("adopt_refreshed", 0)
+                    counts["adopt_refreshed"] += self.refresh_adopted(
+                        row["repo"], row["issue"], adoption["head"], status["head"],
+                        pending_token=row["claim_token"])
+                    continue
             if state == "open":
                 counts["open"] += 1
             elif state == "merged":

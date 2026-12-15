@@ -476,7 +476,8 @@ class Runner:
         families = {v: [self.models[r]["family"] for r in eligible if v in seen[r]]
                     for v in ("public", "private")}
         if eligible and (adopted := self.ledger.claim(
-                self.lease_seconds, lane=self.lane, item=self.item, adopt_reviewers=families)):
+                self.lease_seconds, lane=self.lane, item=self.item, adopt_reviewers=families,
+                author_families=tuple(sorted({model["family"] for model in self.models.values()})))):
             family = adopted.specification["adopt"]["author_family"]
             self.draft_family = family
             reviewers = [r for r in eligible if adopted.visibility in seen[r]
@@ -669,7 +670,12 @@ class Runner:
         def state(repo: str, pull: int) -> str:
             return str(self.adapters.invoke("state", {"repo": repo, "pull": pull}).get("state", ""))
 
-        return self.ledger.settle_merges(state, inspect=inspect)
+        def native_state(payload: dict[str, Any]) -> dict[str, Any]:
+            if payload.get("adopt"):
+                return self.adapters.invoke("state", payload)
+            return {"state": state(payload["repo"], payload["pull"])}
+
+        return self.ledger.settle_merges(state, inspect=inspect or native_state)
 
     def once(self) -> str:
         self.reconcile()

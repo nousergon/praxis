@@ -1818,4 +1818,6 @@ def test_adopt_refreshed_uses_github_merge_and_preserves_current_approval(
                              adoption={"pull": 7, "branch": branch, "head": old})
     assert calls == ([("POST", "/repos/example/project/merges", {"base": branch, "head": base})]
                      if attempted else [])
-    assert result == ({"state": "adopt_refreshed", "head": new} if attempted and not conflict else {})
+    expected = {"state": "open", "reason": "base merge conflicted"} if conflict else (
+        {"state": "adopt_refreshed", "head": new} if attempted else {})
+    assert result == expected
