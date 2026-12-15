@@ -20,7 +20,7 @@ ReasonCode = Literal[
     "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
     "issue_unclear", "found_done_refused", "claimed_done_gate_red", "spec_blocked",
     "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_findings",
-    "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
+    "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -89,6 +89,8 @@ PROPOSAL_REFUSED_VALID = PROPOSAL_REFUSED + " of a contract-valid proposal: "
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
+    "adopt_refreshed": (r"^adopt_refreshed$", UNCOUNTED),
+    "adopt_conflicted": (r"^adopt_conflicted: ", PARK),
     "agent_job_failed": ("^" + AGENT_JOB_FAILED, PARK),
     "reconcile": (r"^lease expired|landing uncertain|closing uncertain|filing uncertain|" + WAITING_ON_MERGE,
                   PARK),
@@ -314,7 +316,22 @@ class Issue:
     #: The operator's classes for this item (e.g. `red_line`); a model row's `decline` never claims them.
     marks: tuple[str, ...] = ()
 
+    adopt: dict[str, Any] | None = None
+
+    def specification(self) -> dict[str, Any]:
+        values = asdict(self)
+        if self.adopt is None:
+            del values["adopt"]
+        return values
+
     def validate(self) -> None:
+        adoption = self.adopt
+        if adoption is not None and (
+            adoption.get("pull") != self.issue
+            or not all(_nonempty_str(adoption.get(key)) for key in ("author_family", "branch"))
+            or not SHA.fullmatch(str(adoption.get("head", "")))
+        ):
+            raise ValueError("adoption requires the item's pull number, branch, exact head and author family")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", self.repo):
             raise ValueError("invalid tracker repository key")
         if "/" not in self.repo and not self.target_repo:
@@ -465,7 +482,7 @@ class Ledger:
                      AND praxis.issue_ledger.specification IS DISTINCT FROM EXCLUDED.specification)
                 OR praxis.issue_ledger.stage=%s AND praxis.issue_ledger.engine=%s)
             RETURNING (xmax=0) AS inserted, history->-1->>'reason' AS reason
-            """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, Json(asdict(issue)),
+            """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, Json(issue.specification()),
                   issue.priority, WITHDRAWN, WITHDRAWN, WITHDRAWN, adopt_ready, ENGINE, WITHDRAWN, ENGINE))
         if not rows:
             return ""
@@ -519,7 +536,7 @@ class Ledger:
               AND l.engine='' AND l.stage NOT IN ('ready','done') AND l.holder<>%s
               AND (l.lease_until IS NULL OR l.lease_until<=now())
             RETURNING old.stage
-            """, (ENGINE, ENGINE, ENGINE, Json(asdict(issue)), issue.priority, note, note,
+            """, (ENGINE, ENGINE, ENGINE, Json(issue.specification()), issue.priority, note, note,
                   issue.repo, issue.issue, ENGINE))
         return str(rows[0]["stage"]) if rows else None
 
@@ -569,6 +586,8 @@ class Ledger:
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
               visibilities: tuple[str, ...] = ("public", "private"), item: str | None = None,
               declined: tuple[str, ...] = (), jobs: tuple[str, ...] = (),
+              adopt_reviewers: dict[str, list[str]] | None = None,
+              author_families: tuple[str, ...] = (),
               alternates: tuple[dict[str, Any], ...] | None = None) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
         item whose specification lists its marks and names none of them: an item admitted before
@@ -603,6 +622,7 @@ class Ledger:
         others = None if alternates is None else json.dumps([{k: list(v) for k, v in a.items()}
                                                              for a in alternates])
         token = str(uuid4())
+        adopting = adopt_reviewers is not None
 
         def own(listed: tuple[str, ...]) -> tuple[list[str], ...]:
             """This lane's `lane_takes` parameters with `listed` complexities."""
@@ -615,7 +635,7 @@ class Ledger:
                 'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """))
             WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger c
               WHERE engine=%s AND holder='' AND lease_until IS NULL
-                AND (stage='ready' AND (""" + LAST_DRAFTER + """ IS DISTINCT FROM %s
+                AND (stage='ready' AND (%s OR """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
                        OR %s::jsonb IS NOT NULL AND NOT EXISTS (
                          SELECT 1 FROM jsonb_array_elements(%s::jsonb) o
                          WHERE """ + lane_takes(lane_field("draft"), lane_field("visibility"),
@@ -623,6 +643,11 @@ class Ledger:
                        AND """ + lane_takes("%s::text[]", "%s::text[]", "%s::text[]") + """
                      OR stage='needs_fix' AND reason LIKE %s
                        AND """ + lane_takes("%s::text[]", "%s::text[]", "%s::text[]") + """)
+                AND CASE WHEN %s THEN specification->'adopt'->>'author_family'=ANY(%s)
+                  AND specification->'adopt'->>'author_family' <> ANY(
+                  ARRAY(SELECT jsonb_array_elements_text(coalesce(
+                    %s::jsonb->(""" + VISIBILITY + """), '[]'::jsonb))))
+                  ELSE NOT specification ? 'adopt' END
                 AND (SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine
                      AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()
                      AND coalesce(h.specification->>'target_repo',h.repo)
@@ -637,8 +662,9 @@ class Ledger:
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
-            (ENGINE, token, lease_seconds, ENGINE, NO_RETRY_SPENT, lane, others, others,
-             *own(complexities), TO_AGENT + "%", *own(jobs), BACKOFF_CODE, ROUTE_HELD, item, item,
+            (ENGINE, token, lease_seconds, ENGINE, adopting, NO_RETRY_SPENT, lane, others, others,
+             *own(complexities), TO_AGENT + "%", *own(jobs), adopting, list(author_families),
+             Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
              NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
@@ -746,11 +772,12 @@ class Ledger:
         if not 1 <= limit <= 10000:
             raise ValueError("limit must be between 1 and 10000")
         return self._execute("""
-            SELECT repo,issue,pull,receipt,claim_token FROM praxis.issue_ledger
+            SELECT repo,issue,pull,receipt,claim_token,specification FROM praxis.issue_ledger
             WHERE engine=%s AND stage='pending_merge' AND holder='' AND lease_until IS NULL
             ORDER BY updated_at,repo,issue LIMIT %s""", (ENGINE, limit))
 
-    def settle_merges(self, read: Callable[[str, int], str], limit: int = 100) -> dict[str, int]:
+    def settle_merges(self, read: Callable[[str, int], str], limit: int = 100, *,
+                      inspect: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, int]:
         """Act on each pending pull request from GitHub's own state (`read(repo, pull)`): merged is
         landed; closed unmerged is needs_fix; a queue ejection is needs_fix; still open waits; an
         unknown state, a missing pull number or a read that cannot answer is a refusal with its
@@ -764,10 +791,44 @@ class Ledger:
             if type(pull) is not int or pull < 1:
                 state, why = "unknown", "no pull number recorded"
             else:
+                adoption = row.get("specification", {}).get("adopt")
+                status: dict[str, Any] = {}
                 try:
-                    state, why = str(read(repo, pull)), ""
+                    status = (inspect({**receipt, "repo": repo, "pull": pull, "adopt": adoption})
+                              if inspect is not None else {"state": read(repo, pull)})
+                    state, why = str(status.get("state", "")), ""
+                    if adoption and state == "merged" and status.get("head") != adoption["head"]:
+                        state, why = "unknown", "merge did not verify the adopted head"
                 except Exception as exc:  # noqa: BLE001 - an unanswered read is unknown, never landed.
-                    state, why = "unknown", type(exc).__name__
+                    state, why = ("retry" if adoption else "unknown"), type(exc).__name__
+                    if adoption and re.fullmatch(r"HTTP [1-5][0-9]{2}", str(exc)):
+                        why = str(exc)
+                if adoption and state == "adopt_refreshed":
+                    head = status.get("head")
+                    if isinstance(head, str) and SHA.fullmatch(head) and head != adoption["head"]:
+                        counts.setdefault("adopt_refreshed", 0)
+                        counts["adopt_refreshed"] += self.refresh_adopted(
+                            row["repo"], row["issue"], adoption["head"], head,
+                            pending_token=row["claim_token"])
+                        continue
+                    state, why = "retry", "invalid refreshed head"
+                if adoption and state == "adopt_conflicted":
+                    counts.setdefault(state, 0)
+                    why = "adopt_conflicted: GitHub could not merge the base into the head"
+                    counts[state] += self._settle_merge(row, "needs_fix", why, state)
+                    continue
+                if adoption and state in ("open", "retry"):
+                    if state == "retry":
+                        detail = why or str(status.get("reason") or "")
+                        if not re.fullmatch(
+                                r"(?:HTTP [1-5][0-9]{2}|[A-Za-z][A-Za-z0-9_]*|invalid refreshed head)",
+                                detail):
+                            detail = "GitHub state check failed"
+                        why = f"adoption reconcile retry: {detail}"
+                    else:
+                        why = str(status.get("reason") or receipt.get("reason") or WAITING_ON_MERGE)
+                    self._record_merge_wait(row, why)
+                    state = "open"
             if state == "open":
                 counts["open"] += 1
             elif state == "merged":
@@ -783,6 +844,37 @@ class Ledger:
                 counts["unknown"] += self._settle_merge(row, "needs_fix", why, "unknown")
         return counts
 
+    def _record_merge_wait(self, row: dict[str, Any], reason: str) -> None:
+        """Keep a transient reconciliation problem visible without resetting the wait's age."""
+        self._execute("""
+            UPDATE praxis.issue_ledger SET reason=%s,updated_at=now()
+            WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
+              AND reason IS DISTINCT FROM %s
+            """, (reason, row["repo"], row["issue"], ENGINE, row["claim_token"], reason))
+
+    def refresh_adopted(self, repo: str, pull: int, previous: str, head: str, *,
+                        pending_token: str | None = None) -> int:
+        """Requeue a changed head and invalidate every exact-head receipt from the old attempt."""
+        if not SHA.fullmatch(head) or not SHA.fullmatch(previous) or head == previous:
+            raise ValueError("adopted refresh requires a new exact head")
+        rows = self._execute("""
+            WITH refreshed AS (
+              UPDATE praxis.issue_ledger SET stage='ready',reason='adopt_refreshed',
+                specification=jsonb_set(specification,'{adopt,head}',to_jsonb(%s::text)),
+                head_sha='',reviewed_sha='',receipt='{}',pull=NULL,done_at=NULL,chain_error=false,
+                updated_at=now(),since=now(),history=history || jsonb_build_array(jsonb_build_object(
+                  'stage','ready','at',now(),'reason','adopt_refreshed','head',%s::text,'run',claim_token))
+              WHERE repo=%s AND issue=%s AND engine=%s AND holder='' AND lease_until IS NULL
+                AND specification->'adopt'->>'head'=%s
+                AND (stage='needs_fix' AND %s::text IS NULL OR stage='pending_merge' AND claim_token=%s)
+              RETURNING claim_token),
+            recorded AS (
+              UPDATE praxis.runs SET outcome='adopt_refreshed',reason='adopt_refreshed',updated_at=now(),
+                ended_at=coalesce(ended_at,now()) WHERE run_id IN (SELECT claim_token FROM refreshed))
+            SELECT claim_token FROM refreshed
+            """, (head, head, repo, pull, ENGINE, previous, pending_token, pending_token))
+        return len(rows)
+
     def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str) -> int:
         """Move one pending row to its settled stage and record the reason and its run outcome."""
         rows = self._execute("""
@@ -790,9 +882,9 @@ class Ledger:
               done_at=CASE WHEN %s='landed' THEN now() ELSE done_at END,holder='',lease_until=NULL,
               history=history || jsonb_build_array(jsonb_build_object(
                 'stage',%s,'at',now(),'reason',%s,'state',%s,'pull',pull,'run',claim_token))
-            WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge'
+            WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
             RETURNING claim_token""", (stage, why, stage, stage, why, state,
-                                       row["repo"], row["issue"], ENGINE))
+                                       row["repo"], row["issue"], ENGINE, row["claim_token"]))
         if not rows:
             return 0
         token = rows[0]["claim_token"]
@@ -819,7 +911,8 @@ class Ledger:
         """Sweep-day outcomes for claims made by this engine, never draft counts as output."""
         start, end = self.calendar.bounds(day)
         rows = self._execute("""
-            SELECT l.repo||'#'||l.issue item,coalesce(r.lane,'unknown') drafter,stage,chain_error,history
+            SELECT l.repo||'#'||l.issue item,coalesce(r.lane,'unknown') drafter,stage,chain_error,history,
+                   specification->'adopt'->>'author_family' author_family
             FROM praxis.issue_ledger l LEFT JOIN praxis.runs r ON r.run_id=l.claim_token
             WHERE engine=%s AND EXISTS (
               SELECT 1 FROM jsonb_array_elements(history) h
@@ -829,8 +922,9 @@ class Ledger:
             """, (ENGINE, start, end))
         result: dict[str, Any] = {name: sum(r["stage"] == name for r in rows) for name in TERMINAL}
         result["claimed"] = len(rows)
-        # Each landing names its drafter: the run's lane is the model that drafted the claimed item.
-        result["drafted_by"] = {r["item"]: r["drafter"] for r in rows if r["stage"] == "landed"}
+        result["adopted"] = sum(bool(r["author_family"]) for r in rows)
+        result["drafted_by"] = {r["item"]: r["author_family"] or r["drafter"]
+                                for r in rows if r["stage"] == "landed"}
         result["unresolved"] = sum(r["stage"] not in TERMINAL for r in rows)
         result["chain_errors"] = sum(bool(r["chain_error"]) for r in rows)
         result["expired_leases"] = sum(any(
