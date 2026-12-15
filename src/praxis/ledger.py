@@ -848,8 +848,8 @@ class Ledger:
     def unclaimable_agent_jobs(self, lanes: tuple[dict[str, list[str]], ...]) -> int:
         """Agent jobs (needs_fix rows whose reason leads with `TO_AGENT`) that no agent-job filter
         may ever claim: `lanes` is every (`jobs` complexities, `visibility`, `decline`) filter an
-        agent lane passes `claim` for agent jobs (`Runner.agent_lanes`: the reviewer and waiver
-        routing `pick` applies), and a job counts when `lane_takes`, the filter `claim` itself
+        agent lane passes `claim` for agent jobs (`Runner.agent_lanes`: the reviewer routing `pick`
+        applies), and a job counts when `lane_takes`, the filter `claim` itself
         applies, admits it under none. A hold or backoff is transient, so it is not counted. With
         no filter every agent job is stranded."""
         if not all(set(lane) == {"jobs", "visibility", "decline"} and words(lane["jobs"], COMPLEXITIES)

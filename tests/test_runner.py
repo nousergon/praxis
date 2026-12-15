@@ -519,70 +519,64 @@ def test_out_of_scope_files_lists_the_files_and_refiles(ledger: Ledger) -> None:
         "files: outside.txt")
 
 
-def test_a_private_agent_job_no_reviewer_may_see_is_counted_unclaimable(ledger: Ledger) -> None:
-    """PR 3058 review: claim takes an agent job only at a visibility the agent lane AND an allowed
-    reviewer of another family see, or under a waiver; the count used the agent's visibility alone,
-    so a private job only public reviewers may see read zero while no pass could ever claim it. The
-    count's filters are `Runner.agent_lanes`, built from the routing `pick` claims with
-    (`claim_filters`), and checked by `lane_takes`, the filter `claim` applies."""
+def only_an_agent_job(ledger: Ledger, visibility: str = "private") -> str:
+    """Item 1 stopped for an agent at `visibility`; item 2 done: the job is all the queue holds."""
     import psycopg2
     from test_runner_ledger import DSN
-    stop_for_an_agent(ledger)
+    job = stop_for_an_agent(ledger)
     with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute("""UPDATE praxis.issue_ledger SET specification=specification
-            || '{"visibility": "private"}' WHERE issue=1""")
+            || jsonb_build_object('visibility', %s::text) WHERE issue=1""", (visibility,))
         cur.execute("UPDATE praxis.issue_ledger SET stage='done' WHERE issue=2")
-    public_reviewer = {**MODELS, "claude-api": {**MODELS["claude-api"], "visibility": ("public",)}}
-    now = datetime.now(UTC)
-    runner = Runner(ledger, JobAdapters(), lease_seconds=60, models=public_reviewer, drafters=["codex"],
+    return job
+
+
+PUBLIC_REVIEWER = {**MODELS, "claude-api": {**MODELS["claude-api"], "visibility": ("public",)}}
+
+
+@pytest.mark.parametrize(("models", "reviewers", "waiver"), [
+    (PUBLIC_REVIEWER, ["claude-api"], None),
+    # praxis PR 93 review: the waiver for the job's complexity made the count read zero while the
+    # runner claimed the job and refused it for want of a reviewer before any draft.
+    (PUBLIC_REVIEWER, ["claude-api"], {"active": True, "complexities": ["low"]}),
+    (MODELS, ["codex"], {"active": True, "complexities": ["low"]}),
+])
+def test_an_agent_job_no_reviewer_may_see_stays_queued_and_counted(
+    ledger: Ledger, models: dict[str, dict[str, Any]], reviewers: list[str], waiver: dict[str, Any] | None,
+) -> None:
+    """An agent job may file a split or rewrite, which always needs a reviewer of another family,
+    so `pick` claims one only at a visibility the agent lane and such a reviewer both see, waiver
+    or not. A private job only a public reviewer (or only the agent's own family) may see is never
+    claimed: no pass changes it, and `unclaimable_agent_jobs` over `Runner.agent_lanes`, the same
+    routing, counts it until a person configures a reviewer."""
+    job = only_an_agent_job(ledger)
+    adapters = JobAdapters()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=models, drafters=["codex"],
+                    reviewers=reviewers, agents=["codex"], review_waiver=waiver)
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 1
+    assert runner.once() == "idle"
+    assert "draft" not in adapters.effects
+    assert (ledger.get("example/project", 1)["stage"], ledger.get("example/project", 1)["reason"]) == (
+        "needs_fix", job)
+
+
+def test_an_agent_job_a_reviewer_may_see_is_claimable_and_not_counted(ledger: Ledger) -> None:
+    """A reviewer of another family that sees private items makes the private job claimable."""
+    only_an_agent_job(ledger)
+    runner = Runner(ledger, JobAdapters(), lease_seconds=60, models=MODELS, drafters=["codex"],
                     reviewers=["claude-api"], agents=["codex"])
-    assert runner.agent_lanes(now) == ({"jobs": list(COMPLEXITIES), "visibility": ["public"], "decline": []},)
-    assert ledger.unclaimable_agent_jobs(runner.agent_lanes(now)) == 1
-    assert runner.once() == "idle"  # what the count says: no pass claims it
-    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
-    # A reviewer of the agent's own family does not count; nor does an agent lane with no draft row.
-    same_family = Runner(ledger, JobAdapters(), lease_seconds=60, models=MODELS, drafters=["codex"],
-                         reviewers=["codex"], agents=["codex"])
-    assert same_family.agent_lanes(now) == ()
-    assert ledger.unclaimable_agent_jobs(same_family.agent_lanes(now)) == 1
-    # A reviewer that sees private items, or a waiver for the job's complexity, makes it claimable.
-    for waived in (Runner(ledger, JobAdapters(), lease_seconds=60, models=MODELS, drafters=["codex"],
-                          reviewers=["claude-api"], agents=["codex"]),
-                   Runner(ledger, JobAdapters(), lease_seconds=60, models=public_reviewer, drafters=["codex"],
-                          reviewers=["claude-api"], agents=["codex"],
-                          review_waiver={"active": True, "complexities": ["low"]})):
-        assert ledger.unclaimable_agent_jobs(waived.agent_lanes(now)) == 0
+    assert runner.agent_lanes() == ({"jobs": list(COMPLEXITIES), "visibility": ["public", "private"],
+                                     "decline": []},)
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 0
     claim = ledger.claim(60, lane="codex", complexities=(), jobs=("low",), visibilities=("public", "private"))
     assert claim is not None and claim.issue == 1
 
 
-def test_no_cross_family_reviewer_refuses_an_agent_job_before_any_draft(ledger: Ledger) -> None:
-    """An agent job may choose a split or rewrite, which needs an opposite-family reviewer. With no
-    such reviewer for the item, the claim refuses before any call: a draft would only spend the
-    item's attempt on a review that cannot run."""
-    stop_for_an_agent(ledger)
-    adapters = JobAdapters()
-    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
-                    reviewers=["codex"], agents=["codex"],
-                    review_waiver={"active": True, "complexities": ["low"]})
-    assert runner.once() == "needs_fix"
-    assert "draft" not in adapters.effects and "review" not in adapters.effects
-    row = ledger.get("example/project", 1)
-    assert row["stage"] == "needs_fix"
-    expected = "no_cross_family_reviewer: no reviewer of another family is configured for this item"
-    assert row["reason"] == expected
-    assert code(row["reason"]) == "no_cross_family_reviewer"
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
-    assert ledger.get("example/project", 1)["reason"] == row["reason"]
-
-
-def test_opposite_family_reviewers_unavailable_now_returns_the_agent_job_to_wait(
-    ledger: Ledger,
-) -> None:
-    """A configured reviewer that is stopped now is not a configuration gap: the agent job returns
-    to its stop unchanged with "opposite-family reviewers are unavailable now", ready for the next
-    claim when the reviewer is available, and spends no draft."""
-    job = stop_for_an_agent(ledger)
+def test_opposite_family_reviewers_unavailable_now_leave_the_agent_job_waiting(ledger: Ledger) -> None:
+    """A configured reviewer that is stopped now is not a configuration gap: no pass claims the
+    agent job, even under a waiver, so it waits unchanged for the reviewer, spends no draft, and is
+    not counted unclaimable (a refusal is transient)."""
+    job = only_an_agent_job(ledger, "public")
 
     class Unavailable(JobAdapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -593,11 +587,11 @@ def test_opposite_family_reviewers_unavailable_now_returns_the_agent_job_to_wait
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
                     reviewers=["claude-api"], agents=["codex"],
                     review_waiver={"active": True, "complexities": ["low"]})
-    assert runner.once() == "budget_stop"
+    assert runner.once() == "idle"
     assert "draft" not in adapters.effects and "review" not in adapters.effects
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reason"]) == ("needs_fix", job)
-    assert code(row["reason"]) == "token_limit"
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 0
 
 
 def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idles(ledger: Ledger) -> None:

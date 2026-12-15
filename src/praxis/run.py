@@ -522,29 +522,29 @@ class Runner:
         """No I/O. The (complexities, jobs, visibilities) filters `pick` claims with for `drafter`
         paired with `reviewers`, in order: first what a reviewer may see; else, under the waiver
         `rule`, what it may land unreviewed. An agent lane takes agent jobs (`jobs`) at every
-        complexity: they push no draft. The one routing decision `pick` and `agent_lanes` share."""
+        complexity (they push no draft), and only where a reviewer may see them: a job may file a
+        split or rewrite, which no waiver lands unreviewed. So `pick` never claims an agent job it
+        cannot carry; one no reviewer may see stays queued and counted (`agent_lanes`). The one
+        routing decision `pick` and `agent_lanes` share."""
         row, seen = self.models[drafter], {name: self.models[name]["visibility"] for name in self.models}
         reviewed = tuple(v for v in seen[drafter] if any(v in seen[r] for r in reviewers))
-        jobs = COMPLEXITIES if drafter in self.agents else ()
-        lanes = ((tuple(row["draft"]), jobs, reviewed),
-                 (tuple(c for c in row["draft"] if c in waivable(rule, drafter)),
-                  tuple(c for c in jobs if c in waivable(rule, drafter)), tuple(seen[drafter])))
+        lanes = ((tuple(row["draft"]), COMPLEXITIES if drafter in self.agents else (), reviewed),
+                 (tuple(c for c in row["draft"] if c in waivable(rule, drafter)), (), tuple(seen[drafter])))
         return [lane for lane in lanes if (lane[0] or lane[1]) and lane[2]]
 
-    def agent_lanes(self, now: datetime) -> tuple[dict[str, list[str]], ...]:
+    def agent_lanes(self) -> tuple[dict[str, list[str]], ...]:
         """Every agent-job filter any configured agent lane may ever claim with, for the stranded
         agent-job count (`Ledger.unclaimable_agent_jobs`): `select` and `claim_filters` over every
         configured drafter that is an agent lane and the configured reviewers, with no budget refusal
-        since a refusal is transient, and the waiver in force at `now`. So an agent job counts
-        exactly when no pass of `pick` could claim it: a private job that the agent lane sees but no
-        reviewer of another family does, with no waiver, counts."""
-        rule = self.waived(now)
+        since a refusal is transient. A waiver claims no agent job (`claim_filters`), so none applies.
+        An agent job counts exactly when no pass of `pick` could claim it: a private job that the
+        agent lane sees but no reviewer of another family does counts, whatever the waiver."""
         able: dict[str, str | None] = {name: None for name in self.models}
         return tuple({"jobs": list(jobs), "visibility": list(visibilities),
                       "decline": list(self.models[drafter]["decline"])}
                      for drafter, reviewers in select([d for d in self.configured if d in self.agents],
-                                                      self.reviewers, able, self.models, any(rule))
-                     for _, jobs, visibilities in self.claim_filters(drafter, reviewers, rule) if jobs)
+                                                      self.reviewers, able, self.models)
+                     for _, jobs, visibilities in self.claim_filters(drafter, reviewers, ((), ())) if jobs)
 
     def alternates(self, drafter: str) -> tuple[dict[str, Any], ...]:
         """The static drafting rows of every other configured drafter: what the configuration lets
@@ -590,21 +590,6 @@ class Runner:
                                    "run_id": claim.token, "draft_family": self.draft_family,
                                    "failures": list(claim.failures), "job": claim.job}
         started = time.monotonic()
-        if not reviewers and (claim.job or not waiver):
-            # An agent job may choose a split or rewrite, which always needs an opposite-family
-            # reviewer; a draft that can only be reviewed needs one too. With none configured for the
-            # item, refuse the claim now, before any call: a draft would spend the item's one attempt
-            # on a review that can never run. A person configures the reviewer. A configured reviewer
-            # that is merely unavailable now returns the item to wait, never to a new draft.
-            configured = [r for r in self.reviewers
-                          if self.models[r]["family"] != self.draft_family
-                          and claim.visibility in self.models[r]["visibility"]]
-            if configured:
-                self.ledger.unclaim(claim, reason="opposite-family reviewers are unavailable now")
-                return "budget_stop", "no opposite-family reviewer available now"
-            return "needs_fix", self.fail(
-                claim, {}, job_failure=False,
-                reason="no_cross_family_reviewer: no reviewer of another family is configured for this item")
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started
         if draft.get("unclaim") is True and draft.get("pushed") is False:
@@ -864,21 +849,14 @@ def main() -> int:
     paths = [Path(p) for p in config["old_engine_files"]]
     if any(not p.parent.is_dir() for p in paths):
         raise ValueError("old-engine source directory unavailable")
-    # A pass that claimed nothing must not wake the queue's database: no row changed, so the
-    # daily record it last wrote still holds. `idle` and `budget_stop` out of `pick()` mean no
-    # claim; `budget_stop` out of `carry()` unclaimed an item (ready -> claimed -> ready), which
-    # changes none of the counts `publish_daily` reports either. A landing or a failure changed
-    # rows and publishes. The caller's host reads ``metrics`` only to grade the claim; a pass that
-    # claimed nothing reports no metrics, which the caller treats as "no change", never as a
-    # failure.
-    if outcome not in ("idle", "budget_stop"):
-        metrics: dict[str, Any] | None = ledger.publish_daily(
-            ledger.calendar.day(datetime.now(UTC)),
-            old_engine_lines=source_lines(paths),
-            package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))),
-            agent_lanes=run.agent_lanes(datetime.now(UTC)))
-    else:
-        metrics = None
+    # Every pass publishes, idle or not: the pass already wrote its selection to the same daily
+    # row, so this wakes no database, and a ledger whose only open work no lane may claim (every
+    # pass idle) still reports its stranded agent-job count rather than nothing.
+    metrics = ledger.publish_daily(
+        ledger.calendar.day(datetime.now(UTC)),
+        old_engine_lines=source_lines(paths),
+        package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))),
+        agent_lanes=run.agent_lanes())
     print(json.dumps({"result": outcome, "results": {run.lane: outcome}, "reason": run.reason,
                       "metrics": metrics}))
     return int(outcome in ("needs_fix", "lease_lost"))
