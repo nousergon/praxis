@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
-from test_runner_ledger import issue, later
+from test_runner_ledger import issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
 from praxis.ledger import Ledger, code
@@ -129,7 +129,7 @@ def test_a_refusal_before_push_is_a_requeueable_needs_fix(ledger: Ledger) -> Non
     row = ledger.get("example/project", 1)
     assert row["reason"] == "land refused before push: stage moved since review; new review required"
     assert row["chain_error"] is False and "uncertain" not in row["reason"]
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 1
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
 
 
 def test_a_landing_receipt_without_pushed_false_stays_uncertain(ledger: Ledger) -> None:
@@ -144,7 +144,7 @@ def test_a_landing_receipt_without_pushed_false_stays_uncertain(ledger: Ledger) 
     assert Runner(ledger, Odd(), lease_seconds=60, models=MODELS).once() == "needs_fix"
     row = ledger.get("example/project", 1)
     assert "landing uncertain" in row["reason"]
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
 
 
 def test_dry_run_is_read_only_and_calls_no_adapter(ledger: Ledger) -> None:
@@ -487,7 +487,7 @@ def test_spec_blocked_records_the_drafters_text_and_refiles(ledger: Ledger) -> N
     assert row["reason"] == ("spec_blocked: the drafter says blocked: needs "
                              ".github/workflows/ci.yml, which is not declared")
     assert code(row["reason"]) == "spec_blocked"
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
     assert ledger.get("example/project", 1)["reason"] == (
         "to_agent: rewrite (spec_blocked): the drafter says blocked: needs "
         ".github/workflows/ci.yml, which is not declared")
@@ -513,7 +513,7 @@ def test_out_of_scope_files_lists_the_files_and_refiles(ledger: Ledger) -> None:
     assert row["reason"] == ("out_of_scope_files: draft changed 1 file(s) outside the issue "
                              "files: outside.txt")
     assert code(row["reason"]) == "out_of_scope_files"
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
     assert ledger.get("example/project", 1)["reason"] == (
         "to_agent: rewrite (out_of_scope_files): draft changed 1 file(s) outside the issue "
         "files: outside.txt")
@@ -535,7 +535,7 @@ def test_no_cross_family_reviewer_refuses_an_agent_job_before_any_draft(ledger: 
     expected = "no_cross_family_reviewer: no reviewer of another family is configured for this item"
     assert row["reason"] == expected
     assert code(row["reason"]) == "no_cross_family_reviewer"
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
     assert ledger.get("example/project", 1)["reason"] == row["reason"]
 
 
@@ -714,7 +714,7 @@ def test_found_done_gate_green_closes_current_base_and_never_redrafts(
     assert row["history"][-1]["evidence"] == {"found": FOUND, "check": close["check"], "base": BASE}
     run = ledger.execute("SELECT outcome,reason FROM praxis.runs WHERE run_id=%s", (row["claim_token"],))[0]
     assert (run["outcome"], run["reason"]) == ("found_done", "found_done_gate_green")
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
     assert runner.once() == "idle"
     assert adapters.effects.count("draft") == 1
 
@@ -821,7 +821,7 @@ def stop_for_an_agent(ledger: Ledger) -> str:
     claim = ledger.claim(60)
     assert claim is not None
     ledger.advance(claim, "needs_fix", reason="draft response hit the output token limit")
-    ledger.requeue([("example/project", 1)], reason="retry", before=later())
+    requeue(ledger, [("example/project", 1)], reason="retry", before=later())
     ledger.admit(issue(2, priority=0))
     reason = ledger.get("example/project", 1)["reason"]
     assert isinstance(reason, str)
@@ -860,7 +860,7 @@ def test_a_proposal_refused_by_review_parks_the_item_with_the_reviewers_reason(l
     assert row["reason"] == ("agent job failed: proposal refused by review of a contract-valid "
                              "proposal: review result")
     assert row["history"][-1]["evidence"]["proposal_checked"] is True
-    assert ledger.requeue([("example/project", 1)], reason="intake", before=later()) == 0
+    assert requeue(ledger, [("example/project", 1)], reason="intake", before=later()) == 0
     assert ledger.claim(60, lane="claude-api", item="example/project#1", agent=True) is None
 
 
@@ -878,7 +878,7 @@ def test_a_refused_proposal_says_it_met_the_contract(ledger: Ledger) -> None:
     assert row["reason"] == ("agent job failed: proposal refused by review of a contract-valid "
                              "proposal: review result")
     assert code(row["reason"]) == "agent_job_failed"
-    assert ledger.requeue([("example/project", 1)], reason="intake", before=later()) == 0
+    assert requeue(ledger, [("example/project", 1)], reason="intake", before=later()) == 0
 
 
 def test_a_review_of_a_draft_is_never_labelled_a_proposal_refusal() -> None:

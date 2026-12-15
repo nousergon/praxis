@@ -120,7 +120,7 @@ OTHER: ReasonCode = "draft_failed"
 #: same way until its cause clears (2026-12-11: three items whose box gate exited 2 in its image build
 #: were re-claimed every 3.5 minutes, each claim spending calls and holding a lane slot). The item
 #: waits BACKOFF doubled per consecutive such failure, up to BACKOFF_CAP, or until the operator's
-#: environment (its pin and route configuration, `requeue(environment=)`) differs from the one it
+#: environment (its pin and route configuration, `requeue_outcomes(environment=)`) differs from the one it
 #: failed under. The hold is recorded on the row (`hold`).
 BACKOFF_CODE: ReasonCode = "gate_could_not_run"
 BACKOFF, BACKOFF_CAP = timedelta(minutes=15), timedelta(hours=4)
@@ -934,14 +934,8 @@ class Ledger:
                           coalesce((budget_metrics->'no_reviewer_waits'->>%s)::int,0)+1))
                         WHERE day=%s""", (lane, lane, day))
 
-    def requeue(self, keys: list[tuple[str, int]], *, reason: str, before: datetime | None = None,
-                environment: str = "", now: datetime | None = None) -> int:
-        """Return the number of rows moved to ready."""
-        return self.requeue_outcomes(keys, reason=reason, before=before, environment=environment,
-                                     now=now).ready
-
-    def requeue_outcomes(self, keys: list[tuple[str, int]], *, reason: str, before: datetime | None = None,
-                         environment: str = "", now: datetime | None = None) -> RequeueOutcome:
+    def requeue_outcomes(self, keys: list[tuple[str, int]], *, reason: str, now: datetime,
+                         before: datetime | None = None, environment: str = "") -> RequeueOutcome:
         """Act on each needs_fix row of a still-ready issue by its reason code (`action`): a retry or
         an uncounted failure goes back to the shared ready queue, its next claim led by the code and
         evidence (`Claim.failures`) and drafted by another model (`LAST_DRAFTER`); a `TO_AGENT` row
@@ -960,7 +954,6 @@ class Ledger:
             return RequeueOutcome()
         if not reason.strip():
             raise ValueError("requeue requires a reason")
-        now = now or datetime.now(UTC)
         before = before or self.calendar.bounds(self.calendar.day(now))[0]
         classified = self._classified(keys, before, environment, now)
         self._rewrite("SET hold=s.why::jsonb",
