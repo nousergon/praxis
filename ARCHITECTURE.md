@@ -12,7 +12,8 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `adapters.py` | The native step adapters: worktree, draft, review prompt, model probe, checks, pull request opening and the GitHub state read |
 | `github.py` | The GitHub REST calls: open a pull request, hand it to the repository's merge queue, and read its state; no deployment facts |
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
-| `work_policy.py` | Structural validation of inline work policies and their lane scopes and orders over configured execution settings, shared by the runner and native adapters |
+| `work_policy.py` | Resolving a validated work policy's lane scopes and orders over configured execution settings, shared by the runner and native adapters |
+| `records.py` | The typed records read from outside the process (work policy, ledger item, a refusal's citations), their validation, refusal text naming each failed field, and the JSON Schemas generated from them |
 | `verdict.py` | Reviewer answers: the forced verdict tool, agent output and the one verdict object in text |
 | `credit.py` | The credit lane's thin caller of the router's `messages` command; the loopback route check and bounded read the chat client uses |
 | `credit_tools.py` | The credit-lane read, edit and test tool loop for drafting, and its conversation compaction |

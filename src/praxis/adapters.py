@@ -21,7 +21,7 @@ from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
 from praxis.github import API, http_transport, open_pull_request, pull_state
 from praxis.github import Transport as GitHubTransport
-from praxis.ledger import SHA, Cite, code, rejected_drafts
+from praxis.ledger import SHA, code, rejected_drafts
 from praxis.models import Meter, Transport, table
 from praxis.process import (
     GATE_NOT_STARTED,
@@ -36,6 +36,7 @@ from praxis.process import (
     masked,
 )
 from praxis.publication import decide, sent
+from praxis.records import Cite
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, VERDICTS, OutputForm, cli_text, one_object, verdict_object
 
@@ -309,8 +310,8 @@ def patch_brief(files: list[tuple[str, str]], cited: list[Cite], room: int) -> t
         return patch, size
     ranked_files: list[tuple[str, str, list[tuple[int, str]]]] = []  # path, header, (rank, hunk)
     for path, diff in files:
-        lines = [(first, last) for named_path, first, last in cited if named_path == path and first]
-        named = any(named_path == path for named_path, _, _ in cited)
+        lines = [(c["first"], c["last"]) for c in cited if c["path"] == path and c["first"]]
+        named = any(c["path"] == path for c in cited)
         starts = [m.start() for m in re.finditer(r"(?m)^@@ ", diff)] or [len(diff)]
         ranked: list[tuple[int, str]] = []
         for a, b in zip(starts, [*starts[1:], len(diff)], strict=True):
@@ -478,17 +479,17 @@ def gate_evidence(exc: CommandFailed) -> str:
     return "\n".join([*(map(str, failing) if _is_list(failing) else []), str(detail or "")])
 
 
-def citations(paths: list[str], text: str) -> list[list[str | int]]:
+def citations(paths: list[str], text: str) -> list[Cite]:
     """Pure. The locations `text` cites among `paths` (a draft's changed paths, exactly as Git names
     them): each literal `<path>:<line>`, `<path>:<first>-<last>` or `<path>::` (the whole file, as
     lines 0-0), at most MAX_CITES. Matched on the raw evidence, never its display line, so any valid
     path keeps its identity (2026-12-15: a gate citing `x\rcited.txt:201` reached the brief as
     `x | cited.txt:201`, and the cited hunk was dropped as filler)."""
-    found: dict[Cite, None] = {}
+    found: dict[tuple[str, int, int], None] = {}
     for path in paths:
         for m in re.finditer(re.escape(path) + r"(?::([0-9]{1,7})(?:-([0-9]{1,7}))?(?![0-9])|::)", text):
             found[(path, int(m[1] or 0), int(m[2] or m[1] or 0))] = None
-    return [[path, first, last] for path, first, last in list(found)[:MAX_CITES]]
+    return [Cite(path=path, first=first, last=last) for path, first, last in list(found)[:MAX_CITES]]
 
 
 def red_detail(exc: CommandFailed) -> str:
@@ -653,10 +654,11 @@ class GitAdapters:
         in the parent repository, so a lane with no Git still sees the code its evidence cites
         (2026-12-15: a review finding citing those lines reached a tool-loop lane as a Git command
         it could not run). A public-only model gets them only when they pass the publication check."""
-        drafts: dict[tuple[str, str], dict[Cite, None]] = {}
+        drafts: dict[tuple[str, str], list[Cite]] = {}
         for text in texts:
             for head, branch, found in rejected_drafts(text):
-                drafts.setdefault((head, branch), {}).update(dict.fromkeys(found))
+                known = drafts.setdefault((head, branch), [])
+                known += [c for c in found if c not in known]
         parts: list[str] = []
         room = REVIEW_DIFF_BYTES
         for (head, branch), cited in reversed(drafts.items()):
@@ -671,7 +673,7 @@ class GitAdapters:
                     self.git(repo, "diff", "--no-ext-diff", "--no-renames", f"--output={out}", span,
                              "--", ":(literal)" + path)
                     files.append((path, out.read_text(errors="replace")))
-                diff, used = patch_brief(files, list(cited), room)
+                diff, used = patch_brief(files, cited, room)
                 room -= used
             diff = diff.rstrip("\n")
             parts.append(f"=== {head} on {branch}\n{diff}\n")
@@ -1191,7 +1193,7 @@ class GitAdapters:
                     "cites": self.cited(tree, payload["base"], payload["head"], gate_evidence(red))}
         return {"head": payload["head"], "passed": True, "measures": measures}
 
-    def cited(self, tree: Path, base: str, head: str, evidence: str) -> list[list[str | int]]:
+    def cited(self, tree: Path, base: str, head: str, evidence: str) -> list[Cite]:
         """The locations raw refusal `evidence` cites among the paths the draft changed (`citations`),
         recorded with the refusal so the next brief selects their hunks (`ledger.rejected`)."""
         return citations(self.names(tree, "diff", "--no-renames", "--name-only", f"{base}...{head}"),

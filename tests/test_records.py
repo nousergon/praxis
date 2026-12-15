@@ -1,0 +1,267 @@
+"""Typed records: the published schemas are generated from them, and each refusal names its field."""
+import json
+import re
+from dataclasses import replace
+from functools import cache
+from importlib.resources import files
+from typing import Any
+
+import pytest
+from jsonschema import Draft202012Validator
+from pydantic import ValidationError
+
+from praxis.records import BLANKS, ISSUE, SCHEMAS, WORK_POLICY, Issue, schema, validated
+
+HEAD = "a" * 40
+
+
+def item(**changes: Any) -> Issue:
+    return replace(Issue("example/project", 1, ["src/example.py"], ["pytest"], ["Works"], "public", "low"),
+                   **changes)
+
+
+@pytest.mark.parametrize("name", sorted(SCHEMAS))
+def test_published_schema_is_generated_from_its_record(name: str) -> None:
+    """The alarm for a hand-edited or stale schema: regenerate with `python -m praxis.records`."""
+    assert files("praxis").joinpath(name).read_text() == schema(SCHEMAS[name])
+
+
+def test_a_valid_item_and_policy_pass() -> None:
+    item(adopt={"pull": 1, "branch": "work/x", "head": HEAD, "author_family": "one"}).validate()
+    policy = {"lanes": [{"lane": "a", "draft": ["low"], "visibility": ["public"]}],
+              "draft": ["a"], "review": ["a"]}
+    assert validated(WORK_POLICY, policy) == policy
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"checks": []}, "checks: List should have at least 1 item"),
+    ({"acceptance": [" "]}, "acceptance[0]: String should match pattern"),
+    ({"files": ["../x.py"]}, "files[0]: files must be repository-relative"),
+    ({"files": ["/x.py"]}, "files[0]: files must be repository-relative"),
+    ({"issue": 0}, "issue: Input should be greater than or equal to 1"),
+    ({"priority": True}, "priority: Input should be a valid integer"),
+    ({"visibility": "secret"}, "visibility: Input should be 'public' or 'private'"),
+    ({"repo": "a/b/c"}, "repo: String should match pattern"),
+    ({"repo": "tracker"}, "short tracker keys require target_repo"),
+    ({"repo": "tracker", "target_repo": "owner"}, "target_repo: String should match pattern"),
+    ({"marks": ("Red Line",)}, "marks[0]: String should match pattern"),
+    ({"marks": ("red_line", "red_line")}, "marks: items must be distinct"),
+    ({"adopt": {"pull": 2, "branch": "b", "head": HEAD, "author_family": "one"}},
+     "adoption requires the item's pull number, branch, exact head and author family"),
+    ({"adopt": {"pull": 1, "branch": "b", "head": "short", "author_family": "one"}},
+     "adopt.head: String should match pattern"),
+    ({"adopt": {"pull": 1, "branch": "b", "head": HEAD, "author_family": "one", "note": "x"}},
+     "adopt.note: Extra inputs are not permitted"),
+])
+def test_invalid_item_names_its_field(changes: dict[str, Any], reason: str) -> None:
+    with pytest.raises(ValueError, match="^" + re.escape(reason)):
+        item(**changes).validate()
+
+
+def test_refusal_never_echoes_the_input_value() -> None:
+    with pytest.raises(ValueError) as refused:
+        item(checks=[], acceptance=[" private detail "], priority="private detail").validate()  # pyright: ignore[reportArgumentType]
+    assert "private detail" not in str(refused.value)
+
+
+def test_construction_never_refuses_so_one_bad_item_never_stops_a_batch() -> None:
+    bad = item(checks=[])
+    with pytest.raises(ValueError, match="checks"):
+        bad.specification()
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"files": {"src/example.py"}}, "files: Input should be a valid list"),
+    ({"checks": (b"true",)}, "checks: Input should be a valid list"),
+    ({"checks": [b"true"]}, "checks[0]: Input should be a valid string"),
+    ({"defaults": {"x"}}, "defaults: Input should be an instance of Sequence"),
+    ({"priority": "1"}, "priority: Input should be a valid integer"),
+    ({"adopt": {"pull": "1", "branch": "b", "head": HEAD, "author_family": "one"}},
+     "adopt.pull: Input should be a valid integer"),
+])
+def test_strict_validation_refuses_a_value_it_would_coerce(changes: dict[str, Any], reason: str) -> None:
+    """Coercion validated a converted copy while the original was written; strict mode refuses."""
+    with pytest.raises(ValueError, match="^" + re.escape(reason)):
+        item(**changes).validate()
+
+
+def test_the_record_validated_is_the_record_written() -> None:
+    original = item(defaults=["a"], marks=("red_line",))
+    assert original.validate() == original
+    assert json.loads(json.dumps(original.specification())) == {
+        "repo": "example/project", "issue": 1, "files": ["src/example.py"], "checks": ["pytest"],
+        "acceptance": ["Works"], "visibility": "public", "complexity": "low", "priority": 99,
+        "target_repo": "", "defaults": ["a"], "marks": ["red_line"]}
+
+
+#: One valid record per published schema, with every optional field present, so each field is mutated.
+VALID: dict[str, dict[str, Any]] = {
+    "ledger_item.schema.json": {
+        "repo": "example/project", "issue": 1, "files": ["src/example.py", "docs/a b.md"],
+        "checks": ["pytest"], "acceptance": ["Works"], "visibility": "public", "complexity": "low",
+        "priority": 1, "target_repo": "owner/name", "defaults": ["complexity defaulted to mid"],
+        "marks": ["red_line"], "adopt": {"pull": 1, "branch": "b", "head": HEAD, "author_family": "one"}},
+    "work_policy.schema.json": {
+        "lanes": [{"lane": "a", "draft": ["low"], "visibility": ["public"], "decline": ["red_line"]}],
+        "metadata": [{"model": "a", "complexity": "low", "visibility": "public", "ruling": "r",
+                      "ruled_at": "2026-01-02T00:00:00+00:00", "validator_flag": "v"}],
+        "draft": ["a"], "review": ["a"]},
+}
+#: Values every field is set to in turn: blanks under each regex dialect's idea of whitespace,
+#: escaping and near-escaping paths, mark, SHA and repository shapes, final line feeds (where
+#: Python's `re`, which `jsonschema` uses, reads `$` differently from ECMA-262), integral and
+#: fractional floats (Draft 2020-12 counts `1.0` as an integer), wrong types and the boundaries.
+POOL: list[object] = [
+    "", " ", "\t", "\x1c", "\x85", "\u00a0", "\u2028", "\u3000", "x", "\u00e9", "a" * 300,
+    "../example.py", "/example.py", "a/../b", "a/..", "..", ".", "..example", "a..b/c", "a//b",
+    "red_line", "Red Line", "r" * 33, "owner/name", "owner", "a/b/c", "a" * 40, "A" * 40, "a" * 39,
+    "low", "huge", "public", "secret", "2026-01-02", "2026-01-02T00:00:00+00:00",
+    "\n", "x\n", "red_line\n", "a" * 40 + "\n", "owner/name\n", "a/..\n", "a/../\n", "src/example.py\n",
+    0, -1, 1, 2, 2**53, 0.0, 1.0, 2.0, -1.0, 1.5, True, None, [], {}, ["x"],
+]
+Path_ = tuple[str | int, ...]
+
+
+def _mutations(value: object, path: Path_ = ()) -> list[tuple[Path_, object]]:
+    """Every (path, replacement) the matrix tries: each pool value at each field and item, an
+    unknown key on each object, each key removed, and each list emptied and given a duplicate."""
+    found: list[tuple[Path_, object]] = [(path, candidate) for candidate in POOL] if path else []
+    if isinstance(value, dict):
+        record: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
+        found.append(((*path, "unexpected"), "x"))
+        for key, child in record.items():
+            found.append(((*path, key), _DELETE))
+            found.extend(_mutations(child, (*path, key)))
+    elif isinstance(value, list) and value:
+        items: list[Any] = value  # pyright: ignore[reportUnknownVariableType]
+        found.append((path, [*items, items[0]]))
+        found.extend(_mutations(items[0], (*path, 0)))
+    return found
+
+
+def _set(record: dict[str, Any], path: Path_, value: object) -> dict[str, Any]:
+    changed = json.loads(json.dumps(record))
+    target = changed
+    for part in path[:-1]:
+        target = target[part]
+    if value is _DELETE:
+        del target[path[-1]]
+    else:
+        target[path[-1]] = value
+    return changed
+
+
+_DELETE = object()
+
+
+def _runtime_errors(name: str, record: dict[str, Any]) -> set[str]:
+    """The runtime's refusal types; empty when it accepts."""
+    try:
+        SCHEMAS[name].validate_json(json.dumps(record))
+    except ValidationError as error:
+        return {e["type"] for e in error.errors()}
+    return set()
+
+
+@cache
+def _published(name: str) -> Draft202012Validator:
+    """The shipped schema file (not the record's export), checked once as a Draft 2020-12 schema."""
+    published = json.loads(files("praxis").joinpath(name).read_text())
+    Draft202012Validator.check_schema(published)
+    return Draft202012Validator(published)
+
+
+def _schema_refuses(name: str, record: dict[str, Any]) -> bool:
+    return not _published(name).is_valid(record)  # pyright: ignore[reportUnknownMemberType]
+
+
+def _disagreements(name: str) -> list[str]:
+    """Each mutation on which the runtime and the published schema disagree. The runtime may refuse
+    alone only by a named cross-field rule (`value_error`: a short key without target_repo, an
+    adoption of another pull, an unknown lane, a naive time), which no schema can express."""
+    found: list[str] = []
+    for path, value in _mutations(VALID[name]):
+        record = _set(VALID[name], path, value)
+        runtime, refused = _runtime_errors(name, record), _schema_refuses(name, record)
+        if (refused and not runtime) or (runtime - {"value_error"} and not refused):
+            found.append(f"{path}={value!r}: runtime {sorted(runtime) or 'accepts'}, "
+                         f"schema {'refuses' if refused else 'accepts'}")
+    return found
+
+
+@pytest.mark.parametrize("name", sorted(VALID))
+def test_the_runtime_and_the_published_schema_accept_the_same_valid_record(name: str) -> None:
+    assert not _runtime_errors(name, VALID[name])
+    assert not _schema_refuses(name, VALID[name])
+
+
+@pytest.mark.parametrize("name", sorted(VALID))
+def test_the_runtime_and_the_published_schema_refuse_the_same_records(name: str) -> None:
+    """The alarm for schema drift, generated from each record's fields rather than listed: duplicate
+    marks once passed the schema alone, and `../x` or a U+001C blank passed one side only."""
+    assert _disagreements(name) == []
+
+
+@pytest.mark.parametrize(("path", "value"), [
+    (("marks",), ["red_line", "red_line"]),
+    (("files", 0), "../example.py"),
+    (("files", 0), "/example.py"),
+    (("files", 0), "\x1c"),
+    (("checks", 0), "\x1c"),
+    (("acceptance", 0), "\x1c"),
+])
+def test_the_reviewed_drift_cases_are_in_the_matrix_and_refused_by_both(path: Path_, value: object) -> None:
+    name = "ledger_item.schema.json"
+    assert (path, value) in _mutations(VALID[name])
+    record = _set(VALID[name], path, value)
+    assert _runtime_errors(name, record) and _schema_refuses(name, record)
+
+
+def test_blanks_are_exactly_what_str_isspace_calls_blank() -> None:
+    """Main refused a value `str.strip()` emptied; the spelled-out class keeps that meaning."""
+    blank = re.compile(f"[{BLANKS}]")
+    assert [c for c in map(chr, range(0x110000)) if c.isspace()] == [
+        c for c in map(chr, range(0x110000)) if blank.fullmatch(c)]
+
+
+@pytest.mark.parametrize(("value", "stored"), [(1.0, 1), (2.0, 2)])
+def test_an_integral_json_float_is_the_integer_the_schema_allows(value: float, stored: int) -> None:
+    record = {**VALID["ledger_item.schema.json"], "issue": value, "adopt": None}
+    assert not _schema_refuses("ledger_item.schema.json", record)
+    assert ISSUE.dump_python(ISSUE.validate_json(json.dumps(record)), mode="json")["issue"] == stored
+
+
+@pytest.mark.parametrize("value", [1.5, True])
+def test_a_fractional_or_boolean_issue_is_refused_by_both(value: object) -> None:
+    record = _set(VALID["ledger_item.schema.json"], ("issue",), value)
+    assert _runtime_errors("ledger_item.schema.json", record)
+    assert _schema_refuses("ledger_item.schema.json", record)
+
+
+@pytest.mark.parametrize(("path", "value", "refused"), [
+    (("files", 0), "src/example.py\n", False),
+    (("files", 0), "a/..\n", False),
+    (("files", 0), "a/..", True),
+    (("files", 0), "../example.py", True),
+    (("marks", 0), "red_line\n", True),
+    (("repo",), "owner/name\n", True),
+    (("adopt", "head"), "a" * 40 + "\n", True),
+])
+def test_a_final_line_feed_ends_a_value_alike_in_both_contracts(
+    path: Path_, value: str, refused: bool,
+) -> None:
+    """A filename may end in a line feed, as main allowed; a mark, key or SHA may not; a `..`
+    segment is refused wherever it ends. The runtime and the shipped schema agree on each."""
+    name = "ledger_item.schema.json"
+    assert (path, value) in _mutations(VALID[name])
+    record = _set(VALID[name], path, value)
+    assert bool(_runtime_errors(name, record)) is refused
+    assert _schema_refuses(name, record) is refused
+
+
+@pytest.mark.parametrize("name", sorted(VALID))
+def test_no_published_pattern_ends_a_value_with_dollar(name: str) -> None:
+    """The alarm for the dialect gap: Python's `$` also matches before a final line feed and
+    ECMA-262's does not, so a published pattern ends a value at `records.END` instead."""
+    text = files("praxis").joinpath(name).read_text()
+    assert all("$" not in pattern for pattern in re.findall(r'"pattern": "((?:[^"\\]|\\.)*)"', text))

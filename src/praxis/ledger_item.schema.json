@@ -1,0 +1,150 @@
+{
+  "$defs": {
+    "Adoption": {
+      "additionalProperties": false,
+      "description": "An existing pull request an item adopts instead of drafting.",
+      "properties": {
+        "author_family": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Author Family",
+          "type": "string"
+        },
+        "branch": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Branch",
+          "type": "string"
+        },
+        "head": {
+          "pattern": "^(?:[0-9a-f]{40})(?![\\s\\S])",
+          "title": "Head",
+          "type": "string"
+        },
+        "pull": {
+          "minimum": 1,
+          "title": "Pull",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pull",
+        "branch",
+        "head",
+        "author_family"
+      ],
+      "title": "Adoption",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A ledger item: one tracker issue's specification as intake admits it.",
+  "properties": {
+    "acceptance": {
+      "items": {
+        "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Acceptance",
+      "type": "array"
+    },
+    "adopt": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Adoption"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "checks": {
+      "items": {
+        "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Checks",
+      "type": "array"
+    },
+    "complexity": {
+      "enum": [
+        "low",
+        "mid",
+        "high"
+      ],
+      "title": "Complexity",
+      "type": "string"
+    },
+    "defaults": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Defaults",
+      "type": "array"
+    },
+    "files": {
+      "items": {
+        "not": {
+          "pattern": "^/|(^|/)\\.\\.(/|(?![\\s\\S]))"
+        },
+        "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+        "type": "string"
+      },
+      "title": "Files",
+      "type": "array"
+    },
+    "issue": {
+      "minimum": 1,
+      "title": "Issue",
+      "type": "integer"
+    },
+    "marks": {
+      "default": [],
+      "items": {
+        "pattern": "^(?:[a-z][a-z0-9_-]{0,31})(?![\\s\\S])",
+        "type": "string"
+      },
+      "title": "Marks",
+      "type": "array",
+      "uniqueItems": true
+    },
+    "priority": {
+      "default": 99,
+      "title": "Priority",
+      "type": "integer"
+    },
+    "repo": {
+      "pattern": "^(?:[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?)(?![\\s\\S])",
+      "title": "Repo",
+      "type": "string"
+    },
+    "target_repo": {
+      "default": "",
+      "pattern": "^(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?)(?![\\s\\S])",
+      "title": "Target Repo",
+      "type": "string"
+    },
+    "visibility": {
+      "enum": [
+        "public",
+        "private"
+      ],
+      "title": "Visibility",
+      "type": "string"
+    }
+  },
+  "required": [
+    "repo",
+    "issue",
+    "files",
+    "checks",
+    "acceptance",
+    "visibility",
+    "complexity"
+  ],
+  "title": "Issue",
+  "type": "object"
+}

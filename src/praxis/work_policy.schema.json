@@ -1,56 +1,172 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Work policy",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["lanes", "draft", "review"],
-  "properties": {
-    "lanes": {
-      "type": "array",
-      "minItems": 1,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["lane", "draft", "visibility"],
-        "properties": {
-          "lane": {"type": "string", "minLength": 1},
-          "draft": {
-            "type": "array", "uniqueItems": true,
-            "items": {"enum": ["low", "mid", "high"]}
+  "$defs": {
+    "LaneRule": {
+      "additionalProperties": false,
+      "description": "One work policy lane: its name and scope.",
+      "properties": {
+        "decline": {
+          "items": {
+            "pattern": "^(?:[a-z][a-z0-9_-]{0,31})(?![\\s\\S])",
+            "type": "string"
           },
-          "visibility": {
-            "type": "array", "minItems": 1, "uniqueItems": true,
-            "items": {"enum": ["public", "private"]}
+          "title": "Decline",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "draft": {
+          "items": {
+            "enum": [
+              "low",
+              "mid",
+              "high"
+            ],
+            "type": "string"
           },
-          "decline": {
-            "type": "array", "uniqueItems": true,
-            "items": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"}
-          }
+          "title": "Draft",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "lane": {
+          "minLength": 1,
+          "title": "Lane",
+          "type": "string"
+        },
+        "visibility": {
+          "items": {
+            "enum": [
+              "public",
+              "private"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Visibility",
+          "type": "array",
+          "uniqueItems": true
         }
-      }
+      },
+      "required": [
+        "draft",
+        "visibility",
+        "lane"
+      ],
+      "title": "LaneRule",
+      "type": "object"
+    },
+    "PolicyCell": {
+      "additionalProperties": false,
+      "description": "An annotation on one (model, complexity, visibility) cell; it never changes pairing.",
+      "properties": {
+        "complexity": {
+          "enum": [
+            "low",
+            "mid",
+            "high"
+          ],
+          "title": "Complexity",
+          "type": "string"
+        },
+        "model": {
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "ruled_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ruled At"
+        },
+        "ruling": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ruling"
+        },
+        "validator_flag": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Validator Flag"
+        },
+        "visibility": {
+          "enum": [
+            "public",
+            "private"
+          ],
+          "title": "Visibility",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "complexity",
+        "visibility"
+      ],
+      "title": "PolicyCell",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The operator's work policy: lane scopes and the draft and review orders over them.",
+  "properties": {
+    "draft": {
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Draft",
+      "type": "array",
+      "uniqueItems": true
+    },
+    "lanes": {
+      "items": {
+        "$ref": "#/$defs/LaneRule"
+      },
+      "minItems": 1,
+      "title": "Lanes",
+      "type": "array"
     },
     "metadata": {
-      "type": "array",
       "items": {
-        "type": "object", "additionalProperties": false,
-        "required": ["model", "complexity", "visibility"],
-        "properties": {
-          "model": {"type": "string", "minLength": 1},
-          "complexity": {"enum": ["low", "mid", "high"]},
-          "visibility": {"enum": ["public", "private"]},
-          "ruling": {"type": ["string", "null"]},
-          "ruled_at": {"type": ["string", "null"]},
-          "validator_flag": {"type": ["string", "null"]}
-        }
-      }
+        "$ref": "#/$defs/PolicyCell"
+      },
+      "title": "Metadata",
+      "type": "array"
     },
-    "draft": {"$ref": "#/$defs/order"},
-    "review": {"$ref": "#/$defs/order"}
-  },
-  "$defs": {
-    "order": {
-      "type": "array", "minItems": 1, "uniqueItems": true,
-      "items": {"type": "string", "minLength": 1}
+    "review": {
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Review",
+      "type": "array",
+      "uniqueItems": true
     }
-  }
+  },
+  "required": [
+    "lanes",
+    "draft",
+    "review"
+  ],
+  "title": "WorkPolicySpec",
+  "type": "object"
 }

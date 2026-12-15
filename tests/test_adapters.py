@@ -20,6 +20,7 @@ from praxis.credit import CreditClient
 from praxis.ledger import SHA, Issue, Ledger, code, rejected, rejected_drafts
 from praxis.models import table
 from praxis.process import CommandFailed, GateCouldNotRun, Refusal
+from praxis.records import Cite
 from praxis.run import Runner
 
 Repository = tuple[GitAdapters, Path, Path]
@@ -1843,7 +1844,8 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
     assert code(row["reason"]) == "checks_red" and row["reason"].startswith(
         f"checks did not pass at the exact head {head} on praxis/")
     # The display line folds the path's control characters; the recorded citation keeps them.
-    assert "test_cited" in row["reason"] and rejected_drafts(row["reason"])[0][2] == [(cited, 201, 201)]
+    assert "test_cited" in row["reason"] and rejected_drafts(row["reason"])[0][2] == [
+        {"path": cited, "first": 201, "last": 201}]
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert run("other-api") == "needs_fix"  # The retry, by another model: it changes nothing.
     assert ledger.requeue_outcomes([("example/project", 1)], reason="retry", now=datetime.now(UTC),
@@ -1886,16 +1888,19 @@ def test_a_patch_over_the_bound_keeps_the_cited_hunks_then_whole_hunks_and_names
     patch = [("a.py", a), ("b.py", b)]
     assert patch_brief(patch, [], len(a + b)) == (a + b, len(a + b))
     assert citations(["a.py", "b.py"], "FAILED a.py:50 is wrong; b.py::test_b; a.py:5") == [
-        ["a.py", 50, 50], ["a.py", 5, 5], ["b.py", 0, 0]]
-    text, used = patch_brief(patch, [("a.py", 50, 50)], 1)
+        {"path": "a.py", "first": 50, "last": 50}, {"path": "a.py", "first": 5, "last": 5},
+        {"path": "b.py", "first": 0, "last": 0}]
+    a50: list[Cite] = [{"path": "a.py", "first": 50, "last": 50}]
+    text, used = patch_brief(patch, a50, 1)
     assert "+a50" in text and "+a1\n" not in text and "+b1" not in text and used > 1
     assert text.endswith("[omitted past the brief's size bound: a.py (1 of 2 hunks, 25 B); "
                          "b.py (1 of 1 hunks, 103 B)]\n")
-    text, _ = patch_brief(patch, [("a.py", 50, 50)], len(a) + 5)
+    text, _ = patch_brief(patch, a50, len(a) + 5)
     assert "+a1\n" in text and "+a50" in text and "b.py (1 of 1 hunks" in text  # Cited file next.
     text, _ = patch_brief(patch, [], len(a))
     assert text.startswith(a) and "b.py (1 of 1 hunks" in text  # Newest-first fill in patch order.
-    text, _ = patch_brief(patch, [("b.py", 0, 0)], len(b))  # A test id cites its file.
+    # A test id cites its whole file.
+    text, _ = patch_brief(patch, [{"path": "b.py", "first": 0, "last": 0}], len(b))
     assert text.startswith(b.split("@@")[0]) and "+b1" in text and "a.py (2 of 2 hunks" in text
 
 

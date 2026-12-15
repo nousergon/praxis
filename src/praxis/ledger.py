@@ -5,7 +5,7 @@ import json
 import re
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, TypeGuard, assert_never
 from uuid import uuid4
@@ -13,7 +13,8 @@ from uuid import uuid4
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
-from praxis.models import COMPLEXITIES, VISIBILITIES, marks, words
+from praxis.models import marks, words
+from praxis.records import CITES, COMPLEXITIES, SHA, VISIBILITIES, Cite, Issue, validated
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
@@ -32,16 +33,8 @@ AdvanceStage = Literal["drafted", "reviewed", "landed", "found_done", "refiled",
 RequeueBucket = Literal["requeue", "stop", "park"]
 
 
-def _is_list(value: object) -> TypeGuard[list[object]]:
-    return isinstance(value, list)
-
-
 def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
     return isinstance(value, dict)
-
-
-def _is_seq(value: object) -> TypeGuard[list[object] | tuple[object, ...]]:
-    return isinstance(value, (list, tuple))
 
 
 def _is_advance_stage(value: str) -> TypeGuard[AdvanceStage]:
@@ -248,47 +241,34 @@ def previous_stages(stage: AdvanceStage) -> list[ActiveStage]:
             return ["reviewed"]
         case _:
             assert_never(stage)
-SHA = re.compile(r"[0-9a-f]{40}")
 #: A refused pushed draft as a review or checks failure names it (`rejected`): its exact head on its
 #: branch, then what the evidence cites in it. The adapters read the draft's changes from it for the
 #: next drafter or agent job, the cited hunks first.
 REJECTED_DRAFT = re.compile(rf" ({SHA.pattern}) on ([A-Za-z0-9][A-Za-z0-9._/-]{{0,199}})")
-#: One location the evidence cites in a refused draft: a path the draft changed, exactly as Git names
-#: it, and its first and last line; (path, 0, 0) cites the whole file (`path::test`).
-Cite = tuple[str, int, int]
 CITING = " citing "
 
 
-def cites(value: object) -> list[Cite]:
-    """Pure. The well-formed citations in `value` (a list of [path, first, last]); others dropped."""
-    found: list[Cite] = []
-    for c in value if _is_list(value) else []:
-        if _is_list(c) and len(c) == 3:
-            path, first, last = c
-            if isinstance(path, str) and type(first) is int and type(last) is int:
-                found.append((path, first, last))
-    return found
-
-
-def rejected(head: str, branch: str, cited: object = ()) -> str:
+def rejected(head: str, branch: str, cited: object = None) -> str:
     """Pure. Where a pushed draft that review or checks refused stays readable: its exact head on its
-    pushed branch, and the locations its evidence cites as JSON, which keeps every path byte (a
-    display line folds a `\r` or `\n` in a path to ` | `). The findings cite that draft's lines,
-    and the next drafter or agent job starts at the base, so a reason without it asks for a fix to
-    code no one can see (2026-12-15: an agent fix job on alpha-engine-config-I14111 stopped
-    spec_blocked asking for "the rejected head or diff")."""
-    found = cites(cited)
+    pushed branch, and the locations its evidence cites (`records.Cite`) as JSON, which keeps every
+    path byte (a display line folds a `\r` or `\n` in a path to ` | `). The findings cite that
+    draft's lines, and the next drafter or agent job starts at the base, so a reason without it asks
+    for a fix to code no one can see (2026-12-15: an agent fix job on alpha-engine-config-I14111
+    stopped spec_blocked asking for "the rejected head or diff"). Citations that are not the record
+    refuse with a ValueError."""
+    found = validated(CITES, cited or [])
     return f" {head} on {branch}" + (CITING + json.dumps(found) if found else "")
 
 
 def rejected_drafts(text: str) -> list[tuple[str, str, list[Cite]]]:
-    """Pure. Each refused draft `text` names (`rejected`): its head, branch and citations."""
+    """Pure. Each refused draft `text` names (`rejected`): its head, branch and citations; a
+    citation list that is not the record reads as none."""
     drafts: list[tuple[str, str, list[Cite]]] = []
     for m in REJECTED_DRAFT.finditer(text):
         found: list[Cite] = []
         if text.startswith(CITING, m.end()):
             with suppress(ValueError):
-                found = cites(json.JSONDecoder().raw_decode(text, m.end() + len(CITING))[0])
+                found = validated(CITES, json.JSONDecoder().raw_decode(text, m.end() + len(CITING))[0])
         drafts.append((m[1], m[2], found))
     return drafts
 #: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
@@ -361,65 +341,6 @@ ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS budget_metrics jsonb NOT N
 
 class LostLease(RuntimeError):
     """The caller no longer owns this issue; no more external effects are permitted."""
-
-
-@dataclass(frozen=True)
-class Issue:
-    repo: str
-    issue: int
-    files: list[str]
-    checks: list[str]
-    acceptance: list[str]
-    visibility: str
-    complexity: str
-    priority: int = 99
-    target_repo: str = ""
-    defaults: tuple[str, ...] = ()  # the intake defaults the operator applied, recorded for measurement
-    #: The operator's classes for this item (e.g. `red_line`); a model row's `decline` never claims them.
-    marks: tuple[str, ...] = ()
-
-    adopt: dict[str, Any] | None = None
-
-    def specification(self) -> dict[str, Any]:
-        values = asdict(self)
-        if self.adopt is None:
-            del values["adopt"]
-        return values
-
-    def validate(self) -> None:
-        adoption = self.adopt
-        if adoption is not None and (
-            adoption.get("pull") != self.issue
-            or not all(_nonempty_str(adoption.get(key)) for key in ("author_family", "branch"))
-            or not SHA.fullmatch(str(adoption.get("head", "")))
-        ):
-            raise ValueError("adoption requires the item's pull number, branch, exact head and author family")
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", self.repo):
-            raise ValueError("invalid tracker repository key")
-        if "/" not in self.repo and not self.target_repo:
-            raise ValueError("short tracker keys require target_repo")
-        if self.target_repo and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.target_repo):
-            raise ValueError("target_repo must be owner/name")
-        if type(self.issue) is not int or self.issue < 1:
-            raise ValueError("issue must be a positive integer")
-        # An empty `files` declares no edit surface: the route's gate is the bound.
-        for name in ("files", "checks", "acceptance"):
-            values: object = getattr(self, name)
-            if not _is_list(values) or (name != "files" and not values) or any(
-                not isinstance(v, str) or not v.strip() for v in values
-            ):
-                raise ValueError(f"{name} must contain nonempty strings")
-        if any(p.startswith("/") or ".." in p.split("/") for p in self.files):
-            raise ValueError("files must be repository-relative")
-        if self.visibility not in ("public", "private") or self.complexity not in ("low", "mid", "high"):
-            raise ValueError("unknown visibility or complexity")
-        if type(self.priority) is not int:
-            raise ValueError("priority must be an integer")
-        defaults: object = self.defaults
-        if not _is_seq(defaults) or not all(isinstance(d, str) for d in defaults):
-            raise ValueError("defaults must be a list of strings")
-        if not marks(self.marks):
-            raise ValueError("marks must be distinct lowercase names")
 
 
 @dataclass(frozen=True)
@@ -522,7 +443,7 @@ class Ledger:
         withdrawn from now that intake admits it again: ready, or needs_fix with its own failure
         reason, so `requeue` applies the retry rules to it as before. Returns "admitted", "adopted",
         "refreshed", "readmitted", or "" when nothing was written."""
-        issue.validate()
+        specification = Json(issue.specification())
         rows = self._execute("""
             INSERT INTO praxis.issue_ledger
               (repo,issue,stage,lane,owner,reason,since,updated_at,engine,specification,priority,history)
@@ -549,7 +470,7 @@ class Ledger:
                      AND praxis.issue_ledger.specification IS DISTINCT FROM EXCLUDED.specification)
                 OR praxis.issue_ledger.stage=%s AND praxis.issue_ledger.engine=%s)
             RETURNING (xmax=0) AS inserted, history->-1->>'reason' AS reason
-            """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, Json(issue.specification()),
+            """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, specification,
                   issue.priority, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, adopt_ready, ENGINE,
                   WITHDRAWN, ENGINE))
         if not rows:
@@ -609,7 +530,7 @@ class Ledger:
         engine of this package owns, that no live lease holds and that is not ``done``. The
         history records ``note`` and the stage the row left. Returns that stage, or None.
         """
-        issue.validate()
+        specification = Json(issue.specification())
         if not note.strip():
             raise ValueError("adoption requires a note")
         rows = self._execute("""
@@ -625,7 +546,7 @@ class Ledger:
               AND l.engine='' AND l.stage NOT IN ('ready','done') AND l.holder<>%s
               AND (l.lease_until IS NULL OR l.lease_until<=now())
             RETURNING old.stage
-            """, (ENGINE, ENGINE, ENGINE, Json(issue.specification()), issue.priority, note, note,
+            """, (ENGINE, ENGINE, ENGINE, specification, issue.priority, note, note,
                   issue.repo, issue.issue, ENGINE))
         return str(rows[0]["stage"]) if rows else None
 
