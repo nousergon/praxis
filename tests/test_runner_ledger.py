@@ -12,7 +12,7 @@ import psycopg2
 import psycopg2.extras
 import pytest
 
-from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode, code
+from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode, action, code
 
 if TYPE_CHECKING:
     from praxis.run import Runner
@@ -947,3 +947,21 @@ def test_adopt_conflicted_is_parked_and_reconcile_failures_stay_visible(ledger: 
     assert code(ledger.get(claim.repo, 1)["reason"]) == "adopt_conflicted"
     assert ledger.refresh_adopted(claim.repo, 1, head, new_head) == 1
     assert ledger.get(claim.repo, 1)["stage"] == "ready"
+
+
+def test_merge_unknown_when_an_adopted_merge_carries_another_head(ledger: Ledger) -> None:
+    head = "a" * 40
+    ledger.admit(replace(issue(), adopt={"pull": 1, "branch": "manual/existing", "head": head,
+                                         "author_family": "openai"}))
+    claim = ledger.claim(60, adopt_reviewers={"public": ["anthropic"]}, author_families=("openai",))
+    assert claim
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=1, receipt={"repo": claim.repo})
+    result = ledger.settle_merges(
+        lambda _repo, _pull: "merged", inspect=lambda _: {"state": "merged", "head": "b" * 40})
+    assert result["unknown"] == 1 and result["merged"] == 0
+    row = ledger.get(claim.repo, 1)
+    assert row["stage"] == "needs_fix" and row["done_at"] is None
+    assert code(row["reason"]) == "merge_unknown"
+    assert action(row["reason"], [])[0] == "park"

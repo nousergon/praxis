@@ -1823,3 +1823,21 @@ def test_adopt_refreshed_uses_github_merge_and_preserves_current_approval(
     expected = {"state": "adopt_conflicted"} if conflict else (
         {"state": "adopt_refreshed", "head": new} if attempted else {})
     assert result == expected
+
+
+@pytest.mark.parametrize("merged", [True, False])
+@pytest.mark.parametrize("source", [{"sha": "b" * 40}, {}, None])
+def test_merge_unknown_when_pull_head_differs_from_expected_head(
+    merged: bool, source: dict[str, Any] | None,
+) -> None:
+    from praxis.github import pull_state
+
+    pull = {"merged": merged, "state": "closed" if merged else "open", "head": source}
+
+    def send(_method: str, path: str, _body: dict[str, Any] | None) -> object:
+        return pull if path.endswith("/pulls/7") else []
+
+    assert pull_state(send, repo="example/project", number=7, expected_head="a" * 40) == "unknown"
+    pull["head"] = {"sha": "a" * 40}
+    assert pull_state(send, repo="example/project", number=7, expected_head="a" * 40) == (
+        "merged" if merged else "open")
