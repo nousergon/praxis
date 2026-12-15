@@ -496,17 +496,23 @@ def test_agent_jobs_no_configured_agent_lane_may_claim_are_counted_in_the_run_me
             || '{"complexity": "high"}' WHERE issue=1""")
         cur.execute("""UPDATE praxis.issue_ledger SET specification=specification
             || '{"visibility": "private"}' WHERE issue=3""")
-    public = {"visibility": ["public"], "decline": ["secrets"]}
+    every: list[str] = list(COMPLEXITIES)
+    public = {"jobs": every, "visibility": ["public"], "decline": ["secrets"]}
     assert ledger.unclaimable_agent_jobs(()) == 3
     assert ledger.unclaimable_agent_jobs((public,)) == 2  # the declined mark and the private item
-    assert ledger.unclaimable_agent_jobs((public, {"visibility": ["private"], "decline": []})) == 1
+    private = {"jobs": every, "visibility": ["private"], "decline": []}
+    assert ledger.unclaimable_agent_jobs((public, private)) == 1
+    # A filter that takes only some complexities (a waiver's) strands the others, as claim does.
+    assert ledger.unclaimable_agent_jobs(({**public, "jobs": ["low", "mid"]},)) == 3
     assert _must_claim(ledger, lane="codex", visibilities=("public",), declined=("secrets",),
                        jobs=COMPLEXITIES).issue == 1  # the high job is claimable, so not counted
     day = ledger.calendar.day(datetime.now(UTC))
     report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0, agent_lanes=(public,))
     assert (report["unclaimable_agent_jobs"], report["ready"]) == (2, 0)
     with pytest.raises(ValueError, match="agent lanes"):
-        ledger.unclaimable_agent_jobs(({"visibility": ["everyone"], "decline": []},))
+        ledger.unclaimable_agent_jobs(({"jobs": every, "visibility": ["everyone"], "decline": []},))
+    with pytest.raises(ValueError, match="agent lanes"):
+        ledger.unclaimable_agent_jobs(({"visibility": ["public"], "decline": []},))
 
 
 def test_legacy_proposal_review_refusal_receives_one_repair(ledger: Ledger) -> None:

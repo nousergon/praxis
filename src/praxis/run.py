@@ -491,22 +491,14 @@ class Runner:
         # configured drafter may ever draft (2026-12-15: three high items, which one lane alone
         # drafts, sat ready for 3 days after that lane's failure while every slot idled).
         for drafter, reviewers, same_drafter in [(d, r, same) for same in (False, True) for d, r in pairs]:
-            # First an item a reviewer may see; else, under a waiver, an item it may land unreviewed.
-            row = self.models[drafter]
-            reviewed = tuple(v for v in seen[drafter] if any(v in seen[r] for r in reviewers))
-            # An agent lane takes agent jobs at every complexity: they push no draft.
-            jobs = COMPLEXITIES if drafter in self.agents else ()
-            lanes = ((tuple(row["draft"]), jobs, reviewed),
-                     (tuple(c for c in row["draft"] if c in waivable(rule, drafter)),
-                      tuple(c for c in jobs if c in waivable(rule, drafter)), tuple(seen[drafter])))
-            claim = next((c for complexities, lane_jobs, visibilities in lanes
-                          if (complexities or lane_jobs) and visibilities
-                          and (c := self.ledger.claim(self.lease_seconds, complexities=complexities,
-                                                      lane=drafter, visibilities=visibilities,
-                                                      item=self.item, declined=tuple(row["decline"]),
-                                                      jobs=lane_jobs,
-                                                      alternates=self.alternates(drafter)
-                                                      if same_drafter else None))
+            declined = tuple(self.models[drafter]["decline"])
+            filters = self.claim_filters(drafter, reviewers, rule)
+            claim = next((c for complexities, lane_jobs, visibilities in filters
+                          if (c := self.ledger.claim(self.lease_seconds, complexities=complexities,
+                                                     lane=drafter, visibilities=visibilities,
+                                                     item=self.item, declined=declined, jobs=lane_jobs,
+                                                     alternates=self.alternates(drafter)
+                                                     if same_drafter else None))
                           is not None), None)
             if claim is not None:
                 selection["same_drafter_retry"] = same_drafter
@@ -525,11 +517,34 @@ class Runner:
         self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver
 
-    def agent_lanes(self) -> tuple[dict[str, list[str]], ...]:
-        """The static rows (`visibility`, `decline`) of every configured agent lane, for the
-        stranded agent-job count (`Ledger.unclaimable_agent_jobs`)."""
-        return tuple({key: list(self.models[name][key]) for key in ("visibility", "decline")}
-                     for name in sorted(self.agents))
+    def claim_filters(self, drafter: str, reviewers: list[str], rule: tuple[tuple[str, ...], tuple[str, ...]],
+                      ) -> list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]]:
+        """No I/O. The (complexities, jobs, visibilities) filters `pick` claims with for `drafter`
+        paired with `reviewers`, in order: first what a reviewer may see; else, under the waiver
+        `rule`, what it may land unreviewed. An agent lane takes agent jobs (`jobs`) at every
+        complexity: they push no draft. The one routing decision `pick` and `agent_lanes` share."""
+        row, seen = self.models[drafter], {name: self.models[name]["visibility"] for name in self.models}
+        reviewed = tuple(v for v in seen[drafter] if any(v in seen[r] for r in reviewers))
+        jobs = COMPLEXITIES if drafter in self.agents else ()
+        lanes = ((tuple(row["draft"]), jobs, reviewed),
+                 (tuple(c for c in row["draft"] if c in waivable(rule, drafter)),
+                  tuple(c for c in jobs if c in waivable(rule, drafter)), tuple(seen[drafter])))
+        return [lane for lane in lanes if (lane[0] or lane[1]) and lane[2]]
+
+    def agent_lanes(self, now: datetime) -> tuple[dict[str, list[str]], ...]:
+        """Every agent-job filter any configured agent lane may ever claim with, for the stranded
+        agent-job count (`Ledger.unclaimable_agent_jobs`): `select` and `claim_filters` over every
+        configured drafter that is an agent lane and the configured reviewers, with no budget refusal
+        since a refusal is transient, and the waiver in force at `now`. So an agent job counts
+        exactly when no pass of `pick` could claim it: a private job that the agent lane sees but no
+        reviewer of another family does, with no waiver, counts."""
+        rule = self.waived(now)
+        able: dict[str, str | None] = {name: None for name in self.models}
+        return tuple({"jobs": list(jobs), "visibility": list(visibilities),
+                      "decline": list(self.models[drafter]["decline"])}
+                     for drafter, reviewers in select([d for d in self.configured if d in self.agents],
+                                                      self.reviewers, able, self.models, any(rule))
+                     for _, jobs, visibilities in self.claim_filters(drafter, reviewers, rule) if jobs)
 
     def alternates(self, drafter: str) -> tuple[dict[str, Any], ...]:
         """The static drafting rows of every other configured drafter: what the configuration lets
@@ -861,7 +876,7 @@ def main() -> int:
             ledger.calendar.day(datetime.now(UTC)),
             old_engine_lines=source_lines(paths),
             package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))),
-            agent_lanes=run.agent_lanes())
+            agent_lanes=run.agent_lanes(datetime.now(UTC)))
     else:
         metrics = None
     print(json.dumps({"result": outcome, "results": {run.lane: outcome}, "reason": run.reason,

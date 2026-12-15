@@ -248,6 +248,22 @@ VISIBILITY = ("(CASE WHEN publication->>'digest'=md5(specification::text) THEN p
               "ELSE specification->>'visibility' END)")
 VISIBILITY_REASON = ("(CASE WHEN publication->>'digest'=md5(specification::text) THEN publication->>'reason' "
                      "ELSE 'intake: the specification visibility' END)")
+def lane_takes(complexities: str, visibilities: str, declined: str) -> str:
+    """SQL: a lane whose filters are the text[] expressions `complexities`, `visibilities` and
+    `declined` may take this row: its complexity and visibility are listed and its marks name none
+    of the declined ones (a lane that declines marks takes only an item that lists its marks). The
+    one routing filter `claim` applies (its own filters, and each alternate drafter's) and
+    `unclaimable_agent_jobs` counts against, so the count refuses exactly what claim refuses."""
+    return ("specification->>'complexity'=ANY(" + complexities + ") AND " + VISIBILITY + "=ANY("
+            + visibilities + ") AND (cardinality(" + declined + ")=0 OR jsonb_typeof(specification->'marks')"
+            "='array' AND NOT (specification->'marks') ?| " + declined + ")")
+
+
+def lane_field(name: str) -> str:
+    """SQL: field `name` of a lane row `o` (a JSON object of string lists) as text[]."""
+    return "ARRAY(SELECT jsonb_array_elements_text(o->'" + name + "'))"
+
+
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS praxis;
 CREATE TABLE IF NOT EXISTS praxis.issue_ledger (
@@ -587,6 +603,11 @@ class Ledger:
         others = None if alternates is None else json.dumps([{k: list(v) for k, v in a.items()}
                                                              for a in alternates])
         token = str(uuid4())
+
+        def own(listed: tuple[str, ...]) -> tuple[list[str], ...]:
+            """This lane's `lane_takes` parameters with `listed` complexities."""
+            return list(listed), list(visibilities), list(declined), list(declined)
+
         rows = self._execute("""
             WITH claimed AS (UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
               lease_until=now()+%s*interval '1 second',updated_at=now(),done_at=NULL,
@@ -597,22 +618,16 @@ class Ledger:
                 AND (stage='ready' AND (""" + LAST_DRAFTER + """ IS DISTINCT FROM %s
                        OR %s::jsonb IS NOT NULL AND NOT EXISTS (
                          SELECT 1 FROM jsonb_array_elements(%s::jsonb) o
-                         WHERE o->'draft' ? (specification->>'complexity')
-                           AND o->'visibility' ? """ + VISIBILITY + """
-                           AND (jsonb_array_length(o->'decline')=0
-                                OR jsonb_typeof(specification->'marks')='array'
-                                   AND NOT (specification->'marks')
-                                     ?| ARRAY(SELECT jsonb_array_elements_text(o->'decline')))))
-                       AND specification->>'complexity'=ANY(%s)
-                     OR stage='needs_fix' AND reason LIKE %s AND specification->>'complexity'=ANY(%s))
+                         WHERE """ + lane_takes(lane_field("draft"), lane_field("visibility"),
+                                                lane_field("decline")) + """))
+                       AND """ + lane_takes("%s::text[]", "%s::text[]", "%s::text[]") + """
+                     OR stage='needs_fix' AND reason LIKE %s
+                       AND """ + lane_takes("%s::text[]", "%s::text[]", "%s::text[]") + """)
                 AND (SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine
                      AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()
                      AND coalesce(h.specification->>'target_repo',h.repo)
                        =coalesce(c.specification->>'target_repo',c.repo))<%s
-                AND """ + VISIBILITY + """=ANY(%s)
                 AND (%s::text IS NULL OR repo||'#'||issue=%s)
-                AND (cardinality(%s::text[])=0 OR jsonb_typeof(specification->'marks')='array'
-                     AND NOT (specification->'marks') ?| %s::text[])
               ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
               """ + FAILURES + """ AS failures,CASE WHEN reason LIKE %s THEN reason ELSE '' END AS job),
@@ -622,9 +637,9 @@ class Ledger:
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
-            (ENGINE, token, lease_seconds, ENGINE, NO_RETRY_SPENT, lane, others, others, list(complexities),
-             TO_AGENT + "%", list(jobs), BACKOFF_CODE, ROUTE_HELD, list(visibilities), item, item,
-             list(declined), list(declined), NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
+            (ENGINE, token, lease_seconds, ENGINE, NO_RETRY_SPENT, lane, others, others,
+             *own(complexities), TO_AGENT + "%", *own(jobs), BACKOFF_CODE, ROUTE_HELD, item, item,
+             NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
                      rows[0]["job"]) if rows else None
@@ -831,30 +846,28 @@ class Ledger:
         return result
 
     def unclaimable_agent_jobs(self, lanes: tuple[dict[str, list[str]], ...]) -> int:
-        """Agent jobs (needs_fix rows whose reason leads with `TO_AGENT`) that no configured agent
-        lane may ever claim: none of `lanes` (each agent lane's static `visibility` and `decline`
-        rows) sees the item's visibility and takes its marks, by the filters `claim` applies. An
-        agent lane takes a job at every complexity, so complexity strands none; a hold or backoff
-        is transient, so it is not counted. With no agent lane every agent job is stranded."""
-        if not all(set(lane) == {"visibility", "decline"} and words(lane["visibility"], VISIBILITIES)
-                   and marks(lane["decline"]) for lane in lanes):
+        """Agent jobs (needs_fix rows whose reason leads with `TO_AGENT`) that no agent-job filter
+        may ever claim: `lanes` is every (`jobs` complexities, `visibility`, `decline`) filter an
+        agent lane passes `claim` for agent jobs (`Runner.agent_lanes`: the reviewer and waiver
+        routing `pick` applies), and a job counts when `lane_takes`, the filter `claim` itself
+        applies, admits it under none. A hold or backoff is transient, so it is not counted. With
+        no filter every agent job is stranded."""
+        if not all(set(lane) == {"jobs", "visibility", "decline"} and words(lane["jobs"], COMPLEXITIES)
+                   and words(lane["visibility"], VISIBILITIES) and marks(lane["decline"]) for lane in lanes):
             raise ValueError("invalid agent lanes")
         return self._execute("""
             SELECT count(*) AS n FROM praxis.issue_ledger
             WHERE engine=%s AND stage='needs_fix' AND reason LIKE %s AND NOT EXISTS (
               SELECT 1 FROM jsonb_array_elements(%s::jsonb) o
-              WHERE o->'visibility' ? """ + VISIBILITY + """
-                AND (jsonb_array_length(o->'decline')=0
-                     OR jsonb_typeof(specification->'marks')='array'
-                        AND NOT (specification->'marks')
-                          ?| ARRAY(SELECT jsonb_array_elements_text(o->'decline'))))
+              WHERE """ + lane_takes(lane_field("jobs"), lane_field("visibility"),
+                                     lane_field("decline")) + """)
             """, (ENGINE, TO_AGENT + "%", json.dumps([dict(lane) for lane in lanes])))[0]["n"]
 
     def publish_daily(self, day: date, *, old_engine_lines: int, package_lines: int,
                       agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, Any]:
         """Write to the shared nightly table without replacing another producer's columns.
-        `agent_lanes` (each configured agent lane's `visibility` and `decline`) has no default: the
-        stranded agent-job count (`unclaimable_agent_jobs`) is only true against the real lanes."""
+        `agent_lanes` (`Runner.agent_lanes`: every agent-job filter the routing allows) has no
+        default: the stranded agent-job count (`unclaimable_agent_jobs`) is only true against them."""
         if old_engine_lines < 0 or package_lines < 0:
             raise ValueError("line counts must be measured nonnegative integers")
         report = {**self.daily(day), "old_engine_lines": old_engine_lines, "package_lines": package_lines,

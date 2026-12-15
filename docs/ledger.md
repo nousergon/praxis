@@ -134,8 +134,10 @@ The existing nightly table `praxis.sweep_day` receives `runner_metrics` and `bud
 No additional metrics table is needed: this is an aggregate of the issue ledger, and the nightly
 table already owns daily aggregates. The runner leaves other producers' columns unchanged.
 Fields: claimed, landed, needs_fix, unresolved, chain_errors, expired_leases, ready,
-unclaimable_agent_jobs (item counts; the last counts agent jobs no configured agent lane may claim by
-its visibility and declined marks, since agent lanes take agent jobs at every complexity);
+unclaimable_agent_jobs (item counts; the last counts agent jobs no configured agent lane may claim:
+`Runner.agent_lanes` builds every agent-job filter from the routing `pick` claims with, a reviewer
+of another family that sees the visibility or the waiver in force, and `ledger.lane_takes`, the
+filter `claim` applies, decides each job against them);
 old_engine_lines/package_lines (non-blank, non-comment source lines); clean/complete_day (booleans).
 A clean observation requires a completed configured sweep day and at least one landed item,
 all claims terminal, no chain error and no expired claim.

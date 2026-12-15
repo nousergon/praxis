@@ -519,6 +519,43 @@ def test_out_of_scope_files_lists_the_files_and_refiles(ledger: Ledger) -> None:
         "files: outside.txt")
 
 
+def test_a_private_agent_job_no_reviewer_may_see_is_counted_unclaimable(ledger: Ledger) -> None:
+    """PR 3058 review: claim takes an agent job only at a visibility the agent lane AND an allowed
+    reviewer of another family see, or under a waiver; the count used the agent's visibility alone,
+    so a private job only public reviewers may see read zero while no pass could ever claim it. The
+    count's filters are `Runner.agent_lanes`, built from the routing `pick` claims with
+    (`claim_filters`), and checked by `lane_takes`, the filter `claim` applies."""
+    import psycopg2
+    from test_runner_ledger import DSN
+    stop_for_an_agent(ledger)
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("""UPDATE praxis.issue_ledger SET specification=specification
+            || '{"visibility": "private"}' WHERE issue=1""")
+        cur.execute("UPDATE praxis.issue_ledger SET stage='done' WHERE issue=2")
+    public_reviewer = {**MODELS, "claude-api": {**MODELS["claude-api"], "visibility": ("public",)}}
+    now = datetime.now(UTC)
+    runner = Runner(ledger, JobAdapters(), lease_seconds=60, models=public_reviewer, drafters=["codex"],
+                    reviewers=["claude-api"], agents=["codex"])
+    assert runner.agent_lanes(now) == ({"jobs": list(COMPLEXITIES), "visibility": ["public"], "decline": []},)
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes(now)) == 1
+    assert runner.once() == "idle"  # what the count says: no pass claims it
+    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+    # A reviewer of the agent's own family does not count; nor does an agent lane with no draft row.
+    same_family = Runner(ledger, JobAdapters(), lease_seconds=60, models=MODELS, drafters=["codex"],
+                         reviewers=["codex"], agents=["codex"])
+    assert same_family.agent_lanes(now) == ()
+    assert ledger.unclaimable_agent_jobs(same_family.agent_lanes(now)) == 1
+    # A reviewer that sees private items, or a waiver for the job's complexity, makes it claimable.
+    for waived in (Runner(ledger, JobAdapters(), lease_seconds=60, models=MODELS, drafters=["codex"],
+                          reviewers=["claude-api"], agents=["codex"]),
+                   Runner(ledger, JobAdapters(), lease_seconds=60, models=public_reviewer, drafters=["codex"],
+                          reviewers=["claude-api"], agents=["codex"],
+                          review_waiver={"active": True, "complexities": ["low"]})):
+        assert ledger.unclaimable_agent_jobs(waived.agent_lanes(now)) == 0
+    claim = ledger.claim(60, lane="codex", complexities=(), jobs=("low",), visibilities=("public", "private"))
+    assert claim is not None and claim.issue == 1
+
+
 def test_no_cross_family_reviewer_refuses_an_agent_job_before_any_draft(ledger: Ledger) -> None:
     """An agent job may choose a split or rewrite, which needs an opposite-family reviewer. With no
     such reviewer for the item, the claim refuses before any call: a draft would only spend the
