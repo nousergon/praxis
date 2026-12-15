@@ -552,10 +552,16 @@ class Ledger:
     def claim(self, lease_seconds: int, *,
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
               visibilities: tuple[str, ...] = ("public", "private"), item: str | None = None,
-              declined: tuple[str, ...] = (), agent: bool = False) -> Claim | None:
+              declined: tuple[str, ...] = (), agent: bool = False,
+              same_drafter: bool = False) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
         item whose specification lists its marks and names none of them: an item admitted before
         marking says nothing about itself, so it waits for intake to refresh it (fail closed).
+
+        A ready item whose last counted failure this lane drafted (`LAST_DRAFTER`) is left for
+        another model unless `same_drafter`: the runner sets it only when no allowed lane can claim
+        anything otherwise, so an item only one lane may draft is retried there, once (`ATTEMPTS`),
+        instead of waiting for a model that does not exist.
 
         An `agent` lane first takes an item stopped for an agent (a needs_fix whose reason leads with
         `TO_AGENT`), under the same filters, as an agent job whose brief is that reason (`Claim.job`)."""
@@ -577,7 +583,7 @@ class Ledger:
                 'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """))
             WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger c
               WHERE engine=%s AND holder='' AND lease_until IS NULL
-                AND (stage='ready' AND """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
+                AND (stage='ready' AND (%s OR """ + LAST_DRAFTER + """ IS DISTINCT FROM %s)
                      OR %s AND stage='needs_fix' AND reason LIKE %s)
                 AND (SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine
                      AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()
@@ -596,7 +602,7 @@ class Ledger:
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
-            (ENGINE, token, lease_seconds, ENGINE, NO_RETRY_SPENT, lane, agent, TO_AGENT + "%",
+            (ENGINE, token, lease_seconds, ENGINE, same_drafter, NO_RETRY_SPENT, lane, agent, TO_AGENT + "%",
              BACKOFF_CODE, ROUTE_HELD, list(complexities), list(visibilities), item, item,
              list(declined), list(declined), NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],

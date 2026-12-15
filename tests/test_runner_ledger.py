@@ -327,6 +327,28 @@ def test_a_fixable_failure_gets_one_more_draft_by_another_model_then_stops_for_a
     assert (row["stage"], row["reason"]) == ("needs_fix", "to_agent: fix (review_findings): " + review)
 
 
+def test_an_item_only_its_last_drafter_may_draft_is_retried_there_once_not_stranded(
+    ledger: Ledger,
+) -> None:
+    """A counted failure waits for another model only while one can claim: when its last drafter is
+    the only lane that may draft it, the runner retries it there, and the second counted failure
+    still stops it for an agent (2026-12-15: three high items sat ready for 3 days)."""
+    run = policy_runner(ledger)  # codex alone drafts
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    first = REASON_EXAMPLES["checks_red"]
+    ledger.advance(_must_claim(ledger, lane="codex"), "needs_fix", reason=first)
+    assert ledger.requeue(keys, reason="requeued after one failure", before=later()) == 1
+    assert ledger.claim(60, lane="codex") is None
+    picked = run.pick()
+    assert not isinstance(picked, str)
+    claim = picked[0]
+    assert (claim.issue, claim.failures) == (1, (first,))
+    ledger.advance(claim, "needs_fix", reason=first)
+    assert ledger.requeue(keys, reason="again", before=later()) == 0
+    assert ledger.get("example/project", 1)["reason"].startswith("to_agent: fix (checks_red): ")
+
+
 @pytest.mark.parametrize(("reason_code", "then"), [
     ("token_limit", "to_agent: split"), ("issue_unclear", "to_agent: rewrite"),
     ("found_done_refused", "to_agent: close"), ("spec_blocked", "to_agent: rewrite"),

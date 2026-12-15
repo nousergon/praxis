@@ -472,7 +472,10 @@ class Runner:
         seen = {name: self.models[name]["visibility"] for name in self.models}
         if self.publish is not None and pairs:
             selection["published"] = self.ledger.publish(self.publish)
-        for drafter, reviewers in pairs:
+        # A retry goes to a model other than its last drafter; only when no allowed lane can claim
+        # anything that way does a lane retry its own failure (2026-12-15: three high items, which one
+        # lane alone drafts, sat ready for 3 days after that lane's failure while every slot idled).
+        for drafter, reviewers, same_drafter in [(d, r, same) for same in (False, True) for d, r in pairs]:
             # First an item a reviewer may see; else, under a waiver, an item it may land unreviewed.
             row = self.models[drafter]
             reviewed = tuple(v for v in seen[drafter] if any(v in seen[r] for r in reviewers))
@@ -482,9 +485,11 @@ class Runner:
                           and (c := self.ledger.claim(self.lease_seconds, complexities=complexities,
                                                       lane=drafter, visibilities=visibilities,
                                                       item=self.item, declined=tuple(row["decline"]),
-                                                      agent=drafter in self.agents))
+                                                      agent=drafter in self.agents,
+                                                      same_drafter=same_drafter))
                           is not None), None)
             if claim is not None:
+                selection["same_drafter_retry"] = same_drafter
                 break
         else:
             selection["result"] = "idle" if pairs else "wait: no allowed drafter with an allowed reviewer"
