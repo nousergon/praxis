@@ -83,7 +83,9 @@ Refusal text never carries the input value (`records.refusal`), so it is safe to
 - `work_policy.schema.json` is now generated; `ledger_item.schema.json` is new. Both ship in the
   wheel. `tests/test_records.py` fails when a committed schema differs from its record; regenerate
   with `python -m praxis.records`.
-- `jsonschema` leaves the dependency list; `pydantic>=2.11,<3` joins it explicitly.
+- `jsonschema` leaves the runtime dependency list; `pydantic>=2.11,<3` joins it explicitly.
+  `jsonschema` stays a `dev` dependency only: `tests/test_records.py` feeds each schema-expressible
+  constraint, broken, to both the runtime and the shipped schema, and fails when only one refuses.
 - `Issue` construction still never refuses; `Issue.validate()` does, so an intake batch still
   refuses one malformed item rather than all of them.
 - Remaining records, each its own change: the model row (`models.check`), whose unknown-field

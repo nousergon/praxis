@@ -105,7 +105,8 @@
         "type": "string"
       },
       "title": "Marks",
-      "type": "array"
+      "type": "array",
+      "uniqueItems": true
     },
     "priority": {
       "default": 99,

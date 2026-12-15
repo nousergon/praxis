@@ -880,7 +880,7 @@ def test_the_ledger_stores_the_validated_record(ledger: Ledger) -> None:
 
 
 def test_marks_must_be_distinct_lowercase_names(ledger: Ledger) -> None:
-    with pytest.raises(ValueError, match="marks must be distinct lowercase names"):
+    with pytest.raises(ValueError, match="marks: items must be distinct"):
         ledger.admit(issue(marks=("red_line", "red_line")))
 
 

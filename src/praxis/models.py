@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, get_args
 from uuid import uuid4
 
 from praxis.process import CommandFailed
@@ -19,18 +19,18 @@ Visibility = Literal["public", "private"]
 
 #: How a model is reached. `cli` runs a configured agent command; `credit` and `chat` call a
 #: router-resolved loopback egress route (the Anthropic Messages wire and the OpenAI chat wire).
-TRANSPORTS: tuple[Transport, ...] = ("cli", "credit", "chat")
+TRANSPORTS: tuple[Transport, ...] = get_args(Transport)
 #: How a model is stopped. `pace` reads a usage meter with a daily allowance; `credit` asks the
 #: custodial proxy to admit the next call; `spend` is a dollar line per period plus a daily line.
-METERS: tuple[Meter, ...] = ("pace", "credit", "spend")
-COMPLEXITIES: tuple[Complexity, ...] = ("low", "mid", "high")
+METERS: tuple[Meter, ...] = get_args(Meter)
+COMPLEXITIES: tuple[Complexity, ...] = get_args(Complexity)
 #: A chat row's optional `thinking`: a level its model declares in the router's registry. The router
 #: checks it and returns the request fields that level sends, so Praxis holds no per-provider mapping.
 #: A provider bills thinking as output and counts it against `max_tokens` (2026-12-08: a draft turn
 #: ended at the token bound with 327 visible tokens), so a row lowers thinking to leave the bound for
 #: the turn's own output.
 THINKING_LEVEL = re.compile(r"[a-z][a-z0-9_-]{0,31}")
-VISIBILITIES: tuple[Visibility, ...] = ("public", "private")
+VISIBILITIES: tuple[Visibility, ...] = get_args(Visibility)
 #: A mark the operator's intake puts on an item (e.g. `red_line`), which a row's `decline` names.
 MARK = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: Fields each transport needs before it may be listed in an order.

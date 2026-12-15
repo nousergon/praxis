@@ -39,7 +39,7 @@ Text = Annotated[str, Field(pattern=r"\S")]
 Mark = Annotated[str, Field(pattern=_whole(MARK))]
 
 
-def _distinct(values: list[T]) -> list[T]:
+def _distinct(values: Sequence[T]) -> Sequence[T]:
     if len(values) != len(set(values)):
         raise ValueError("items must be distinct")
     return values
@@ -118,12 +118,6 @@ class Adoption(TypedDict):
     author_family: Text
 
 
-def _distinct_marks(values: Sequence[str]) -> Sequence[str]:
-    if len(values) != len(set(values)):
-        raise ValueError("marks must be distinct lowercase names")
-    return values
-
-
 @with_config(CLOSED)
 @dataclass(frozen=True)
 class Issue:
@@ -141,7 +135,7 @@ class Issue:
     #: The intake defaults the operator applied, recorded for measurement.
     defaults: Sequence[str] = ()
     #: The operator's classes for this item (e.g. `red_line`); a model row's `decline` never claims them.
-    marks: Annotated[Sequence[Mark], AfterValidator(_distinct_marks)] = ()
+    marks: Annotated[Sequence[Mark], Unique, AfterValidator(_distinct)] = ()
     adopt: Adoption | None = None
 
     def specification(self) -> dict[str, Any]:
