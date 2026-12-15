@@ -1,6 +1,7 @@
 """Integration tests require an explicitly supplied disposable Postgres database."""
 from __future__ import annotations
 
+import inspect
 import os
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -264,13 +265,19 @@ def later() -> datetime:
     return datetime.now(UTC) + timedelta(seconds=5)
 
 
+def requeue(ledger: Ledger, keys: list[tuple[str, int]], **kwargs: Any) -> int:
+    """`requeue_outcomes` at the test's current instant, counting the rows moved to ready."""
+    return ledger.requeue_outcomes(keys, now=kwargs.pop("now", datetime.now(UTC)),
+                                   environment=kwargs.pop("environment", ""), **kwargs).ready
+
+
 def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(ledger: Ledger) -> None:
     # 2026-12-07: a same-day requeue left 14 of 34 claims in ready, counted unresolved.
     ledger.admit(issue())
     ledger.advance(_must_claim(ledger), "needs_fix", reason="draft: ValueError")
-    assert ledger.requeue([("example/project", 1)], reason="retry") == 0
+    assert requeue(ledger, [("example/project", 1)], reason="retry") == 0
     assert ledger.get("example/project", 1)["stage"] == "needs_fix"
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 1
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
 
 
 #: One example needs_fix reason per reason code (Brian 12-11 16:18Z question; Adviser proposal).
@@ -319,14 +326,14 @@ def test_a_fixable_failure_gets_one_more_draft_by_another_model_then_stops_for_a
     keys = [("example/project", 1)]
     first = REASON_EXAMPLES["checks_red"]
     ledger.advance(_must_claim(ledger, lane="codex"), "needs_fix", reason=first)
-    assert ledger.requeue(keys, reason="requeued after one failure", before=later()) == 1
+    assert requeue(ledger, keys, reason="requeued after one failure", before=later()) == 1
     assert ledger.claim(60, lane="codex") is None
     claim = _must_claim(ledger, lane="deepseek")
     assert claim.failures == (first,)
     review = REASON_EXAMPLES["review_findings"]
     ledger.advance(claim, "needs_fix", reason=review)
-    assert ledger.requeue(keys, reason="again", before=later()) == 0
-    assert ledger.requeue(keys, reason="again", before=later()) == 0
+    assert requeue(ledger, keys, reason="again", before=later()) == 0
+    assert requeue(ledger, keys, reason="again", before=later()) == 0
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reason"]) == ("needs_fix", "to_agent: fix (review_findings): " + review)
 
@@ -342,14 +349,14 @@ def test_an_item_only_its_last_drafter_may_draft_is_retried_there_once_not_stran
     keys = [("example/project", 1)]
     first = REASON_EXAMPLES["checks_red"]
     ledger.advance(_must_claim(ledger, lane="codex"), "needs_fix", reason=first)
-    assert ledger.requeue(keys, reason="requeued after one failure", before=later()) == 1
+    assert requeue(ledger, keys, reason="requeued after one failure", before=later()) == 1
     assert ledger.claim(60, lane="codex") is None
     picked = run.pick()
     assert not isinstance(picked, str)
     claim = picked[0]
     assert (claim.issue, claim.failures) == (1, (first,))
     ledger.advance(claim, "needs_fix", reason=first)
-    assert ledger.requeue(keys, reason="again", before=later()) == 0
+    assert requeue(ledger, keys, reason="again", before=later()) == 0
     assert ledger.get("example/project", 1)["reason"].startswith("to_agent: fix (checks_red): ")
 
 
@@ -376,7 +383,7 @@ def two_drafter_runner(ledger: Ledger, *, gated: bool, decline: tuple[str, ...] 
 def _fail_once_on_codex(ledger: Ledger, item: Issue) -> None:
     ledger.admit(item)
     ledger.advance(_must_claim(ledger, lane="codex"), "needs_fix", reason=REASON_EXAMPLES["checks_red"])
-    assert ledger.requeue([("example/project", 1)], reason="requeued", before=later()) == 1
+    assert requeue(ledger, [("example/project", 1)], reason="requeued", before=later()) == 1
 
 
 @pytest.mark.parametrize("gated", [True, False], ids=["other_drafter_gated", "other_drafter_busy"])
@@ -436,7 +443,7 @@ def test_an_item_level_failure_stops_for_an_agent_with_no_retry(
     """A failure that says the item itself must change gets no second draft."""
     ledger.admit(issue())
     ledger.advance(_must_claim(ledger), "needs_fix", reason=REASON_EXAMPLES[reason_code])
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
     reason = REASON_EXAMPLES[reason_code]
     evidence = reason.removeprefix(f"{reason_code}: ")
     assert ledger.get("example/project", 1)["reason"] == f"{then} ({reason_code}): {evidence}"
@@ -450,7 +457,7 @@ def test_a_reason_that_waits_for_a_person_is_never_requeued(
     person or the base, never by another draft."""
     ledger.admit(issue())
     ledger.advance(_must_claim(ledger), "needs_fix", reason=REASON_EXAMPLES[reason_code])
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
     assert ledger.get("example/project", 1)["reason"] == REASON_EXAMPLES[reason_code]
 
 
@@ -468,7 +475,7 @@ def stopped(
     ledger.admit(issue(number, priority=priority, target_repo=target_repo, defaults=defaults, marks=marks))
     ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix",
                    reason=REASON_EXAMPLES[reason_code])
-    ledger.requeue([("example/project", number)], reason="retry", before=later())
+    requeue(ledger, [("example/project", number)], reason="retry", before=later())
     return str(ledger.get("example/project", number)["reason"])
 
 
@@ -525,14 +532,15 @@ def test_legacy_proposal_review_refusal_receives_one_repair(ledger: Ledger) -> N
     ledger.advance(claim, "needs_fix", reason=reason, evidence={"verdict": "findings"})
     keys = [("example/project", 1)]
 
-    result = ledger.requeue_outcomes(keys, reason="intake", before=later())
+    result = ledger.requeue_outcomes(keys, reason="intake", before=later(), now=datetime.now(UTC),
+                                     environment="")
     assert (result.ready, result.agent_jobs) == (0, 1)
     assert ledger.claim(60, lane="codex", jobs=()) is None
     retry = _must_claim(ledger, lane="claude-api", jobs=COMPLEXITIES)
     assert retry.job == "to_agent: fix (agent_job_failed): " + REASON_EXAMPLES["agent_job_failed"]
     ledger.advance(retry, "needs_fix", reason=reason, evidence={"proposal_checked": True})
 
-    assert ledger.requeue(keys, reason="intake", before=later()) == 0
+    assert requeue(ledger, keys, reason="intake", before=later()) == 0
     assert ledger.claim(60, lane="codex", jobs=COMPLEXITIES) is None
     assert ledger.get(*keys[0])["reason"] == REASON_EXAMPLES["agent_job_failed"]
 
@@ -545,7 +553,7 @@ def test_an_agent_job_that_fails_waits_for_a_person_never_another_agent(ledger: 
                    evidence={"proposal_checked": True})
     row = ledger.get("example/project", 1)
     assert row["reason"] == REASON_EXAMPLES["agent_job_failed"]
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
     assert ledger.claim(60, lane="claude-api", jobs=COMPLEXITIES) is None
     assert ledger.get("example/project", 1)["stage"] == "needs_fix"
 
@@ -570,8 +578,8 @@ def test_a_refiled_agent_job_is_terminal_with_its_receipt(ledger: Ledger) -> Non
 
 def released(ledger: Ledger, keys: list[tuple[str, int]]) -> int:
     """Requeue a gate_could_not_run row held under one environment once the environment changes."""
-    ledger.requeue(keys, reason="retry", before=later(), environment="pin-a")
-    return ledger.requeue(keys, reason="gate retry", before=later(), environment="pin-b")
+    requeue(ledger, keys, reason="retry", before=later(), environment="pin-a")
+    return requeue(ledger, keys, reason="gate retry", before=later(), environment="pin-b")
 
 
 def test_the_next_claim_carries_the_earlier_counted_failures_oldest_first(ledger: Ledger) -> None:
@@ -583,7 +591,7 @@ def test_the_next_claim_carries_the_earlier_counted_failures_oldest_first(ledger
     assert claim.failures == ()
     first = REASON_EXAMPLES["checks_red"]
     ledger.advance(claim, "needs_fix", reason=first)
-    ledger.requeue(keys, reason="retry", before=later())
+    requeue(ledger, keys, reason="retry", before=later())
     gate = REASON_EXAMPLES["gate_could_not_run"]
     ledger.advance(_must_claim(ledger, lane="deepseek"), "needs_fix", reason=gate)
     assert released(ledger, keys) == 1
@@ -604,12 +612,12 @@ def test_a_setup_failed_before_a_model_call_never_spends_one_of_the_items_attemp
     ledger.admit(issue())
     keys = [("example/project", 1)]
     ledger.advance(_must_claim(ledger), "needs_fix", reason="draft: ValueError")
-    assert ledger.requeue(keys, reason="first retry", before=later()) == 1
+    assert requeue(ledger, keys, reason="first retry", before=later()) == 1
     ledger.advance(_must_claim(ledger, lane="deepseek"), "needs_fix", reason=setup)
-    assert ledger.requeue(keys, reason="setup retry", before=later()) == 1
+    assert requeue(ledger, keys, reason="setup retry", before=later()) == 1
     assert ledger.get("example/project", 1)["stage"] == "ready"
     ledger.advance(_must_claim(ledger, lane="deepseek"), "needs_fix", reason="draft: ValueError")
-    assert ledger.requeue(keys, reason="again", before=later()) == 0
+    assert requeue(ledger, keys, reason="again", before=later()) == 0
 
 
 @pytest.mark.parametrize("never_judged", [
@@ -632,12 +640,12 @@ def test_a_gate_that_never_judged_the_draft_never_spends_one_of_the_items_attemp
     ledger.admit(issue())
     keys = [("example/project", 1)]
     ledger.advance(_must_claim(ledger), "needs_fix", reason="draft: ValueError")
-    assert ledger.requeue(keys, reason="first retry", before=later()) == 1
+    assert requeue(ledger, keys, reason="first retry", before=later()) == 1
     ledger.advance(_must_claim(ledger, lane="deepseek"), "needs_fix", reason=never_judged)
     assert released(ledger, keys) == 1
     red = "draft refused before push: draft checks red: tests red"
     ledger.advance(_must_claim(ledger, lane="deepseek"), "needs_fix", reason=red)
-    assert ledger.requeue(keys, reason="again", before=later()) == 0
+    assert requeue(ledger, keys, reason="again", before=later()) == 0
 
 
 def test_uncertain_landing_and_expired_lease_are_never_requeued(ledger: Ledger) -> None:
@@ -646,8 +654,8 @@ def test_uncertain_landing_and_expired_lease_are_never_requeued(ledger: Ledger) 
         ledger.admit(issue(number))
         claim = _must_claim(ledger)
         ledger.advance(claim, "needs_fix", reason=why)
-    assert ledger.requeue([("example/project", 1), ("example/project", 2)], reason="x", before=later()) == 0
-    assert ledger.requeue([], reason="x") == 0
+    assert requeue(ledger, [("example/project", 1), ("example/project", 2)], reason="x", before=later()) == 0
+    assert requeue(ledger, [], reason="x") == 0
 
 
 def test_a_pull_request_waiting_on_merge_is_never_requeued_or_readmitted(ledger: Ledger) -> None:
@@ -658,7 +666,7 @@ def test_a_pull_request_waiting_on_merge_is_never_requeued_or_readmitted(ledger:
     why = ("land refused before push: red line (held path .github/x.yml): "
            f"{WAITING_ON_MERGE} by Brian; https://github.com/example/project/pull/3")
     ledger.advance(_must_claim(ledger), "needs_fix", reason=why)
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
     assert ledger.admit(issue(), adopt_ready=True) == ""
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix" and row["reason"] == why
@@ -743,7 +751,7 @@ def test_a_closed_or_unknown_pull_request_is_never_requeued(ledger: Ledger) -> N
         waiting(ledger, number)
         ledger.settle_merges(lambda _repo, _pull, state=state: state)
     keys = [("example/project", number) for number in (1, 3)]
-    assert ledger.requeue(keys, reason="retry", before=later()) == 0
+    assert requeue(ledger, keys, reason="retry", before=later()) == 0
 
 
 def test_a_merge_queue_ejection_retries_the_same_as_a_red_check(ledger: Ledger) -> None:
@@ -757,7 +765,7 @@ def test_a_merge_queue_ejection_retries_the_same_as_a_red_check(ledger: Ledger) 
     assert row["stage"] == "needs_fix"
     assert REASONS["merge_ejected"][1] == REASONS["checks_red"][1]
     assert requeue_bucket(action(row["reason"], [])[0]) == "requeue"
-    assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 1
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
@@ -868,12 +876,12 @@ def test_a_ready_item_intake_no_longer_admits_is_withdrawn_and_readmitted_when_i
     ledger.admit(issue(1))
     ledger.admit(issue(2))
     refused = {("example/project", 1): "workflow files: the runner cannot push them"}
-    assert ledger.withdraw(refused) == 1
+    assert ledger.withdraw(refused, environment="pin-a", now=datetime.now(UTC)) == 1
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reason"]) == (
         "withdrawn", "withdrawn: workflow files: the runner cannot push them")
     assert _must_claim(ledger).issue == 2 and ledger.claim(60) is None
-    assert ledger.withdraw(refused) == 0  # only a ready row moves
+    assert ledger.withdraw(refused, environment="pin-a", now=datetime.now(UTC)) == 0  # only a ready row moves
     assert ledger.admit(issue(1)) == "readmitted"
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reason"]) == ("ready", "admitted again")
@@ -881,13 +889,116 @@ def test_a_ready_item_intake_no_longer_admits_is_withdrawn_and_readmitted_when_i
     assert _must_claim(ledger).issue == 1
 
 
+def test_a_retryable_needs_fix_intake_refuses_is_withdrawn_and_readmitted_to_needs_fix(
+    ledger: Ledger,
+) -> None:
+    """2026-12-15: 31 needs_fix rows whose issues intake refused never reached requeue, which only
+    acts on admitted issues, so they sat as if requeue had stalled. A retryable row from before the
+    sweep day is withdrawn with intake's reason; readmission returns it to needs_fix with its own
+    failure reason, so requeue applies the retry rules as before. A parked row, and a failure from
+    the current sweep day, stay needs_fix."""
+    first = REASON_EXAMPLES["checks_red"]
+    for number, why in ((1, first), (2, REASON_EXAMPLES["merge_closed"]), (3, first)):
+        ledger.admit(issue(number))
+        ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=why)
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE praxis.issue_ledger SET updated_at=now()-interval '2 days' WHERE issue IN (1,2)")
+    refused = {("example/project", n): "no Repo line" for n in (1, 2, 3)}
+    assert ledger.withdraw(refused, environment="pin-a", now=datetime.now(UTC)) == 1
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"]) == ("withdrawn", "withdrawn: no Repo line")
+    assert (row["history"][-1]["from"], row["history"][-1]["held_reason"]) == ("needs_fix", first)
+    assert [ledger.get("example/project", n)["stage"] for n in (2, 3)] == ["needs_fix", "needs_fix"]
+    keys = [("example/project", 1)]
+    assert requeue(ledger, keys, reason="requeued", before=later()) == 0  # withdrawn is not requeued
+    assert ledger.admit(issue(1)) == "readmitted"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"]) == ("needs_fix", first)
+    assert requeue(ledger, keys, reason="requeued", before=later()) == 1
+    assert _must_claim(ledger, lane="deepseek").failures == (first,)
+
+
+def test_a_refused_needs_fix_row_neither_requeued_nor_withdrawn_is_counted_stale(ledger: Ledger) -> None:
+    """praxis#91 review: stale_needs_fix counts needs_fix rows older than `before` that requeue
+    would send back, so a refused row that withdraw never moved (a host still calling the old
+    signature, 2026-12-15: 31 rows) is visible. A parked row and a newer failure are not."""
+    first = REASON_EXAMPLES["checks_red"]
+    for number, why in ((1, first), (2, REASON_EXAMPLES["merge_closed"]), (3, first)):
+        ledger.admit(issue(number))
+        ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=why)
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE praxis.issue_ledger SET updated_at=now()-interval '2 days' WHERE issue IN (1,2)")
+    day_start = ledger.calendar.bounds(ledger.calendar.day(datetime.now(UTC)))[0]
+    assert ledger.stale_needs_fix(before=day_start, environment="pin-a", now=datetime.now(UTC)) == 1
+    refused = {("example/project", 1): "no Repo line"}
+    assert ledger.withdraw(refused, environment="pin-a", now=datetime.now(UTC)) == 1
+    assert ledger.stale_needs_fix(before=day_start, environment="pin-a", now=datetime.now(UTC)) == 0
+    assert "stale_needs_fix" not in ledger.daily(ledger.calendar.day(datetime.now(UTC)))
+
+
+@pytest.mark.parametrize("before", ["sweep_day", "later"])
+def test_withdraw_never_moves_a_newer_failure_written_after_it_read_the_row(
+    ledger: Ledger, before: str,
+) -> None:
+    """praxis#91 review: between withdraw's read and its update, a worker requeues, claims and fails
+    the item again with the same reason. The update is guarded by the claim token (and the age
+    cutoff) it read, so the newer failure stays needs_fix for the day's report."""
+    first = REASON_EXAMPLES["checks_red"]
+    ledger.admit(issue(1))
+    ledger.advance(_must_claim(ledger), "needs_fix", reason=first)
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE praxis.issue_ledger SET updated_at=now()-interval '2 days'")
+    seam = "_classified"  # private seam: the race sits between its read and the update
+    read = getattr(ledger, seam)
+    keys = [("example/project", 1)]
+
+    def then_fail_again(*args: Any) -> Any:
+        rows = read(*args)
+        setattr(ledger, seam, read)
+        assert requeue(ledger, keys, reason="requeued", before=later()) == 1
+        ledger.advance(_must_claim(ledger, lane="deepseek"), "needs_fix", reason=first)
+        return rows
+
+    setattr(ledger, seam, then_fail_again)
+    assert ledger.withdraw({keys[0]: "no Repo line"}, environment="pin-a", now=datetime.now(UTC),
+                           before=later() if before == "later" else None) == 0
+    row = ledger.get(*keys[0])
+    assert (row["stage"], row["reason"]) == ("needs_fix", first)
+    assert [h["stage"] for h in row["history"]][-1] == "needs_fix"
+
+
+def test_withdraw_leaves_what_requeue_would_not_send_to_ready_backoff_and_legacy_refusal(
+    ledger: Ledger,
+) -> None:
+    """Withdrawal reuses requeue's one eligibility decision: a row in its backoff and a legacy
+    proposal refusal (requeue makes it an agent job) stay needs_fix; a row past its backoff moves."""
+    gate = REASON_EXAMPLES["gate_could_not_run"]
+    for number in (1, 2):
+        ledger.admit(issue(number))
+        ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=gate)
+    stopped(ledger, 3)
+    ledger.advance(_must_claim(ledger, lane="codex", jobs=COMPLEXITIES), "needs_fix",
+                   reason="proposal refused by review: the split leaves out refunds",
+                   evidence={"verdict": "findings"})
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        # Issue 2's backoff has passed: its failure is a day old in the row and in its history.
+        cur.execute("""UPDATE praxis.issue_ledger SET updated_at=now()-interval '1 day',
+            history=jsonb_set(history, ARRAY[(jsonb_array_length(history)-1)::text,'at'],
+                              to_jsonb((now()-interval '1 day')::text)) WHERE issue=2""")
+    refused = {("example/project", n): "no Repo line" for n in (1, 2, 3)}
+    assert ledger.withdraw(refused, environment="pin-a", now=datetime.now(UTC), before=later()) == 1
+    assert [ledger.get("example/project", n)["stage"] for n in (1, 2, 3)] == [
+        "needs_fix", "withdrawn", "needs_fix"]
+    assert ledger.get("example/project", 1)["hold"] == {}  # withdrawal records no hold
+
+
 def test_withdraw_never_moves_a_held_row_and_needs_a_reason(ledger: Ledger) -> None:
     ledger.admit(issue(1))
     assert _must_claim(ledger).issue == 1
-    assert ledger.withdraw({("example/project", 1): "gated"}) == 0
+    assert ledger.withdraw({("example/project", 1): "gated"}, environment="pin-a", now=datetime.now(UTC)) == 0
     assert ledger.get("example/project", 1)["stage"] == "claimed"
     with pytest.raises(ValueError, match="reason"):
-        ledger.withdraw({("example/project", 1): " "})
+        ledger.withdraw({("example/project", 1): " "}, environment="pin-a", now=datetime.now(UTC))
 
 
 GATE = REASON_EXAMPLES["gate_could_not_run"]
@@ -904,7 +1015,7 @@ def test_gate_could_not_run_backs_off_doubling_and_is_recorded_on_the_row(ledger
     ledger.admit(issue())
     keys = [("example/project", 1)]
     fail_gate(ledger)
-    assert ledger.requeue(keys, reason="retry", before=later()) == 0
+    assert requeue(ledger, keys, reason="retry", before=later()) == 0
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["hold"]["code"], row["hold"]["streak"]) == (
         "needs_fix", "gate_could_not_run", 1)
@@ -926,12 +1037,68 @@ def test_gate_could_not_run_is_released_when_the_environment_changes(ledger: Led
     ledger.admit(issue())
     keys = [("example/project", 1)]
     fail_gate(ledger)
-    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-a") == 0
+    assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-a") == 0
     assert ledger.get("example/project", 1)["hold"]["environment"] == "pin-a"
-    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-a") == 0
-    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-b") == 1
+    assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-a") == 0
+    assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-b") == 1
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["hold"]) == ("ready", {})
+
+
+def test_withdraw_releases_a_gate_failure_held_under_an_old_environment(ledger: Ledger) -> None:
+    """praxis#91 second review: withdraw classifies with the same gate environment as requeue, so a
+    refused gate_could_not_run row held under one environment stays needs_fix while that
+    environment holds and is withdrawn once it changes, as requeue would release it."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    fail_gate(ledger)
+    assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-a") == 0
+    refused = {keys[0]: "no Repo line"}
+    assert ledger.withdraw(refused, environment="pin-a", now=datetime.now(UTC), before=later()) == 0
+    assert ledger.get(*keys[0])["stage"] == "needs_fix"
+    assert ledger.withdraw(refused, environment="pin-b", now=datetime.now(UTC), before=later()) == 1
+    row = ledger.get(*keys[0])
+    assert (row["stage"], row["reason"]) == ("withdrawn", "withdrawn: no Repo line")
+
+
+
+def test_stale_needs_fix_counts_a_held_gate_failure_once_the_environment_changes(ledger: Ledger) -> None:
+    """praxis#91 third review: stale_needs_fix classifies with the caller's gate environment, by the
+    one decision requeue and withdraw use, so a gate failure held under an older environment is
+    counted as the requeue it now is, and not while its environment still holds it."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    fail_gate(ledger)
+    assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-a") == 0
+    assert ledger.stale_needs_fix(before=later(), environment="pin-a", now=datetime.now(UTC)) == 0
+    assert ledger.stale_needs_fix(before=later(), environment="pin-b", now=datetime.now(UTC)) == 1
+    assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-b") == 1
+    assert ledger.stale_needs_fix(before=later(), environment="pin-b", now=datetime.now(UTC)) == 0
+
+def test_stale_needs_fix_judges_eligibility_at_the_instant_requeue_used(ledger: Ledger) -> None:
+    """PR 3057 review: the stale scan took a fresh clock, so a gate failure whose backoff expired
+    between requeue (held) and the scan counted as skipped, and the alarm paged though no pass had
+    seen the row eligible. Requeue, withdraw and the scan take one `now` from the intake pass: a row
+    held at that instant is not stale at that instant, and only a later pass that still skips it
+    counts it."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    fail_gate(ledger)
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        # The first gate failure (15-minute backoff) is 14 minutes old: one minute of hold left.
+        cur.execute("""UPDATE praxis.issue_ledger SET updated_at=now()-interval '14 minutes',
+            history=jsonb_set(history, ARRAY[(jsonb_array_length(history)-1)::text,'at'],
+                              to_jsonb((now()-interval '14 minutes')::text)) WHERE issue=1""")
+    now = datetime.now(UTC)
+    expired = now + timedelta(minutes=2)  # the backoff ends between requeue and a fresh-clock scan
+    assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-a", now=now) == 0
+    assert ledger.get(*keys[0])["hold"]["code"] == "gate_could_not_run"
+    assert ledger.withdraw({("example/project", 2): "no Repo line"}, environment="pin-a", now=now) == 0
+    assert ledger.stale_needs_fix(before=later(), environment="pin-a", now=now) == 0
+    # The same row, judged at an instant after its backoff, is what a pass that skipped it sees.
+    assert ledger.stale_needs_fix(before=later(), environment="pin-a", now=expired) == 1
+    assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-a", now=expired) == 1
+    assert ledger.stale_needs_fix(before=later(), environment="pin-a", now=expired) == 0
 
 
 def test_a_route_whose_gate_could_not_run_is_not_drafted_while_its_items_are_held(ledger: Ledger) -> None:
@@ -943,11 +1110,11 @@ def test_a_route_whose_gate_could_not_run_is_not_drafted_while_its_items_are_hel
     for number in (1, 2):
         fail_gate(ledger, number)
     keys = [("example/project", n) for n in (1, 2)]
-    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-a") == 0
+    assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-a") == 0
     assert _must_claim(ledger).issue == 4
     assert ledger.claim(60) is None
-    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-a") == 0
-    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-b") == 2
+    assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-a") == 0
+    assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-b") == 2
     assert ledger.claim(60) is not None
 
 
@@ -1095,3 +1262,16 @@ def test_merge_unknown_when_an_adopted_merge_carries_another_head(ledger: Ledger
     assert row["stage"] == "needs_fix" and row["done_at"] is None
     assert code(row["reason"]) == "merge_unknown"
     assert action(row["reason"], [])[0] == "park"
+
+
+@pytest.mark.parametrize("method", ["requeue_outcomes", "withdraw", "stale_needs_fix"])
+@pytest.mark.parametrize("argument", ["now", "environment"])
+def test_eligibility_inputs_have_no_default_so_requeue_and_the_stale_count_cannot_disagree(
+    method: str, argument: str,
+) -> None:
+    """A default `now` let requeue read its own clock, and a default `environment` let it judge a
+    held gate failure under the empty digest, while the stale count used the caller's: the alarm
+    counted a row requeue held. The one intake caller passes both to all three."""
+    parameter = inspect.signature(getattr(Ledger, method)).parameters[argument]
+    assert parameter.default is inspect.Parameter.empty
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
