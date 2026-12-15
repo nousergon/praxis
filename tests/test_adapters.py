@@ -1795,6 +1795,7 @@ def test_adopt_draft_pins_existing_head_without_calling_a_model(
     ("behind", False, False, True),
     ("dirty", False, True, True),
     ("behind", True, False, False),
+    ("dirty", True, True, False),
     ("clean", False, False, False),
 ])
 def test_adopt_refreshed_uses_github_merge_and_preserves_current_approval(

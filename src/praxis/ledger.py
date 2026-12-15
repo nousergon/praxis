@@ -759,6 +759,8 @@ class Ledger:
                         state, why = "unknown", "merge did not verify the adopted head"
                 except Exception as exc:  # noqa: BLE001 - an unanswered read is unknown, never landed.
                     state, why = ("retry" if adoption else "unknown"), type(exc).__name__
+                    if adoption and re.fullmatch(r"HTTP [1-5][0-9]{2}", str(exc)):
+                        why = str(exc)
                 if adoption and state == "adopt_refreshed":
                     head = status.get("head")
                     if isinstance(head, str) and SHA.fullmatch(head) and head != adoption["head"]:
@@ -775,7 +777,12 @@ class Ledger:
                     continue
                 if adoption and state in ("open", "retry"):
                     if state == "retry":
-                        why = f"adoption reconcile retry: {why or 'GitHub state check failed'}"
+                        detail = why or str(status.get("reason") or "")
+                        if not re.fullmatch(
+                                r"(?:HTTP [1-5][0-9]{2}|[A-Za-z][A-Za-z0-9_]*|invalid refreshed head)",
+                                detail):
+                            detail = "GitHub state check failed"
+                        why = f"adoption reconcile retry: {detail}"
                     else:
                         why = str(status.get("reason") or receipt.get("reason") or "")
                     self._record_merge_wait(row, why)

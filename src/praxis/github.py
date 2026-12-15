@@ -128,10 +128,11 @@ def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
         if before_update is not None:
             before_update(head)
         return {"state": "adopt_refreshed", "head": head}
-    if pull.get("mergeable") is not False and pull.get("mergeable_state") not in ("behind", "dirty"):
+    conflicted = pull.get("mergeable") is False or pull.get("mergeable_state") == "dirty"
+    if not conflicted and pull.get("mergeable_state") != "behind":
         return {}
     if approved():
-        return {}
+        return {"state": "adopt_conflicted"} if conflicted else {}
     base_head = target.get("sha")
     if not isinstance(base_head, str) or not re.fullmatch(r"[0-9a-f]{40}", base_head):
         return {}

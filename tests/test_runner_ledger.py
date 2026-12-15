@@ -930,9 +930,15 @@ def test_adopt_conflicted_is_parked_and_reconcile_failures_stay_visible(ledger: 
     waiting = ledger.get(claim.repo, 1)
     assert waiting["reason"] == "adoption reconcile retry: OSError"
     result = ledger.settle_merges(
+        lambda _repo, _pull: "open", inspect=lambda _: {"state": "retry", "reason": "HTTP 502"})
+    assert result["open"] == 1
+    assert ledger.get(claim.repo, 1)["reason"] == "adoption reconcile retry: HTTP 502"
+    result = ledger.settle_merges(
         lambda _repo, _pull: "open", inspect=lambda _: {"state": "adopt_refreshed"})
     assert result["open"] == 1
-    assert ledger.get(claim.repo, 1)["since"] == waiting["since"]
+    row = ledger.get(claim.repo, 1)
+    assert row["since"] == waiting["since"]
+    assert row["reason"] == "adoption reconcile retry: invalid refreshed head"
     assert ledger.settle_merges(
         lambda _repo, _pull: "open", inspect=lambda _: {"state": "adopt_conflicted"})["adopt_conflicted"] == 1
     assert code(ledger.get(claim.repo, 1)["reason"]) == "adopt_conflicted"
