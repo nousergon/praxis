@@ -3,6 +3,7 @@ from typing import Any
 
 import pytest
 from test_runner_ledger import ledger as ledger
+from test_runner_ledger import set_history
 
 from praxis.ledger import Issue, Ledger
 from praxis.sweep_day import SweepCalendar
@@ -69,8 +70,9 @@ def test_daily_metrics_use_same_half_open_dst_window(ledger: Ledger, day: date) 
             checks=["python -m pytest"], acceptance=["Returns the expected result"],
             visibility="public", complexity="low",
         ))
-        ledger.execute("""UPDATE praxis.issue_ledger SET stage='landed', history=jsonb_build_array(
-            jsonb_build_object('stage','claimed','at',%s::text)) WHERE issue=%s""", (at.isoformat(), number))
+        ledger.execute("UPDATE praxis.issue_ledger SET stage='landed' WHERE issue=%s", (number,))
+        set_history(ledger, "example/project", number,
+                    [{"stage": "claimed", "at": at.isoformat()}])
     report = ledger.publish_daily(day, old_engine_lines=1, package_lines=1, agent_lanes=())
     assert report["landed"] == 2
     assert report["claimed"] == 2

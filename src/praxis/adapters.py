@@ -15,10 +15,8 @@ import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, TypeGuard, assert_never
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, assert_never
 
-from praxis.chat import MAX_BODY_BYTES, ChatClient
-from praxis.credit import CreditClient, CreditClosed
 from praxis.github import API, http_transport, open_pull_request, pull_state
 from praxis.github import Transport as GitHubTransport
 from praxis.ledger import SHA, code
@@ -38,6 +36,10 @@ from praxis.process import (
 from praxis.publication import decide, sent
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, VERDICTS, OutputForm, cli_text, one_object, verdict_object
+
+if TYPE_CHECKING:
+    from praxis.chat import ChatClient
+    from praxis.credit import CreditClient
 
 AdapterStep = Literal["budget", "draft", "review", "check", "land", "state", "probe", "release", "close",
                       "file"]
@@ -482,8 +484,10 @@ class GitAdapters:
         source, family = "praxis-" + name, str(spec["family"])
         emit = Spool(Path(self.config["trace_spool"])).emit
         if spec["transport"] == "credit":
+            from praxis.credit import CreditClient
             return CreditClient(router, self.config["credit"], plan=spec["target"], source=source,
                                 family=family, timeout=self.timeout, emit=emit)
+        from praxis.chat import ChatClient
         level = spec.get("thinking")
         route = json.loads(router(["resolve-target", spec["target"], "--wire", "openai",
                                    *(["--thinking", level] if level else [])]))
@@ -737,6 +741,7 @@ class GitAdapters:
             why, note = "", cli_note(cli_result(output))
             answer = final_answer(output, spec["output"])
         else:
+            from praxis.credit import CreditClosed
             from praxis.credit_tools import draft
             note = ""
             said: list[str] = []
@@ -979,6 +984,7 @@ class GitAdapters:
                 text = "".join(b["text"] for b in result["content"] if b["type"] == "text")
                 return verdict_object(text), result["usage"], result["model"]
             case "credit":
+                from praxis.chat import ChatClient
                 api = self.client(name)
                 if isinstance(api, ChatClient):
                     raise TypeError("credit transport requires a credit client")
@@ -1129,6 +1135,7 @@ class GitAdapters:
                     continue
                 case "credit":
                     try:
+                        from praxis.chat import ChatClient
                         client = self.client(name)
                         if isinstance(client, ChatClient):
                             result.setdefault("unavailable", {})[name] = "TypeError"
@@ -1138,6 +1145,8 @@ class GitAdapters:
                         result.setdefault("unavailable", {})[name] = type(exc).__name__
                 case "spend":
                     try:
+                        from praxis.chat import MAX_BODY_BYTES
+                        from praxis.credit import CreditClient
                         client = self.client(name)
                         if isinstance(client, CreditClient):
                             result.setdefault("unavailable", {})[name] = "TypeError"

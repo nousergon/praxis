@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 from test_runner import HEAD, MODELS, Adapters
-from test_runner_ledger import issue
+from test_runner_ledger import expire_leases, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.ledger import Claim, Ledger
@@ -71,7 +71,7 @@ def test_a_hold_on_a_lost_claim_holds_nothing(ledger: Ledger) -> None:
 def test_an_expired_lease_releases_its_hold(ledger: Ledger) -> None:
     claim, _ = two_claims(ledger)
     spend(ledger, hold=(claim.token, None))
-    ledger.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
+    expire_leases(ledger)
     assert spend(ledger)["left_usd"] == 1.0
 
 

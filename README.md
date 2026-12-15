@@ -4,11 +4,13 @@ A deterministic control plane for running coding agents from more than one model
 family against a repository's issue backlog: one queue, cross-family review, plain
 pull-request landing, and one usage stop per model.
 
-**Status: early.** The sequential runner claims ready issues from Postgres, drafts an isolated
-branch, obtains independent exact-head review, and lands through each repository's configured route and checks.
+**Status: early.** The sequential runner claims ready issues from SQLite by default (Postgres is the
+optional `postgres` extra), drafts an isolated branch, obtains independent exact-head review, and
+lands through each repository's configured route and checks.
 See [the operator contract](docs/ledger.md). Deployment configuration is supplied separately.
 The optional [custodial credit lane](docs/credit-lane.md) adds bounded API drafting
-with opposite-family review and durable usage receipts.
+with opposite-family review and durable usage receipts; the router adapter is imported only when a
+router transport is configured.
 
 ## What it is for
 
@@ -56,7 +58,7 @@ decides, from recorded facts only.
 ## Development
 
 ```bash
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev]"        # SQLite suite; add ,postgres with PRAXIS_TEST_DSN for both
 ruff check .
 pytest -q
 python scripts/check_publication.py

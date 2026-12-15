@@ -1,54 +1,78 @@
-"""Durable, content-free call receipts using the existing run and trace tables."""
+"""Durable, content-free call receipts and structured JSON log lines, using stdlib only."""
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import sys
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from nousergon_lib.agent_heartbeat import log
-from psycopg2.extras import Json
-
 from praxis.process import locked
 
 if TYPE_CHECKING:
     from praxis.ledger import Ledger
 
-# Existing table contracts; no new metric store or alternate producer schema.
-SCHEMA = """
-CREATE SCHEMA IF NOT EXISTS nousergon;
-CREATE TABLE IF NOT EXISTS nousergon.llm_trace_v1 (
- call_id text PRIMARY KEY, trace_id text NOT NULL, span_id text NOT NULL, started_at timestamptz NOT NULL,
- duration_ms double precision, callsite text, lane text, family text, provider text,
- request_model text, response_model text, status text, error_type text, tokens_in bigint, tokens_out bigint,
- tokens_cached bigint, cost_usd_estimate double precision, input_sha256 text, output_sha256 text,
- run_id text, record jsonb NOT NULL, inserted_at timestamptz NOT NULL DEFAULT now());
-CREATE TABLE IF NOT EXISTS praxis.runs (
- run_id text PRIMARY KEY, key text NOT NULL, kind text NOT NULL, name text NOT NULL,
- lane text NOT NULL DEFAULT '', repo text NOT NULL DEFAULT '', issue integer,
- doing text NOT NULL DEFAULT '', started_at timestamptz, last_seen timestamptz NOT NULL,
- state_changed_at timestamptz, ended_at timestamptz, outcome text, reason text NOT NULL DEFAULT '',
- turns integer, cost_usd double precision, call_count integer, source text NOT NULL,
- updated_at timestamptz NOT NULL);
-ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS reviewer text NOT NULL DEFAULT '';
-ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS family text NOT NULL DEFAULT '';
-ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS tokens_out bigint;
-ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_turn_tokens_out bigint;
-ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_request_tokens bigint;
-ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS policy_rule text;
-ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS policy_sha text;
-CREATE TABLE IF NOT EXISTS praxis.model_policy (
- policy_sha text NOT NULL, model text NOT NULL, complexity text NOT NULL, visibility text NOT NULL,
- may_draft boolean NOT NULL, review text NOT NULL CHECK (review IN ('required','tests_alone')),
- reviewers text[] NOT NULL, ruling text, ruled_at timestamptz, validator_flag text,
- written_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(policy_sha,model,complexity,visibility));
-"""
+LOGGER = logging.getLogger("praxis.heartbeat")
+_attached_handler: logging.Handler | None = None
+
+
+def configure_logging(config: Mapping[str, object] | str | None = None) -> None:
+    """Attach the one configured handler to the heartbeat logger.
+
+    A dict may name a file handler with `log_file` (or `file`); the older operator
+    `heartbeat.destination` file URL is accepted too, writing a JSON-lines file. With no
+    target, structured lines go to stderr. The operator can attach any other stdlib handler
+    to `praxis.heartbeat` in its own process.
+    """
+    global _attached_handler
+    if _attached_handler is not None:
+        LOGGER.removeHandler(_attached_handler)
+        _attached_handler.close()
+        _attached_handler = None
+    target: str | None = None
+    if isinstance(config, Mapping):
+        raw = config.get("log_file") or config.get("file")
+        if isinstance(raw, str) and raw:
+            target = raw
+        else:
+            destination = config.get("destination")
+            if isinstance(destination, str) and destination:
+                target = destination
+    elif isinstance(config, str) and config:
+        target = config
+    if target and target.startswith("file://"):
+        raw_path = target[len("file://"):]
+        target = raw_path + ("praxis-heartbeat.jsonl" if raw_path.endswith("/") else "")
+    handler: logging.Handler
+    if target and not target.startswith(("s3://", "http://", "https://")):
+        path = Path(target)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(path)
+    else:
+        handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    LOGGER.addHandler(handler)
+    LOGGER.setLevel(logging.INFO)
+    LOGGER.propagate = False
+    _attached_handler = handler
+
+
+def log_event(event: str, **fields: object) -> None:
+    """One structured JSON log line for a key step; content-free by construction."""
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "event": event,
+        "at": datetime.now(UTC).isoformat(timespec="seconds"),
+        **fields,
+    }
+    LOGGER.info(json.dumps(payload, sort_keys=True, separators=(",", ":")))
 
 
 @contextmanager
@@ -87,7 +111,8 @@ class Spool:
                 stream.flush()
                 os.fsync(stream.fileno())
             pending.replace(path)
-        log(event["run_id"], event["step"], event["status"], event["source"])
+        log_event("call", run_id=event["run_id"], step=event["step"],
+                  status=event["status"], source=event["source"])
 
 
 def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
@@ -114,19 +139,16 @@ def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
                                "basis": "custodial policy times reported usage"}}}
     if error:
         row["error"] = {"type": error}
-    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
-        (call_id,trace_id,span_id,started_at,duration_ms,callsite,lane,family,provider,request_model,
-         response_model,status,error_type,tokens_in,tokens_out,tokens_cached,cost_usd_estimate,run_id,record)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-        ON CONFLICT(call_id) DO UPDATE SET duration_ms=EXCLUDED.duration_ms,
-         response_model=EXCLUDED.response_model,status=EXCLUDED.status,error_type=EXCLUDED.error_type,
-         tokens_in=EXCLUDED.tokens_in,tokens_out=EXCLUDED.tokens_out,tokens_cached=EXCLUDED.tokens_cached,
-         cost_usd_estimate=EXCLUDED.cost_usd_estimate,record=EXCLUDED.record
-        WHERE nousergon.llm_trace_v1.status='started'""",
-        (event["call_id"], event["run_id"], event["call_id"], event["started_at"], event.get("duration_ms"),
-         event["source"], event["source"], event["family"], event["family"], model, served, event["status"],
-         error, usage.get("input_tokens"), usage.get("output_tokens"), usage.get("cache_read_input_tokens"),
-         event.get("cost_usd"), event["run_id"], Json(row)))
+    ledger.store.record_trace({
+        "call_id": event["call_id"], "trace_id": event["run_id"], "span_id": event["call_id"],
+        "started_at": event["started_at"], "duration_ms": event.get("duration_ms"),
+        "callsite": event["source"], "lane": event["source"], "family": event["family"],
+        "provider": event["family"], "request_model": model, "response_model": served,
+        "status": event["status"], "error_type": error,
+        "tokens_in": usage.get("input_tokens"), "tokens_out": usage.get("output_tokens"),
+        "tokens_cached": usage.get("cache_read_input_tokens"),
+        "cost_usd_estimate": event.get("cost_usd"), "run_id": event["run_id"], "record": row,
+    })
 
 
 def drain(ledger: Ledger, root: Path, run_id: str | None = None) -> None:

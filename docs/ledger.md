@@ -164,8 +164,10 @@ Current-day observations are provisional; do not treat them as permission to add
 
 ## Commands
 
-Install `praxis-sweep` from a reviewed, immutable commit. Set the environment variable named by
-`dsn_env` to the database connection string; do not put a credential in command arguments.
+Install `praxis-sweep` from a reviewed, immutable commit. With no extras it uses SQLite
+(`sqlite:///praxis.db` by default). For the operator's Postgres store, install the `postgres` extra
+and set the environment variable named by `dsn_env` (or `dsn`) to its `postgres://`/`postgresql://`
+connection string; do not put a credential in command arguments.
 
 `praxis-run --config PRIVATE.json --install-schema --admit ISSUES.json` validates and inserts
 explicitly supplied issues. Run schema installation only after checking the target database.
@@ -174,8 +176,10 @@ adapter, claiming work or changing the schema.
 `praxis-run --config PRIVATE.json` processes at most one issue and writes daily metrics.
 
 Configuration supplies command_timeout_seconds, lease_seconds, old_engine_files,
-sweep_day (timezone_name as an IANA timezone and start_hour as a local hour), the model
-table with its draft and review orders ([the model table](credit-lane.md#the-model-table)), and either:
+sweep_day (timezone_name as an IANA timezone and start_hour as a local hour), optionally `dsn_env`
+(or `dsn`) and `heartbeat` (for example `{"log_file": "path/to/heartbeat.jsonl"}`, a stdlib
+logging handler for the structured JSON lines; without it they go to stderr), the model table
+with its draft and review orders ([the model table](credit-lane.md#the-model-table)), and either:
 - commands: budget, draft, review, check and land (optionally state, probe), each an argv list; or
 - native: repositories (target identity to existing checkout path), worktrees directory,
   routes, policy_command, budget_command, timeout_seconds, and github (token_env naming the
@@ -232,6 +236,7 @@ Install-schema alone returns without claiming work or running an adapter.
 
 ## Validation
 
-Set PRAXIS_TEST_DSN to a disposable database: tests drop its praxis schema.
-CI provides Postgres and runs every SQL test; absence of the database is a failure, not a skip.
+The ledger tests run on SQLite always. Set PRAXIS_TEST_DSN to a disposable Postgres database to
+run them on both backends; tests drop its praxis schema when it is set, and a configured database
+that cannot connect is a failure, not a skip. CI runs a no-extras SQLite job and a Postgres job.
 Real Git fixtures verify stage writes, concurrent movement, policy refusals and worktree isolation.

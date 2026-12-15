@@ -38,8 +38,23 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: python -m pip install -e ".[dev]"
+      - run: python -m pip install -e ".[dev,postgres]"
       - run: ruff check .
       - run: basedpyright
       - run: pytest -q
       - run: python scripts/check_publication.py
+
+  sqlite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install .
+      - run: python -m pip install pytest jsonschema
+      - run: python -c "import sys, praxis.adapters, praxis.ledger, praxis.telemetry, praxis.run; assert 'psycopg2' not in sys.modules and 'nousergon_lib' not in sys.modules"
+      - run: pytest -q
