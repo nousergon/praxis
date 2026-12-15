@@ -622,8 +622,12 @@ class GitAdapters:
                     step: str, timeout: float | None = None) -> tuple[str, dict[str, Any]]:
         """One configured agent command: its prompt on stdin or as the last argument."""
         spec = self.models[name]
-        schema = ["--output-schema", REVIEW_SCHEMA] if step == "review" and spec["output"] == "events" else []
-        argv = spec[step + "_argv"] + schema + ([prompt] if spec["prompt"] == "arg" else [])
+        argv = list(spec[step + "_argv"])
+        if step == "review" and spec["output"] == "events":
+            # Before a final `-` (the prompt on stdin), as codex exec's own usage places its options.
+            at = len(argv) - (argv[-1:] == ["-"])
+            argv[at:at] = ["--output-schema", REVIEW_SCHEMA]
+        argv += [prompt] if spec["prompt"] == "arg" else []
         emit = Spool(Path(self.config["trace_spool"])).emit
         with receipt(emit, run_id=payload.get("run_id", payload["claim"]), source="praxis-" + name,
                      family=spec["family"], step=step, granularity="cli-session", model=None) as event:

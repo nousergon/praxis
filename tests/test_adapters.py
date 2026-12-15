@@ -2067,6 +2067,9 @@ def test_a_codex_reviewer_is_given_the_shipped_verdict_schema(
     for step in ("review", "draft"):
         adapter.native_call("codex", repo, "prompt", {"claim": "c", "run_id": "r"}, step)
     assert seen[0][-2:] == ["--output-schema", REVIEW_SCHEMA] and "--output-schema" not in seen[1]
+    adapter.models["codex"]["review_argv"] = ["codex", "exec", "--json", "-"]
+    adapter.native_call("codex", repo, "prompt", {"claim": "c", "run_id": "r"}, "review")
+    assert seen[2] == ["codex", "exec", "--json", "--output-schema", REVIEW_SCHEMA, "-"]
     assert json.loads(Path(REVIEW_SCHEMA).read_text())["title"] == "ReviewVerdict"
 
 
