@@ -153,6 +153,15 @@ def validate_order(names: object, kind: str, models: dict[str, dict[str, Any]]) 
     return ordered
 
 
+def eligible_drafters(config: dict[str, Any], now: datetime, models: dict[str, dict[str, Any]]) -> list[str]:
+    """Every model the configuration lets draft beyond tonight: the standing `draft` list, which a
+    dated override never removes for good, then any model the override in force adds. This, never
+    `draft_order`, decides whether a lane is an item's sole drafter (`Runner.alternates`): a
+    standing alternate a `draft_until` omits drafts again when it expires, so the item waits."""
+    return list(dict.fromkeys(validate_order(config.get("draft"), "drafting", models)
+                              + draft_order(config, now, models)))
+
+
 def draft_order(config: dict[str, Any], now: datetime, models: dict[str, dict[str, Any]]) -> list[str]:
     """The drafting order: a dated override until its `until`, then the standing `draft` list."""
     # `draft_until` is {"order": [...], "until": an aware ISO time}, so a one-night order reverts
@@ -204,8 +213,9 @@ class Runner:
                  configured: list[str] | None = None) -> None:
         self.models, self.item = models, item  # `item`: claim only this repo#issue (a canary)
         self.drafters = validate_order(drafters or list(models)[:1], "drafting", models)
-        #: Every model the configuration lets draft, before `--lane` narrows this worker to one: the
-        #: static set that decides whether a lane is an item's sole drafter (`alternates`).
+        #: Every model the configuration lets draft (`eligible_drafters`: the standing list, whatever
+        #: a dated override omits tonight), before `--lane` narrows this worker to one: the static
+        #: set that decides whether a lane is an item's sole drafter (`alternates`).
         self.configured = validate_order(configured, "drafting", models) if configured else self.drafters
         #: The lanes that take agent jobs (items stopped `TO_AGENT`) before ready items.
         self.agents: set[str] = set(validate_order(agents, "agent", models)) if agents else set()
@@ -770,8 +780,8 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     if agents and "native" in config and not all(config["native"].get(k) for k in ("close_command",
                                                                                    "file_command")):
         raise ValueError("agent lanes need the native close_command and file_command")
-    configured = draft_order(config, datetime.now(UTC), models)
-    drafters, reviewers = roles(config, models, args, configured)
+    now = datetime.now(UTC)
+    drafters, reviewers = roles(config, models, args, draft_order(config, now, models))
     spool = config.get("native", {}).get("trace_spool")
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
                   CommandAdapters(commands, timeout), lease_seconds=lease, models=models,
@@ -779,7 +789,8 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
                   item=args.item, review_waiver=waiver(config, models, args),
                   heartbeat=config.get("heartbeat", {}).get("destination"),
                   publish=publisher(config.get("native", {})), agents=agents,
-                  work_policy=config.get("work_policy"), configured=configured)
+                  work_policy=config.get("work_policy"),
+                  configured=eligible_drafters(config, now, models))
 
 
 def publisher(native: dict[str, Any]) -> Callable[[dict[str, Any]], tuple[str, str]] | None:
