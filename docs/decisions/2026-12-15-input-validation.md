@@ -57,6 +57,14 @@ module, `records.py`. Every record is declared once; validation and the publishe
 come from that declaration; `extra="forbid"` refuses unknown fields; a rule a schema cannot express
 (distinct items, an aware time, a cross-field rule) is a named validator beside the record.
 
+Validation is **strict** (`strict=True`, `revalidate_instances="always"`): a value of the wrong type
+is refused, never coerced, and the ledger writes the validated record's JSON dump
+(`Issue.specification`). Lax mode validated a converted copy (a set as a list, bytes as text) while
+the original was written, which then failed JSON serialization; the value validated is now the value
+written. Each format the records share (complexities, visibilities, mark syntax, the head SHA, an
+aware time) has one declaration, in `models.py` or `records.py`, that the ledger and the schema
+export import.
+
 Why the others lost:
 
 - **msgspec** ties Pydantic on typing, speed and error text, but would be a new dependency while

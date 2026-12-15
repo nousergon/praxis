@@ -29,7 +29,7 @@ from praxis.ledger import (
     LostLease,
     TerminalStage,
 )
-from praxis.models import COMPLEXITIES, Meter, argv, uncapped_until
+from praxis.models import COMPLEXITIES, VISIBILITIES, Meter, argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
 
 SettledKind = Literal["found_done", "proposal"]
@@ -595,7 +595,7 @@ class Runner:
                                if self.models[r]["family"] != model["family"]
                                and visibility in self.models[r]["visibility"]]}
                 for name, model in sorted(self.models.items())
-                for complexity in COMPLEXITIES for visibility in ("public", "private")]
+                for complexity in COMPLEXITIES for visibility in VISIBILITIES]
         metadata = {(cell["model"], cell["complexity"], cell["visibility"]): cell
                     for cell in self.work_policy.get("metadata", [])}
         for row in rows:

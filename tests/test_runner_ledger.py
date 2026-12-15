@@ -847,6 +847,38 @@ def test_a_lane_that_declines_a_mark_never_claims_a_marked_or_unmarked_item(ledg
         ledger.claim(60, declined=("Red Line",))
 
 
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("files", {"src/example.py"}, r"^files: Input should be a valid list"),
+    ("checks", (b"true",), r"^checks: Input should be a valid list"),
+    ("checks", [b"true"], r"^checks\[0\]: Input should be a valid string"),
+    ("marks", {"red_line"}, r"^marks: Input should be an instance of Sequence"),
+])
+def test_a_value_validation_would_coerce_is_refused_at_the_ledger_boundary(
+    ledger: Ledger, field: str, value: object, reason: str,
+) -> None:
+    """The value validated is the value written: a set for `files` or bytes for `checks` once
+    passed a coercing validation and then failed JSON serialization of the original. Admission
+    refuses it before any write, by name, as the hand check did."""
+    bad = issue()
+    object.__setattr__(bad, field, value)
+    with pytest.raises(ValueError, match=reason):
+        ledger.admit(bad)
+    with pytest.raises(ValueError, match=reason):
+        ledger.adopt_frozen(bad, note="adopt")
+    with pytest.raises(KeyError):
+        ledger.get("example/project", 1)
+
+
+def test_the_ledger_stores_the_validated_record(ledger: Ledger) -> None:
+    item = issue(defaults=("repo derived from Files",), marks=("red_line",))
+    assert ledger.admit(item) == "admitted"
+    assert ledger.get("example/project", 1)["specification"] == item.specification() == {
+        "repo": "example/project", "issue": 1, "files": ["src/example.py"],
+        "checks": ["python -m pytest"], "acceptance": ["Returns the expected result"],
+        "visibility": "public", "complexity": "low", "priority": 99, "target_repo": "",
+        "defaults": ["repo derived from Files"], "marks": ["red_line"]}
+
+
 def test_marks_must_be_distinct_lowercase_names(ledger: Ledger) -> None:
     with pytest.raises(ValueError, match="marks must be distinct lowercase names"):
         ledger.admit(issue(marks=("red_line", "red_line")))

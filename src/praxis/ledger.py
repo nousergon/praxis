@@ -14,7 +14,7 @@ import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
 from praxis.models import COMPLEXITIES, VISIBILITIES, marks, words
-from praxis.records import Issue
+from praxis.records import SHA, Issue
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
@@ -241,7 +241,6 @@ def previous_stages(stage: AdvanceStage) -> list[ActiveStage]:
             return ["reviewed"]
         case _:
             assert_never(stage)
-SHA = re.compile(r"[0-9a-f]{40}")
 #: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
 #: failure, and returned to ready by `admit` when intake admits the issue again.
 WITHDRAWN = "withdrawn"
@@ -414,7 +413,7 @@ class Ledger:
         withdrawn from now that intake admits it again: ready, or needs_fix with its own failure
         reason, so `requeue` applies the retry rules to it as before. Returns "admitted", "adopted",
         "refreshed", "readmitted", or "" when nothing was written."""
-        issue.validate()
+        specification = Json(issue.specification())
         rows = self._execute("""
             INSERT INTO praxis.issue_ledger
               (repo,issue,stage,lane,owner,reason,since,updated_at,engine,specification,priority,history)
@@ -441,7 +440,7 @@ class Ledger:
                      AND praxis.issue_ledger.specification IS DISTINCT FROM EXCLUDED.specification)
                 OR praxis.issue_ledger.stage=%s AND praxis.issue_ledger.engine=%s)
             RETURNING (xmax=0) AS inserted, history->-1->>'reason' AS reason
-            """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, Json(issue.specification()),
+            """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, specification,
                   issue.priority, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, adopt_ready, ENGINE,
                   WITHDRAWN, ENGINE))
         if not rows:
@@ -501,7 +500,7 @@ class Ledger:
         engine of this package owns, that no live lease holds and that is not ``done``. The
         history records ``note`` and the stage the row left. Returns that stage, or None.
         """
-        issue.validate()
+        specification = Json(issue.specification())
         if not note.strip():
             raise ValueError("adoption requires a note")
         rows = self._execute("""
@@ -517,7 +516,7 @@ class Ledger:
               AND l.engine='' AND l.stage NOT IN ('ready','done') AND l.holder<>%s
               AND (l.lease_until IS NULL OR l.lease_until<=now())
             RETURNING old.stage
-            """, (ENGINE, ENGINE, ENGINE, Json(issue.specification()), issue.priority, note, note,
+            """, (ENGINE, ENGINE, ENGINE, specification, issue.priority, note, note,
                   issue.repo, issue.issue, ENGINE))
         return str(rows[0]["stage"]) if rows else None
 

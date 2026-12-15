@@ -1,4 +1,5 @@
 """Typed records: the published schemas are generated from them, and each refusal names its field."""
+import json
 import re
 from dataclasses import replace
 from importlib.resources import files
@@ -6,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from praxis.records import ISSUE, SCHEMAS, WORK_POLICY, Issue, schema, validated
+from praxis.records import SCHEMAS, WORK_POLICY, Issue, schema, validated
 
 HEAD = "a" * 40
 
@@ -63,4 +64,28 @@ def test_refusal_never_echoes_the_input_value() -> None:
 def test_construction_never_refuses_so_one_bad_item_never_stops_a_batch() -> None:
     bad = item(checks=[])
     with pytest.raises(ValueError, match="checks"):
-        validated(ISSUE, bad.specification())
+        bad.specification()
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"files": {"src/example.py"}}, "files: Input should be a valid list"),
+    ({"checks": (b"true",)}, "checks: Input should be a valid list"),
+    ({"checks": [b"true"]}, "checks[0]: Input should be a valid string"),
+    ({"defaults": {"x"}}, "defaults: Input should be an instance of Sequence"),
+    ({"priority": "1"}, "priority: Input should be a valid integer"),
+    ({"adopt": {"pull": "1", "branch": "b", "head": HEAD, "author_family": "one"}},
+     "adopt.pull: Input should be a valid integer"),
+])
+def test_strict_validation_refuses_a_value_it_would_coerce(changes: dict[str, Any], reason: str) -> None:
+    """Coercion validated a converted copy while the original was written; strict mode refuses."""
+    with pytest.raises(ValueError, match="^" + re.escape(reason)):
+        item(**changes).validate()
+
+
+def test_the_record_validated_is_the_record_written() -> None:
+    original = item(defaults=["a"], marks=("red_line",))
+    assert original.validate() == original
+    assert json.loads(json.dumps(original.specification())) == {
+        "repo": "example/project", "issue": 1, "files": ["src/example.py"], "checks": ["pytest"],
+        "acceptance": ["Works"], "visibility": "public", "complexity": "low", "priority": 99,
+        "target_repo": "", "defaults": ["a"], "marks": ["red_line"]}

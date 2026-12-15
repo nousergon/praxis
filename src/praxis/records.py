@@ -7,28 +7,36 @@ cannot express is a named validator here, never a check at a call site.
 from __future__ import annotations
 
 import json
+import re
 import sys
-from dataclasses import asdict, dataclass
-from datetime import datetime
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, Literal, NotRequired, TypeVar
+from typing import Annotated, Any, NotRequired, TypeVar
 
-from pydantic import AfterValidator, ConfigDict, Field, StrictInt, TypeAdapter, ValidationError, with_config
+from pydantic import AfterValidator, ConfigDict, Field, TypeAdapter, ValidationError, with_config
 from typing_extensions import TypedDict
 
-Complexity = Literal["low", "mid", "high"]
-Visibility = Literal["public", "private"]
+from praxis.models import MARK, Complexity, Visibility, aware
+
 T = TypeVar("T")
 
-#: A mark the operator's intake puts on an item (e.g. `red_line`), which a lane's `decline` names.
-MARK_PATTERN = r"^[a-z][a-z0-9_-]{0,31}$"
-SHA_PATTERN = r"^[0-9a-f]{40}$"
-#: Fail closed: a field the record does not declare refuses the record.
-CLOSED = ConfigDict(extra="forbid")
+#: An exact commit: the one declaration of a head SHA's form.
+SHA = re.compile(r"[0-9a-f]{40}")
+#: Fail closed: a field the record does not declare refuses the record, and a value of the wrong
+#: type is refused, never coerced, so the value validated is the value the ledger writes. A
+#: dataclass instance is validated, not trusted.
+CLOSED = ConfigDict(extra="forbid", strict=True, revalidate_instances="always")
+
+
+def _whole(pattern: re.Pattern[str]) -> str:
+    """A `fullmatch` pattern as the anchored form a schema `pattern` needs."""
+    return f"^{pattern.pattern}$"
+
 
 Name = Annotated[str, Field(min_length=1)]
 Text = Annotated[str, Field(pattern=r"\S")]
-Mark = Annotated[str, Field(pattern=MARK_PATTERN)]
+Mark = Annotated[str, Field(pattern=_whole(MARK))]
 
 
 def _distinct(values: list[T]) -> list[T]:
@@ -38,11 +46,7 @@ def _distinct(values: list[T]) -> list[T]:
 
 
 def _aware(value: str | None) -> str | None:
-    try:
-        ok = value is None or datetime.fromisoformat(value).tzinfo is not None
-    except ValueError:
-        ok = False
-    if not ok:
+    if value is not None and not aware(value):
         raise ValueError("needs an aware ISO time")
     return value
 
@@ -108,13 +112,13 @@ WorkPolicy = Annotated[WorkPolicySpec, AfterValidator(_policy)]
 @with_config(CLOSED)
 class Adoption(TypedDict):
     """An existing pull request an item adopts instead of drafting."""
-    pull: Annotated[StrictInt, Field(ge=1)]
+    pull: Annotated[int, Field(ge=1)]
     branch: Text
-    head: Annotated[str, Field(pattern=SHA_PATTERN)]
+    head: Annotated[str, Field(pattern=_whole(SHA))]
     author_family: Text
 
 
-def _distinct_marks(values: tuple[str, ...]) -> tuple[str, ...]:
+def _distinct_marks(values: Sequence[str]) -> Sequence[str]:
     if len(values) != len(set(values)):
         raise ValueError("marks must be distinct lowercase names")
     return values
@@ -125,30 +129,32 @@ def _distinct_marks(values: tuple[str, ...]) -> tuple[str, ...]:
 class Issue:
     """A ledger item: one tracker issue's specification as intake admits it."""
     repo: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?$")]
-    issue: Annotated[StrictInt, Field(ge=1)]
+    issue: Annotated[int, Field(ge=1)]
     #: An empty `files` declares no edit surface: the route's gate is the bound.
     files: list[Annotated[Text, AfterValidator(_relative)]]
     checks: Annotated[list[Text], Field(min_length=1)]
     acceptance: Annotated[list[Text], Field(min_length=1)]
     visibility: Visibility
     complexity: Complexity
-    priority: StrictInt = 99
+    priority: int = 99
     target_repo: Annotated[str, Field(pattern=r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?$")] = ""
     #: The intake defaults the operator applied, recorded for measurement.
-    defaults: tuple[str, ...] = ()
+    defaults: Sequence[str] = ()
     #: The operator's classes for this item (e.g. `red_line`); a model row's `decline` never claims them.
-    marks: Annotated[tuple[Mark, ...], AfterValidator(_distinct_marks)] = ()
+    marks: Annotated[Sequence[Mark], AfterValidator(_distinct_marks)] = ()
     adopt: Adoption | None = None
 
     def specification(self) -> dict[str, Any]:
-        values = asdict(self)
+        """The validated record as the ledger writes it: the value checked is the value stored."""
+        values = ISSUE.dump_python(self.validate(), mode="json")
         if self.adopt is None:
             del values["adopt"]
         return values
 
-    def validate(self) -> None:
-        """Construction never refuses, so an intake batch refuses one malformed item, not all."""
-        validated(ISSUE, asdict(self))
+    def validate(self) -> Issue:
+        """This item as the record, or a ValueError naming each failed field. Construction never
+        refuses, so an intake batch refuses one malformed item, not all."""
+        return validated(ISSUE, self)
 
 
 def _issue(item: Issue) -> Issue:
