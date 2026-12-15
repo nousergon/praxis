@@ -119,13 +119,16 @@ FAILURE_CHARS = 1500
 #: checks before the operator's `file_command` files them for intake.
 AGENT_JOB = ("This issue stopped for an agent. Do not implement it and change no files. Its stop, as "
              "`to_agent: <action> (<code>): <evidence>`:\n")
+#: The largest diff a reviewer is sent whole; a larger draft is refused unreviewed (`review`). So
+#: every refused draft a finding cites fits it whole, and a brief of those drafts is bounded by it.
+REVIEW_DIFF_BYTES = 150_000
 #: The changes of each refused pushed draft a failure or stop names (`ledger.rejected`), which the
 #: runner reads from the remote with fixed Git commands and puts in the brief, so every lane sees
-#: what the evidence cites: a tool-loop lane has no Git (`credit_tools.TOOLS`). The latest
-#: REJECTED_DRAFTS drafts, each cut to REJECTED_CHARS.
-REJECTED = "The refused draft(s) that evidence names, as `git diff --stat --patch <base>...<head>`:\n"
-REJECTED_DRAFTS = 3
-REJECTED_CHARS = 12_000
+#: what the evidence cites: a tool-loop lane has no Git (`credit_tools.TOOLS`). Each patch is whole,
+#: never cut: newest first while together they fit REVIEW_DIFF_BYTES, and an older one past that is
+#: named with its size. The newest always fits, since review refuses a larger diff.
+REJECTED = ("The refused draft(s) that evidence names, newest first, each whole as "
+            "`git diff <base>...<head>`:\n")
 #: What stands for a named draft whose head the remote no longer serves.
 REJECTED_GONE = "its head is not readable from the remote"
 PROPOSAL = (
@@ -564,14 +567,18 @@ class GitAdapters:
         it could not run). A public-only model gets them only when they pass the publication check."""
         cited = list(dict.fromkeys(m.groups() for text in texts for m in REJECTED_DRAFT.finditer(text)))
         parts: list[str] = []
-        for head, branch in cited[-REJECTED_DRAFTS:]:
+        room = REVIEW_DIFF_BYTES
+        for head, branch in reversed(cited):
             with suppress(CommandFailed):  # A deleted branch may still be here from an earlier fetch.
                 self.git(repo, "fetch", "origin", "refs/heads/" + branch)
             diff = REJECTED_GONE
             with suppress(CommandFailed, ValueError):  # ValueError: a diff over the stdout bound.
-                diff = self.git(repo, "diff", "--stat", "--patch", f"{base}...{head}")
-            if len(diff) > REJECTED_CHARS:
-                diff = diff[:REJECTED_CHARS] + f"\n[cut at {REJECTED_CHARS} characters]"
+                diff = self.git(repo, "diff", "--no-ext-diff", f"{base}...{head}")
+            size = len(diff.encode())
+            if size > room:
+                diff = f"omitted: its {size} B patch does not fit beside newer ones ({REVIEW_DIFF_BYTES} B)"
+            else:
+                room -= size
             parts.append(f"=== {head} on {branch}\n{diff}\n")
         note = REJECTED + "".join(parts) if parts else ""
         if not note or "private" in self.models[name]["visibility"] or not (why := sent(note, self.config)):
@@ -960,7 +967,7 @@ class GitAdapters:
         if not isinstance(base, str) or not SHA.fullmatch(base):
             raise ValueError("missing review base")
         diff = "" if found or offer else self.git(tree, "diff", "--no-ext-diff", base, payload["head"])
-        if not (found or offer) and (not diff or len(diff.encode()) > 150000):
+        if not (found or offer) and (not diff or len(diff.encode()) > REVIEW_DIFF_BYTES):
             raise ValueError("diff empty or too large for complete review")
         name = payload.get("reviewer", "")
         spec = self.models.get(name)

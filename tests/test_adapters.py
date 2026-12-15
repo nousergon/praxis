@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from test_runner import MODELS
 
-from praxis.adapters import PROPOSAL_REVIEW, GitAdapters
+from praxis.adapters import PROPOSAL_REVIEW, REVIEW_DIFF_BYTES, GitAdapters
 from praxis.credit import CreditClient
 from praxis.ledger import SHA
 from praxis.process import CommandFailed, GateCouldNotRun, Refusal
@@ -1678,12 +1678,16 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
     """2026-12-15: review_findings named the refused draft and told the next drafter to run Git; a
     tool-loop lane has only file tools and the landing gate, so it could not read what the findings
     cite. The runner reads that draft's changes from the remote into the brief, so the model's own
-    turn holds them, and a draft the remote no longer serves is named as unreadable."""
+    turn holds them, and a draft the remote no longer serves is named as unreadable. The patch is
+    whole: a finding on the last hunk of a patch past the first cut (12,000 characters) was lost."""
     adapter, repo, remote = repository
-    head = _refused_draft(repo, "praxis/old-claim", "refused line\n")
+    text = "".join(f"refused line {n}\n" for n in range(2000)) + "cited last line\n"
+    head = _refused_draft(repo, "praxis/old-claim", text)
+    patch = git(repo, "diff", "--no-ext-diff", f"origin/stage...{head}")
+    assert 12_000 < len(patch.encode()) <= REVIEW_DIFF_BYTES and patch.endswith("+cited last line")
     gone = "0" * 40
     reason = (f"review did not pass at the exact head {head} on praxis/old-claim: "
-              "example.txt:1 writes the wrong value")
+              "example.txt:2001 writes the wrong value")
     monkeypatch.setattr(adapter, "gate", _no_gate)
     p = payload()
     p.update(lane="claude-api", run_id="test-run",
@@ -1702,10 +1706,27 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
     brief = sent[0]
     cited = brief.index(f"=== {head} on praxis/old-claim\n")
     assert brief.index("The refused draft(s) that evidence names") < cited
-    assert "example.txt | 2 +-" in brief[cited:] and "-before\n+refused line\n" in brief[cited:]
+    assert f"=== {head} on praxis/old-claim\n{patch}\n" in brief  # Whole, through its last hunk.
     assert (f"=== {gone} on praxis/gone-claim\nits head is not readable from the remote" in brief) is not job
     assert "git fetch" not in brief  # No instruction the lane cannot carry out.
     assert git(remote, "rev-parse", "praxis/old-claim") == head
+
+
+def test_an_older_refused_draft_that_does_not_fit_beside_newer_ones_is_named_not_cut(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every named patch is whole or named with its size: never cut mid-hunk. Newest first."""
+    adapter, repo, _ = repository
+    older = _refused_draft(repo, "praxis/older", "older\n" * 50)
+    newer = _refused_draft(repo, "praxis/newer", "newer\n")
+    size = len(git(repo, "diff", "--no-ext-diff", f"origin/stage...{newer}").encode())
+    monkeypatch.setattr("praxis.adapters.REVIEW_DIFF_BYTES", size + 10)
+    base = git(repo, "rev-parse", "origin/stage")
+    texts = [f"x {older} on praxis/older", f"y {newer} on praxis/newer"]
+    brief = adapter.rejected_changes("claude-api", repo, base, texts)
+    first = brief.index(f"=== {newer} on praxis/newer\n")
+    assert first < brief.index(f"=== {older} on praxis/older\nomitted: its ")
+    assert "+newer" in brief and "+older" not in brief
 
 
 def test_a_failed_draft_back_in_the_shared_queue_is_drafted_with_its_failure_note(
