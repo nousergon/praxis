@@ -116,7 +116,7 @@ POOL: list[object] = [
     "../example.py", "/example.py", "a/../b", "a/..", "..", ".", "..example", "a..b/c", "a//b",
     "red_line", "Red Line", "r" * 33, "owner/name", "owner", "a/b/c", "a" * 40, "A" * 40, "a" * 39,
     "low", "huge", "public", "secret", "2026-01-02", "2026-01-02T00:00:00+00:00",
-    "\n", "x\n", "red_line\n", "a" * 40 + "\n", "owner/name\n", "a/..\n", "src/example.py\n",
+    "\n", "x\n", "red_line\n", "a" * 40 + "\n", "owner/name\n", "a/..\n", "a/../\n", "src/example.py\n",
     0, -1, 1, 2, 2**53, 0.0, 1.0, 2.0, -1.0, 1.5, True, None, [], {}, ["x"],
 ]
 Path_ = tuple[str | int, ...]
@@ -238,10 +238,30 @@ def test_a_fractional_or_boolean_issue_is_refused_by_both(value: object) -> None
     assert _schema_refuses("ledger_item.schema.json", record)
 
 
-@pytest.mark.parametrize(("path", "value"), [(("marks", 0), "red_line\n"), (("repo",), "owner/name\n"),
-                                             (("files", 0), "a/..\n")])
-def test_a_final_line_feed_is_refused_by_both_dialects(path: Path_, value: str) -> None:
+@pytest.mark.parametrize(("path", "value", "refused"), [
+    (("files", 0), "src/example.py\n", False),
+    (("files", 0), "a/..\n", False),
+    (("files", 0), "a/..", True),
+    (("files", 0), "../example.py", True),
+    (("marks", 0), "red_line\n", True),
+    (("repo",), "owner/name\n", True),
+    (("adopt", "head"), "a" * 40 + "\n", True),
+])
+def test_a_final_line_feed_ends_a_value_alike_in_both_contracts(
+    path: Path_, value: str, refused: bool,
+) -> None:
+    """A filename may end in a line feed, as main allowed; a mark, key or SHA may not; a `..`
+    segment is refused wherever it ends. The runtime and the shipped schema agree on each."""
     name = "ledger_item.schema.json"
     assert (path, value) in _mutations(VALID[name])
     record = _set(VALID[name], path, value)
-    assert _runtime_errors(name, record) and _schema_refuses(name, record)
+    assert bool(_runtime_errors(name, record)) is refused
+    assert _schema_refuses(name, record) is refused
+
+
+@pytest.mark.parametrize("name", sorted(VALID))
+def test_no_published_pattern_ends_a_value_with_dollar(name: str) -> None:
+    """The alarm for the dialect gap: Python's `$` also matches before a final line feed and
+    ECMA-262's does not, so a published pattern ends a value at `records.END` instead."""
+    text = files("praxis").joinpath(name).read_text()
+    assert all("$" not in pattern for pattern in re.findall(r'"pattern": "((?:[^"\\]|\\.)*)"', text))

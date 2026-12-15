@@ -118,12 +118,21 @@ def uncapped_until(spec: dict[str, Any]) -> datetime | None:
     return None if value is None else datetime.fromisoformat(value)
 
 
-def table(config: object, scopes: Mapping[str, LaneScope] | None = None) -> dict[str, dict[str, Any]]:
+class ModelTable(dict[str, dict[str, Any]]):
+    """A model table `table` has validated. It travels with the config (a work policy's `load`, the
+    runner, the native adapter) and is never validated again."""
+
+
+def table(config: object, scopes: Mapping[str, LaneScope] | None = None) -> ModelTable:
     """The validated model table; an empty or malformed table means no model may run. `scopes` are
-    lane scopes already validated (a work policy's), which replace those rows' own."""
+    lane scopes already validated (a work policy's), which replace those rows' own. A table this
+    function returned is returned as it is."""
+    if isinstance(config, ModelTable):
+        return config
     if not _is_dict(config) or not config:
         raise ValueError("no model table configured")
-    return {str(name): check(str(name), spec, (scopes or {}).get(str(name))) for name, spec in config.items()}
+    return ModelTable({str(name): check(str(name), spec, (scopes or {}).get(str(name)))
+                       for name, spec in config.items()})
 
 
 def probe(runner: Runner, name: str, send: bool) -> dict[str, Any]:

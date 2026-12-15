@@ -27,7 +27,7 @@ from pydantic import (
     with_config,
 )
 from pydantic.json_schema import JsonSchemaValue
-from pydantic_core import CoreSchema, PydanticCustomError, SchemaValidator, core_schema
+from pydantic_core import CoreSchema, PydanticCustomError, core_schema
 from typing_extensions import TypedDict
 
 T = TypeVar("T")
@@ -46,7 +46,14 @@ SHA = re.compile(r"[0-9a-f]{40}")
 BLANKS = (r"\u0009\u000a\u000b\u000c\u000d\u001c\u001d\u001e\u001f\u0020\u0085\u00a0"
           r"\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000")
 #: A path that leaves the repository: absolute, or with a `..` segment.
-ESCAPING_PATH = r"^/|(^|/)\.\.(/|$)"
+#: The end of the value, read alike by Python's `re` and ECMA-262. `$` is not: in Python it also
+#: matches before a final line feed, so `red_line\n` would pass as a mark there and nowhere else.
+END = r"(?![\s\S])"
+#: A path that leaves the repository: absolute, or with a `..` segment. `a/..\n` ends in the
+#: segment `..\n`, which stays inside, as main read it.
+ESCAPING_PATH = rf"^/|(^|/)\.\.(/|{END})"
+REPO = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?")
+TARGET_REPO = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?")
 #: Fail closed: a field the record does not declare refuses the record, and a value of the wrong
 #: type is refused, never coerced, so the value validated is the value the ledger writes. A
 #: dataclass instance is validated, not trusted.
@@ -63,7 +70,7 @@ def aware(value: object) -> bool:
 
 def _whole(pattern: re.Pattern[str]) -> str:
     """A `fullmatch` pattern as the anchored form a schema `pattern` needs."""
-    return f"^{pattern.pattern}$"
+    return f"^(?:{pattern.pattern}){END}"
 
 
 def _distinct(values: Sequence[T]) -> Sequence[T]:
@@ -89,39 +96,28 @@ class _Unique:
         return {**handler(schema), "uniqueItems": True}
 
 
-#: The one place Python's `re` and ECMA-262 disagree on the patterns here: Python lets `$` match
-#: before a final line feed. A pattern that uses `$` therefore also refuses a final line feed, on
-#: both sides, so a validator in either dialect reads the published schema as the runtime does.
-FINAL_LF = r"\n$"
-
-
 @dataclass(frozen=True)
 class _Pattern:
-    """A regex constraint declared once: its schema keyword and the same pattern at runtime, on the
-    engine that runs every other constraint here. `whole` patterns must match the entire value
-    (`pattern: ^...$`); otherwise `reason` names a value the pattern must not match anywhere."""
+    """A regex constraint declared once: its schema keyword and the same pattern at runtime. `whole`
+    patterns must match the entire value (`pattern`); otherwise `reason` names a value the pattern
+    must not match anywhere (`not: {pattern}`). The runtime searches with Python's `re`, as
+    `jsonschema` does; the patterns use only syntax ECMA-262 reads the same way, and end a value at
+    `END`, never `$`."""
     pattern: str
     reason: str = ""
 
-    @property
-    def whole(self) -> bool:
-        return not self.reason
-
-    def _refusal(self, value: str, matches: SchemaValidator) -> PydanticCustomError | None:
-        if self.whole and not matches.isinstance_python(value):
+    def _refusal(self, value: str) -> PydanticCustomError | None:
+        found = re.search(self.pattern, value) is not None
+        if not self.reason and not found:
             return PydanticCustomError("string_pattern_mismatch", "String should match pattern '{pattern}'",
                                        {"pattern": self.pattern})
-        if not self.whole and matches.isinstance_python(value):
+        if self.reason and found:
             return PydanticCustomError("pattern_refused", "{reason}", {"reason": self.reason})
-        if "$" in self.pattern and value.endswith("\n"):
-            return PydanticCustomError("pattern_refused", "ends in a line feed")
         return None
 
     def __get_pydantic_core_schema__(self, source: object, handler: GetCoreSchemaHandler) -> CoreSchema:
-        matches = SchemaValidator(core_schema.str_schema(pattern=self.pattern))
-
         def check(value: str) -> str:
-            refusal = self._refusal(value, matches)
+            refusal = self._refusal(value)
             if refusal is not None:
                 raise refusal
             return value
@@ -129,16 +125,8 @@ class _Pattern:
 
     def __get_pydantic_json_schema__(
             self, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        body = handler(schema)
-        refused = [] if self.whole else [self.pattern]
-        refused += [FINAL_LF] if "$" in self.pattern else []
-        if self.whole:
-            body["pattern"] = self.pattern
-        if len(refused) == 1:
-            body["not"] = {"pattern": refused[0]}
-        elif refused:
-            body["allOf"] = [{"not": {"pattern": pattern}} for pattern in refused]
-        return body
+        constraint = {"not": {"pattern": self.pattern}} if self.reason else {"pattern": self.pattern}
+        return {**handler(schema), **constraint}
 
 
 def _integral(value: object) -> object:
@@ -233,7 +221,7 @@ class Adoption(TypedDict):
 @dataclass(frozen=True)
 class Issue:
     """A ledger item: one tracker issue's specification as intake admits it."""
-    repo: Annotated[str, _Pattern(r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?$")]
+    repo: Annotated[str, _Pattern(_whole(REPO))]
     issue: Positive
     #: An empty `files` declares no edit surface: the route's gate is the bound.
     files: list[RelativePath]
@@ -242,7 +230,7 @@ class Issue:
     visibility: Visibility
     complexity: Complexity
     priority: Whole = 99
-    target_repo: Annotated[str, _Pattern(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?$")] = ""
+    target_repo: Annotated[str, _Pattern(_whole(TARGET_REPO))] = ""
     #: The intake defaults the operator applied, recorded for measurement.
     defaults: Sequence[str] = ()
     #: The operator's classes for this item (e.g. `red_line`); a model row's `decline` never claims them.

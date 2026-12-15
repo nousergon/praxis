@@ -6,10 +6,7 @@
       "properties": {
         "decline": {
           "items": {
-            "not": {
-              "pattern": "\\n$"
-            },
-            "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+            "pattern": "^(?:[a-z][a-z0-9_-]{0,31})(?![\\s\\S])",
             "type": "string"
           },
           "title": "Decline",

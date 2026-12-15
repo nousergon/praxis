@@ -227,10 +227,13 @@ def test_the_model_table_accepts_a_tuple_of_decline_marks(config: dict[str, Any]
     assert tuple(table(config["models"])["first"]["decline"]) == ("restricted", "red_line")
 
 
-def test_a_policy_lane_scope_is_validated_once(
-    config: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("entry", ["load", "runner", "native adapter"])
+def test_each_lane_scope_check_runs_once_on_each_entry_point(
+    entry: str, config: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The policy validates each lane's scope; the model table reuses it rather than checking again."""
+    """The policy validates each lane's scope once; `load`'s model table travels to the runner and
+    the native adapter, which reuse it rather than validating it again."""
     checked: list[object] = []
     distinct = records._distinct  # pyright: ignore[reportPrivateUsage]
 
@@ -239,7 +242,28 @@ def test_a_policy_lane_scope_is_validated_once(
         return distinct(values)
     monkeypatch.setattr(records, "_distinct", spy)
     supplied = policy_config(config)
-    load(supplied)
+    supplied.update(command_timeout_seconds=1, lease_seconds=64, native={"timeout_seconds": 5},
+                    dsn_env="TEST_DSN", sweep_day={"timezone_name": "UTC", "start_hour": 0})
+    if entry == "load":
+        load(supplied)
+    elif entry == "runner":
+        monkeypatch.setenv("TEST_DSN", "unused")
+
+        def _stub_ledger(*_args: object, **_kwargs: object) -> object:
+            return object()
+        monkeypatch.setattr("praxis.run.Ledger", _stub_ledger)
+        runner(supplied, Namespace(config=tmp_path / "config.json", lane=None, canary=None, item=None))
+    else:
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps(supplied))
+
+        def _invoke(_self: object, _step: str, _data: object) -> dict[str, Any]:
+            return {}
+        monkeypatch.setattr("praxis.adapters.GitAdapters.invoke", _invoke)
+        monkeypatch.setattr(sys, "argv", ["adapter", str(path), "budget"])
+        monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+        adapter_main()
+        assert json.loads(capsys.readouterr().out) == {}
     lanes = supplied["work_policy"]["lanes"]
     # Each lane's draft, visibility and any decline, and the two orders: once each.
     assert len(checked) == sum(2 + ("decline" in lane) for lane in lanes) + 2

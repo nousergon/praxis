@@ -67,11 +67,13 @@ the schema export import; a model table row and a work policy lane validate thei
 same `LaneScope` record.
 
 A constraint is declared once and carries both its schema keyword and its runtime check: `UNIQUE`
-(`uniqueItems`) and `_Pattern` (`pattern: ^...$`, or `not: {pattern}` for a refused shape, run on
-the validator's own engine). A pattern that uses `$` also refuses a final line feed on both sides,
-because Python's `re` lets `$` match before one and ECMA-262 does not. An integral JSON float
+(`uniqueItems`) and `_Pattern` (`pattern`, or `not: {pattern}` for a refused shape). A published
+pattern ends a value at `END`, `(?![\s\S])`, never `$`: Python's `re` lets `$` match before a final
+line feed and ECMA-262 does not, so `red_line\n` would be a mark in one dialect only. The runtime
+searches with Python's `re`; the patterns use syntax both dialects read alike. An integral JSON float
 (`1.0`) is the integer Draft 2020-12 says it is; a fractional one is refused. A work policy lane's
-scope is validated once and handed to the model table, which validates only the row's own fields. Patterns use no `\s`/`\S` shorthand, whose meaning differs between Python,
+scope is validated once; the model table `load` builds (`models.ModelTable`) travels with the config
+to the runner and the native adapter, and `table` returns it as is. Patterns use no `\s`/`\S` shorthand, whose meaning differs between Python,
 ECMA-262 and the validator's engine; non-blank text names `str.isspace`'s characters explicitly
 (`BLANKS`). `tests/test_records.py` sets every field of a full valid record to each value of a fixed
 pool, and fails when the runtime and the shipped schema disagree, unless the runtime refuses alone by
