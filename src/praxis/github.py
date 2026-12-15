@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
-import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from typing import Any, Literal, TypeGuard
+
+from praxis.records import SHA
 
 #: The public GitHub REST endpoint. A private deployment may name another one in its config.
 API = "https://api.github.com"
@@ -129,7 +130,7 @@ def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
     if (pull.get("state") != "open" or pull.get("draft") is not False
             or pull.get("number") != adoption["pull"] or branch != adoption["branch"]
             or not _is_dict(source_repo) or source_repo.get("full_name") != repo
-            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+            or not isinstance(head, str) or not SHA.fullmatch(head)
             or not isinstance(base, str) or not base or base == branch):
         return {}
     if head != adoption["head"]:
@@ -152,7 +153,7 @@ def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
         current = transport("GET", f"/repos/{repo}/pulls/{adoption['pull']}", None)
         moved = current.get("head") if _is_dict(current) else None
         new_head = moved.get("sha") if _is_dict(moved) else None
-        if not isinstance(new_head, str) or not re.fullmatch(r"[0-9a-f]{40}", new_head):
+        if not isinstance(new_head, str) or not SHA.fullmatch(new_head):
             raise GitHubError("HTTP 422") from None
         if new_head == head:
             return {"state": "adopt_conflicted"}

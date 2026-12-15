@@ -9,7 +9,8 @@ from test_runner_ledger import issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
 from praxis.ledger import Ledger, RequeueOutcome, code
-from praxis.models import COMPLEXITIES, table
+from praxis.models import table
+from praxis.records import COMPLEXITIES
 from praxis.run import NO_STATE_STEP, Runner
 
 HEAD = "a" * 40

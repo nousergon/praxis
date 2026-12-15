@@ -4,35 +4,32 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, get_args
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from praxis.process import CommandFailed
+from praxis.records import LANE_SCOPE, MARK, LaneScope, aware
 
 if TYPE_CHECKING:
     from praxis.run import Runner
 
 Transport = Literal["cli", "credit", "chat"]
 Meter = Literal["pace", "credit", "spend"]
-Complexity = Literal["low", "mid", "high"]
-Visibility = Literal["public", "private"]
 
 #: How a model is reached. `cli` runs a configured agent command; `credit` and `chat` call a
 #: router-resolved loopback egress route (the Anthropic Messages wire and the OpenAI chat wire).
-TRANSPORTS: tuple[Transport, ...] = ("cli", "credit", "chat")
+TRANSPORTS: tuple[Transport, ...] = get_args(Transport)
 #: How a model is stopped. `pace` reads a usage meter with a daily allowance; `credit` asks the
 #: custodial proxy to admit the next call; `spend` is a dollar line per period plus a daily line.
-METERS: tuple[Meter, ...] = ("pace", "credit", "spend")
-COMPLEXITIES: tuple[Complexity, ...] = ("low", "mid", "high")
+METERS: tuple[Meter, ...] = get_args(Meter)
 #: A chat row's optional `thinking`: a level its model declares in the router's registry. The router
 #: checks it and returns the request fields that level sends, so Praxis holds no per-provider mapping.
 #: A provider bills thinking as output and counts it against `max_tokens` (2026-12-08: a draft turn
 #: ended at the token bound with 327 visible tokens), so a row lowers thinking to leave the bound for
 #: the turn's own output.
 THINKING_LEVEL = re.compile(r"[a-z][a-z0-9_-]{0,31}")
-VISIBILITIES: tuple[Visibility, ...] = ("public", "private")
-#: A mark the operator's intake puts on an item (e.g. `red_line`), which a row's `decline` names.
-MARK = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: Fields each transport needs before it may be listed in an order.
 NEEDS: dict[Transport, tuple[str, ...]] = {"cli": ("review_argv",), "credit": ("target", "provider"),
                                            "chat": ("target", "provider", "max_tokens")}
@@ -65,14 +62,27 @@ def marks(value: object) -> bool:
             and len(value) == len(set(value)))
 
 
+def _scope(spec: Mapping[object, object]) -> LaneScope | None:
+    """The row's lane scope as the record a work policy lane is validated by, or None."""
+    try:
+        return LANE_SCOPE.validate_python({"draft": spec.get("draft", []),
+                                           "visibility": spec.get("visibility"),
+                                           "decline": spec.get("decline", [])})
+    except ValidationError:
+        return None
+
+
 def argv(value: object) -> bool:
     return _is_list(value) and bool(value) and all(isinstance(a, str) and a for a in value)
 
 
-def check(name: str, spec: object) -> dict[str, Any]:
-    """One validated model row. Anything missing or unknown refuses the whole table."""
+def check(name: str, spec: object, scope: LaneScope | None = None) -> dict[str, Any]:
+    """One validated model row. Anything missing or unknown refuses the whole table. A `scope` the
+    caller already validated (a work policy lane) replaces the row's own and is not validated again."""
     if not _is_dict(spec):
         raise TypeError(f"model {name}: not an object")
+    scope = _scope(spec) if scope is None else scope
+    spec = {**spec, **(scope or {})}
     transport, meter = spec.get("transport"), spec.get("meter")
     needs = NEEDS[transport] if _is_transport(transport) else ()
     daily = spec.get("daily_usd")
@@ -81,9 +91,7 @@ def check(name: str, spec: object) -> dict[str, Any]:
     problems = [
         not isinstance(family, str) or not family,
         not _is_transport(transport), meter not in METERS,
-        not words(spec.get("draft", []), COMPLEXITIES),
-        not words(spec.get("visibility"), VISIBILITIES) or not spec.get("visibility"),
-        not marks(spec.get("decline", [])),
+        scope is None,
         spec.get("prompt", "stdin") not in ("stdin", "arg"),
         spec.get("output", "events") not in ("events", "result"),
         any(spec.get(key) in (None, "", []) for key in needs),
@@ -103,14 +111,6 @@ def check(name: str, spec: object) -> dict[str, Any]:
             **{str(k): v for k, v in spec.items()}}
 
 
-def aware(value: object) -> bool:
-    """An ISO time with a zone: the only form a dated window may take."""
-    try:
-        return isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None
-    except ValueError:
-        return False
-
-
 def uncapped_until(spec: dict[str, Any]) -> datetime | None:
     """A validated `spend` row's dated uncapped window: before it, the row's dollar lines do not
     stop it (budget.spend_allowed); at it, they apply again with no edit. None means capped."""
@@ -118,11 +118,21 @@ def uncapped_until(spec: dict[str, Any]) -> datetime | None:
     return None if value is None else datetime.fromisoformat(value)
 
 
-def table(config: object) -> dict[str, dict[str, Any]]:
-    """The validated model table; an empty or malformed table means no model may run."""
+class ModelTable(dict[str, dict[str, Any]]):
+    """A model table `table` has validated. It travels with the config (a work policy's `load`, the
+    runner, the native adapter) and is never validated again."""
+
+
+def table(config: object, scopes: Mapping[str, LaneScope] | None = None) -> ModelTable:
+    """The validated model table; an empty or malformed table means no model may run. `scopes` are
+    lane scopes already validated (a work policy's), which replace those rows' own. A table this
+    function returned is returned as it is."""
+    if isinstance(config, ModelTable):
+        return config
     if not _is_dict(config) or not config:
         raise ValueError("no model table configured")
-    return {str(name): check(str(name), spec) for name, spec in config.items()}
+    return ModelTable({str(name): check(str(name), spec, (scopes or {}).get(str(name)))
+                       for name, spec in config.items()})
 
 
 def probe(runner: Runner, name: str, send: bool) -> dict[str, Any]:
