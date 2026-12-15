@@ -1918,6 +1918,13 @@ def test_a_patch_over_the_bound_keeps_the_cited_hunks_then_whole_hunks_and_names
     for gap in (" ", "\r", "\n"):
         name = f"a.py{gap}a.py"
         assert citations([name], f"xa.py{gap}{name}:7") == [{"path": name, "first": 7, "last": 7}]
+    # POSIX leftmost-longest: a candidate starting inside a taken location, line suffix included,
+    # is never considered, here a changed path that begins in a line number or a code span.
+    for false, text in (("7, b.py", "a.py:7, b.py:9"), ("7` and `b.py", "See `a.py:7` and `b.py:9`.")):
+        assert citations(["a.py", "b.py", false], text) == [
+            {"path": "a.py", "first": 7, "last": 7}, {"path": "b.py", "first": 9, "last": 9}]
+    # Leading zeros carry no value.
+    assert citations(["mod.py"], "mod.py:00000000007") == [{"path": "mod.py", "first": 7, "last": 7}]
     # The line bound is the record's (`records.LINE_MAX`), not a digit count.
     assert citations(["mod.py"], "mod.py:10000000") == [
         {"path": "mod.py", "first": 10000000, "last": 10000000}]
@@ -1940,6 +1947,12 @@ def test_a_patch_over_the_bound_keeps_the_cited_hunks_then_whole_hunks_and_names
     text, _ = patch_brief(patch, [{"path": "b.py", "first": 0, "last": 0}], len(b))
     assert text.startswith(b.split("@@")[0]) and "+b1" in text and "a.py (2 of 2 hunks" in text
 
+    # The tokenized citations select the true hunks and never the false path's.
+    false = "7, b.py"
+    files = [(path, f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n" + hunk(line, body))
+             for path, line, body in (("a.py", 7, "a7"), ("b.py", 9, "b9"), (false, 9, "false"))]
+    text, _ = patch_brief(files, citations(["a.py", "b.py", false], "a.py:7, b.py:9"), 1)
+    assert "+a7" in text and "+b9" in text and "+false" not in text
 
 def test_a_failed_draft_back_in_the_shared_queue_is_drafted_with_its_failure_note(
     repository: Repository, monkeypatch: pytest.MonkeyPatch

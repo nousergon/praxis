@@ -497,7 +497,8 @@ def cited_lines(text: str, end: int) -> tuple[int, int, int] | None:
     `records.LINE_MAX`; else at the end of the text or a character that cannot continue a path."""
     m = CITED_LINE.match(text, end)
     if m:
-        numbers = [m[1], m[2] or m[1]]
+        # Leading zeros carry no value (`007` is line 7), so the bound is read on the rest.
+        numbers = [(n.lstrip("0") or "0") for n in (m[1], m[2] or m[1])]
         if (m.end() < len(text) and (text[m.end()].isalnum() or text[m.end()] == "_")) or any(
                 len(n) > len(str(LINE_MAX)) or int(n) > LINE_MAX for n in numbers):
             return None
@@ -509,33 +510,39 @@ def citations(paths: list[str], text: str) -> list[Cite]:
     """Pure. The locations `text` cites among `paths` (a draft's changed paths, exactly as Git names
     them), in the order the text cites them, at most MAX_CITES. A location is complete: the path
     starts the text or follows a character that cannot continue a path (`_path_char`), and ends as
-    `cited_lines` reads it. Every start position is tried, so an occurrence that fails its start
-    never hides a valid one overlapping it; of overlapping complete locations the longest is the
-    citation. A bare file name (no `/`) stands for the one changed path with that name, and matches
-    nothing when more than one changed path has it, a root file among them. Only true locations are
-    collected, deduplicated, then capped. Matched on the raw evidence, never its display line, so any
-    valid path keeps its identity (2026-12-15: a gate citing `x\rcited.txt:201` reached the brief as
-    `x | cited.txt:201`; `other-mod.py:19` cited a changed `mod.py`; `xa.py a.py a.py:7` hid the
-    changed `a.py a.py` at line 7)."""
+    `cited_lines` reads it. A bare file name (no `/`) stands for the one changed path with that name,
+    and matches nothing when more than one changed path has it, a root file among them. Only true
+    locations are collected, deduplicated, then capped. Matched on the raw evidence, never its display
+    line, so any valid path keeps its identity (2026-12-15: a gate citing `x\rcited.txt:201` reached
+    the brief as `x | cited.txt:201`; `other-mod.py:19` cited a changed `mod.py`; `xa.py a.py a.py:7`
+    hid the changed `a.py a.py` at line 7; `a.py:7, b.py:9` cited only a changed `7, b.py`).
+
+    The text is tokenized by the POSIX leftmost-longest rule (POSIX.1-2017, XBD 9.1, the rule `lex`
+    and POSIX regular expressions use): left to right, at each position whose start boundary holds,
+    the longest complete location there is taken and the scan resumes after its whole span, line
+    suffix included, so no candidate starting inside a taken location is considered; a position with
+    none advances by one character (docs/decisions/2026-12-15-refused-draft-brief.md)."""
     names: dict[str, list[str]] = {}
     for path in paths:
         names.setdefault(path.rsplit("/", 1)[-1], []).append(path)
     keys = {path: path for path in paths if "/" in path or len(names[path]) == 1}
     keys.update({name: hits[0] for name, hits in names.items() if len(hits) == 1 and name not in keys})
-    candidates: list[tuple[int, int, str, int, int]] = []  # start, end, path, first, last
-    for key, path in keys.items():
-        start = text.find(key)
-        while start >= 0:
-            if not (start and _path_char(text[start - 1])) and (
-                    location := cited_lines(text, start + len(key))):
-                candidates.append((start, *location[:1], path, *location[1:]))
-            start = text.find(key, start + 1)
-    kept: list[tuple[int, int, str, int, int]] = []
-    for candidate in sorted(candidates, key=lambda c: (c[0] - c[1], c[0])):  # Longest first.
-        if all(candidate[1] <= other[0] or other[1] <= candidate[0] for other in kept):
-            kept.append(candidate)
-    unique = dict.fromkeys((path, first, last) for _, _, path, first, last in sorted(kept))
-    return [Cite(path=path, first=first, last=last) for path, first, last in list(unique)[:MAX_CITES]]
+    firsts = {key[0] for key in keys if key}
+    found: dict[tuple[str, int, int], None] = {}
+    position = 0
+    while position < len(text):
+        longest: tuple[int, str, int, int] | None = None  # end, path, first, last
+        if text[position] in firsts and not (position and _path_char(text[position - 1])):
+            for key, path in keys.items():
+                location = cited_lines(text, position + len(key)) if text.startswith(key, position) else None
+                if location and (longest is None or location[0] > longest[0]):
+                    longest = (location[0], path, location[1], location[2])
+        if longest is None:
+            position += 1
+            continue
+        found[longest[1:]] = None
+        position = longest[0]
+    return [Cite(path=path, first=first, last=last) for path, first, last in list(found)[:MAX_CITES]]
 
 
 def red_detail(exc: CommandFailed) -> str:
