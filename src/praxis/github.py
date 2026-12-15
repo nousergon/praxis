@@ -133,13 +133,11 @@ def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
         return {}
     if approved():
         return {"state": "adopt_conflicted"} if conflicted else {}
-    base_head = target.get("sha")
-    if not isinstance(base_head, str) or not re.fullmatch(r"[0-9a-f]{40}", base_head):
-        return {}
     if before_update is not None:
         before_update(head)
     try:
-        merged = transport("POST", f"/repos/{repo}/merges", {"base": branch, "head": base_head})
+        # Resolve the base branch at the merge request, since it can advance after the PR read.
+        merged = transport("POST", f"/repos/{repo}/merges", {"base": branch, "head": base})
     except GitHubError as exc:
         if str(exc) == "HTTP 409":
             return {"state": "adopt_conflicted"}

@@ -940,6 +940,9 @@ def test_adopt_conflicted_is_parked_and_reconcile_failures_stay_visible(ledger: 
     assert row["since"] == waiting["since"]
     assert row["reason"] == "adoption reconcile retry: invalid refreshed head"
     assert ledger.settle_merges(
+        lambda _repo, _pull: "open", inspect=lambda _: {"state": "open"})["open"] == 1
+    assert ledger.get(claim.repo, 1)["reason"] == "waiting on merge"
+    assert ledger.settle_merges(
         lambda _repo, _pull: "open", inspect=lambda _: {"state": "adopt_conflicted"})["adopt_conflicted"] == 1
     assert code(ledger.get(claim.repo, 1)["reason"]) == "adopt_conflicted"
     assert ledger.refresh_adopted(claim.repo, 1, head, new_head) == 1

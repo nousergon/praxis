@@ -1817,7 +1817,8 @@ def test_adopt_refreshed_uses_github_merge_and_preserves_current_approval(
 
     result = refresh_adopted(send, repo=repo, pull=pr, approved=lambda: approved,
                              adoption={"pull": 7, "branch": branch, "head": old})
-    assert calls == ([("POST", "/repos/example/project/merges", {"base": branch, "head": base})]
+    # The PR snapshot can carry an older base SHA; GitHub resolves the live branch in the merge.
+    assert calls == ([("POST", "/repos/example/project/merges", {"base": branch, "head": "main"})]
                      if attempted else [])
     expected = {"state": "adopt_conflicted"} if conflict else (
         {"state": "adopt_refreshed", "head": new} if attempted else {})

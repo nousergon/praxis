@@ -784,7 +784,7 @@ class Ledger:
                             detail = "GitHub state check failed"
                         why = f"adoption reconcile retry: {detail}"
                     else:
-                        why = str(status.get("reason") or receipt.get("reason") or "")
+                        why = str(status.get("reason") or receipt.get("reason") or WAITING_ON_MERGE)
                     self._record_merge_wait(row, why)
                     state = "open"
             if state == "open":
