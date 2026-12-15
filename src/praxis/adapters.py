@@ -292,43 +292,39 @@ CITED_PULL = re.compile(
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
 
 
-def patch_brief(patch: str, texts: list[str], room: int) -> tuple[str, int]:
-    """Pure. A unified `patch` as a brief within `room` bytes, and the bytes it used. A patch that
-    fits is returned as it is. Else it is cut only between whole hunks, chosen in this order: every
-    hunk covering a `path:line` that `texts` cite (CITED_LINES, CITED_TEST), even past `room`, so no
-    cited hunk is ever left out; then the other hunks of the cited files; then any other hunk, in
-    patch order while they fit. Each chosen file keeps its header; what was left out is named per
-    file with its hunk count and size (2026-12-15: a checks refusal after a waived review cited the
-    last line of a 161,846-byte patch, and the whole patch was omitted)."""
+def patch_brief(files: list[tuple[str, str]], texts: list[str], room: int) -> tuple[str, int]:
+    """Pure. A patch, given per file as (Git's path, that file's unified diff), as a brief within
+    `room` bytes, and the bytes it used. A patch that fits is returned whole. Else it is cut only
+    between whole hunks, chosen in this order: every hunk covering a line that `texts` cite as
+    `<path>:<line>` or `<path>:<first>-<last>`, even past `room`, so no cited hunk is ever left out;
+    then the other hunks of a file cited that way or as `<path>::`; then any other hunk, in patch
+    order while they fit. A path is matched literally, as Git names it, so any valid path (spaces,
+    unicode, quotes) is cited. Each chosen file keeps its header; what was left out is named per file
+    with its hunk count and size (2026-12-15: a checks refusal after a waived review cited the last
+    line of a 161,846-byte patch, and the whole patch was omitted)."""
+    patch = "".join(diff for _, diff in files)
     size = len(patch.encode())
     if size <= room:
         return patch, size
-    lines = [(path, int(a), int(b or a)) for text in texts for path, a, b in CITED_LINES.findall(text)]
-    paths = {path for path, _, _ in lines} | {path for text in texts for path, _ in CITED_TEST.findall(text)}
-
-    def named(path: str, cited: str) -> bool:
-        return path == cited or path.endswith("/" + cited)
-
-    files: list[tuple[str, str, list[tuple[int, str]]]] = []  # path, header, (rank, hunk)
-    for section in filter(None, re.split(r"(?m)^(?=diff --git )", patch)):
-        first = section.split("\n", 1)[0]
-        path = first.rsplit(" b/", 1)[-1]
-        starts = [m.start() for m in re.finditer(r"(?m)^@@ ", section)] or [len(section)]
-        header = section[:starts[0]]
-        hunks = [section[a:b] for a, b in zip(starts, [*starts[1:], len(section)], strict=True)]
+    ranked_files: list[tuple[str, str, list[tuple[int, str]]]] = []  # path, header, (rank, hunk)
+    for path, diff in files:
+        lines = [(int(a), int(b or a)) for text in texts
+                 for a, b in re.findall(re.escape(path) + r":([0-9]{1,7})(?:-([0-9]{1,7}))?", text)]
+        named = bool(lines) or any(path + "::" in text for text in texts)
+        starts = [m.start() for m in re.finditer(r"(?m)^@@ ", diff)] or [len(diff)]
         ranked: list[tuple[int, str]] = []
-        for hunk in hunks:
+        for a, b in zip(starts, [*starts[1:], len(diff)], strict=True):
+            hunk = diff[a:b]
             m = HUNK.match(hunk)
             spans = [(int(m[1]), int(m[2] or 1)), (int(m[3]), int(m[4] or 1))] if m else []
-            hit = any(named(path, cited) and any(s <= hi and lo < s + max(n, 1) for s, n in spans)
-                      for cited, lo, hi in lines)
-            ranked.append((0 if hit else 1 if any(named(path, c) for c in paths) else 2, hunk))
-        files.append((path, header, ranked))
+            hit = any(s <= hi and lo < s + max(n, 1) for s, n in spans for lo, hi in lines)
+            ranked.append((0 if hit else 1 if named else 2, hunk))
+        ranked_files.append((path, diff[:starts[0]], ranked))
     chosen: set[tuple[int, int]] = set()
     opened: set[int] = set()  # Files whose header is already counted.
     used = 0
     for rank in (0, 1, 2):
-        for f, (_, header, ranked) in enumerate(files):
+        for f, (_, header, ranked) in enumerate(ranked_files):
             for h, (hunk_rank, hunk) in enumerate(ranked):
                 cost = len(hunk.encode()) + (0 if f in opened else len(header.encode()))
                 if hunk_rank == rank and (rank == 0 or used + cost <= room):
@@ -336,7 +332,7 @@ def patch_brief(patch: str, texts: list[str], room: int) -> tuple[str, int]:
                     opened.add(f)
                     used += cost
     text, left = "", list[str]()
-    for f, (path, header, ranked) in enumerate(files):
+    for f, (path, header, ranked) in enumerate(ranked_files):
         kept = [hunk for h, (_, hunk) in enumerate(ranked) if (f, h) in chosen]
         text += header + "".join(kept) if kept else ""
         if len(kept) < len(ranked):
@@ -516,9 +512,9 @@ class GitAdapters:
 
     def command(self, argv: list[str], cwd: Path, text: str = "", *,
                 environment: dict[str, str] | None = None, timeout: float | None = None,
-                deadline: float | None = None) -> str:
-        """`argv`'s stdout. With a `deadline` it is a landing gate: `timeout` runs from its start
-        line (`started_run`), never past the deadline."""
+                deadline: float | None = None, raw: bool = False) -> str:
+        """`argv`'s stdout, stripped unless `raw`. With a `deadline` it is a landing gate: `timeout`
+        runs from its start line (`started_run`), never past the deadline."""
         with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True,
                               env={**child_environment(), **(environment or {})}) as proc:
@@ -537,7 +533,7 @@ class GitAdapters:
         size = len(output.encode())
         if size > 1024 * 1024:
             raise ValueError(f"stdout over limit: {size} bytes")
-        return output.strip()
+        return output if raw else output.strip()
 
     def client(self, name: str, payload: dict[str, Any] | None = None) -> CreditClient | ChatClient:
         """The router-resolved client for a `credit` or `chat` row; chat sends within `payload`'s headroom."""
@@ -628,11 +624,15 @@ class GitAdapters:
             with suppress(CommandFailed):  # A deleted branch may still be here from an earlier fetch.
                 self.git(repo, "fetch", "origin", "refs/heads/" + branch)
             diff = REJECTED_GONE
-            # Written to a file, not stdout: a patch of any size is read, then bounded by hunk.
-            with tempfile.TemporaryDirectory() as scratch, suppress(CommandFailed):
-                out = Path(scratch) / "patch"
-                self.git(repo, "diff", "--no-ext-diff", f"--output={out}", f"{base}...{head}")
-                diff, used = patch_brief(out.read_text(errors="replace"), texts, room)
+            # Git names the changed paths (`names`) and gives each file's diff by a literal pathspec,
+            # written to a file, not stdout, so any path and any size of patch is read whole.
+            with tempfile.TemporaryDirectory() as scratch, suppress(CommandFailed, ValueError):
+                span, out, files = f"{base}...{head}", Path(scratch) / "out", list[tuple[str, str]]()
+                for path in self.names(repo, "diff", "--no-renames", "--name-only", span):
+                    self.git(repo, "diff", "--no-ext-diff", "--no-renames", f"--output={out}", span,
+                             "--", ":(literal)" + path)
+                    files.append((path, out.read_text(errors="replace")))
+                diff, used = patch_brief(files, texts, room)
                 room -= used
             diff = diff.rstrip("\n")
             parts.append(f"=== {head} on {branch}\n{diff}\n")
@@ -649,7 +649,13 @@ class GitAdapters:
             return red
         return f"the landing gate is red; its output is withheld from a public-only model ({why})"
 
-    def git(self, repo: Path, *args: str) -> str:
+    def names(self, repo: Path, *args: str) -> list[str]:
+        """The paths a Git listing command names, verbatim: `-z` output, never quoted or stripped,
+        so any valid path (spaces, non-ASCII, quotes) keeps its identity (2026-12-15: a non-ASCII
+        path came back quoted and a draft that changed only declared files read as out of scope)."""
+        return [name for name in self.git(repo, *args, "-z", raw=True).split("\0") if name]
+
+    def git(self, repo: Path, *args: str, raw: bool = False) -> str:
         if repo in self.worktree_repos:
             # Discover metadata through the trusted parent repository, never by
             # asking Git to follow a model-writable .git pointer. Keep hooks intact.
@@ -668,9 +674,9 @@ class GitAdapters:
                     or pointer.read_text().strip() != f"gitdir: {metadata}"):
                 raise Refusal("worktree metadata changed")
             return self.command(["git", "--git-dir", str(metadata), "--work-tree", str(repo),
-                                 *args], repo)
+                                 *args], repo, raw=raw)
         with locked(repo / ".git" / "praxis.lock"):
-            return self.command(["git", *args], repo)
+            return self.command(["git", *args], repo, raw=raw)
 
     def context(self, payload: dict[str, Any]) -> tuple[Path, Path]:
         repo = Path(self.config["repositories"][payload["repo"]]).resolve()
@@ -981,8 +987,8 @@ class GitAdapters:
         """Why the worktree's change may not be gated or pushed, or "": no change, a path the runner
         cannot push, or a file outside the declared ones (no declared files: the gate is the bound)."""
         # Include untracked files; a gate run may already have committed them on base.
-        changed = set(self.git(tree, "diff", "--name-only", base).splitlines())
-        changed.update(self.git(tree, "ls-files", "--others", "--exclude-standard").splitlines())
+        changed = set(self.names(tree, "diff", "--name-only", base))
+        changed.update(self.names(tree, "ls-files", "--others", "--exclude-standard"))
         outside: set[str] = changed - set(files) if files else set()
         blocked = sorted(path for path in changed if unpushable and path.startswith(unpushable))
         kind, _ = no_change_line(answer)

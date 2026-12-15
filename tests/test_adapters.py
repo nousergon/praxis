@@ -264,9 +264,11 @@ def test_host_git_uses_registered_metadata_and_keeps_hooks(
         environment: dict[str, str] | None = None,
         timeout: float | None = None,
         deadline: float | None = None,
+        raw: bool = False,
     ) -> str:
         captured.append(argv)
-        return command(argv, cwd, text, environment=environment, timeout=timeout, deadline=deadline)
+        return command(argv, cwd, text, environment=environment, timeout=timeout, deadline=deadline,
+                        raw=raw)
 
     monkeypatch.setattr(fresh, "command", observe)
     fresh.pinned(p)
@@ -661,8 +663,8 @@ def test_a_draft_that_produced_no_commit_is_refused_before_push(
         "from pathlib import Path; p = Path('example.txt'); p.write_text(p.read_text())"]
     real = adapter.git
 
-    def fake_git(tree: Path, *args: str) -> str:
-        return "example.txt" if args[:2] == ("diff", "--name-only") else real(tree, *args)
+    def fake_git(tree: Path, *args: str, raw: bool = False) -> str:
+        return "example.txt" if args[:2] == ("diff", "--name-only") else real(tree, *args, raw=raw)
 
     monkeypatch.setattr(adapter, "git", fake_git)
     result = adapter.invoke("draft", payload())
@@ -817,11 +819,11 @@ def test_draft_checks_red_never_push_whatever_the_drafter(
     pushed: list[tuple[str, ...]] = []
     original = adapter.git
 
-    def fake_git(tree: Path, *args: str) -> str:
+    def fake_git(tree: Path, *args: str, raw: bool = False) -> str:
         if args[:1] == ("push",):
             pushed.append(args)
             return ""
-        return original(tree, *args)
+        return original(tree, *args, raw=raw)
 
     monkeypatch.setattr(adapter, "git", fake_git)
     result = adapter.invoke("draft", p)
@@ -875,11 +877,13 @@ def test_the_drafter_check_and_the_landing_gate_run_one_command(
         environment: dict[str, str] | None = None,
         timeout: float | None = None,
         deadline: float | None = None,
+        raw: bool = False,
     ) -> str:
         if argv[0] == "gate-tool":
             ran.append(argv)
             return "green"
-        return original(argv, cwd, text, environment=environment, timeout=timeout, deadline=deadline)
+        return original(argv, cwd, text, environment=environment, timeout=timeout, deadline=deadline,
+                        raw=raw)
 
     monkeypatch.setattr(adapter, "command", command)
     credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
@@ -908,10 +912,12 @@ def test_the_landing_gate_did_not_finish_before_the_draft_step_deadline(
         environment: dict[str, str] | None = None,
         timeout: float | None = None,
         deadline: float | None = None,
+        raw: bool = False,
     ) -> str:
         if argv[0] == "gate-tool":
             raise subprocess.TimeoutExpired(argv, timeout if timeout is not None else adapter.timeout)
-        return original(argv, cwd, text, environment=environment, timeout=timeout, deadline=deadline)
+        return original(argv, cwd, text, environment=environment, timeout=timeout, deadline=deadline,
+                        raw=raw)
 
     monkeypatch.setattr(adapter, "command", command)
     adapter.config["routes"]["example/project"]["check"] = ["gate-tool"]
@@ -1742,12 +1748,12 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
 
 class _WaivedRedRun(Adapters):
     """The runner's adapters for a waived review whose landing gate is red: the real Git draft step
-    (credit lanes through a stub client), and a check that fails citing the last line."""
+    (credit lanes through a stub client), and a check that fails citing `cited`'s last line."""
     commands: ClassVar[dict[str, list[str]]] = {}
 
-    def __init__(self, git_adapters: GitAdapters) -> None:
+    def __init__(self, git_adapters: GitAdapters, cited: str) -> None:
         super().__init__()
-        self.git_adapters = git_adapters
+        self.git_adapters, self.cited = git_adapters, cited
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         if step == "draft":
@@ -1756,7 +1762,7 @@ class _WaivedRedRun(Adapters):
         if step == "check":
             self.effects.append(step)
             return {"head": payload["head"], "passed": False,
-                    "detail": f"gate exited 1: FAILED test_cited - {CITED_FILE}:201 holds the wrong value"}
+                    "detail": f"gate exited 1: FAILED test_cited - {self.cited}:201 holds the wrong value"}
         if step == "budget":
             return {**super().invoke(step, payload),
                     "credit": {name: {"allowed": True} for name in ("claude-api", "other-api")}}
@@ -1765,16 +1771,19 @@ class _WaivedRedRun(Adapters):
         return super().invoke(step, payload)
 
 
+@pytest.mark.parametrize("cited", ["zz_cited.txt", "zz cited.txt", "zz_cit\u00e9d.txt",
+                                   "zz/nested/cited.txt"])
 def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_the_fix_job(
-    repository: Repository, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+    repository: Repository, ledger: Ledger, monkeypatch: pytest.MonkeyPatch, cited: str
 ) -> None:
     """Codex's regression for praxis PR 94, through the real runner: a credit draft whose single patch
     is over the review bound lands on a waived review, its checks go red citing the patch's last
     line, and both the retry (another family's credit lane) and then the fix job are briefed, in
-    their first model turn, with the cited hunk."""
+    their first model turn, with the cited hunk. The cited path is any valid Git path: an underscore,
+    a space, a non-ASCII character, a nested directory (a space dropped the hunk as filler)."""
     adapter, repo, _ = repository
     filler = {f"part{n:02}.txt": "".join(f"filler {n} line {k}\n" for k in range(250)) for n in range(40)}
-    files = {**filler, CITED_FILE: CITED_TEXT}
+    files = {**filler, cited: CITED_TEXT}
     models = table({
         **{k: v for k, v in MODELS.items() if k == "codex"},
         "claude-api": {**MODELS["claude-api"], "draft": ["low"]},
@@ -1800,7 +1809,7 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
     waiver = {"active": True, "complexities": ["low"]}
 
     def run(lane: str, **kwargs: Any) -> str:
-        return Runner(ledger, _WaivedRedRun(adapter), lease_seconds=60, models=models, drafters=[lane],
+        return Runner(ledger, _WaivedRedRun(adapter, cited), lease_seconds=60, models=models, drafters=[lane],
                       reviewers=["codex"], review_waiver=waiver, **kwargs).once()
 
     assert run("claude-api") == "needs_fix"
@@ -1809,7 +1818,7 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
     assert row["history"][-2]["evidence"]["verdict"] == "waived"  # Review waived, then checks red.
     head = row["history"][-3]["evidence"]["head"]
     patch = git(repo, "diff", "--no-ext-diff", f"origin/stage...{head}")
-    section = git(repo, "diff", "--no-ext-diff", f"origin/stage...{head}", "--", CITED_FILE)
+    section = git(repo, "diff", "--no-ext-diff", f"origin/stage...{head}", "--", ":(literal)" + cited)
     assert len(patch.encode()) > REVIEW_DIFF_BYTES and patch.endswith("+cited last line")
     assert code(row["reason"]) == "checks_red" and row["reason"].startswith(
         f"checks did not pass at the exact head {head} on praxis/")
@@ -1821,9 +1830,9 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
     run("claude-api", agents=["claude-api"])  # The fix job.
     assert len(first) == 3
     for brief in first[1:]:  # The retry's first turn, then the fix job's.
-        cited = brief.index(f"=== {head} on praxis/")
-        assert section + "\n" in brief[cited:]  # The cited hunk, through its last line.
-        assert "[omitted past the brief's size bound: part" in brief[cited:]
+        at = brief.index(f"=== {head} on praxis/")
+        assert section + "\n" in brief[at:]  # The cited hunk, through its last line.
+        assert "[omitted past the brief's size bound: part" in brief[at:]
     assert first[2].startswith("Work only through") and "This issue stopped for an agent" in first[2]
 
 
@@ -1852,8 +1861,8 @@ def test_a_patch_over_the_bound_keeps_the_cited_hunks_then_whole_hunks_and_names
         return f"@@ -{start},1 +{start},1 @@\n-old\n+{body}\n"
     a = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n" + hunk(1, "a1") + hunk(50, "a50")
     b = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n" + hunk(1, "b1" * 40)
-    patch = a + b
-    assert patch_brief(patch, [], len(patch)) == (patch, len(patch))
+    patch = [("a.py", a), ("b.py", b)]
+    assert patch_brief(patch, [], len(a + b)) == (a + b, len(a + b))
     text, used = patch_brief(patch, ["FAILED a.py:50 is wrong"], 1)
     assert "+a50" in text and "+a1\n" not in text and "+b1" not in text and used > 1
     assert text.endswith("[omitted past the brief's size bound: a.py (1 of 2 hunks, 25 B); "
@@ -1862,6 +1871,8 @@ def test_a_patch_over_the_bound_keeps_the_cited_hunks_then_whole_hunks_and_names
     assert "+a1\n" in text and "+a50" in text and "b.py (1 of 1 hunks" in text  # Cited file next.
     text, _ = patch_brief(patch, ["nothing parseable"], len(a))
     assert text.startswith(a) and "b.py (1 of 1 hunks" in text  # Newest-first fill in patch order.
+    text, _ = patch_brief(patch, ["FAILED b.py::test_b"], len(b))  # A test id cites its file.
+    assert text.startswith(b.split("@@")[0]) and "+b1" in text and "a.py (2 of 2 hunks" in text
 
 
 def test_a_failed_draft_back_in_the_shared_queue_is_drafted_with_its_failure_note(
