@@ -343,14 +343,14 @@ def test_an_item_only_its_last_drafter_may_draft_is_retried_there_once_not_stran
     keys = [("example/project", 1)]
     first = REASON_EXAMPLES["checks_red"]
     ledger.advance(_must_claim(ledger, lane="codex"), "needs_fix", reason=first)
-    assert ledger.requeue(keys, reason="requeued after one failure", before=later()) == 1
+    assert requeue(ledger, keys, reason="requeued after one failure", before=later()) == 1
     assert ledger.claim(60, lane="codex") is None
     picked = run.pick()
     assert not isinstance(picked, str)
     claim = picked[0]
     assert (claim.issue, claim.failures) == (1, (first,))
     ledger.advance(claim, "needs_fix", reason=first)
-    assert ledger.requeue(keys, reason="again", before=later()) == 0
+    assert requeue(ledger, keys, reason="again", before=later()) == 0
     assert ledger.get("example/project", 1)["reason"].startswith("to_agent: fix (checks_red): ")
 
 
@@ -377,7 +377,7 @@ def two_drafter_runner(ledger: Ledger, *, gated: bool, decline: tuple[str, ...] 
 def _fail_once_on_codex(ledger: Ledger, item: Issue) -> None:
     ledger.admit(item)
     ledger.advance(_must_claim(ledger, lane="codex"), "needs_fix", reason=REASON_EXAMPLES["checks_red"])
-    assert ledger.requeue([("example/project", 1)], reason="requeued", before=later()) == 1
+    assert requeue(ledger, [("example/project", 1)], reason="requeued", before=later()) == 1
 
 
 @pytest.mark.parametrize("gated", [True, False], ids=["other_drafter_gated", "other_drafter_busy"])
