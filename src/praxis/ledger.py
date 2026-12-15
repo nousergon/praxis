@@ -464,14 +464,16 @@ class Ledger:
         return {"specification refreshed": "refreshed", "admitted again": "readmitted"}.get(
             rows[0]["reason"], "adopted")
 
-    def withdraw(self, refused: dict[tuple[str, int], str], *, before: datetime | None = None,
-                 environment: str = "") -> int:
+    def withdraw(self, refused: dict[tuple[str, int], str], *, environment: str,
+                 before: datetime | None = None) -> int:
         """Rest this engine's unleased rows whose issues intake no longer admits, each with intake's
         own reason, so no lane claims what its push or gate must refuse (2026-12-09: three
         subscription-CLI drafts of issues declaring workflow files, admitted before intake refused such
         files, ended in pushes the remote rejected). A ready row moves, and so does a needs_fix row
         that `requeue` would send back to ready (`_classified`, the one eligibility decision, with
-        requeue's `before` and `environment`): requeue only acts on issues intake admits, so such a
+        requeue's `before` and `environment`; `environment` has no default, so a caller passes the
+        same gate-environment digest it passes `requeue_outcomes` and a gate failure held under an
+        older environment is released here too): requeue only acts on issues intake admits, so such a
         row otherwise sat needs_fix as if a requeue had stalled (2026-12-15: 31 rows). An agent job, a
         parked row, a row in its backoff, a legacy proposal refusal (requeue makes it an agent job)
         and a failure from the current sweep day stay needs_fix. Each needs_fix row moves only while

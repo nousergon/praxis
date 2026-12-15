@@ -736,12 +736,12 @@ def test_a_ready_item_intake_no_longer_admits_is_withdrawn_and_readmitted_when_i
     ledger.admit(issue(1))
     ledger.admit(issue(2))
     refused = {("example/project", 1): "workflow files: the runner cannot push them"}
-    assert ledger.withdraw(refused) == 1
+    assert ledger.withdraw(refused, environment="pin-a") == 1
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reason"]) == (
         "withdrawn", "withdrawn: workflow files: the runner cannot push them")
     assert _must_claim(ledger).issue == 2 and ledger.claim(60) is None
-    assert ledger.withdraw(refused) == 0  # only a ready row moves
+    assert ledger.withdraw(refused, environment="pin-a") == 0  # only a ready row moves
     assert ledger.admit(issue(1)) == "readmitted"
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reason"]) == ("ready", "admitted again")
@@ -764,7 +764,7 @@ def test_a_retryable_needs_fix_intake_refuses_is_withdrawn_and_readmitted_to_nee
     with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute("UPDATE praxis.issue_ledger SET updated_at=now()-interval '2 days' WHERE issue IN (1,2)")
     refused = {("example/project", n): "no Repo line" for n in (1, 2, 3)}
-    assert ledger.withdraw(refused) == 1
+    assert ledger.withdraw(refused, environment="pin-a") == 1
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reason"]) == ("withdrawn", "withdrawn: no Repo line")
     assert (row["history"][-1]["from"], row["history"][-1]["held_reason"]) == ("needs_fix", first)
@@ -802,7 +802,8 @@ def test_withdraw_never_moves_a_newer_failure_written_after_it_read_the_row(
         return rows
 
     setattr(ledger, seam, then_fail_again)
-    assert ledger.withdraw({keys[0]: "no Repo line"}, before=later() if before == "later" else None) == 0
+    assert ledger.withdraw({keys[0]: "no Repo line"}, environment="pin-a",
+                           before=later() if before == "later" else None) == 0
     row = ledger.get(*keys[0])
     assert (row["stage"], row["reason"]) == ("needs_fix", first)
     assert [h["stage"] for h in row["history"]][-1] == "needs_fix"
@@ -827,7 +828,7 @@ def test_withdraw_leaves_what_requeue_would_not_send_to_ready_backoff_and_legacy
             history=jsonb_set(history, ARRAY[(jsonb_array_length(history)-1)::text,'at'],
                               to_jsonb((now()-interval '1 day')::text)) WHERE issue=2""")
     refused = {("example/project", n): "no Repo line" for n in (1, 2, 3)}
-    assert ledger.withdraw(refused, before=later()) == 1
+    assert ledger.withdraw(refused, environment="pin-a", before=later()) == 1
     assert [ledger.get("example/project", n)["stage"] for n in (1, 2, 3)] == [
         "needs_fix", "withdrawn", "needs_fix"]
     assert ledger.get("example/project", 1)["hold"] == {}  # withdrawal records no hold
@@ -836,10 +837,10 @@ def test_withdraw_leaves_what_requeue_would_not_send_to_ready_backoff_and_legacy
 def test_withdraw_never_moves_a_held_row_and_needs_a_reason(ledger: Ledger) -> None:
     ledger.admit(issue(1))
     assert _must_claim(ledger).issue == 1
-    assert ledger.withdraw({("example/project", 1): "gated"}) == 0
+    assert ledger.withdraw({("example/project", 1): "gated"}, environment="pin-a") == 0
     assert ledger.get("example/project", 1)["stage"] == "claimed"
     with pytest.raises(ValueError, match="reason"):
-        ledger.withdraw({("example/project", 1): " "})
+        ledger.withdraw({("example/project", 1): " "}, environment="pin-a")
 
 
 GATE = REASON_EXAMPLES["gate_could_not_run"]
@@ -884,6 +885,22 @@ def test_gate_could_not_run_is_released_when_the_environment_changes(ledger: Led
     assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-b") == 1
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["hold"]) == ("ready", {})
+
+
+def test_withdraw_releases_a_gate_failure_held_under_an_old_environment(ledger: Ledger) -> None:
+    """praxis#91 second review: withdraw classifies with the same gate environment as requeue, so a
+    refused gate_could_not_run row held under one environment stays needs_fix while that
+    environment holds and is withdrawn once it changes, as requeue would release it."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    fail_gate(ledger)
+    assert ledger.requeue(keys, reason="retry", before=later(), environment="pin-a") == 0
+    refused = {keys[0]: "no Repo line"}
+    assert ledger.withdraw(refused, environment="pin-a", before=later()) == 0
+    assert ledger.get(*keys[0])["stage"] == "needs_fix"
+    assert ledger.withdraw(refused, environment="pin-b", before=later()) == 1
+    row = ledger.get(*keys[0])
+    assert (row["stage"], row["reason"]) == ("withdrawn", "withdrawn: no Repo line")
 
 
 def test_a_route_whose_gate_could_not_run_is_not_drafted_while_its_items_are_held(ledger: Ledger) -> None:

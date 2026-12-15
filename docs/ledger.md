@@ -22,7 +22,8 @@ active and terminal rows remain untouched.
 Short tracker keys require an explicit target_repo. Stop legacy producers before adoption.
 Withdrawal rests an unleased row whose issue intake now refuses, with intake's reason: a ready row,
 or a needs_fix row from before the current sweep day that requeue would send back to ready, decided
-by requeue's own eligibility function. Agent jobs, parked rows, rows in their backoff and legacy
+by requeue's own eligibility function under the gate environment the caller must pass, the same
+digest it gives requeue. Agent jobs, parked rows, rows in their backoff and legacy
 proposal refusals stay needs_fix. A needs_fix row moves only while its reason, claim token and age
 are still those read, in one statement, so a newer failure is never withdrawn. Readmission returns the row to the stage it left, a needs_fix
 row with its own failure reason, so withdrawal never spends or refunds a retry.
