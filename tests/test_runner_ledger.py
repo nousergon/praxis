@@ -275,6 +275,7 @@ def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(le
 
 #: One example needs_fix reason per reason code (Brian 12-11 16:18Z question; Adviser proposal).
 REASON_EXAMPLES: dict[ReasonCode, str] = {
+    "adopt_stopped": "adopt_stopped: to_agent: fix (review_findings): the total skips refunds",
     "adopt_refreshed": "adopt_refreshed",
     "adopt_conflicted": "adopt_conflicted: GitHub could not merge the base into the head",
     "agent_job_failed": "agent job failed: proposal refused by review: the split leaves out refunds",

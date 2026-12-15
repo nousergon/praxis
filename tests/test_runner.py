@@ -8,7 +8,7 @@ import pytest
 from test_runner_ledger import issue, later
 from test_runner_ledger import ledger as ledger
 
-from praxis.ledger import Ledger, code
+from praxis.ledger import Ledger, RequeueOutcome, code
 from praxis.models import COMPLEXITIES, table
 from praxis.run import NO_STATE_STEP, Runner
 
@@ -570,6 +570,43 @@ def test_an_agent_job_a_reviewer_may_see_is_claimable_and_not_counted(ledger: Le
     assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 0
     claim = ledger.claim(60, lane="codex", complexities=(), jobs=("low",), visibilities=("public", "private"))
     assert claim is not None and claim.issue == 1
+
+
+def test_adopt_stopped_an_adopted_pull_request_never_becomes_an_agent_job(ledger: Ledger) -> None:
+    """praxis PR 93 review: a public low adopted pull request, an opposite-family reviewer and an
+    eligible agent lane; two exact-head review failures and a requeue made it `to_agent: fix`, which
+    the adoption claim (no job filter) and the agent claim (no adopted rows) both refused, so the
+    runner idled while `unclaimable_agent_jobs` read 0. No agent action reaches an existing pull
+    request, so it parks for a person (`adopt_stopped`); and claim and the count share one
+    predicate (`agent_job`), so a legacy adopted agent job is never claimed and always counted."""
+    import psycopg2
+    from test_runner_ledger import DSN
+
+    item = dataclasses.replace(issue(), adopt={"pull": 1, "branch": "work/existing",
+                                               "head": HEAD, "author_family": "openai"})
+    ledger.admit(item)
+    adapters = Adapters(verdict="fail")
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
+                    reviewers=["claude-api"], agents=["codex"])
+    outcomes: list[RequeueOutcome] = []
+    for _ in range(2):
+        assert runner.once() == "needs_fix"
+        assert code(ledger.get(item.repo, item.issue)["reason"]) == "review_findings"
+        outcomes.append(ledger.requeue_outcomes([(item.repo, item.issue)], reason="retry", before=later()))
+    assert [(o.ready, o.agent_jobs) for o in outcomes] == [(1, 0), (0, 0)]
+    row = ledger.get(item.repo, item.issue)
+    assert row["stage"] == "needs_fix"
+    assert row["reason"].startswith("adopt_stopped: to_agent: fix (review_findings): ")
+    assert code(row["reason"]) == "adopt_stopped"
+    assert ledger.requeue([(item.repo, item.issue)], reason="retry", before=later()) == 0
+    assert ledger.get(item.repo, item.issue)["reason"] == row["reason"]
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 0
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE praxis.issue_ledger SET reason=%s WHERE issue=1",
+                    (row["reason"].removeprefix("adopt_stopped: "),))
+    assert runner.once() == "idle"
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 1
+    assert ledger.get(item.repo, item.issue)["stage"] == "needs_fix"
 
 
 def test_opposite_family_reviewers_unavailable_now_leave_the_agent_job_waiting(ledger: Ledger) -> None:
