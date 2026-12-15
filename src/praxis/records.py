@@ -258,13 +258,19 @@ def _issue(item: Issue) -> Issue:
     return item
 
 
+#: The largest line number a citation records: the one bound `citations` reads a cited line by.
+LINE_MAX = 2**31 - 1
+#: A cited line; 0 cites the whole file.
+Line = Annotated[int, Field(ge=0, le=LINE_MAX), BeforeValidator(_integral)]
+
+
 @with_config(CLOSED)
 class Cite(TypedDict):
     """One location a refusal's evidence cites in a refused draft (`ledger.rejected`): a path the
     draft changed, exactly as Git names it, and its first and last line; lines 0-0 cite the file."""
     path: RelativePath
-    first: Annotated[int, Field(ge=0), BeforeValidator(_integral)]
-    last: Annotated[int, Field(ge=0), BeforeValidator(_integral)]
+    first: Line
+    last: Line
 
 
 @with_config(CLOSED)

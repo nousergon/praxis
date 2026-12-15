@@ -36,7 +36,7 @@ from praxis.process import (
     masked,
 )
 from praxis.publication import decide, sent
-from praxis.records import REJECTED_DRAFTS, Cite, validated
+from praxis.records import LINE_MAX, REJECTED_DRAFTS, Cite, validated
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, VERDICTS, OutputForm, cli_text, one_object, verdict_object
 
@@ -486,35 +486,55 @@ def _path_char(char: str) -> bool:
     return char.isalnum() or char in "-_./"
 
 
+#: A cited line or line range right after a path; each number is read against `records.LINE_MAX`.
+CITED_LINE = re.compile(r":([0-9]+)(?:-([0-9]+))?")
+
+
+def cited_lines(text: str, end: int) -> tuple[int, int, int] | None:
+    """Pure. The location that a changed path ending at `end` in `text` completes: (its end, first
+    line, last line), lines 0-0 for the whole file, or None when it is not complete. It completes at
+    `:<line>` or `:<first>-<last>` not followed by a letter, digit or `_`, each line within
+    `records.LINE_MAX`; else at the end of the text or a character that cannot continue a path."""
+    m = CITED_LINE.match(text, end)
+    if m:
+        numbers = [m[1], m[2] or m[1]]
+        if (m.end() < len(text) and (text[m.end()].isalnum() or text[m.end()] == "_")) or any(
+                len(n) > len(str(LINE_MAX)) or int(n) > LINE_MAX for n in numbers):
+            return None
+        return m.end(), int(numbers[0]), int(numbers[1])
+    return (end, 0, 0) if end == len(text) or not _path_char(text[end]) else None
+
+
 def citations(paths: list[str], text: str) -> list[Cite]:
     """Pure. The locations `text` cites among `paths` (a draft's changed paths, exactly as Git names
     them), in the order the text cites them, at most MAX_CITES. A location is complete: the path
-    starts the text or follows a character that cannot continue a path (`_path_char`), and is not
-    the tail of a longer changed path the text names; it ends at `:<line>`, `:<first>-<last>` (those
-    lines) or at a character that cannot continue a path (the whole file, as lines 0-0). A bare file
-    name (no `/`) stands for the one changed path with that name, and matches nothing when more than
-    one changed path has it, a root file among them. Only true locations are collected, deduplicated,
-    then capped. Matched on the raw evidence, never its display line, so any valid path keeps its
-    identity (2026-12-15: a gate citing `x\rcited.txt:201` reached the brief as `x | cited.txt:201`;
-    `other-mod.py:19` cited a changed `mod.py`)."""
+    starts the text or follows a character that cannot continue a path (`_path_char`), and ends as
+    `cited_lines` reads it. Every start position is tried, so an occurrence that fails its start
+    never hides a valid one overlapping it; of overlapping complete locations the longest is the
+    citation. A bare file name (no `/`) stands for the one changed path with that name, and matches
+    nothing when more than one changed path has it, a root file among them. Only true locations are
+    collected, deduplicated, then capped. Matched on the raw evidence, never its display line, so any
+    valid path keeps its identity (2026-12-15: a gate citing `x\rcited.txt:201` reached the brief as
+    `x | cited.txt:201`; `other-mod.py:19` cited a changed `mod.py`; `xa.py a.py a.py:7` hid the
+    changed `a.py a.py` at line 7)."""
     names: dict[str, list[str]] = {}
     for path in paths:
         names.setdefault(path.rsplit("/", 1)[-1], []).append(path)
     keys = {path: path for path in paths if "/" in path or len(names[path]) == 1}
     keys.update({name: hits[0] for name, hits in names.items() if len(hits) == 1 and name not in keys})
-    found: list[tuple[int, str, int, int]] = []
+    candidates: list[tuple[int, int, str, int, int]] = []  # start, end, path, first, last
     for key, path in keys.items():
-        for m in re.finditer(re.escape(key) + r"(?::([0-9]{1,7})(?:-([0-9]{1,7}))?)?", text):
-            start, end = m.start(), m.end()
-            lines = m[1] is not None
-            if ((start and _path_char(text[start - 1]))
-                    or (not lines and end < len(text) and _path_char(text[end]))
-                    or (lines and end < len(text) and (text[end].isalnum() or text[end] == "_"))
-                    or any(longer != key and longer.endswith(key) and text[:start + len(key)].endswith(longer)
-                           for longer in paths)):
-                continue
-            found.append((start, path, int(m[1] or 0), int(m[2] or m[1] or 0)))
-    unique = dict.fromkeys((path, first, last) for _, path, first, last in sorted(found))
+        start = text.find(key)
+        while start >= 0:
+            if not (start and _path_char(text[start - 1])) and (
+                    location := cited_lines(text, start + len(key))):
+                candidates.append((start, *location[:1], path, *location[1:]))
+            start = text.find(key, start + 1)
+    kept: list[tuple[int, int, str, int, int]] = []
+    for candidate in sorted(candidates, key=lambda c: (c[0] - c[1], c[0])):  # Longest first.
+        if all(candidate[1] <= other[0] or other[1] <= candidate[0] for other in kept):
+            kept.append(candidate)
+    unique = dict.fromkeys((path, first, last) for _, _, path, first, last in sorted(kept))
     return [Cite(path=path, first=first, last=last) for path, first, last in list(unique)[:MAX_CITES]]
 
 

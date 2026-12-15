@@ -20,7 +20,7 @@ from praxis.credit import CreditClient
 from praxis.ledger import SHA, Issue, Ledger, code, rejected
 from praxis.models import table
 from praxis.process import CommandFailed, GateCouldNotRun, Refusal
-from praxis.records import Cite, RejectedDraft
+from praxis.records import LINE_MAX, Cite, RejectedDraft
 from praxis.run import Runner
 
 Repository = tuple[GitAdapters, Path, Path]
@@ -1914,6 +1914,14 @@ def test_a_patch_over_the_bound_keeps_the_cited_hunks_then_whole_hunks_and_names
     assert citations(["mod.py", "pkg/mod.py"], "mod.py:3 and pkg/mod.py:201") == [
         {"path": "pkg/mod.py", "first": 201, "last": 201}]
     assert citations(["a/mod.py", "b/mod.py"], "mod.py:7") == []
+    # Every start is tried: an occurrence that fails its start never hides a valid one overlapping it.
+    for gap in (" ", "\r", "\n"):
+        name = f"a.py{gap}a.py"
+        assert citations([name], f"xa.py{gap}{name}:7") == [{"path": name, "first": 7, "last": 7}]
+    # The line bound is the record's (`records.LINE_MAX`), not a digit count.
+    assert citations(["mod.py"], "mod.py:10000000") == [
+        {"path": "mod.py", "first": 10000000, "last": 10000000}]
+    assert citations(["mod.py"], f"mod.py:{LINE_MAX + 1}") == []
     # A false location never takes a place under the cap: 59 false ahead of 59 true.
     probe = " ".join(f"other-mod.py:{n}" for n in range(1, 60)) + " " + " ".join(
         f"pkg/real.py:{n}" for n in range(1, 60))
