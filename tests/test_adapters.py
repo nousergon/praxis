@@ -1806,7 +1806,7 @@ def test_adopt_refreshed_uses_github_merge_and_preserves_current_approval(
     pr = {"number": 7, "state": "open", "draft": False, "mergeable_state": state,
           "head": {"sha": old, "ref": branch, "repo": {"full_name": repo}},
           "base": {"ref": "main", "sha": base}}
-    calls = []
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
 
     def send(method: str, path: str, body: dict[str, Any] | None) -> object:
         calls.append((method, path, body))
@@ -1818,6 +1818,6 @@ def test_adopt_refreshed_uses_github_merge_and_preserves_current_approval(
                              adoption={"pull": 7, "branch": branch, "head": old})
     assert calls == ([("POST", "/repos/example/project/merges", {"base": branch, "head": base})]
                      if attempted else [])
-    expected = {"state": "open", "reason": "base merge conflicted"} if conflict else (
+    expected = {"state": "adopt_conflicted"} if conflict else (
         {"state": "adopt_refreshed", "head": new} if attempted else {})
     assert result == expected

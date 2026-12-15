@@ -20,7 +20,7 @@ ReasonCode = Literal[
     "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
     "issue_unclear", "found_done_refused", "claimed_done_gate_red", "spec_blocked",
     "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_findings",
-    "adopt_refreshed", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
+    "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -90,6 +90,7 @@ PROPOSAL_REFUSED_VALID = PROPOSAL_REFUSED + " of a contract-valid proposal: "
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "adopt_refreshed": (r"^adopt_refreshed$", UNCOUNTED),
+    "adopt_conflicted": (r"^adopt_conflicted: ", PARK),
     "agent_job_failed": ("^" + AGENT_JOB_FAILED, PARK),
     "reconcile": (r"^lease expired|landing uncertain|closing uncertain|filing uncertain|" + WAITING_ON_MERGE,
                   PARK),
@@ -757,13 +758,28 @@ class Ledger:
                     if adoption and state == "merged" and status.get("head") != adoption["head"]:
                         state, why = "unknown", "merge did not verify the adopted head"
                 except Exception as exc:  # noqa: BLE001 - an unanswered read is unknown, never landed.
-                    state, why = "open" if adoption else "unknown", type(exc).__name__
+                    state, why = ("retry" if adoption else "unknown"), type(exc).__name__
                 if adoption and state == "adopt_refreshed":
-                    counts.setdefault("adopt_refreshed", 0)
-                    counts["adopt_refreshed"] += self.refresh_adopted(
-                        row["repo"], row["issue"], adoption["head"], status["head"],
-                        pending_token=row["claim_token"])
+                    head = status.get("head")
+                    if isinstance(head, str) and SHA.fullmatch(head) and head != adoption["head"]:
+                        counts.setdefault("adopt_refreshed", 0)
+                        counts["adopt_refreshed"] += self.refresh_adopted(
+                            row["repo"], row["issue"], adoption["head"], head,
+                            pending_token=row["claim_token"])
+                        continue
+                    state, why = "retry", "invalid refreshed head"
+                if adoption and state == "adopt_conflicted":
+                    counts.setdefault(state, 0)
+                    why = "adopt_conflicted: GitHub could not merge the base into the head"
+                    counts[state] += self._settle_merge(row, "needs_fix", why, state)
                     continue
+                if adoption and state in ("open", "retry"):
+                    if state == "retry":
+                        why = f"adoption reconcile retry: {why or 'GitHub state check failed'}"
+                    else:
+                        why = str(status.get("reason") or receipt.get("reason") or "")
+                    self._record_merge_wait(row, why)
+                    state = "open"
             if state == "open":
                 counts["open"] += 1
             elif state == "merged":
@@ -778,6 +794,14 @@ class Ledger:
                 why = f"pull request state unknown: {why or state}"
                 counts["unknown"] += self._settle_merge(row, "needs_fix", why, "unknown")
         return counts
+
+    def _record_merge_wait(self, row: dict[str, Any], reason: str) -> None:
+        """Keep a transient reconciliation problem visible without resetting the wait's age."""
+        self._execute("""
+            UPDATE praxis.issue_ledger SET reason=%s,updated_at=now()
+            WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
+              AND reason IS DISTINCT FROM %s
+            """, (reason, row["repo"], row["issue"], ENGINE, row["claim_token"], reason))
 
     def refresh_adopted(self, repo: str, pull: int, previous: str, head: str, *,
                         pending_token: str | None = None) -> int:

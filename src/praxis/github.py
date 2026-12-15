@@ -141,7 +141,7 @@ def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
         merged = transport("POST", f"/repos/{repo}/merges", {"base": branch, "head": base_head})
     except GitHubError as exc:
         if str(exc) == "HTTP 409":
-            return {"state": "open", "reason": "base merge conflicted"}
+            return {"state": "adopt_conflicted"}
         raise
     new_head = merged.get("sha") if _is_dict(merged) else None
     if isinstance(new_head, str) and re.fullmatch(r"[0-9a-f]{40}", new_head) and new_head != head:

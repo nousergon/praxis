@@ -275,6 +275,7 @@ def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(le
 #: One example needs_fix reason per reason code (Brian 12-11 16:18Z question; Adviser proposal).
 REASON_EXAMPLES: dict[ReasonCode, str] = {
     "adopt_refreshed": "adopt_refreshed",
+    "adopt_conflicted": "adopt_conflicted: GitHub could not merge the base into the head",
     "agent_job_failed": "agent job failed: proposal refused by review: the split leaves out refunds",
     "reconcile": "land: ValueError; landing uncertain; reconcile remote before retry",
     "setup_failed": "draft: adapter command failed: python exited 1: OSError",
@@ -910,3 +911,30 @@ def test_adopt_waits_without_a_known_opposite_author_family(ledger: Ledger, fami
     assert ledger.claim(60, adopt_reviewers={"public": ["openai"]},
                         author_families=("openai", "anthropic")) is None
     assert ledger.get("example/project", 1)["stage"] == "ready"
+
+
+def test_adopt_conflicted_is_parked_and_reconcile_failures_stay_visible(ledger: Ledger) -> None:
+    head, new_head = "a" * 40, "b" * 40
+    specification = {"pull": 1, "branch": "manual/existing", "head": head, "author_family": "openai"}
+    ledger.admit(replace(issue(), adopt=specification))
+    claim = ledger.claim(60, adopt_reviewers={"public": ["anthropic"]}, author_families=("openai",))
+    assert claim
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=1, receipt={"repo": claim.repo})
+
+    def failed(_receipt: dict[str, Any]) -> dict[str, Any]:
+        raise OSError("response body must stay out of the ledger")
+
+    assert ledger.settle_merges(lambda _repo, _pull: "open", inspect=failed)["open"] == 1
+    waiting = ledger.get(claim.repo, 1)
+    assert waiting["reason"] == "adoption reconcile retry: OSError"
+    result = ledger.settle_merges(
+        lambda _repo, _pull: "open", inspect=lambda _: {"state": "adopt_refreshed"})
+    assert result["open"] == 1
+    assert ledger.get(claim.repo, 1)["since"] == waiting["since"]
+    assert ledger.settle_merges(
+        lambda _repo, _pull: "open", inspect=lambda _: {"state": "adopt_conflicted"})["adopt_conflicted"] == 1
+    assert code(ledger.get(claim.repo, 1)["reason"]) == "adopt_conflicted"
+    assert ledger.refresh_adopted(claim.repo, 1, head, new_head) == 1
+    assert ledger.get(claim.repo, 1)["stage"] == "ready"
