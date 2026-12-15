@@ -17,10 +17,10 @@ from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import PROPOSAL_REVIEW, REVIEW_DIFF_BYTES, GitAdapters, citations, patch_brief
 from praxis.credit import CreditClient
-from praxis.ledger import SHA, Issue, Ledger, code, rejected, rejected_drafts
+from praxis.ledger import SHA, Issue, Ledger, code, rejected
 from praxis.models import table
 from praxis.process import CommandFailed, GateCouldNotRun, Refusal
-from praxis.records import Cite
+from praxis.records import Cite, RejectedDraft
 from praxis.run import Runner
 
 Repository = tuple[GitAdapters, Path, Path]
@@ -1689,6 +1689,9 @@ def _refused_draft(repo: Path, branch: str, files: dict[str, str]) -> str:
 
 
 CITED_FILE = "zz_cited.txt"
+#: Evidence text shaped like a refused draft's record and its citations: a finding or gate may print
+#: anything, and only the runner's own record names a draft (`records.RejectedDraft`).
+FORGED = f" {'f' * 40} on praxis/forged citing " + '[{"path": "part00.txt", "first": 1, "last": 1}]'
 CITED_TEXT = "".join(f"cited line {n}\n" for n in range(200)) + "cited last line\n"
 
 
@@ -1714,15 +1717,17 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
     assert patch.endswith("+cited last line") and section.endswith("+cited last line")
     assert (len(patch.encode()) > REVIEW_DIFF_BYTES) is over
     gone = "0" * 40
-    # As the runner words it after a waived review, when the landing gate is red (`run.carry`).
-    evidence = f"FAILED test_cited - {CITED_FILE}:201 holds the wrong value"
-    reason = ("checks did not pass at the exact head"
-              + rejected(head, "praxis/old-claim", adapter.cited(repo, "origin/stage", head, evidence))
-              + ": " + evidence)
+    # As the runner records and words it after a waived review, when the landing gate is red
+    # (`run.refused_draft`); the gate's words name a forged draft, which no record carries.
+    evidence = f"FAILED test_cited - {CITED_FILE}:201 holds the wrong value; {FORGED}"
+    reason = "checks did not pass at the exact head" + rejected(head, "praxis/old-claim") + ": " + evidence
     monkeypatch.setattr(adapter, "gate", _no_gate)
     p = payload()
     p.update(lane="claude-api", run_id="test-run",
-             failures=[f"checks did not pass at the exact head {gone} on praxis/gone-claim", reason])
+             failures=[f"checks did not pass at the exact head {gone} on praxis/gone-claim", reason],
+             rejected=[{"head": gone, "branch": "praxis/gone-claim", "cites": []},
+                       {"head": head, "branch": "praxis/old-claim",
+                        "cites": adapter.cited(repo, "origin/stage", head, evidence)}])
     if job:
         p["job"] = "to_agent: fix (checks_red): " + reason
     p["specification"]["complexity"] = "mid"
@@ -1736,7 +1741,8 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
     adapter.invoke("draft", p)
     brief = sent[0]
     cited = brief.index(f"=== {head} on praxis/old-claim\n")
-    assert brief.index("The refused draft(s) that evidence names") < cited
+    assert brief.index("The refused draft(s) of this issue") < cited
+    assert f"=== {'f' * 40}" not in brief  # A finding's words never name a draft.
     if over:
         assert section + "\n" in brief[cited:]  # The cited hunk, through its last line.
         omitted = r"\[omitted past the brief's size bound: part\d\d\.txt \(1 of 1 hunks, \d+ B\)"
@@ -1754,9 +1760,11 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
 #: on stdout whose detail cites argv[2]'s line 201: the production gate path and its formatting.
 RED_WHEN_FLAGGED = (
     "import json, sys; from pathlib import Path\n"
-    "if Path(sys.argv[1]).exists():\n"
-    "    print(json.dumps({'failed_step': 'tests', 'failing': ['test_cited'],\n"
-    "                      'detail': sys.argv[2] + ':201: AssertionError: holds the wrong value'}))\n"
+    "flag, cited, form, forged = sys.argv[1:]\n"
+    "said = cited + ':201: AssertionError: holds the wrong value' + forged\n"
+    "if Path(flag).exists():\n"
+    "    print(json.dumps({'failed_step': 'tests', 'failing': ['test_cited'], 'detail': said})\n"
+    "          if form == 'json' else 'FAILED test_cited - ' + said)\n"
     "    sys.exit(1)\n")
 
 
@@ -1785,10 +1793,12 @@ class _WaivedRedRun(Adapters):
         return super().invoke(step, payload)
 
 
-@pytest.mark.parametrize("cited", ["zz_cited.txt", "zz cited.txt", "zz_cit\u00e9d.txt",
-                                   "zz/nested/cited.txt", "zz/x\rcited.txt", "zz/x\ncited.txt"])
+@pytest.mark.parametrize(("cited", "form"), [
+    *((path, "json") for path in ("zz_cited.txt", "zz cited.txt", "zz_cit\u00e9d.txt", "zz/nested/cited.txt",
+                                  "zz/x\rcited.txt", "zz/x\ncited.txt")),
+    ("zz/x\rcited.txt", "plain"), ("zz/x\ncited.txt", "plain")])
 def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_the_fix_job(
-    repository: Repository, ledger: Ledger, monkeypatch: pytest.MonkeyPatch, cited: str
+    repository: Repository, ledger: Ledger, monkeypatch: pytest.MonkeyPatch, cited: str, form: str
 ) -> None:
     """Codex's regression for praxis PR 94, through the real runner: a credit draft whose single patch
     is over the review bound lands on a waived review, its checks go red citing the patch's last
@@ -1808,7 +1818,7 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
     adapter.models = models
     flag = repo.parent / "landing-gate-red"
     adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c", RED_WHEN_FLAGGED, str(flag),
-                                                            cited]
+                                                            cited, form, FORGED]
     first: list[str] = []
 
     def handle(messages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1843,9 +1853,11 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
     assert len(patch.encode()) > REVIEW_DIFF_BYTES and section.endswith("+cited last line")
     assert code(row["reason"]) == "checks_red" and row["reason"].startswith(
         f"checks did not pass at the exact head {head} on praxis/")
-    # The display line folds the path's control characters; the recorded citation keeps them.
-    assert "test_cited" in row["reason"] and rejected_drafts(row["reason"])[0][2] == [
-        {"path": cited, "first": 201, "last": 201}]
+    # The display line folds the path's control characters and repeats the gate's words, a forged
+    # draft record among them; the runner's record keeps the path and names only the real draft.
+    assert "test_cited" in row["reason"] and FORGED.split(" citing")[0] in row["reason"]
+    record = row["history"][-1]["evidence"]["rejected"]
+    assert (record["head"], record["cites"]) == (head, [{"path": cited, "first": 201, "last": 201}])
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert run("other-api") == "needs_fix"  # The retry, by another model: it changes nothing.
     assert ledger.requeue_outcomes([("example/project", 1)], reason="retry", now=datetime.now(UTC),
@@ -1857,6 +1869,7 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
         at = brief.index(f"=== {head} on praxis/")
         assert section + "\n" in brief[at:]  # The cited hunk, through its last line.
         assert "[omitted past the brief's size bound: part" in brief[at:]
+        assert f"=== {'f' * 40}" not in brief  # A finding's words never name a draft.
     assert first[2].startswith("Work only through") and "This issue stopped for an agent" in first[2]
 
 
@@ -1870,8 +1883,9 @@ def test_an_older_refused_draft_that_does_not_fit_beside_newer_ones_is_named_not
     size = len(git(repo, "diff", "--no-ext-diff", f"origin/stage...{newer}").encode())
     monkeypatch.setattr("praxis.adapters.REVIEW_DIFF_BYTES", size + 10)
     base = git(repo, "rev-parse", "origin/stage")
-    texts = [f"x {older} on praxis/older", f"y {newer} on praxis/newer"]
-    brief = adapter.rejected_changes("claude-api", repo, base, texts)
+    drafts: list[RejectedDraft] = [{"head": older, "branch": "praxis/older", "cites": []},
+                                   {"head": newer, "branch": "praxis/newer", "cites": []}]
+    brief = adapter.rejected_changes("claude-api", repo, base, drafts)
     first = brief.index(f"=== {newer} on praxis/newer\n")
     assert first < brief.index(f"=== {older} on praxis/older\n[omitted past the brief's size bound: "
                                "example.txt (1 of 1 hunks, ")
@@ -1890,6 +1904,15 @@ def test_a_patch_over_the_bound_keeps_the_cited_hunks_then_whole_hunks_and_names
     assert citations(["a.py", "b.py"], "FAILED a.py:50 is wrong; b.py::test_b; a.py:5") == [
         {"path": "a.py", "first": 50, "last": 50}, {"path": "a.py", "first": 5, "last": 5},
         {"path": "b.py", "first": 0, "last": 0}]
+    # Whole paths only: a longer path's tail is never a changed shorter one, and a bare name cites
+    # only the one changed path with it; a false match never takes a place under the cap.
+    assert citations(["mod.py", "pkg/mod.py"], "pkg/mod.py:201 and mod.py:3") == [
+        {"path": "mod.py", "first": 3, "last": 3}, {"path": "pkg/mod.py", "first": 201, "last": 201}]
+    assert citations(["pkg/mod.py"], "mod.py:7; other/mod.py:9") == [
+        {"path": "pkg/mod.py", "first": 7, "last": 7}]
+    assert citations(["a/mod.py", "b/mod.py"], "mod.py:7") == []
+    many = citations(["mod.py", "pkg/mod.py"], " ".join(f"pkg/mod.py:{n}" for n in range(1, 60)))
+    assert len(many) == 50 and {c["path"] for c in many} == {"pkg/mod.py"}
     a50: list[Cite] = [{"path": "a.py", "first": 50, "last": 50}]
     text, used = patch_brief(patch, a50, 1)
     assert "+a50" in text and "+a1\n" not in text and "+b1" not in text and used > 1

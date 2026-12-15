@@ -267,8 +267,20 @@ class Cite(TypedDict):
     last: Annotated[int, Field(ge=0), BeforeValidator(_integral)]
 
 
+@with_config(CLOSED)
+class RejectedDraft(TypedDict):
+    """A pushed draft that review or checks refused, as the runner records it in that refusal's
+    history evidence: the one home of its identity and citations, which the next draft or agent job
+    of the item reads back (`ledger.Claim.rejected`). Never parsed from reason text, which carries
+    the reviewer's or gate's own words."""
+    head: Sha
+    branch: Text
+    cites: list[Cite]
+
+
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
-CITES: TypeAdapter[list[Cite]] = TypeAdapter(list[Cite])
+REJECTED_DRAFT: TypeAdapter[RejectedDraft] = TypeAdapter(RejectedDraft)
+REJECTED_DRAFTS: TypeAdapter[list[RejectedDraft]] = TypeAdapter(list[RejectedDraft])
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
 LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
 #: The published schemas, by file name; `tests/test_records.py` fails when a file drifts from its record.

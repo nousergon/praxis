@@ -21,7 +21,7 @@ from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
 from praxis.github import API, http_transport, open_pull_request, pull_state
 from praxis.github import Transport as GitHubTransport
-from praxis.ledger import SHA, code, rejected_drafts
+from praxis.ledger import SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
     GATE_NOT_STARTED,
@@ -36,7 +36,7 @@ from praxis.process import (
     masked,
 )
 from praxis.publication import decide, sent
-from praxis.records import Cite
+from praxis.records import REJECTED_DRAFTS, Cite, validated
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, VERDICTS, OutputForm, cli_text, one_object, verdict_object
 
@@ -123,12 +123,13 @@ AGENT_JOB = ("This issue stopped for an agent. Do not implement it and change no
 #: The largest diff a reviewer is sent whole; a larger draft is refused unreviewed (`review`). It
 #: also bounds the brief of refused drafts (REJECTED), which a reviewed draft's patch fits whole.
 REVIEW_DIFF_BYTES = 150_000
-#: The changes of each refused pushed draft a failure or stop names (`ledger.rejected`), which the
-#: runner reads from the remote with fixed Git commands and puts in the brief, so every lane sees
-#: what the evidence cites: a tool-loop lane has no Git (`credit_tools.TOOLS`). Newest first, within
-#: REVIEW_DIFF_BYTES together, whole hunks only (`patch_brief`): every hunk the evidence cites, then
-#: the rest of its files, then any other, and what did not fit is named with its size.
-REJECTED = ("The refused draft(s) that evidence names, newest first, as `git diff <base>...<head>`; "
+#: The changes of each refused pushed draft the item's history records (`records.RejectedDraft`,
+#: `Claim.rejected`), which the runner reads from the remote with fixed Git commands and puts in the
+#: brief, so every lane sees what the evidence cites: a tool-loop lane has no Git
+#: (`credit_tools.TOOLS`). Newest first, within REVIEW_DIFF_BYTES together, whole hunks only
+#: (`patch_brief`): every hunk the evidence cites, then the rest of its files, then any other, and
+#: what did not fit is named with its size.
+REJECTED = ("The refused draft(s) of this issue, newest first, as `git diff <base>...<head>`; "
             "past the size bound, the hunks the evidence cites first and the rest named:\n")
 #: The most locations one refusal records as cited (`citations`).
 MAX_CITES = 50
@@ -188,17 +189,18 @@ RED_CHARS = 20000
 GATE_POLL_SECONDS = 0.2
 
 
-def started_run(proc: subprocess.Popen[str], text: str, limit: float, deadline: float) -> tuple[str, str]:
-    """A gate's (stdout, stderr), its own `limit` charged from its GATE_STARTED line and the step's
-    `deadline` over the whole run. Queued time counts only against the deadline: at the deadline a
-    gate that has not started raises GateNotStarted, one that has raises TimeoutExpired."""
-    out: list[str] = []
-    err: list[str] = []
+def started_run(proc: subprocess.Popen[bytes], text: bytes, limit: float,
+                deadline: float) -> tuple[bytes, bytes]:
+    """A gate's (stdout, stderr) bytes, its own `limit` charged from its GATE_STARTED line and the
+    step's `deadline` over the whole run. Queued time counts only against the deadline: at the
+    deadline a gate that has not started raises GateNotStarted, one that has raises TimeoutExpired."""
+    out: list[bytes] = []
+    err: list[bytes] = []
     started: list[float] = []
 
-    def read(stream: Iterable[str], into: list[str], watch: bool) -> None:
+    def read(stream: Iterable[bytes], into: list[bytes], watch: bool) -> None:
         for line in stream:
-            if watch and not started and line.strip() == GATE_STARTED:
+            if watch and not started and line.strip() == GATE_STARTED.encode():
                 started.append(time.monotonic())
             else:
                 into.append(line)
@@ -223,7 +225,7 @@ def started_run(proc: subprocess.Popen[str], text: str, limit: float, deadline: 
             raise
     for reader in readers:
         reader.join()
-    return "".join(out), "".join(err)
+    return b"".join(out), b"".join(err)
 
 
 def commit_message(payload: dict[str, Any], route: dict[str, Any]) -> str:
@@ -481,14 +483,29 @@ def gate_evidence(exc: CommandFailed) -> str:
 
 def citations(paths: list[str], text: str) -> list[Cite]:
     """Pure. The locations `text` cites among `paths` (a draft's changed paths, exactly as Git names
-    them): each literal `<path>:<line>`, `<path>:<first>-<last>` or `<path>::` (the whole file, as
-    lines 0-0), at most MAX_CITES. Matched on the raw evidence, never its display line, so any valid
-    path keeps its identity (2026-12-15: a gate citing `x\rcited.txt:201` reached the brief as
-    `x | cited.txt:201`, and the cited hunk was dropped as filler)."""
-    found: dict[tuple[str, int, int], None] = {}
+    them): each `<path>:<line>`, `<path>:<first>-<last>` or `<path>::` (the whole file, as lines
+    0-0), at most MAX_CITES. A path matches only whole: an occurrence that is the tail of a longer
+    path in the text (after a `/`, or the end of another changed path) is that path's, never this
+    one's. A bare file name matches only when exactly one changed path has it. Matched on the raw
+    evidence, never its display line, so any valid path keeps its identity (2026-12-15: a gate
+    citing `x\rcited.txt:201` reached the brief as `x | cited.txt:201`; `pkg/mod.py:201` also
+    cited a changed `mod.py`)."""
+    names: dict[str, list[str]] = {}
     for path in paths:
-        for m in re.finditer(re.escape(path) + r"(?::([0-9]{1,7})(?:-([0-9]{1,7}))?(?![0-9])|::)", text):
+        names.setdefault(path.rsplit("/", 1)[-1], []).append(path)
+    keys = {path: path for path in paths}
+    keys.update({name: hits[0] for name, hits in names.items() if len(hits) == 1 and name not in keys})
+    found: dict[tuple[str, int, int], None] = {}
+    for key, path in keys.items():
+        for m in re.finditer(re.escape(key) + r"(?::([0-9]{1,7})(?:-([0-9]{1,7}))?(?![0-9])|::)", text):
+            start = m.start()
+            if text[start - 1:start] == "/" or any(
+                    longer != key and longer.endswith(key) and text[:start + len(key)].endswith(longer)
+                    for longer in paths):
+                continue
             found[(path, int(m[1] or 0), int(m[2] or m[1] or 0))] = None
+            if len(found) == MAX_CITES:
+                break
     return [Cite(path=path, first=first, last=last) for path, first, last in list(found)[:MAX_CITES]]
 
 
@@ -544,19 +561,19 @@ class GitAdapters:
                 environment: dict[str, str] | None = None, timeout: float | None = None,
                 deadline: float | None = None, raw: bool = False) -> str:
         """`argv`'s stdout. With a `deadline` it is a landing gate: `timeout` runs from its start
-        line (`started_run`), never past the deadline. `raw` keeps the child's bytes: no newline
-        translation and no strip, decoded with `os.fsdecode`, so a `-z` listing splits on NUL
-        exactly as the child wrote it (a text pipe turns a `\r` in a path into `\n`)."""
-        if raw and deadline is not None:
-            raise ValueError("a raw command is never a landing gate")
+        line (`started_run`), never past the deadline. A gate and a `raw` command keep the child's
+        bytes, decoded with `os.fsdecode` and never newline-translated, so a path the output names
+        keeps a `\r` (a gate's plain-text verdict is read for citations, `gate_evidence`) and a `-z`
+        listing splits on NUL exactly as the child wrote it; `raw` also leaves it unstripped."""
+        binary = raw or deadline is not None
         with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=not raw,
+                              stderr=subprocess.PIPE, text=not binary,
                               env={**child_environment(), **(environment or {})}) as proc:
             try:
-                sent_text: str | bytes = os.fsencode(text) if raw else text
                 got: tuple[str | bytes, str | bytes] = (
-                    proc.communicate(sent_text, timeout=timeout or self.timeout) if deadline is None
-                    else started_run(proc, text, timeout or self.timeout, deadline))
+                    proc.communicate(os.fsencode(text) if binary else text, timeout=timeout or self.timeout)
+                    if deadline is None
+                    else started_run(proc, os.fsencode(text), timeout or self.timeout, deadline))
             except BaseException:
                 proc.kill()
                 proc.wait()
@@ -648,17 +665,18 @@ class GitAdapters:
         return bullets(EARLIER, [f"failed {code(r)} (evidence withheld from a public-only model: {why})"
                                  for r in reasons])
 
-    def rejected_changes(self, name: str, repo: Path, base: str, texts: list[str]) -> str:
-        """Deterministic. The brief on each refused pushed draft that `texts` (earlier failures, or an
-        agent job's stop) names (REJECTED): its changes against the base, read with fixed Git commands
-        in the parent repository, so a lane with no Git still sees the code its evidence cites
-        (2026-12-15: a review finding citing those lines reached a tool-loop lane as a Git command
-        it could not run). A public-only model gets them only when they pass the publication check."""
+    def rejected_changes(self, name: str, repo: Path, base: str, recorded: object) -> str:
+        """Deterministic. The brief on each refused pushed draft in the item's history (REJECTED):
+        its changes against the base, read with fixed Git commands in the parent repository, so a
+        lane with no Git still sees the code its evidence cites (2026-12-15: a review finding citing
+        those lines reached a tool-loop lane as a Git command it could not run). `recorded` is the
+        runner's records of those drafts (`Claim.rejected`), validated here as they cross into the
+        adapter; reason text is never read for them, so a finding cannot name a draft or a line.
+        A public-only model gets them only when they pass the publication check."""
         drafts: dict[tuple[str, str], list[Cite]] = {}
-        for text in texts:
-            for head, branch, found in rejected_drafts(text):
-                known = drafts.setdefault((head, branch), [])
-                known += [c for c in found if c not in known]
+        for draft in validated(REJECTED_DRAFTS, recorded):
+            known = drafts.setdefault((draft["head"], draft["branch"]), [])
+            known += [c for c in draft["cites"] if c not in known]
         parts: list[str] = []
         room = REVIEW_DIFF_BYTES
         for (head, branch), cited in reversed(drafts.items()):
@@ -847,10 +865,8 @@ class GitAdapters:
         try:
             base = self.fetched(repo, route["base"])
             failures = payload.get("failures")
-            # Every counted failure, and an agent job's stop: a fix job is briefed with each refused
-            # draft its item's history names, not only one its stop's evidence happens to name.
-            drafts = self.rejected_changes(name, repo, base, [
-                *(str(f) for f in failures if f), job] if _is_list(failures) else [job])
+            # A retry and a fix job alike: every refused draft the item's history records.
+            drafts = self.rejected_changes(name, repo, base, payload.get("rejected") or [])
             prompt = (AGENT_JOB + job[:FAILURE_CHARS] + "\n" + drafts + PROPOSAL + NO_CHANGE
                       + bullets(UNPUSHABLE, list(unpushable)) if job else
                       "Implement only this issue in the current isolated worktree. Do not push, merge, "

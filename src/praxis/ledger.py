@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, TypeGuard, assert_never
@@ -14,7 +14,7 @@ import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
 from praxis.models import marks, words
-from praxis.records import CITES, COMPLEXITIES, SHA, VISIBILITIES, Cite, Issue, validated
+from praxis.records import COMPLEXITIES, SHA, VISIBILITIES, Issue
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
@@ -134,6 +134,11 @@ NO_RETRY_SPENT = "|".join(f"({pattern})" for pattern, action in REASONS.values()
 #: The counted failures of an item, oldest first: the send-back note its next drafter is given.
 FAILURES = ("(SELECT coalesce(jsonb_agg(h->>'reason'),'[]'::jsonb) FROM jsonb_array_elements(history) h "
             "WHERE h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s)")
+#: Each refused pushed draft in an item's history, oldest first: the `rejected` record the runner
+#: wrote in that needs_fix entry's evidence (`run.Runner.carry`), never anything read from a reason.
+REJECTED = ("(SELECT coalesce(jsonb_agg(e.h->'evidence'->'rejected' ORDER BY e.n),'[]'::jsonb) FROM "
+            "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE e.h->>'stage'='needs_fix' "
+            "AND e.h->'evidence' ? 'rejected')")
 #: The lane that drafted an item's last counted failure, or NULL: the retry goes to another model.
 LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT e.h->>'run' FROM "
                 "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE e.h->>'stage'='needs_fix' "
@@ -241,36 +246,18 @@ def previous_stages(stage: AdvanceStage) -> list[ActiveStage]:
             return ["reviewed"]
         case _:
             assert_never(stage)
-#: A refused pushed draft as a review or checks failure names it (`rejected`): its exact head on its
-#: branch, then what the evidence cites in it. The adapters read the draft's changes from it for the
-#: next drafter or agent job, the cited hunks first.
-REJECTED_DRAFT = re.compile(rf" ({SHA.pattern}) on ([A-Za-z0-9][A-Za-z0-9._/-]{{0,199}})")
-CITING = " citing "
 
 
-def rejected(head: str, branch: str, cited: object = None) -> str:
-    """Pure. Where a pushed draft that review or checks refused stays readable: its exact head on its
-    pushed branch, and the locations its evidence cites (`records.Cite`) as JSON, which keeps every
-    path byte (a display line folds a `\r` or `\n` in a path to ` | `). The findings cite that
-    draft's lines, and the next drafter or agent job starts at the base, so a reason without it asks
-    for a fix to code no one can see (2026-12-15: an agent fix job on alpha-engine-config-I14111
-    stopped spec_blocked asking for "the rejected head or diff"). Citations that are not the record
-    refuse with a ValueError."""
-    found = validated(CITES, cited or [])
-    return f" {head} on {branch}" + (CITING + json.dumps(found) if found else "")
+def rejected(head: str, branch: str) -> str:
+    """Pure. The display of a pushed draft that review or checks refused, in its needs_fix reason:
+    its exact head on its pushed branch. The record itself is the refusal's history evidence
+    (`records.RejectedDraft`, read back as `Claim.rejected`); this text is never parsed. The findings
+    cite that draft's lines, and the next drafter or agent job starts at the base, so a reason
+    without it asks for a fix to code no one can see (2026-12-15: an agent fix job on
+    alpha-engine-config-I14111 stopped spec_blocked asking for "the rejected head or diff")."""
+    return f" {head} on {branch}"
 
 
-def rejected_drafts(text: str) -> list[tuple[str, str, list[Cite]]]:
-    """Pure. Each refused draft `text` names (`rejected`): its head, branch and citations; a
-    citation list that is not the record reads as none."""
-    drafts: list[tuple[str, str, list[Cite]]] = []
-    for m in REJECTED_DRAFT.finditer(text):
-        found: list[Cite] = []
-        if text.startswith(CITING, m.end()):
-            with suppress(ValueError):
-                found = validated(CITES, json.JSONDecoder().raw_decode(text, m.end() + len(CITING))[0])
-        drafts.append((m[1], m[2], found))
-    return drafts
 #: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
 #: failure, and returned to ready by `admit` when intake admits the issue again.
 WITHDRAWN = "withdrawn"
@@ -356,6 +343,9 @@ class Claim:
     #: An agent job: the `TO_AGENT` reason the item stopped with (its action, code and evidence),
     #: which is the job's brief; "" for an ordinary draft.
     job: str = ""
+    #: Each refused pushed draft in the item's history, oldest first (`REJECTED`): the record the
+    #: runner wrote with that refusal (`records.RejectedDraft`), unvalidated until the adapter reads it.
+    rejected: tuple[object, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -670,7 +660,7 @@ class Ledger:
               ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1) p
             WHERE (repo,issue)=(pick_repo,pick_issue)
             RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
-              """ + FAILURES + """ AS failures,pick_job AS job),
+              """ + FAILURES + """ AS failures,pick_job AS job,""" + REJECTED + """ AS rejected),
             recorded AS (
               INSERT INTO praxis.runs
                 (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
@@ -683,7 +673,7 @@ class Ledger:
              NO_RETRY_SPENT, token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
-                     rows[0]["job"]) if rows else None
+                     rows[0]["job"], tuple(rows[0]["rejected"])) if rows else None
 
     def assert_owned(self, claim: Claim) -> None:
         rows = self._execute("""

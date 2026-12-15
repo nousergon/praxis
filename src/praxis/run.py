@@ -32,7 +32,7 @@ from praxis.ledger import (
 )
 from praxis.models import Meter, argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
-from praxis.records import COMPLEXITIES, VISIBILITIES
+from praxis.records import COMPLEXITIES, REJECTED_DRAFT, VISIBILITIES, validated
 
 SettledKind = Literal["found_done", "proposal"]
 RefusalStep = Literal["draft", "land"]
@@ -119,6 +119,15 @@ class CommandAdapters:
         if not _is_dict(result):
             raise TypeError("adapter must return a JSON object")
         return result
+
+
+def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str, Any]:
+    """Pure. A review or checks refusal's evidence with the refused pushed draft's record added
+    (`records.RejectedDraft`): its head, branch and the locations the step's raw evidence cites
+    (`cites`), validated before it is written. The next draft or agent job reads this record back
+    (`Claim.rejected`), never the reason text, which carries the reviewer's or gate's own words."""
+    record = validated(REJECTED_DRAFT, {"head": head, "branch": branch, "cites": evidence.get("cites") or []})
+    return {**evidence, "rejected": record}
 
 
 def review_evidence(review: dict[str, Any]) -> str:
@@ -616,7 +625,8 @@ class Runner:
                                    "issue": claim.issue, "claim": claim.token,
                                    "specification": claim.specification, "lane": self.lane,
                                    "run_id": claim.token, "draft_family": self.draft_family,
-                                   "failures": list(claim.failures), "job": claim.job}
+                                   "failures": list(claim.failures), "job": claim.job,
+                                   "rejected": list(claim.rejected)}
         started = time.monotonic()
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started
@@ -645,15 +655,16 @@ class Runner:
         if (review.get("head") != head or review.get("family") != self.review_family
                 or (not waiver and review.get("family") == self.draft_family)
                 or review.get("verdict") != ("waived" if waiver else "pass")):
-            return "needs_fix", self.fail(claim, review, reason="review did not pass at the exact head"
-                                          + rejected(head, branch, review.get("cites"))
-                                          + review_evidence(review))
+            return "needs_fix", self.fail(claim, refused_draft(review, head, branch),
+                                          reason="review did not pass at the exact head"
+                                          + rejected(head, branch) + review_evidence(review))
         self.ledger.advance(claim, "reviewed", head=head, evidence=review)
         check = self.call(claim, "check", payload)
         if check.get("head") != head or check.get("passed") is not True:
             detail = check.get("detail")
-            return "needs_fix", self.fail(claim, check, reason="checks did not pass at the exact head"
-                                          + rejected(head, branch, check.get("cites"))
+            return "needs_fix", self.fail(claim, refused_draft(check, head, branch),
+                                          reason="checks did not pass at the exact head"
+                                          + rejected(head, branch)
                                           + (": " + detail if isinstance(detail, str) and detail else ""))
         receipt = self.call(claim, "land", payload)
         if reason := self.refused(claim, "land", receipt):
