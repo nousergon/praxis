@@ -85,6 +85,10 @@ PROPOSAL_REFUSED = "proposal refused by review"
 #: it stops the item for a person (`AGENT_JOB_FAILED`), and this prefix makes it countable apart
 #: from a refusal of a proposal that broke the contract (2026-12-14: 12 of 63 needs_fix in 24 hours).
 PROPOSAL_REFUSED_VALID = PROPOSAL_REFUSED + " of a contract-valid proposal: "
+#: How the runner's reason leads when review or the landing gate refuses a pushed draft: the only two
+#: refusals that write a refused draft's record (`run.Runner.refuse`, REJECTED).
+REVIEW_REFUSED = "review did not pass at the exact head"
+CHECKS_REFUSED = "checks did not pass at the exact head"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
@@ -111,8 +115,8 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     #: The item has no reviewer of another family: drafting it could only spend calls on a review that
     #: cannot pass, so the claim refuses before any draft. A person configures the reviewer.
     "no_cross_family_reviewer": (r"^no_cross_family_reviewer\b", PARK),
-    "checks_red": (r"draft checks red|^checks did not pass at the exact head", RETRY),
-    "review_findings": (r"^review did not pass at the exact head", RETRY),
+    "checks_red": (r"draft checks red|^" + CHECKS_REFUSED, RETRY),
+    "review_findings": (r"^" + REVIEW_REFUSED, RETRY),
     "merge_closed": (r"^pull request closed unmerged", PARK),
     "merge_ejected": (r"^merge queue ejected the pull request", RETRY),
     "merge_unknown": (r"^pull request state unknown", PARK),
@@ -135,9 +139,12 @@ NO_RETRY_SPENT = "|".join(f"({pattern})" for pattern, action in REASONS.values()
 FAILURES = ("(SELECT coalesce(jsonb_agg(h->>'reason'),'[]'::jsonb) FROM jsonb_array_elements(history) h "
             "WHERE h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s)")
 #: Each refused pushed draft in an item's history, oldest first: the `rejected` record the runner
-#: wrote in that needs_fix entry's evidence (`run.Runner.carry`), never anything read from a reason.
+#: wrote in the evidence of a review or checks refusal (`run.Runner.refuse`), selected by that
+#: refusal's reason, never by the evidence's shape: an entry of any other kind is not read.
 REJECTED = ("(SELECT coalesce(jsonb_agg(e.h->'evidence'->'rejected' ORDER BY e.n),'[]'::jsonb) FROM "
             "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE e.h->>'stage'='needs_fix' "
+            f"AND (starts_with(e.h->>'reason','{REVIEW_REFUSED}') "
+            f"OR starts_with(e.h->>'reason','{CHECKS_REFUSED}')) "
             "AND e.h->'evidence' ? 'rejected')")
 #: The lane that drafted an item's last counted failure, or NULL: the retry goes to another model.
 LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT e.h->>'run' FROM "

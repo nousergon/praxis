@@ -17,11 +17,13 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, TypeGuard, assert_never
 
 from praxis.ledger import (
+    CHECKS_REFUSED,
     FOUND_DONE,
     PROPOSAL_REFUSED,
     PROPOSAL_REFUSED_VALID,
     REASONS,
     REFILED,
+    REVIEW_REFUSED,
     SHA,
     Claim,
     Issue,
@@ -122,12 +124,13 @@ class CommandAdapters:
 
 
 def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str, Any]:
-    """Pure. A review or checks refusal's evidence with the refused pushed draft's record added
-    (`records.RejectedDraft`): its head, branch and the locations the step's raw evidence cites
-    (`cites`), validated before it is written. The next draft or agent job reads this record back
-    (`Claim.rejected`), never the reason text, which carries the reviewer's or gate's own words."""
+    """Pure. A review or checks refusal's evidence as it is written: the step's evidence with its
+    loose `cites` consumed into the refused pushed draft's record (`records.RejectedDraft`: head,
+    branch and the locations the step's raw evidence cites), validated, so the record is the one
+    copy. The next draft or agent job reads it back (`Claim.rejected`), never the reason text, which
+    carries the reviewer's or gate's own words."""
     record = validated(REJECTED_DRAFT, {"head": head, "branch": branch, "cites": evidence.get("cites") or []})
-    return {**evidence, "rejected": record}
+    return {**{k: v for k, v in evidence.items() if k != "cites"}, "rejected": record}
 
 
 def review_evidence(review: dict[str, Any]) -> str:
@@ -456,8 +459,16 @@ class Runner:
         """A certain needs_fix with its reason and evidence; returns the reason, led by
         `PROPOSAL_REFUSED_VALID` when it refuses a contract-valid proposal."""
         reason = self.settled_reason(reason, evidence)
+        # A refused draft's record is written only by `refuse`: no other evidence may carry one.
+        evidence = {k: v for k, v in evidence.items() if k != "rejected"}
         self.ledger.advance(claim, "needs_fix", reason=reason, evidence=evidence,
                             job_failure=job_failure)
+        return reason
+
+    def refuse(self, claim: Claim, evidence: dict[str, Any], head: str, branch: str, reason: str) -> str:
+        """The one writer of a refused pushed draft's record: a review or checks refusal (`reason`
+        leads with `REVIEW_REFUSED` or `CHECKS_REFUSED`, by which `ledger.REJECTED` selects it)."""
+        self.ledger.advance(claim, "needs_fix", reason=reason, evidence=refused_draft(evidence, head, branch))
         return reason
 
     @staticmethod
@@ -655,17 +666,15 @@ class Runner:
         if (review.get("head") != head or review.get("family") != self.review_family
                 or (not waiver and review.get("family") == self.draft_family)
                 or review.get("verdict") != ("waived" if waiver else "pass")):
-            return "needs_fix", self.fail(claim, refused_draft(review, head, branch),
-                                          reason="review did not pass at the exact head"
-                                          + rejected(head, branch) + review_evidence(review))
+            return "needs_fix", self.refuse(claim, review, head, branch,
+                                            REVIEW_REFUSED + rejected(head, branch) + review_evidence(review))
         self.ledger.advance(claim, "reviewed", head=head, evidence=review)
         check = self.call(claim, "check", payload)
         if check.get("head") != head or check.get("passed") is not True:
             detail = check.get("detail")
-            return "needs_fix", self.fail(claim, refused_draft(check, head, branch),
-                                          reason="checks did not pass at the exact head"
-                                          + rejected(head, branch)
-                                          + (": " + detail if isinstance(detail, str) and detail else ""))
+            return "needs_fix", self.refuse(claim, check, head, branch,
+                                            CHECKS_REFUSED + rejected(head, branch)
+                                            + (": " + detail if isinstance(detail, str) and detail else ""))
         receipt = self.call(claim, "land", payload)
         if reason := self.refused(claim, "land", receipt):
             return "needs_fix", reason

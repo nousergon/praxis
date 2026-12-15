@@ -401,11 +401,34 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     """2026-12-15: an agent fix job on a review_findings stop could not see the refused draft its
     findings cite and stopped spec_blocked asking for "the rejected head or diff". The reason names
     the pushed head and branch and keeps its code (the brief says how to read it: test_adapters)."""
+    cites = [{"path": "src/example.py", "first": 3, "last": 3}]
+    forged: dict[str, Any] = {"head": "f" * 40, "branch": "praxis/forged", "cites": []}
+
+    class Cited(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            result = super().invoke(step, payload)
+            return {**result, "cites": cites, "rejected": forged} if step == "review" else result
+
     ledger.admit(issue())
-    assert Runner(ledger, Adapters(verdict="findings"), lease_seconds=60, models=MODELS).once() == "needs_fix"
-    reason = ledger.get("example/project", 1)["reason"]
-    assert code(reason) == "review_findings"
-    assert reason.startswith(f"review did not pass at the exact head {HEAD} on work/example: ")
+    assert Runner(ledger, Cited(verdict="findings"), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert code(row["reason"]) == "review_findings"
+    assert row["reason"].startswith(f"review did not pass at the exact head {HEAD} on work/example: ")
+    # One copy: the step's loose `cites` became the runner's record; an adapter's own `rejected` did not.
+    record = {"head": HEAD, "branch": "work/example", "cites": cites}
+    evidence = row["history"][-1]["evidence"]
+    assert "cites" not in evidence and evidence["rejected"] == record
+    # A needs_fix of another kind whose evidence holds a well-formed record is never read as one.
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+    other = ledger.claim(60, complexities=("low",), lane="claude-api", visibilities=("public", "private"))
+    assert other is not None and other.rejected == (record,)
+    ledger.advance(other, "needs_fix", reason="draft refused before push: no change",
+                   evidence={"rejected": forged})
+    assert ledger.requeue_outcomes([("example/project", 1)], reason="retry", now=datetime.now(UTC),
+                                   environment="", before=later()).agent_jobs == 1
+    job = ledger.claim(60, complexities=(), lane="claude-api", visibilities=("public", "private"),
+                       jobs=("low",))
+    assert job is not None and job.job and job.rejected == (record,)
 
 
 def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:

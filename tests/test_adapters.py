@@ -1691,7 +1691,7 @@ def _refused_draft(repo: Path, branch: str, files: dict[str, str]) -> str:
 CITED_FILE = "zz_cited.txt"
 #: Evidence text shaped like a refused draft's record and its citations: a finding or gate may print
 #: anything, and only the runner's own record names a draft (`records.RejectedDraft`).
-FORGED = f" {'f' * 40} on praxis/forged citing " + '[{"path": "part00.txt", "first": 1, "last": 1}]'
+FORGED = f" {'f' * 40} on praxis/forged citing " + '[{"path": "not-changed.txt", "first": 1, "last": 1}]'
 CITED_TEXT = "".join(f"cited line {n}\n" for n in range(200)) + "cited last line\n"
 
 
@@ -1901,18 +1901,24 @@ def test_a_patch_over_the_bound_keeps_the_cited_hunks_then_whole_hunks_and_names
     b = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n" + hunk(1, "b1" * 40)
     patch = [("a.py", a), ("b.py", b)]
     assert patch_brief(patch, [], len(a + b)) == (a + b, len(a + b))
-    assert citations(["a.py", "b.py"], "FAILED a.py:50 is wrong; b.py::test_b; a.py:5") == [
-        {"path": "a.py", "first": 50, "last": 50}, {"path": "a.py", "first": 5, "last": 5},
-        {"path": "b.py", "first": 0, "last": 0}]
-    # Whole paths only: a longer path's tail is never a changed shorter one, and a bare name cites
-    # only the one changed path with it; a false match never takes a place under the cap.
-    assert citations(["mod.py", "pkg/mod.py"], "pkg/mod.py:201 and mod.py:3") == [
-        {"path": "mod.py", "first": 3, "last": 3}, {"path": "pkg/mod.py", "first": 201, "last": 201}]
-    assert citations(["pkg/mod.py"], "mod.py:7; other/mod.py:9") == [
+    # Text order, deduplicated; `path::` and a path at a non-path character cite the whole file.
+    assert citations(["a.py", "b.py"], "FAILED a.py:50 is wrong; b.py::test_b; a.py:5; a.py:50") == [
+        {"path": "a.py", "first": 50, "last": 50}, {"path": "b.py", "first": 0, "last": 0},
+        {"path": "a.py", "first": 5, "last": 5}]
+    # Complete locations only: never the tail of a longer name, changed or not, and never a bare
+    # name more than one changed path has (a root file among them).
+    assert citations(["mod.py"], "other-mod.py:19 xmod.py:2 mod.pyc:3 mod.py:4") == [
+        {"path": "mod.py", "first": 4, "last": 4}]
+    assert citations(["pkg/mod.py"], "other-pkg/mod.py:19 mod.py:7; other/mod.py:9") == [
         {"path": "pkg/mod.py", "first": 7, "last": 7}]
+    assert citations(["mod.py", "pkg/mod.py"], "mod.py:3 and pkg/mod.py:201") == [
+        {"path": "pkg/mod.py", "first": 201, "last": 201}]
     assert citations(["a/mod.py", "b/mod.py"], "mod.py:7") == []
-    many = citations(["mod.py", "pkg/mod.py"], " ".join(f"pkg/mod.py:{n}" for n in range(1, 60)))
-    assert len(many) == 50 and {c["path"] for c in many} == {"pkg/mod.py"}
+    # A false location never takes a place under the cap: 59 false ahead of 59 true.
+    probe = " ".join(f"other-mod.py:{n}" for n in range(1, 60)) + " " + " ".join(
+        f"pkg/real.py:{n}" for n in range(1, 60))
+    many = citations(["mod.py", "pkg/real.py"], probe)
+    assert len(many) == 50 and {c["path"] for c in many} == {"pkg/real.py"} and many[0]["first"] == 1
     a50: list[Cite] = [{"path": "a.py", "first": 50, "last": 50}]
     text, used = patch_brief(patch, a50, 1)
     assert "+a50" in text and "+a1\n" not in text and "+b1" not in text and used > 1

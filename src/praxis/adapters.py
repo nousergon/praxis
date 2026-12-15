@@ -481,32 +481,41 @@ def gate_evidence(exc: CommandFailed) -> str:
     return "\n".join([*(map(str, failing) if _is_list(failing) else []), str(detail or "")])
 
 
+def _path_char(char: str) -> bool:
+    """A character that may continue a path token in evidence text."""
+    return char.isalnum() or char in "-_./"
+
+
 def citations(paths: list[str], text: str) -> list[Cite]:
     """Pure. The locations `text` cites among `paths` (a draft's changed paths, exactly as Git names
-    them): each `<path>:<line>`, `<path>:<first>-<last>` or `<path>::` (the whole file, as lines
-    0-0), at most MAX_CITES. A path matches only whole: an occurrence that is the tail of a longer
-    path in the text (after a `/`, or the end of another changed path) is that path's, never this
-    one's. A bare file name matches only when exactly one changed path has it. Matched on the raw
-    evidence, never its display line, so any valid path keeps its identity (2026-12-15: a gate
-    citing `x\rcited.txt:201` reached the brief as `x | cited.txt:201`; `pkg/mod.py:201` also
-    cited a changed `mod.py`)."""
+    them), in the order the text cites them, at most MAX_CITES. A location is complete: the path
+    starts the text or follows a character that cannot continue a path (`_path_char`), and is not
+    the tail of a longer changed path the text names; it ends at `:<line>`, `:<first>-<last>` (those
+    lines) or at a character that cannot continue a path (the whole file, as lines 0-0). A bare file
+    name (no `/`) stands for the one changed path with that name, and matches nothing when more than
+    one changed path has it, a root file among them. Only true locations are collected, deduplicated,
+    then capped. Matched on the raw evidence, never its display line, so any valid path keeps its
+    identity (2026-12-15: a gate citing `x\rcited.txt:201` reached the brief as `x | cited.txt:201`;
+    `other-mod.py:19` cited a changed `mod.py`)."""
     names: dict[str, list[str]] = {}
     for path in paths:
         names.setdefault(path.rsplit("/", 1)[-1], []).append(path)
-    keys = {path: path for path in paths}
+    keys = {path: path for path in paths if "/" in path or len(names[path]) == 1}
     keys.update({name: hits[0] for name, hits in names.items() if len(hits) == 1 and name not in keys})
-    found: dict[tuple[str, int, int], None] = {}
+    found: list[tuple[int, str, int, int]] = []
     for key, path in keys.items():
-        for m in re.finditer(re.escape(key) + r"(?::([0-9]{1,7})(?:-([0-9]{1,7}))?(?![0-9])|::)", text):
-            start = m.start()
-            if text[start - 1:start] == "/" or any(
-                    longer != key and longer.endswith(key) and text[:start + len(key)].endswith(longer)
-                    for longer in paths):
+        for m in re.finditer(re.escape(key) + r"(?::([0-9]{1,7})(?:-([0-9]{1,7}))?)?", text):
+            start, end = m.start(), m.end()
+            lines = m[1] is not None
+            if ((start and _path_char(text[start - 1]))
+                    or (not lines and end < len(text) and _path_char(text[end]))
+                    or (lines and end < len(text) and (text[end].isalnum() or text[end] == "_"))
+                    or any(longer != key and longer.endswith(key) and text[:start + len(key)].endswith(longer)
+                           for longer in paths)):
                 continue
-            found[(path, int(m[1] or 0), int(m[2] or m[1] or 0))] = None
-            if len(found) == MAX_CITES:
-                break
-    return [Cite(path=path, first=first, last=last) for path, first, last in list(found)[:MAX_CITES]]
+            found.append((start, path, int(m[1] or 0), int(m[2] or m[1] or 0)))
+    unique = dict.fromkeys((path, first, last) for _, path, first, last in sorted(found))
+    return [Cite(path=path, first=first, last=last) for path, first, last in list(unique)[:MAX_CITES]]
 
 
 def red_detail(exc: CommandFailed) -> str:
