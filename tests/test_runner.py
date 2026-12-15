@@ -9,7 +9,7 @@ from test_runner_ledger import issue, later
 from test_runner_ledger import ledger as ledger
 
 from praxis.ledger import Ledger, code
-from praxis.models import table
+from praxis.models import COMPLEXITIES, table
 from praxis.run import NO_STATE_STEP, Runner
 
 HEAD = "a" * 40
@@ -843,6 +843,20 @@ def test_an_agent_lane_files_a_reviewed_split_and_the_item_ends_refiled(ledger: 
     assert ledger.get("example/project", 2)["stage"] == "ready"
 
 
+def test_agent_lane_claims_low_mid_agent_jobs(ledger: Ledger) -> None:
+    """An agent lane whose model drafts only high items left every low and mid item stopped for an
+    agent without a lane. An agent job pushes no draft, so the lane takes it at any complexity, while
+    its ready claims keep the model's own draft complexities."""
+    job = stop_for_an_agent(ledger)
+    models = {**MODELS, "codex": {**MODELS["codex"], "draft": ["high"]}}
+    adapters = JobAdapters()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=models, agents=["codex"])
+    assert runner.once() == "refiled"
+    assert adapters.payloads["draft"]["job"] == job
+    assert runner.once() == "idle"
+    assert ledger.get("example/project", 2)["stage"] == "ready"
+
+
 def test_a_lane_not_listed_as_an_agent_never_takes_an_agent_job(ledger: Ledger) -> None:
     stop_for_an_agent(ledger)
     adapters = JobAdapters()
@@ -861,7 +875,7 @@ def test_a_proposal_refused_by_review_parks_the_item_with_the_reviewers_reason(l
                              "proposal: review result")
     assert row["history"][-1]["evidence"]["proposal_checked"] is True
     assert ledger.requeue([("example/project", 1)], reason="intake", before=later()) == 0
-    assert ledger.claim(60, lane="claude-api", item="example/project#1", agent=True) is None
+    assert ledger.claim(60, lane="claude-api", item="example/project#1", jobs=COMPLEXITIES) is None
 
 
 def test_a_refused_proposal_says_it_met_the_contract(ledger: Ledger) -> None:

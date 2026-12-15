@@ -13,6 +13,7 @@ import psycopg2.extras
 import pytest
 
 from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode, code
+from praxis.models import COMPLEXITIES
 
 if TYPE_CHECKING:
     from praxis.run import Runner
@@ -54,7 +55,7 @@ def _must_claim(
     visibilities: tuple[str, ...] = ("public", "private"),
     item: str | None = None,
     declined: tuple[str, ...] = (),
-    agent: bool = False,
+    jobs: tuple[str, ...] = (),
 ) -> Claim:
     claim = ledger.claim(
         lease_seconds,
@@ -63,7 +64,7 @@ def _must_claim(
         visibilities=visibilities,
         item=item,
         declined=declined,
-        agent=agent,
+        jobs=jobs,
     )
     assert claim is not None
     return claim
@@ -379,57 +380,57 @@ def test_an_agent_lane_takes_an_item_stopped_for_an_agent_before_any_ready_item(
     job = stopped(ledger, 1)
     ledger.admit(issue(2, priority=0))
     assert ledger.claim(60, lane="deepseek", item="example/project#1") is None
-    claim = _must_claim(ledger, lane="codex", agent=True)
+    claim = _must_claim(ledger, lane="codex", jobs=COMPLEXITIES)
     assert (claim.issue, claim.job) == (1, job)
     assert job.startswith("to_agent: split (token_limit): ")
-    ready = _must_claim(ledger, lane="codex", agent=True)
+    ready = _must_claim(ledger, lane="codex", jobs=COMPLEXITIES)
     assert (ready.issue, ready.job) == (2, "")
 
 
 def test_legacy_proposal_review_refusal_receives_one_repair(ledger: Ledger) -> None:
     stopped(ledger, 1)
-    claim = _must_claim(ledger, lane="codex", agent=True)
+    claim = _must_claim(ledger, lane="codex", jobs=COMPLEXITIES)
     reason = "proposal refused by review: the split leaves out refunds"
     ledger.advance(claim, "needs_fix", reason=reason, evidence={"verdict": "findings"})
     keys = [("example/project", 1)]
 
     result = ledger.requeue_outcomes(keys, reason="intake", before=later())
     assert (result.ready, result.agent_jobs) == (0, 1)
-    assert ledger.claim(60, lane="codex", agent=False) is None
-    retry = _must_claim(ledger, lane="claude-api", agent=True)
+    assert ledger.claim(60, lane="codex", jobs=()) is None
+    retry = _must_claim(ledger, lane="claude-api", jobs=COMPLEXITIES)
     assert retry.job == "to_agent: fix (agent_job_failed): " + REASON_EXAMPLES["agent_job_failed"]
     ledger.advance(retry, "needs_fix", reason=reason, evidence={"proposal_checked": True})
 
     assert ledger.requeue(keys, reason="intake", before=later()) == 0
-    assert ledger.claim(60, lane="codex", agent=True) is None
+    assert ledger.claim(60, lane="codex", jobs=COMPLEXITIES) is None
     assert ledger.get(*keys[0])["reason"] == REASON_EXAMPLES["agent_job_failed"]
 
 
 def test_an_agent_job_that_fails_waits_for_a_person_never_another_agent(ledger: Ledger) -> None:
     """agent_job_failed: a job that ends without its action done is parked, so it never loops."""
     stopped(ledger, 1)
-    claim = _must_claim(ledger, lane="codex", agent=True)
+    claim = _must_claim(ledger, lane="codex", jobs=COMPLEXITIES)
     ledger.advance(claim, "needs_fix", reason="proposal refused by review: the split leaves out refunds",
                    evidence={"proposal_checked": True})
     row = ledger.get("example/project", 1)
     assert row["reason"] == REASON_EXAMPLES["agent_job_failed"]
     assert ledger.requeue([("example/project", 1)], reason="retry", before=later()) == 0
-    assert ledger.claim(60, lane="claude-api", agent=True) is None
+    assert ledger.claim(60, lane="claude-api", jobs=COMPLEXITIES) is None
     assert ledger.get("example/project", 1)["stage"] == "needs_fix"
 
 
 def test_an_agent_job_unclaimed_before_a_call_stays_stopped_for_the_next_agent(ledger: Ledger) -> None:
     job = stopped(ledger, 1)
-    ledger.unclaim(_must_claim(ledger, lane="codex", agent=True),
+    ledger.unclaim(_must_claim(ledger, lane="codex", jobs=COMPLEXITIES),
                    reason="credit closed before a call was sent")
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reason"], row["holder"]) == ("needs_fix", job, "")
-    assert _must_claim(ledger, lane="claude-api", agent=True).job == job
+    assert _must_claim(ledger, lane="claude-api", jobs=COMPLEXITIES).job == job
 
 
 def test_a_refiled_agent_job_is_terminal_with_its_receipt(ledger: Ledger) -> None:
     stopped(ledger, 1)
-    claim = _must_claim(ledger, lane="codex", agent=True)
+    claim = _must_claim(ledger, lane="codex", jobs=COMPLEXITIES)
     ledger.advance(claim, "refiled", head="c" * 40, receipt={"filed": True, "issues": [7, 8]})
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reviewed_sha"], row["receipt"]["issues"]) == ("refiled", "c" * 40, [7, 8])

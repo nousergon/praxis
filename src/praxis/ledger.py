@@ -552,16 +552,18 @@ class Ledger:
     def claim(self, lease_seconds: int, *,
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
               visibilities: tuple[str, ...] = ("public", "private"), item: str | None = None,
-              declined: tuple[str, ...] = (), agent: bool = False) -> Claim | None:
+              declined: tuple[str, ...] = (), jobs: tuple[str, ...] = ()) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
         item whose specification lists its marks and names none of them: an item admitted before
         marking says nothing about itself, so it waits for intake to refresh it (fail closed).
 
-        An `agent` lane first takes an item stopped for an agent (a needs_fix whose reason leads with
-        `TO_AGENT`), under the same filters, as an agent job whose brief is that reason (`Claim.job`)."""
+        A lane given `jobs` (an agent lane) first takes an item stopped for an agent (a needs_fix whose
+        reason leads with `TO_AGENT`) at one of those complexities, under the same visibility, mark and
+        hold filters, as an agent job whose brief is that reason (`Claim.job`). `complexities` bounds
+        only the ready items it drafts: an agent job pushes no draft, so it is not one."""
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
             raise ValueError("invalid lease duration")
-        if not complexities or not set(complexities) <= {"low", "mid", "high"}:
+        if not (complexities or jobs) or not {*complexities, *jobs} <= {"low", "mid", "high"}:
             raise ValueError("invalid complexity filter")
         if not visibilities or not set(visibilities) <= {"public", "private"}:
             raise ValueError("invalid visibility filter")
@@ -578,12 +580,13 @@ class Ledger:
             WHERE (repo,issue)=(SELECT repo,issue FROM praxis.issue_ledger c
               WHERE engine=%s AND holder='' AND lease_until IS NULL
                 AND (stage='ready' AND """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
-                     OR %s AND stage='needs_fix' AND reason LIKE %s)
+                       AND specification->>'complexity'=ANY(%s)
+                     OR stage='needs_fix' AND reason LIKE %s AND specification->>'complexity'=ANY(%s))
                 AND (SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine
                      AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()
                      AND coalesce(h.specification->>'target_repo',h.repo)
                        =coalesce(c.specification->>'target_repo',c.repo))<%s
-                AND specification->>'complexity'=ANY(%s) AND """ + VISIBILITY + """=ANY(%s)
+                AND """ + VISIBILITY + """=ANY(%s)
                 AND (%s::text IS NULL OR repo||'#'||issue=%s)
                 AND (cardinality(%s::text[])=0 OR jsonb_typeof(specification->'marks')='array'
                      AND NOT (specification->'marks') ?| %s::text[])
@@ -596,8 +599,8 @@ class Ledger:
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
-            (ENGINE, token, lease_seconds, ENGINE, NO_RETRY_SPENT, lane, agent, TO_AGENT + "%",
-             BACKOFF_CODE, ROUTE_HELD, list(complexities), list(visibilities), item, item,
+            (ENGINE, token, lease_seconds, ENGINE, NO_RETRY_SPENT, lane, list(complexities), TO_AGENT + "%",
+             list(jobs), BACKOFF_CODE, ROUTE_HELD, list(visibilities), item, item,
              list(declined), list(declined), NO_RETRY_SPENT, TO_AGENT + "%", token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),

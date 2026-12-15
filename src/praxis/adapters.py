@@ -669,7 +669,9 @@ class GitAdapters:
         self.deadline = time.monotonic() + self.step_seconds - CLOSING_SECONDS
         name = payload["lane"]
         spec = self.models[name]
-        if payload["specification"].get("complexity") not in spec["draft"]:
+        job = str(payload.get("job") or "")
+        # An agent job pushes no draft, so the model's draft complexities do not bound it.
+        if not job and payload["specification"].get("complexity") not in spec["draft"]:
             raise Refusal("drafter is not configured for this complexity")
         route, target = self.route(payload)
         repo, tree = self.context(payload)
@@ -677,7 +679,6 @@ class GitAdapters:
             raise Refusal("claim worktree already exists; inspect it before retry")
         branch, step = "praxis/" + payload["claim"], "fetch"
         unpushable = tuple(self.config.get("unpushable") or ())
-        job = str(payload.get("job") or "")
         try:
             base = self.fetched(repo, route["base"])
             prompt = (AGENT_JOB + job[:FAILURE_CHARS] + "\n" + PROPOSAL + NO_CHANGE

@@ -476,13 +476,17 @@ class Runner:
             # First an item a reviewer may see; else, under a waiver, an item it may land unreviewed.
             row = self.models[drafter]
             reviewed = tuple(v for v in seen[drafter] if any(v in seen[r] for r in reviewers))
-            lanes = ((tuple(row["draft"]), reviewed),
-                     (tuple(c for c in row["draft"] if c in waivable(rule, drafter)), tuple(seen[drafter])))
-            claim = next((c for complexities, visibilities in lanes if complexities and visibilities
+            # An agent lane takes agent jobs at every complexity: they push no draft.
+            jobs = COMPLEXITIES if drafter in self.agents else ()
+            lanes = ((tuple(row["draft"]), jobs, reviewed),
+                     (tuple(c for c in row["draft"] if c in waivable(rule, drafter)),
+                      tuple(c for c in jobs if c in waivable(rule, drafter)), tuple(seen[drafter])))
+            claim = next((c for complexities, lane_jobs, visibilities in lanes
+                          if (complexities or lane_jobs) and visibilities
                           and (c := self.ledger.claim(self.lease_seconds, complexities=complexities,
                                                       lane=drafter, visibilities=visibilities,
                                                       item=self.item, declined=tuple(row["decline"]),
-                                                      agent=drafter in self.agents))
+                                                      jobs=lane_jobs))
                           is not None), None)
             if claim is not None:
                 break

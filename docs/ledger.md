@@ -25,9 +25,10 @@ Short tracker keys require an explicit target_repo. Stop legacy producers before
 
 A needs_fix row whose reason leads with `to_agent: <action> (<code>):` (`ledger.REASONS`: split,
 rewrite, close, or fix after `ATTEMPTS` counted drafts) stopped for an agent. Only a lane listed in
-the runner configuration's `agent_lanes` claims it, before any ready item and under the same
-complexity, visibility and mark filters, as an agent job: its draft step is briefed with that reason
-instead of the implementation task and changes no file. It ends one of three ways. A `NO-CHANGE:
+the runner configuration's `agent_lanes` claims it, before any ready item, at any complexity (its
+model's `draft` complexities bound only the ready items it drafts, since an agent job pushes no
+draft) and under the same visibility, mark and hold filters, as an agent job: its draft step is
+briefed with that reason instead of the implementation task and changes no file. It ends one of three ways. A `NO-CHANGE:
 done` line takes the found-done path: the deterministic landing gate checks the current base
 (`head == base`), then `close_command` must confirm closure. No reviewer model is called. The terminal
 `found_done` row records `found_done_gate_green`, the drafter's evidence and the gate verdict; the item
