@@ -4,17 +4,15 @@ import json
 import sys
 from argparse import Namespace
 from copy import deepcopy
-from importlib.resources import files
 from itertools import product
 from pathlib import Path
 from typing import Any
 
 import pytest
-from jsonschema import Draft202012Validator
 
 from praxis.models import COMPLEXITIES, VISIBILITIES, table
 from praxis.run import runner, select
-from praxis.work_policy import adapter_main, load, schema_validator
+from praxis.work_policy import adapter_main, load
 
 
 @pytest.fixture
@@ -42,15 +40,26 @@ def policy_config(config: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def test_packaged_schema_validates_sample_and_rejects_malformed_policy(config: dict[str, Any]) -> None:
-    schema = json.loads(files("praxis").joinpath("work_policy.schema.json").read_text())
-    Draft202012Validator.check_schema(schema)
-    validator = schema_validator(schema)
-    policy = policy_config(config)["work_policy"]
-    assert validator.is_valid(policy)
-    assert not validator.is_valid({**policy, "unexpected": True})
-    policy["lanes"][0]["transport"] = "cli"
-    assert not validator.is_valid(policy)
+def test_malformed_work_policy_names_the_field_that_failed(config: dict[str, Any]) -> None:
+    supplied = policy_config(config)
+    supplied["work_policy"]["lanes"][1]["transport"] = "cli"
+    with pytest.raises(ValueError, match=r"malformed work policy: lanes\[1\]\.transport: Extra inputs"):
+        load(supplied)
+
+
+def test_policy_metadata_names_an_unknown_lane(config: dict[str, Any]) -> None:
+    supplied = policy_config(config)
+    supplied["work_policy"]["metadata"] = [{"model": "missing", "complexity": "low", "visibility": "public"}]
+    with pytest.raises(ValueError, match="policy metadata names an unknown lane"):
+        load(supplied)
+
+
+def test_policy_metadata_needs_an_aware_ruling_time(config: dict[str, Any]) -> None:
+    supplied = policy_config(config)
+    supplied["work_policy"]["metadata"] = [{"model": "first", "complexity": "low", "visibility": "public",
+                                            "ruled_at": "2026-01-02"}]
+    with pytest.raises(ValueError, match=r"metadata\[0\]\.ruled_at: needs an aware ISO time"):
+        load(supplied)
 
 
 def test_policy_absent_leaves_config_path_unchanged(config: dict[str, Any]) -> None:

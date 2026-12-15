@@ -818,7 +818,7 @@ def test_intake_defaults_are_recorded_with_the_specification_and_must_be_text(le
     assert spec["defaults"] == ["complexity defaulted to mid", "repo derived from Files"]
     bad = issue(2)
     object.__setattr__(bad, "defaults", [3])
-    with pytest.raises(ValueError, match="defaults must be a list of strings"):
+    with pytest.raises(ValueError, match=r"defaults\[0\]: Input should be a valid string"):
         bad.validate()
 
 
