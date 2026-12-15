@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from test_runner import MODELS
 
-from praxis.adapters import GitAdapters
+from praxis.adapters import PROPOSAL_REVIEW, GitAdapters
 from praxis.credit import CreditClient
 from praxis.ledger import SHA
 from praxis.process import CommandFailed, GateCouldNotRun, Refusal
@@ -1523,6 +1523,32 @@ def test_a_proposal_review_is_of_the_base_with_the_stop_and_the_proposal(
     assert adapter.invoke("review", p)["verdict"] == "pass"
     assert seen[0].startswith("An agent proposes replacing this stopped issue") and "Diff:" not in seen[0]
     assert f"Stop: {JOB}" in seen[0] and "Return the total" in seen[0]
+
+
+def test_a_proposal_reviews_ask_only_what_the_contract_leaves_open(repository: Repository) -> None:
+    """The reproduction of the 2026-12-14 refusal class: a straight rewrite of a specification
+    whose acceptance names a v1 schema and whose files do not exist at the base yet. The contract
+    admits it (`proposal_issue`), and the old rubric let a reviewer refuse it for the bundling and
+    for the open content, both of which the contract or the specification had already settled."""
+    assert "Do not report those as findings" in PROPOSAL_REVIEW
+    assert "Missing, bundled or unverifiable requirements are findings" not in PROPOSAL_REVIEW
+    for settled in ("was already checked against the proposal contract", "exactly one structured acceptance",
+                    "every listed input exists"):
+        assert settled in PROPOSAL_REVIEW
+    assert "answer the stop" in PROPOSAL_REVIEW and "cover the original acceptance" in PROPOSAL_REVIEW
+
+
+def test_a_proposal_review_records_that_the_proposal_met_the_contract(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, _, _ = repository
+    p, result = agent_job(adapter, json.dumps(SPLIT))
+    p.update(head=result["base"], base=result["base"], proposal=result["proposal"],
+             draft_family="openai", reviewer="claude-api")
+    _stub_client(adapter, monkeypatch, lambda messages: {
+        "content": [{"type": "tool_use", "name": "verdict",
+                     "input": {"verdict": "pass", "reason": "covers it"}}], "usage": {}, "model": "m"})
+    assert adapter.invoke("review", p)["proposal_checked"] is True
 
 
 def test_file_sends_the_stop_and_proposal_to_the_file_command(repository: Repository) -> None:

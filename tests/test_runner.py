@@ -52,8 +52,10 @@ class Adapters:
         if step == "draft":
             return {"head": HEAD, "branch": "work/example", "family": "openai", "target": "stage"}
         if step == "review":
-            return {"head": self.reviewed_head, "verdict": self.verdict,
-                    "family": "anthropic", "reason": "review result"}
+            # As GitAdapters.review: the field says only that this review is of a proposal, which
+            # reached it after the contract check; the verdict is the reviewer's.
+            return {"head": self.reviewed_head, "verdict": self.verdict, "reason": "review result",
+                    "family": "anthropic", "proposal_checked": bool(payload.get("proposal"))}
         if step == "check":
             return {"head": HEAD, "passed": self.checks}
         if step == "land":
@@ -855,10 +857,38 @@ def test_a_proposal_refused_by_review_parks_the_item_with_the_reviewers_reason(l
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "needs_fix"
     assert "file" not in adapters.effects
     row = ledger.get("example/project", 1)
-    assert row["reason"] == "agent job failed: proposal refused by review: review result"
+    assert row["reason"] == ("agent job failed: proposal refused by review of a contract-valid "
+                             "proposal: review result")
     assert row["history"][-1]["evidence"]["proposal_checked"] is True
     assert ledger.requeue([("example/project", 1)], reason="intake", before=later()) == 0
     assert ledger.claim(60, lane="claude-api", item="example/project#1", agent=True) is None
+
+
+def test_a_refused_proposal_says_it_met_the_contract(ledger: Ledger) -> None:
+    """The reproduction of the 2026-12-14 top needs_fix code (12 of 63 in 24 hours: a reviewer
+    refused a proposal that had already passed the proposal contract, for bundling, a schema the
+    base does not yet hold, or a step it read as unverifiable). The evidence the adapter returns
+    carries `proposal_checked`, so the reason names the refusal as one of a contract-valid
+    proposal, and a reviewer that dismisses a valid proposal is countable against its rubric.
+    Any verdict still stops the item for a person; nothing here requeues it."""
+    stop_for_an_agent(ledger)
+    adapters = JobAdapters(verdict="findings")
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == ("agent job failed: proposal refused by review of a contract-valid "
+                             "proposal: review result")
+    assert code(row["reason"]) == "agent_job_failed"
+    assert ledger.requeue([("example/project", 1)], reason="intake", before=later()) == 0
+
+
+def test_a_review_of_a_draft_is_never_labelled_a_proposal_refusal() -> None:
+    """The prefix is only for a proposal: an ordinary draft review carries no `proposal_checked`,
+    so its needs_fix reason is unchanged."""
+    review = {"verdict": "findings", "reason": "the diff weakens a guard", "proposal_checked": False}
+    assert Runner.settled_reason("review did not pass at the exact head: x", review) == (
+        "review did not pass at the exact head: x")
+    assert Runner.settled_reason("proposal refused by review: x", {"verdict": "findings"}) == (
+        "proposal refused by review: x")
 
 
 def test_a_proposal_with_no_file_command_is_a_needs_fix_before_any_review(

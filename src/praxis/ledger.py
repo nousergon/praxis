@@ -81,6 +81,11 @@ TO_AGENT = "to_agent"
 #: without its action done: a person looks next, so an agent job never loops between lanes.
 AGENT_JOB_FAILED = "agent job failed: "
 PROPOSAL_REFUSED = "proposal refused by review"
+#: The prefix of a review refusal of a proposal that met the contract. A proposal only reaches a
+#: reviewer after `proposal_issue` accepted it, so every such refusal is a reviewer's second opinion:
+#: it stops the item for a person (`AGENT_JOB_FAILED`), and this prefix makes it countable apart
+#: from a refusal of a proposal that broke the contract (2026-12-14: 12 of 63 needs_fix in 24 hours).
+PROPOSAL_REFUSED_VALID = PROPOSAL_REFUSED + " of a contract-valid proposal: "
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {

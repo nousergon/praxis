@@ -19,6 +19,7 @@ from typing import Any, Literal, Protocol, TypeGuard, assert_never
 from praxis.ledger import (
     FOUND_DONE,
     PROPOSAL_REFUSED,
+    PROPOSAL_REFUSED_VALID,
     REASONS,
     REFILED,
     SHA,
@@ -427,9 +428,24 @@ class Runner:
 
     def fail(self, claim: Claim, evidence: dict[str, Any], *, reason: str,
              job_failure: bool = True) -> str:
-        """A certain needs_fix with its reason and evidence; returns the reason."""
+        """A certain needs_fix with its reason and evidence; returns the reason, led by
+        `PROPOSAL_REFUSED_VALID` when it refuses a contract-valid proposal."""
+        reason = self.settled_reason(reason, evidence)
         self.ledger.advance(claim, "needs_fix", reason=reason, evidence=evidence,
                             job_failure=job_failure)
+        return reason
+
+    @staticmethod
+    def settled_reason(reason: str, evidence: dict[str, Any]) -> str:
+        """Pure. `reason`, led by `PROPOSAL_REFUSED_VALID` when `evidence` is a review of a proposal
+        (``evidence["proposal_checked"]``, which the adapter sets only after ``proposal_issue``
+        accepted the proposal, so every such refusal is a reviewer's second opinion of a valid
+        proposal, whichever part of the rubric it cites). The reason then names the review as the
+        cause, and a reviewer that dismissed a valid proposal becomes traceable on its own. A refusal
+        the review did not decide (the file or close command) keeps its own reason."""
+        if (evidence.get("proposal_checked") is True and reason.startswith(PROPOSAL_REFUSED)
+                and not reason.startswith(PROPOSAL_REFUSED_VALID)):
+            return PROPOSAL_REFUSED_VALID + reason[len(PROPOSAL_REFUSED):].lstrip(": ")
         return reason
 
     def pick(self) -> tuple[Claim, list[str], bool] | str:
@@ -616,8 +632,7 @@ class Runner:
                     or review.get("family") == self.draft_family or review.get("verdict") != "pass"):
                 why = review.get("reason")
                 detail = ": " + failure_tail(why) if isinstance(why, str) and why else ""
-                return "needs_fix", self.fail(claim, {**review, "proposal_checked": True},
-                                              reason=PROPOSAL_REFUSED + detail)
+                return "needs_fix", self.fail(claim, review, reason=PROPOSAL_REFUSED + detail)
             evidence = {"proposal": found, "review": review}
         receipt = self.call(claim, step, payload)
         if receipt.get(said) is False and isinstance(receipt.get("reason"), str):
