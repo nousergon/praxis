@@ -1,5 +1,6 @@
 """Real local Git repositories exercise landing, not mocked Git return values."""
 import json
+import re
 import subprocess
 import sys
 import time
@@ -10,9 +11,9 @@ from typing import Any
 import pytest
 from test_runner import MODELS
 
-from praxis.adapters import PROPOSAL_REVIEW, REVIEW_DIFF_BYTES, GitAdapters
+from praxis.adapters import PROPOSAL_REVIEW, REVIEW_DIFF_BYTES, GitAdapters, patch_brief
 from praxis.credit import CreditClient
-from praxis.ledger import SHA
+from praxis.ledger import SHA, rejected
 from praxis.process import CommandFailed, GateCouldNotRun, Refusal
 
 Repository = tuple[GitAdapters, Path, Path]
@@ -1658,11 +1659,14 @@ def test_a_review_prompt_carrying_an_operator_box_path_is_refused_for_a_public_o
         adapter.invoke("review", {**p, "reviewer": "codex", "draft_family": "anthropic", "run_id": "r"})
 
 
-def _refused_draft(repo: Path, branch: str, text: str) -> str:
-    """Push a draft that review refused to `branch` on the remote, as the runner left it; its head."""
+def _refused_draft(repo: Path, branch: str, files: dict[str, str]) -> str:
+    """Push a draft that review or checks refused to `branch` on the remote, as the runner left it;
+    its head."""
     git(repo, "checkout", "-q", "-b", branch, "origin/stage")
-    (repo / "example.txt").write_text(text)
-    git(repo, "commit", "-qam", "refused draft")
+    for path, text in files.items():
+        (repo / path).write_text(text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "refused draft")
     git(repo, "push", "-q", "origin", branch)
     head = git(repo, "rev-parse", "HEAD")
     git(repo, "checkout", "-q", "main")
@@ -1671,29 +1675,41 @@ def _refused_draft(repo: Path, branch: str, text: str) -> str:
     return head
 
 
+CITED_FILE = "zz_cited.txt"
+CITED_TEXT = "".join(f"cited line {n}\n" for n in range(200)) + "cited last line\n"
+
+
 @pytest.mark.parametrize("job", [False, True])
+@pytest.mark.parametrize("over", [False, True])
 def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
-    repository: Repository, monkeypatch: pytest.MonkeyPatch, job: bool
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, job: bool, over: bool
 ) -> None:
     """2026-12-15: review_findings named the refused draft and told the next drafter to run Git; a
     tool-loop lane has only file tools and the landing gate, so it could not read what the findings
     cite. The runner reads that draft's changes from the remote into the brief, so the model's own
-    turn holds them, and a draft the remote no longer serves is named as unreadable. The patch is
-    whole: a finding on the last hunk of a patch past the first cut (12,000 characters) was lost."""
+    turn holds them, and a draft the remote no longer serves is named as unreadable.
+
+    A patch within the bound is whole (a finding on the last hunk past a 12,000-character cut was
+    lost). A waived review lets a patch over the review bound reach a checks refusal (161,846 B,
+    its cited line last, was omitted whole): the cited hunk still reaches the brief, the brief
+    stays near the bound, and what was left out is named."""
     adapter, repo, remote = repository
-    text = "".join(f"refused line {n}\n" for n in range(2000)) + "cited last line\n"
-    head = _refused_draft(repo, "praxis/old-claim", text)
+    filler = {f"part{n:02}.txt": "".join(f"filler {n} line {k}\n" for k in range(250)) for n in range(40)}
+    head = _refused_draft(repo, "praxis/old-claim", {**(filler if over else {}), CITED_FILE: CITED_TEXT})
     patch = git(repo, "diff", "--no-ext-diff", f"origin/stage...{head}")
-    assert 12_000 < len(patch.encode()) <= REVIEW_DIFF_BYTES and patch.endswith("+cited last line")
+    section = git(repo, "diff", "--no-ext-diff", f"origin/stage...{head}", "--", CITED_FILE)
+    assert patch.endswith("+cited last line") and section.endswith("+cited last line")
+    assert (len(patch.encode()) > REVIEW_DIFF_BYTES) is over
     gone = "0" * 40
-    reason = (f"review did not pass at the exact head {head} on praxis/old-claim: "
-              "example.txt:2001 writes the wrong value")
+    # As the runner words it after a waived review, when the landing gate is red (`run.carry`).
+    reason = ("checks did not pass at the exact head" + rejected(head, "praxis/old-claim")
+              + f": FAILED test_cited - {CITED_FILE}:201 holds the wrong value")
     monkeypatch.setattr(adapter, "gate", _no_gate)
     p = payload()
     p.update(lane="claude-api", run_id="test-run",
              failures=[f"checks did not pass at the exact head {gone} on praxis/gone-claim", reason])
     if job:
-        p["job"] = "to_agent: fix (review_findings): " + reason
+        p["job"] = "to_agent: fix (checks_red): " + reason
     p["specification"]["complexity"] = "mid"
     sent: list[str] = []
 
@@ -1706,7 +1722,13 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
     brief = sent[0]
     cited = brief.index(f"=== {head} on praxis/old-claim\n")
     assert brief.index("The refused draft(s) that evidence names") < cited
-    assert f"=== {head} on praxis/old-claim\n{patch}\n" in brief  # Whole, through its last hunk.
+    if over:
+        assert section + "\n" in brief[cited:]  # The cited hunk, through its last line.
+        omitted = r"\[omitted past the brief's size bound: part\d\d\.txt \(1 of 1 hunks, \d+ B\)"
+        assert re.search(omitted, brief)
+        assert len(brief.encode()) < REVIEW_DIFF_BYTES + len(section.encode()) + 20_000
+    else:
+        assert f"=== {head} on praxis/old-claim\n{patch}\n" in brief  # Whole, through its last hunk.
     assert (f"=== {gone} on praxis/gone-claim\nits head is not readable from the remote" in brief) is not job
     assert "git fetch" not in brief  # No instruction the lane cannot carry out.
     assert git(remote, "rev-parse", "praxis/old-claim") == head
@@ -1715,18 +1737,38 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
 def test_an_older_refused_draft_that_does_not_fit_beside_newer_ones_is_named_not_cut(
     repository: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every named patch is whole or named with its size: never cut mid-hunk. Newest first."""
+    """Every hunk is whole or named with its file's size: never cut mid-hunk. Newest first."""
     adapter, repo, _ = repository
-    older = _refused_draft(repo, "praxis/older", "older\n" * 50)
-    newer = _refused_draft(repo, "praxis/newer", "newer\n")
+    older = _refused_draft(repo, "praxis/older", {"example.txt": "older\n" * 50})
+    newer = _refused_draft(repo, "praxis/newer", {"example.txt": "newer\n"})
     size = len(git(repo, "diff", "--no-ext-diff", f"origin/stage...{newer}").encode())
     monkeypatch.setattr("praxis.adapters.REVIEW_DIFF_BYTES", size + 10)
     base = git(repo, "rev-parse", "origin/stage")
     texts = [f"x {older} on praxis/older", f"y {newer} on praxis/newer"]
     brief = adapter.rejected_changes("claude-api", repo, base, texts)
     first = brief.index(f"=== {newer} on praxis/newer\n")
-    assert first < brief.index(f"=== {older} on praxis/older\nomitted: its ")
+    assert first < brief.index(f"=== {older} on praxis/older\n[omitted past the brief's size bound: "
+                               "example.txt (1 of 1 hunks, ")
     assert "+newer" in brief and "+older" not in brief
+
+
+def test_a_patch_over_the_bound_keeps_the_cited_hunks_then_whole_hunks_and_names_the_rest() -> None:
+    """Pure: the cited hunk first even past the room, then the cited file's other hunks, then any
+    other whole hunk that fits; a patch within the room is returned as it is."""
+    def hunk(start: int, body: str) -> str:
+        return f"@@ -{start},1 +{start},1 @@\n-old\n+{body}\n"
+    a = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n" + hunk(1, "a1") + hunk(50, "a50")
+    b = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n" + hunk(1, "b1" * 40)
+    patch = a + b
+    assert patch_brief(patch, [], len(patch)) == (patch, len(patch))
+    text, used = patch_brief(patch, ["FAILED a.py:50 is wrong"], 1)
+    assert "+a50" in text and "+a1\n" not in text and "+b1" not in text and used > 1
+    assert text.endswith("[omitted past the brief's size bound: a.py (1 of 2 hunks, 25 B); "
+                         "b.py (1 of 1 hunks, 103 B)]\n")
+    text, _ = patch_brief(patch, ["a.py:50"], len(a) + 5)
+    assert "+a1\n" in text and "+a50" in text and "b.py (1 of 1 hunks" in text  # Cited file next.
+    text, _ = patch_brief(patch, ["nothing parseable"], len(a))
+    assert text.startswith(a) and "b.py (1 of 1 hunks" in text  # Newest-first fill in patch order.
 
 
 def test_a_failed_draft_back_in_the_shared_queue_is_drafted_with_its_failure_note(

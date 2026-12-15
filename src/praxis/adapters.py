@@ -119,16 +119,16 @@ FAILURE_CHARS = 1500
 #: checks before the operator's `file_command` files them for intake.
 AGENT_JOB = ("This issue stopped for an agent. Do not implement it and change no files. Its stop, as "
              "`to_agent: <action> (<code>): <evidence>`:\n")
-#: The largest diff a reviewer is sent whole; a larger draft is refused unreviewed (`review`). So
-#: every refused draft a finding cites fits it whole, and a brief of those drafts is bounded by it.
+#: The largest diff a reviewer is sent whole; a larger draft is refused unreviewed (`review`). It
+#: also bounds the brief of refused drafts (REJECTED), which a reviewed draft's patch fits whole.
 REVIEW_DIFF_BYTES = 150_000
 #: The changes of each refused pushed draft a failure or stop names (`ledger.rejected`), which the
 #: runner reads from the remote with fixed Git commands and puts in the brief, so every lane sees
-#: what the evidence cites: a tool-loop lane has no Git (`credit_tools.TOOLS`). Each patch is whole,
-#: never cut: newest first while together they fit REVIEW_DIFF_BYTES, and an older one past that is
-#: named with its size. The newest always fits, since review refuses a larger diff.
-REJECTED = ("The refused draft(s) that evidence names, newest first, each whole as "
-            "`git diff <base>...<head>`:\n")
+#: what the evidence cites: a tool-loop lane has no Git (`credit_tools.TOOLS`). Newest first, within
+#: REVIEW_DIFF_BYTES together, whole hunks only (`patch_brief`): every hunk the evidence cites, then
+#: the rest of its files, then any other, and what did not fit is named with its size.
+REJECTED = ("The refused draft(s) that evidence names, newest first, as `git diff <base>...<head>`; "
+            "past the size bound, the hunks the evidence cites first and the rest named:\n")
 #: What stands for a named draft whose head the remote no longer serves.
 REJECTED_GONE = "its head is not readable from the remote"
 PROPOSAL = (
@@ -289,6 +289,62 @@ CITED_TEST = re.compile(r"([\w./-]+\.py)::(test_\w+)")
 CITED_COMMIT = re.compile(r"\b[0-9a-f]{7,40}\b")
 CITED_PULL = re.compile(
     r"(?:\bPR\s?#?|/pull/|(?<![\w/])#)([0-9]{1,7})\b")
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
+
+
+def patch_brief(patch: str, texts: list[str], room: int) -> tuple[str, int]:
+    """Pure. A unified `patch` as a brief within `room` bytes, and the bytes it used. A patch that
+    fits is returned as it is. Else it is cut only between whole hunks, chosen in this order: every
+    hunk covering a `path:line` that `texts` cite (CITED_LINES, CITED_TEST), even past `room`, so no
+    cited hunk is ever left out; then the other hunks of the cited files; then any other hunk, in
+    patch order while they fit. Each chosen file keeps its header; what was left out is named per
+    file with its hunk count and size (2026-12-15: a checks refusal after a waived review cited the
+    last line of a 161,846-byte patch, and the whole patch was omitted)."""
+    size = len(patch.encode())
+    if size <= room:
+        return patch, size
+    lines = [(path, int(a), int(b or a)) for text in texts for path, a, b in CITED_LINES.findall(text)]
+    paths = {path for path, _, _ in lines} | {path for text in texts for path, _ in CITED_TEST.findall(text)}
+
+    def named(path: str, cited: str) -> bool:
+        return path == cited or path.endswith("/" + cited)
+
+    files: list[tuple[str, str, list[tuple[int, str]]]] = []  # path, header, (rank, hunk)
+    for section in filter(None, re.split(r"(?m)^(?=diff --git )", patch)):
+        first = section.split("\n", 1)[0]
+        path = first.rsplit(" b/", 1)[-1]
+        starts = [m.start() for m in re.finditer(r"(?m)^@@ ", section)] or [len(section)]
+        header = section[:starts[0]]
+        hunks = [section[a:b] for a, b in zip(starts, [*starts[1:], len(section)], strict=True)]
+        ranked: list[tuple[int, str]] = []
+        for hunk in hunks:
+            m = HUNK.match(hunk)
+            spans = [(int(m[1]), int(m[2] or 1)), (int(m[3]), int(m[4] or 1))] if m else []
+            hit = any(named(path, cited) and any(s <= hi and lo < s + max(n, 1) for s, n in spans)
+                      for cited, lo, hi in lines)
+            ranked.append((0 if hit else 1 if any(named(path, c) for c in paths) else 2, hunk))
+        files.append((path, header, ranked))
+    chosen: set[tuple[int, int]] = set()
+    opened: set[int] = set()  # Files whose header is already counted.
+    used = 0
+    for rank in (0, 1, 2):
+        for f, (_, header, ranked) in enumerate(files):
+            for h, (hunk_rank, hunk) in enumerate(ranked):
+                cost = len(hunk.encode()) + (0 if f in opened else len(header.encode()))
+                if hunk_rank == rank and (rank == 0 or used + cost <= room):
+                    chosen.add((f, h))
+                    opened.add(f)
+                    used += cost
+    text, left = "", list[str]()
+    for f, (path, header, ranked) in enumerate(files):
+        kept = [hunk for h, (_, hunk) in enumerate(ranked) if (f, h) in chosen]
+        text += header + "".join(kept) if kept else ""
+        if len(kept) < len(ranked):
+            out = sum(len(hunk.encode()) for h, (_, hunk) in enumerate(ranked) if (f, h) not in chosen)
+            left.append(f"{path} ({len(ranked) - len(kept)} of {len(ranked)} hunks, {out} B)")
+    return text + ("[omitted past the brief's size bound: " + "; ".join(left) + "]\n" if left else ""), used
+
+
 #: Lines of context around each cited line, and the most excerpt lines a reviewer is shown.
 CONTEXT_LINES, EXCERPT_LINES = 3, 200
 #: The found-done claim a reviewer checks. The excerpts and commits are the runner's own reading of
@@ -572,13 +628,13 @@ class GitAdapters:
             with suppress(CommandFailed):  # A deleted branch may still be here from an earlier fetch.
                 self.git(repo, "fetch", "origin", "refs/heads/" + branch)
             diff = REJECTED_GONE
-            with suppress(CommandFailed, ValueError):  # ValueError: a diff over the stdout bound.
-                diff = self.git(repo, "diff", "--no-ext-diff", f"{base}...{head}")
-            size = len(diff.encode())
-            if size > room:
-                diff = f"omitted: its {size} B patch does not fit beside newer ones ({REVIEW_DIFF_BYTES} B)"
-            else:
-                room -= size
+            # Written to a file, not stdout: a patch of any size is read, then bounded by hunk.
+            with tempfile.TemporaryDirectory() as scratch, suppress(CommandFailed):
+                out = Path(scratch) / "patch"
+                self.git(repo, "diff", "--no-ext-diff", f"--output={out}", f"{base}...{head}")
+                diff, used = patch_brief(out.read_text(errors="replace"), texts, room)
+                room -= used
+            diff = diff.rstrip("\n")
             parts.append(f"=== {head} on {branch}\n{diff}\n")
         note = REJECTED + "".join(parts) if parts else ""
         if not note or "private" in self.models[name]["visibility"] or not (why := sent(note, self.config)):

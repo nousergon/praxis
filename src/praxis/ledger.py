@@ -251,7 +251,7 @@ def previous_stages(stage: AdvanceStage) -> list[ActiveStage]:
 SHA = re.compile(r"[0-9a-f]{40}")
 #: A refused pushed draft as a review or checks failure names it (`rejected`): its exact head on its
 #: branch. The adapters read the draft's changes from it for the next drafter or agent job.
-REJECTED_DRAFT = re.compile(r" ([0-9a-f]{40}) on ([A-Za-z0-9][A-Za-z0-9._/-]{0,199})")
+REJECTED_DRAFT = re.compile(rf" ({SHA.pattern}) on ([A-Za-z0-9][A-Za-z0-9._/-]{{0,199}})")
 
 
 def rejected(head: str, branch: str) -> str:
