@@ -106,6 +106,12 @@ VALID: dict[str, dict[str, Any]] = {
         "metadata": [{"model": "a", "complexity": "low", "visibility": "public", "ruling": "r",
                       "ruled_at": "2026-01-02T00:00:00+00:00", "validator_flag": "v"}],
         "draft": ["a"], "review": ["a"]},
+    "review_verdict.schema.json": {
+        "head": HEAD, "verdict": "findings", "reason": "r",
+        "findings": [{"message": "m", "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}]},
+    "gate_verdict.schema.json": {
+        "failed_step": "lint", "ok": False, "failing": ["t"], "detail": "d",
+        "locations": [{"path": "src/a.py", "startLine": 1, "endLine": 1}], "properties": {"k": "v"}},
 }
 #: Values every field is set to in turn: blanks under each regex dialect's idea of whitespace,
 #: escaping and near-escaping paths, mark, SHA and repository shapes, final line feeds (where

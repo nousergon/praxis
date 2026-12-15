@@ -17,6 +17,8 @@ from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TypeGuard, assert_never
 
+from pydantic import ValidationError
+
 from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
 from praxis.github import API, http_transport, open_pull_request, pull_state
@@ -36,9 +38,17 @@ from praxis.process import (
     masked,
 )
 from praxis.publication import decide, sent
-from praxis.records import LINE_MAX, REJECTED_DRAFTS, Cite, validated
+from praxis.records import (
+    REJECTED_DRAFTS,
+    DropReason,
+    GateVerdict,
+    Location,
+    ReviewVerdict,
+    refusal,
+    validated,
+)
 from praxis.telemetry import Spool, receipt
-from praxis.verdict import VERDICT_TOOL, VERDICTS, OutputForm, cli_text, one_object, verdict_object
+from praxis.verdict import VERDICT_TOOL, OutputForm, cli_text, one_object, review_verdict
 
 AdapterStep = Literal["budget", "draft", "review", "check", "land", "state", "probe", "release", "close",
                       "file"]
@@ -125,14 +135,14 @@ AGENT_JOB = ("This issue stopped for an agent. Do not implement it and change no
 REVIEW_DIFF_BYTES = 150_000
 #: The changes of each refused pushed draft the item's history records (`records.RejectedDraft`,
 #: `Claim.rejected`), which the runner reads from the remote with fixed Git commands and puts in the
-#: brief, so every lane sees what the evidence cites: a tool-loop lane has no Git
+#: brief, so every lane sees the code the evidence locates: a tool-loop lane has no Git
 #: (`credit_tools.TOOLS`). Newest first, within REVIEW_DIFF_BYTES together, whole hunks only
-#: (`patch_brief`): every hunk the evidence cites, then the rest of its files, then any other, and
+#: (`patch_brief`): every hunk a recorded location covers, then the rest of its files, then any other, and
 #: what did not fit is named with its size.
 REJECTED = ("The refused draft(s) of this issue, newest first, as `git diff <base>...<head>`; "
-            "past the size bound, the hunks the evidence cites first and the rest named:\n")
-#: The most locations one refusal records as cited (`citations`).
-MAX_CITES = 50
+            "past the size bound, the hunks the evidence locates first and the rest named:\n")
+#: The most structured locations one refusal records (`locate`).
+MAX_LOCATIONS = 50
 #: What stands for a named draft whose head the remote no longer serves.
 REJECTED_GONE = "its head is not readable from the remote"
 PROPOSAL = (
@@ -297,11 +307,11 @@ CITED_PULL = re.compile(
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
 
 
-def patch_brief(files: list[tuple[str, str]], cited: list[Cite], room: int) -> tuple[str, int]:
+def patch_brief(files: list[tuple[str, str]], cited: list[Location], room: int) -> tuple[str, int]:
     """Pure. A patch, given per file as (Git's path, that file's unified diff), as a brief within
     `room` bytes, and the bytes it used. A patch that fits is returned whole. Else it is cut only
     between whole hunks, chosen in this order: every hunk covering a line `cited` names (recorded
-    with the refusal, `citations`), even past `room`, so no cited hunk is ever left out; then the
+    with the refusal, `locate`), even past `room`, so no cited hunk is ever left out; then the
     other hunks of a cited file; then any other hunk, in patch order while they fit. Each chosen
     file keeps its header; what was left out is named per file with its hunk count and size
     (2026-12-15: a checks refusal after a waived review cited the last line of a 161,846-byte
@@ -312,8 +322,8 @@ def patch_brief(files: list[tuple[str, str]], cited: list[Cite], room: int) -> t
         return patch, size
     ranked_files: list[tuple[str, str, list[tuple[int, str]]]] = []  # path, header, (rank, hunk)
     for path, diff in files:
-        lines = [(c["first"], c["last"]) for c in cited if c["path"] == path and c["first"]]
-        named = any(c["path"] == path for c in cited)
+        lines = [(c.startLine, c.endLine) for c in cited if c.path == path and c.startLine]
+        named = any(c.path == path for c in cited)
         starts = [m.start() for m in re.finditer(r"(?m)^@@ ", diff)] or [len(diff)]
         ranked: list[tuple[int, str]] = []
         for a, b in zip(starts, [*starts[1:], len(diff)], strict=True):
@@ -461,88 +471,40 @@ def final_answer(output: str, form: str) -> str:
         return ""
 
 
-def gate_verdict(exc: CommandFailed) -> dict[str, Any] | None:
-    """A red gate's stdout verdict (`{"failed_step", "failing", "detail"}`), decoded, or None."""
-    output = exc.output
+def gate_verdict(exc: CommandFailed) -> GateVerdict | str:
+    """A red gate's verdict (`records.GateVerdict`), parsed only by `model_validate_json` from the
+    last line of its stdout (JSON Lines framing: earlier lines are the gate's own log), or why it is
+    refused. A refused verdict fails closed: the checks stay red, its refusal is recorded, and its
+    text is never read for locations."""
+    lines = exc.output.strip().splitlines()
     try:
-        verdict = json.loads(output[output.index("{"):]) if "{" in output else None
-    except ValueError:
-        return None
-    return verdict if _is_dict(verdict) and verdict.get("failed_step") else None
+        return GateVerdict.model_validate_json(lines[-1] if lines else "")
+    except ValidationError as error:
+        return "gate verdict refused: " + refusal(error)
 
 
-def gate_evidence(exc: CommandFailed) -> str:
-    """Pure. What a red gate says, every byte intact, for `citations`: its decoded verdict's failing
-    names and detail, else its stdout. `red_detail` is the masked one-line display of it."""
-    verdict = gate_verdict(exc)
-    if verdict is None:
-        return exc.output
-    failing, detail = verdict.get("failing"), verdict.get("detail")
-    return "\n".join([*(map(str, failing) if _is_list(failing) else []), str(detail or "")])
-
-
-def _path_char(char: str) -> bool:
-    """A character that may continue a path token in evidence text."""
-    return char.isalnum() or char in "-_./"
-
-
-#: A cited line or line range right after a path; each number is read against `records.LINE_MAX`.
-CITED_LINE = re.compile(r":([0-9]+)(?:-([0-9]+))?")
-
-
-def cited_lines(text: str, end: int) -> tuple[int, int, int] | None:
-    """Pure. The location that a changed path ending at `end` in `text` completes: (its end, first
-    line, last line), lines 0-0 for the whole file, or None when it is not complete. It completes at
-    `:<line>` or `:<first>-<last>` not followed by a letter, digit or `_`, each line within
-    `records.LINE_MAX`; else at the end of the text or a character that cannot continue a path."""
-    m = CITED_LINE.match(text, end)
-    if m:
-        # Leading zeros carry no value (`007` is line 7), so the bound is read on the rest.
-        numbers = [(n.lstrip("0") or "0") for n in (m[1], m[2] or m[1])]
-        if (m.end() < len(text) and (text[m.end()].isalnum() or text[m.end()] == "_")) or any(
-                len(n) > len(str(LINE_MAX)) or int(n) > LINE_MAX for n in numbers):
-            return None
-        return m.end(), int(numbers[0]), int(numbers[1])
-    return (end, 0, 0) if end == len(text) or not _path_char(text[end]) else None
-
-
-def citations(paths: list[str], text: str) -> list[Cite]:
-    """Pure. The locations `text` cites among `paths` (a draft's changed paths, exactly as Git names
-    them), in the order the text cites them, at most MAX_CITES. A location is complete: the path
-    starts the text or follows a character that cannot continue a path (`_path_char`), and ends as
-    `cited_lines` reads it. A bare file name (no `/`) stands for the one changed path with that name,
-    and matches nothing when more than one changed path has it, a root file among them. Only true
-    locations are collected, deduplicated, then capped. Matched on the raw evidence, never its display
-    line, so any valid path keeps its identity (2026-12-15: a gate citing `x\rcited.txt:201` reached
-    the brief as `x | cited.txt:201`; `other-mod.py:19` cited a changed `mod.py`; `xa.py a.py a.py:7`
-    hid the changed `a.py a.py` at line 7; `a.py:7, b.py:9` cited only a changed `7, b.py`).
-
-    The text is tokenized by the POSIX leftmost-longest rule (POSIX.1-2017, XBD 9.1, the rule `lex`
-    and POSIX regular expressions use): left to right, at each position whose start boundary holds,
-    the longest complete location there is taken and the scan resumes after its whole span, line
-    suffix included, so no candidate starting inside a taken location is considered; a position with
-    none advances by one character (docs/decisions/2026-12-15-refused-draft-brief.md)."""
-    names: dict[str, list[str]] = {}
-    for path in paths:
-        names.setdefault(path.rsplit("/", 1)[-1], []).append(path)
-    keys = {path: path for path in paths if "/" in path or len(names[path]) == 1}
-    keys.update({name: hits[0] for name, hits in names.items() if len(hits) == 1 and name not in keys})
-    firsts = {key[0] for key in keys if key}
-    found: dict[tuple[str, int, int], None] = {}
-    position = 0
-    while position < len(text):
-        longest: tuple[int, str, int, int] | None = None  # end, path, first, last
-        if text[position] in firsts and not (position and _path_char(text[position - 1])):
-            for key, path in keys.items():
-                location = cited_lines(text, position + len(key)) if text.startswith(key, position) else None
-                if location and (longest is None or location[0] > longest[0]):
-                    longest = (location[0], path, location[1], location[2])
-        if longest is None:
-            position += 1
+def locate(changed: set[bytes], given: list[Location]) -> tuple[list[Location], dict[DropReason, int]]:
+    """Pure. The structured locations a validated gate verdict or review verdict gives, as the
+    refusal records them (`records.RejectedDraft`), and how many it gave that are not recorded, by
+    reason: a path, as bytes, the draft did not change (`changed`, Git's `-z` listing) is
+    `not_changed`; a duplicate is recorded once; past MAX_LOCATIONS, `over_cap`. No prose is read
+    here or anywhere: free-text location matching was retired
+    (docs/decisions/2026-12-15-refused-draft-brief.md)."""
+    found: list[Location] = []
+    dropped: dict[DropReason, int] = {}
+    for location in given:
+        reason: DropReason
+        if os.fsencode(location.path) not in changed:
+            reason = "not_changed"
+        elif location in found:
             continue
-        found[longest[1:]] = None
-        position = longest[0]
-    return [Cite(path=path, first=first, last=last) for path, first, last in list(found)[:MAX_CITES]]
+        elif len(found) >= MAX_LOCATIONS:
+            reason = "over_cap"
+        else:
+            found.append(location)
+            continue
+        dropped[reason] = dropped.get(reason, 0) + 1
+    return found, dropped
 
 
 def red_detail(exc: CommandFailed) -> str:
@@ -552,22 +514,19 @@ def red_detail(exc: CommandFailed) -> str:
     banner on stderr, so the stderr tail alone never names the failing step or test.
     """
     output, verdict = exc.output, gate_verdict(exc)
-    if verdict:
-        failing = verdict.get("failing")
-        names = [str(x) for x in failing[:5]] if _is_list(failing) else []
-        parts = [f"{verdict['failed_step']} red"]
-        if names:
-            parts.append("failing: " + ", ".join(names))
-        detail = verdict.get("detail")
-        if isinstance(detail, str) and detail.strip():
+    if isinstance(verdict, GateVerdict):
+        parts = [f"{verdict.failed_step} red"]
+        if verdict.failing:
+            parts.append("failing: " + ", ".join(verdict.failing[:5]))
+        if verdict.detail.strip():
             # The error lines first (a type checker wraps each in notes), then the summary line.
-            lines = [line for line in detail.splitlines() if line.strip()]
+            lines = [line for line in verdict.detail.splitlines() if line.strip()]
             errors = [line for line in lines if RED_LINE.search(line)]
             why = [line.strip() for line in lines if ASSERTION_LINE.match(line)][:1]
             parts.append(failure_tail("\n".join([*why, *errors[:4], *lines[-1:]])))
         return failure_tail(" | ".join(parts))
     tail = failure_tail(output)
-    return f"{exc} | stdout: {tail}" if tail else str(exc)
+    return f"{exc} | {verdict} | stdout: {tail}" if tail else f"{exc} | {verdict}"
 
 
 def gate_line(check: list[str], base: str) -> str:
@@ -599,7 +558,7 @@ class GitAdapters:
         """`argv`'s stdout. With a `deadline` it is a landing gate: `timeout` runs from its start
         line (`started_run`), never past the deadline. A gate and a `raw` command keep the child's
         bytes, decoded with `os.fsdecode` and never newline-translated, so a path the output names
-        keeps a `\r` (a gate's plain-text verdict is read for citations, `gate_evidence`) and a `-z`
+        keeps a `\r` and a `-z`
         listing splits on NUL exactly as the child wrote it; `raw` also leaves it unstripped."""
         binary = raw or deadline is not None
         with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -704,15 +663,16 @@ class GitAdapters:
     def rejected_changes(self, name: str, repo: Path, base: str, recorded: object) -> str:
         """Deterministic. The brief on each refused pushed draft in the item's history (REJECTED):
         its changes against the base, read with fixed Git commands in the parent repository, so a
-        lane with no Git still sees the code its evidence cites (2026-12-15: a review finding citing
+        lane with no Git still sees the code its evidence locates (2026-12-15: a review finding citing
         those lines reached a tool-loop lane as a Git command it could not run). `recorded` is the
         runner's records of those drafts (`Claim.rejected`), validated here as they cross into the
-        adapter; reason text is never read for them, so a finding cannot name a draft or a line.
+        adapter; reason text is never read for them, so a finding cannot name a draft or a line:
+        only a gate's or reviewer's structured `locations` do (`locate`).
         A public-only model gets them only when they pass the publication check."""
-        drafts: dict[tuple[str, str], list[Cite]] = {}
+        drafts: dict[tuple[str, str], list[Location]] = {}
         for draft in validated(REJECTED_DRAFTS, recorded):
             known = drafts.setdefault((draft["head"], draft["branch"]), [])
-            known += [c for c in draft["cites"] if c not in known]
+            known += [c for c in draft["locations"] if c not in known]
         parts: list[str] = []
         room = REVIEW_DIFF_BYTES
         for (head, branch), cited in reversed(drafts.items()):
@@ -1133,7 +1093,9 @@ class GitAdapters:
             raise ValueError("same-family or unknown review refused")
         family, transport = spec["family"], spec["transport"]
         answer = ("Answer only by calling the verdict tool. " if transport == "credit" else
-                  "Return JSON with head, verdict pass, findings or unclear, and a concise reason. ")
+                  "Return one JSON object matching this JSON Schema, naming the exact head; give each "
+                  "finding the changed lines it concerns as locations: "
+                  + json.dumps(VERDICT_TOOL["input_schema"], separators=(",", ":")) + " ")
         prompt = (FOUND_DONE_REVIEW + answer + f"\nHead: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
                   f"Claim: {json.dumps(found)}\n" if found else
@@ -1155,33 +1117,29 @@ class GitAdapters:
         if why := self.unreadable(name, payload["specification"], prompt):
             raise Refusal(f"a public-only model may not read this issue: {why}")
         verdict, usage, model = self.ask(name, tree, prompt, payload)
-        if verdict.get("verdict") not in VERDICTS or not verdict.get("reason"):
-            raise ValueError("review returned no valid verdict")
-        if transport != "credit" and verdict.get("head") != payload["head"]:
+        if transport != "credit" and verdict.head != payload["head"]:
             raise ValueError("review did not name the exact head")
         self.pinned(payload)
-        findings = verdict.get("findings")
-        evidence = "\n".join([*(map(str, findings) if _is_list(findings) else []),
-                               str(verdict.get("reason") or "")])
-        cites = ([] if found or offer or verdict.get("verdict") == "pass"
-                 else self.cited(tree, base, payload["head"], evidence))
-        return {**verdict, "head": payload["head"], "family": family, "usage": usage, "model": model,
-                "proposal_checked": bool(offer), "cites": cites}
+        given = [] if found or offer else [loc for finding in verdict.findings for loc in finding.locations]
+        located = self.located(tree, base, payload["head"], given)
+        return {**verdict.model_dump(mode="json"), "head": payload["head"], "family": family, "usage": usage,
+                "model": model, "proposal_checked": bool(offer), **located}
 
     def ask(self, name: str, tree: Path, prompt: str,
-            payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str | None]:
-        """One reviewer call by the row's transport: (verdict, usage, served model)."""
+            payload: dict[str, Any]) -> tuple[ReviewVerdict, dict[str, Any], str | None]:
+        """One reviewer call by the row's transport: (verdict, usage, served model). Every transport's
+        answer is parsed only through the findings contract (`verdict.review_verdict`)."""
         spec, run_id = self.models[name], payload.get("run_id", payload["claim"])
         transport: Transport = spec["transport"]
         match transport:
             case "cli":
                 output, usage = self.native_call(name, tree, prompt, payload, "review")
-                return verdict_object(cli_text(output, spec["output"])), usage, None
+                return review_verdict(cli_text(output, spec["output"])), usage, None
             case "chat":
                 result = self.client(name, payload).send([{"role": "user", "content": prompt}],
                                                          run_id=run_id, step="review")
                 text = "".join(b["text"] for b in result["content"] if b["type"] == "text")
-                return verdict_object(text), result["usage"], result["model"]
+                return review_verdict(text), result["usage"], result["model"]
             case "credit":
                 api = self.client(name)
                 if isinstance(api, ChatClient):
@@ -1193,7 +1151,8 @@ class GitAdapters:
                          if b.get("type") == "tool_use" and b.get("name") == VERDICT_TOOL["name"]]
                 if len(calls) != 1 or not _is_dict(calls[0]):
                     raise ValueError("review returned no single verdict call")
-                return calls[0], result["usage"], result["model"]
+                # The client hands the tool input decoded; it is read back as the JSON it came as.
+                return review_verdict(json.dumps(calls[0])), result["usage"], result["model"]
             case _:
                 assert_never(transport)
 
@@ -1242,14 +1201,23 @@ class GitAdapters:
             return {"head": payload["head"], "passed": False, "detail": why, "measures": measures}
         if red:
             return {"head": payload["head"], "passed": False, "detail": red_detail(red), "measures": measures,
-                    "cites": self.cited(tree, payload["base"], payload["head"], gate_evidence(red))}
+                    **self.located(tree, payload["base"], payload["head"],
+                                   verdict.locations if isinstance(verdict := gate_verdict(red), GateVerdict)
+                                   else [], invalid=not isinstance(verdict, GateVerdict))}
         return {"head": payload["head"], "passed": True, "measures": measures}
 
-    def cited(self, tree: Path, base: str, head: str, evidence: str) -> list[Cite]:
-        """The locations raw refusal `evidence` cites among the paths the draft changed (`citations`),
-        recorded with the refusal so the next brief selects their hunks (`ledger.rejected`)."""
-        return citations(self.names(tree, "diff", "--no-renames", "--name-only", f"{base}...{head}"),
-                         evidence) if evidence else []
+    def located(self, tree: Path, base: str, head: str, given: list[Location],
+                invalid: bool = False) -> dict[str, Any]:
+        """The `locations` a validated verdict gives (`locate`) among the paths the draft changed, and
+        the count not recorded by reason, for `records.RejectedDraft`; an `invalid` gate verdict
+        counts one `invalid_verdict`. The changed set is listed only when locations were given."""
+        changed: set[bytes] = {os.fsencode(path) for path in self.names(
+            tree, "diff", "--no-renames", "--name-only", f"{base}...{head}")} if given else set()
+        locations, dropped = locate(changed, given)
+        if invalid:
+            dropped["invalid_verdict"] = 1
+        return {"locations": [location.model_dump(mode="json") for location in locations],
+                "dropped": dropped}
 
     def github_transport(self) -> GitHubTransport:
         """The operator's GitHub client: a token from the configured environment variable, sent to
@@ -1316,8 +1284,8 @@ class GitAdapters:
                       + json.dumps({"head": head, "verdict": "pass", "reason": "probe"}))
             with tempfile.TemporaryDirectory() as tree:
                 verdict, usage, model = self.ask(name, Path(tree), prompt, payload)
-            named = spec["transport"] == "credit" or verdict.get("head") == head
-            if verdict.get("verdict") != "pass" or not named:
+            named = spec["transport"] == "credit" or verdict.head == head
+            if verdict.verdict != "pass" or not named:
                 raise Refusal("probe answer was not the requested verdict")
             report.update(sent=True, usage=usage, served_model=model)
         return report

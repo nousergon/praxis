@@ -125,12 +125,16 @@ class CommandAdapters:
 
 def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str, Any]:
     """Pure. A review or checks refusal's evidence as it is written: the step's evidence with its
-    loose `cites` consumed into the refused pushed draft's record (`records.RejectedDraft`: head,
-    branch and the locations the step's raw evidence cites), validated, so the record is the one
+    loose `locations` and `dropped` consumed into the refused pushed draft's record
+    (`records.RejectedDraft`: head, branch, the structured locations its gate or reviewer gave that
+    the draft changed, and the count not recorded by reason), validated, so the record is the one
     copy. The next draft or agent job reads it back (`Claim.rejected`), never the reason text, which
     carries the reviewer's or gate's own words."""
-    record = validated(REJECTED_DRAFT, {"head": head, "branch": branch, "cites": evidence.get("cites") or []})
-    return {**{k: v for k, v in evidence.items() if k != "cites"}, "rejected": record}
+    record = validated(REJECTED_DRAFT, {"head": head, "branch": branch,
+                                        "locations": evidence.get("locations") or [],
+                                        "dropped": evidence.get("dropped") or {}})
+    return {**{k: v for k, v in evidence.items() if k not in ("locations", "dropped")},
+            "rejected": REJECTED_DRAFT.dump_python(record, mode="json")}
 
 
 def review_evidence(review: dict[str, Any]) -> str:
@@ -139,7 +143,8 @@ def review_evidence(review: dict[str, Any]) -> str:
     if review.get("verdict") not in ("findings", "unclear"):
         return ""
     found: object = review.get("findings")
-    why = "\n".join(map(str, found)) if _is_list(found) and found else review.get("reason")
+    messages = [str(f["message"]) for f in found if _is_dict(f) and "message" in f] if _is_list(found) else []
+    why = "\n".join(messages) if messages else review.get("reason")
     return ((": the reviewer says unclear" if review.get("verdict") == "unclear" else "")
             + (": " + failure_tail(why) if isinstance(why, str) and why else ""))
 

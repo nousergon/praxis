@@ -1,0 +1,107 @@
+{
+  "$defs": {
+    "Finding": {
+      "additionalProperties": false,
+      "description": "One review finding, in the shape of a SARIF result: its message, for people, and the\nlocations it concerns, for the next brief (`adapters.locate`). Only `locations` locates.",
+      "properties": {
+        "locations": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Location"
+          },
+          "title": "Locations",
+          "type": "array"
+        },
+        "message": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Message",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "title": "Finding",
+      "type": "object"
+    },
+    "Location": {
+      "additionalProperties": false,
+      "description": "One structured location in a refused draft, in the shape of a SARIF 2.1.0 physical location\nflattened to its file and region (`artifactLocation.uri`, `region.startLine`, `region.endLine`):\na repository-relative path, exactly as Git names it, and its first and last line; lines 0-0\nstand for the whole file. A gate or reviewer gives it as data, read from its tools' own JSON\n(ruff `--output-format json`, basedpyright `--outputjson`, pytest junit); it is never read out\nof prose.",
+      "properties": {
+        "endLine": {
+          "maximum": 2147483647,
+          "minimum": 0,
+          "title": "Endline",
+          "type": "integer"
+        },
+        "path": {
+          "not": {
+            "pattern": "^/|(^|/)\\.\\.(/|(?![\\s\\S]))"
+          },
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Path",
+          "type": "string"
+        },
+        "startLine": {
+          "maximum": 2147483647,
+          "minimum": 0,
+          "title": "Startline",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "startLine",
+        "endLine"
+      ],
+      "title": "Location",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A reviewer's answer, parsed only by `model_validate_json` (`verdict.review_verdict`); its JSON\nSchema is the credit transport's forced tool input and is shipped for a CLI's output schema.",
+  "properties": {
+    "findings": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Finding"
+      },
+      "title": "Findings",
+      "type": "array"
+    },
+    "head": {
+      "anyOf": [
+        {
+          "pattern": "^(?:[0-9a-f]{40})(?![\\s\\S])",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Head"
+    },
+    "reason": {
+      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+      "title": "Reason",
+      "type": "string"
+    },
+    "verdict": {
+      "enum": [
+        "pass",
+        "findings",
+        "unclear"
+      ],
+      "title": "Verdict",
+      "type": "string"
+    }
+  },
+  "required": [
+    "verdict",
+    "reason"
+  ],
+  "title": "ReviewVerdict",
+  "type": "object"
+}

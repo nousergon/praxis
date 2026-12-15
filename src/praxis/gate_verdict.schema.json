@@ -1,0 +1,84 @@
+{
+  "$defs": {
+    "Location": {
+      "additionalProperties": false,
+      "description": "One structured location in a refused draft, in the shape of a SARIF 2.1.0 physical location\nflattened to its file and region (`artifactLocation.uri`, `region.startLine`, `region.endLine`):\na repository-relative path, exactly as Git names it, and its first and last line; lines 0-0\nstand for the whole file. A gate or reviewer gives it as data, read from its tools' own JSON\n(ruff `--output-format json`, basedpyright `--outputjson`, pytest junit); it is never read out\nof prose.",
+      "properties": {
+        "endLine": {
+          "maximum": 2147483647,
+          "minimum": 0,
+          "title": "Endline",
+          "type": "integer"
+        },
+        "path": {
+          "not": {
+            "pattern": "^/|(^|/)\\.\\.(/|(?![\\s\\S]))"
+          },
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Path",
+          "type": "string"
+        },
+        "startLine": {
+          "maximum": 2147483647,
+          "minimum": 0,
+          "title": "Startline",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "startLine",
+        "endLine"
+      ],
+      "title": "Location",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A red landing gate's verdict, the last line of its stdout, parsed only by\n`model_validate_json` (`adapters.gate_verdict`). `properties` is the SARIF property bag: a\ngate's own extras ride there and Praxis reads none of them.",
+  "properties": {
+    "detail": {
+      "default": "",
+      "title": "Detail",
+      "type": "string"
+    },
+    "failed_step": {
+      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+      "title": "Failed Step",
+      "type": "string"
+    },
+    "failing": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Failing",
+      "type": "array"
+    },
+    "locations": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Location"
+      },
+      "title": "Locations",
+      "type": "array"
+    },
+    "ok": {
+      "default": false,
+      "title": "Ok",
+      "type": "boolean"
+    },
+    "properties": {
+      "additionalProperties": true,
+      "default": {},
+      "title": "Properties",
+      "type": "object"
+    }
+  },
+  "required": [
+    "failed_step"
+  ],
+  "title": "GateVerdict",
+  "type": "object"
+}

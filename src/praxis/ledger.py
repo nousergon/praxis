@@ -14,7 +14,7 @@ import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
 from praxis.models import marks, words
-from praxis.records import COMPLEXITIES, SHA, VISIBILITIES, Issue
+from praxis.records import COMPLEXITIES, REJECTED_DRAFT, SHA, VISIBILITIES, Issue, validated
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
@@ -359,6 +359,21 @@ class Claim:
 class RequeueOutcome:
     ready: int = 0
     agent_jobs: int = 0
+
+
+def refused_drafts(evidence: list[object]) -> dict[str, Any]:
+    """Pure. How the refused drafts' records (`records.RejectedDraft`) among history `evidence`
+    were located: `located` with at least one structured location, `unlocated` with none (their
+    brief falls back to patch order, `adapters.patch_brief`), and the given locations not recorded,
+    by reason (`adapters.locate`). A rise in `dropped` means a gate or reviewer gives locations the
+    draft did not change or the record refuses: fix its emitter."""
+    records = [validated(REJECTED_DRAFT, e["rejected"]) for e in evidence if _is_dict(e) and "rejected" in e]
+    dropped: dict[str, int] = {}
+    for record in records:
+        for reason, n in record["dropped"].items():
+            dropped[reason] = dropped.get(reason, 0) + n
+    located = sum(bool(record["locations"]) for record in records)
+    return {"located": located, "unlocated": len(records) - located, "dropped": dropped}
 
 
 class Ledger:
@@ -941,6 +956,7 @@ class Ledger:
         result["chain_errors"] = sum(bool(r["chain_error"]) for r in rows)
         result["expired_leases"] = sum(any(
             str(h.get("reason", "")).startswith("lease expired") for h in r["history"]) for r in rows)
+        result["refused_drafts"] = refused_drafts([h.get("evidence") for r in rows for h in r["history"]])
         result["ready"] = self._execute("SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND "
                                         "stage='ready'", (ENGINE,))[0]["n"]
         result["complete_day"] = end <= datetime.now(UTC)

@@ -401,23 +401,28 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     """2026-12-15: an agent fix job on a review_findings stop could not see the refused draft its
     findings cite and stopped spec_blocked asking for "the rejected head or diff". The reason names
     the pushed head and branch and keeps its code (the brief says how to read it: test_adapters)."""
-    cites = [{"path": "src/example.py", "first": 3, "last": 3}]
-    forged: dict[str, Any] = {"head": "f" * 40, "branch": "praxis/forged", "cites": []}
+    locations = [{"path": "src/example.py", "startLine": 3, "endLine": 3}]
+    forged: dict[str, Any] = {"head": "f" * 40, "branch": "praxis/forged", "locations": [], "dropped": {}}
 
     class Cited(Adapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             result = super().invoke(step, payload)
-            return {**result, "cites": cites, "rejected": forged} if step == "review" else result
+            return ({**result, "locations": locations, "dropped": {"not_changed": 2}, "rejected": forged}
+                    if step == "review" else result)
 
     ledger.admit(issue())
     assert Runner(ledger, Cited(verdict="findings"), lease_seconds=60, models=MODELS).once() == "needs_fix"
     row = ledger.get("example/project", 1)
     assert code(row["reason"]) == "review_findings"
     assert row["reason"].startswith(f"review did not pass at the exact head {HEAD} on work/example: ")
-    # One copy: the step's loose `cites` became the runner's record; an adapter's own `rejected` did not.
-    record = {"head": HEAD, "branch": "work/example", "cites": cites}
+    # One copy: the step's loose `locations` and `dropped` became the runner's record; an adapter's
+    # own `rejected` did not.
+    record = {"head": HEAD, "branch": "work/example", "locations": locations, "dropped": {"not_changed": 2}}
     evidence = row["history"][-1]["evidence"]
-    assert "cites" not in evidence and evidence["rejected"] == record
+    assert "locations" not in evidence and "dropped" not in evidence and evidence["rejected"] == record
+    # The daily report counts it located and its dropped locations by reason (`ledger.refused_drafts`).
+    assert ledger.daily(datetime.now(UTC).date())["refused_drafts"] == {
+        "located": 1, "unlocated": 0, "dropped": {"not_changed": 2}}
     # A needs_fix of another kind whose evidence holds a well-formed record is never read as one.
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     other = ledger.claim(60, complexities=("low",), lane="claude-api", visibilities=("public", "private"))
@@ -437,6 +442,8 @@ def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
     ledger.admit(issue(2))
     Runner(ledger, Adapters(verdict="findings"), lease_seconds=60, models=MODELS).once()
     report = ledger.daily(datetime.now(UTC).date())
+    # The refused draft's review gave no structured location: its brief falls back to patch order.
+    assert report["refused_drafts"] == {"located": 0, "unlocated": 1, "dropped": {}}
     assert report["landed"] == 1
     assert report["drafted_by"] == {"example/project#1": "codex"}
     assert report["needs_fix"] == 1

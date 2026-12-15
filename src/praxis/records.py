@@ -17,6 +17,7 @@ from typing import Annotated, Any, Literal, NotRequired, TypeVar, get_args
 
 from pydantic import (
     AfterValidator,
+    BaseModel,
     BeforeValidator,
     ConfigDict,
     Field,
@@ -24,6 +25,7 @@ from pydantic import (
     GetJsonSchemaHandler,
     TypeAdapter,
     ValidationError,
+    model_validator,
     with_config,
 )
 from pydantic.json_schema import JsonSchemaValue
@@ -258,30 +260,86 @@ def _issue(item: Issue) -> Issue:
     return item
 
 
-#: The largest line number a citation records: the one bound `citations` reads a cited line by.
+#: The largest line number a location records (a signed 32-bit bound, as SARIF readers hold one).
 LINE_MAX = 2**31 - 1
-#: A cited line; 0 cites the whole file.
+#: A line of a location; 0 stands for the whole file.
 Line = Annotated[int, Field(ge=0, le=LINE_MAX), BeforeValidator(_integral)]
+#: Why a structured location a gate or reviewer gave was not recorded (`adapters.locate`):
+#: `not_changed` names a path the draft did not change, `over_cap` is past the cap of locations one
+#: refusal records, `invalid_verdict` is a gate verdict that failed `GateVerdict` (its locations are
+#: all lost, and the refusal records why).
+DropReason = Literal["not_changed", "over_cap", "invalid_verdict"]
+#: A reviewer's verdicts: `unclear` says the issue does not say what to change, so no draft can meet
+#: it, and stops the item for an agent (`ledger.REASONS`).
+VerdictKind = Literal["pass", "findings", "unclear"]
+#: The findings contract: a model, never a loose dict. A field it does not declare refuses the whole
+#: verdict, a value of the wrong type is refused, never coerced, and a parsed verdict cannot change.
+CONTRACT = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
-@with_config(CLOSED)
-class Cite(TypedDict):
-    """One location a refusal's evidence cites in a refused draft (`ledger.rejected`): a path the
-    draft changed, exactly as Git names it, and its first and last line; lines 0-0 cite the file."""
+class Location(BaseModel):
+    """One structured location in a refused draft, in the shape of a SARIF 2.1.0 physical location
+    flattened to its file and region (`artifactLocation.uri`, `region.startLine`, `region.endLine`):
+    a repository-relative path, exactly as Git names it, and its first and last line; lines 0-0
+    stand for the whole file. A gate or reviewer gives it as data, read from its tools' own JSON
+    (ruff `--output-format json`, basedpyright `--outputjson`, pytest junit); it is never read out
+    of prose."""
+    model_config = CONTRACT
     path: RelativePath
-    first: Line
-    last: Line
+    startLine: Line
+    endLine: Line
+
+    @model_validator(mode="after")
+    def _region(self) -> Location:
+        if self.endLine < self.startLine or (self.startLine == 0) != (self.endLine == 0):
+            raise ValueError("a location's lines run from startLine to endLine, or are both 0 for the file")
+        return self
+
+
+class Finding(BaseModel):
+    """One review finding, in the shape of a SARIF result: its message, for people, and the
+    locations it concerns, for the next brief (`adapters.locate`). Only `locations` locates."""
+    model_config = CONTRACT
+    message: Text
+    locations: list[Location] = []
+
+
+class ReviewVerdict(BaseModel):
+    """A reviewer's answer, parsed only by `model_validate_json` (`verdict.review_verdict`); its JSON
+    Schema is the credit transport's forced tool input and is shipped for a CLI's output schema."""
+    model_config = CONTRACT
+    #: The exact head reviewed; a CLI or chat reviewer must name it (`adapters.review`).
+    head: Sha | None = None
+    verdict: VerdictKind
+    reason: Text
+    findings: list[Finding] = []
+
+
+class GateVerdict(BaseModel):
+    """A red landing gate's verdict, the last line of its stdout, parsed only by
+    `model_validate_json` (`adapters.gate_verdict`). `properties` is the SARIF property bag: a
+    gate's own extras ride there and Praxis reads none of them."""
+    model_config = CONTRACT
+    failed_step: Text
+    #: A precheck's own pass flag, carried on its red verdict; the gate's exit status decides red.
+    ok: bool = False
+    failing: list[str] = []
+    detail: str = ""
+    locations: list[Location] = []
+    properties: dict[str, object] = {}
 
 
 @with_config(CLOSED)
 class RejectedDraft(TypedDict):
     """A pushed draft that review or checks refused, as the runner records it in that refusal's
-    history evidence: the one home of its identity and citations, which the next draft or agent job
-    of the item reads back (`ledger.Claim.rejected`). Never parsed from reason text, which carries
-    the reviewer's or gate's own words."""
+    history evidence: the one home of its identity and the locations its evidence gave, which the
+    next draft or agent job of the item reads back (`ledger.Claim.rejected`), and the count of given
+    locations not recorded, by reason. Never parsed from reason text, which carries the reviewer's or
+    gate's own words."""
     head: Sha
     branch: Text
-    cites: list[Cite]
+    locations: list[Location]
+    dropped: dict[DropReason, Annotated[int, Field(ge=1)]]
 
 
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
@@ -291,7 +349,9 @@ WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
 LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
 #: The published schemas, by file name; `tests/test_records.py` fails when a file drifts from its record.
 SCHEMAS: dict[str, TypeAdapter[Any]] = {"work_policy.schema.json": WORK_POLICY,
-                                        "ledger_item.schema.json": ISSUE}
+                                        "ledger_item.schema.json": ISSUE,
+                                        "review_verdict.schema.json": TypeAdapter(ReviewVerdict),
+                                        "gate_verdict.schema.json": TypeAdapter(GateVerdict)}
 
 
 def _location(loc: tuple[int | str, ...]) -> str:
