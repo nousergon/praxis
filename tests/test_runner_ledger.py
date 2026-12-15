@@ -1,6 +1,7 @@
 """Integration tests require an explicitly supplied disposable Postgres database."""
 from __future__ import annotations
 
+import inspect
 import os
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -1226,3 +1227,16 @@ def test_merge_unknown_when_an_adopted_merge_carries_another_head(ledger: Ledger
     assert row["stage"] == "needs_fix" and row["done_at"] is None
     assert code(row["reason"]) == "merge_unknown"
     assert action(row["reason"], [])[0] == "park"
+
+
+@pytest.mark.parametrize("method", ["requeue_outcomes", "withdraw", "stale_needs_fix"])
+@pytest.mark.parametrize("argument", ["now", "environment"])
+def test_eligibility_inputs_have_no_default_so_requeue_and_the_stale_count_cannot_disagree(
+    method: str, argument: str,
+) -> None:
+    """A default `now` let requeue read its own clock, and a default `environment` let it judge a
+    held gate failure under the empty digest, while the stale count used the caller's: the alarm
+    counted a row requeue held. The one intake caller passes both to all three."""
+    parameter = inspect.signature(getattr(Ledger, method)).parameters[argument]
+    assert parameter.default is inspect.Parameter.empty
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
