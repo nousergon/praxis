@@ -12,7 +12,7 @@ import psycopg2
 import psycopg2.extras
 import pytest
 
-from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode, code
+from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode, action, code
 
 if TYPE_CHECKING:
     from praxis.run import Runner
@@ -279,6 +279,8 @@ def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(le
 
 #: One example needs_fix reason per reason code (Brian 12-11 16:18Z question; Adviser proposal).
 REASON_EXAMPLES: dict[ReasonCode, str] = {
+    "adopt_refreshed": "adopt_refreshed",
+    "adopt_conflicted": "adopt_conflicted: GitHub could not merge the base into the head",
     "agent_job_failed": "agent job failed: proposal refused by review: the split leaves out refunds",
     "reconcile": "land: ValueError; landing uncertain; reconcile remote before retry",
     "setup_failed": "draft: adapter command failed: python exited 1: OSError",
@@ -1115,3 +1117,110 @@ def test_no_reviewer_waits_exclude_own_budget_refused_and_missing_draft_adapter(
                                   "no_draft_adapter": ["adapter"],
                                   "refusals": {"allowed": None, "budget": "budget closed", "adapter": None}})
     assert ledger.daily(ledger.calendar.day(now))["no_reviewer_waits"] == {"allowed": 1}
+
+
+def test_adopt_refreshed_requires_a_new_review_at_the_new_head(ledger: Ledger) -> None:
+    from test_runner import HEAD, MODELS, Adapters
+
+    from praxis.run import Runner
+
+    second = "b" * 40 if HEAD != "b" * 40 else "c" * 40
+    item = replace(issue(), adopt={"pull": 1, "branch": "work/existing",
+                                  "head": HEAD, "author_family": "openai"})
+    ledger.admit(item)
+
+    class Adopted(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                adoption = payload["specification"]["adopt"]
+                return {"head": adoption["head"], "base": "c" * 40, "branch": adoption["branch"],
+                        "family": adoption["author_family"], "target": "main",
+                        "drafted": True, "pushed": False}
+            if step == "review":
+                assert payload["draft_family"] == "openai"
+                assert payload["reviewer"] == "claude-api"
+                return {"head": payload["head"], "family": "anthropic", "verdict": "pass"}
+            if step == "check":
+                return {"head": payload["head"], "passed": True}
+            if step == "land":
+                return {"head": payload["head"], "pull": 1, "repo": item.repo, "target": "main",
+                        "pending_merge": True, "url": "https://example.com/pull/1"}
+            if step == "state":
+                return {"state": "open"}
+            return super().invoke(step, payload)
+
+    runner = Runner(ledger, Adopted(), lease_seconds=60, models=MODELS,
+                    drafters=["claude-api"], reviewers=["codex", "claude-api"],
+                    review_waiver={"active": True, "complexities": ["low"]})
+    assert runner.once() == "pending_merge"
+    assert runner.reconcile(lambda _: {"state": "adopt_refreshed", "head": second})["adopt_refreshed"] == 1
+    row = ledger.get(item.repo, item.issue)
+    assert row["stage"] == "ready"
+    assert code(row["reason"]) == "adopt_refreshed"
+    assert row["reviewed_sha"] == "" and row["receipt"] == {}
+    assert runner.once() == "pending_merge"
+    assert ledger.get(item.repo, item.issue)["reviewed_sha"] == second
+    assert ledger.daily(ledger.calendar.day(datetime.now(UTC)))["adopted"] == 1
+
+
+@pytest.mark.parametrize("family", ["openai", "OpenAI"])
+def test_adopt_waits_without_a_known_opposite_author_family(ledger: Ledger, family: str) -> None:
+    ledger.admit(replace(issue(), adopt={"pull": 1, "branch": "manual/change",
+                                         "head": "a" * 40, "author_family": family}))
+    assert ledger.claim(60, adopt_reviewers={"public": ["openai"]},
+                        author_families=("openai", "anthropic")) is None
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+
+
+def test_adopt_conflicted_is_parked_and_reconcile_failures_stay_visible(ledger: Ledger) -> None:
+    head, new_head = "a" * 40, "b" * 40
+    specification = {"pull": 1, "branch": "manual/existing", "head": head, "author_family": "openai"}
+    ledger.admit(replace(issue(), adopt=specification))
+    claim = ledger.claim(60, adopt_reviewers={"public": ["anthropic"]}, author_families=("openai",))
+    assert claim
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=1, receipt={"repo": claim.repo})
+
+    def failed(_receipt: dict[str, Any]) -> dict[str, Any]:
+        raise OSError("response body must stay out of the ledger")
+
+    assert ledger.settle_merges(lambda _repo, _pull: "open", inspect=failed)["open"] == 1
+    waiting = ledger.get(claim.repo, 1)
+    assert waiting["reason"] == "adoption reconcile retry: OSError"
+    result = ledger.settle_merges(
+        lambda _repo, _pull: "open", inspect=lambda _: {"state": "retry", "reason": "HTTP 502"})
+    assert result["open"] == 1
+    assert ledger.get(claim.repo, 1)["reason"] == "adoption reconcile retry: HTTP 502"
+    result = ledger.settle_merges(
+        lambda _repo, _pull: "open", inspect=lambda _: {"state": "adopt_refreshed"})
+    assert result["open"] == 1
+    row = ledger.get(claim.repo, 1)
+    assert row["since"] == waiting["since"]
+    assert row["reason"] == "adoption reconcile retry: invalid refreshed head"
+    assert ledger.settle_merges(
+        lambda _repo, _pull: "open", inspect=lambda _: {"state": "open"})["open"] == 1
+    assert ledger.get(claim.repo, 1)["reason"] == "waiting on merge"
+    assert ledger.settle_merges(
+        lambda _repo, _pull: "open", inspect=lambda _: {"state": "adopt_conflicted"})["adopt_conflicted"] == 1
+    assert code(ledger.get(claim.repo, 1)["reason"]) == "adopt_conflicted"
+    assert ledger.refresh_adopted(claim.repo, 1, head, new_head) == 1
+    assert ledger.get(claim.repo, 1)["stage"] == "ready"
+
+
+def test_merge_unknown_when_an_adopted_merge_carries_another_head(ledger: Ledger) -> None:
+    head = "a" * 40
+    ledger.admit(replace(issue(), adopt={"pull": 1, "branch": "manual/existing", "head": head,
+                                         "author_family": "openai"}))
+    claim = ledger.claim(60, adopt_reviewers={"public": ["anthropic"]}, author_families=("openai",))
+    assert claim
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=1, receipt={"repo": claim.repo})
+    result = ledger.settle_merges(
+        lambda _repo, _pull: "merged", inspect=lambda _: {"state": "merged", "head": "b" * 40})
+    assert result["unknown"] == 1 and result["merged"] == 0
+    row = ledger.get(claim.repo, 1)
+    assert row["stage"] == "needs_fix" and row["done_at"] is None
+    assert code(row["reason"]) == "merge_unknown"
+    assert action(row["reason"], [])[0] == "park"
