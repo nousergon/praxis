@@ -16,6 +16,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeGuard, assert_never
 
+from pydantic import ValidationError
+
 from praxis.ledger import (
     CHECKS_REFUSED,
     DONE_UNPROVEN,
@@ -34,8 +36,20 @@ from praxis.ledger import (
     rejected,
 )
 from praxis.models import Meter, argv, uncapped_until
-from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
-from praxis.records import COMPLEXITIES, REJECTED_DRAFT, VISIBILITIES, DoneRefusal, Refused, validated
+from praxis.process import STDOUT_BYTES, CommandFailed, child_environment, failure_tail
+from praxis.records import (
+    COMPLEXITIES,
+    REJECTED_DRAFT,
+    RUN_REPORT,
+    VISIBILITIES,
+    CanaryReport,
+    CycleReport,
+    DoneRefusal,
+    ProbeReport,
+    Refused,
+    StepFailure,
+    validated,
+)
 
 SettledKind = Literal["found_done", "proposal"]
 RefusalStep = Literal["draft", "land"]
@@ -104,10 +118,13 @@ class CommandAdapters:
         self.timeout_seconds = timeout_seconds
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
-        # Temporary files bound Python memory; only structural stderr summaries are published.
-        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+        """The step's result: the child's whole stdout as one JSON object. A child that failed writes
+        its `records.StepFailure` there instead (`process.run_step`), which names the failure; one
+        that wrote no such record is an unclassified child failure. Stderr is never read."""
+        # A temporary file bounds Python memory; stdout over STDOUT_BYTES is refused by its size.
+        with tempfile.TemporaryFile() as output:
             with subprocess.Popen(self.commands[step], stdin=subprocess.PIPE, stdout=output,
-                                  stderr=errors, start_new_session=True,
+                                  stderr=subprocess.DEVNULL, start_new_session=True,
                                   env=child_environment()) as proc:
                 try:
                     proc.communicate(json.dumps(payload).encode(), timeout=self.timeout_seconds)
@@ -115,15 +132,18 @@ class CommandAdapters:
                     # Kill the group on a timeout, and reap any descendant left after a clean exit.
                     with suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
-                if proc.returncode:
-                    errors.seek(max(0, errors.tell() - 65536))
-                    summary = failure_summary(errors.read(65536).decode("utf-8", errors="replace"))
-                    raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode, summary)
             size = output.tell()
-            if size > 1024 * 1024:
+            if size > STDOUT_BYTES:
                 raise ValueError(f"stdout over limit: {size} bytes")
             output.seek(0)
-            result = json.load(output)
+            document = output.read()
+        if proc.returncode:
+            try:
+                summary = StepFailure.model_validate_json(document).failure
+            except ValidationError:
+                summary = "unclassified child failure"
+            raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode, summary)
+        result = json.loads(document)
         if not _is_dict(result):
             raise TypeError("adapter must return a JSON object")
         return result
@@ -921,6 +941,28 @@ def publisher(native: dict[str, Any]) -> Callable[[dict[str, Any]], tuple[str, s
     return lambda specification: decide(specification, native)
 
 
+RunReportType = ProbeReport | CanaryReport | CycleReport
+
+
+def probe_report(report: dict[str, Any]) -> ProbeReport:
+    """Pure. A probe's report (`models.probe`) as its typed record."""
+    family = report.get("family")
+    return ProbeReport(kind="probe", model=str(report["model"]),
+                       family=family if isinstance(family, str) else None,
+                       route=str(report.get("route", "")), stop=str(report["stop"]),
+                       sent=report.get("sent") is True, ok=report["ok"] is True)
+
+
+def write_report(path: Path | None, report: RunReportType) -> None:
+    """Write `report` to `path` as one JSON document (`records.RUN_REPORT`), whole or not at all:
+    a reader never sees a partial file."""
+    if path is None:
+        return
+    partial = path.with_name(path.name + ".partial")
+    partial.write_bytes(RUN_REPORT.dump_json(report))
+    partial.replace(path)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -933,18 +975,32 @@ def main() -> int:
     parser.add_argument("--send", action="store_true", help="with --probe: one tiny model round trip")
     parser.add_argument("--canary", metavar="MODEL", help="probe --send, then one --item end to end")
     parser.add_argument("--item", metavar="OWNER/REPO#N")
+    parser.add_argument("--result-file", type=Path, metavar="PATH",
+                        help="write the probe, canary or worker pass report here as one JSON document "
+                             "(records.RunReport, run_report.schema.json); stdout stays for people")
     args = parser.parse_args()
+    if args.result_file is not None:
+        if args.dry_run or args.install_schema or args.admit:
+            raise ValueError("--result-file reports a probe, a canary or a worker pass")
+        # A file left by an earlier run never reads as this run's report.
+        args.result_file.unlink(missing_ok=True)
     config = json.loads(args.config.read_text())
     run = runner(config, args)
     ledger = run.ledger
     if (args.probe or args.dry_run or args.canary) and (args.install_schema or args.admit):
         raise ValueError("dry-run and probe cannot install or admit")
-    if args.probe or args.dry_run or args.canary:
+    if args.probe or args.canary:
         from praxis.models import canary, probe
-        report = (canary(run, args.canary) if args.canary else probe(run, args.probe, args.send)
-                  if args.probe else ledger.preview(args.limit))
+        report = canary(run, args.canary) if args.canary else probe(run, args.probe, args.send)
+        typed: RunReportType = (CanaryReport(kind="canary", probe=probe_report(report),
+                                             canary=str(report["canary"]), ok=report["ok"] is True)
+                                if args.canary else probe_report(report))
+        write_report(args.result_file, typed)
         print(json.dumps(report))
-        return int(isinstance(report, dict) and not report["ok"])
+        return int(not typed.ok)
+    if args.dry_run:
+        print(json.dumps(ledger.preview(args.limit)))
+        return 0
     if args.install_schema:
         ledger.install()
     admit_rows: list[dict[str, Any]] = json.loads(args.admit.read_text()) if args.admit else []
@@ -966,6 +1022,8 @@ def main() -> int:
         old_engine_lines=source_lines(paths),
         package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))),
         agent_lanes=run.agent_lanes())
+    write_report(args.result_file,
+                 CycleReport(kind="cycle", lane=run.lane, result=outcome, reason=run.reason))
     print(json.dumps({"result": outcome, "results": {run.lane: outcome}, "reason": run.reason,
                       "metrics": metrics}))
     return int(outcome in ("needs_fix", "lease_lost"))

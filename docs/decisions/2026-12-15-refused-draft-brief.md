@@ -36,8 +36,9 @@ report a result's physical location: `artifactLocation.uri` and `region.startLin
 contract (`records.Location`, a frozen Pydantic model that forbids undeclared fields), and the two
 verdicts that carry it:
 
-- `records.GateVerdict`: a red landing gate's last stdout line, parsed only by
-  `model_validate_json`. The gate fills `locations` from its tools' own JSON: ruff
+- `records.GateVerdict`: a red landing gate's whole stdout, one document parsed only by
+  `model_validate_json` (the gate writes all else on stderr; stdout over the bound is refused by
+  its size, never cut). The gate fills `locations` from its tools' own JSON: ruff
   `--output-format json` (`filename`, `location.row`, `end_location.row`), basedpyright
   `--outputjson` (`file`, `range.start.line`, `range.end.line`, zero-based), pytest junit XML or
   `--report-log` (`file`, `line`). `properties` is SARIF's property bag for a gate's own extras.
@@ -95,3 +96,17 @@ this change, and each round found another class of false or missed location:
 A location is a fact the tool that found the failure already knows; recovering it from prose that
 tool or a model wrote is guessing. The tokenizer, the JSON scavenger, the done-line extractor, their
 tests and every text reader of evidence were deleted.
+
+## Process output is read only as whole documents
+
+The same class reaches every child process, so each one hands Praxis a whole document and nothing
+is read from a line of text: a gate's verdict is its whole stdout; a child adapter step's result,
+or its failure (`records.StepFailure`, summarized from the exception object by
+`process.failure_summary` inside the child's boundary `process.run_step`), is its whole stdout,
+and its stderr is never read; an agent CLI's output is one `result` document or JSON Lines, read
+only by `verdict.cli_rows` through the one JSON Lines reader `records.json_lines` (which also reads a
+gate's pytest report-log); and `praxis-run --result-file PATH` writes a probe, canary or worker
+pass report as one `records.RunReport` document (`run_report.schema.json`) for the operator's
+host, with stdout left for people. `tests/test_simplicity.py` (`text_scavenging`, the rules of the
+operator's gate guard) fails on any last-line read, brace search, `raw_decode`, per-line parse
+outside `json_lines`, or regular expression over process output under `src/praxis`.

@@ -19,7 +19,12 @@ Transport = Callable[[str, str, dict[str, Any] | None], object]
 
 
 class GitHubError(RuntimeError):
-    """A GitHub call failed. Only its status or error class is recorded, never the response body."""
+    """A GitHub call failed. Only its status or error class is recorded, never the response body;
+    `status` is the HTTP status when GitHub answered with one."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
@@ -45,7 +50,7 @@ def http_transport(token: str, api: str = API) -> Transport:
             with urllib.request.urlopen(request, timeout=30) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
-            raise GitHubError(f"HTTP {exc.code}") from None
+            raise GitHubError(f"HTTP {exc.code}", exc.code) from None
         except urllib.error.URLError as exc:
             raise GitHubError(type(exc.reason).__name__) from None
         return json.loads(raw) if raw else {}
@@ -148,13 +153,13 @@ def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
         transport("PUT", f"/repos/{repo}/pulls/{adoption['pull']}/update-branch",
                   {"expected_head_sha": head})
     except GitHubError as exc:
-        if str(exc) != "HTTP 422":
+        if exc.status != 422:
             raise
         current = transport("GET", f"/repos/{repo}/pulls/{adoption['pull']}", None)
         moved = current.get("head") if _is_dict(current) else None
         new_head = moved.get("sha") if _is_dict(moved) else None
         if not isinstance(new_head, str) or not SHA.fullmatch(new_head):
-            raise GitHubError("HTTP 422") from None
+            raise GitHubError("HTTP 422", 422) from None
         if new_head == head:
             return {"state": "adopt_conflicted"}
         if before_update is not None:

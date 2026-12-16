@@ -1,12 +1,17 @@
 """Minimal child environments; runner credentials never pass through by default."""
 import fcntl
+import json
 import os
 import re
-from collections.abc import Generator
+import sys
+import traceback
+import urllib.error
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 
 import praxis
+from praxis.records import StepFailure
 
 TAIL_LINES = 8
 TAIL_CHARS = 600
@@ -65,80 +70,81 @@ class Refusal(ValueError):
 
 #: The longest refusal message a failure summary forwards.
 REFUSAL_CHARS = 200
+#: The largest stdout any child may write: a larger one is refused by its size, never cut.
+STDOUT_BYTES = 1024 * 1024
 #: Programs whose failed stderr tail a failure summary forwards: Praxis's own tools, never a model CLI.
 FORWARDED_STDERR = frozenset({"git"})
-#: A traceback frame: Python writes the raising file and line before the exception's own line.
-_FRAME = re.compile(r'^\s*File "(?P<path>[^"]+)", line [0-9]{1,9}(?:, in .*)?$')
-_TRACEBACK = "Traceback (most recent call last):"
-
-
-def _raised_in_praxis(lines: list[str]) -> bool:
-    """True when the final traceback's deepest frame is a file in the installed praxis package.
-
-    A builtin exception such as ValueError prints only its class, so the text does not say where
-    it was raised. The frame does: Praxis's own code raises a fixed operator-written message, while
-    a provider or child frame (stdlib json, a `-c` script, an agent CLI) may carry their text. The
-    installed package directory decides ownership, never a path segment: a host user or venv named
-    praxis puts third-party frames under a path that merely contains "praxis".
-    """
-    start = max((n for n, line in enumerate(lines) if line.startswith(_TRACEBACK)), default=0)
-    for line in reversed(lines[start:]):
-        frame = _FRAME.match(line)
-        if frame:
-            raw = frame["path"]
-            if raw.startswith("<") and raw.endswith(">"):  # <string>, <stdin>: never a package file.
-                return False
-            try:
-                path = Path(raw).resolve()
-            except (OSError, RuntimeError, ValueError):
-                return False
-            return path.is_relative_to(PACKAGE_DIR)
-    return False
-
-
-def failure_summary(text: str) -> str:
-    """Classify child stderr without forwarding provider text, prompts or traceback source; an
-    exception the traceback shows was raised in praxis keeps its own fixed message, masked and
-    bounded like a Refusal's."""
-    lines = text.rstrip().splitlines()
-    name, _, detail = (lines[-1] if lines else "").partition(":")
-    kind = name.rsplit(".", 1)[-1]
-    if kind == "Refusal" and name in ("Refusal", "praxis.process.Refusal"):
-        # Praxis's own fixed message; still masked and bounded like any child text.
-        message = failure_tail(detail.strip())[:REFUSAL_CHARS]
-        return f"Refusal: {message}" if message else kind
-    if kind == "GateCouldNotRun" and name not in ("GateCouldNotRun", "praxis.process.GateCouldNotRun"):
-        return "unclassified child failure"
-    if kind not in {"JSONDecodeError", "HTTPError", "URLError", "GitHubError", "ValueError", "TypeError",
+#: A program name a summary may carry.
+_PROGRAM = re.compile(r"[A-Za-z0-9_.+-]{1,64}")
+#: Exception classes a summary names; any other is an unclassified child failure.
+_KNOWN = frozenset({"JSONDecodeError", "HTTPError", "URLError", "GitHubError", "ValueError", "TypeError",
                     "KeyError", "RuntimeError", "CommandFailed", "GateCouldNotRun", "TimeoutError",
-                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError"}:
+                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError"})
+#: Praxis's own classes among them: a class of the same name from another module is not one.
+_OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError"})
+
+
+def _raised_in_praxis(exc: BaseException) -> bool:
+    """True when the exception's deepest traceback frame is a file in the installed praxis package.
+
+    A builtin exception such as ValueError says nothing about where it was raised. The frame does:
+    Praxis's own code raises a fixed operator-written message, while a provider or child frame
+    (stdlib json, a `-c` script, an agent CLI) may carry their text. The installed package
+    directory decides ownership, never a path segment: a host user or venv named praxis puts
+    third-party frames under a path that merely contains "praxis"."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return False
+    try:
+        return Path(frames[-1].filename).resolve().is_relative_to(PACKAGE_DIR)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def failure_summary(exc: BaseException) -> str:
+    """Classify a step's failure from the exception object itself, without forwarding provider
+    text, prompts or traceback source: its class, and only the structured facts each class carries
+    (a JSON position, an HTTP status, a program and its exit status). An exception raised in
+    praxis keeps its own fixed message, masked and bounded like a Refusal's."""
+    kind = type(exc).__name__
+    if isinstance(exc, Refusal):
+        # Praxis's own fixed message; still masked and bounded like any child text.
+        message = failure_tail(str(exc))[:REFUSAL_CHARS]
+        return f"Refusal: {message}" if message else kind
+    if kind not in _KNOWN or (kind in _OWN and not type(exc).__module__.startswith("praxis.")):
         return "unclassified child failure"
-    if kind == "JSONDecodeError":
-        position = re.search(r": line ([0-9]{1,9}) column ([0-9]{1,9}) \(char [0-9]{1,9}\)$", detail)
-        if position:
-            return f"{kind} line={position[1]} column={position[2]}"
-    if kind in ("CommandFailed", "GateCouldNotRun"):
-        # Praxis's own message names the program and its exit status. The stderr tail after them
-        # is a child's output: forwarded only for a program in FORWARDED_STDERR, or for the
-        # operator's landing gate, whose report is why it could not judge the draft.
-        failed = re.match(r" adapter command failed: ([A-Za-z0-9_.+-]{1,64}) exited (-?[0-9]{1,4})\b", detail)
-        if failed:
-            tail = detail[failed.end():].removeprefix(":").strip()
-            forwarded = kind == "GateCouldNotRun" or failed[1] in FORWARDED_STDERR
-            return f"{kind}: {failed[1]} exited {failed[2]}" + (
-                f": {failure_tail(tail)}" if forwarded and tail else "")
-    if kind == "HTTPError":
-        status = re.match(r" HTTP Error ([1-5][0-9]{2}):", detail)
-        if status:
-            return f"{kind} status={status[1]}"
+    if isinstance(exc, json.JSONDecodeError):
+        return f"{kind} line={exc.lineno} column={exc.colno}"
+    if isinstance(exc, CommandFailed) and _PROGRAM.fullmatch(exc.program):
+        # Praxis's own fields name the program and its exit status. The stderr tail is a child's
+        # output: forwarded only for a program in FORWARDED_STDERR, or for the operator's landing
+        # gate, whose report is why it could not judge the draft.
+        forwarded = isinstance(exc, GateCouldNotRun) or exc.program in FORWARDED_STDERR
+        return f"{kind}: {exc.program} exited {exc.returncode}" + (
+            f": {failure_tail(exc.detail)}" if forwarded and exc.detail else "")
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"{kind} status={exc.code}"
     if kind == "GitHubError":
-        status = re.match(r" HTTP ([1-5][0-9]{2})$", detail)
-        return f"{kind} status={status[1]}" if status else kind
-    if _raised_in_praxis(lines):
+        status = getattr(exc, "status", None)
+        return f"{kind} status={status}" if type(status) is int else kind
+    if _raised_in_praxis(exc):
         # Praxis's own fixed message (e.g. "stdout over limit: 1048577 bytes"); masked and bounded.
-        message = failure_tail(detail.strip())[:REFUSAL_CHARS]
+        message = failure_tail(str(exc))[:REFUSAL_CHARS]
         return f"{kind}: {message}" if message else kind
     return kind
+
+
+def run_step(step: Callable[[], object]) -> int:
+    """A child adapter's boundary: the step's result as one JSON document on stdout (exit 0), or its
+    failure as one `records.StepFailure` document (exit 1). The parent reads either whole
+    (`run.CommandAdapters`); nothing is read from stderr, which stays the child's own log."""
+    try:
+        result = step()
+    except Exception as exc:  # noqa: BLE001 - the step boundary: every failure becomes its record.
+        sys.stdout.write(StepFailure(failure=failure_summary(exc)).model_dump_json() + "\n")
+        return 1
+    sys.stdout.write(json.dumps(result) + "\n")
+    return 0
 
 
 class CommandFailed(RuntimeError):
