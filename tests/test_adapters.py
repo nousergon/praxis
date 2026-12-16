@@ -24,6 +24,7 @@ from praxis.adapters import (
     GitAdapters,
     locate,
     patch_brief,
+    ran,
     rejected_brief,
 )
 from praxis.credit import CreditClient
@@ -40,7 +41,7 @@ from praxis.records import (
     ReviewVerdict,
     VerdictRefusal,
 )
-from praxis.run import Runner
+from praxis.run import Runner, unproven
 
 Repository = tuple[GitAdapters, Path, Path]
 
@@ -1355,9 +1356,10 @@ CLOSE_TOOL = [sys.executable, "-c", "import json, sys; from pathlib import Path;
 
 
 def done(evidence: str, *locations: tuple[str, int, int], commits: tuple[str, ...] = (),
-         pulls: tuple[int, ...] = ()) -> str:
+         pulls: tuple[int, ...] = (), tests: tuple[str, ...] = ()) -> str:
     """A drafter's whole answer as a typed done claim (`records.DoneClaim`)."""
     return json.dumps({"action": "done", "evidence": evidence, "commits": list(commits), "pulls": list(pulls),
+                       "tests": list(tests),
                        "locations": [{"path": p, "startLine": a, "endLine": b} for p, a, b in locations]})
 
 
@@ -1395,6 +1397,106 @@ def test_found_done_cites_a_test_and_a_pull_request(repository: Repository) -> N
     assert result["found_done"]["locations"] == ["test_x.py:4-5"]
     assert result["found_done"]["pulls"] == ["#42"]
     assert "test_x.py:4: def test_it():" in result["found_done"]["excerpts"]
+
+
+#: A landing gate that selects tests by change, as a diff-scoped gate does: it writes pytest's
+#: report-log (`{report_log}`) for each test file changed between `{base}` and `{head}`, so at
+#: base == head it runs nothing and still exits 0.
+SELECTING_GATE = [sys.executable, "-c", (
+    "import json, subprocess, sys\n"
+    "base, head, out = sys.argv[1:]\n"
+    "changed = subprocess.run(['git', 'diff', '--name-only', base, head], capture_output=True,"
+    " text=True, check=True).stdout.split()\n"
+    "lines = [{'$report_type': 'SessionStart', 'pytest_version': '9'}]\n"
+    "for path in changed:\n"
+    "    if path.startswith('test_'):\n"
+    "        for when in ('setup', 'call', 'teardown'):\n"
+    "            lines.append({'$report_type': 'TestReport', 'nodeid': path + '::test_it', 'when': when,"
+    " 'outcome': 'passed', 'location': [path, 3, 'test_it'], 'longrepr': None})\n"
+    "lines.append({'$report_type': 'SessionFinish', 'exitstatus': 0})\n"
+    "open(out, 'w').write(''.join(json.dumps(line) + '\\n' for line in lines))\n"),
+    "{base}", "{head}", "{report_log}"]
+
+
+def test_found_done_is_checked_over_the_change_its_evidence_names(repository: Repository) -> None:
+    """A done claim's gate runs from the commit before its evidence (`since`) to the base, never over
+    an empty range: a gate that selects by change then runs the cited test, and the check reports it
+    from the gate's report-log, so the runner can tell the claim is proven (`run.unproven`)."""
+    adapter, repo, _ = repository
+    (repo / "test_x.py").write_text("import os\n\n\ndef test_it():\n    assert True\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "test")
+    git(repo, "push", "origin", "HEAD:stage")
+    adapter.config["routes"]["example/project"]["check"] = SELECTING_GATE
+    p, result = found_done_draft(adapter, done("test_it covers it", ("test_x.py", 4, 5),
+                                               tests=("test_x.py::test_it", "test_x.py::test_it")))
+    found, base = result["found_done"], result["base"]
+    assert found["tests"] == ["test_x.py::test_it"]
+    assert found["since"] == git(repo, "rev-parse", "HEAD^") != base
+    p.update(head=base, base=base, found_done=found)
+    check = adapter.invoke("check", p)
+    assert check == {"head": base, "passed": True, "measures": {}, "since": found["since"],
+                     "selected": 1, "tests": {"test_x.py::test_it": "passed"}}
+    assert unproven(found, base, check) is None
+    # The same gate over base..base, as every found-done check ran before: green, and it ran nothing.
+    empty = {**found, "since": base}
+    check = adapter.invoke("check", {**p, "found_done": empty})
+    assert (check["passed"], check["selected"]) == (True, 0)
+    assert unproven(empty, base) == unproven(empty, base, check) == "no_diff"
+    assert unproven(found, base, {**check, "since": found["since"]}) == "no_tests_selected"
+
+
+def test_done_unproven_no_diff_when_the_evidence_commit_has_no_parent(repository: Repository) -> None:
+    """Evidence resting on a root commit leaves no commit to check from: the range is empty."""
+    adapter, _, _ = repository
+    _, result = found_done_draft(adapter, done("example.txt:1 says it", ("example.txt", 1, 1),
+                                               tests=("test_x.py::test_it",)))
+    assert result["found_done"]["since"] == result["base"]
+    assert unproven(result["found_done"], result["base"]) == "no_diff"
+
+
+def test_done_unproven_no_test_report_when_the_gate_writes_none(repository: Repository) -> None:
+    """A route whose gate takes no `{report_log}` proves no test ran: green, and not proof."""
+    adapter, repo, _ = repository
+    (repo / "test_x.py").write_text("def test_it():\n    assert True\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "test")
+    git(repo, "push", "origin", "HEAD:stage")
+    p, result = found_done_draft(adapter, done("test_it", ("test_x.py", 1, 2), tests=("test_x.py::test_it",)))
+    p.update(head=result["base"], base=result["base"], found_done=result["found_done"])
+    check = adapter.invoke("check", p)
+    assert check["passed"] is True and check["report"] == "the gate wrote no report-log"
+    assert unproven(result["found_done"], result["base"], check) == "no_test_report"
+
+
+def phase(nodeid: str, when: str, outcome: str, **extra: object) -> str:
+    return json.dumps({"$report_type": "TestReport", "nodeid": nodeid, "when": when, "outcome": outcome,
+                       "duration": 0.1, **extra})
+
+
+def test_the_report_log_is_read_only_as_its_record() -> None:
+    """Each test's outcome comes from pytest's report-log lines alone: a call that passed with no
+    failed phase is a pass, a failed teardown fails it, an unexpected pass of an expected failure is
+    not a pass, and a test that skipped never ran its call. A line off its record refuses the whole
+    report (fail closed), and nothing else in the gate's output is read."""
+    report = "\n".join([
+        json.dumps({"$report_type": "SessionStart", "pytest_version": "9.1"}),
+        json.dumps({"$report_type": "CollectReport", "nodeid": "", "outcome": "passed", "result": []}),
+        phase("t.py::a", "setup", "passed"), phase("t.py::a", "call", "passed"),
+        phase("t.py::a", "teardown", "passed"),
+        phase("t.py::b", "call", "passed"), phase("t.py::b", "teardown", "failed"),
+        phase("t.py::c", "call", "passed", wasxfail="flaky"),
+        phase("t.py::d", "setup", "skipped"),
+        json.dumps({"$report_type": "WarningMessage", "message": "w"}), "",
+        json.dumps({"$report_type": "SessionFinish", "exitstatus": 1}),
+    ])
+    assert ran(report) == {"t.py::a": "passed", "t.py::b": "failed", "t.py::c": "xpassed",
+                           "t.py::d": "skipped"}
+    assert ran("") == {}
+    for line in ("tests passed: t.py::a", json.dumps({"$report_type": "Unknown"}),
+                 phase("t.py::a", "call", "PASSED")):
+        refused = ran(phase("t.py::a", "call", "passed") + "\n" + line)
+        assert isinstance(refused, str) and refused.startswith("report-log line 2 refused: ")
 
 
 @pytest.mark.parametrize("answer", [
@@ -1998,7 +2100,7 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
         assert (record["head"], record["locations"], record["dropped"]) == (head, [], {"invalid_verdict": 1})
     assert ledger.daily(datetime.now(UTC).date())["refused_drafts"] == {
         "located": form == "json", "unlocated": form == "plain", "dropped": record["dropped"],
-        "invalid_verdicts": {}}
+        "invalid_verdicts": {}, "done_refusals": {}}
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert run("other-api") == "needs_fix"  # The retry, by another model: it changes nothing.
     assert ledger.requeue_outcomes([("example/project", 1)], reason="retry", now=datetime.now(UTC),
@@ -2328,7 +2430,8 @@ def test_found_done_gate_green_refuses_a_moved_current_base(
     if when == "before_gate":
         move()
     elif when == "during_gate":
-        def gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path) -> CommandFailed | None:
+        def gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path,
+                 report: Path | None = None) -> CommandFailed | None:
             move()
             return None
         monkeypatch.setattr(adapter, "gate", gate)

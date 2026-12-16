@@ -14,12 +14,21 @@ import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
 from praxis.models import marks, words
-from praxis.records import COMPLEXITIES, INVALID_VERDICTS, REJECTED_DRAFT, SHA, VISIBILITIES, Issue, validated
+from praxis.records import (
+    COMPLEXITIES,
+    DONE_REFUSAL,
+    INVALID_VERDICTS,
+    REJECTED_DRAFT,
+    SHA,
+    VISIBILITIES,
+    Issue,
+    validated,
+)
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
     "adopt_stopped", "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
-    "issue_unclear", "found_done_refused", "claimed_done_gate_red", "spec_blocked",
+    "issue_unclear", "found_done_refused", "claimed_done_gate_red", "done_unproven", "spec_blocked",
     "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_findings",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
 ]
@@ -89,6 +98,9 @@ PROPOSAL_REFUSED_VALID = PROPOSAL_REFUSED + " of a contract-valid proposal: "
 #: refusals that write a refused draft's record (`run.Runner.refuse`, REJECTED).
 REVIEW_REFUSED = "review did not pass at the exact head"
 CHECKS_REFUSED = "checks did not pass at the exact head"
+#: Leads the reason of a done claim whose evidence does not prove the issue (`run.unproven`); its
+#: `records.DoneRefusal` code follows and rides the evidence as `done_refusal`.
+DONE_UNPROVEN = "done_unproven"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
@@ -106,6 +118,10 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     #: A drafter's evidenced done claim whose landing gate is red at the unchanged base: nothing was
     #: drafted, so no second draft is spent; a person fixes the base or the claim.
     "claimed_done_gate_red": (r"^claimed_done_gate_red\b", PARK),
+    #: A done claim whose evidence proves nothing the gate ran (no cited test, an empty range, no
+    #: report, no test selected, a cited test that did not pass): the item may not be done, so another
+    #: model drafts it, told why.
+    "done_unproven": (rf"^{DONE_UNPROVEN}\b", RETRY),
     #: The drafter says the work needs a file outside the issue's Files or an exception to a frozen
     #: area: the issue's specification needs changing, so an agent rewrites it for the refile path.
     "spec_blocked": (r"^spec_blocked\b", "to_agent: rewrite"),
@@ -365,10 +381,12 @@ def refused_drafts(evidence: list[object]) -> dict[str, Any]:
     """Pure. How the refused drafts' records (`records.RejectedDraft`) among one day's history
     `evidence` were located: `located` with at least one structured location, `unlocated` with none
     (their brief keeps patch order, `adapters.patch_brief`), and the given locations not recorded,
-    by reason (`adapters.locate`); and each reviewer call that yielded no verdict, by its reason code
-    (`invalid_verdicts`, `verdict.VerdictRefusal`). A rise in `unlocated` or `dropped` means a gate
+    by reason (`adapters.locate`); each reviewer call that yielded no verdict, by its reason code
+    (`invalid_verdicts`, `verdict.VerdictRefusal`); and each done claim refused closure, by its code
+    (`done_refusals`, `records.DoneRefusal`). A rise in `unlocated` or `dropped` means a gate
     or reviewer gives no locations, or wrong ones; a rise in `invalid_verdicts` names the reviewer
-    route to fix: fix its emitter."""
+    route to fix: fix its emitter; a rise in `done_refusals` names what done claims lack, or, as
+    `no_test_report`, a route whose gate writes no report-log."""
     entries = [e for e in evidence if _is_dict(e)]
     records = [validated(REJECTED_DRAFT, e["rejected"]) for e in entries if "rejected" in e]
     dropped: dict[str, int] = {}
@@ -379,9 +397,14 @@ def refused_drafts(evidence: list[object]) -> dict[str, Any]:
     for entry in entries:
         for code, n in validated(INVALID_VERDICTS, entry.get("invalid_verdicts", {})).items():
             invalid[code] = invalid.get(code, 0) + n
+    done: dict[str, int] = {}
+    for entry in entries:
+        if "done_refusal" in entry:
+            refused = validated(DONE_REFUSAL, entry["done_refusal"])
+            done[refused] = done.get(refused, 0) + 1
     located = sum(bool(record["locations"]) for record in records)
     return {"located": located, "unlocated": len(records) - located, "dropped": dropped,
-            "invalid_verdicts": invalid}
+            "invalid_verdicts": invalid, "done_refusals": done}
 
 
 class Ledger:
@@ -968,7 +991,7 @@ class Ledger:
         result["refused_drafts"] = refused_drafts([row["evidence"] for row in self._execute("""
             SELECT h->'evidence' evidence FROM praxis.issue_ledger, jsonb_array_elements(history) h
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
-              AND (h->'evidence' ? 'rejected' OR h->'evidence' ? 'invalid_verdicts')
+              AND (h->'evidence' ?| array['rejected','invalid_verdicts','done_refusal'])
             """, (ENGINE, start, end))])
         result["ready"] = self._execute("SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND "
                                         "stage='ready'", (ENGINE,))[0]["n"]

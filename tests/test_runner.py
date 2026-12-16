@@ -11,7 +11,7 @@ from test_runner_ledger import ledger as ledger
 from praxis.ledger import Ledger, RequeueOutcome, code
 from praxis.models import table
 from praxis.records import COMPLEXITIES, VerdictRefusal
-from praxis.run import NO_STATE_STEP, Runner
+from praxis.run import NO_STATE_STEP, Runner, unproven
 
 HEAD = "a" * 40
 BOTH = ["public", "private"]
@@ -422,7 +422,8 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert "locations" not in evidence and "dropped" not in evidence and evidence["rejected"] == record
     # The daily report counts it located and its dropped locations by reason (`ledger.refused_drafts`).
     assert ledger.daily(datetime.now(UTC).date())["refused_drafts"] == {
-        "located": 1, "unlocated": 0, "dropped": {"not_changed": 2}, "invalid_verdicts": {}}
+        "located": 1, "unlocated": 0, "dropped": {"not_changed": 2}, "invalid_verdicts": {},
+        "done_refusals": {}}
     # A needs_fix of another kind whose evidence holds a well-formed record is never read as one.
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     other = ledger.claim(60, complexities=("low",), lane="claude-api", visibilities=("public", "private"))
@@ -488,7 +489,8 @@ def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
     Runner(ledger, Adapters(verdict="findings"), lease_seconds=60, models=MODELS).once()
     report = ledger.daily(datetime.now(UTC).date())
     # The refused draft's review gave no structured location: its brief falls back to patch order.
-    assert report["refused_drafts"] == {"located": 0, "unlocated": 1, "dropped": {}, "invalid_verdicts": {}}
+    assert report["refused_drafts"] == {"located": 0, "unlocated": 1, "dropped": {}, "invalid_verdicts": {},
+                                        "done_refusals": {}}
     assert report["landed"] == 1
     assert report["drafted_by"] == {"example/project#1": "codex"}
     assert report["needs_fix"] == 1
@@ -813,11 +815,17 @@ def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(
 
 
 BASE = "c" * 40
+#: The commit before the done claim's evidence: the gate checks SINCE..BASE.
+SINCE = "d" * 40
+CITED = "tests/test_example.py::test_returns_expected"
 FOUND: dict[str, Any] = {
     "evidence": "src/example.py:3 already returns it; abc1234 made it",
     "locations": ["src/example.py:3"], "excerpts": ["src/example.py:3: return expected"],
-    "commits": ["abc1234def56 Return it"], "pulls": [],
+    "commits": ["abc1234def56 Return it"], "pulls": [], "tests": [CITED], "since": SINCE,
 }
+#: A green gate's check of FOUND: its range, and the cited test ran and passed (`adapters.ran`).
+PROVED: dict[str, Any] = {"head": BASE, "passed": True, "since": SINCE, "selected": 3,
+                          "tests": {CITED: "passed"}}
 
 
 class FoundAdapters(Adapters):
@@ -838,7 +846,7 @@ class FoundAdapters(Adapters):
                     "reason": "draft made no changes: the drafter says done: src/example.py:3"}
         if step == "check":
             self.effects.append(step)
-            return {"head": BASE, "passed": self.checks}
+            return {**PROVED, "passed": self.checks}
         if step == "close":
             self.effects.append(step)
             return {"closed": self.closed, "comment_url": "https://example.invalid/c/1"}
@@ -861,9 +869,10 @@ def test_found_done_gate_green_closes_current_base_and_never_redrafts(
     checked = adapters.payloads["check"]
     assert (checked["head"], checked["base"], checked["found_done"]) == (BASE, BASE, FOUND)
     close = adapters.payloads["close"]
-    assert close["check"] == {"head": BASE, "passed": True}
+    assert close["check"] == PROVED
     comment = close["comment"]
     assert f"`{BASE}`" in comment and FOUND["evidence"] in comment
+    assert f"`{SINCE}..{BASE}`" in comment and f"- `{CITED}`" in comment
     assert "found_done_gate_green" in comment and "No reviewer model was called" in comment
     row = ledger.get("example/project", 1)
     assert [h["stage"] for h in row["history"]] == ["ready", "claimed", "found_done"]
@@ -875,6 +884,55 @@ def test_found_done_gate_green_closes_current_base_and_never_redrafts(
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
     assert runner.once() == "idle"
     assert adapters.effects.count("draft") == 1
+
+
+#: One found-done draft or green check per `records.DoneRefusal`: evidence that does not prove the
+#: issue never closes it, whatever the gate said.
+UNPROVEN: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {
+    "no_cited_test": ({**FOUND, "tests": []}, None),
+    "no_diff": ({**FOUND, "since": BASE}, None),
+    "no_test_report": (FOUND, {"head": BASE, "passed": True, "since": SINCE,
+                               "report": "the gate wrote no report-log"}),
+    "no_tests_selected": (FOUND, {**PROVED, "selected": 0, "tests": {CITED: "not_selected"}}),
+    "cited_test_not_passed": (FOUND, {**PROVED, "tests": {CITED: "skipped"}}),
+}
+
+
+@pytest.mark.parametrize("refusal", list(UNPROVEN))
+def test_done_unproven_refuses_closure_records_the_code_and_counts_it(ledger: Ledger, refusal: str) -> None:
+    """The reproduction: a green gate at base == head selected zero tests, and the item closed. Now a
+    done claim closes only when it cites a test that the gate ran over a non-empty range ending at the
+    base and that passed; any other is a recorded refusal by code, counted in the daily report, and
+    the item goes to another drafter. A claim that cannot close spends no gate run."""
+    found, check = UNPROVEN[refusal]
+    assert unproven(found, BASE, check) == refusal
+
+    class Unproven(FoundAdapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                return {**super().invoke(step, payload), "found_done": found}
+            if step == "check" and check is not None:
+                self.effects.append(step)
+                return check
+            return super().invoke(step, payload)
+    ledger.admit(issue())
+    adapters = Unproven()
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert "close" not in adapters.effects and "review" not in adapters.effects
+    assert ("check" in adapters.effects) is (check is not None)
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == f"done_unproven: {refusal}" and code(row["reason"]) == "done_unproven"
+    assert row["history"][-1]["evidence"]["done_refusal"] == refusal
+    assert ledger.daily(datetime.now(UTC).date())["refused_drafts"]["done_refusals"] == {refusal: 1}
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+
+
+def test_done_proven_needs_every_cited_test_to_pass() -> None:
+    assert unproven(FOUND, BASE) is None and unproven(FOUND, BASE, PROVED) is None
+    two = {**FOUND, "tests": [CITED, "tests/test_example.py::test_other"]}
+    assert unproven(two, BASE, PROVED) == "cited_test_not_passed"
+    assert unproven(FOUND, BASE, {**PROVED, "tests": {CITED: "xpassed"}}) == "cited_test_not_passed"
+    assert unproven(FOUND, BASE, {**PROVED, "since": BASE}) == "no_diff"
 
 
 @pytest.mark.parametrize("check", [

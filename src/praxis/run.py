@@ -18,6 +18,7 @@ from typing import Any, Literal, Protocol, TypeGuard, assert_never
 
 from praxis.ledger import (
     CHECKS_REFUSED,
+    DONE_UNPROVEN,
     FOUND_DONE,
     PROPOSAL_REFUSED,
     PROPOSAL_REFUSED_VALID,
@@ -34,7 +35,7 @@ from praxis.ledger import (
 )
 from praxis.models import Meter, argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
-from praxis.records import COMPLEXITIES, REJECTED_DRAFT, VISIBILITIES, Refused, validated
+from praxis.records import COMPLEXITIES, REJECTED_DRAFT, VISIBILITIES, DoneRefusal, Refused, validated
 
 SettledKind = Literal["found_done", "proposal"]
 RefusalStep = Literal["draft", "land"]
@@ -153,13 +154,38 @@ def review_evidence(review: dict[str, Any]) -> str:
             + (": " + failure_tail(why) if isinstance(why, str) and why else ""))
 
 
+def unproven(found: dict[str, Any], base: str, check: dict[str, Any] | None = None) -> DoneRefusal | None:
+    """Pure. Why a done claim's evidence does not prove the issue (`records.DoneRefusal`), or None:
+    the claim must cite a test, the gate must check a non-empty range ending at the base, and its
+    report must list tests among which every cited one ran and passed. Without `check`, only what
+    the claim itself decides, so a claim that cannot close spends no gate run. Reads only the
+    adapters' typed fields, never prose."""
+    cited = found.get("tests")
+    if not _is_list(cited) or not cited:
+        return "no_cited_test"
+    since = (check or found).get("since")
+    if not isinstance(since, str) or not SHA.fullmatch(since) or since == base:
+        return "no_diff"
+    if check is None:
+        return None
+    selected, tests = check.get("selected"), check.get("tests")
+    if type(selected) is not int or not _is_dict(tests):
+        return "no_test_report"
+    if selected < 1:
+        return "no_tests_selected"
+    passed = all(isinstance(t, str) and tests.get(t) == "passed" for t in cited)
+    return None if passed else "cited_test_not_passed"
+
+
 def found_done_comment(claim: Claim, found: dict[str, Any], check: dict[str, Any], lane: str) -> str:
     """The closing evidence and deterministic gate verdict, without attributing a model review."""
     target = claim.specification.get("target_repo") or claim.repo
-    lines = [f"Found already done at `{check['head']}` in {target}. The landing gate passed at the "
-             "current base. No reviewer model was called. Closed by Praxis with this evidence.",
+    lines = [f"Found already done at `{check['head']}` in {target}. The landing gate passed over "
+             f"`{check['since']}..{check['head']}`, the change the evidence names, and ran and passed "
+             "each cited test. No reviewer model was called. Closed by Praxis with this evidence.",
              "", "**Drafter's evidence:** " + str(found.get("evidence") or ""), ""]
-    for title, key in (("Locations", "locations"), ("Commits", "commits"), ("Pull requests", "pulls")):
+    for title, key in (("Tests passed", "tests"), ("Locations", "locations"), ("Commits", "commits"),
+                       ("Pull requests", "pulls")):
         if found.get(key):
             lines += [f"**{title}:**", *(f"- `{item}`" for item in found[key]), ""]
     lines += ["**Gate verdict:** green (`found_done_gate_green`).", "",
@@ -721,6 +747,9 @@ class Runner:
         payload.update({"head": base, "base": base, kind: found})
         reason = ""
         if kind == "found_done":
+            if why := unproven(found, base):
+                return "needs_fix", self.fail(claim, {"found": found, "done_refusal": why},
+                                              reason=f"{DONE_UNPROVEN}: {why}")
             check = self.call(claim, "check", payload)
             if check.get("head") != base or check.get("passed") is not True:
                 detail = check.get("detail")
@@ -728,6 +757,9 @@ class Runner:
                     claim, check, job_failure=False,
                     reason="claimed_done_gate_red" + (
                         ": " + failure_tail(detail) if isinstance(detail, str) and detail else ""))
+            if why := unproven(found, base, check):
+                return "needs_fix", self.fail(claim, {"found": found, "check": check, "done_refusal": why},
+                                              reason=f"{DONE_UNPROVEN}: {why}")
             payload["check"] = check
             payload["comment"] = found_done_comment(claim, found, check, self.lane)
             evidence = {"found": found, "check": check, "base": base}
