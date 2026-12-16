@@ -2,6 +2,9 @@
 import ast
 import re
 from pathlib import Path
+from typing import get_args
+
+from praxis.ledger import OTHER, REASONS, ReasonCode
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = sorted((ROOT / "src" / "praxis").glob("*.py"))
@@ -103,6 +106,26 @@ def test_every_reason_code_is_named_by_a_test() -> None:
     untested = {c for c in codes if c not in tests}
     assert untested <= UNTESTED, "add a regression test named for each new reason"
     assert untested >= UNTESTED, "now tested or gone: remove from UNTESTED"
+
+
+def suite_function_names() -> set[str]:
+    """The name of every test function in the suite: a parametrized id is not a name."""
+    return {node.name for p in (ROOT / "tests").glob("test_*.py")
+            for node in ast.walk(ast.parse(p.read_text()))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")}
+
+
+def test_every_ledger_reason_code_is_named_by_a_regression_test_function() -> None:
+    """Each needs_fix code in the one table (`ledger.REASONS`, with `OTHER`) has a test function named
+    for it, a whole `_`-delimited part of the name, that drives the path recording it. A shared
+    parametrized mapping test only proves a pattern matches, so its ids do not count; a new code
+    cannot merge without its own regression test, and the operator's alarm declaration reads the
+    same table."""
+    codes = {*REASONS, OTHER}
+    assert codes == set(get_args(ReasonCode)), "ReasonCode and REASONS (with OTHER) must list the same codes"
+    names = suite_function_names()
+    unnamed = {c for c in codes if not any(re.search(rf"(^|_){c}(_|$)", n) for n in names)}
+    assert unnamed == set(), "add a regression test named test_<code>_... for each code"
 
 
 def test_no_timer_unit_is_shipped() -> None:

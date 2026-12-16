@@ -156,7 +156,9 @@ def test_dry_run_is_read_only_and_calls_no_adapter(ledger: Ledger) -> None:
     assert adapters.effects == []
 
 
-def test_adapter_error_is_recorded_without_leaking_error_text(ledger: Ledger) -> None:
+def test_draft_failed_an_adapter_error_is_recorded_without_leaking_error_text(ledger: Ledger) -> None:
+    """A failure no `REASONS` row names is `OTHER` (draft_failed): recorded by its class, never
+    the provider's text, and retried once by another model."""
     ledger.admit(issue())
 
     class Fails(Adapters):
@@ -167,6 +169,8 @@ def test_adapter_error_is_recorded_without_leaking_error_text(ledger: Ledger) ->
 
     assert Runner(ledger, Fails(), lease_seconds=60, models=MODELS).once() == "needs_fix"
     assert ledger.get("example/project", 1)["reason"] == "draft: RuntimeError"
+    assert code("draft: RuntimeError") == "draft_failed"
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
 
 
 def test_command_failure_reason_names_the_masked_cause(ledger: Ledger) -> None:
@@ -382,17 +386,27 @@ def test_recovery_records_a_reason_even_when_model_times_out(ledger: Ledger) -> 
     assert ledger.get("example/project", 1)["reason"] == "review: TimeoutExpired"
 
 
-@pytest.mark.parametrize(("verdict", "reason"), [
-    ("findings", "review did not pass at the exact head: review result"),
-    ("unclear", "review did not pass at the exact head: the reviewer says unclear: review result")])
-def test_a_failed_review_records_its_verdict_and_evidence_in_the_reason(
-    ledger: Ledger, verdict: str, reason: str
-) -> None:
-    """The next drafter's brief and the item's code read the reviewer's own evidence, and an
-    `unclear` verdict stops the item for an agent (`ledger.REASONS`)."""
+def test_review_findings_record_the_reviewers_evidence_and_go_to_another_model(ledger: Ledger) -> None:
+    """The next drafter's brief and the item's code read the reviewer's own findings; the item goes
+    back to the queue for one more draft (`ledger.REASONS`)."""
     ledger.admit(issue())
-    assert Runner(ledger, Adapters(verdict=verdict), lease_seconds=60, models=MODELS).once() == "needs_fix"
-    assert ledger.get("example/project", 1)["reason"] == reason
+    assert Runner(ledger, Adapters(verdict="findings"), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    reason = ledger.get("example/project", 1)["reason"]
+    assert reason == "review did not pass at the exact head: review result"
+    assert code(reason) == "review_findings"
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+
+
+def test_issue_unclear_a_reviewer_that_says_unclear_stops_the_item_for_a_rewrite(ledger: Ledger) -> None:
+    """An `unclear` verdict is the specification's fault, not the draft's: no second draft is
+    spent, and the item stops for an agent to rewrite it (`ledger.REASONS`)."""
+    ledger.admit(issue())
+    assert Runner(ledger, Adapters(verdict="unclear"), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    reason = ledger.get("example/project", 1)["reason"]
+    assert reason == "review did not pass at the exact head: the reviewer says unclear: review result"
+    assert code(reason) == "issue_unclear"
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
+    assert ledger.get("example/project", 1)["reason"] == "to_agent: rewrite (issue_unclear): " + reason
 
 
 def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
@@ -1000,12 +1014,18 @@ def test_a_proposal_with_no_file_command_is_a_needs_fix_before_any_review(
     assert ledger.get("example/project", 1)["reason"].endswith("; proposal: no file command")
 
 
-def test_an_agent_job_may_not_push_a_draft(ledger: Ledger) -> None:
+def test_agent_job_failed_an_agent_job_that_pushes_a_draft_waits_for_a_person(ledger: Ledger) -> None:
+    """An agent job that ends without its action done is parked: a person looks next, and no
+    lane claims it again, so an agent job never loops between lanes."""
     stop_for_an_agent(ledger)
     adapters = JobAdapters(draft={"head": HEAD, "branch": "work/x", "family": "openai", "target": "stage"})
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "needs_fix"
     assert adapters.effects[-1] == "draft"
-    assert ledger.get("example/project", 1)["reason"] == "agent job failed: an agent job may not push a draft"
+    reason = ledger.get("example/project", 1)["reason"]
+    assert reason == "agent job failed: an agent job may not push a draft"
+    assert code(reason) == "agent_job_failed"
+    assert requeue(ledger, [("example/project", 1)], reason="intake", before=later()) == 0
+    assert ledger.claim(60, lane="claude-api", item="example/project#1", jobs=COMPLEXITIES) is None
 
 
 def test_a_file_receipt_that_does_not_say_filed_leaves_filing_uncertain(ledger: Ledger) -> None:

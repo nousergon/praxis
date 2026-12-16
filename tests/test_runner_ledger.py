@@ -309,8 +309,8 @@ REASON_EXAMPLES: dict[ReasonCode, str] = {
 
 @pytest.mark.parametrize("reason_code", list(REASON_EXAMPLES))
 def test_each_failure_reason_maps_to_one_code_and_action(reason_code: ReasonCode) -> None:
-    """The one table (`REASONS`): every needs_fix reason has one code and one action, and no code
-    goes untested."""
+    """The one table (`REASONS`): every needs_fix reason has one code and one action. The regression
+    test named for each code is checked in test_simplicity."""
     from praxis.ledger import OTHER, REASONS, code
     assert set(REASON_EXAMPLES) == {*REASONS, OTHER}
     assert code(REASON_EXAMPLES[reason_code]) == reason_code
@@ -705,22 +705,48 @@ def test_a_merged_pull_request_lands_the_item_only_after_github_reports_it(ledge
                           (row["claim_token"],))[0]["outcome"] == "landed"
 
 
-def test_a_pull_request_closed_unmerged_is_needs_fix(ledger: Ledger) -> None:
+def test_merge_closed_a_pull_request_closed_unmerged_is_needs_fix_for_a_person(ledger: Ledger) -> None:
     waiting(ledger)
     assert ledger.settle_merges(lambda _repo, _pull: "closed")["closed"] == 1
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix"
     assert row["reason"].startswith("pull request closed unmerged: https://github.example/pull/7")
     assert code(row["reason"]) == "merge_closed"
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
 
 
-def test_a_merge_queue_ejection_is_needs_fix(ledger: Ledger) -> None:
+def test_merge_ejected_a_merge_queue_ejection_is_needs_fix_and_retried(ledger: Ledger) -> None:
     waiting(ledger)
     assert ledger.settle_merges(lambda _repo, _pull: "ejected")["ejected"] == 1
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix"
     assert row["reason"].startswith("merge queue ejected the pull request: https://github.example/pull/7")
     assert code(row["reason"]) == "merge_ejected"
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+
+
+def test_found_done_refused_a_recorded_row_stops_for_an_agent_to_close(ledger: Ledger) -> None:
+    """No runner path records this code since found-done closes on a green current-base gate
+    without a review; rows that carry it still stop for an agent to close the issue, never a
+    second draft."""
+    ledger.admit(issue())
+    reason = REASON_EXAMPLES["found_done_refused"]
+    ledger.advance(_must_claim(ledger), "needs_fix", reason=reason)
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"]) == ("needs_fix", "to_agent: close (found_done_refused): " + reason)
+
+
+def test_no_cross_family_reviewer_a_recorded_row_waits_for_a_person(ledger: Ledger) -> None:
+    """No runner path records this code since an agent job no reviewer of another family may see
+    is never claimed; rows that carry it stay parked for a person to configure the reviewer."""
+    ledger.admit(issue())
+    reason = REASON_EXAMPLES["no_cross_family_reviewer"]
+    ledger.advance(_must_claim(ledger), "needs_fix", reason=reason)
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"]) == ("needs_fix", reason)
+    assert ledger.claim(60, lane="claude-api", item="example/project#1", jobs=COMPLEXITIES) is None
 
 
 def test_an_unknown_pull_request_state_is_a_refusal(ledger: Ledger) -> None:
