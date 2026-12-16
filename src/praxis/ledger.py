@@ -1204,7 +1204,7 @@ class Ledger:
         cutoff = "AND l.updated_at < %s" if before is not None else ""
         sql = """
             WITH targets AS (
-              SELECT l.repo,l.issue,s.why FROM praxis.issue_ledger l
+              SELECT l.repo,l.issue,s.why,s.was FROM praxis.issue_ledger l
               JOIN unnest(%s::text[], %s::int[], %s::text[], %s::text[], %s::text[])
                 AS s(repo,issue,was,token,why) USING (repo,issue)
               WHERE l.reason=s.was AND l.claim_token=s.token AND l.engine=%s
