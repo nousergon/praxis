@@ -141,10 +141,7 @@ LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT e.h->>
 
 
 def code(reason: str) -> ReasonCode:
-    """Read the recorded code of an agent stop, or classify a raw failure through `REASONS`."""
-    if reason.startswith(TO_AGENT + ": "):
-        recorded, separator, _ = reason.partition(" (")[2].partition("): ")
-        return recorded if separator and recorded in REASONS else OTHER
+    """Pure. A needs_fix reason's code: the first `REASONS` row it matches, else `OTHER`."""
     for reason_code, (pattern, _) in REASONS.items():
         if re.search(pattern, reason):
             return reason_code
@@ -1059,15 +1056,17 @@ class Ledger:
     ) -> tuple[int, int]:
         """Refresh unleased needs_fix issue specifications and return (refreshed, released).
 
-        The caller provides its context marker in the acceptance list and the failure codes
-        eligible for immediate retry when that context first appears. Adopted pull requests
-        belong to the adoption path. Spec-only updates preserve the recorded failure age and
-        history. When a row is requeued, both changes commit together.
+        The caller provides its context marker in the acceptance list and the subset of
+        issue-rewrite reasons eligible for immediate retry when that context first appears.
+        Releasing a corrected specification preserves the previous failure and its retry count.
+        Adopted pull requests belong to the adoption path. Spec-only updates preserve the failure
+        age and history. When a row is requeued, both changes commit together.
         """
         if not context_prefix.strip():
             raise ValueError("specification refresh requires a context prefix")
-        if unknown := set(retry_reasons) - {*REASONS, OTHER}:
-            raise ValueError("unknown specification refresh reasons: " + ", ".join(sorted(unknown)))
+        rewrite_codes = {reason for reason, (_, then) in REASONS.items() if then == "to_agent: rewrite"}
+        if unsupported := set(retry_reasons) - rewrite_codes:
+            raise ValueError("not issue rewrite reasons: " + ", ".join(sorted(unsupported)))
         if any("adopt" in spec for spec in fresh.values()):
             raise ValueError("specification refresh cannot adopt a pull request")
         if not fresh:
@@ -1079,6 +1078,13 @@ class Ledger:
                 isinstance(entry, str) and entry.startswith(context_prefix)
                 for entry in cast(list[object], acceptance)
             )
+
+        def held_code(reason: str) -> ReasonCode:
+            if not reason.startswith(TO_AGENT + ": "):
+                return code(reason)
+            # A historical stop already carries its code, even if its action has changed.
+            recorded, separator, _ = reason.partition(" (")[2].partition("): ")
+            return recorded if separator and recorded in REASONS else OTHER
 
         keys = list(fresh)
         with self._cursor() as cur:
@@ -1097,7 +1103,7 @@ class Ledger:
                 ([repo for repo, _ in keys], [issue for _, issue in keys],
                  [Json(fresh[key]) for key in keys], ENGINE))
             rows = [dict(row) for row in cur.fetchall()]
-            eligible = [row for row in rows if code(row["reason"]) in retry_reasons
+            eligible = [row for row in rows if held_code(row["reason"]) in retry_reasons
                         and has_context(row["specification"]) and not has_context(row["previous"])]
             released = self._requeue_ready(eligible, reason="specification refreshed", cursor=cur)
             return len(rows), released
@@ -1143,7 +1149,8 @@ class Ledger:
                        before: datetime | None = None, cursor: RealDictCursor | None = None) -> int:
         return len(self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
               chain_error=false,done_at=NULL,claim_token='',hold='{}'::jsonb,history=l.history
-              || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why))""",
+              || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why,
+                                                    'from','needs_fix','held_reason',s.was))""",
                                  [(row, reason) for row in rows], before, cursor=cursor))
 
     def stale_needs_fix(self, *, before: datetime, environment: str, now: datetime) -> int:

@@ -304,9 +304,9 @@ def test_spec_blocked_and_issue_unclear_with_restored_context_return_to_ready(le
              reason, repo, number))
         fresh[repo, number] = current.specification() | {"acceptance": fields.get("acceptance", restored)}
 
-    with pytest.raises(ValueError, match="unknown specification refresh reasons"):
-        ledger.refresh_specifications(
-            fresh, retry_reasons=(cast(ReasonCode, "unknown"),), context_prefix=context)
+    for refused in ("reconcile", "gate_could_not_run", cast(ReasonCode, "unknown")):
+        with pytest.raises(ValueError, match=f"not issue rewrite reasons: {refused}"):
+            ledger.refresh_specifications(fresh, retry_reasons=(refused,), context_prefix=context)
 
     def refresh() -> tuple[int, int]:
         return ledger.refresh_specifications(fresh, retry_reasons=("spec_blocked", "issue_unclear"),
@@ -325,6 +325,7 @@ def test_spec_blocked_and_issue_unclear_with_restored_context_return_to_ready(le
             assert (row["stage"], row["reason"], row["claim_token"], row["hold"], row["chain_error"],
                     row["done_at"]) == ("ready", "specification refreshed", "", {}, False, None)
             assert len(row["history"]) == 2 and row["history"][-1]["stage"] == "ready"
+            assert row["history"][-1]["held_reason"] == reason
         else:
             assert row["stage"] == fields.get("stage", "needs_fix")
             assert row["reason"] == reason and len(row["history"]) == 1
