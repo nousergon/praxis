@@ -5,7 +5,6 @@
       "description": "One review finding, in the shape of a SARIF result: its message, for people, and the\nlocations it concerns, for the next brief (`adapters.locate`). Only `locations` locates.",
       "properties": {
         "locations": {
-          "default": [],
           "items": {
             "$ref": "#/$defs/Location"
           },
@@ -19,7 +18,8 @@
         }
       },
       "required": [
-        "message"
+        "message",
+        "locations"
       ],
       "title": "Finding",
       "type": "object"
@@ -35,10 +35,7 @@
           "type": "integer"
         },
         "path": {
-          "not": {
-            "pattern": "^/|(^|/)\\.\\.(/|(?![\\s\\S]))"
-          },
-          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
           "title": "Path",
           "type": "string"
         },
@@ -58,12 +55,10 @@
       "type": "object"
     }
   },
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "A reviewer's answer, parsed only by `model_validate_json` (`verdict.review_verdict`); its JSON\nSchema is the credit transport's forced tool input and is shipped for a CLI's output schema.",
+  "description": "A reviewer's answer, parsed only by `model_validate_json` (`verdict.review_verdict`); its JSON\nSchema (`REVIEW_VERDICT_SCHEMA`) is the credit transport's forced tool input and is shipped for a\nCLI's output schema, so it is an answer schema: every field required, none defaulted (`STRICT`).",
   "properties": {
     "findings": {
-      "default": [],
       "items": {
         "$ref": "#/$defs/Finding"
       },
@@ -80,7 +75,6 @@
           "type": "null"
         }
       ],
-      "default": null,
       "title": "Head"
     },
     "reason": {
@@ -99,8 +93,10 @@
     }
   },
   "required": [
+    "head",
     "verdict",
-    "reason"
+    "reason",
+    "findings"
   ],
   "title": "ReviewVerdict",
   "type": "object"

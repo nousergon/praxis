@@ -2,7 +2,7 @@
 import dataclasses
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, get_args
 
 import pytest
 from test_runner_ledger import issue, later, requeue
@@ -10,7 +10,7 @@ from test_runner_ledger import ledger as ledger
 
 from praxis.ledger import Ledger, RequeueOutcome, code
 from praxis.models import table
-from praxis.records import COMPLEXITIES
+from praxis.records import COMPLEXITIES, VerdictRefusal
 from praxis.run import NO_STATE_STEP, Runner
 
 HEAD = "a" * 40
@@ -422,7 +422,7 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert "locations" not in evidence and "dropped" not in evidence and evidence["rejected"] == record
     # The daily report counts it located and its dropped locations by reason (`ledger.refused_drafts`).
     assert ledger.daily(datetime.now(UTC).date())["refused_drafts"] == {
-        "located": 1, "unlocated": 0, "dropped": {"not_changed": 2}}
+        "located": 1, "unlocated": 0, "dropped": {"not_changed": 2}, "invalid_verdicts": {}}
     # A needs_fix of another kind whose evidence holds a well-formed record is never read as one.
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     other = ledger.claim(60, complexities=("low",), lane="claude-api", visibilities=("public", "private"))
@@ -436,28 +436,49 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert job is not None and job.job and job.rejected == (record,)
 
 
-def test_an_answer_that_is_no_verdict_is_counted_once_on_its_day(ledger: Ledger) -> None:
-    """A reviewer answer off the findings contract is no verdict: the next reviewer is asked, and
-    with none left the chain error records the count, which the day's report shows once, under
-    `invalid_verdict`, however often the item is claimed again."""
+@pytest.mark.parametrize("code", get_args(VerdictRefusal))
+def test_an_answer_that_is_no_verdict_is_counted_once_on_its_day(ledger: Ledger, code: str) -> None:
+    """Each way a reviewer call yields no verdict (`records.VerdictRefusal`, decided only in
+    `adapters.GitAdapters.ask`) moves to the next reviewer and is counted by its code; with none
+    left the chain error records the counts, which the day's report shows once, under
+    `invalid_verdicts`, however often the item is claimed again."""
 
     class Invalid(Adapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "review":
-                return {"head": HEAD, "family": "anthropic", "invalid_verdict": "review verdict refused: x"}
+                return {"head": HEAD, "family": "anthropic",
+                        "invalid_verdict": {"code": code, "detail": "review verdict refused: x"}}
             return super().invoke(step, payload)
 
     ledger.admit(issue())
     Runner(ledger, Invalid(), lease_seconds=60, models=MODELS).once()
     row = ledger.get("example/project", 1)
-    assert row["chain_error"] is True and "review verdict refused: x" in row["reason"]
-    assert row["history"][-1]["evidence"] == {"invalid_verdicts": 1}
+    assert row["chain_error"] is True and f"claude-api: {code}: review verdict refused: x" in row["reason"]
+    assert row["history"][-1]["evidence"] == {"invalid_verdicts": {code: 1}}
     today = datetime.now(UTC).date()
-    assert ledger.daily(today)["refused_drafts"]["dropped"] == {"invalid_verdict": 1}
+    assert ledger.daily(today)["refused_drafts"]["invalid_verdicts"] == {code: 1}
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     ledger.claim(60, complexities=("low",), lane="claude-api", visibilities=("public", "private"))
-    assert ledger.daily(today)["refused_drafts"]["dropped"] == {"invalid_verdict": 1}
-    assert ledger.daily(today - timedelta(days=1))["refused_drafts"]["dropped"] == {}
+    assert ledger.daily(today)["refused_drafts"]["invalid_verdicts"] == {code: 1}
+    assert ledger.daily(today - timedelta(days=1))["refused_drafts"]["invalid_verdicts"] == {}
+
+
+def test_a_refusal_off_the_closed_set_is_a_chain_error_not_a_count(ledger: Ledger) -> None:
+    """Fail closed: an adapter's refusal with a code outside `VerdictRefusal` is not counted under a
+    guessed code; the review step fails as a chain error."""
+
+    class Unknown(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "review":
+                return {"head": HEAD, "family": "anthropic",
+                        "invalid_verdict": {"code": "other", "detail": ""}}
+            return super().invoke(step, payload)
+
+    ledger.admit(issue())
+    Runner(ledger, Unknown(), lease_seconds=60, models=MODELS).once()
+    row = ledger.get("example/project", 1)
+    assert row["chain_error"] is True and row["reason"].startswith("review: ValidationError")
+    assert ledger.daily(datetime.now(UTC).date())["refused_drafts"]["invalid_verdicts"] == {}
 
 
 def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
@@ -467,7 +488,7 @@ def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
     Runner(ledger, Adapters(verdict="findings"), lease_seconds=60, models=MODELS).once()
     report = ledger.daily(datetime.now(UTC).date())
     # The refused draft's review gave no structured location: its brief falls back to patch order.
-    assert report["refused_drafts"] == {"located": 0, "unlocated": 1, "dropped": {}}
+    assert report["refused_drafts"] == {"located": 0, "unlocated": 1, "dropped": {}, "invalid_verdicts": {}}
     assert report["landed"] == 1
     assert report["drafted_by"] == {"example/project#1": "codex"}
     assert report["needs_fix"] == 1

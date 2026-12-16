@@ -8,9 +8,23 @@ from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from praxis.records import BLANKS, ISSUE, SCHEMAS, WORK_POLICY, Issue, schema, validated
+from praxis.records import (
+    BLANKS,
+    ISSUE,
+    REVIEW_VERDICT_SCHEMA,
+    SCHEMAS,
+    WORK_POLICY,
+    GateVerdict,
+    Issue,
+    Shipped,
+    json_schema,
+    schema,
+    strict_violations,
+    validated,
+)
+from praxis.verdict import VERDICT_TOOL
 
 HEAD = "a" * 40
 
@@ -24,6 +38,50 @@ def item(**changes: Any) -> Issue:
 def test_published_schema_is_generated_from_its_record(name: str) -> None:
     """The alarm for a hand-edited or stale schema: regenerate with `python -m praxis.records`."""
     assert files("praxis").joinpath(name).read_text() == schema(SCHEMAS[name])
+
+
+def test_the_package_ships_exactly_the_registered_schemas() -> None:
+    """One home for the shipped list: every `*.schema.json` in the package is a registered record
+    (the wheel ships the package directory as it is), so none escapes the checks below."""
+    shipped = {entry.name for entry in files("praxis").iterdir() if entry.name.endswith(".schema.json")}
+    assert shipped == set(SCHEMAS)
+
+
+@pytest.mark.parametrize("name", sorted(SCHEMAS))
+def test_every_shipped_answer_schema_is_in_the_strict_structured_output_subset(name: str) -> None:
+    """The alarm for a schema a model's structured-output facility refuses (Codex CLI rejected the
+    shipped review verdict schema: "'required' is required to be supplied and to be an array
+    including every key in properties"). Each shipped file is walked; an answer schema must have no
+    violation, and the verdict tool is handed the same schema the CLI is."""
+    published = json.loads(files("praxis").joinpath(name).read_text())
+    if SCHEMAS[name].answer:
+        assert strict_violations(published) == []
+    assert any(shipped.answer for shipped in SCHEMAS.values())
+    assert VERDICT_TOOL["input_schema"] == REVIEW_VERDICT_SCHEMA == json.loads(
+        files("praxis").joinpath("review_verdict.schema.json").read_text())
+
+
+def test_the_strict_walk_names_each_violation_class() -> None:
+    """Each rule of the subset is caught where it occurs, nested ones included, and the one
+    generator refuses an answer schema that breaks any (a record with defaults and an open bag)."""
+    loose = {"type": "object", "properties": {
+        "head": {"type": "string", "default": None},
+        "path": {"type": "string", "not": {"pattern": "^/"}},
+        "findings": {"type": "array", "uniqueItems": True, "items": {
+            "type": "object", "properties": {"m": {"type": "string", "minLength": 1}}}}},
+        "required": ["path"], "additionalProperties": False}
+    assert strict_violations(loose) == [
+        "#: required does not list every property",
+        "#/properties/head: default is outside the strict subset",
+        "#/properties/path: not is outside the strict subset",
+        "#/properties/findings: uniqueItems is outside the strict subset",
+        "#/properties/findings/items: additionalProperties is not false",
+        "#/properties/findings/items: required does not list every property",
+        "#/properties/findings/items/properties/m: minLength is outside the strict subset"]
+    assert strict_violations({"anyOf": [{"type": "object"}]}) == [
+        "#: the root is not an object", "#/anyOf/0: additionalProperties is not false"]
+    with pytest.raises(ValueError, match=r"answer schema outside the strict subset: .*default"):
+        json_schema(Shipped(TypeAdapter(GateVerdict), answer=True))
 
 
 def test_a_valid_item_and_policy_pass() -> None:
@@ -109,9 +167,6 @@ VALID: dict[str, dict[str, Any]] = {
     "review_verdict.schema.json": {
         "head": HEAD, "verdict": "findings", "reason": "r",
         "findings": [{"message": "m", "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}]},
-    "drafter_answer.schema.json": {
-        "action": "done", "evidence": "e", "locations": [{"path": "src/a.py", "startLine": 1, "endLine": 2}],
-        "commits": ["abc1234"], "pulls": [42]},
     "gate_verdict.schema.json": {
         "failed_step": "lint", "ok": False, "failing": ["t"], "detail": "d",
         "locations": [{"path": "src/a.py", "startLine": 1, "endLine": 1}], "properties": {"k": "v"}},
@@ -166,7 +221,7 @@ _DELETE = object()
 def _runtime_errors(name: str, record: dict[str, Any]) -> set[str]:
     """The runtime's refusal types; empty when it accepts."""
     try:
-        SCHEMAS[name].validate_json(json.dumps(record))
+        SCHEMAS[name].adapter.validate_json(json.dumps(record))
     except ValidationError as error:
         return {e["type"] for e in error.errors()}
     return set()

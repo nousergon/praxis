@@ -13,8 +13,8 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `github.py` | The GitHub REST calls: open a pull request, hand it to the repository's merge queue, and read its state; no deployment facts |
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
 | `work_policy.py` | Resolving a validated work policy's lane scopes and orders over configured execution settings, shared by the runner and native adapters |
-| `records.py` | The typed records read from outside the process (work policy, ledger item, a refused draft and its SARIF-style locations, the review, gate and drafter answer contracts), their validation, refusal text naming each failed field, and the JSON Schemas generated from them |
-| `verdict.py` | Reviewer answers: the forced verdict tool, agent output and the one verdict object in text |
+| `records.py` | The typed records read from outside the process (work policy, ledger item, a refused draft and its SARIF-style locations, the review, gate and drafter answer contracts, a reviewer call's refusal codes), their validation, refusal text naming each failed field, and the one generator of the shipped JSON Schemas, with the strict structured-output check on answer schemas |
+| `verdict.py` | Reviewer answers: the forced verdict tool, each transport's typed envelope, and the whole-answer verdict contract |
 | `credit.py` | The credit lane's thin caller of the router's `messages` command; the loopback route check and bounded read the chat client uses |
 | `credit_tools.py` | The credit-lane read, edit and test tool loop for drafting, and its conversation compaction |
 | `chat.py` | The router-resolved chat-wire client, spoken to callers in the Messages shape |

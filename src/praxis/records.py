@@ -49,13 +49,16 @@ COMMIT = re.compile(r"[0-9a-f]{7,40}")
 #: disagree about a value such as U+001C (`tests/test_records.py` checks this list against `isspace`).
 BLANKS = (r"\u0009\u000a\u000b\u000c\u000d\u001c\u001d\u001e\u001f\u0020\u0085\u00a0"
           r"\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000")
-#: A path that leaves the repository: absolute, or with a `..` segment.
 #: The end of the value, read alike by Python's `re` and ECMA-262. `$` is not: in Python it also
 #: matches before a final line feed, so `red_line\n` would pass as a mark there and nowhere else.
 END = r"(?![\s\S])"
-#: A path that leaves the repository: absolute, or with a `..` segment. `a/..\n` ends in the
-#: segment `..\n`, which stays inside, as main read it.
-ESCAPING_PATH = rf"^/|(^|/)\.\.(/|{END})"
+#: One path segment that is not `..`: empty, `.`, or any other run of non-slash characters. `..\n`
+#: is such a segment, as main read it.
+_SEGMENT = r"(?:[^/.][^/]*|\.(?:[^/.][^/]*)?|\.\.[^/]+)"
+#: A path that stays in the repository, stated positively (the structured-output subset has no
+#: `not`): at least one non-blank character, a first segment that is not empty (not absolute), and
+#: no `..` segment anywhere.
+RELATIVE_PATH = rf"^(?=[\s\S]*[^{BLANKS}]){_SEGMENT}(?:/{_SEGMENT}?)*{END}"
 REPO = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?")
 TARGET_REPO = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?")
 #: Fail closed: a field the record does not declare refuses the record, and a value of the wrong
@@ -102,22 +105,20 @@ class _Unique:
 
 @dataclass(frozen=True)
 class _Pattern:
-    """A regex constraint declared once: its schema keyword and the same pattern at runtime. `whole`
-    patterns must match the entire value (`pattern`); otherwise `reason` names a value the pattern
-    must not match anywhere (`not: {pattern}`). The runtime searches with Python's `re`, as
-    `jsonschema` does; the patterns use only syntax ECMA-262 reads the same way, and end a value at
-    `END`, never `$`."""
+    """A regex constraint declared once: its schema `pattern` and the same pattern at runtime, which
+    must match the entire value. `reason`, when given, is the refusal's message in place of the
+    generic one. The runtime searches with Python's `re`, as `jsonschema` does; the patterns use
+    only syntax ECMA-262 reads the same way, and end a value at `END`, never `$`."""
     pattern: str
     reason: str = ""
 
     def _refusal(self, value: str) -> PydanticCustomError | None:
-        found = re.search(self.pattern, value) is not None
-        if not self.reason and not found:
-            return PydanticCustomError("string_pattern_mismatch", "String should match pattern '{pattern}'",
-                                       {"pattern": self.pattern})
-        if self.reason and found:
+        if re.search(self.pattern, value) is not None:
+            return None
+        if self.reason:
             return PydanticCustomError("pattern_refused", "{reason}", {"reason": self.reason})
-        return None
+        return PydanticCustomError("string_pattern_mismatch", "String should match pattern '{pattern}'",
+                                   {"pattern": self.pattern})
 
     def __get_pydantic_core_schema__(self, source: object, handler: GetCoreSchemaHandler) -> CoreSchema:
         def check(value: str) -> str:
@@ -129,8 +130,7 @@ class _Pattern:
 
     def __get_pydantic_json_schema__(
             self, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        constraint = {"not": {"pattern": self.pattern}} if self.reason else {"pattern": self.pattern}
-        return {**handler(schema), **constraint}
+        return {**handler(schema), "pattern": self.pattern}
 
 
 def _integral(value: object) -> object:
@@ -144,7 +144,7 @@ Name = Annotated[str, Field(min_length=1)]
 Text = Annotated[str, Field(pattern=f"[^{BLANKS}]")]
 Mark = Annotated[str, _Pattern(_whole(MARK))]
 Sha = Annotated[str, _Pattern(_whole(SHA))]
-RelativePath = Annotated[Text, _Pattern(ESCAPING_PATH, "files must be repository-relative")]
+RelativePath = Annotated[str, _Pattern(RELATIVE_PATH, "files must be repository-relative")]
 #: An integer; an integral JSON float (`1.0`) is that integer, as the published schema allows.
 Whole = Annotated[int, BeforeValidator(_integral)]
 Positive = Annotated[int, Field(ge=1), BeforeValidator(_integral)]
@@ -303,18 +303,34 @@ class Finding(BaseModel):
     locations it concerns, for the next brief (`adapters.locate`). Only `locations` locates."""
     model_config = CONTRACT
     message: Text
-    locations: list[Location] = []
+    locations: list[Location]
 
 
 class ReviewVerdict(BaseModel):
     """A reviewer's answer, parsed only by `model_validate_json` (`verdict.review_verdict`); its JSON
-    Schema is the credit transport's forced tool input and is shipped for a CLI's output schema."""
+    Schema (`REVIEW_VERDICT_SCHEMA`) is the credit transport's forced tool input and is shipped for a
+    CLI's output schema, so it is an answer schema: every field required, none defaulted (`STRICT`)."""
     model_config = CONTRACT
-    #: The exact head reviewed; a CLI or chat reviewer must name it (`adapters.review`).
-    head: Sha | None = None
+    #: The exact head reviewed; a CLI or chat reviewer must name it (`adapters.review`), null when the
+    #: transport binds the head itself (the credit tool call).
+    head: Sha | None
     verdict: VerdictKind
     reason: Text
-    findings: list[Finding] = []
+    findings: list[Finding]
+
+
+#: Why a reviewer call yielded no verdict (`adapters.GitAdapters.ask`, the one place each is decided):
+#: the agent command failed (a CLI that rejects its output schema exits here), the transport's
+#: envelope was malformed (no completed answer, a reply of the wrong shape), the answer broke the
+#: findings contract, or it named another head. The runner counts each (`invalid_verdicts`).
+VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head"]
+
+
+class Refused(BaseModel):
+    """A reviewer call that yielded no verdict: its reason code and masked detail."""
+    model_config = CONTRACT
+    code: VerdictRefusal
+    detail: str
 
 
 class GateVerdict(BaseModel):
@@ -394,15 +410,77 @@ ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)]
 DRAFTER_ANSWER: TypeAdapter[DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
 REJECTED_DRAFT: TypeAdapter[RejectedDraft] = TypeAdapter(RejectedDraft)
 REJECTED_DRAFTS: TypeAdapter[list[RejectedDraft]] = TypeAdapter(list[RejectedDraft])
+#: A history entry's count of reviewer calls that yielded no verdict, by reason code.
+INVALID_VERDICTS: TypeAdapter[dict[VerdictRefusal, int]] = TypeAdapter(
+    dict[VerdictRefusal, Annotated[int, Field(ge=1)]])
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
 LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
-#: The published schemas, by file name; `tests/test_records.py` fails when a file drifts from its record.
-SCHEMAS: dict[str, TypeAdapter[Any]] = {"work_policy.schema.json": WORK_POLICY,
-                                        "ledger_item.schema.json": ISSUE,
-                                        "review_verdict.schema.json": TypeAdapter(ReviewVerdict),
-                                        "gate_verdict.schema.json": TypeAdapter(GateVerdict),
-                                        "drafter_answer.schema.json": DRAFTER_ANSWER}
+REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
 
+
+@dataclass(frozen=True)
+class Shipped:
+    """One published schema: its record, and whether a model answers in it. An answer schema is
+    handed to a model's structured-output facility (a CLI's `--output-schema`, a forced tool), so it
+    must lie in the strict structured-output subset (`STRICT`); a record schema describes a file or
+    process output an operator writes, whose optional keys may be omitted, as plain Draft 2020-12."""
+    adapter: TypeAdapter[Any]
+    answer: bool
+
+
+#: The published schemas, by file name: the package ships exactly these (`tests/test_records.py`
+#: fails when a file drifts from its record, or an answer schema leaves the strict subset).
+SCHEMAS: dict[str, Shipped] = {"work_policy.schema.json": Shipped(WORK_POLICY, answer=False),
+                               "ledger_item.schema.json": Shipped(ISSUE, answer=False),
+                               "review_verdict.schema.json": Shipped(REVIEW_VERDICT, answer=True),
+                               "gate_verdict.schema.json": Shipped(TypeAdapter(GateVerdict), answer=False)}
+#: The keywords the OpenAI Structured Outputs strict subset reads (its "Supported schemas"), which
+#: Codex CLI's `--output-schema` enforces; any other keyword (`default`, `not`, `oneOf`, `allOf`,
+#: `minLength`, `uniqueItems`, ...) is refused by the service.
+STRICT = frozenset({"$defs", "$ref", "title", "description", "type", "properties", "required",
+                    "additionalProperties", "items", "anyOf", "enum", "const", "pattern", "format",
+                    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+                    "minItems", "maxItems"})
+
+
+def strict_violations(node: object, at: str = "#") -> list[str]:
+    """Pure. Each place `node`, a JSON Schema, leaves the strict structured-output subset: a keyword
+    outside `STRICT`; an object that is not closed (`additionalProperties: false`) or does not list
+    every property in `required` (an optional field is a nullable type, never an omitted key); a
+    root that is not an object."""
+    if not isinstance(node, dict):
+        return [f"{at}: not a schema"]
+    schema: dict[str, Any] = node  # pyright: ignore[reportUnknownVariableType]
+    found = [f"{at}: {key} is outside the strict subset" for key in sorted(schema.keys() - STRICT)]
+    if at == "#" and schema.get("type") != "object":
+        found.append("#: the root is not an object")
+    if schema.get("type") == "object":
+        properties: dict[str, Any] = schema.get("properties", {})
+        if schema.get("additionalProperties") is not False:
+            found.append(f"{at}: additionalProperties is not false")
+        if sorted(schema.get("required", [])) != sorted(properties):
+            found.append(f"{at}: required does not list every property")
+    children: list[tuple[str, object]] = [(f"{at}/properties/{k}", v)
+                                          for k, v in schema.get("properties", {}).items()]
+    children += [(f"{at}/$defs/{k}", v) for k, v in schema.get("$defs", {}).items()]
+    children += [(f"{at}/anyOf/{i}", v) for i, v in enumerate(schema.get("anyOf", []))]
+    children += [(f"{at}/items", schema["items"])] if "items" in schema else []
+    return found + [problem for where, child in children for problem in strict_violations(child, where)]
+
+
+def json_schema(shipped: Shipped) -> dict[str, Any]:
+    """The one generator of a published schema: its record's JSON Schema. An answer schema outside
+    the strict subset is refused here, so no model is handed one (a ValueError naming each place)."""
+    body = shipped.adapter.json_schema()
+    if shipped.answer:
+        if found := strict_violations(body):
+            raise ValueError("answer schema outside the strict subset: " + "; ".join(found))
+        return body
+    return {"$schema": "https://json-schema.org/draft/2020-12/schema", **body}
+
+
+#: The reviewer's answer schema: the forced verdict tool's input and the CLI's output schema.
+REVIEW_VERDICT_SCHEMA = json_schema(SCHEMAS["review_verdict.schema.json"])
 
 def _location(loc: tuple[int | str, ...]) -> str:
     return "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in loc).lstrip(".")
@@ -422,16 +500,15 @@ def validated(adapter: TypeAdapter[T], value: object) -> T:
         raise ValueError(refusal(error)) from None
 
 
-def schema(adapter: TypeAdapter[Any]) -> str:
-    """The published JSON Schema text of one record."""
-    body = {"$schema": "https://json-schema.org/draft/2020-12/schema", **adapter.json_schema()}
-    return json.dumps(body, indent=2, sort_keys=True) + "\n"
+def schema(shipped: Shipped) -> str:
+    """The published JSON Schema text of one record (`json_schema`)."""
+    return json.dumps(json_schema(shipped), indent=2, sort_keys=True) + "\n"
 
 
 def export(directory: Path) -> None:
     """Write every published schema; `python -m praxis.records DIR` (the package ships them)."""
-    for name, adapter in SCHEMAS.items():
-        (directory / name).write_text(schema(adapter))
+    for name, shipped in SCHEMAS.items():
+        (directory / name).write_text(schema(shipped))
 
 
 if __name__ == "__main__":

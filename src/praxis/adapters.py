@@ -48,11 +48,13 @@ from praxis.records import (
     Location,
     Proposal,
     ProposedIssue,
+    Refused,
+    ReviewVerdict,
     refusal,
     validated,
 )
 from praxis.telemetry import Spool, receipt
-from praxis.verdict import VERDICT_TOOL, OutputForm, cli_text, review_verdict
+from praxis.verdict import VERDICT_TOOL, OutputForm, cli_text, envelope, review_verdict
 
 AdapterStep = Literal["budget", "draft", "review", "check", "land", "state", "probe", "release", "close",
                       "file"]
@@ -102,9 +104,9 @@ DONE_SCHEMA = json.dumps(DoneClaim.model_json_schema(), separators=(",", ":"))
 PROPOSAL_SCHEMA = json.dumps(Proposal.model_json_schema(), separators=(",", ":"))
 #: The shipped review verdict schema (`records.ReviewVerdict`), given to an `events` (codex exec)
 #: reviewer as its structured-output schema (`native_call`).
+REVIEW_SCHEMA = str(resources.files("praxis") / "review_verdict.schema.json")
 #: Why a prose `NO-CHANGE: done` line closes nothing.
 DONE_LINE = "a done claim is the whole answer as one JSON object (records.DoneClaim), never a line"
-REVIEW_SCHEMA = str(resources.files("praxis") / "review_verdict.schema.json")
 #: A drafter that changes nothing says why, so its needs_fix names a cause with its own fix: the base
 #: already meets the acceptance (a typed done claim, `records.DoneClaim`, its whole answer), the
 #: issue does not say what to change (`unclear`), or the work needs a file, tool or decision the
@@ -147,7 +149,7 @@ FAILURE_CHARS = 1500
 AGENT_JOB = ("This issue stopped for an agent. Do not implement it and change no files. Its stop, as "
              "`to_agent: <action> (<code>): <evidence>`:\n")
 #: The largest diff a reviewer is sent whole; a larger draft is refused unreviewed (`review`). It
-#: also bounds the brief of refused drafts (REJECTED), which a reviewed draft's patch fits whole.
+#: also bounds the whole brief of refused drafts (REJECTED), its lead and headings counted.
 REVIEW_DIFF_BYTES = 150_000
 #: The changes of each refused pushed draft the item's history records (`records.RejectedDraft`,
 #: `Claim.rejected`), which the runner reads from the remote with fixed Git commands and puts in the
@@ -160,7 +162,7 @@ REJECTED = ("The refused draft(s) of this issue, newest first, as `git diff <bas
 #: The most structured locations one refusal records (`locate`).
 MAX_LOCATIONS = 50
 #: What stands for a named draft whose head the remote no longer serves.
-REJECTED_GONE = "its head is not readable from the remote"
+REJECTED_GONE = "its head is not readable from the remote\n"
 PROPOSAL = (
     "If the stop permits closing and the work is already done, answer with a done claim. Otherwise "
     "split into independent issues when there are multiple acceptance criteria, or rewrite one issue "
@@ -317,19 +319,48 @@ def cli_note(result: dict[str, Any]) -> str:
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
 
 
-def patch_brief(files: list[tuple[str, str]], cited: list[Location], room: int) -> tuple[str, int]:
-    """Pure. A patch, given per file as (Git's path, that file's unified diff), as a brief within
-    `room` bytes, and the bytes it used. A patch that fits is returned whole. Else it is cut only
-    between whole hunks, chosen within `room` in this order: every hunk covering a line `cited`
-    names (recorded with the refusal, `locate`); then the other hunks of a cited file; then any
-    other hunk, in patch order, each while it fits. Each chosen
-    file keeps its header; what was left out is named per file with its hunk count and size
-    (2026-12-15: a checks refusal after a waived review cited the last line of a 161,846-byte
-    patch, and the whole patch was omitted)."""
-    patch = "".join(diff for _, diff in files)
-    size = len(patch.encode())
-    if size <= room:
-        return patch, size
+class Brief:
+    """The one writer of a byte-bounded brief: every byte a brief emits goes through `write`, which
+    counts it in `used` and refuses a write that would pass `room`, so the emitted text is exactly
+    `used` bytes and never more than `room` (2026-12-16: with no room left a brief reported 0 bytes
+    used and emitted 62, an omission note and a draft heading that were never counted)."""
+
+    def __init__(self, room: int) -> None:
+        self.room, self.used, self.parts = max(room, 0), 0, list[str]()
+
+    @staticmethod
+    def size(text: str) -> int:
+        """The bytes `text` takes in a brief (UTF-8; a path's undecodable byte counts as written)."""
+        return len(text.encode(errors="surrogatepass"))
+
+    def write(self, text: str) -> bool:
+        """Emit `text` whole if it fits in what is left, and say whether it did."""
+        size = self.size(text)
+        if self.used + size > self.room:
+            return False
+        self.parts.append(text)
+        self.used += size
+        return True
+
+    @property
+    def text(self) -> str:
+        return "".join(self.parts)
+
+
+#: The omission note's frame, and what stands for it when even the note does not fit.
+OMITTED, OMITTED_SHORT = ("[omitted past the brief's size bound: ", "]\n"), "[omitted]\n"
+
+
+def patch_brief(files: list[tuple[str, str]], cited: list[Location], brief: Brief) -> None:
+    """Pure but for `brief`. A patch, given per file as (Git's path, that file's unified diff),
+    written into what is left of `brief`. A patch that fits is written whole. Else it is cut only
+    between whole hunks, chosen in this order: every hunk covering a line `cited` names (recorded
+    with the refusal, `locate`); then the other hunks of a cited file; then any other hunk, in patch
+    order, each while it fits with the note naming what was left out (per file, its hunk count and
+    size), which is written too (2026-12-15: a checks refusal after a waived review cited the last
+    line of a 161,846-byte patch, and the whole patch was omitted). Each chosen file keeps its header."""
+    if brief.write("".join(diff for _, diff in files)):
+        return
     ranked_files: list[tuple[str, str, list[tuple[int, str]]]] = []  # path, header, (rank, hunk)
     for path, diff in files:
         lines = [(c.startLine, c.endLine) for c in cited if c.path == path and c.startLine]
@@ -343,25 +374,53 @@ def patch_brief(files: list[tuple[str, str]], cited: list[Location], room: int) 
             hit = any(s <= hi and lo < s + max(n, 1) for s, n in spans for lo, hi in lines)
             ranked.append((0 if hit else 1 if named else 2, hunk))
         ranked_files.append((path, diff[:starts[0]], ranked))
+
+    def note(chosen: set[tuple[int, int]]) -> str:
+        left = [f"{path} ({len(ranked) - kept} of {len(ranked)} hunks, "
+                f"{sum(Brief.size(h) for i, (_, h) in enumerate(ranked) if (f, i) not in chosen)} B)"
+                for f, (path, _, ranked) in enumerate(ranked_files)
+                if (kept := sum((f, i) in chosen for i in range(len(ranked)))) < len(ranked)]
+        return OMITTED[0] + "; ".join(left) + OMITTED[1] if left else ""
+
+    # Plan: choose by rank while the hunks and the note naming the rest fit what is left.
+    room = brief.room - brief.used
     chosen: set[tuple[int, int]] = set()
     opened: set[int] = set()  # Files whose header is already counted.
     used = 0
     for rank in (0, 1, 2):
         for f, (_, header, ranked) in enumerate(ranked_files):
             for h, (hunk_rank, hunk) in enumerate(ranked):
-                cost = len(hunk.encode()) + (0 if f in opened else len(header.encode()))
-                if hunk_rank == rank and used + cost <= room:
+                cost = Brief.size(hunk) + (0 if f in opened else Brief.size(header))
+                if hunk_rank == rank and used + cost + Brief.size(note(chosen | {(f, h)})) <= room:
                     chosen.add((f, h))
                     opened.add(f)
                     used += cost
-    text, left = "", list[str]()
-    for f, (path, header, ranked) in enumerate(ranked_files):
+    # Write: only through the brief, so what is counted is what is emitted.
+    for f, (_, header, ranked) in enumerate(ranked_files):
         kept = [hunk for h, (_, hunk) in enumerate(ranked) if (f, h) in chosen]
-        text += header + "".join(kept) if kept else ""
-        if len(kept) < len(ranked):
-            out = sum(len(hunk.encode()) for h, (_, hunk) in enumerate(ranked) if (f, h) not in chosen)
-            left.append(f"{path} ({len(ranked) - len(kept)} of {len(ranked)} hunks, {out} B)")
-    return text + ("[omitted past the brief's size bound: " + "; ".join(left) + "]\n" if left else ""), used
+        if kept:
+            brief.write(header + "".join(kept))
+    if not brief.write(note(chosen)):
+        brief.write(OMITTED_SHORT)
+
+
+def rejected_brief(drafts: list[tuple[str, str, list[tuple[str, str]] | None, list[Location]]],
+                   room: int) -> str:
+    """Pure. The brief on refused drafts, newest first, as (head, branch, its files' diffs or None
+    when its head is gone, its recorded locations), within `room` bytes: the REJECTED lead, then
+    each draft's heading and its patch (`patch_brief`), all through one `Brief`. A draft whose
+    heading no longer fits is left out with the rest; "" when there is no draft or no room."""
+    brief = Brief(room)
+    if not drafts or not brief.write(REJECTED):
+        return ""
+    for head, branch, files, cited in drafts:
+        if not brief.write(f"=== {head} on {branch}\n"):
+            break
+        if files is None:
+            brief.write(REJECTED_GONE)
+        else:
+            patch_brief(files, cited, brief)
+    return brief.text
 
 
 #: Lines of context around each cited line, and the most excerpt lines a reviewer is shown.
@@ -478,7 +537,7 @@ def final_answer(output: str, form: str) -> str:
         return ""
     try:
         return cli_text(output, form)
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except ValueError:
         return ""
 
 
@@ -690,25 +749,22 @@ class GitAdapters:
         for draft in validated(REJECTED_DRAFTS, recorded):
             known = drafts.setdefault((draft["head"], draft["branch"]), [])
             known += [c for c in draft["locations"] if c not in known]
-        parts: list[str] = []
-        room = REVIEW_DIFF_BYTES
+        read: list[tuple[str, str, list[tuple[str, str]] | None, list[Location]]] = []
         for (head, branch), cited in reversed(drafts.items()):
             with suppress(CommandFailed):  # A deleted branch may still be here from an earlier fetch.
                 self.git(repo, "fetch", "origin", "refs/heads/" + branch)
-            diff = REJECTED_GONE
+            files: list[tuple[str, str]] | None = None
             # Git names the changed paths (`names`) and gives each file's diff by a literal pathspec,
             # written to a file, not stdout, so any path and any size of patch is read whole.
             with tempfile.TemporaryDirectory() as scratch, suppress(CommandFailed, ValueError):
-                span, out, files = f"{base}...{head}", Path(scratch) / "out", list[tuple[str, str]]()
+                span, out, found = f"{base}...{head}", Path(scratch) / "out", list[tuple[str, str]]()
                 for path in self.names(repo, "diff", "--no-renames", "--name-only", span):
                     self.git(repo, "diff", "--no-ext-diff", "--no-renames", f"--output={out}", span,
                              "--", ":(literal)" + path)
-                    files.append((path, out.read_text(errors="replace")))
-                diff, used = patch_brief(files, cited, room)
-                room -= used
-            diff = diff.rstrip("\n")
-            parts.append(f"=== {head} on {branch}\n{diff}\n")
-        note = REJECTED + "".join(parts) if parts else ""
+                    found.append((path, out.read_text(errors="replace")))
+                files = found
+            read.append((head, branch, files, cited))
+        note = rejected_brief(read, REVIEW_DIFF_BYTES)
         if not note or "private" in self.models[name]["visibility"] or not (why := sent(note, self.config)):
             return note
         return REJECTED + f"withheld from a public-only model ({why})\n"
@@ -1134,59 +1190,68 @@ class GitAdapters:
                   f"Specification: {json.dumps(payload['specification'])}\nDiff:\n{diff}")
         if why := self.unreadable(name, payload["specification"], prompt):
             raise Refusal(f"a public-only model may not read this issue: {why}")
-        answer_text, usage, model = self.ask(name, tree, prompt, payload)
+        answer, usage, model = self.ask(name, tree, prompt, payload, payload["head"])
         called = {"head": payload["head"], "family": family, "usage": usage, "model": model,
                   "proposal_checked": bool(offer)}
-        try:
-            verdict = review_verdict(answer_text)
-        except ValueError as exc:
-            # Fail closed with the reason recorded: no verdict, so the runner asks the next reviewer
-            # and counts it (`ledger.refused_drafts`).
-            return {**called, "invalid_verdict": failure_tail(str(exc))}
-        if transport != "credit" and verdict.head != payload["head"]:
-            raise ValueError("review did not name the exact head")
+        if isinstance(answer, Refused):
+            # Fail closed with the reason code recorded: no verdict, so the runner asks the next
+            # reviewer and counts it by code (`Runner.review`, `invalid_verdicts`).
+            return {**called, "invalid_verdict": answer.model_dump()}
         self.pinned(payload)
         # History keeps the findings' messages for display; their locations live only in the
         # refused draft's record, filtered once (`located`, then `run.refused_draft`).
-        result = {**called, "verdict": verdict.verdict, "reason": verdict.reason,
-                  "findings": [finding.message for finding in verdict.findings]}
-        if found or offer or verdict.verdict == "pass":
+        result = {**called, "verdict": answer.verdict, "reason": answer.reason,
+                  "findings": [finding.message for finding in answer.findings]}
+        if found or offer or answer.verdict == "pass":
             return result
         return {**result, **self.located(tree, base, payload["head"],
-                                         [loc for finding in verdict.findings for loc in finding.locations])}
+                                         [loc for finding in answer.findings for loc in finding.locations])}
 
-    def ask(self, name: str, tree: Path, prompt: str,
-            payload: dict[str, Any]) -> tuple[str, dict[str, Any], str | None]:
-        """One reviewer call by the row's transport: (its whole answer, usage, served model). The
-        caller parses the answer only through the findings contract (`verdict.review_verdict`): a
-        CLI's final message, a chat reply's text, or the forced tool call's input as the JSON it came
-        as. An `events` (codex exec) CLI is given the shipped schema as its output schema."""
+    def ask(self, name: str, tree: Path, prompt: str, payload: dict[str, Any],
+            head: str) -> tuple[ReviewVerdict | Refused, dict[str, Any], str | None]:
+        """The one choke point of verdict acquisition: one reviewer call by the row's transport and
+        (its verdict at `head`, or why it is none; usage; served model). Every way a call yields no
+        verdict leaves here as a `Refused` with its code: a failed agent command, a malformed
+        envelope (`verdict.envelope`), an answer off the findings contract, or another head (a
+        credit tool call binds the head itself). An `events` (codex exec) CLI is given the shipped
+        schema as its output schema."""
         spec, run_id = self.models[name], payload.get("run_id", payload["claim"])
         transport: Transport = spec["transport"]
-        match transport:
-            case "cli":
-                output, usage = self.native_call(name, tree, prompt, payload, "review")
-                return cli_text(output, spec["output"]), usage, None
-            case "chat":
-                result = self.client(name, payload).send([{"role": "user", "content": prompt}],
-                                                         run_id=run_id, step="review")
-                text = "".join(b["text"] for b in result["content"] if b["type"] == "text")
-                return text, result["usage"], result["model"]
-            case "credit":
-                api = self.client(name)
-                if isinstance(api, ChatClient):
-                    raise TypeError("credit transport requires a credit client")
-                result = api.send([{"role": "user", "content": prompt}], run_id=run_id,
-                    step="review", tools=[VERDICT_TOOL],
-                    tool_choice={"type": "tool", "name": VERDICT_TOOL["name"]})
-                calls = [b.get("input") for b in result["content"]
-                         if b.get("type") == "tool_use" and b.get("name") == VERDICT_TOOL["name"]]
-                if len(calls) != 1 or not _is_dict(calls[0]):
-                    raise ValueError("review returned no single verdict call")
-                # The client hands the tool input decoded; it is read back as the JSON it came as.
-                return json.dumps(calls[0]), result["usage"], result["model"]
-            case _:
-                assert_never(transport)
+        usage: dict[str, Any] = {}
+        model: str | None = None
+        reply: object
+        try:
+            match transport:
+                case "cli":
+                    reply, usage = self.native_call(name, tree, prompt, payload, "review")
+                case "chat":
+                    result = self.client(name, payload).send([{"role": "user", "content": prompt}],
+                                                             run_id=run_id, step="review")
+                    reply, usage, model = result, result["usage"], result["model"]
+                case "credit":
+                    api = self.client(name)
+                    if isinstance(api, ChatClient):
+                        raise TypeError("credit transport requires a credit client")
+                    result = api.send([{"role": "user", "content": prompt}], run_id=run_id,
+                                      step="review", tools=[VERDICT_TOOL],
+                                      tool_choice={"type": "tool", "name": VERDICT_TOOL["name"]})
+                    reply, usage, model = result, result["usage"], result["model"]
+                case _:
+                    assert_never(transport)
+        except CommandFailed as exc:
+            return Refused(code="command_failed", detail=failure_tail(str(exc))), usage, model
+        form: OutputForm = spec["output"] if transport == "cli" else "result"
+        try:
+            text = envelope(transport, reply, form)
+        except ValueError as exc:
+            return Refused(code="malformed_envelope", detail=failure_tail(str(exc))), usage, model
+        try:
+            verdict = review_verdict(text)
+        except ValueError as exc:
+            return Refused(code="contract_refused", detail=failure_tail(str(exc))), usage, model
+        if transport != "credit" and verdict.head != head:
+            return Refused(code="wrong_head", detail="review did not name the exact head"), usage, model
+        return verdict, usage, model
 
     def refusal(self, payload: dict[str, Any], tree: Path) -> str | None:
         """The authority check's refusal on this exact head with its reason, or None. A refusal (a
@@ -1314,13 +1379,12 @@ class GitAdapters:
                                   "sent": False}
         if payload.get("send") is True:
             head = "0" * 40
+            asked = ReviewVerdict(head=head, verdict="pass", reason="probe", findings=[])
             prompt = ("This is a connectivity probe. Reply with only this JSON object: "
-                      + json.dumps({"head": head, "verdict": "pass", "reason": "probe"}))
+                      + asked.model_dump_json())
             with tempfile.TemporaryDirectory() as tree:
-                answer_text, usage, model = self.ask(name, Path(tree), prompt, payload)
-            verdict = review_verdict(answer_text)
-            named = spec["transport"] == "credit" or verdict.head == head
-            if verdict.verdict != "pass" or not named:
+                answer, usage, model = self.ask(name, Path(tree), prompt, payload, head)
+            if isinstance(answer, Refused) or answer.verdict != "pass":
                 raise Refusal("probe answer was not the requested verdict")
             report.update(sent=True, usage=usage, served_model=model)
         return report

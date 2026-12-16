@@ -14,7 +14,7 @@ import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
 from praxis.models import marks, words
-from praxis.records import COMPLEXITIES, REJECTED_DRAFT, SHA, VISIBILITIES, Issue, validated
+from praxis.records import COMPLEXITIES, INVALID_VERDICTS, REJECTED_DRAFT, SHA, VISIBILITIES, Issue, validated
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
@@ -365,19 +365,23 @@ def refused_drafts(evidence: list[object]) -> dict[str, Any]:
     """Pure. How the refused drafts' records (`records.RejectedDraft`) among one day's history
     `evidence` were located: `located` with at least one structured location, `unlocated` with none
     (their brief keeps patch order, `adapters.patch_brief`), and the given locations not recorded,
-    by reason (`adapters.locate`). `invalid_verdict` also counts each reviewer answer that was no
-    valid verdict (`invalid_verdicts`). A rise in `unlocated` or `dropped` means a gate or reviewer
-    gives no locations, or wrong ones: fix its emitter."""
+    by reason (`adapters.locate`); and each reviewer call that yielded no verdict, by its reason code
+    (`invalid_verdicts`, `verdict.VerdictRefusal`). A rise in `unlocated` or `dropped` means a gate
+    or reviewer gives no locations, or wrong ones; a rise in `invalid_verdicts` names the reviewer
+    route to fix: fix its emitter."""
     entries = [e for e in evidence if _is_dict(e)]
     records = [validated(REJECTED_DRAFT, e["rejected"]) for e in entries if "rejected" in e]
     dropped: dict[str, int] = {}
     for record in records:
         for reason, n in record["dropped"].items():
             dropped[reason] = dropped.get(reason, 0) + n
-    if invalid := sum(int(e["invalid_verdicts"]) for e in entries if "invalid_verdicts" in e):
-        dropped["invalid_verdict"] = dropped.get("invalid_verdict", 0) + invalid
+    invalid: dict[str, int] = {}
+    for entry in entries:
+        for code, n in validated(INVALID_VERDICTS, entry.get("invalid_verdicts", {})).items():
+            invalid[code] = invalid.get(code, 0) + n
     located = sum(bool(record["locations"]) for record in records)
-    return {"located": located, "unlocated": len(records) - located, "dropped": dropped}
+    return {"located": located, "unlocated": len(records) - located, "dropped": dropped,
+            "invalid_verdicts": invalid}
 
 
 class Ledger:

@@ -1,6 +1,7 @@
 """Real local Git repositories exercise landing, not mocked Git return values."""
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -8,19 +9,37 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, get_args
 
 import pytest
 from test_runner import MODELS, Adapters
 from test_runner_ledger import later, requeue
 from test_runner_ledger import ledger as ledger
 
-from praxis.adapters import PROPOSAL_REVIEW, REVIEW_DIFF_BYTES, GitAdapters, locate, patch_brief
+from praxis.adapters import (
+    PROPOSAL_REVIEW,
+    REJECTED,
+    REVIEW_DIFF_BYTES,
+    Brief,
+    GitAdapters,
+    locate,
+    patch_brief,
+    rejected_brief,
+)
 from praxis.credit import CreditClient
 from praxis.ledger import SHA, Issue, Ledger, code, rejected
-from praxis.models import table
+from praxis.models import Transport, table
 from praxis.process import CommandFailed, GateCouldNotRun, Refusal
-from praxis.records import LINE_MAX, GateVerdict, Location, RejectedDraft, ReviewVerdict
+from praxis.records import (
+    LINE_MAX,
+    REVIEW_VERDICT_SCHEMA,
+    GateVerdict,
+    Location,
+    Refused,
+    RejectedDraft,
+    ReviewVerdict,
+    VerdictRefusal,
+)
 from praxis.run import Runner
 
 Repository = tuple[GitAdapters, Path, Path]
@@ -286,9 +305,9 @@ def test_review_uses_exact_diff_and_records_usage(
     p = payload()
     p.update(adapter.invoke("draft", p))
     from test_credit import ANSWER, client
+    answer: dict[str, Any] = {"head": None, "verdict": "pass", "reason": "Meets acceptance", "findings": []}
     verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
-        {"type": "tool_use", "id": "toolu_test", "name": "verdict",
-         "input": {"verdict": "pass", "reason": "Meets acceptance"}}]}
+        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]}
     api, calls, _ = client(verdict)
 
     def get_client(_name: str, _payload: dict[str, Any] | None = None) -> CreditClient:
@@ -323,8 +342,9 @@ def test_a_verdict_embedded_in_prose_is_refused(text: str) -> None:
     from praxis.verdict import review_verdict
     with pytest.raises(ValueError, match="review verdict refused: "):
         review_verdict(text)
-    assert review_verdict(' {"verdict": "findings", "reason": "missing test"}\n') == ReviewVerdict(
-        verdict="findings", reason="missing test")
+    whole = ' {"head": null, "verdict": "findings", "reason": "missing test", "findings": []}\n'
+    assert review_verdict(whole) == ReviewVerdict(head=None, verdict="findings", reason="missing test",
+                                                  findings=[])
 
 
 @pytest.mark.parametrize(("answer", "refused"), [
@@ -347,6 +367,57 @@ def test_a_verdict_off_the_findings_contract_is_refused_with_its_reason(
     from praxis.verdict import review_verdict
     with pytest.raises(ValueError, match="review verdict refused: .*" + re.escape(refused)):
         review_verdict(json.dumps(answer))
+
+
+def _events(text: object, completed: bool = True) -> list[dict[str, Any]]:
+    turn = {"type": "turn.completed", "usage": {"input_tokens": 8, "output_tokens": 4}}
+    return [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+            *([turn] if completed else [])]
+
+
+#: One real exit per refusal code: what the `codex` CLI prints (or how it fails) for each.
+REFUSAL_EXITS: dict[str, str] = {
+    "command_failed": "import sys; sys.stderr.write('invalid_json_schema'); sys.exit(1)",
+    "malformed_envelope": "print('{\"type\": \"item.completed\", \"item\": {\"type\": \"agent_message\"'"
+                          " + ', \"text\": 5}}\\n{\"type\": \"turn.completed\"}')",
+    "contract_refused": "print(" + repr("\n".join(json.dumps(e) for e in _events(
+        json.dumps({"head": "x", "verdict": "pass", "reason": "r"})))) + ")",
+    "wrong_head": "print(" + repr("\n".join(json.dumps(e) for e in _events(
+        json.dumps({"head": "b" * 40, "verdict": "pass", "reason": "r", "findings": []})))) + ")",
+}
+
+
+@pytest.mark.parametrize("code", sorted(REFUSAL_EXITS))
+def test_every_way_a_review_yields_no_verdict_leaves_through_ask_with_its_code(
+    repository: Repository, code: str
+) -> None:
+    """The one choke point (`GitAdapters.ask`): a CLI that exits non-zero (as Codex does when the
+    service rejects its output schema), a malformed event stream, an answer off the contract and
+    an answer naming another head each come back as a refusal with its code, never as an exception
+    that escapes the count. Every code in `VerdictRefusal` has its exit here."""
+    assert set(REFUSAL_EXITS) == set(get_args(VerdictRefusal))
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    p.update(lane="claude-api", draft_family="anthropic", run_id="test-run", reviewer="codex")
+    adapter.models["codex"]["review_argv"] = [sys.executable, "-c", REFUSAL_EXITS[code]]
+    result = adapter.invoke("review", p)
+    assert "verdict" not in result and result["invalid_verdict"]["code"] == code
+    Refused.model_validate(result["invalid_verdict"])
+
+
+def test_a_malformed_chat_or_credit_envelope_is_a_refusal_not_an_exception() -> None:
+    """The transport envelopes are typed (`verdict.envelope`): a reply of the wrong shape is a
+    ValueError the choke point counts as `malformed_envelope`, never a KeyError or TypeError."""
+    from praxis.verdict import envelope
+    cases: list[tuple[Transport, object]] = [
+        ("chat", {"content": [{"type": "text"}]}), ("chat", {"content": "x"}),
+        ("credit", {"content": [{"type": "tool_use", "name": "verdict"}]}), ("credit", {}),
+        ("cli", "not json")]
+    for transport, reply in cases:
+        with pytest.raises(ValueError):
+            envelope(transport, reply, "events")
+    assert envelope("chat", {"content": [{"type": "text", "text": "a"}, {"type": "x"}]}, "events") == "a"
 
 
 def test_red_gate_is_a_verdict_and_a_broken_gate_is_an_error(repository: Repository) -> None:
@@ -390,7 +461,7 @@ def test_credit_draft_gets_codex_review_only(repository: Repository) -> None:
     p = payload()
     p.update(adapter.invoke("draft", p))
     p.update(lane="claude-api", draft_family="anthropic", run_id="test-run", reviewer="codex")
-    text = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked"})
+    text = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": []})
     events = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
               {"type": "turn.completed", "usage": {"input_tokens": 8, "output_tokens": 4}}]
     adapter.models["codex"]["review_argv"] = [sys.executable, "-c", "print(" + repr(
@@ -1371,7 +1442,8 @@ def test_found_done_review_is_of_the_base_with_the_claim_and_no_diff(
     def handle(messages: list[dict[str, Any]]) -> dict[str, Any]:
         seen.append(str(messages[0]["content"]))
         return {"content": [{"type": "tool_use", "name": "verdict", "input": {
-            "verdict": "pass", "reason": "line 1 says it"}}], "usage": {}, "model": "m"}
+            "head": None, "verdict": "pass", "reason": "line 1 says it", "findings": []}}],
+            "usage": {}, "model": "m"}
 
     _stub_client(adapter, monkeypatch, handle)
     review = adapter.invoke("review", p)
@@ -1590,7 +1662,8 @@ def test_a_proposal_review_is_of_the_base_with_the_stop_and_the_proposal(
     def handle(messages: list[dict[str, Any]]) -> dict[str, Any]:
         seen.append(str(messages[0]["content"]))
         return {"content": [{"type": "tool_use", "name": "verdict", "input": {
-            "verdict": "pass", "reason": "covers it"}}], "usage": {}, "model": "m"}
+            "head": None, "verdict": "pass", "reason": "covers it", "findings": []}}],
+            "usage": {}, "model": "m"}
 
     _stub_client(adapter, monkeypatch, handle)
     assert adapter.invoke("review", p)["verdict"] == "pass"
@@ -1620,7 +1693,8 @@ def test_a_proposal_review_records_that_the_proposal_met_the_contract(
              draft_family="openai", reviewer="claude-api")
     _stub_client(adapter, monkeypatch, lambda messages: {
         "content": [{"type": "tool_use", "name": "verdict",
-                     "input": {"verdict": "pass", "reason": "covers it"}}], "usage": {}, "model": "m"})
+                     "input": {"head": None, "verdict": "pass", "reason": "covers it",
+                               "findings": []}}], "usage": {}, "model": "m"})
     assert adapter.invoke("review", p)["proposal_checked"] is True
 
 
@@ -1923,7 +1997,8 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
         assert "gate verdict refused" in row["reason"]
         assert (record["head"], record["locations"], record["dropped"]) == (head, [], {"invalid_verdict": 1})
     assert ledger.daily(datetime.now(UTC).date())["refused_drafts"] == {
-        "located": form == "json", "unlocated": form == "plain", "dropped": record["dropped"]}
+        "located": form == "json", "unlocated": form == "plain", "dropped": record["dropped"],
+        "invalid_verdicts": {}}
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert run("other-api") == "needs_fix"  # The retry, by another model: it changes nothing.
     assert ledger.requeue_outcomes([("example/project", 1)], reason="retry", now=datetime.now(UTC),
@@ -1948,7 +2023,9 @@ def test_an_older_refused_draft_that_does_not_fit_beside_newer_ones_is_named_not
     older = _refused_draft(repo, "praxis/older", {"example.txt": "older\n" * 50})
     newer = _refused_draft(repo, "praxis/newer", {"example.txt": "newer\n"})
     size = len(git(repo, "diff", "--no-ext-diff", f"origin/stage...{newer}").encode())
-    monkeypatch.setattr("praxis.adapters.REVIEW_DIFF_BYTES", size + 10)
+    # Room for the lead, both headings, the newer patch and a note naming the older one: not its patch.
+    headings = len(f"=== {newer} on praxis/newer\n=== {older} on praxis/older\n")
+    monkeypatch.setattr("praxis.adapters.REVIEW_DIFF_BYTES", len(REJECTED) + headings + size + 80)
     base = git(repo, "rev-parse", "origin/stage")
     drafts: list[RejectedDraft] = [{"head": older, "branch": "praxis/older", "locations": [], "dropped": {}},
                                    {"head": newer, "branch": "praxis/newer", "locations": [], "dropped": {}}]
@@ -1969,27 +2046,69 @@ def test_a_patch_over_the_bound_keeps_the_located_hunks_then_whole_hunks_and_nam
     the room is returned as it is."""
     def hunk(start: int, body: str) -> str:
         return f"@@ -{start},1 +{start},1 @@\n-old\n+{body}\n"
-    a = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n" + hunk(1, "a1") + hunk(50, "a50")
+    a = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n" + hunk(1, "a1" * 20) + hunk(50, "a50")
     b = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n" + hunk(1, "b1" * 40)
     patch = [("a.py", a), ("b.py", b)]
-    assert patch_brief(patch, [], len(a + b)) == (a + b, len(a + b))
-    text, used = patch_brief(patch, [_at("a.py", 50)], 1)
-    assert used == 0 and text == ("[omitted past the brief's size bound: a.py (2 of 2 hunks, 53 B); "
-                                  "b.py (1 of 1 hunks, 103 B)]\n")  # No exemption from the bound.
+    assert _brief(patch, [], len(a + b)) == (a + b, len(a + b))
+    # No exemption from the bound: with no room for even the note, nothing is emitted.
+    assert _brief(patch, [_at("a.py", 50)], 1) == ("", 0)
+    assert _brief(patch, [_at("a.py", 50)], 10) == ("[omitted]\n", 10)
+    every = "[omitted past the brief's size bound: a.py (2 of 2 hunks, 91 B); b.py (1 of 1 hunks, 103 B)]\n"
+    assert _brief(patch, [_at("a.py", 50)], len(every)) == (every, len(every))
     head_a = len(a.split("@@")[0])
-    text, used = patch_brief(patch, [_at("a.py", 50)], head_a + 28)
-    assert "+a50" in text and "+a1\n" not in text and "+b1" not in text and used == head_a + 28
-    assert text.endswith("[omitted past the brief's size bound: a.py (1 of 2 hunks, 25 B); "
-                         "b.py (1 of 1 hunks, 103 B)]\n")
-    text, _ = patch_brief(patch, [_at("a.py", 50)], len(a) + 5)
-    assert "+a1\n" in text and "+a50" in text and "b.py (1 of 1 hunks" in text  # Located file next.
-    text, _ = patch_brief(patch, [], len(a))
-    assert text.startswith(a) and "b.py (1 of 1 hunks" in text  # No location: patch order.
+    note = "[omitted past the brief's size bound: a.py (1 of 2 hunks, 63 B); b.py (1 of 1 hunks, 103 B)]\n"
+    text, _ = _brief(patch, [_at("a.py", 50)], head_a + 28 + len(note))
+    assert "+a50" in text and "+a1a1" not in text and "+b1" not in text and text.endswith(note)
+    rest_b = "[omitted past the brief's size bound: b.py (1 of 1 hunks, 103 B)]\n"
+    text, _ = _brief(patch, [_at("a.py", 50)], len(a) + len(rest_b))
+    assert "+a1a1" in text and "+a50" in text and text.endswith(rest_b)  # Located file next.
+    text, _ = _brief(patch, [], len(a) + len(rest_b))
+    assert text.startswith(a) and text.endswith(rest_b)  # No location: patch order.
     # Lines 0-0 locate the whole file; a range locates each hunk it overlaps.
-    text, _ = patch_brief(patch, [_at("b.py", 0)], len(b))
-    assert text.startswith(b.split("@@")[0]) and "+b1" in text and "a.py (2 of 2 hunks" in text
-    text, _ = patch_brief(patch, [_at("a.py", 1, LINE_MAX)], len(a))
-    assert "+a1\n" in text and "+a50" in text and "b.py (1 of 1 hunks" in text
+    rest_a = "[omitted past the brief's size bound: a.py (2 of 2 hunks, 91 B)]\n"
+    text, _ = _brief(patch, [_at("b.py", 0)], len(b) + len(rest_a))
+    assert text.startswith(b.split("@@")[0]) and "+b1" in text and text.endswith(rest_a)
+    text, _ = _brief(patch, [_at("a.py", 1, LINE_MAX)], len(a) + len(rest_b))
+    assert "+a1a1" in text and "+a50" in text and text.endswith(rest_b)
+
+
+def _brief(files: list[tuple[str, str]], cited: list[Location], room: int) -> tuple[str, int]:
+    brief = Brief(room)
+    patch_brief(files, cited, brief)
+    return brief.text, brief.used
+
+
+def test_every_emitted_brief_byte_is_accounted_within_the_bound() -> None:
+    """Property, over many generated patches, locations, drafts and rooms (0 included): what a
+    brief emits is exactly the bytes it accounts, never past its room, and every hunk in it is whole
+    (2026-12-16: with no room left a brief reported 0 bytes used and emitted 62, an omission note
+    and a draft heading that were never counted)."""
+    rng = random.Random(94)
+    for _ in range(400):
+        drafts: list[tuple[str, str, list[tuple[str, str]] | None, list[Location]]] = []
+        for d in range(rng.randrange(0, 4)):
+            files: list[tuple[str, str]] = []
+            for f in range(rng.randrange(0, 4)):
+                path = rng.choice(["a.py", "dir/b é.py", f"f{f}.txt"])
+                bodies = ["x", "é" * 9, "y" * 70]
+                hunks = "".join(f"@@ -{n * 10},1 +{n * 10},1 @@\n-old\n+{rng.choice(bodies)}\n"
+                                for n in range(1, rng.randrange(1, 5)))
+                files.append((path, f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n" + hunks))
+            cited = [_at(rng.choice(["a.py", "f0.txt", "other.py"]), rng.randrange(0, 40))
+                     for _ in range(rng.randrange(0, 3))]
+            read = None if rng.random() < 0.2 else files
+            drafts.append((f"{d:040x}", f"praxis/d{d}", read, cited))
+        whole = sum(len("".join(diff for _, diff in read or []).encode()) for _, _, read, _ in drafts)
+        for room in (0, 1, 9, 10, rng.randrange(0, whole + 400), whole + 400):
+            for _, _, read, cited in drafts:
+                text, used = _brief(read or [], cited, room)
+                assert used == len(text.encode()) <= room
+                hunks = [re.split(r"(?m)^(?:diff --git|\[omitted)", h)[0]
+                         for h in re.split(r"(?m)^(?=@@ )", text)[1:]]
+                assert all(h in "".join(d for _, d in read or []) for h in hunks)
+            text = rejected_brief(drafts, room)
+            assert len(text.encode()) <= room
+            assert text == "" or text.startswith(REJECTED)
 
 
 def test_only_a_changed_path_is_located_once_under_the_cap() -> None:
@@ -2021,8 +2140,9 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     located: dict[str, Any] = {"message": "example.txt:1 holds the old value; other.txt:9 too",
                                "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1},
                                              {"path": "other.txt", "startLine": 9, "endLine": 9}]}
-    prose: dict[str, Any] = {"message": "see example.txt:2 and example.txt"}
-    answer = {"verdict": "findings", "reason": "example.txt:1 is wrong", "findings": [located, prose]}
+    prose: dict[str, Any] = {"message": "see example.txt:2 and example.txt", "locations": []}
+    answer = {"head": None, "verdict": "findings", "reason": "example.txt:1 is wrong",
+              "findings": [located, prose]}
     verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]}
     api, calls, _ = client(verdict)
@@ -2040,14 +2160,15 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     assert result["findings"] == [located["message"], prose["message"]]
     body = calls[0][1]
     assert body is not None
-    assert body["tools"][0]["input_schema"] == ReviewVerdict.model_json_schema()
+    assert body["tools"][0]["input_schema"] == REVIEW_VERDICT_SCHEMA
     # An answer off the contract is no verdict: recorded with its reason, never read for meaning.
     loose = {**answer, "findings": ["example.txt:1 holds the old value"]}
     api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": loose}]})
     invalid = adapter.invoke("review", p)
     assert "verdict" not in invalid and "locations" not in invalid
-    assert invalid["invalid_verdict"].startswith("review verdict refused: findings[0]")
+    assert invalid["invalid_verdict"]["code"] == "contract_refused"
+    assert invalid["invalid_verdict"]["detail"].startswith("review verdict refused: findings[0]")
 
 
 def test_a_codex_reviewer_is_given_the_shipped_verdict_schema(

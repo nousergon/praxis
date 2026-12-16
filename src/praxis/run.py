@@ -34,7 +34,7 @@ from praxis.ledger import (
 )
 from praxis.models import Meter, argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
-from praxis.records import COMPLEXITIES, REJECTED_DRAFT, VISIBILITIES, validated
+from praxis.records import COMPLEXITIES, REJECTED_DRAFT, VISIBILITIES, Refused, validated
 
 SettledKind = Literal["found_done", "proposal"]
 RefusalStep = Literal["draft", "land"]
@@ -74,9 +74,9 @@ def source_lines(paths: list[Path]) -> int:
 
 class ReviewUnavailable(RuntimeError):
     """Every allowed reviewer failed; the item waits with each reviewer's reason, and the count of
-    answers that were no valid verdict (`invalid_verdicts`), recorded with the chain error."""
+    calls that yielded no verdict by reason code (`invalid_verdicts`), recorded with the chain error."""
 
-    def __init__(self, reason: str, invalid_verdicts: int = 0) -> None:
+    def __init__(self, reason: str, invalid_verdicts: dict[str, int]) -> None:
         super().__init__(reason)
         self.invalid_verdicts = invalid_verdicts
 
@@ -422,7 +422,7 @@ class Runner:
         """The first listed reviewer that answers. A failed call (a usage refusal, an outage)
         moves to the next allowed opposite-family reviewer; a verdict is never re-asked."""
         failures: list[str] = []
-        invalid = 0
+        invalid: dict[str, int] = {}
         for reviewer in reviewers:
             self.review_family = self.models[reviewer]["family"]
             started = time.monotonic()
@@ -435,9 +435,11 @@ class Runner:
                                                    else type(exc).__name__))
             else:
                 if "invalid_verdict" in review:
-                    # No verdict to keep: the next reviewer is asked, and the answer is counted.
-                    failures.append(f"{reviewer}: {review['invalid_verdict']}")
-                    invalid += 1
+                    # No verdict to keep (`adapters.GitAdapters.ask`, the one place each is decided):
+                    # the next reviewer is asked, and the refusal is counted by its code.
+                    refused = Refused.model_validate(review["invalid_verdict"])
+                    failures.append(f"{reviewer}: {refused.code}: {refused.detail}")
+                    invalid[refused.code] = invalid.get(refused.code, 0) + 1
                     continue
                 review.update(seconds=time.monotonic() - started, reviewer=reviewer,
                               failed_reviewers=failures, **({"invalid_verdicts": invalid} if invalid else {}))

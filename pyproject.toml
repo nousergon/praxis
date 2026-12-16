@@ -21,13 +21,6 @@ postgres = ["psycopg2-binary>=2.9"]
 [tool.hatch.build.targets.wheel]
 packages = ["src/praxis"]
 
-[tool.hatch.build.targets.wheel.force-include]
-"src/praxis/work_policy.schema.json" = "praxis/work_policy.schema.json"
-"src/praxis/ledger_item.schema.json" = "praxis/ledger_item.schema.json"
-"src/praxis/review_verdict.schema.json" = "praxis/review_verdict.schema.json"
-"src/praxis/gate_verdict.schema.json" = "praxis/gate_verdict.schema.json"
-"src/praxis/drafter_answer.schema.json" = "praxis/drafter_answer.schema.json"
-
 [tool.ruff]
 line-length = 110
 target-version = "py311"

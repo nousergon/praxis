@@ -45,7 +45,13 @@ verdicts that carry it:
   reviewer's whole answer on every transport, parsed only by `model_validate_json`. Its JSON
   Schema is the credit transport's forced tool input, an `events` (codex exec) reviewer's
   `--output-schema` (the shipped `review_verdict.schema.json`), and told in full to any other
-  transport, whose whole reply must be the object.
+  transport, whose whole reply must be the object. Because a model's structured-output facility
+  reads it, it is an answer schema in the OpenAI Structured Outputs strict subset: every object
+  closed, every property required (an optional value is a nullable type, never an omitted key), no
+  `default`, `not` or other keyword outside the subset. `records.json_schema` is the one generator
+  of every shipped schema and refuses an answer schema that leaves the subset
+  (`records.strict_violations`); `tests/test_records.py` walks every shipped file. Codex CLI
+  0.174.0 had rejected the earlier schema for a non-required `locations`.
 - `records.DoneClaim` (or `records.Proposal`, told apart by `action`, `records.DRAFTER_ANSWER`):
   a drafter's whole answer when it changes nothing. A done claim's `locations` reuse
   `records.Location` (a test is the lines of its function, so no test-id field is needed),
@@ -53,7 +59,10 @@ verdicts that carry it:
 
 No answer is searched for JSON: a verdict or claim inside a fence or prose is refused. A verdict
 that fails its contract is refused with the failed fields named (fail closed): a review answer is
-no verdict, recorded and counted, and the next reviewer is asked; a red gate's refusal records why
+no verdict, recorded and counted by its reason code (`records.VerdictRefusal`: `command_failed`,
+`malformed_envelope`, `contract_refused`, `wrong_head`, each decided only in
+`adapters.GitAdapters.ask`, the one exit of verdict acquisition), and the next reviewer is asked; a
+red gate's refusal records why
 (`dropped: {"invalid_verdict": 1}`); a drafter's answer is no claim. Nothing falls back to reading
 text. `adapters.locate` keeps a location only when its path is byte-equal to
 one the draft changed (`git diff --name-only -z`, read as bytes), records it once, caps the record
@@ -61,8 +70,10 @@ at 50, and counts each dropped location by reason. With no location, the brief k
 nothing is guessed. Each refused draft's record holds the filtered locations once; history keeps
 only the findings' messages for display. The daily report (`ledger.refused_drafts`) counts, on the
 day each entry was written, located and unlocated refusals and dropped locations by reason, with
-reviewer answers that were no verdict under `invalid_verdict`, so an emitter that gives none, or
-wrong ones, shows.
+reviewer calls that yielded no verdict under `invalid_verdicts`, by code, so an emitter that gives
+none, or wrong ones, shows. The brief on refused drafts is written only through `adapters.Brief`,
+which counts every byte it emits (lead, headings, hunks and the omission note) and refuses a write
+past its bound, so what is emitted is what is counted.
 
 ## Rejected: free-text location matching
 
