@@ -166,7 +166,8 @@ VALID: dict[str, dict[str, Any]] = {
         "draft": ["a"], "review": ["a"]},
     "review_verdict.schema.json": {
         "head": HEAD, "verdict": "findings", "reason": "r",
-        "findings": [{"message": "m", "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}]},
+        "findings": [{"ruleId": "one_home", "message": "m",
+                      "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}]},
     "run_report.schema.json": {
         "kind": "canary", "canary": "landed", "ok": True,
         "probe": {"kind": "probe", "model": "m", "family": "f", "route": "resolved", "stop": "allowed",

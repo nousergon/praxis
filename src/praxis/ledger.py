@@ -14,13 +14,23 @@ import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
 from praxis.models import marks, words
-from praxis.records import COMPLEXITIES, INVALID_VERDICTS, REJECTED_DRAFT, SHA, VISIBILITIES, Issue, validated
+from praxis.records import (
+    COMPLEXITIES,
+    INVALID_VERDICTS,
+    REJECTED_DRAFT,
+    SHA,
+    VISIBILITIES,
+    FindingRule,
+    Issue,
+    validated,
+)
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
     "adopt_stopped", "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
     "issue_unclear", "found_done_refused", "claimed_done_gate_red", "spec_blocked",
-    "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_findings",
+    "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_class_repeated",
+    "review_findings",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
 ]
 ActionKind = Literal[
@@ -89,6 +99,15 @@ PROPOSAL_REFUSED_VALID = PROPOSAL_REFUSED + " of a contract-valid proposal: "
 #: refusals that write a refused draft's record (`run.Runner.refuse`, REJECTED).
 REVIEW_REFUSED = "review did not pass at the exact head"
 CHECKS_REFUSED = "checks did not pass at the exact head"
+#: How many review refusals of one finding class an item takes (`repeated`): the second stops its
+#: fix rounds for a redesign, and a third round of that class is refused before any model call. One
+#: pull request took 10 review rounds of case-by-case fixes on one class, reading structure from prose.
+CLASS_ROUNDS = 2
+#: The code of a review refusal whose finding class an earlier refused draft of the same item was
+#: refused for (`run.Runner.carry`), and of a claim refused before its draft because its item already
+#: holds CLASS_ROUNDS such refusals. It follows the refused draft's head and branch in a review
+#: refusal, which Praxis writes before the reviewer's own words, and leads a claim refusal.
+REPEATED: Literal["review_class_repeated"] = "review_class_repeated"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
@@ -116,6 +135,11 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     #: cannot pass, so the claim refuses before any draft. A person configures the reviewer.
     "no_cross_family_reviewer": (r"^no_cross_family_reviewer\b", PARK),
     "checks_red": (r"draft checks red|^" + CHECKS_REFUSED, RETRY),
+    #: The item was refused CLASS_ROUNDS times for one finding class: another fix round of it would
+    #: repeat the case-by-case loop, so an agent redesigns the issue for the refile path, the class
+    #: and every finding named. Before `review_findings`, whose refusals it also leads.
+    REPEATED: ("^" + REPEATED + ": |^" + REVIEW_REFUSED + " " + SHA.pattern + " on [^ ]+: " + REPEATED + ": ",
+               "to_agent: rewrite"),
     "review_findings": (r"^" + REVIEW_REFUSED, RETRY),
     "merge_closed": (r"^pull request closed unmerged", PARK),
     "merge_ejected": (r"^merge queue ejected the pull request", RETRY),
@@ -158,6 +182,17 @@ def code(reason: str) -> ReasonCode:
         if re.search(pattern, reason):
             return reason_code
     return OTHER
+
+
+def repeated(reviews: list[list[FindingRule]]) -> list[FindingRule]:
+    """Pure. The finding classes refused in CLASS_ROUNDS or more of an item's reviews, sorted:
+    `reviews` is each refused draft's distinct rules (`records.RejectedDraft.rules`, read back as
+    `Claim.rejected`), never anything read out of a finding's message."""
+    rounds: dict[FindingRule, int] = {}
+    for rules in reviews:
+        for rule in set(rules):
+            rounds[rule] = rounds.get(rule, 0) + 1
+    return sorted(rule for rule, n in rounds.items() if n >= CLASS_ROUNDS)
 
 
 def legacy_proposal_refusal(row: dict[str, Any]) -> bool:
@@ -970,6 +1005,11 @@ class Ledger:
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
               AND (h->'evidence' ? 'rejected' OR h->'evidence' ? 'invalid_verdicts')
             """, (ENGINE, start, end))])
+        result[REPEATED] = self._execute("""
+            SELECT count(*) AS n FROM praxis.issue_ledger, jsonb_array_elements(history) h
+            WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
+              AND h->>'stage'='needs_fix' AND h->>'reason' ~ %s""",
+                                         (ENGINE, start, end, REASONS[REPEATED][0]))[0]["n"]
         result["ready"] = self._execute("SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND "
                                         "stage='ready'", (ENGINE,))[0]["n"]
         result["complete_day"] = end <= datetime.now(UTC)

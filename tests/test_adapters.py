@@ -33,6 +33,7 @@ from praxis.process import STDOUT_BYTES, CommandFailed, GateCouldNotRun, Refusal
 from praxis.records import (
     LINE_MAX,
     REVIEW_VERDICT_SCHEMA,
+    Finding,
     GateVerdict,
     Location,
     Refused,
@@ -342,21 +343,35 @@ def test_a_verdict_embedded_in_prose_is_refused(text: str) -> None:
     from praxis.verdict import review_verdict
     with pytest.raises(ValueError, match="review verdict refused: "):
         review_verdict(text)
-    whole = ' {"head": null, "verdict": "findings", "reason": "missing test", "findings": []}\n'
+    whole = (' {"head": null, "verdict": "findings", "reason": "missing test", "findings": '
+             '[{"ruleId": "missing_tests", "message": "no test", "locations": []}]}\n')
     assert review_verdict(whole) == ReviewVerdict(head=None, verdict="findings", reason="missing test",
-                                                  findings=[])
+                                                  findings=[Finding(ruleId="missing_tests", message="no test",
+                                                                    locations=[])])
+
+
+#: A finding with no class, and one with its class: valid alone.
+UNCLASSED: dict[str, Any] = {"message": "m", "locations": []}
+CLASSED: dict[str, Any] = {"ruleId": "correctness", **UNCLASSED}
 
 
 @pytest.mark.parametrize(("answer", "refused"), [
     ({"verdict": "findings", "reason": "r", "findings": ["a.py:3 is wrong"]}, "findings[0]"),
     ({"verdict": "findings", "reason": "r", "locations": []}, "locations"),
-    ({"verdict": "findings", "reason": "r", "findings": [{"message": "m", "locations": [
+    ({"verdict": "findings", "reason": "r", "findings": [{**CLASSED, "locations": [
         {"path": "a.py", "startLine": 9, "endLine": 3}]}]}, "startLine to endLine"),
-    ({"verdict": "findings", "reason": "r", "findings": [{"message": "m", "locations": [
+    ({"verdict": "findings", "reason": "r", "findings": [{**CLASSED, "locations": [
         {"path": "../a.py", "startLine": 3, "endLine": 3}]}]}, "repository-relative"),
-    ({"verdict": "findings", "reason": "r", "findings": [{"message": "m", "locations": [
+    ({"verdict": "findings", "reason": "r", "findings": [{**CLASSED, "locations": [
         {"path": "a.py", "startLine": "3", "endLine": 3}]}]}, "startLine"),
     ({"verdict": "maybe", "reason": "r"}, "verdict"),
+    # A finding with no class, or one outside the vocabulary, has no class to count: refused.
+    ({"verdict": "findings", "reason": "r", "findings": [UNCLASSED]},
+     "findings[0].ruleId"),
+    ({"verdict": "findings", "reason": "r", "findings": [{**CLASSED, "ruleId": "style"}]},
+     "findings[0].ruleId"),
+    ({"head": None, "verdict": "findings", "reason": "r", "findings": []},
+     "a findings verdict gives at least one finding"),
 ])
 def test_a_verdict_off_the_findings_contract_is_refused_with_its_reason(
     answer: dict[str, Any], refused: str
@@ -1842,8 +1857,10 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
     p = payload()
     p.update(lane="claude-api", run_id="test-run",
              failures=[f"checks did not pass at the exact head {gone} on praxis/gone-claim", reason],
-             rejected=[{"head": gone, "branch": "praxis/gone-claim", "locations": [], "dropped": {}},
-                       {"head": head, "branch": "praxis/old-claim", "locations": [CITED_AT], "dropped": {}}])
+             rejected=[{"head": gone, "branch": "praxis/gone-claim", "locations": [], "dropped": {},
+                        "rules": []},
+                       {"head": head, "branch": "praxis/old-claim", "locations": [CITED_AT], "dropped": {},
+                        "rules": []}])
     if job:
         p["job"] = "to_agent: fix (checks_red): " + reason
     p["specification"]["complexity"] = "mid"
@@ -2018,8 +2035,9 @@ def test_an_older_refused_draft_that_does_not_fit_beside_newer_ones_is_named_not
     headings = len(f"=== {newer} on praxis/newer\n=== {older} on praxis/older\n")
     monkeypatch.setattr("praxis.adapters.REVIEW_DIFF_BYTES", len(REJECTED) + headings + size + 80)
     base = git(repo, "rev-parse", "origin/stage")
-    drafts: list[RejectedDraft] = [{"head": older, "branch": "praxis/older", "locations": [], "dropped": {}},
-                                   {"head": newer, "branch": "praxis/newer", "locations": [], "dropped": {}}]
+    drafts: list[RejectedDraft] = [
+        {"head": older, "branch": "praxis/older", "locations": [], "dropped": {}, "rules": []},
+        {"head": newer, "branch": "praxis/newer", "locations": [], "dropped": {}, "rules": []}]
     brief = adapter.rejected_changes("claude-api", repo, base, drafts)
     first = brief.index(f"=== {newer} on praxis/newer\n")
     assert first < brief.index(f"=== {older} on praxis/older\n[omitted past the brief's size bound: "
@@ -2128,10 +2146,12 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     p = payload()
     p.update(adapter.invoke("draft", p))
     from test_credit import ANSWER, client
-    located: dict[str, Any] = {"message": "example.txt:1 holds the old value; other.txt:9 too",
+    located: dict[str, Any] = {"ruleId": "correctness",
+                               "message": "example.txt:1 holds the old value; other.txt:9 too",
                                "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1},
                                              {"path": "other.txt", "startLine": 9, "endLine": 9}]}
-    prose: dict[str, Any] = {"message": "see example.txt:2 and example.txt", "locations": []}
+    prose: dict[str, Any] = {"ruleId": "missing_tests", "message": "see example.txt:2 and example.txt",
+                             "locations": []}
     answer = {"head": None, "verdict": "findings", "reason": "example.txt:1 is wrong",
               "findings": [located, prose]}
     verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
@@ -2149,6 +2169,8 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     assert result["dropped"] == {"not_changed": 1}
     # One home: history keeps the findings' messages; their locations only in the filtered record.
     assert result["findings"] == [located["message"], prose["message"]]
+    # Each finding's class, from its `ruleId` alone: the refused draft's record counts them.
+    assert result["rules"] == ["correctness", "missing_tests"]
     body = calls[0][1]
     assert body is not None
     assert body["tools"][0]["input_schema"] == REVIEW_VERDICT_SCHEMA

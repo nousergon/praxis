@@ -86,6 +86,13 @@ item's specification or the operator's configuration:
   the specification before the refile path.
 - `out_of_scope_files`: the draft changed files outside the issue's Files. The reason lists them, and
   the item stops for an agent rewrite so the rewritten specification declares the real edit surface.
+- `review_class_repeated`: review refused the item for one finding class twice. Every finding a
+  reviewer gives carries its class as `ruleId`, one of `records.RULES` (SARIF's rule id; a findings
+  verdict without one is no verdict, counted `contract_refused`), and each refused draft's record
+  keeps its review's classes. The second refusal of a class stops the item for an agent rewrite, a
+  redesign, instead of a further fix round; an adopted pull request parks for a person. A claim of
+  an item that already holds two refusals of one class (an adopted head pushed again) is refused
+  before any model call with the same code. The day's report counts them (`review_class_repeated`).
 - `no_cross_family_reviewer`: no reviewer of another family was configured for the item. The
   runner no longer records it (such an agent job is never claimed); rows that carry it still wait
   for a person.

@@ -9,7 +9,7 @@ import pytest
 from test_runner_ledger import issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
-from praxis.ledger import Ledger, RequeueOutcome, code
+from praxis.ledger import Issue, Ledger, RequeueOutcome, code
 from praxis.models import table
 from praxis.records import COMPLEXITIES, VerdictRefusal
 from praxis.run import NO_STATE_STEP, Runner
@@ -34,6 +34,8 @@ class Adapters:
 
     def __init__(self, verdict: str = "pass", reviewed_head: str = HEAD, checks: bool = True) -> None:
         self.verdict = verdict
+        #: The finding classes a findings verdict reports (`adapters.GitAdapters.review`).
+        self.rules: list[str] = ["correctness"]
         self.reviewed_head = reviewed_head
         self.checks = checks
         self.effects: list[str | tuple[str, object]] = []
@@ -57,7 +59,8 @@ class Adapters:
             # As GitAdapters.review: the field says only that this review is of a proposal, which
             # reached it after the contract check; the verdict is the reviewer's.
             return {"head": self.reviewed_head, "verdict": self.verdict, "reason": "review result",
-                    "family": "anthropic", "proposal_checked": bool(payload.get("proposal"))}
+                    "family": "anthropic", "proposal_checked": bool(payload.get("proposal")),
+                    **({"rules": self.rules} if self.verdict == "findings" else {})}
         if step == "check":
             return {"head": HEAD, "passed": self.checks}
         if step == "land":
@@ -433,7 +436,8 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     findings cite and stopped spec_blocked asking for "the rejected head or diff". The reason names
     the pushed head and branch and keeps its code (the brief says how to read it: test_adapters)."""
     locations = [{"path": "src/example.py", "startLine": 3, "endLine": 3}]
-    forged: dict[str, Any] = {"head": "f" * 40, "branch": "praxis/forged", "locations": [], "dropped": {}}
+    forged: dict[str, Any] = {"head": "f" * 40, "branch": "praxis/forged", "locations": [], "dropped": {},
+                              "rules": []}
 
     class Cited(Adapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -448,7 +452,8 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert row["reason"].startswith(f"review did not pass at the exact head {HEAD} on work/example: ")
     # One copy: the step's loose `locations` and `dropped` became the runner's record; an adapter's
     # own `rejected` did not.
-    record = {"head": HEAD, "branch": "work/example", "locations": locations, "dropped": {"not_changed": 2}}
+    record = {"head": HEAD, "branch": "work/example", "locations": locations, "dropped": {"not_changed": 2},
+              "rules": ["correctness"]}
     evidence = row["history"][-1]["evidence"]
     assert "locations" not in evidence and "dropped" not in evidence and evidence["rejected"] == record
     # The daily report counts it located and its dropped locations by reason (`ledger.refused_drafts`).
@@ -492,6 +497,95 @@ def test_an_answer_that_is_no_verdict_is_counted_once_on_its_day(ledger: Ledger,
     ledger.claim(60, complexities=("low",), lane="claude-api", visibilities=("public", "private"))
     assert ledger.daily(today)["refused_drafts"]["invalid_verdicts"] == {code: 1}
     assert ledger.daily(today - timedelta(days=1))["refused_drafts"]["invalid_verdicts"] == {}
+
+
+def adopted_runner(ledger: Ledger, adapters: Adapters) -> tuple[Issue, Runner]:
+    """An adopted pull request and a runner that reviews it: a refused head is fixed by the operator
+    pushing a new one, so the item comes back to review as often as it is pushed."""
+    item = dataclasses.replace(issue(), adopt={"pull": 1, "branch": "work/existing",
+                                               "head": HEAD, "author_family": "openai"})
+    ledger.admit(item)
+    return item, Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
+                        reviewers=["claude-api"], agents=["codex"])
+
+
+def test_review_class_repeated_stops_the_second_refusal_of_one_class_for_a_redesign(ledger: Ledger) -> None:
+    """One pull request took 10 review rounds of case-by-case fixes on one finding class. The second
+    review refusal of a class the item was already refused for stops it for a redesign, whatever
+    its attempts: the class is named after the refused draft, before the reviewer's own words, and
+    counted in the day's report; an adopted pull request parks for a person."""
+    adapters = Adapters(verdict="findings")
+    item, runner = adopted_runner(ledger, adapters)
+    adapters.rules = ["whole_class"]
+    assert runner.once() == "needs_fix"
+    assert code(ledger.get(item.repo, item.issue)["reason"]) == "review_findings"
+    assert requeue(ledger, [(item.repo, item.issue)], reason="retry", before=later()) == 1
+    adapters.rules = ["correctness", "whole_class"]
+    assert runner.once() == "needs_fix"
+    row = ledger.get(item.repo, item.issue)
+    assert code(row["reason"]) == "review_class_repeated"
+    assert row["reason"].startswith(f"review did not pass at the exact head {HEAD} on work/example: "
+                                    "review_class_repeated: whole_class: ")
+    assert row["history"][-1]["evidence"]["rejected"]["rules"] == ["correctness", "whole_class"]
+    assert ledger.daily(datetime.now(UTC).date())["review_class_repeated"] == 1
+    outcome = ledger.requeue_outcomes([(item.repo, item.issue)], reason="retry", before=later(),
+                                      now=datetime.now(UTC), environment="")
+    assert (outcome.ready, outcome.agent_jobs) == (0, 0)
+    assert ledger.get(item.repo, item.issue)["reason"].startswith(
+        "adopt_stopped: to_agent: rewrite (review_class_repeated): ")
+
+
+def test_review_class_repeated_needs_one_class_twice_not_two_refusals(ledger: Ledger) -> None:
+    """Two refusals of different classes are ordinary fix rounds: the attempts rule stops them."""
+    adapters = Adapters(verdict="findings")
+    item, runner = adopted_runner(ledger, adapters)
+    for rules in (["whole_class"], ["correctness"]):
+        adapters.rules = rules
+        assert runner.once() == "needs_fix"
+        assert code(ledger.get(item.repo, item.issue)["reason"]) == "review_findings"
+        requeue(ledger, [(item.repo, item.issue)], reason="retry", before=later())
+    assert ledger.get(item.repo, item.issue)["reason"].startswith(
+        "adopt_stopped: to_agent: fix (review_findings): ")
+    assert ledger.daily(datetime.now(UTC).date())["review_class_repeated"] == 0
+
+
+def test_review_class_repeated_refuses_a_third_round_of_one_class_before_any_model_call(
+    ledger: Ledger,
+) -> None:
+    """Round 3 of one class is refused: the operator pushed a new head on the stopped pull request
+    and it came back to ready, but its item already holds two refusals of that class, so the claim
+    is refused before any draft or review, with the code that stops it for a redesign."""
+    adapters = Adapters(verdict="findings")
+    item, runner = adopted_runner(ledger, adapters)
+    adapters.rules = ["one_home"]
+    assert runner.once() == "needs_fix"
+    requeue(ledger, [(item.repo, item.issue)], reason="retry", before=later())
+    assert runner.once() == "needs_fix"
+    assert code(ledger.get(item.repo, item.issue)["reason"]) == "review_class_repeated"
+    assert ledger.refresh_adopted(item.repo, item.issue, HEAD, "d" * 40) == 1
+    assert ledger.get(item.repo, item.issue)["stage"] == "ready"
+    adapters.effects.clear()
+    assert runner.once() == "needs_fix"
+    row = ledger.get(item.repo, item.issue)
+    assert row["reason"].startswith("review_class_repeated: review refused this item 2 times for one_home; ")
+    assert code(row["reason"]) == "review_class_repeated"
+    assert row["history"][-1]["evidence"] == {"repeated": ["one_home"]}
+    assert "draft" not in adapters.effects and "review" not in adapters.effects
+    assert ledger.daily(datetime.now(UTC).date())["review_class_repeated"] == 2
+
+
+def test_a_findings_verdict_without_a_finding_class_is_refused_and_counted(ledger: Ledger) -> None:
+    """Fail closed: a findings verdict whose review step reports no class could never be counted by
+    class, so it is no verdict: the next reviewer is asked, and with none left the chain error
+    records it as a broken findings contract (`contract_refused`)."""
+    adapters = Adapters(verdict="findings")
+    adapters.rules = []
+    ledger.admit(issue())
+    Runner(ledger, adapters, lease_seconds=60, models=MODELS).once()
+    row = ledger.get("example/project", 1)
+    assert row["chain_error"] is True
+    assert "contract_refused: a findings verdict without a finding class" in row["reason"]
+    assert row["history"][-1]["evidence"] == {"invalid_verdicts": {"contract_refused": 1}}
 
 
 def test_a_refusal_off_the_closed_set_is_a_chain_error_not_a_count(ledger: Ledger) -> None:

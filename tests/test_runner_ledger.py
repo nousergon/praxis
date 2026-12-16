@@ -299,6 +299,8 @@ REASON_EXAMPLES: dict[ReasonCode, str] = {
     "no_cross_family_reviewer": ("no_cross_family_reviewer: no reviewer of another family is "
                                  "configured for this item"),
     "checks_red": "draft refused before push: draft checks red: tests red | failing: test_total",
+    "review_class_repeated": (f"review did not pass at the exact head {'a' * 40} on praxis/x: "
+                              "review_class_repeated: whole_class: the reader still parses prose"),
     "review_findings": "review did not pass at the exact head: the total skips refunds",
     "merge_closed": "pull request closed unmerged: https://github.example/pull/7",
     "merge_ejected": "merge queue ejected the pull request: https://github.example/pull/7",
@@ -314,6 +316,22 @@ def test_each_failure_reason_maps_to_one_code_and_action(reason_code: ReasonCode
     from praxis.ledger import OTHER, REASONS, code
     assert set(REASON_EXAMPLES) == {*REASONS, OTHER}
     assert code(REASON_EXAMPLES[reason_code]) == reason_code
+
+
+def test_review_class_repeated_is_counted_from_records_and_read_only_where_praxis_writes_it() -> None:
+    """The count reads each refused draft's `rules` (one review once, however many findings share
+    its class); the code is read only right after the refused draft's head and branch, which Praxis
+    writes, so a reviewer's own words naming it leave a plain review refusal."""
+    from praxis.ledger import REPEATED, action, repeated
+    assert repeated([["whole_class"], [], ["correctness"]]) == []
+    assert repeated([["whole_class", "whole_class"]]) == []
+    assert repeated([["one_home", "whole_class"], ["whole_class"], ["one_home"]]) == [
+        "one_home", "whole_class"]
+    spoof = (f"review did not pass at the exact head {'a' * 40} on praxis/x: "
+             "the reviewer says review_class_repeated: whole_class")
+    assert code(spoof) == "review_findings"
+    assert code(REPEATED + ": review refused this item 2 times for one_home") == REPEATED
+    assert action(REASON_EXAMPLES[REPEATED], []) == ("to_agent: rewrite", REPEATED)
 
 
 def test_a_fixable_failure_gets_one_more_draft_by_another_model_then_stops_for_an_agent(

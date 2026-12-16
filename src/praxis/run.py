@@ -20,11 +20,13 @@ from pydantic import ValidationError
 
 from praxis.ledger import (
     CHECKS_REFUSED,
+    CLASS_ROUNDS,
     FOUND_DONE,
     PROPOSAL_REFUSED,
     PROPOSAL_REFUSED_VALID,
     REASONS,
     REFILED,
+    REPEATED,
     REVIEW_REFUSED,
     SHA,
     Claim,
@@ -33,16 +35,20 @@ from praxis.ledger import (
     LostLease,
     TerminalStage,
     rejected,
+    repeated,
 )
 from praxis.models import Meter, argv, uncapped_until
 from praxis.process import STDOUT_BYTES, CommandFailed, child_environment, failure_tail
 from praxis.records import (
     COMPLEXITIES,
+    FINDING_RULES,
     REJECTED_DRAFT,
+    REJECTED_DRAFTS,
     RUN_REPORT,
     VISIBILITIES,
     CanaryReport,
     CycleReport,
+    FindingRule,
     ProbeReport,
     Refused,
     StepFailure,
@@ -149,16 +155,31 @@ class CommandAdapters:
 
 def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str, Any]:
     """Pure. A review or checks refusal's evidence as it is written: the step's evidence with its
-    loose `locations` and `dropped` consumed into the refused pushed draft's record
+    loose `locations`, `dropped` and `rules` consumed into the refused pushed draft's record
     (`records.RejectedDraft`: head, branch, the structured locations its gate or reviewer gave that
-    the draft changed, and the count not recorded by reason), validated, so the record is the one
-    copy. The next draft or agent job reads it back (`Claim.rejected`), never the reason text, which
-    carries the reviewer's or gate's own words."""
+    the draft changed, the count not recorded by reason, and the review's finding classes),
+    validated, so the record is the one copy. The next draft or agent job reads it back
+    (`Claim.rejected`), never the reason text, which carries the reviewer's or gate's own words."""
     record = validated(REJECTED_DRAFT, {"head": head, "branch": branch,
                                         "locations": evidence.get("locations") or [],
-                                        "dropped": evidence.get("dropped") or {}})
-    return {**{k: v for k, v in evidence.items() if k not in ("locations", "dropped")},
+                                        "dropped": evidence.get("dropped") or {},
+                                        "rules": evidence.get("rules") or []})
+    return {**{k: v for k, v in evidence.items() if k not in ("locations", "dropped", "rules")},
             "rejected": REJECTED_DRAFT.dump_python(record, mode="json")}
+
+
+def unclassified(review: dict[str, Any]) -> Refused | None:
+    """Pure. A findings verdict whose review step reports no valid finding class (`rules`) is no
+    verdict: a refusal the ledger could not count by class (`ledger.repeated`), so it fails closed
+    as a broken findings contract, recorded with its code like any other (`invalid_verdicts`)."""
+    if review.get("verdict") != "findings":
+        return None
+    try:
+        validated(FINDING_RULES, review.get("rules"))
+    except ValueError as exc:
+        return Refused(code="contract_refused", detail="a findings verdict without a finding class: "
+                       + failure_tail(str(exc)))
+    return None
 
 
 def review_evidence(review: dict[str, Any]) -> str:
@@ -453,10 +474,12 @@ class Runner:
                 failures.append(f"{reviewer}: " + (str(exc) if isinstance(exc, CommandFailed)
                                                    else type(exc).__name__))
             else:
-                if "invalid_verdict" in review:
-                    # No verdict to keep (`adapters.GitAdapters.ask`, the one place each is decided):
-                    # the next reviewer is asked, and the refusal is counted by its code.
-                    refused = Refused.model_validate(review["invalid_verdict"])
+                refused = (Refused.model_validate(review["invalid_verdict"]) if "invalid_verdict" in review
+                           else unclassified(review))
+                if refused is not None:
+                    # No verdict to keep (`adapters.GitAdapters.ask`, the one place each is decided,
+                    # or a findings verdict with no class): the next reviewer is asked, and the
+                    # refusal is counted by its code.
                     failures.append(f"{reviewer}: {refused.code}: {refused.detail}")
                     invalid[refused.code] = invalid.get(refused.code, 0) + 1
                     continue
@@ -501,10 +524,11 @@ class Runner:
                             job_failure=job_failure)
         return reason
 
-    def refuse(self, claim: Claim, evidence: dict[str, Any], head: str, branch: str, reason: str) -> str:
-        """The one writer of a refused pushed draft's record: a review or checks refusal (`reason`
-        leads with `REVIEW_REFUSED` or `CHECKS_REFUSED`, by which `ledger.REJECTED` selects it)."""
-        self.ledger.advance(claim, "needs_fix", reason=reason, evidence=refused_draft(evidence, head, branch))
+    def refuse(self, claim: Claim, written: dict[str, Any], reason: str) -> str:
+        """The one writer of a refused pushed draft's record (`written`, from `refused_draft`): a review
+        or checks refusal (`reason` leads with `REVIEW_REFUSED` or `CHECKS_REFUSED`, by which
+        `ledger.REJECTED` selects it)."""
+        self.ledger.advance(claim, "needs_fix", reason=reason, evidence=written)
         return reason
 
     @staticmethod
@@ -674,6 +698,14 @@ class Runner:
                                    "run_id": claim.token, "draft_family": self.draft_family,
                                    "failures": list(claim.failures), "job": claim.job,
                                    "rejected": list(claim.rejected)}
+        # Each review refusal's finding classes, oldest first: a class refused CLASS_ROUNDS times
+        # gets no further fix round, only the redesign its stop asks for (an agent job drafts none).
+        rounds: list[list[FindingRule]] = [
+            r["rules"] for r in validated(REJECTED_DRAFTS, list(claim.rejected))]
+        if not claim.job and (twice := repeated(rounds)):
+            return "needs_fix", self.fail(claim, {"repeated": twice}, reason=(
+                f"{REPEATED}: review refused this item {CLASS_ROUNDS} times for {', '.join(twice)}; another "
+                "fix round of the same class is refused before any model call: redesign it"))
         started = time.monotonic()
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started
@@ -702,13 +734,16 @@ class Runner:
         if (review.get("head") != head or review.get("family") != self.review_family
                 or (not waiver and review.get("family") == self.draft_family)
                 or review.get("verdict") != ("waived" if waiver else "pass")):
-            return "needs_fix", self.refuse(claim, review, head, branch,
-                                            REVIEW_REFUSED + rejected(head, branch) + review_evidence(review))
+            written = refused_draft(review, head, branch)
+            twice = repeated([*rounds, written["rejected"]["rules"]])
+            return "needs_fix", self.refuse(claim, written, REVIEW_REFUSED + rejected(head, branch)
+                                            + (f": {REPEATED}: {', '.join(twice)}" if twice else "")
+                                            + review_evidence(review))
         self.ledger.advance(claim, "reviewed", head=head, evidence=review)
         check = self.call(claim, "check", payload)
         if check.get("head") != head or check.get("passed") is not True:
             detail = check.get("detail")
-            return "needs_fix", self.refuse(claim, check, head, branch,
+            return "needs_fix", self.refuse(claim, refused_draft(check, head, branch),
                                             CHECKS_REFUSED + rejected(head, branch)
                                             + (": " + detail if isinstance(detail, str) and detail else ""))
         receipt = self.call(claim, "land", payload)
