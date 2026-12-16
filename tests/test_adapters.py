@@ -1184,6 +1184,35 @@ def test_draft_checks_red_after_every_send_back_is_refused_before_push(
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
+def test_draft_failed_a_cli_drafter_out_of_the_step_time_is_a_counted_deadline_not_a_chain_error(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-15/16: a codex session on one agent job ran to the draft step's limit four times; each
+    kill re-raised TimeoutExpired, so the run was an uncounted chain error (gate_could_not_run) and
+    the item was re-claimed after every backoff. The tool loop at the same deadline already returned a
+    counted reason. A CLI session killed at the deadline now does the same: no push, the `DEADLINE`
+    reason, coded `draft_failed`, so the retry goes to another model and the attempts bound it."""
+    from praxis.credit_tools import DEADLINE
+    from praxis.ledger import action
+    adapter, _, remote = repository
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    original = adapter.command
+
+    def command(argv: list[str], cwd: Path, text: str = "", **kwargs: Any) -> str:
+        if argv == SEND_BACK_DRAFTER:
+            original(argv, cwd, text, **kwargs)  # The session leaves a change, then is killed.
+            raise subprocess.TimeoutExpired(argv, 1.0)
+        return original(argv, cwd, text, **kwargs)
+
+    monkeypatch.setattr(adapter, "command", command)
+    result = adapter.invoke("draft", payload())
+    assert result["pushed"] is False
+    assert result["reason"].startswith(DEADLINE + " before the drafter finished")
+    assert action(result["reason"], []) == ("retry_other_model", "draft_failed")
+    assert action(result["reason"], ["a", "b"]) == ("to_agent: fix", "draft_failed")
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
 def test_draft_checks_red_with_no_time_left_for_another_session_sends_nothing_back(
     repository: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:

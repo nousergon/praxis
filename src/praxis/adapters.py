@@ -19,6 +19,7 @@ from typing import Any, Literal, TypeGuard, assert_never
 
 from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
+from praxis.credit_tools import DEADLINE
 from praxis.github import API, http_transport, open_pull_request, pull_state
 from praxis.github import Transport as GitHubTransport
 from praxis.ledger import SHA, code
@@ -733,8 +734,8 @@ class GitAdapters:
 
         files = payload["specification"]["files"]
         if spec["transport"] == "cli":
-            output = self.send_back(name, tree, told, payload, base, files, unpushable, checks)
-            why, note = "", cli_note(cli_result(output))
+            output, why = self.send_back(name, tree, told, payload, base, files, unpushable, checks)
+            note = cli_note(cli_result(output))
             answer = final_answer(output, spec["output"])
         else:
             from praxis.credit_tools import draft
@@ -895,10 +896,14 @@ class GitAdapters:
                 f"{failure_tail(', '.join(sorted(outside)))}" if outside else "")
 
     def send_back(self, name: str, tree: Path, prompt: str, payload: dict[str, Any], base: str,
-                  files: list[str], unpushable: tuple[str, ...], checks: Callable[[], str]) -> str:
+                  files: list[str], unpushable: tuple[str, ...], checks: Callable[[], str]
+                  ) -> tuple[str, str]:
         """A CLI drafter's sessions: the first, then one more per red gate on an in-bounds change
         (`SEND_BACKS`), each given the red output, while the step has the last session's duration
-        left. Returns the last session's output; the caller judges the worktree as it stands."""
+        left. Returns the last session's output and "", or, when the first session runs out of the
+        step's time, "" and the `DEADLINE` reason: nothing it left is gated or pushed, as the tool loop
+        at its deadline (2026-12-15/16: four codex sessions on one agent job were killed at the step
+        limit, each recorded as an uncounted chain error and re-claimed after its backoff)."""
         output = ""
         for attempt in range(SEND_BACKS + 1):
             red = checks() if attempt else ""
@@ -910,13 +915,13 @@ class GitAdapters:
                 output, _ = self.native_call(name, tree, told, payload, "draft", timeout=self.remaining())
             except subprocess.TimeoutExpired:
                 if not attempt:
-                    raise
+                    return "", DEADLINE + " before the drafter finished"
                 break  # A send-back that ran out of time: the draft is judged as it stands.
             answer = final_answer(output, self.models[name]["output"])
             if (self.remaining() < time.monotonic() - started
                     or self.surface(tree, base, files, unpushable, answer)):
                 break
-        return output
+        return output, ""
 
     def review(self, payload: dict[str, Any]) -> dict[str, Any]:
         base, found, offer = payload.get("base", ""), payload.get("found_done"), payload.get("proposal")

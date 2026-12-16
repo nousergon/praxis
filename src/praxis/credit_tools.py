@@ -9,6 +9,12 @@ from typing import Any, Protocol, TypeGuard
 
 from praxis.chat import RequestTooLarge, SpendLineReached
 
+#: Leads the reason of a draft whose drafter ran out of the draft step's time, whatever its
+#: transport: the tool loop stops itself here, and a CLI session is killed at it (`send_back`). It
+#: says the item did not fit one step for this drafter, so it is a counted `draft_failed` with a
+#: retry by another model, never a chain error retried without bound.
+DEADLINE = "draft step deadline reached"
+
 
 def _is_list(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
@@ -167,8 +173,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     red, wrote = "", False
     while True:
         if time.monotonic() >= deadline:
-            return ("draft step deadline reached with the landing gate red: " + red.splitlines()[0] if red
-                    else "draft step deadline reached before the landing gate ran green")
+            return (DEADLINE + " with the landing gate red: " + red.splitlines()[0] if red
+                    else DEADLINE + " before the landing gate ran green")
         compact(messages)
         try:
             result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
