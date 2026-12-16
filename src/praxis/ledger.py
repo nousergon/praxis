@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, Literal, TypeGuard, assert_never
+from typing import Any, Literal, TypeGuard, assert_never, cast
 from uuid import uuid4
 
 import psycopg2
@@ -244,13 +244,19 @@ def previous_stages(stage: AdvanceStage) -> list[ActiveStage]:
 #: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
 #: failure, and returned to ready by `admit` when intake admits the issue again.
 WITHDRAWN = "withdrawn"
-#: An item's visibility as a lane claims it: the publication verdict while it is the verdict on the
-#: row's current specification (its digest still matches), else the specification's own. A
-#: specification refreshed after its verdict falls back to intake's reading until it is decided again.
-VISIBILITY = ("(CASE WHEN publication->>'digest'=md5(specification::text) THEN publication->>'visibility' "
+#: A publication verdict applies to one exact specification. A stale verdict requires a fresh
+#: check before a public lane can use text that the old verdict never considered.
+_PUBLICATION_DIGEST = "publication->>'digest'"
+_PUBLICATION_CURRENT = _PUBLICATION_DIGEST + "=md5(specification::text)"
+VISIBILITY = ("(CASE WHEN " + _PUBLICATION_CURRENT + " THEN publication->>'visibility' "
+              "WHEN " + _PUBLICATION_DIGEST + " IS NOT NULL THEN 'private' "
               "ELSE specification->>'visibility' END)")
-VISIBILITY_REASON = ("(CASE WHEN publication->>'digest'=md5(specification::text) THEN publication->>'reason' "
+VISIBILITY_REASON = ("(CASE WHEN " + _PUBLICATION_CURRENT + " THEN publication->>'reason' "
+                     "WHEN " + _PUBLICATION_DIGEST + " IS NOT NULL "
+                     "THEN 'private: publication verdict is stale' "
                      "ELSE 'intake: the specification visibility' END)")
+_AGENT_JOB = ("stage='needs_fix' AND starts_with(reason,'" + TO_AGENT + "') AND NOT specification ? 'adopt'")
+_PUBLICATION_CANDIDATE = "(stage='ready' OR (" + _AGENT_JOB + "))"
 def agent_job(complexities: str, visibilities: str, declined: str) -> str:
     """SQL: this row is an agent job a lane whose job filters are the text[] expressions
     `complexities`, `visibilities` and `declined` may claim: a needs_fix stopped `TO_AGENT`, not an
@@ -258,8 +264,7 @@ def agent_job(complexities: str, visibilities: str, declined: str) -> str:
     that `lane_takes` admits. The one claimability predicate: `claim` takes agent jobs by it and
     `unclaimable_agent_jobs` counts the rows it admits under no lane, so a row claim can never take
     is always counted."""
-    return ("(stage='needs_fix' AND starts_with(reason,'" + TO_AGENT + "') AND NOT specification ? 'adopt'"
-            " AND " + lane_takes(complexities, visibilities, declined) + ")")
+    return "(" + _AGENT_JOB + " AND " + lane_takes(complexities, visibilities, declined) + ")"
 
 
 def lane_takes(complexities: str, visibilities: str, declined: str) -> str:
@@ -529,16 +534,16 @@ class Ledger:
             ORDER BY priority,since,repo,issue LIMIT %s""", (ENGINE, limit))
 
     def publish(self, decide: Callable[[dict[str, Any]], tuple[str, str]], limit: int = 500) -> int:
-        """Decide the visibility of each unleased ready row whose current specification has no
-        verdict yet, and record it with its reason and the digest of the exact specification decided.
+        """Decide visibility for unleased ready items and agent jobs whose current specification
+        has no verdict, recording it with its reason and the digest of the exact specification decided.
         A verdict is written only while the row still holds that specification, so a text changed
         after the decision never carries it (fail closed). Returns rows decided."""
         if not 1 <= limit <= 10000:
             raise ValueError("limit must be between 1 and 10000")
         rows = self._execute("""
             SELECT repo,issue,specification,md5(specification::text) AS digest FROM praxis.issue_ledger
-            WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
-              AND publication->>'digest' IS DISTINCT FROM md5(specification::text)
+            WHERE engine=%s AND """ + _PUBLICATION_CANDIDATE + """ AND holder='' AND lease_until IS NULL
+              AND """ + _PUBLICATION_DIGEST + """ IS DISTINCT FROM md5(specification::text)
             ORDER BY priority,since,repo,issue LIMIT %s""", (ENGINE, limit))
         written = 0
         for row in rows:
@@ -551,7 +556,7 @@ class Ledger:
             written += len(self._execute("""
                 UPDATE praxis.issue_ledger SET publication=jsonb_build_object(
                   'visibility',%s,'reason',%s,'digest',%s,'at',now())
-                WHERE repo=%s AND issue=%s AND engine=%s AND stage='ready' AND holder=''
+                WHERE repo=%s AND issue=%s AND engine=%s AND """ + _PUBLICATION_CANDIDATE + """ AND holder=''
                   AND lease_until IS NULL AND md5(specification::text)=%s RETURNING issue""",
                 (visibility, why, row["digest"], row["repo"], row["issue"], ENGINE, row["digest"])))
         return written
@@ -1050,6 +1055,64 @@ class Ledger:
                           coalesce((budget_metrics->'no_reviewer_waits'->>%s)::int,0)+1))
                         WHERE day=%s""", (lane, lane, day))
 
+    def refresh_specifications(
+        self, fresh: Mapping[tuple[str, int], dict[str, Any]], *,
+        retry_reasons: Collection[ReasonCode], context_prefix: str,
+    ) -> tuple[int, int]:
+        """Refresh unleased needs_fix issue specifications and return (refreshed, released).
+
+        The caller provides its context marker in the acceptance list and the subset of
+        issue-rewrite reasons eligible for immediate retry when that context first appears.
+        Releasing a corrected specification preserves the previous failure and its retry count.
+        Adopted pull requests belong to the adoption path. Spec-only updates preserve the failure
+        age and history. When a row is requeued, both changes commit together.
+        """
+        if not context_prefix.strip():
+            raise ValueError("specification refresh requires a context prefix")
+        rewrite_codes = {reason for reason, (_, then) in REASONS.items() if then == "to_agent: rewrite"}
+        if unsupported := set(retry_reasons) - rewrite_codes:
+            raise ValueError("not issue rewrite reasons: " + ", ".join(sorted(unsupported)))
+        if any("adopt" in spec for spec in fresh.values()):
+            raise ValueError("specification refresh cannot adopt a pull request")
+        if not fresh:
+            return 0, 0
+
+        def has_context(specification: dict[str, Any]) -> bool:
+            acceptance: object = specification.get("acceptance")
+            return isinstance(acceptance, list) and any(
+                isinstance(entry, str) and entry.startswith(context_prefix)
+                for entry in cast(list[object], acceptance)
+            )
+
+        def held_code(reason: str) -> ReasonCode:
+            if not reason.startswith(TO_AGENT + ": "):
+                return code(reason)
+            # A historical stop already carries its code, even if its action has changed.
+            recorded, separator, _ = reason.partition(" (")[2].partition("): ")
+            return recorded if separator and recorded in REASONS else OTHER
+
+        keys = list(fresh)
+        with self._cursor() as cur:
+            cur.execute("""
+                WITH candidates AS (
+                  SELECT l.repo,l.issue,l.specification AS previous,f.spec
+                  FROM praxis.issue_ledger l
+                  JOIN unnest(%s::text[],%s::int[],%s::jsonb[]) AS f(repo,issue,spec) USING (repo,issue)
+                  WHERE l.engine=%s AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
+                    AND NOT l.specification ? 'adopt' AND l.specification IS DISTINCT FROM f.spec
+                  ORDER BY l.repo,l.issue FOR UPDATE OF l
+                )
+                UPDATE praxis.issue_ledger l SET specification=f.spec
+                FROM candidates f WHERE l.repo=f.repo AND l.issue=f.issue
+                RETURNING l.repo,l.issue,l.reason,l.claim_token,l.specification,f.previous""",
+                ([repo for repo, _ in keys], [issue for _, issue in keys],
+                 [Json(fresh[key]) for key in keys], ENGINE))
+            rows = [dict(row) for row in cur.fetchall()]
+            eligible = [row for row in rows if held_code(row["reason"]) in retry_reasons
+                        and has_context(row["specification"]) and not has_context(row["previous"])]
+            released = self._requeue_ready(eligible, reason="specification refreshed", cursor=cur)
+            return len(rows), released
+
     def requeue_outcomes(self, keys: list[tuple[str, int]], *, reason: str, now: datetime, environment: str,
                          before: datetime | None = None) -> RequeueOutcome:
         """Act on each needs_fix row of a still-ready issue by its reason code (`action`): a retry or
@@ -1083,12 +1146,17 @@ class Ledger:
         stop_reason = "SET reason=s.why,updated_at=now()"
         self._rewrite(stop_reason, [s for s in stop if s[0]["adopted"]], before)
         agent_jobs = self._rewrite(stop_reason, [s for s in stop if not s[0]["adopted"]], before)
-        ready = self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
+        ready = self._requeue_ready(
+            [r for r, then, _ in acted if requeue_bucket(then) == "requeue"], reason=reason, before=before)
+        return RequeueOutcome(ready=ready, agent_jobs=len(agent_jobs))
+
+    def _requeue_ready(self, rows: list[dict[str, Any]], *, reason: str,
+                       before: datetime | None = None, cursor: RealDictCursor | None = None) -> int:
+        return len(self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
               chain_error=false,done_at=NULL,claim_token='',hold='{}'::jsonb,history=l.history
-              || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why))""",
-                                 [(r, reason) for r, then, _ in acted if requeue_bucket(then) == "requeue"],
-                                 before)
-        return RequeueOutcome(ready=len(ready), agent_jobs=len(agent_jobs))
+              || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why,
+                                                    'from','needs_fix','held_reason',s.was))""",
+                                 [(row, reason) for row in rows], before, cursor=cursor))
 
     def stale_needs_fix(self, *, before: datetime, environment: str, now: datetime) -> int:
         """This engine's unleased needs_fix rows failed before `before` that `requeue` would send
@@ -1135,18 +1203,33 @@ class Ledger:
                 for r, then, c in acted]
 
     def _rewrite(self, assignments: str, rows: list[tuple[dict[str, Any], str]],
-                 before: datetime) -> list[dict[str, Any]]:
-        """Apply `assignments` to each unleased needs_fix row still at the reason and claim token it
-        was read with, and still older than `before`, using `s.why` as its new reason and `s.was` as
-        the reason read: one statement, so a newer failure written since the read is never moved."""
+                 before: datetime | None, *, cursor: RealDictCursor | None = None) -> list[dict[str, Any]]:
+        """Guard against a newer failure with the reason, claim token and read cutoff.
+
+        Refresh supplies the cursor holding its row locks, so it needs no cutoff. Each
+        transition locks rows in key order, including when it overlaps a refresh.
+        """
+        if before is None and cursor is None:
+            raise ValueError("an unlocked ledger rewrite requires a cutoff")
         if not rows:
             return []
-        return self._execute("UPDATE praxis.issue_ledger AS l " + assignments + """
-            FROM unnest(%s::text[], %s::int[], %s::text[], %s::text[], %s::text[])
-              AS s(repo,issue,was,token,why)
-            WHERE l.repo=s.repo AND l.issue=s.issue AND l.reason=s.was AND l.claim_token=s.token
-              AND l.engine=%s AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
-              AND l.updated_at < %s
-            RETURNING l.issue""",
-            ([r["repo"] for r, _ in rows], [r["issue"] for r, _ in rows], [r["reason"] for r, _ in rows],
-             [r["claim_token"] for r, _ in rows], [why for _, why in rows], ENGINE, before))
+        cutoff = "AND l.updated_at < %s" if before is not None else ""
+        sql = """
+            WITH targets AS (
+              SELECT l.repo,l.issue,s.why,s.was FROM praxis.issue_ledger l
+              JOIN unnest(%s::text[], %s::int[], %s::text[], %s::text[], %s::text[])
+                AS s(repo,issue,was,token,why) USING (repo,issue)
+              WHERE l.reason=s.was AND l.claim_token=s.token AND l.engine=%s
+                AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
+            """ + cutoff + """
+              ORDER BY l.repo,l.issue FOR UPDATE OF l
+            )
+            UPDATE praxis.issue_ledger AS l """ + assignments + """
+            FROM targets s WHERE l.repo=s.repo AND l.issue=s.issue RETURNING l.issue"""
+        params = ([r["repo"] for r, _ in rows], [r["issue"] for r, _ in rows], [r["reason"] for r, _ in rows],
+                  [r["claim_token"] for r, _ in rows], [why for _, why in rows], ENGINE,
+                  *((before,) if before is not None else ()))
+        if cursor is None:
+            return self._execute(sql, params)
+        cursor.execute(sql, params)
+        return [dict(row) for row in cursor.fetchall()]
