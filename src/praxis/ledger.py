@@ -12,9 +12,19 @@ from uuid import uuid4
 
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
+from pydantic import ValidationError
 
 from praxis.models import marks, words
-from praxis.records import COMPLEXITIES, INVALID_VERDICTS, REJECTED_DRAFT, SHA, VISIBILITIES, Issue, validated
+from praxis.records import (
+    COMPLEXITIES,
+    INVALID_VERDICTS,
+    REJECTED_DRAFT,
+    SHA,
+    VISIBILITIES,
+    Issue,
+    Replacement,
+    validated,
+)
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
@@ -80,6 +90,12 @@ AGENT_JOB_FAILED = "agent job failed: "
 #: pull request, so a person decides, with the stop it would have had after this prefix.
 ADOPT_STOPPED = "adopt_stopped: "
 PROPOSAL_REFUSED = "proposal refused by review"
+#: Why intake refuses an issue filed from a proposal (`Ledger.replacements`): its typed record is
+#: absent, is not a `records.Replacement`, or is not the record its key names. Intake never falls
+#: back to the issue's Markdown body.
+REPLACEMENT_MISSING = "replacement record missing"
+REPLACEMENT_INVALID = "replacement record invalid"
+REPLACEMENT_MISMATCH = "replacement record does not match its key"
 #: The prefix of a review refusal of a proposal that met the contract. A proposal only reaches a
 #: reviewer after `proposal_issue` accepted it, so every such refusal is a reviewer's second opinion:
 #: it stops the item for a person (`AGENT_JOB_FAILED`), and this prefix makes it countable apart
@@ -330,6 +346,8 @@ CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS budget_metrics jsonb NOT NULL DEFAULT '{}';
+CREATE TABLE IF NOT EXISTS praxis.replacement (
+ key text PRIMARY KEY, record jsonb NOT NULL, recorded_at timestamptz NOT NULL DEFAULT now());
 """
 
 
@@ -455,6 +473,35 @@ class Ledger:
                     (policy_sha, row["model"], row["complexity"], row["visibility"],
                      row["may_draft"], row["review"], row["reviewers"], row.get("ruling"),
                      row.get("ruled_at"), row.get("validator_flag")))
+
+    def record_replacements(self, records: list[Replacement]) -> list[str]:
+        """Store each reviewed replacement under its key before the operator files it, and return
+        the keys in order. A stored key is never rewritten: the key is the record's own digest."""
+        keys = [record.key() for record in records]
+        with self._cursor() as cur:
+            for key, record in zip(keys, records, strict=True):
+                cur.execute("INSERT INTO praxis.replacement (key,record) VALUES (%s,%s) "
+                            "ON CONFLICT DO NOTHING", (key, record.model_dump_json()))
+        return keys
+
+    def replacements(self, keys: list[str]) -> dict[str, Replacement | str]:
+        """Each key's stored replacement, read with `model_validate_json`, or the reason intake
+        refuses its issue: no record (REPLACEMENT_MISSING), a record that is not one
+        (REPLACEMENT_INVALID), or one whose digest is not its key (REPLACEMENT_MISMATCH)."""
+        stored = {row["key"]: row["record"] for row in self._execute(
+            "SELECT key,record::text AS record FROM praxis.replacement WHERE key=ANY(%s)", (list(keys),))}
+        found: dict[str, Replacement | str] = {}
+        for key in keys:
+            if key not in stored:
+                found[key] = REPLACEMENT_MISSING
+                continue
+            try:
+                record = Replacement.model_validate_json(stored[key])
+            except ValidationError:
+                found[key] = REPLACEMENT_INVALID
+                continue
+            found[key] = record if record.key() == key else REPLACEMENT_MISMATCH
+        return found
 
     def admit(self, issue: Issue, *, adopt_ready: bool = False) -> str:
         """Insert new work, explicitly adopt an unleased legacy ready issue, refresh the

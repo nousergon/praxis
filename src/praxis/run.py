@@ -34,7 +34,7 @@ from praxis.ledger import (
 )
 from praxis.models import Meter, argv, uncapped_until
 from praxis.process import CommandFailed, child_environment, failure_summary, failure_tail
-from praxis.records import COMPLEXITIES, REJECTED_DRAFT, VISIBILITIES, Refused, validated
+from praxis.records import COMPLEXITIES, REJECTED_DRAFT, VISIBILITIES, Refused, Replacement, validated
 
 SettledKind = Literal["found_done", "proposal"]
 RefusalStep = Literal["draft", "land"]
@@ -740,6 +740,12 @@ class Runner:
                 detail = ": " + failure_tail(why) if isinstance(why, str) and why else ""
                 return "needs_fix", self.fail(claim, review, reason=PROPOSAL_REFUSED + detail)
             evidence = {"proposal": found, "review": review}
+            # The typed records are stored before filing, so every filed issue's record is there
+            # for intake to read back by its key (`Ledger.replacements`), never from the body.
+            keys = self.ledger.record_replacements(
+                [Replacement.model_validate_json(json.dumps(issue["record"])) for issue in found["issues"]])
+            payload[kind] = {**found, "issues": [{**issue, "key": key}
+                                                 for issue, key in zip(found["issues"], keys, strict=True)]}
         receipt = self.call(claim, step, payload)
         if receipt.get(said) is False and isinstance(receipt.get("reason"), str):
             return "needs_fix", self.fail(claim, receipt,

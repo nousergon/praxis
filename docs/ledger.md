@@ -52,11 +52,16 @@ the item for reconciliation without recording terminal success.
 A split or rewrite proposes one acceptance result per replacement issue. The proposer names the
 files to edit, the changes to make, any needed files at the current base, and a concrete file,
 named test, command or S3 object key with its expected result. Missing inputs or an invalid
-proposal produce `spec_blocked` before review or filing. Praxis renders the checked proposal into
-issue bodies, sends them to an opposite-family reviewer at the exact base, and uses the operator's
-native `file_command` on a pass. The command receives the tracker repository, issue, stop and
-proposal as JSON and must answer `"filed": true`;
-it files the issues where intake admits them and retires the original, and the row ends `refiled`.
+proposal produce `spec_blocked` before review or filing. Each checked replacement is a typed
+`records.Replacement` (its target repository and proposed issue) with the title and Markdown body
+rendered from it for people; Praxis sends them to an opposite-family reviewer at the exact base and,
+on a pass, stores each record in `praxis.replacement` under its key (the SHA-256 of its canonical
+JSON) before the operator's native `file_command` runs. The command receives the tracker repository,
+issue, stop and proposal, each issue with its `key`, as JSON and must answer `"filed": true`;
+it files the issues where intake admits them, each carrying its key, and retires the original, and
+the row ends `refiled`. Intake reads a filed issue back by its key (`Ledger.replacements`, which
+validates with `model_validate_json`), never from the body: an absent, invalid or mismatched record
+is a refusal with its reason.
 That reviewer decides only what the contract leaves open: whether the proposal answers the stop and
 its issues together cover the original acceptance, and whether each issue says what to change in its
 named files and how that is checked. The contract already settled the form (writable files, one

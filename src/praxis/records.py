@@ -6,6 +6,7 @@ cannot express is a named validator here, never a check at a call site.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -386,6 +387,47 @@ class Proposal(BaseModel):
     action: Literal["split", "rewrite"]
     issues: list[ProposedIssue]
     reason: str = ""
+
+
+class Replacement(BaseModel):
+    """A reviewed replacement issue: the repository it targets and the typed issue an agent job
+    proposed. The one home of a proposal from Praxis to the tracker and back: the runner stores it
+    under `key` before filing (`Ledger.record_replacements`), the operator files the Markdown
+    `body` rendered from it for people with that key, and intake reads it back by the key
+    (`Ledger.replacements`), never from the body (2026-12-16: a proposal whose files were
+    `service.conf` and `schema.custom` came back from the body as `service.conf` alone)."""
+    model_config = CONTRACT
+    repo: Annotated[str, _Pattern(_whole(REPO))]
+    issue: ProposedIssue
+
+    def key(self) -> str:
+        """The record's stable id: the SHA-256 of its canonical JSON."""
+        canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+    def acceptance(self) -> str:
+        """The acceptance, each change's instruction and each base file read, as Markdown."""
+        item = self.issue
+        kind, target = item.acceptance.kind, item.acceptance.target.strip()
+        expected = item.acceptance.expected
+        text = (f"Done when the {kind} `{target}` has this result: {expected.strip()}\n\n"
+                "### Implementation\n" + "\n".join(
+                    f"- `{path}`: {instruction.strip()}" for path, instruction in item.changes.items()))
+        if item.inputs:
+            text += "\n\n### Required base files\n" + "\n".join(f"- `{path}`" for path in item.inputs)
+        return text
+
+    def body(self) -> str:
+        """The issue body people read, rendered from this record alone."""
+        files = "\n".join(f"- `{path}`" for path in self.issue.changes)
+        target = self.issue.acceptance.target.strip()
+        return (f"Repo: {self.repo}\n\n## Files\n{files}\n\n## Checks\n- `{target}`"
+                f"\n\n## Acceptance\n{self.acceptance()}")
+
+    def specification(self) -> dict[str, list[str]]:
+        """The ledger item's files, checks and acceptance (`Issue`), from this record alone."""
+        return {"files": list(self.issue.changes), "checks": [self.issue.acceptance.target.strip()],
+                "acceptance": [self.acceptance()]}
 
 
 #: A drafter's structured final answer when it changes nothing: a done claim or a proposal, told

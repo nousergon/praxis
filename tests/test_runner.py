@@ -10,7 +10,7 @@ from test_runner_ledger import ledger as ledger
 
 from praxis.ledger import Ledger, RequeueOutcome, code
 from praxis.models import table
-from praxis.records import COMPLEXITIES, VerdictRefusal
+from praxis.records import COMPLEXITIES, Acceptance, ProposedIssue, Replacement, VerdictRefusal
 from praxis.run import NO_STATE_STEP, Runner
 
 HEAD = "a" * 40
@@ -945,8 +945,16 @@ def test_found_done_whose_close_receipt_does_not_say_closed_is_a_chain_error(
     assert row["reason"] == "close: ValueError; closing uncertain; reconcile the issue before retry"
 
 
-SPLIT = {"action": "split", "reason": "two halves", "issues": [{"title": "One", "body": "Files: a.py"},
-                                                                {"title": "Two", "body": "Files: b.py"}]}
+def replacement(path: str) -> Replacement:
+    return Replacement(repo="example/project", issue=ProposedIssue(
+        title=f"Change {path}", changes={path: "Change it"}, inputs=[],
+        acceptance=Acceptance(kind="file", target=path, expected="changed")))
+
+
+#: A reviewed split as the draft step returns it: each issue's typed record and its rendering.
+SPLIT = {"action": "split", "reason": "two halves", "issues": [
+    {"title": r.issue.title, "body": r.body(), "record": r.model_dump(mode="json")}
+    for r in (replacement("a.py"), replacement("b.py"))]}
 
 
 class JobAdapters(FoundAdapters):
@@ -999,6 +1007,11 @@ def test_an_agent_lane_files_a_reviewed_split_and_the_item_ends_refiled(ledger: 
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reviewed_sha"], row["receipt"]["issues"]) == ("refiled", BASE, [7, 8])
     assert ledger.get("example/project", 2)["stage"] == "ready"
+    # Each filed issue carries the key its typed record was stored under before filing.
+    keys = [issue["key"] for issue in adapters.payloads["file"]["proposal"]["issues"]]
+    assert keys == [replacement("a.py").key(), replacement("b.py").key()]
+    assert ledger.replacements(keys) == {
+        key: replacement(path) for key, path in zip(keys, ("a.py", "b.py"), strict=True)}
 
 
 def test_an_agent_job_claimed_under_a_review_waiver_records_review_required(ledger: Ledger) -> None:

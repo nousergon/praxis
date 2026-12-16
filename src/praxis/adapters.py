@@ -49,6 +49,7 @@ from praxis.records import (
     Proposal,
     ProposedIssue,
     Refused,
+    Replacement,
     ReviewVerdict,
     refusal,
     validated,
@@ -463,28 +464,25 @@ def proposal_path(value: object) -> TypeGuard[str]:
 
 
 def proposal_issue(item: ProposedIssue, repo: str, source_exists: Callable[[str], bool],
-                   unpushable: tuple[str, ...]) -> dict[str, str]:
-    """Render the validated replacement (`records.ProposedIssue`) into the existing issue filing and
-    intake format, after the checks its schema cannot state (the base, the drafter's paths)."""
+                   unpushable: tuple[str, ...]) -> dict[str, Any]:
+    """The validated replacement (`records.ProposedIssue`) as the issue the operator files: its
+    typed record (`records.Replacement`) and the title and body rendered from it for people, after
+    the checks its schema cannot state (the base, the drafter's paths)."""
     title, changes, inputs = item.title, item.changes, item.inputs
     if not proposal_line(title) or len(title.strip()) > TITLE_CHARS:
         raise ValueError("replacement title is missing or over its bound")
     if not changes:
         raise ValueError("missing writable files and implementation instructions")
-    edits: list[str] = []
     for path, instruction in changes.items():
         if not proposal_path(path) or not proposal_line(instruction):
             raise ValueError("each change needs a concrete repository file and implementation instructions")
         if path.startswith(unpushable):
             raise ValueError(f"file is not writable by the drafter: {path}")
-        edits.append(f"- `{path}`: {instruction.strip()}")
-    sources: list[str] = []
     for path in inputs:
         if not proposal_path(path):
             raise ValueError("an input needs a concrete repository file")
         if not source_exists(path):
             raise ValueError(f"required input is missing at the base: {path}")
-        sources.append(f"- `{path}`")
     kind, target, expected = item.acceptance.kind, item.acceptance.target, item.acceptance.expected
     if not proposal_line(target) or "`" in target or not proposal_line(expected):
         raise ValueError("acceptance needs a file, test, command or S3 key and a concrete expected result")
@@ -497,15 +495,11 @@ def proposal_issue(item: ProposedIssue, repo: str, source_exists: Callable[[str]
             raise ValueError(f"acceptance file is absent at the base and missing from changes: {path}")
     if kind == "s3" and re.fullmatch(r"s3://[a-z0-9][a-z0-9.-]*/[^\s<>*#?]+", target) is None:
         raise ValueError("acceptance needs a concrete s3://bucket/key")
-    files = "\n".join(f"- `{path}`" for path in changes)
-    body = (f"Repo: {repo}\n\n## Files\n{files}\n\n## Checks\n- `{target}`\n\n"
-            f"## Acceptance\nDone when the {kind} `{target}` has this result: {expected.strip()}\n"
-            "\n### Implementation\n" + "\n".join(edits))
-    if sources:
-        body += "\n\n### Required base files\n" + "\n".join(sources)
+    record = Replacement(repo=repo, issue=item)
+    body = record.body()
     if len(body) > BODY_CHARS:
         raise ValueError("replacement body is over its bound")
-    return {"title": title.strip(), "body": body}
+    return {"title": title.strip(), "body": body, "record": record.model_dump(mode="json")}
 
 
 def drafter_answer(answer: str) -> DoneClaim | Proposal | str:
