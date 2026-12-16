@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, Literal, TypeGuard, assert_never
+from typing import Any, Literal, TypeGuard, assert_never, cast
 from uuid import uuid4
 
 import psycopg2
@@ -1050,6 +1050,57 @@ class Ledger:
                           coalesce((budget_metrics->'no_reviewer_waits'->>%s)::int,0)+1))
                         WHERE day=%s""", (lane, lane, day))
 
+    def refresh_specifications(
+        self, fresh: Mapping[tuple[str, int], dict[str, Any]], *,
+        retry_reasons: Collection[ReasonCode], context_prefix: str,
+    ) -> tuple[int, int]:
+        """Refresh unleased needs_fix issue specifications and return (refreshed, released).
+
+        The caller provides its context marker in the acceptance list and the failure codes
+        eligible for retry when that context first appears. A held row for an adopted pull
+        request belongs to its adoption path. The updated spec and requeue commit together.
+        """
+        if not context_prefix:
+            raise ValueError("specification refresh requires a context prefix")
+        if not fresh:
+            return 0, 0
+        stopped_prefixes = tuple(stopped(REASONS[reason][1], reason, "") for reason in retry_reasons
+                                 if reason in REASONS)
+
+        def has_context(specification: dict[str, Any]) -> bool:
+            acceptance: object = specification.get("acceptance")
+            return isinstance(acceptance, list) and any(
+                isinstance(entry, str) and entry.startswith(context_prefix)
+                for entry in cast(list[object], acceptance)
+            )
+
+        keys = list(fresh)
+        with self._cursor() as cur:
+            cur.execute("""
+                WITH candidates AS (
+                  SELECT l.repo,l.issue,l.specification AS previous,f.spec
+                  FROM praxis.issue_ledger l
+                  JOIN unnest(%s::text[],%s::int[],%s::jsonb[]) AS f(repo,issue,spec) USING (repo,issue)
+                  WHERE l.engine=%s AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
+                    AND NOT l.specification ? 'adopt' AND l.specification IS DISTINCT FROM f.spec
+                  ORDER BY l.repo,l.issue FOR UPDATE OF l
+                )
+                UPDATE praxis.issue_ledger l SET specification=f.spec
+                FROM candidates f WHERE l.repo=f.repo AND l.issue=f.issue
+                RETURNING l.repo,l.issue,l.reason,l.claim_token,l.specification,f.previous""",
+                ([repo for repo, _ in keys], [issue for _, issue in keys],
+                 [Json(fresh[key]) for key in keys], ENGINE))
+            rows = [dict(row) for row in cur.fetchall()]
+            eligible: list[dict[str, Any]] = []
+            for row in rows:
+                reason: str = row["reason"]
+                matched = (reason.startswith(stopped_prefixes) if reason.startswith(TO_AGENT)
+                           else code(reason) in retry_reasons)
+                if matched and has_context(row["specification"]) and not has_context(row["previous"]):
+                    eligible.append(row)
+            released = self._requeue_ready(eligible, reason="specification refreshed", cursor=cur)
+            return len(rows), released
+
     def requeue_outcomes(self, keys: list[tuple[str, int]], *, reason: str, now: datetime, environment: str,
                          before: datetime | None = None) -> RequeueOutcome:
         """Act on each needs_fix row of a still-ready issue by its reason code (`action`): a retry or
@@ -1083,12 +1134,16 @@ class Ledger:
         stop_reason = "SET reason=s.why,updated_at=now()"
         self._rewrite(stop_reason, [s for s in stop if s[0]["adopted"]], before)
         agent_jobs = self._rewrite(stop_reason, [s for s in stop if not s[0]["adopted"]], before)
-        ready = self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
+        ready = self._requeue_ready(
+            [r for r, then, _ in acted if requeue_bucket(then) == "requeue"], reason=reason, before=before)
+        return RequeueOutcome(ready=ready, agent_jobs=len(agent_jobs))
+
+    def _requeue_ready(self, rows: list[dict[str, Any]], *, reason: str,
+                       before: datetime | None = None, cursor: RealDictCursor | None = None) -> int:
+        return len(self._rewrite("""SET stage='ready',reason=s.why,updated_at=now(),since=now(),
               chain_error=false,done_at=NULL,claim_token='',hold='{}'::jsonb,history=l.history
               || jsonb_build_array(jsonb_build_object('stage','ready','at',now(),'reason',s.why))""",
-                                 [(r, reason) for r, then, _ in acted if requeue_bucket(then) == "requeue"],
-                                 before)
-        return RequeueOutcome(ready=len(ready), agent_jobs=len(agent_jobs))
+                                 [(row, reason) for row in rows], before, cursor=cursor))
 
     def stale_needs_fix(self, *, before: datetime, environment: str, now: datetime) -> int:
         """This engine's unleased needs_fix rows failed before `before` that `requeue` would send
@@ -1135,18 +1190,23 @@ class Ledger:
                 for r, then, c in acted]
 
     def _rewrite(self, assignments: str, rows: list[tuple[dict[str, Any], str]],
-                 before: datetime) -> list[dict[str, Any]]:
-        """Apply `assignments` to each unleased needs_fix row still at the reason and claim token it
-        was read with, and still older than `before`, using `s.why` as its new reason and `s.was` as
-        the reason read: one statement, so a newer failure written since the read is never moved."""
+                 before: datetime | None, *, cursor: RealDictCursor | None = None) -> list[dict[str, Any]]:
+        """Apply the transition to rows still at the reason and claim token they were read with.
+
+        The cutoff guards unlocked reads. Refresh supplies the cursor holding its row locks.
+        """
         if not rows:
             return []
-        return self._execute("UPDATE praxis.issue_ledger AS l " + assignments + """
+        sql = "UPDATE praxis.issue_ledger AS l " + assignments + """
             FROM unnest(%s::text[], %s::int[], %s::text[], %s::text[], %s::text[])
               AS s(repo,issue,was,token,why)
             WHERE l.repo=s.repo AND l.issue=s.issue AND l.reason=s.was AND l.claim_token=s.token
               AND l.engine=%s AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
-              AND l.updated_at < %s
-            RETURNING l.issue""",
-            ([r["repo"] for r, _ in rows], [r["issue"] for r, _ in rows], [r["reason"] for r, _ in rows],
-             [r["claim_token"] for r, _ in rows], [why for _, why in rows], ENGINE, before))
+            """ + ("AND l.updated_at < %s " if before is not None else "") + "RETURNING l.issue"
+        params = ([r["repo"] for r, _ in rows], [r["issue"] for r, _ in rows], [r["reason"] for r, _ in rows],
+                  [r["claim_token"] for r, _ in rows], [why for _, why in rows], ENGINE,
+                  *((before,) if before is not None else ()))
+        if cursor is None:
+            return self._execute(sql, params)
+        cursor.execute(sql, params)
+        return [dict(row) for row in cursor.fetchall()]

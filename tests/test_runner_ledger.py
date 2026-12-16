@@ -13,7 +13,7 @@ import psycopg2
 import psycopg2.extras
 import pytest
 
-from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode, action, code
+from praxis.ledger import ENGINE, Claim, Issue, Ledger, LostLease, ReasonCode, action, code
 from praxis.records import COMPLEXITIES
 
 if TYPE_CHECKING:
@@ -269,6 +269,66 @@ def requeue(ledger: Ledger, keys: list[tuple[str, int]], **kwargs: Any) -> int:
     """`requeue_outcomes` at the test's current instant, counting the rows moved to ready."""
     return ledger.requeue_outcomes(keys, now=kwargs.pop("now", datetime.now(UTC)),
                                    environment=kwargs.pop("environment", ""), **kwargs).ready
+
+
+def test_spec_blocked_and_issue_unclear_with_restored_context_return_to_ready(ledger: Ledger) -> None:
+    context = "Issue context: "
+    restored = ["Returns the expected result", context + "A minimal input reproduces the failure"]
+    scenarios: tuple[tuple[str, dict[str, Any], dict[str, Any], bool, bool], ...] = (
+        ("to_agent: rewrite (spec_blocked): missing context", {}, {}, True, True),
+        ("the drafter says unclear", {}, {}, True, True),
+        ("to_agent: fix (draft_failed): the drafter says unclear", {}, {}, True, False),
+        ("spec_blocked: missing context", {"acceptance": [context + "Prior evidence"]}, {}, True, False),
+        ("spec_blocked: missing context", {},
+         {"lease_until": datetime.now(UTC) + timedelta(hours=1)}, False, False),
+        ("spec_blocked: missing context", {}, {"engine": "other"}, False, False),
+        ("spec_blocked: missing context", {"adopt": {}}, {}, False, False),
+        ("spec_blocked: missing context", {}, {"stage": "ready"}, False, False),
+    )
+    repo = issue().repo
+    fresh: dict[tuple[str, int], dict[str, Any]] = {}
+    for number, (reason, previous, fields, _, _) in enumerate(scenarios, 1):
+        current = issue(number)
+        ledger.admit(current)
+        ledger.execute("""
+            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,specification=%s,engine=%s,lease_until=%s,
+              claim_token='previous',chain_error=true,hold='{"old":true}'::jsonb,done_at=now(),
+              history=jsonb_build_array(jsonb_build_object('stage','needs_fix','at',now(),'reason',%s::text))
+            WHERE repo=%s AND issue=%s""",
+            (fields.get("stage", "needs_fix"), reason,
+             psycopg2.extras.Json(current.specification() | previous),
+             fields.get("engine", ENGINE), fields.get("lease_until"), reason, repo, number))
+        fresh[repo, number] = current.specification() | {"acceptance": restored}
+
+    assert ledger.refresh_specifications(fresh, retry_reasons=("spec_blocked", "issue_unclear"),
+                                         context_prefix=context) == (4, 2)
+    assert ledger.refresh_specifications(fresh, retry_reasons=("spec_blocked", "issue_unclear"),
+                                         context_prefix=context) == (0, 0)
+
+    for number, (reason, _, fields, refreshed, released) in enumerate(scenarios, 1):
+        row = ledger.get(repo, number)
+        assert (row["specification"]["acceptance"] == restored) == refreshed
+        assert row["history"][0]["reason"] == reason
+        if released:
+            assert (row["stage"], row["reason"], row["claim_token"], row["hold"], row["chain_error"],
+                    row["done_at"]) == ("ready", "specification refreshed", "", {}, False, None)
+            assert len(row["history"]) == 2 and row["history"][-1]["stage"] == "ready"
+        else:
+            assert row["stage"] == fields.get("stage", "needs_fix")
+            assert row["reason"] == reason and len(row["history"]) == 1
+
+
+def test_spec_blocked_refresh_rolls_back_if_the_ready_transition_fails(ledger: Ledger) -> None:
+    current = issue()
+    ledger.admit(current)
+    ledger.execute("UPDATE praxis.issue_ledger SET stage='needs_fix',reason='spec_blocked: missing context'")
+    ledger.execute("ALTER TABLE praxis.issue_ledger ADD CHECK (stage <> 'ready')")
+    fresh = current.specification() | {"acceptance": ["Context: Reproduce with an empty request"]}
+    with pytest.raises(psycopg2.errors.CheckViolation):
+        ledger.refresh_specifications({(current.repo, current.issue): fresh},
+                                      retry_reasons=("spec_blocked",), context_prefix="Context: ")
+    row = ledger.get(current.repo, current.issue)
+    assert row["stage"] == "needs_fix" and row["specification"] == current.specification()
 
 
 def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(ledger: Ledger) -> None:
