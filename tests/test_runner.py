@@ -1,5 +1,6 @@
 """The runner is exercised through real Postgres; only external adapters are substituted."""
 import dataclasses
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar, get_args
@@ -308,11 +309,17 @@ def test_command_timeout_is_bounded(tmp_path: Path) -> None:
         adapter.invoke("draft", {})
 
 
+def stepped(body: str) -> str:
+    """A child adapter script whose step runs `body` inside Praxis's step boundary (`run_step`),
+    as `python -m praxis.adapters` does: its failure leaves as a typed record on stdout."""
+    return f"from praxis.process import run_step\ndef step():\n    {body}\nraise SystemExit(run_step(step))\n"
+
+
 @pytest.mark.parametrize("failure,expected", [
     ("import json; json.loads('private-response-content')", "JSONDecodeError line=1 column=1"),
     ("from urllib.error import HTTPError; raise HTTPError('https://private.invalid', 403, "
      "'private-response-content', {}, None)", "HTTPError status=403"),
-    ("from praxis.github import GitHubError; raise GitHubError('HTTP 503')", "GitHubError status=503"),
+    ("from praxis.github import GitHubError; raise GitHubError('HTTP 503', 503)", "GitHubError status=503"),
     ("raise ValueError('private-response-content')", "ValueError"),
     ("import sys; print('private-response-content', file=sys.stderr); sys.exit(3)",
      "unclassified child failure"),
@@ -323,14 +330,38 @@ def test_real_child_failure_keeps_structure_without_response_text(failure: str, 
     from praxis.process import CommandFailed
     from praxis.run import CommandAdapters
 
-    child = [sys.executable, "-c", "import sys; sys.stderr.buffer.write(b'x' * 100000 + b'\\xff\\n'); "
-             "print('opaque-private-prompt', file=sys.stderr); " + failure]
+    noise = "import sys; sys.stderr.buffer.write(b'x' * 100000 + b'\\xff\\n'); "
+    noise += "print('opaque-private-prompt', file=sys.stderr); "
+    child = [sys.executable, "-c", stepped(noise + failure)]
     adapter = CommandAdapters({s: child for s in ("budget", "draft", "review", "check", "land")}, 5)
     with pytest.raises(CommandFailed) as failed:
         adapter.invoke("review", {})
     assert failed.value.returncode != 0
     assert failed.value.detail == expected
     assert "private" not in str(failed.value)
+
+
+def test_the_adapter_command_reports_its_failure_as_a_typed_record(tmp_path: Path) -> None:
+    """`python -m praxis.adapters` fails through its step boundary: its whole stdout is one
+    `StepFailure` the runner reads (`CommandAdapters`), with the summary taken from the exception
+    object; its stderr is never read."""
+    import sys
+
+    from praxis.process import CommandFailed
+    from praxis.records import StepFailure
+    from praxis.run import CommandAdapters
+
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"native": {"timeout_seconds": 0}, "models": {},
+                                  "command_timeout_seconds": 1}))
+    child = [sys.executable, "-m", "praxis.adapters", "--config", str(config), "draft"]
+    adapter = CommandAdapters({s: child for s in ("budget", "draft", "review", "check", "land")}, 30)
+    with pytest.raises(CommandFailed) as failed:
+        adapter.invoke("draft", {})
+    assert failed.value.detail == "ValueError: no model table configured"
+    import subprocess
+    out = subprocess.run(child, input="{}", capture_output=True, text=True).stdout
+    assert StepFailure.model_validate_json(out) == StepFailure(failure=failed.value.detail)
 
 
 def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger: Ledger) -> None:
@@ -341,9 +372,9 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger: Led
 
     commands = {step: [sys.executable, "-c", "print(" + repr(json.dumps(Adapters().invoke(step, {}))) + ")"]
                 for step in ("budget", "draft", "review", "check", "land", "state")}
-    commands["review"] = [sys.executable, "-c", "import json,sys; "
-                          "print('opaque-private-prompt', file=sys.stderr); "
-                          "json.loads('private-response-content')"]
+    commands["review"] = [sys.executable, "-c", stepped("import json,sys; "
+                                                        "print('opaque-private-prompt', file=sys.stderr); "
+                                                        "json.loads('private-response-content')")]
     ledger.admit(issue())
     assert Runner(ledger, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS).once() == "needs_fix"
     row = ledger.get("example/project", 1)

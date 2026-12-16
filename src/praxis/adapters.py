@@ -29,6 +29,7 @@ from praxis.models import Meter, Transport, table
 from praxis.process import (
     GATE_NOT_STARTED,
     GATE_STARTED,
+    STDOUT_BYTES,
     CommandFailed,
     GateCouldNotRun,
     GateNotStarted,
@@ -37,6 +38,7 @@ from praxis.process import (
     failure_tail,
     locked,
     masked,
+    run_step,
 )
 from praxis.publication import decide, sent
 from praxis.records import (
@@ -55,7 +57,7 @@ from praxis.records import (
     validated,
 )
 from praxis.telemetry import Spool, receipt
-from praxis.verdict import VERDICT_TOOL, OutputForm, cli_text, envelope, review_verdict
+from praxis.verdict import VERDICT_TOOL, OutputForm, cli_rows, cli_text, envelope, review_verdict
 
 AdapterStep = Literal["budget", "draft", "review", "check", "land", "state", "probe", "release", "close",
                       "file"]
@@ -278,32 +280,23 @@ ASSERTION_LINE = re.compile(r"^E\s{2,}\S")
 TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 
-def cli_result(output: str) -> dict[str, Any]:
-    """Pure. A CLI session's own account of itself, from its final `result` row: its subtype,
-    error flag, turn count and permission denials (the denied tools' names only, never their
-    inputs, which may hold paths or file text). Empty when there is no result row."""
-    rows: list[object] = []
-    with suppress(ValueError):
-        rows = [json.loads(output)]
-    if not rows:
-        for line in reversed(output.splitlines()):
-            with suppress(ValueError):
-                rows.append(json.loads(line))
-    row: dict[str, Any] | None = None
-    for candidate in rows:
-        if _is_dict(candidate) and candidate.get("type") == "result":
-            row = candidate
-            break
+def cli_result(output: str, form: OutputForm) -> dict[str, Any]:
+    """Pure. A CLI session's own account of itself, from its `result` row (`verdict.cli_rows`): its
+    subtype, error flag, turn count and permission denials (the denied tools' names only, never
+    their inputs, which may hold paths or file text). Empty when there is no result row or the
+    output is malformed."""
+    try:
+        rows = cli_rows(output, form)
+    except ValueError:
+        return {}
+    row = next((r for r in reversed(rows) if r.type == "result"), None)
     if row is None:
         return {}
-    raw_denials = row.get("permission_denials")
-    denials = raw_denials if _is_list(raw_denials) else []
-    tools = sorted({str(d.get("tool_name")) for d in denials if _is_dict(d)
-                    and TOOL_NAME.fullmatch(str(d.get("tool_name")))})
-    subtype = str(row.get("subtype") or "unknown")
+    denials = row.permission_denials or []
+    tools = sorted({str(d.tool_name) for d in denials if TOOL_NAME.fullmatch(str(d.tool_name))})
+    subtype = row.subtype or "unknown"
     return {"subtype": subtype if TOOL_NAME.fullmatch(subtype) else "unknown",
-            "is_error": row.get("is_error") is True,
-            "num_turns": row.get("num_turns") if type(row.get("num_turns")) is int else None,
+            "is_error": row.is_error is True, "num_turns": row.num_turns,
             "permission_denials": len(denials), "denied_tools": tools[:8]}
 
 
@@ -536,13 +529,15 @@ def final_answer(output: str, form: str) -> str:
 
 
 def gate_verdict(exc: CommandFailed) -> GateVerdict | str:
-    """A red gate's verdict (`records.GateVerdict`), parsed only by `model_validate_json` from the
-    last line of its stdout (JSON Lines framing: earlier lines are the gate's own log), or why it is
-    refused. A refused verdict fails closed: the checks stay red, its refusal is recorded, and its
-    text is never read for locations."""
-    lines = exc.output.strip().splitlines()
+    """A red gate's verdict (`records.GateVerdict`): its WHOLE stdout as one document, parsed only by
+    `model_validate_json` (the gate writes everything else on stderr), or why it is refused. Stdout
+    over STDOUT_BYTES is refused by its size, never cut. A refused verdict fails closed: the checks
+    stay red, its refusal is recorded, and its text is never read for locations."""
+    size = len(os.fsencode(exc.output))
+    if size > STDOUT_BYTES:
+        return f"gate verdict refused: stdout over limit: {size} bytes"
     try:
-        return GateVerdict.model_validate_json(lines[-1] if lines else "")
+        return GateVerdict.model_validate_json(exc.output)
     except ValidationError as error:
         return "gate verdict refused: " + refusal(error)
 
@@ -641,11 +636,11 @@ class GitAdapters:
             output, errors = (os.fsdecode(part) if isinstance(part, bytes) else part for part in got)
             if proc.returncode:
                 failed = CommandFailed(Path(argv[0]).name, proc.returncode, failure_tail(errors))
-                # Kept for the caller only; a gate prints its verdict on stdout, not stderr.
-                failed.output = output[-65536:]
+                # Kept whole for the caller only: a gate's stdout is its verdict document.
+                failed.output = output
                 raise failed
         size = len(os.fsencode(output))
-        if size > 1024 * 1024:
+        if size > STDOUT_BYTES:
             raise ValueError(f"stdout over limit: {size} bytes")
         return output if raw else output.strip()
 
@@ -685,14 +680,12 @@ class GitAdapters:
         with receipt(emit, run_id=payload.get("run_id", payload["claim"]), source="praxis-" + name,
                      family=spec["family"], step=step, granularity="cli-session", model=None) as event:
             output = self.command(argv, tree, "" if spec["prompt"] == "arg" else prompt, timeout=timeout)
-            turns: list[dict[str, Any]] = []
-            for line in output.splitlines():
-                with suppress(ValueError):
-                    row = json.loads(line)
-                    if _is_dict(row) and row.get("type") in ("turn.completed", "result"):
-                        raw_usage = row.get("usage")
-                        turns.append(raw_usage if _is_dict(raw_usage) else {})
-            event["cli"] = cli_result(output)
+            try:
+                rows = cli_rows(output, spec["output"])
+            except ValueError:
+                rows = []  # Malformed: its usage is unknown, and its answer is refused where read.
+            turns = [row.usage or {} for row in rows if row.type in ("turn.completed", "result")]
+            event["cli"] = cli_result(output, spec["output"])
             if turns:
                 values: dict[str, list[object]] = {
                     target: [turn.get(source, turn.get(target)) for turn in turns]
@@ -960,7 +953,7 @@ class GitAdapters:
         files = payload["specification"]["files"]
         if spec["transport"] == "cli":
             output = self.send_back(name, tree, told, payload, base, files, unpushable, checks)
-            why, note = "", cli_note(cli_result(output))
+            why, note = "", cli_note(cli_result(output, spec["output"]))
             answer = final_answer(output, spec["output"])
         else:
             from praxis.credit_tools import draft
@@ -1478,11 +1471,14 @@ def main() -> int:
     parser.add_argument("step", choices=("budget", "draft", "review", "check", "land", "state", "probe",
                                          "release", "close", "file"))
     args = parser.parse_args()
-    config, data = json.loads(args.config.read_text()), json.load(sys.stdin)
-    adapters = GitAdapters({**config["native"], "models": config["models"],
-                            "step_seconds": config["command_timeout_seconds"]})
-    print(json.dumps(adapters.invoke(args.step, data)))
-    return 0
+
+    def step() -> dict[str, Any]:
+        config, data = json.loads(args.config.read_text()), json.load(sys.stdin)
+        adapters = GitAdapters({**config["native"], "models": config["models"],
+                                "step_seconds": config["command_timeout_seconds"]})
+        return adapters.invoke(args.step, data)
+
+    return run_step(step)
 
 
 if __name__ == "__main__":

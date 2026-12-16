@@ -32,18 +32,38 @@ class _Item(BaseModel):
     text: str | None = None
 
 
-class _Event(BaseModel):
-    """One line of an `events` (codex exec `--json`) stream."""
+class _Denial(BaseModel):
     model_config = _ENVELOPE
-    type: str
+    tool_name: str | None = None
+
+
+class CliRow(BaseModel):
+    """One JSON document an agent CLI writes: a whole `result` object (`--output-format json`), or
+    one line of an `events` stream (codex exec `--json`, JSON Lines). Only the fields Praxis reads
+    are declared; each is typed, so a row of the wrong shape is a ValidationError."""
+    model_config = _ENVELOPE
+    type: str = ""
     item: _Item | None = None
+    usage: dict[str, object] | None = None
+    subtype: str | None = None
+    is_error: bool | None = None
+    num_turns: int | None = None
+    result: str | None = None
+    permission_denials: list[_Denial] | None = None
 
 
-class _Result(BaseModel):
-    """A `result` (single JSON result object) CLI's output."""
-    model_config = _ENVELOPE
-    result: str
-    is_error: bool = False
+def cli_rows(output: str, form: OutputForm) -> list[CliRow]:
+    """The one reader of an agent CLI's stdout, by its declared form: `result` is one JSON document
+    (the whole output); `events` is JSON Lines, where every line is a whole document. Nothing is
+    searched for: any row that is not a document of `CliRow`'s shape makes the output malformed
+    (a ValueError)."""
+    match form:
+        case "result":
+            return [CliRow.model_validate_json(output)]
+        case "events":
+            return [CliRow.model_validate_json(line) for line in output.splitlines()]
+        case _:
+            assert_never(form)
 
 
 class _Block(BaseModel):
@@ -72,19 +92,19 @@ def review_verdict(text: str) -> ReviewVerdict:
 
 
 def cli_text(output: str, form: OutputForm) -> str:
-    """An agent command's final answer: the last agent message of a completed event stream,
-    or the `result` of a single JSON result object. Anything incomplete or malformed is a ValueError."""
+    """An agent command's final answer (`cli_rows`): the last agent message of a completed event
+    stream, or the `result` of a result object. Anything incomplete or malformed is a ValueError."""
+    rows = cli_rows(output, form)
     match form:
         case "result":
-            result = _Result.model_validate_json(output)
-            if result.is_error:
+            answer = rows[0].result
+            if rows[0].is_error or answer is None:
                 raise ValueError("incomplete agent result")
-            return result.result
+            return answer
         case "events":
-            events = [_Event.model_validate_json(line) for line in output.splitlines()]
-            messages = [e.item.text for e in events if e.type == "item.completed"
-                        and e.item is not None and e.item.type == "agent_message"]
-            if not messages or not any(e.type == "turn.completed" for e in events):
+            messages = [r.item.text for r in rows if r.type == "item.completed"
+                        and r.item is not None and r.item.type == "agent_message"]
+            if not messages or not any(r.type == "turn.completed" for r in rows):
                 raise ValueError("incomplete agent review")
             if messages[-1] is None:
                 raise ValueError("agent message without text")

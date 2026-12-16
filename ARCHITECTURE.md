@@ -8,7 +8,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 |---|---|
 | `__init__.py` | The package version |
 | `ledger.py` | The durable issue state machine: intake, withdrawal, claim (agent jobs first for agent lanes), lease, advance, requeue, the failure reason codes and their actions (`REASONS`), daily report, the per-claim spend hold, each ready item's recorded publication verdict, and the pending-merge wait settled only by GitHub's reported pull request state |
-| `run.py` | The bounded loop (claim, draft, review, checks, open the pull request, or a reviewed close or refile), model pairing and the CLI |
+| `run.py` | The bounded loop (claim, draft, review, checks, open the pull request, or a reviewed close or refile), model pairing and the CLI with its typed `--result-file` report |
 | `adapters.py` | The native step adapters: worktree, draft, review prompt, model probe, checks, pull request opening and the GitHub state read |
 | `github.py` | The GitHub REST calls: open a pull request, hand it to the repository's merge queue, and read its state; no deployment facts |
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
@@ -20,7 +20,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `chat.py` | The router-resolved chat-wire client, spoken to callers in the Messages shape |
 | `publication.py` | Which items a public-only model may read: the target repository's visibility and the publication check on the exact issue text, and the generic deployment-fact patterns |
 | `budget.py` | Usage and spend pacing from meter records |
-| `process.py` | Child environments, output masking, failure summaries, the shared-checkout lock and `Refusal` |
+| `process.py` | Child environments, output masking, the child step boundary and its typed failure summary, the shared-checkout lock and `Refusal` |
 | `telemetry.py` | Content-free call receipts: each call's receipt, the spool and its drain to Postgres (the agent heartbeat and log line are `nousergon_lib.agent_heartbeat`) |
 | `sweep_day.py` | The configured sweep calendar day |
 

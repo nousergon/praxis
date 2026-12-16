@@ -167,6 +167,10 @@ VALID: dict[str, dict[str, Any]] = {
     "review_verdict.schema.json": {
         "head": HEAD, "verdict": "findings", "reason": "r",
         "findings": [{"message": "m", "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}]},
+    "run_report.schema.json": {
+        "kind": "canary", "canary": "landed", "ok": True,
+        "probe": {"kind": "probe", "model": "m", "family": "f", "route": "resolved", "stop": "allowed",
+                  "sent": True, "ok": True}},
     "gate_verdict.schema.json": {
         "failed_step": "lint", "ok": False, "failing": ["t"], "detail": "d",
         "locations": [{"path": "src/a.py", "startLine": 1, "endLine": 1}], "properties": {"k": "v"}},
