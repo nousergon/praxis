@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal, NotRequired, TypeVar, get_args
+from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, get_args
 
 from pydantic import (
     AfterValidator,
@@ -298,39 +298,19 @@ class Location(BaseModel):
         return self
 
 
-#: The finding classes: the rules a reviewer reports a finding against, as SARIF's
-#: `tool.driver.rules`, each with the breach it names. Every finding carries one as its `ruleId`,
-#: and the ledger counts refusals per item by it (`ledger.repeated`), so a class is always this data,
-#: never read out of a finding's message. The one home of the vocabulary: the review prompt's rubric
-#: (`adapters.RUBRIC`) and the answer schema's `ruleId` description are generated from it.
-FindingRule = Literal["acceptance", "correctness", "security", "missing_tests", "weakened_guard",
-                      "whole_class", "duplicates", "leftover", "one_home", "observability", "unspecified"]
-RULES: dict[FindingRule, str] = {
-    "acceptance": "the change, claim or proposal does not meet the issue's acceptance criteria",
-    "correctness": "the code does the wrong thing",
-    "security": "a security defect",
-    "missing_tests": "a behaviour no test proves",
-    "weakened_guard": "a guard, check or limit is weakened",
-    "whole_class": "it does not fix the whole class of failure, or add the alarm that would have caught it",
-    "duplicates": "it adds what existing code, a standard or a tool already does",
-    "leftover": "it does not delete what it replaces, or leaves something unused",
-    "one_home": "it keeps a fact in more than one place",
-    "observability": ("a component it touches does not declare its metrics, logs, monitoring and alerts "
-                      "current in its registry file"),
-    "unspecified": ("a proposed issue does not state its change, its one observable result or the facts "
-                    "it reads"),
-}
-
-
 class Finding(BaseModel):
-    """One review finding, in the shape of a SARIF result: the rule it breaks (`ruleId`, one of
-    `RULES`), its message, for people, and the locations it concerns, for the next brief
-    (`adapters.locate`). Only `locations` locates; only `ruleId` classifies."""
-    model_config = CONTRACT
-    ruleId: Annotated[FindingRule, Field(description="The rule the finding breaks: " + "; ".join(
-        f"{rule}: {breach}" for rule, breach in RULES.items()))]
+    """A review finding in SARIF form, with an optional reporting identifier."""
+    ruleId: str | None = None
     message: Text
     locations: list[Location]
+
+    @staticmethod
+    def wire_fields(schema: dict[str, Any]) -> None:
+        # Strict structured outputs represent an optional value as required and nullable.
+        schema["properties"]["ruleId"].pop("default", None)
+        schema["required"].append("ruleId")
+
+    model_config: ClassVar[ConfigDict] = {**CONTRACT, "json_schema_extra": wire_fields}
 
 
 class ReviewVerdict(BaseModel):
@@ -346,10 +326,11 @@ class ReviewVerdict(BaseModel):
     findings: list[Finding]
 
     @model_validator(mode="after")
-    def _classified(self) -> ReviewVerdict:
-        # A refusal with no finding has no class to count: fail closed (`ledger.repeated`).
+    def _consistent(self) -> ReviewVerdict:
         if self.verdict == "findings" and not self.findings:
             raise ValueError("a findings verdict gives at least one finding")
+        if self.verdict == "pass" and self.findings:
+            raise ValueError("a pass verdict cannot have blocking findings")
         return self
 
 
@@ -474,27 +455,28 @@ RunReport = Annotated[ProbeReport | CanaryReport | CycleReport, Field(discrimina
 
 @with_config(CLOSED)
 class RejectedDraft(TypedDict):
-    """A pushed draft that review or checks refused, as the runner records it in that refusal's
-    history evidence: the one home of its identity, the locations its evidence gave and its review's
-    finding classes, which the next draft or agent job of the item reads back
-    (`ledger.Claim.rejected`), and the count of given locations not recorded, by reason. Never
-    parsed from reason text, which carries the reviewer's or gate's own words."""
+    """The identity and structured locations of a pushed draft that review or checks refused."""
     head: Sha
     branch: Text
     locations: list[Location]
     dropped: dict[DropReason, Annotated[int, Field(ge=1)]]
-    #: The distinct rules the review's findings broke (`Finding.ruleId`); empty for a checks
-    #: refusal. `ledger.repeated` counts an item's refusals by them.
-    rules: Annotated[list[FindingRule], UNIQUE]
+
+
+def _legacy_rejected_draft(value: object) -> object:
+    """Older history carried an aggregate reporting field."""
+    if not isinstance(value, dict):
+        return value
+    record: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
+    return {key: item for key, item in record.items() if key != "rules"}
+
+
+RejectedDraftRecord = Annotated[RejectedDraft, BeforeValidator(_legacy_rejected_draft)]
 
 
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
 DRAFTER_ANSWER: TypeAdapter[DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
-REJECTED_DRAFT: TypeAdapter[RejectedDraft] = TypeAdapter(RejectedDraft)
-REJECTED_DRAFTS: TypeAdapter[list[RejectedDraft]] = TypeAdapter(list[RejectedDraft])
-#: The rules a findings verdict's review step reports (`adapters.GitAdapters.review`): at least one.
-FINDING_RULES: TypeAdapter[list[FindingRule]] = TypeAdapter(
-    Annotated[list[FindingRule], Field(min_length=1), UNIQUE])
+REJECTED_DRAFT: TypeAdapter[RejectedDraft] = TypeAdapter(RejectedDraftRecord)
+REJECTED_DRAFTS: TypeAdapter[list[RejectedDraft]] = TypeAdapter(list[RejectedDraftRecord])
 #: A history entry's count of reviewer calls that yielded no verdict, by reason code.
 INVALID_VERDICTS: TypeAdapter[dict[VerdictRefusal, int]] = TypeAdapter(
     dict[VerdictRefusal, Annotated[int, Field(ge=1)]])
@@ -525,7 +507,7 @@ SCHEMAS: dict[str, Shipped] = {"work_policy.schema.json": Shipped(WORK_POLICY, a
 #: Codex CLI's `--output-schema` enforces; any other keyword (`default`, `not`, `oneOf`, `allOf`,
 #: `minLength`, `uniqueItems`, ...) is refused by the service.
 STRICT = frozenset({"$defs", "$ref", "title", "description", "type", "properties", "required",
-                    "additionalProperties", "items", "anyOf", "enum", "const", "pattern", "format",
+                    "additionalProperties", "items", "anyOf", "enum", "const",
                     "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
                     "minItems", "maxItems"})
 
@@ -560,6 +542,20 @@ def json_schema(shipped: Shipped) -> dict[str, Any]:
     the strict subset is refused here, so no model is handed one (a ValueError naming each place)."""
     body = shipped.adapter.json_schema()
     if shipped.answer:
+        def wire(node: dict[str, Any]) -> None:
+            node.pop("pattern", None)
+            node.pop("format", None)
+            for key in ("properties", "$defs"):
+                children: dict[str, dict[str, Any]] = node.get(key, {})
+                for child in children.values():
+                    wire(child)
+            branches: list[dict[str, Any]] = node.get("anyOf", [])
+            for branch in branches:
+                wire(branch)
+            if "items" in node:
+                wire(node["items"])
+
+        wire(body)
         if found := strict_violations(body):
             raise ValueError("answer schema outside the strict subset: " + "; ".join(found))
         return body

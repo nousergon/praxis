@@ -365,11 +365,8 @@ CLASSED: dict[str, Any] = {"ruleId": "correctness", **UNCLASSED}
     ({"verdict": "findings", "reason": "r", "findings": [{**CLASSED, "locations": [
         {"path": "a.py", "startLine": "3", "endLine": 3}]}]}, "startLine"),
     ({"verdict": "maybe", "reason": "r"}, "verdict"),
-    # A finding with no class, or one outside the vocabulary, has no class to count: refused.
-    ({"verdict": "findings", "reason": "r", "findings": [UNCLASSED]},
-     "findings[0].ruleId"),
-    ({"verdict": "findings", "reason": "r", "findings": [{**CLASSED, "ruleId": "style"}]},
-     "findings[0].ruleId"),
+    ({"head": None, "verdict": "pass", "reason": "r", "findings": [UNCLASSED]},
+     "a pass verdict cannot have blocking findings"),
     ({"head": None, "verdict": "findings", "reason": "r", "findings": []},
      "a findings verdict gives at least one finding"),
 ])
@@ -2036,8 +2033,8 @@ def test_an_older_refused_draft_that_does_not_fit_beside_newer_ones_is_named_not
     monkeypatch.setattr("praxis.adapters.REVIEW_DIFF_BYTES", len(REJECTED) + headings + size + 80)
     base = git(repo, "rev-parse", "origin/stage")
     drafts: list[RejectedDraft] = [
-        {"head": older, "branch": "praxis/older", "locations": [], "dropped": {}, "rules": []},
-        {"head": newer, "branch": "praxis/newer", "locations": [], "dropped": {}, "rules": []}]
+        {"head": older, "branch": "praxis/older", "locations": [], "dropped": {}},
+        {"head": newer, "branch": "praxis/newer", "locations": [], "dropped": {}}]
     brief = adapter.rejected_changes("claude-api", repo, base, drafts)
     first = brief.index(f"=== {newer} on praxis/newer\n")
     assert first < brief.index(f"=== {older} on praxis/older\n[omitted past the brief's size bound: "
@@ -2150,7 +2147,7 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
                                "message": "example.txt:1 holds the old value; other.txt:9 too",
                                "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1},
                                              {"path": "other.txt", "startLine": 9, "endLine": 9}]}
-    prose: dict[str, Any] = {"ruleId": "missing_tests", "message": "see example.txt:2 and example.txt",
+    prose: dict[str, Any] = {"message": "see example.txt:2 and example.txt",
                              "locations": []}
     answer = {"head": None, "verdict": "findings", "reason": "example.txt:1 is wrong",
               "findings": [located, prose]}
@@ -2168,12 +2165,17 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     assert result["locations"] == [{"path": "example.txt", "startLine": 1, "endLine": 1}]
     assert result["dropped"] == {"not_changed": 1}
     # One home: history keeps the findings' messages; their locations only in the filtered record.
-    assert result["findings"] == [located["message"], prose["message"]]
-    # Each finding's class, from its `ruleId` alone: the refused draft's record counts them.
-    assert result["rules"] == ["correctness", "missing_tests"]
+    assert result["findings"] == [{**located, "locations": []}, prose]
     body = calls[0][1]
     assert body is not None
     assert body["tools"][0]["input_schema"] == REVIEW_VERDICT_SCHEMA
+    contradictory = {**answer, "verdict": "pass"}
+    api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": contradictory}]})
+    invalid = adapter.invoke("review", p)
+    assert invalid["invalid_verdict"]["code"] == "contract_refused"
+    assert "cannot have blocking findings" in invalid["invalid_verdict"]["detail"]
+
     # An answer off the contract is no verdict: recorded with its reason, never read for meaning.
     loose = {**answer, "findings": ["example.txt:1 holds the old value"]}
     api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
@@ -2514,3 +2516,27 @@ def test_merge_unknown_when_pull_head_differs_from_expected_head(
     pull["head"] = {"sha": "a" * 40}
     assert pull_state(send, repo="example/project", number=7, expected_head="a" * 40) == (
         "merged" if merged else "open")
+
+
+def test_redesign_reuses_one_linked_tracker_issue_after_a_lost_receipt(repository: Repository) -> None:
+    adapter, _, _ = repository
+    requests: list[tuple[str, str]] = []
+    issues: list[dict[str, object]] = []
+
+    def tracker(method: str, path: str, body: dict[str, Any] | None) -> object:
+        requests.append((method, path))
+        if method == "POST":
+            assert body and "#17" in body["body"]
+            issue: dict[str, object] = {"number": 42, **body}
+            issues.append(issue)
+            return issue
+        if "?" in path:
+            return issues
+        return {"created_at": "2026-01-01T00:00:00Z"}
+
+    adapter.github = tracker
+    adapter.config["github"] = {"tracker_repo": "example/project"}
+    context = {"tracker_repo": "project", "tracker_issue": 17, "review_epoch": 0}
+    assert adapter.invoke("redesign", context) == {"issue": 42}
+    assert adapter.invoke("redesign", context) == {"issue": 42}
+    assert [path for method, path in requests if method == "POST"] == ["/repos/example/project/issues"]

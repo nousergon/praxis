@@ -22,7 +22,7 @@ from pydantic import ValidationError
 
 from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
-from praxis.github import API, http_transport, open_pull_request, pull_state
+from praxis.github import API, http_transport, open_pull_request, open_redesign_issue, pull_state
 from praxis.github import Transport as GitHubTransport
 from praxis.ledger import SHA, code
 from praxis.models import Meter, Transport, table
@@ -44,7 +44,6 @@ from praxis.publication import decide, sent
 from praxis.records import (
     DRAFTER_ANSWER,
     REJECTED_DRAFTS,
-    RULES,
     DoneClaim,
     DropReason,
     GateVerdict,
@@ -60,9 +59,9 @@ from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, OutputForm, cli_rows, cli_text, envelope, review_verdict
 
 AdapterStep = Literal["budget", "draft", "review", "check", "land", "state", "probe", "release", "close",
-                      "file"]
+                      "file", "redesign"]
 ADAPTER_STEPS: tuple[AdapterStep, ...] = (
-    "budget", "draft", "review", "check", "land", "state", "probe", "release", "close", "file",
+    "budget", "draft", "review", "check", "land", "state", "probe", "release", "close", "file", "redesign",
 )
 #: The item mark whose pull request is never handed to auto-merge: a person merges it.
 RED_LINE_MARK = "red_line"
@@ -428,11 +427,9 @@ FOUND_DONE_REVIEW = ("A drafter claims this issue needs no change: the base alre
                      "meets every acceptance criterion; anything unmet or unverifiable is a finding. ")
 
 
-#: Every reviewer gives each finding its class, so the ledger counts refusals by it (`ledger.repeated`).
-RULE_ID = "Give each finding the ruleId of the rule it breaks. "
-#: The diff review's rubric: each finding class (`records.RULES`), the one home of the vocabulary.
-RUBRIC = ("Report a finding for each rule the diff breaks, as its ruleId: "
-          + "; ".join(f"{rule}: {breach}" for rule, breach in RULES.items()) + ". ")
+RUBRIC = ("Check whether the change fixes the whole failure class with a regression check, reuses "
+          "existing standards and code, removes replaced or unused code, and keeps each fact in one home. "
+          "Report every failure that blocks acceptance. ")
 
 
 def no_change_line(answer: str) -> tuple[str, str]:
@@ -726,16 +723,21 @@ class GitAdapters:
         visibility, why = decide(specification, self.config)
         return sent(prompt, self.config) if visibility == "public" else why
 
-    def earlier(self, name: str, failures: object) -> str:
+    def earlier(self, name: str, failures: object, reviews: object = None) -> str:
         """The next drafter's brief on each earlier counted failure (EARLIER): `failed <code>:
         <evidence>`. A public-only model gets the evidence only when it passes the publication
         check, else the codes alone, so a private fact never turns an item away from a public lane."""
-        reasons = [str(f) for f in failures if f] if _is_list(failures) else []
-        note = bullets(EARLIER, [f"failed {code(r)}: {r[:FAILURE_CHARS]}" for r in reasons])
+        reasons = [(code(str(f)), str(f)) for f in failures if f] if _is_list(failures) else []
+        if _is_list(reviews):
+            for review in reviews:
+                if _is_dict(review):
+                    reasons.append(("review_findings" if review.get("verdict") == "findings"
+                                    else "review_unavailable", json.dumps(review)))
+        note = bullets(EARLIER, [f"failed {reason}: {detail[:FAILURE_CHARS]}" for reason, detail in reasons])
         if not note or "private" in self.models[name]["visibility"] or not (why := sent(note, self.config)):
             return note
-        return bullets(EARLIER, [f"failed {code(r)} (evidence withheld from a public-only model: {why})"
-                                 for r in reasons])
+        return bullets(EARLIER, [f"failed {reason} (evidence withheld from a public-only model: {why})"
+                                 for reason, _ in reasons])
 
     def rejected_changes(self, name: str, repo: Path, base: str, recorded: object) -> str:
         """Deterministic. The brief on each refused pushed draft in the item's history (REJECTED):
@@ -946,7 +948,8 @@ class GitAdapters:
                       + bullets(UNPUSHABLE, list(unpushable))
                       + bullets(GATE, [gate_line(route["check"], base)])
                       + NO_CHANGE
-                      + self.earlier(name, failures) + drafts) + json.dumps(payload["specification"])
+                      + self.earlier(name, failures, payload.get("review_failures")) + drafts)
+            prompt += json.dumps(payload["specification"])
             told = prompt + CLI_GATE if spec["transport"] == "cli" and not job else prompt
             if why := self.unreadable(name, payload["specification"], told):
                 return {"drafted": False, "pushed": False, "family": spec["family"],
@@ -1170,7 +1173,7 @@ class GitAdapters:
                   "Your whole answer is one JSON object, nothing before or after it, matching this JSON "
                   "Schema, naming the exact head; give each finding the changed lines it concerns as "
                   "locations: "
-                  + json.dumps(VERDICT_TOOL["input_schema"], separators=(",", ":")) + " ") + RULE_ID
+                  + json.dumps(VERDICT_TOOL["input_schema"], separators=(",", ":")) + " ")
         prompt = (FOUND_DONE_REVIEW + answer + f"\nHead: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
                   f"Claim: {json.dumps(found)}\n" if found else
@@ -1194,9 +1197,9 @@ class GitAdapters:
         self.pinned(payload)
         # History keeps the findings' messages for display; their locations live only in the
         # refused draft's record, filtered once (`located`, then `run.refused_draft`).
-        result = {**called, "verdict": answer.verdict, "reason": answer.reason,
-                  "findings": [finding.message for finding in answer.findings],
-                  "rules": sorted({finding.ruleId for finding in answer.findings})}
+        result = {**called, "verdict": answer.verdict, "reviewer_reason": answer.reason,
+                  "findings": [finding.model_copy(update={"locations": []}).model_dump(
+                      mode="json", exclude_none=True) for finding in answer.findings]}
         if found or offer or answer.verdict == "pass":
             return result
         return {**result, **self.located(tree, base, payload["head"],
@@ -1287,7 +1290,8 @@ class GitAdapters:
         try:
             red = self.gate(self.route(payload)[0], payload["base"], payload["head"], tree)
         except GateNotStarted as exc:
-            return {"head": payload["head"], "passed": False, "detail": str(exc), "measures": measures}
+            return {"head": payload["head"], "passed": False, "reason_code": "gate_could_not_run",
+                    "detail": str(exc), "measures": measures}
         self.pinned(payload)
         if why := self.done_base_moved(payload, repo):
             return {"head": payload["head"], "passed": False, "detail": why, "measures": measures}
@@ -1349,6 +1353,16 @@ class GitAdapters:
         return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],
                 "url": opened["url"], "auto_merge": opened["auto_merge"], "repo": payload["repo"],
                 "target": target}
+
+    def redesign(self, payload: dict[str, Any]) -> dict[str, int]:
+        """Open a redesign in the original tracker, which intake may address by its short key."""
+        repo = payload["tracker_repo"]
+        github = self.config.get("github")
+        tracker = github.get("tracker_repo") if _is_dict(github) else None
+        if isinstance(tracker, str) and tracker.rpartition("/")[2] == repo:
+            repo = tracker
+        return open_redesign_issue(self.github_transport(), repo=repo,
+                                   original=payload["tracker_issue"], epoch=payload["review_epoch"])
 
     def state(self, payload: dict[str, Any]) -> dict[str, Any]:
         """GitHub's own state for one pending pull request: merged, closed, ejected, open or unknown."""
@@ -1469,6 +1483,8 @@ class GitAdapters:
                 return self.close(payload)
             case "file":
                 return self.file(payload)
+            case "redesign":
+                return self.redesign(payload)
             case _:
                 assert_never(step)
 
@@ -1476,8 +1492,7 @@ class GitAdapters:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("step", choices=("budget", "draft", "review", "check", "land", "state", "probe",
-                                         "release", "close", "file"))
+    parser.add_argument("step", choices=ADAPTER_STEPS)
     args = parser.parse_args()
 
     def step() -> dict[str, Any]:

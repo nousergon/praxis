@@ -86,13 +86,21 @@ item's specification or the operator's configuration:
   the specification before the refile path.
 - `out_of_scope_files`: the draft changed files outside the issue's Files. The reason lists them, and
   the item stops for an agent rewrite so the rewritten specification declares the real edit surface.
-- `review_class_repeated`: review refused the item for one finding class twice. Every finding a
-  reviewer gives carries its class as `ruleId`, one of `records.RULES` (SARIF's rule id; a findings
-  verdict without one is no verdict, counted `contract_refused`), and each refused draft's record
-  keeps its review's classes. The second refusal of a class stops the item for an agent rewrite, a
-  redesign, instead of a further fix round; an adopted pull request parks for a person. A claim of
-  an item that already holds two refusals of one class (an adopted head pushed again) is refused
-  before any model call with the same code. The day's report counts them (`review_class_repeated`).
+- `review_rounds_exhausted` stops the original item once its failed review rounds reach the
+  configured `review_round_limit` (default 2). Checks have their own routing and use none of this budget.
+  The ledger records the stop before the tracker adapter opens a linked redesign issue and keeps
+  the request pending if delivery fails. The daily report counts the structured stop code.
+  Native delivery uses the token named by `native.github.token_env` with Issues write access.
+  Set `native.github.tracker_repo` to `owner/repo` when intake uses a short tracker key.
+  A command adapter can provide `commands.redesign`, which receives `tracker_repo`,
+  `tracker_issue` and `review_epoch` and returns the linked `issue` number. It must reuse the
+  same issue for reruns with the same original and epoch.
+  The replacement issue begins with a fresh budget. An adopted PR can resume at a new exact head
+  through `refresh_adopted(..., redesign_issue=...)` using the recorded replacement issue number.
+- `review_unavailable` records a review step that could not produce a verdict. Transport and
+  contract refusals for individual reviewer calls are counted separately under `invalid_verdicts`.
+  Reviewer explanations and findings are stored in history evidence.
+
 - `no_cross_family_reviewer`: no reviewer of another family was configured for the item. The
   runner no longer records it (such an agent job is never claimed); rows that carry it still wait
   for a person.

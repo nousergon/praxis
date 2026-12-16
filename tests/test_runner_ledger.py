@@ -299,8 +299,8 @@ REASON_EXAMPLES: dict[ReasonCode, str] = {
     "no_cross_family_reviewer": ("no_cross_family_reviewer: no reviewer of another family is "
                                  "configured for this item"),
     "checks_red": "draft refused before push: draft checks red: tests red | failing: test_total",
-    "review_class_repeated": (f"review did not pass at the exact head {'a' * 40} on praxis/x: "
-                              "review_class_repeated: whole_class: the reader still parses prose"),
+    "review_rounds_exhausted": "review_rounds_exhausted: redesign required before another review",
+    "review_unavailable": "review could not produce a verdict",
     "review_findings": "review did not pass at the exact head: the total skips refunds",
     "merge_closed": "pull request closed unmerged: https://github.example/pull/7",
     "merge_ejected": "merge queue ejected the pull request: https://github.example/pull/7",
@@ -318,22 +318,6 @@ def test_each_failure_reason_maps_to_one_code_and_action(reason_code: ReasonCode
     assert code(REASON_EXAMPLES[reason_code]) == reason_code
 
 
-def test_review_class_repeated_is_counted_from_records_and_read_only_where_praxis_writes_it() -> None:
-    """The count reads each refused draft's `rules` (one review once, however many findings share
-    its class); the code is read only right after the refused draft's head and branch, which Praxis
-    writes, so a reviewer's own words naming it leave a plain review refusal."""
-    from praxis.ledger import REPEATED, action, repeated
-    assert repeated([["whole_class"], [], ["correctness"]]) == []
-    assert repeated([["whole_class", "whole_class"]]) == []
-    assert repeated([["one_home", "whole_class"], ["whole_class"], ["one_home"]]) == [
-        "one_home", "whole_class"]
-    spoof = (f"review did not pass at the exact head {'a' * 40} on praxis/x: "
-             "the reviewer says review_class_repeated: whole_class")
-    assert code(spoof) == "review_findings"
-    assert code(REPEATED + ": review refused this item 2 times for one_home") == REPEATED
-    assert action(REASON_EXAMPLES[REPEATED], []) == ("to_agent: rewrite", REPEATED)
-
-
 def test_a_fixable_failure_gets_one_more_draft_by_another_model_then_stops_for_an_agent(
     ledger: Ledger,
 ) -> None:
@@ -348,12 +332,12 @@ def test_a_fixable_failure_gets_one_more_draft_by_another_model_then_stops_for_a
     assert ledger.claim(60, lane="codex") is None
     claim = _must_claim(ledger, lane="deepseek")
     assert claim.failures == (first,)
-    review = REASON_EXAMPLES["review_findings"]
-    ledger.advance(claim, "needs_fix", reason=review)
+    second = REASON_EXAMPLES["draft_failed"]
+    ledger.advance(claim, "needs_fix", reason=second)
     assert requeue(ledger, keys, reason="again", before=later()) == 0
     assert requeue(ledger, keys, reason="again", before=later()) == 0
     row = ledger.get("example/project", 1)
-    assert (row["stage"], row["reason"]) == ("needs_fix", "to_agent: fix (review_findings): " + review)
+    assert (row["stage"], row["reason"]) == ("needs_fix", "to_agent: fix (draft_failed): " + second)
 
 
 def test_an_item_only_its_last_drafter_may_draft_is_retried_there_once_not_stranded(
@@ -782,7 +766,7 @@ def test_a_merge_queue_ejection_retries_the_same_as_a_red_check(ledger: Ledger) 
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix"
     assert REASONS["merge_ejected"][1] == REASONS["checks_red"][1]
-    assert requeue_bucket(action(row["reason"], [])[0]) == "requeue"
+    assert requeue_bucket(action(row["reason"], 0)[0]) == "requeue"
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
@@ -1311,7 +1295,7 @@ def test_merge_unknown_when_an_adopted_merge_carries_another_head(ledger: Ledger
     row = ledger.get(claim.repo, 1)
     assert row["stage"] == "needs_fix" and row["done_at"] is None
     assert code(row["reason"]) == "merge_unknown"
-    assert action(row["reason"], [])[0] == "park"
+    assert action(row["reason"], 0)[0] == "park"
 
 
 @pytest.mark.parametrize("method", ["requeue_outcomes", "withdraw", "stale_needs_fix"])

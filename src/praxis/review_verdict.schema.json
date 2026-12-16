@@ -2,7 +2,7 @@
   "$defs": {
     "Finding": {
       "additionalProperties": false,
-      "description": "One review finding, in the shape of a SARIF result: the rule it breaks (`ruleId`, one of\n`RULES`), its message, for people, and the locations it concerns, for the next brief\n(`adapters.locate`). Only `locations` locates; only `ruleId` classifies.",
+      "description": "A review finding in SARIF form, with an optional reporting identifier.",
       "properties": {
         "locations": {
           "items": {
@@ -12,33 +12,25 @@
           "type": "array"
         },
         "message": {
-          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
           "title": "Message",
           "type": "string"
         },
         "ruleId": {
-          "description": "The rule the finding breaks: acceptance: the change, claim or proposal does not meet the issue's acceptance criteria; correctness: the code does the wrong thing; security: a security defect; missing_tests: a behaviour no test proves; weakened_guard: a guard, check or limit is weakened; whole_class: it does not fix the whole class of failure, or add the alarm that would have caught it; duplicates: it adds what existing code, a standard or a tool already does; leftover: it does not delete what it replaces, or leaves something unused; one_home: it keeps a fact in more than one place; observability: a component it touches does not declare its metrics, logs, monitoring and alerts current in its registry file; unspecified: a proposed issue does not state its change, its one observable result or the facts it reads",
-          "enum": [
-            "acceptance",
-            "correctness",
-            "security",
-            "missing_tests",
-            "weakened_guard",
-            "whole_class",
-            "duplicates",
-            "leftover",
-            "one_home",
-            "observability",
-            "unspecified"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
           ],
-          "title": "Ruleid",
-          "type": "string"
+          "title": "Ruleid"
         }
       },
       "required": [
-        "ruleId",
         "message",
-        "locations"
+        "locations",
+        "ruleId"
       ],
       "title": "Finding",
       "type": "object"
@@ -54,7 +46,6 @@
           "type": "integer"
         },
         "path": {
-          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
           "title": "Path",
           "type": "string"
         },
@@ -87,7 +78,6 @@
     "head": {
       "anyOf": [
         {
-          "pattern": "^(?:[0-9a-f]{40})(?![\\s\\S])",
           "type": "string"
         },
         {
@@ -97,7 +87,6 @@
       "title": "Head"
     },
     "reason": {
-      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
       "title": "Reason",
       "type": "string"
     },

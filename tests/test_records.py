@@ -252,7 +252,14 @@ def _disagreements(name: str) -> list[str]:
     for path, value in _mutations(VALID[name]):
         record = _set(VALID[name], path, value)
         runtime, refused = _runtime_errors(name, record), _schema_refuses(name, record)
-        if (refused and not runtime) or (runtime - {"value_error"} and not refused):
+        if SCHEMAS[name].answer:
+            # The wire uses nullable required fields. Runtime also accepts omitted ruleId and
+            # enforces the portable schema's omitted regex constraints.
+            if path == ("findings", 0, "ruleId") and value is _DELETE:
+                assert refused and not runtime
+                continue
+            runtime -= {"string_pattern_mismatch", "pattern_refused"}
+        if (refused and not _runtime_errors(name, record)) or (runtime - {"value_error"} and not refused):
             found.append(f"{path}={value!r}: runtime {sorted(runtime) or 'accepts'}, "
                          f"schema {'refuses' if refused else 'accepts'}")
     return found
