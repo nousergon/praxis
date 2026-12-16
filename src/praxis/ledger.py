@@ -244,13 +244,19 @@ def previous_stages(stage: AdvanceStage) -> list[ActiveStage]:
 #: The resting stage of an item intake no longer admits (`Ledger.withdraw`): never claimed, never a
 #: failure, and returned to ready by `admit` when intake admits the issue again.
 WITHDRAWN = "withdrawn"
-#: An item's visibility as a lane claims it: the publication verdict while it is the verdict on the
-#: row's current specification (its digest still matches), else the specification's own. A
-#: specification refreshed after its verdict falls back to intake's reading until it is decided again.
-VISIBILITY = ("(CASE WHEN publication->>'digest'=md5(specification::text) THEN publication->>'visibility' "
+#: A publication verdict applies to one exact specification. A stale verdict requires a fresh
+#: check before a public lane can use text that the old verdict never considered.
+_PUBLICATION_DIGEST = "publication->>'digest'"
+_PUBLICATION_CURRENT = _PUBLICATION_DIGEST + "=md5(specification::text)"
+VISIBILITY = ("(CASE WHEN " + _PUBLICATION_CURRENT + " THEN publication->>'visibility' "
+              "WHEN " + _PUBLICATION_DIGEST + " IS NOT NULL THEN 'private' "
               "ELSE specification->>'visibility' END)")
-VISIBILITY_REASON = ("(CASE WHEN publication->>'digest'=md5(specification::text) THEN publication->>'reason' "
+VISIBILITY_REASON = ("(CASE WHEN " + _PUBLICATION_CURRENT + " THEN publication->>'reason' "
+                     "WHEN " + _PUBLICATION_DIGEST + " IS NOT NULL "
+                     "THEN 'private: publication verdict is stale' "
                      "ELSE 'intake: the specification visibility' END)")
+_AGENT_JOB = ("stage='needs_fix' AND starts_with(reason,'" + TO_AGENT + "') AND NOT specification ? 'adopt'")
+_PUBLICATION_CANDIDATE = "(stage='ready' OR (" + _AGENT_JOB + "))"
 def agent_job(complexities: str, visibilities: str, declined: str) -> str:
     """SQL: this row is an agent job a lane whose job filters are the text[] expressions
     `complexities`, `visibilities` and `declined` may claim: a needs_fix stopped `TO_AGENT`, not an
@@ -258,8 +264,7 @@ def agent_job(complexities: str, visibilities: str, declined: str) -> str:
     that `lane_takes` admits. The one claimability predicate: `claim` takes agent jobs by it and
     `unclaimable_agent_jobs` counts the rows it admits under no lane, so a row claim can never take
     is always counted."""
-    return ("(stage='needs_fix' AND starts_with(reason,'" + TO_AGENT + "') AND NOT specification ? 'adopt'"
-            " AND " + lane_takes(complexities, visibilities, declined) + ")")
+    return "(" + _AGENT_JOB + " AND " + lane_takes(complexities, visibilities, declined) + ")"
 
 
 def lane_takes(complexities: str, visibilities: str, declined: str) -> str:
@@ -529,16 +534,16 @@ class Ledger:
             ORDER BY priority,since,repo,issue LIMIT %s""", (ENGINE, limit))
 
     def publish(self, decide: Callable[[dict[str, Any]], tuple[str, str]], limit: int = 500) -> int:
-        """Decide the visibility of each unleased ready row whose current specification has no
-        verdict yet, and record it with its reason and the digest of the exact specification decided.
+        """Decide visibility for unleased ready items and agent jobs whose current specification
+        has no verdict, recording it with its reason and the digest of the exact specification decided.
         A verdict is written only while the row still holds that specification, so a text changed
         after the decision never carries it (fail closed). Returns rows decided."""
         if not 1 <= limit <= 10000:
             raise ValueError("limit must be between 1 and 10000")
         rows = self._execute("""
             SELECT repo,issue,specification,md5(specification::text) AS digest FROM praxis.issue_ledger
-            WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
-              AND publication->>'digest' IS DISTINCT FROM md5(specification::text)
+            WHERE engine=%s AND """ + _PUBLICATION_CANDIDATE + """ AND holder='' AND lease_until IS NULL
+              AND """ + _PUBLICATION_DIGEST + """ IS DISTINCT FROM md5(specification::text)
             ORDER BY priority,since,repo,issue LIMIT %s""", (ENGINE, limit))
         written = 0
         for row in rows:
@@ -551,7 +556,7 @@ class Ledger:
             written += len(self._execute("""
                 UPDATE praxis.issue_ledger SET publication=jsonb_build_object(
                   'visibility',%s,'reason',%s,'digest',%s,'at',now())
-                WHERE repo=%s AND issue=%s AND engine=%s AND stage='ready' AND holder=''
+                WHERE repo=%s AND issue=%s AND engine=%s AND """ + _PUBLICATION_CANDIDATE + """ AND holder=''
                   AND lease_until IS NULL AND md5(specification::text)=%s RETURNING issue""",
                 (visibility, why, row["digest"], row["repo"], row["issue"], ENGINE, row["digest"])))
         return written

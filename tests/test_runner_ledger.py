@@ -565,6 +565,27 @@ def test_an_agent_lane_takes_an_item_stopped_for_an_agent_before_any_ready_item(
     assert (ready.issue, ready.job) == (2, "")
 
 
+def test_a_refreshed_agent_job_needs_a_new_verdict_before_a_public_lane_can_claim_it(ledger: Ledger) -> None:
+    current = issue()
+    ledger.admit(current)
+    assert ledger.publish(lambda _: ("private", "private: initial verdict")) == 1
+    stopped(ledger)
+    key = (current.repo, current.issue)
+    fresh = current.specification() | {"visibility": "public", "acceptance": ["Context: check a small input"]}
+
+    assert ledger.refresh_specifications({key: fresh}, retry_reasons=("spec_blocked",),
+                                         context_prefix="Context: ") == (1, 0)
+    assert ledger.claim(60, lane="public-lane", jobs=COMPLEXITIES, visibilities=("public",)) is None
+
+    def recheck(specification: dict[str, Any]) -> tuple[str, str]:
+        assert specification == fresh
+        return "public", "public: refreshed text checked"
+
+    assert ledger.publish(recheck) == 1
+    claim = _must_claim(ledger, lane="public-lane", jobs=COMPLEXITIES, visibilities=("public",))
+    assert claim.job.startswith("to_agent: split") and claim.visibility == "public"
+
+
 def test_agent_jobs_no_configured_agent_lane_may_claim_are_counted_in_the_run_metrics(
     ledger: Ledger,
 ) -> None:
