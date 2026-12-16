@@ -40,8 +40,6 @@
       "description": "One structured location in a refused draft, in the shape of a SARIF 2.1.0 physical location\nflattened to its file and region (`artifactLocation.uri`, `region.startLine`, `region.endLine`):\na repository-relative path, exactly as Git names it, and its first and last line; lines 0-0\nstand for the whole file. A gate or reviewer gives it as data, read from its tools' own JSON\n(ruff `--output-format json`, basedpyright `--outputjson`, pytest junit); it is never read out\nof prose.",
       "properties": {
         "endLine": {
-          "maximum": 2147483647,
-          "minimum": 0,
           "title": "Endline",
           "type": "integer"
         },
@@ -50,8 +48,6 @@
           "type": "string"
         },
         "startLine": {
-          "maximum": 2147483647,
-          "minimum": 0,
           "title": "Startline",
           "type": "integer"
         }

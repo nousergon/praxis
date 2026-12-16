@@ -28,7 +28,7 @@ from pydantic import (
     model_validator,
     with_config,
 )
-from pydantic.json_schema import JsonSchemaValue
+from pydantic.json_schema import GenerateJsonSchema, JsonSchemaMode, JsonSchemaValue
 from pydantic_core import CoreSchema, PydanticCustomError, core_schema
 from typing_extensions import TypedDict
 
@@ -503,13 +503,42 @@ SCHEMAS: dict[str, Shipped] = {"work_policy.schema.json": Shipped(WORK_POLICY, a
                                "review_verdict.schema.json": Shipped(REVIEW_VERDICT, answer=True),
                                "gate_verdict.schema.json": Shipped(TypeAdapter(GateVerdict), answer=False),
                                "run_report.schema.json": Shipped(RUN_REPORT, answer=False)}
-#: The keywords the OpenAI Structured Outputs strict subset reads (its "Supported schemas"), which
-#: Codex CLI's `--output-schema` enforces; any other keyword (`default`, `not`, `oneOf`, `allOf`,
-#: `minLength`, `uniqueItems`, ...) is refused by the service.
+#: The keywords an answer schema may carry: its shape only (types, required keys, enums, closed
+#: objects, nullable unions), the part every strict structured-output facility reads alike. Codex
+#: CLI's `--output-schema` refused keywords outside a documented list (`default`, `not`) and then
+#: `pattern` regexes its engine does not read (lookaround), so a value constraint is never put on
+#: the wire: the record enforces it on parse (`model_validate_json`), where a failure is a recorded
+#: contract refusal. Any keyword outside this list fails `tests/test_records.py`.
 STRICT = frozenset({"$defs", "$ref", "title", "description", "type", "properties", "required",
-                    "additionalProperties", "items", "anyOf", "enum", "const",
-                    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
-                    "minItems", "maxItems"})
+                    "additionalProperties", "items", "anyOf", "enum", "const"})
+#: The value constraints the wire schema drops (`WireSchema`): each is enforced by the record itself.
+VALUE_KEYWORDS = frozenset({"pattern", "format", "minLength", "maxLength", "minimum", "maximum",
+                            "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minItems",
+                            "maxItems", "uniqueItems"})
+
+
+def _shape(node: object) -> object:
+    """`node` without its value constraints (`VALUE_KEYWORDS`), at every depth of its structure."""
+    if not isinstance(node, dict):
+        return node
+    schema: dict[str, Any] = {k: v for k, v in node.items() if k not in VALUE_KEYWORDS}  # pyright: ignore[reportUnknownVariableType]
+    for section in ("properties", "$defs"):
+        if section in schema:
+            schema[section] = {name: _shape(child) for name, child in schema[section].items()}
+    if "anyOf" in schema:
+        schema["anyOf"] = [_shape(child) for child in schema["anyOf"]]
+    if "items" in schema:
+        schema["items"] = _shape(schema["items"])
+    return schema
+
+
+class WireSchema(GenerateJsonSchema):
+    """The one generator of an answer schema: the record's JSON Schema with its value constraints
+    dropped, so the model is handed only the shape and the record refuses a bad value on parse."""
+
+    def generate(self, schema: CoreSchema, mode: JsonSchemaMode = "validation") -> JsonSchemaValue:
+        shape: JsonSchemaValue = _shape(super().generate(schema, mode))  # pyright: ignore[reportAssignmentType]
+        return shape
 
 
 def strict_violations(node: object, at: str = "#") -> list[str]:
@@ -539,26 +568,14 @@ def strict_violations(node: object, at: str = "#") -> list[str]:
 
 def json_schema(shipped: Shipped) -> dict[str, Any]:
     """The one generator of a published schema: its record's JSON Schema. An answer schema outside
-    the strict subset is refused here, so no model is handed one (a ValueError naming each place)."""
-    body = shipped.adapter.json_schema()
+    the strict subset is refused here, so no model is handed one (a ValueError naming each place).
+    An answer schema is the shape alone (`WireSchema`); a record schema keeps its value constraints."""
     if shipped.answer:
-        def wire(node: dict[str, Any]) -> None:
-            node.pop("pattern", None)
-            node.pop("format", None)
-            for key in ("properties", "$defs"):
-                children: dict[str, dict[str, Any]] = node.get(key, {})
-                for child in children.values():
-                    wire(child)
-            branches: list[dict[str, Any]] = node.get("anyOf", [])
-            for branch in branches:
-                wire(branch)
-            if "items" in node:
-                wire(node["items"])
-
-        wire(body)
+        body = shipped.adapter.json_schema(schema_generator=WireSchema)
         if found := strict_violations(body):
             raise ValueError("answer schema outside the strict subset: " + "; ".join(found))
         return body
+    body = shipped.adapter.json_schema()
     return {"$schema": "https://json-schema.org/draft/2020-12/schema", **body}
 
 
