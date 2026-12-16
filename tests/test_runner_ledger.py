@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import psycopg2
 import psycopg2.extras
@@ -275,9 +275,12 @@ def test_spec_blocked_and_issue_unclear_with_restored_context_return_to_ready(le
     context = "Issue context: "
     restored = ["Returns the expected result", context + "A minimal input reproduces the failure"]
     scenarios: tuple[tuple[str, dict[str, Any], dict[str, Any], bool, bool], ...] = (
-        ("to_agent: rewrite (spec_blocked): missing context", {}, {}, True, True),
+        ("to_agent: fix (spec_blocked): missing context", {}, {}, True, True),
         ("the drafter says unclear", {}, {}, True, True),
         ("to_agent: fix (draft_failed): the drafter says unclear", {}, {}, True, False),
+        ("draft: ValueError", {}, {}, True, False),
+        ("spec_blocked: missing context", {}, {"acceptance": ["An updated criterion"]}, True, False),
+        ("spec_blocked: missing context", {}, {"holder": "worker"}, False, False),
         ("spec_blocked: missing context", {"acceptance": [context + "Prior evidence"]}, {}, True, False),
         ("spec_blocked: missing context", {},
          {"lease_until": datetime.now(UTC) + timedelta(hours=1)}, False, False),
@@ -292,22 +295,31 @@ def test_spec_blocked_and_issue_unclear_with_restored_context_return_to_ready(le
         ledger.admit(current)
         ledger.execute("""
             UPDATE praxis.issue_ledger SET stage=%s,reason=%s,specification=%s,engine=%s,lease_until=%s,
-              claim_token='previous',chain_error=true,hold='{"old":true}'::jsonb,done_at=now(),
+              holder=%s,claim_token='previous',chain_error=true,hold='{"old":true}'::jsonb,done_at=now(),
               history=jsonb_build_array(jsonb_build_object('stage','needs_fix','at',now(),'reason',%s::text))
             WHERE repo=%s AND issue=%s""",
             (fields.get("stage", "needs_fix"), reason,
              psycopg2.extras.Json(current.specification() | previous),
-             fields.get("engine", ENGINE), fields.get("lease_until"), reason, repo, number))
-        fresh[repo, number] = current.specification() | {"acceptance": restored}
+             fields.get("engine", ENGINE), fields.get("lease_until"), fields.get("holder", ""),
+             reason, repo, number))
+        fresh[repo, number] = current.specification() | {"acceptance": fields.get("acceptance", restored)}
 
-    assert ledger.refresh_specifications(fresh, retry_reasons=("spec_blocked", "issue_unclear"),
-                                         context_prefix=context) == (4, 2)
-    assert ledger.refresh_specifications(fresh, retry_reasons=("spec_blocked", "issue_unclear"),
-                                         context_prefix=context) == (0, 0)
+    with pytest.raises(ValueError, match="unknown specification refresh reasons"):
+        ledger.refresh_specifications(
+            fresh, retry_reasons=(cast(ReasonCode, "unknown"),), context_prefix=context)
+
+    def refresh() -> tuple[int, int]:
+        return ledger.refresh_specifications(fresh, retry_reasons=("spec_blocked", "issue_unclear"),
+                                             context_prefix=context)
+
+    with ThreadPoolExecutor(2) as workers:
+        attempts = [workers.submit(refresh) for _ in range(2)]
+        assert sorted(attempt.result() for attempt in attempts) == [(0, 0), (6, 2)]
+    assert refresh() == (0, 0)
 
     for number, (reason, _, fields, refreshed, released) in enumerate(scenarios, 1):
         row = ledger.get(repo, number)
-        assert (row["specification"]["acceptance"] == restored) == refreshed
+        assert (row["specification"] == fresh[repo, number]) == refreshed
         assert row["history"][0]["reason"] == reason
         if released:
             assert (row["stage"], row["reason"], row["claim_token"], row["hold"], row["chain_error"],

@@ -141,7 +141,10 @@ LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT e.h->>
 
 
 def code(reason: str) -> ReasonCode:
-    """Pure. A needs_fix reason's code: the first `REASONS` row it matches, else `OTHER`."""
+    """Read the recorded code of an agent stop, or classify a raw failure through `REASONS`."""
+    if reason.startswith(TO_AGENT + ": "):
+        recorded, separator, _ = reason.partition(" (")[2].partition("): ")
+        return recorded if separator and recorded in REASONS else OTHER
     for reason_code, (pattern, _) in REASONS.items():
         if re.search(pattern, reason):
             return reason_code
@@ -1057,15 +1060,18 @@ class Ledger:
         """Refresh unleased needs_fix issue specifications and return (refreshed, released).
 
         The caller provides its context marker in the acceptance list and the failure codes
-        eligible for retry when that context first appears. A held row for an adopted pull
-        request belongs to its adoption path. The updated spec and requeue commit together.
+        eligible for immediate retry when that context first appears. Adopted pull requests
+        belong to the adoption path. Spec-only updates preserve the recorded failure age and
+        history. When a row is requeued, both changes commit together.
         """
-        if not context_prefix:
+        if not context_prefix.strip():
             raise ValueError("specification refresh requires a context prefix")
+        if unknown := set(retry_reasons) - {*REASONS, OTHER}:
+            raise ValueError("unknown specification refresh reasons: " + ", ".join(sorted(unknown)))
+        if any("adopt" in spec for spec in fresh.values()):
+            raise ValueError("specification refresh cannot adopt a pull request")
         if not fresh:
             return 0, 0
-        stopped_prefixes = tuple(stopped(REASONS[reason][1], reason, "") for reason in retry_reasons
-                                 if reason in REASONS)
 
         def has_context(specification: dict[str, Any]) -> bool:
             acceptance: object = specification.get("acceptance")
@@ -1091,13 +1097,8 @@ class Ledger:
                 ([repo for repo, _ in keys], [issue for _, issue in keys],
                  [Json(fresh[key]) for key in keys], ENGINE))
             rows = [dict(row) for row in cur.fetchall()]
-            eligible: list[dict[str, Any]] = []
-            for row in rows:
-                reason: str = row["reason"]
-                matched = (reason.startswith(stopped_prefixes) if reason.startswith(TO_AGENT)
-                           else code(reason) in retry_reasons)
-                if matched and has_context(row["specification"]) and not has_context(row["previous"]):
-                    eligible.append(row)
+            eligible = [row for row in rows if code(row["reason"]) in retry_reasons
+                        and has_context(row["specification"]) and not has_context(row["previous"])]
             released = self._requeue_ready(eligible, reason="specification refreshed", cursor=cur)
             return len(rows), released
 
@@ -1191,18 +1192,28 @@ class Ledger:
 
     def _rewrite(self, assignments: str, rows: list[tuple[dict[str, Any], str]],
                  before: datetime | None, *, cursor: RealDictCursor | None = None) -> list[dict[str, Any]]:
-        """Apply the transition to rows still at the reason and claim token they were read with.
+        """Guard against a newer failure with the reason, claim token and read cutoff.
 
-        The cutoff guards unlocked reads. Refresh supplies the cursor holding its row locks.
+        Refresh supplies the cursor holding its row locks, so it needs no cutoff. Each
+        transition locks rows in key order, including when it overlaps a refresh.
         """
+        if before is None and cursor is None:
+            raise ValueError("an unlocked ledger rewrite requires a cutoff")
         if not rows:
             return []
-        sql = "UPDATE praxis.issue_ledger AS l " + assignments + """
-            FROM unnest(%s::text[], %s::int[], %s::text[], %s::text[], %s::text[])
-              AS s(repo,issue,was,token,why)
-            WHERE l.repo=s.repo AND l.issue=s.issue AND l.reason=s.was AND l.claim_token=s.token
-              AND l.engine=%s AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
-            """ + ("AND l.updated_at < %s " if before is not None else "") + "RETURNING l.issue"
+        cutoff = "AND l.updated_at < %s" if before is not None else ""
+        sql = """
+            WITH targets AS (
+              SELECT l.repo,l.issue,s.why FROM praxis.issue_ledger l
+              JOIN unnest(%s::text[], %s::int[], %s::text[], %s::text[], %s::text[])
+                AS s(repo,issue,was,token,why) USING (repo,issue)
+              WHERE l.reason=s.was AND l.claim_token=s.token AND l.engine=%s
+                AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
+            """ + cutoff + """
+              ORDER BY l.repo,l.issue FOR UPDATE OF l
+            )
+            UPDATE praxis.issue_ledger AS l """ + assignments + """
+            FROM targets s WHERE l.repo=s.repo AND l.issue=s.issue RETURNING l.issue"""
         params = ([r["repo"] for r, _ in rows], [r["issue"] for r, _ in rows], [r["reason"] for r, _ in rows],
                   [r["claim_token"] for r, _ in rows], [why for _, why in rows], ENGINE,
                   *((before,) if before is not None else ()))
