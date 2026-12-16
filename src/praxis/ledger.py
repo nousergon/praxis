@@ -492,11 +492,11 @@ class Ledger:
             "SELECT key,record::text AS record FROM praxis.replacement WHERE key=ANY(%s)", (list(keys),))}
         found: dict[str, Replacement | str] = {}
         for key in keys:
-            if key not in stored:
+            if (document := stored.get(key)) is None:
                 found[key] = REPLACEMENT_MISSING
                 continue
             try:
-                record = Replacement.model_validate_json(stored[key])
+                record = Replacement.model_validate_json(document)
             except ValidationError:
                 found[key] = REPLACEMENT_INVALID
                 continue
