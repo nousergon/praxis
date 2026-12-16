@@ -29,7 +29,7 @@ from praxis.adapters import (
 from praxis.credit import CreditClient
 from praxis.ledger import SHA, Issue, Ledger, code, rejected
 from praxis.models import Transport, table
-from praxis.process import CommandFailed, GateCouldNotRun, Refusal
+from praxis.process import STDOUT_BYTES, CommandFailed, GateCouldNotRun, Refusal
 from praxis.records import (
     LINE_MAX,
     REVIEW_VERDICT_SCHEMA,
@@ -443,17 +443,15 @@ def test_a_gate_that_could_not_run_names_its_reason_in_the_chain_error() -> None
     CLI: its stderr tail reaches the record through the adapter's failure summary, masked and bounded.
     Only Praxis's own GateCouldNotRun is forwarded; another module's class of that name is not."""
     from praxis.process import TAIL_CHARS, failure_summary
-    child = subprocess.run([sys.executable, "-c",
-                            "from praxis.process import GateCouldNotRun; "
-                            "raise GateCouldNotRun('python', 2, "
-                            "'x' * 2000 + ' | token=abc123 | gate step tests could not run (exit 4)')"],
-                           capture_output=True, text=True)
-    summary = failure_summary(child.stderr)
+    summary = failure_summary(GateCouldNotRun(
+        "python", 2, "x" * 2000 + " | token=abc123 | gate step tests could not run (exit 4)"))
     assert summary.startswith("GateCouldNotRun: python exited 2: ...")
     assert summary.endswith("token=[REDACTED] | gate step tests could not run (exit 4)")
     assert "abc123" not in summary and len(summary) <= len("GateCouldNotRun: python exited 2: ") + TAIL_CHARS
-    impostor = "other.GateCouldNotRun: adapter command failed: codex exited 2: provider text"
-    assert failure_summary(impostor) == "unclassified child failure"
+
+    impostor = type("GateCouldNotRun", (RuntimeError,), {})  # Another module's class of that name.
+    assert failure_summary(impostor("adapter command failed: codex exited 2: provider text")) == (
+        "unclassified child failure")
 
 
 def test_credit_draft_gets_codex_review_only(repository: Repository) -> None:
@@ -683,26 +681,30 @@ def test_drafter_is_shown_the_route_gate_itself(
     assert prompt.index("landing gate") < prompt.index('"acceptance"')
 
 
+def _raised(statement: str, filename: str) -> BaseException:
+    """The exception `statement` raises, with its deepest traceback frame in `filename`: the
+    object a step boundary summarizes (`process.failure_summary`)."""
+    try:
+        exec(compile(statement, filename, "exec"), {})
+    except Exception as exc:  # noqa: BLE001 - the test returns whatever was raised.
+        return exc
+    raise AssertionError("nothing raised")
+
+
 def test_a_praxis_refusal_reaches_the_needs_fix_reason() -> None:
     from praxis.process import failure_summary
-    child = subprocess.run([sys.executable, "-c",
-                            "from praxis.process import Refusal; "
-                            "raise Refusal('draft made no changes')"],
-                           capture_output=True, text=True)
-    assert failure_summary(child.stderr) == "Refusal: draft made no changes"
+    assert failure_summary(Refusal("draft made no changes")) == "Refusal: draft made no changes"
     # Any other ValueError still forwards its class only: its text may be provider data.
-    child = subprocess.run([sys.executable, "-c", "raise ValueError('provider said something')"],
-                           capture_output=True, text=True)
-    assert failure_summary(child.stderr) == "ValueError"
+    assert failure_summary(_raised("raise ValueError('provider said something')", __file__)) == "ValueError"
 
 
 def test_value_error_from_praxis_keeps_its_message() -> None:
     """A ValueError raised by Praxis's own code says which rule failed, not just "ValueError"."""
     from praxis.process import failure_summary
-    child = subprocess.run([sys.executable, "-c",
-                            "from praxis.verdict import review_verdict; review_verdict('no json')"],
-                           capture_output=True, text=True)
-    assert failure_summary(child.stderr).startswith("ValueError: review verdict refused: Invalid JSON")
+    from praxis.verdict import review_verdict
+    with pytest.raises(ValueError) as refused:
+        review_verdict("no json")
+    assert failure_summary(refused.value).startswith("ValueError: review verdict refused: Invalid JSON")
 
 
 def test_a_praxis_message_is_masked_and_bounded() -> None:
@@ -710,23 +712,18 @@ def test_a_praxis_message_is_masked_and_bounded() -> None:
     import praxis
     from praxis.process import REFUSAL_CHARS, failure_summary
     secret = "ghs_" + "A1b2C3d4" * 5
-    frame = Path(praxis.__file__ or "").resolve().parent / "run.py"
-    traceback = ('Traceback (most recent call last):\n'
-                 f'  File "{frame}", line 1, in draft\n')
-    summary = failure_summary(traceback + f"ValueError: token={secret} refused\n")
+    frame = str(Path(praxis.__file__ or "").resolve().parent / "run.py")
+    summary = failure_summary(_raised(f"raise ValueError('token={secret} refused')", frame))
     assert summary == "ValueError: token=[REDACTED] refused"
-    summary = failure_summary(traceback + "ValueError: " + "x" * 1000 + "\n")
+    summary = failure_summary(_raised("raise ValueError('x' * 1000)", frame))
     assert len(summary) == len("ValueError: ") + REFUSAL_CHARS
 
 
 def test_value_error_from_a_host_path_named_praxis_is_not_own() -> None:
     """A third-party frame under a praxis-named host path is not Praxis's own: its text stays out."""
     from praxis.process import failure_summary
-    text = ('Traceback (most recent call last):\n'
-            '  File "/home/praxis/venv/lib/python3.12/site-packages/httpx/_models.py", '
-            'line 1, in send\n'
-            'ValueError: provider said secret-text\n')
-    assert failure_summary(text) == "ValueError"
+    frame = "/home/praxis/venv/lib/python3.12/site-packages/httpx/_models.py"
+    assert failure_summary(_raised("raise ValueError('provider said secret-text')", frame)) == "ValueError"
 
 
 def test_stdout_over_limit_is_named(repository: Repository) -> None:
@@ -776,11 +773,7 @@ def test_the_drafter_is_told_which_files_it_may_change(repository: Repository) -
 
 def test_a_failed_command_names_its_program_and_status_but_not_a_model_clis_output() -> None:
     from praxis.process import failure_summary
-    child = subprocess.run([sys.executable, "-c",
-                            "from praxis.process import CommandFailed; "
-                            "raise CommandFailed('codex', 1, 'provider text here')"],
-                           capture_output=True, text=True)
-    assert failure_summary(child.stderr) == "CommandFailed: codex exited 1"
+    assert failure_summary(CommandFailed("codex", 1, "provider text here")) == "CommandFailed: codex exited 1"
 
 
 def test_a_failed_git_command_keeps_its_masked_stderr_to_the_shared_bound() -> None:
@@ -788,12 +781,8 @@ def test_a_failed_git_command_keeps_its_masked_stderr_to_the_shared_bound() -> N
     reason cut off, so nothing said why. Git's stderr carries no provider text: it is forwarded,
     masked and bounded like any child tail."""
     from praxis.process import TAIL_CHARS, failure_summary
-    child = subprocess.run([sys.executable, "-c",
-                            "from praxis.process import CommandFailed; "
-                            "raise CommandFailed('git', 128, "
-                            "'x' * 2000 + ' | token=abc123 | fatal: could not read Username')"],
-                           capture_output=True, text=True)
-    summary = failure_summary(child.stderr)
+    summary = failure_summary(CommandFailed(
+        "git", 128, "x" * 2000 + " | token=abc123 | fatal: could not read Username"))
     assert summary.startswith("CommandFailed: git exited 128: ...")
     assert summary.endswith("token=[REDACTED] | fatal: could not read Username")
     assert "abc123" not in summary and len(summary) <= len("CommandFailed: git exited 128: ") + TAIL_CHARS
@@ -1149,9 +1138,11 @@ def test_draft_made_no_changes_names_the_clis_subtype_turns_and_permission_denia
 
 def test_a_cli_with_no_result_row_adds_nothing_to_the_reason() -> None:
     from praxis.adapters import cli_note, cli_result
-    assert cli_result("not json\n{\"type\": \"turn.completed\"}") == {} and cli_note({}) == ""
+    # Malformed output (a line that is no document) is read as nothing, never scavenged.
+    assert cli_result("not json\n{\"type\": \"turn.completed\"}", "events") == {} and cli_note({}) == ""
+    assert cli_result('{"type": "turn.completed"}', "events") == {}
     assert cli_result('{"type": "result", "subtype": "error_max_turns", "is_error": true, '
-                      '"num_turns": 30}')["subtype"] == "error_max_turns"
+                      '"num_turns": 30}', "result")["subtype"] == "error_max_turns"
 
 
 def events(text: str) -> list[str]:
@@ -1890,7 +1881,7 @@ RED_WHEN_FLAGGED = (
     "flag, cited, form, forged = sys.argv[1:]\n"
     "said = cited + ':201: AssertionError: holds the wrong value; see part00.txt:3' + forged\n"
     "if Path(flag).exists():\n"
-    "    print('gate: tests ran')\n"
+    "    print('gate: tests ran', file=sys.stderr)\n"
     "    print(json.dumps({'failed_step': 'tests', 'failing': ['test_cited'], 'detail': said,\n"
     "                      'locations': [\n"
     "        {'path': cited, 'startLine': 201, 'endLine': 201},\n"
@@ -2251,8 +2242,14 @@ def test_no_brief_builder_reads_a_prose_field() -> None:
     row: dict[str, object] = {"pin_replay_row": {}}
     undeclared = json.dumps({"failed_step": "lint", "detail": "a.py:3", **row})
     assert str(verdict(red(undeclared))).startswith("gate verdict refused: pin_replay_row")
-    bagged = "log\n" + json.dumps({"failed_step": "lint", "detail": "a.py:3", "properties": row})
+    bagged = json.dumps({"failed_step": "lint", "detail": "a.py:3", "properties": row}) + "\n"
     assert verdict(red(bagged)) == GateVerdict(failed_step="lint", detail="a.py:3", properties=row)
+    # The whole stdout is the one document: a log line before it, or a second document, refuses it.
+    assert str(verdict(red("log\n" + bagged))).startswith("gate verdict refused: Invalid JSON")
+    assert str(verdict(red(bagged + bagged))).startswith("gate verdict refused: Invalid JSON")
+    # Over the size bound: refused by its size, never cut to a tail that happens to parse.
+    over = " " * (STDOUT_BYTES + 1 - len(bagged)) + bagged
+    assert verdict(red(over)) == f"gate verdict refused: stdout over limit: {STDOUT_BYTES + 1} bytes"
 
 
 def test_a_failed_draft_back_in_the_shared_queue_is_drafted_with_its_failure_note(
@@ -2423,7 +2420,7 @@ def test_adopt_refresh_uses_update_branch_pinned_to_the_read_head_and_preserves_
         if method == "GET":
             return pr  # the head did not move: GitHub could not take the base into it
         if conflict:
-            raise GitHubError("HTTP 422")
+            raise GitHubError("HTTP 422", 422)
         return {"message": "Updating pull request branch."}  # 202: GitHub merges asynchronously
 
     result = refresh_adopted(send, repo="example/project", pull=pr, approved=lambda: approved,
@@ -2449,7 +2446,7 @@ def test_adopt_refresh_never_updates_a_head_pushed_after_the_approval_check() ->
         if method == "PUT":
             assert body == {"expected_head_sha": old}
             if live["sha"] != old:
-                raise GitHubError("HTTP 422")
+                raise GitHubError("HTTP 422", 422)
             raise AssertionError("updated a head that moved")
         return adopted_pull("behind", live["sha"])
 
@@ -2470,7 +2467,7 @@ def test_adopt_refresh_raises_a_422_it_cannot_classify(answer: dict[str, Any] | 
 
     def send(method: str, _path: str, _body: dict[str, Any] | None) -> object:
         if method == "PUT":
-            raise GitHubError("HTTP 422")
+            raise GitHubError("HTTP 422", 422)
         return answer
 
     with pytest.raises(GitHubError, match="HTTP 422"):

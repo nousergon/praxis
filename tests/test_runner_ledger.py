@@ -737,7 +737,7 @@ def test_a_github_api_error_is_an_unknown_state_never_landed(ledger: Ledger) -> 
     waiting(ledger)
 
     def failing(_repo: str, _pull: int) -> str:
-        raise GitHubError("HTTP 503")
+        raise GitHubError("HTTP 503", 503)
 
     assert ledger.settle_merges(failing)["unknown"] == 1
     row = ledger.get("example/project", 1)

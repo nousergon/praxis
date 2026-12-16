@@ -333,6 +333,13 @@ class Refused(BaseModel):
     detail: str
 
 
+class StepFailure(BaseModel):
+    """A child adapter step that failed, as its whole stdout (`process.run_step`): the failure's
+    summary from the exception object (`process.failure_summary`), never read from stderr."""
+    model_config = CONTRACT
+    failure: str
+
+
 class GateVerdict(BaseModel):
     """A red landing gate's verdict, the last line of its stdout, parsed only by
     `model_validate_json` (`adapters.gate_verdict`). `properties` is the SARIF property bag: a
@@ -393,6 +400,44 @@ class Proposal(BaseModel):
 DrafterAnswer = Annotated[DoneClaim | Proposal, Field(discriminator="action")]
 
 
+class ProbeReport(BaseModel):
+    """`praxis-run --probe MODEL`: one model's turn-on evidence (`models.probe`): its route as
+    resolved or refused, its family, its stop as the runner reads it, whether a round trip was
+    sent, and whether all of that is what was asked."""
+    model_config = CONTRACT
+    kind: Literal["probe"]
+    model: str
+    family: str | None
+    route: str
+    stop: str
+    sent: bool
+    ok: bool
+
+
+class CanaryReport(BaseModel):
+    """`praxis-run --canary MODEL`: the probe with a round trip, then one item end to end
+    (`models.canary`); ok only when it landed."""
+    model_config = CONTRACT
+    kind: Literal["canary"]
+    probe: ProbeReport
+    canary: str
+    ok: bool
+
+
+class CycleReport(BaseModel):
+    """`praxis-run`'s worker pass: its lane, outcome and the reason it recorded (the day's metrics
+    are in the `sweep_day` table, their one home)."""
+    model_config = CONTRACT
+    kind: Literal["cycle"]
+    lane: str
+    result: str
+    reason: str
+
+
+#: What `praxis-run --result-file PATH` writes: one document, told apart by `kind`.
+RunReport = Annotated[ProbeReport | CanaryReport | CycleReport, Field(discriminator="kind")]
+
+
 @with_config(CLOSED)
 class RejectedDraft(TypedDict):
     """A pushed draft that review or checks refused, as the runner records it in that refusal's
@@ -416,6 +461,7 @@ INVALID_VERDICTS: TypeAdapter[dict[VerdictRefusal, int]] = TypeAdapter(
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
 LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
 REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
+RUN_REPORT: TypeAdapter[ProbeReport | CanaryReport | CycleReport] = TypeAdapter(RunReport)
 
 
 @dataclass(frozen=True)
@@ -433,7 +479,8 @@ class Shipped:
 SCHEMAS: dict[str, Shipped] = {"work_policy.schema.json": Shipped(WORK_POLICY, answer=False),
                                "ledger_item.schema.json": Shipped(ISSUE, answer=False),
                                "review_verdict.schema.json": Shipped(REVIEW_VERDICT, answer=True),
-                               "gate_verdict.schema.json": Shipped(TypeAdapter(GateVerdict), answer=False)}
+                               "gate_verdict.schema.json": Shipped(TypeAdapter(GateVerdict), answer=False),
+                               "run_report.schema.json": Shipped(RUN_REPORT, answer=False)}
 #: The keywords the OpenAI Structured Outputs strict subset reads (its "Supported schemas"), which
 #: Codex CLI's `--output-schema` enforces; any other keyword (`default`, `not`, `oneOf`, `allOf`,
 #: `minLength`, `uniqueItems`, ...) is refused by the service.
