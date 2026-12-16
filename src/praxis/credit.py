@@ -59,8 +59,11 @@ UNSENT = ("nothing sent", "no upstream request sent")
 
 
 class CreditClosed(Refusal):
-    """The credit route refused a call before anything was sent: a budget stop, not a defect of
-    the item, so the item goes back to ready and the lane idles."""
+    """A model route refused a call for credit, and nothing was billed: the credit route was closed
+    before anything was sent, or the provider answered HTTP 402 Payment Required (its account has no
+    funds). A budget stop, not a defect of the item, so the item goes back to ready and the lane
+    idles (2026-12-12: a provider whose credit had ended answered 402, and the item was recorded as
+    a failed draft that spent its retry)."""
 
 
 class CreditClient:

@@ -92,6 +92,9 @@ NO_CHANGE = ("If this issue needs no change at this base, or you cannot make the
              "request that made the change if you know it), unclear (the issue does not say what to change: "
              "name the open question) or "
              "blocked (the work needs a file, tool or decision you do not have: name it).\n")
+#: The one follow-up turn a tool-loop drafter gets when it finished with no change and no
+#: `NO-CHANGE:` line (`credit_tools.draft`'s `missing_reason`).
+NO_REASON = "You finished without changing any file and without the line this task requires. " + NO_CHANGE
 NO_CHANGE_LINE = re.compile(r"(?mi)^[\s`*>-]*NO-CHANGE:\s*(done|unclear|blocked)\b[\s`*:.,;-]*(.*?)[\s`*]*$")
 #: A CLI drafter has no shell and runs no gate itself, so the runner hands its red gate back: a new
 #: session in the same worktree, told what is red, at most SEND_BACKS times and only while the step has
@@ -742,13 +745,15 @@ class GitAdapters:
             said: list[str] = []
             try:
                 why = draft(self.client(name, payload), tree, payload, prompt, checks=checks,
-                            deadline=self.deadline, answer=said)
+                            deadline=self.deadline, answer=said,
+                            missing_reason=lambda text: "" if no_change_line(text)[0] else NO_REASON)
                 answer = said[-1] if said else ""
             except CreditClosed as exc:
-                # Nothing reached the provider on this call: the family's budget is closed, so the
-                # item is returned untouched and the lane idles. Never a needs_fix or chain error.
+                # Nothing was billed on this call: the family's budget is closed or its provider
+                # cannot pay, so the item is returned untouched and the lane idles. Never a needs_fix
+                # or chain error.
                 return {"drafted": False, "pushed": False, "unclaim": True, "family": spec["family"],
-                        "reason": f"credit closed before a call was sent: {exc}"}
+                        "reason": f"credit closed: {exc}"}
         family = spec["family"]
         why = why or self.surface(tree, base, files, unpushable, answer)
         kind, evidence = no_change_line(answer)

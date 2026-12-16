@@ -6,12 +6,13 @@ one contract whichever wire a model answers on.
 from __future__ import annotations
 
 import json
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from decimal import ROUND_CEILING, Decimal
 from typing import Any, TypeGuard
 
-from praxis.credit import loopback, read
+from praxis.credit import CreditClosed, loopback, read
 from praxis.telemetry import receipt
 
 
@@ -31,6 +32,9 @@ def _is_number(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and type(value) in (int, float)
 
 
+#: HTTP 402 Payment Required (RFC 9110 section 15.5.3): the provider's account cannot pay for the
+#: call. It is the provider's state, the same for every item, so it is a credit stop, never a draft.
+PAYMENT_REQUIRED = 402
 # Review prompts are bounded by the adapter's diff limit; anything larger is refused unsent.
 MAX_BODY_BYTES = 400_000
 #: A `length` finish is the output token bound: the tool loop's certain non-draft, never a chain error.
@@ -205,9 +209,17 @@ class ChatClient:
         with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
                      model=self.route["model"]) as event:  # Durable record before the physical request.
             try:
-                result = read(urllib.request.Request(self.route["url"], method="POST", data=data, headers={
-                    **self.route["headers"], "Content-Type": "application/json",
-                    "x-llm-trace-id": event["call_id"]}), self.timeout)
+                try:
+                    result = read(urllib.request.Request(
+                        self.route["url"], method="POST", data=data, headers={
+                            **self.route["headers"], "Content-Type": "application/json",
+                            "x-llm-trace-id": event["call_id"]}), self.timeout)
+                except urllib.error.HTTPError as exc:
+                    if exc.code != PAYMENT_REQUIRED:
+                        raise
+                    event["cost_usd"] = 0.0  # Refused for payment: nothing was billed.
+                    raise CreditClosed("HTTP 402: the provider refused the call for payment; "
+                                       "nothing billed") from None
                 raw_usage = result.get("usage")
                 usage: dict[str, Any] = raw_usage if _is_dict(raw_usage) else {}
                 cost = self.cost(usage)

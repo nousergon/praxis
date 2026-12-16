@@ -1,8 +1,11 @@
 """The model table drives every per-model decision; adding a model is a config row, not code."""
+import io
 import json
 import sys
+import urllib.error
 import urllib.request
 from argparse import Namespace
+from email.message import Message
 from pathlib import Path
 from types import TracebackType
 from typing import Any, NoReturn, Self
@@ -334,6 +337,36 @@ def test_an_oversized_call_is_refused_unsent_and_unrecorded(monkeypatch: pytest.
     with pytest.raises(ValueError, match="exceeds the admitted spend line"):
         client.send([{"role": "user", "content": "x" * 200_000}], run_id="r", step="review")
     assert sent == [] and events == [] and client.committed_usd == 0
+
+
+@pytest.mark.parametrize("status", [402, 400])
+def test_draft_failed_never_recorded_for_a_provider_that_refused_payment(
+    monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    """2026-12-12: a provider whose credit had ended answered HTTP 402 and the draft was recorded as
+    `draft failed: HTTPError status=402`, spending the item's retry. A 402 is the provider's state:
+    a credit stop, billed nothing, the item untouched (CreditClosed). Any other refusal still raises."""
+    from praxis.credit import CreditClosed
+    events: list[dict[str, Any]] = []
+
+    class Opener:
+        def open(self, request: urllib.request.Request, timeout: float) -> object:
+            del timeout
+            raise urllib.error.HTTPError(request.full_url, status, "refused", Message(),
+                                         io.BytesIO(b"provider body"))
+
+    def build_opener(*_args: object) -> Opener:
+        return Opener()
+
+    monkeypatch.setattr("urllib.request.build_opener", build_opener)
+    client = gemini(0.32, events)
+    expected = CreditClosed if status == 402 else urllib.error.HTTPError
+    with pytest.raises(expected) as raised:
+        client.send([{"role": "user", "content": "x"}], run_id="r", step="draft")
+    if status == 402:
+        assert str(raised.value) == "HTTP 402: the provider refused the call for payment; nothing billed"
+        assert client.committed_usd == 0 and events[-1]["cost_usd"] == 0.0
+    assert events[-1]["status"] == "failed"
 
 
 def test_calls_in_one_step_draw_down_one_headroom(monkeypatch: pytest.MonkeyPatch) -> None:

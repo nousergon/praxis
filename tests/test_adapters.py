@@ -999,7 +999,7 @@ def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(
     p["specification"]["complexity"] = "mid"
     result = adapter.invoke("draft", p)
     assert result["unclaim"] is True and result["pushed"] is False
-    assert result["reason"] == ("credit closed before a call was sent: HTTP 502: credit proxy refused "
+    assert result["reason"] == ("credit closed: HTTP 502: credit proxy refused "
                                 "admission; no upstream request sent")
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
@@ -1101,6 +1101,32 @@ def test_a_tool_loop_drafters_no_change_line_reaches_the_reason_without_a_gate_r
     p["specification"]["complexity"] = "mid"
     assert adapter.invoke("draft", p)["reason"] == (
         "draft made no changes: the drafter says unclear: the issue names no file")
+
+
+@pytest.mark.parametrize("second", [
+    "NO-CHANGE: blocked: the alert record is outside the declared files", "I looked around."])
+def test_draft_failed_the_drafter_gave_no_reason_is_asked_once_for_its_no_change_line(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, second: str,
+) -> None:
+    """2026-12-16: a tool-loop drafter finished with no change and no NO-CHANGE line, recorded as
+    `draft_failed: the drafter gave no reason`; its next claim stated the blocker. The finish is
+    asked once for the line, so the reason is the drafter's own; a second silent finish ends as
+    before, and no third turn is spent."""
+    from praxis.adapters import NO_REASON
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = RED_GATE  # never run: nothing was written
+    seen: list[list[dict[str, Any]]] = []
+    credit_model(adapter, monkeypatch, [
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Nothing to do here."}]},
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": second}]}], seen)
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    reason = adapter.invoke("draft", p)["reason"]
+    assert len(seen) == 2 and seen[1][-1] == {"role": "user", "content": NO_REASON}
+    assert reason == ("spec_blocked: the drafter says blocked: the alert record is outside the declared files"
+                      if second.startswith("NO-CHANGE") else
+                      "draft made no changes: the drafter gave no reason")
 
 
 def test_a_no_change_reason_is_masked_and_bounded() -> None:
