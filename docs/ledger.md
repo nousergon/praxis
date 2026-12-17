@@ -59,11 +59,17 @@ proposal produce `spec_blocked` before review or filing. Each checked replacemen
 rendered from it for people; Praxis sends them to an opposite-family reviewer at the exact base and,
 on a pass, stores each record in `praxis.replacement` under its key (the SHA-256 of its canonical
 JSON) before the operator's native `file_command` runs. The command receives the tracker repository,
-issue, stop and proposal, each issue with its `key`, as JSON and must answer `"filed": true`;
-it files the issues where intake admits them, each carrying its key, and retires the original, and
-the row ends `refiled`. Intake reads a filed issue back by its key (`Ledger.replacements`, which
-validates with `model_validate_json`), never from the body: an absent, invalid or mismatched record
-is a refusal with its reason.
+issue, stop and proposal, each issue with its `key`, as JSON, files the issues in the tracker
+repository and retires the original. Its stdout is one `records.FileReceipt`:
+`{"filed": true, "issues": [{"issue": <number>, "key": <key>}, ...]}`, every key sent answered once.
+Praxis then admits each filed issue itself, its files, checks and acceptance read from the record its
+key names (`Ledger.replacements`, `model_validate_json` over the stored JSONB), never from the body,
+and the row ends `refiled`. The admitted row keeps the key (`issue_ledger.replacement`), so a later
+intake that reads the issue's body never rewrites its specification. A receipt that is not a
+`FileReceipt` (`receipt_invalid`), whose keys are not the keys sent (`key_dropped`), or a key whose
+record is absent, invalid or not the record it names (`record_missing`, `record_invalid`,
+`record_mismatch`) admits nothing: the item stops for a person to reconcile the tracker, and the
+daily `refused_drafts.replacement_refusals` counts it by that code.
 That reviewer decides only what the contract leaves open: whether the proposal answers the stop and
 its issues together cover the original acceptance, and whether each issue says what to change in its
 named files and how that is checked. The contract already settled the form (writable files, one

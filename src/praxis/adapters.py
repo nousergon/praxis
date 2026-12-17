@@ -1167,18 +1167,17 @@ class GitAdapters:
 
     def file(self, payload: dict[str, Any]) -> dict[str, Any]:
         """File an agent job's reviewed split or rewrite: the operator's `file_command`, given the
-        tracker repository, the issue, its stop and the proposal as JSON on stdin. It files the
-        proposed issues where intake admits them and retires the original; its receipt must say filed."""
+        tracker repository, the issue, its stop and the proposal (each issue with its record `key`)
+        as JSON on stdin. It files the proposed issues in the tracker repository and retires the
+        original; its stdout is one JSON document, the receipt the runner reads as a
+        `records.FileReceipt` (`run.Runner.admit_filed`)."""
         argv = self.config.get("file_command")
         if not argv:
             raise Refusal("no file command configured")
         _, tree = self.pinned(payload)
         request = {"repo": payload["tracker_repo"], "issue": payload["tracker_issue"],
                    "stop": payload["job"], "proposal": payload["proposal"]}
-        receipt = json.loads(self.command(list(argv), tree, json.dumps(request)))
-        if not _is_dict(receipt) or receipt.get("filed") is not True:
-            raise ValueError("file receipt is missing or does not say filed")
-        return receipt
+        return json.loads(self.command(list(argv), tree, json.dumps(request)))
 
     def changed_paths(self, tree: Path, base: str) -> set[str]:
         """Git paths differing from the base, including untracked files."""

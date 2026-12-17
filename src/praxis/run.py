@@ -41,6 +41,7 @@ from praxis.models import Meter, argv, uncapped_until
 from praxis.process import STDOUT_BYTES, CommandFailed, child_environment, failure_tail
 from praxis.records import (
     COMPLEXITIES,
+    FILE_RECEIPT,
     REJECTED_DRAFT,
     RUN_REPORT,
     VISIBILITIES,
@@ -51,6 +52,7 @@ from praxis.records import (
     ProbeReport,
     Refused,
     Replacement,
+    ReplacementRefusal,
     ReviewStepResult,
     StepFailure,
     validated,
@@ -834,11 +836,12 @@ class Runner:
                 return "needs_fix", self.fail(claim, review, reason=PROPOSAL_REFUSED)
             evidence = {"proposal": found, "review": review}
             # The typed records are stored before filing, so every filed issue's record is there
-            # for intake to read back by its key (`Ledger.replacements`), never from the body.
+            # to be admitted by its key (`admit_filed`), never from the body.
             keys = self.ledger.record_replacements(
                 [Replacement.model_validate_json(json.dumps(issue["record"])) for issue in found["issues"]])
             payload[kind] = {**found, "issues": [{**issue, "key": key}
                                                  for issue, key in zip(found["issues"], keys, strict=True)]}
+            return self.admit_filed(claim, self.call(claim, step, payload), keys, base, evidence)
         receipt = self.call(claim, step, payload)
         if receipt.get(said) is False and isinstance(receipt.get("reason"), str):
             return "needs_fix", self.fail(claim, receipt,
@@ -847,6 +850,41 @@ class Runner:
             raise ValueError(f"{step} receipt is missing or does not say {said}")
         self.ledger.advance(claim, stage, head=base, receipt=receipt, reason=reason, evidence=evidence)
         return stage, reason
+
+    def admit_filed(self, claim: Claim, receipt: dict[str, Any], keys: list[str], base: str,
+                    evidence: dict[str, Any]) -> tuple[str, str]:
+        """Admit each issue the file command filed from the typed record its key names
+        (`Ledger.replacements`), then end the item `refiled`. The receipt must be a whole
+        `records.FileReceipt` whose keys are exactly the keys sent; otherwise, or when a key's record
+        cannot be read, nothing is admitted and the item stops for a person with the refusal's code,
+        counted daily (`refused_drafts.replacement_refusals`): the issues may already be filed."""
+        try:
+            filed = FILE_RECEIPT.validate_python(receipt)
+        except ValidationError:
+            filed = None
+        records: dict[str, Replacement | ReplacementRefusal] = {}
+        why: ReplacementRefusal | None = "receipt_invalid"
+        if filed is not None:
+            why = "key_dropped"
+            if sorted(item.key for item in filed.issues) == sorted(keys):
+                records = self.ledger.replacements(keys)
+                why = next((r for r in records.values() if isinstance(r, str)), None)
+        if filed is None or why is not None:
+            return "needs_fix", self.fail(claim, {**evidence, "receipt": receipt, "replacement_refusal": why},
+                                          reason=f"replacement {why}" + UNCERTAIN["file"])
+        original = claim.specification
+        for item in filed.issues:
+            record = records[item.key]
+            assert isinstance(record, Replacement)
+            spec = record.specification()
+            self.ledger.admit(Issue(
+                repo=claim.repo, issue=item.issue, files=spec["files"], checks=spec["checks"],
+                acceptance=spec["acceptance"], visibility=original["visibility"],
+                complexity=original["complexity"], priority=original.get("priority", 99),
+                marks=original.get("marks", ()),
+                target_repo="" if record.repo == claim.repo else record.repo), replacement=item.key)
+        self.ledger.advance(claim, REFILED, head=base, receipt=receipt, evidence=evidence)
+        return REFILED, ""
 
     def reconcile(self, inspect: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, int]:
         """Settle every item waiting at `pending_merge` from the operator's `state` step: merged lands

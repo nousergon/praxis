@@ -1,6 +1,7 @@
 """The runner is exercised through real Postgres; only external adapters are substituted."""
 import dataclasses
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar, get_args
@@ -483,7 +484,7 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     # The daily report counts it located and its dropped locations by reason (`ledger.refused_drafts`).
     assert ledger.daily(datetime.now(UTC).date())["refused_drafts"] == {
         "located": 1, "unlocated": 0, "dropped": {"not_changed": 2}, "invalid_verdicts": {},
-        "done_refusals": {}}
+        "done_refusals": {}, "replacement_refusals": {}}
     # A needs_fix of another kind whose evidence holds a well-formed record is never read as one.
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     other = ledger.claim(60, complexities=("low",), lane="claude-api", visibilities=("public", "private"))
@@ -645,7 +646,7 @@ def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
     report = ledger.daily(datetime.now(UTC).date())
     # The refused draft's review gave no structured location: its brief falls back to patch order.
     assert report["refused_drafts"] == {"located": 0, "unlocated": 1, "dropped": {}, "invalid_verdicts": {},
-                                        "done_refusals": {}}
+                                        "done_refusals": {}, "replacement_refusals": {}}
     assert report["landed"] == 1
     assert report["drafted_by"] == {"example/project#1": "codex"}
     assert report["needs_fix"] == 1
@@ -1188,15 +1189,21 @@ SPLIT = {"action": "split", "reason": "two halves", "issues": [
     for r in (replacement("a.py"), replacement("b.py"))]}
 
 
+def filed(issues: list[dict[str, Any]]) -> dict[str, Any]:
+    """The file command's receipt: issues 7, 8, ... filed in order, each with the key it was sent."""
+    return {"filed": True, "issues": [{"issue": 7 + n, "key": item["key"]} for n, item in enumerate(issues)]}
+
+
 class JobAdapters(FoundAdapters):
     """An agent job's draft step proposes a split, or with `draft` returns that result instead."""
     commands: ClassVar[dict[str, list[str]]] = {"close": ["close-tool"], "file": ["file-tool"]}
 
     def __init__(
-        self, verdict: str = "pass", filed: bool = True, draft: dict[str, Any] | None = None
+        self, verdict: str = "pass", receipt: Callable[[list[dict[str, Any]]], object] | None = None,
+        draft: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(verdict=verdict)
-        self.filed = filed
+        self.receipt = receipt or filed
         self.draft = draft
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1208,7 +1215,7 @@ class JobAdapters(FoundAdapters):
         if step == "file":
             self.payloads[step] = dict(payload)
             self.effects.append(step)
-            return {"filed": self.filed, "issues": [7, 8]}
+            return self.receipt(payload["proposal"]["issues"])  # pyright: ignore[reportReturnType]
         return super().invoke(step, payload)
 
 
@@ -1236,13 +1243,9 @@ def test_an_agent_lane_files_a_reviewed_split_and_the_item_ends_refiled(ledger: 
     review = adapters.payloads["review"]
     assert (review["head"], review["base"], review["proposal"]) == (BASE, BASE, SPLIT)
     row = ledger.get("example/project", 1)
-    assert (row["stage"], row["reviewed_sha"], row["receipt"]["issues"]) == ("refiled", BASE, [7, 8])
+    assert (row["stage"], row["reviewed_sha"]) == ("refiled", BASE)
+    assert [item["issue"] for item in row["receipt"]["issues"]] == [7, 8]
     assert ledger.get("example/project", 2)["stage"] == "ready"
-    # Each filed issue carries the key its typed record was stored under before filing.
-    keys = [issue["key"] for issue in adapters.payloads["file"]["proposal"]["issues"]]
-    assert keys == [replacement("a.py").key(), replacement("b.py").key()]
-    assert ledger.replacements(keys) == {
-        key: replacement(path) for key, path in zip(keys, ("a.py", "b.py"), strict=True)}
 
 
 def test_an_agent_job_claimed_under_a_review_waiver_records_review_required(ledger: Ledger) -> None:
@@ -1347,14 +1350,78 @@ def test_agent_job_failed_an_agent_job_that_pushes_a_draft_waits_for_a_person(le
     assert ledger.claim(60, lane="claude-api", item="example/project#1", jobs=COMPLEXITIES) is None
 
 
-def test_a_file_receipt_that_does_not_say_filed_leaves_filing_uncertain(ledger: Ledger) -> None:
+def service_and_schema() -> Replacement:
+    return Replacement(repo="example/project", issue=ProposedIssue(
+        title="Add the service and its schema",
+        changes={"service.conf": "Declare the service", "schema.custom": "Declare its schema"},
+        inputs=[], acceptance=Acceptance(kind="file", target="service.conf", expected="names the schema")))
+
+
+def test_filed_replacement_round_trips_by_key(ledger: Ledger) -> None:
+    """2026-12-16: a filed proposal whose files were `service.conf` and `schema.custom` came back from
+    the issue's Markdown body as `service.conf` alone. The runner files the typed record's key, the
+    receipt answers each filed issue's number with its key, and the runner admits the issue from the
+    record that key names: the body the tracker holds is never read, and an intake that reads it
+    later cannot rewrite the specification."""
     stop_for_an_agent(ledger)
-    assert Runner(ledger, JobAdapters(filed=False), lease_seconds=60, models=MODELS,
+    record = service_and_schema()
+    proposal = {"action": "split", "reason": "one issue", "issues": [
+        {"title": record.issue.title, "body": record.body(), "record": record.model_dump(mode="json")}]}
+
+    def lossy_tracker(issues: list[dict[str, Any]]) -> dict[str, Any]:
+        # The tracker's copy of the body loses a file, as the 2026-12-16 parse did.
+        for item in issues:
+            item["body"] = item["body"].replace("- `schema.custom`", "")
+        return filed(issues)
+
+    adapters = JobAdapters(receipt=lossy_tracker, draft={
+        "drafted": False, "pushed": False, "proposal": proposal, "base": BASE, "family": "openai",
+        "reason": "draft made no changes"})
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "refiled"
+    (sent,) = adapters.payloads["file"]["proposal"]["issues"]
+    assert sent["key"] == record.key()
+    admitted = ledger.execute("SELECT stage,specification,replacement FROM praxis.issue_ledger "
+                              "WHERE repo='example/project' AND issue=7")[0]
+    assert (admitted["stage"], admitted["replacement"]) == ("ready", record.key())
+    spec = record.specification()
+    assert {k: admitted["specification"][k] for k in spec} == spec
+    assert admitted["specification"]["files"] == ["service.conf", "schema.custom"]
+    # An intake that parsed the body admits `service.conf` alone; the typed record keeps the row.
+    parsed = dataclasses.replace(issue(7), files=["service.conf"], checks=spec["checks"])
+    assert ledger.admit(parsed) == ""
+    assert ledger.get("example/project", 7)["specification"]["files"] == ["service.conf", "schema.custom"]
+
+
+def drop_key(issues: list[dict[str, Any]]) -> object:
+    return {"filed": True, "issues": [{"issue": 7 + n} for n in range(len(issues))]}
+
+
+def drop_issue(issues: list[dict[str, Any]]) -> object:
+    return {"filed": True, "issues": filed(issues)["issues"][1:]}
+
+
+def say_not_filed(issues: list[dict[str, Any]]) -> object:
+    return {"filed": False, "issues": filed(issues)["issues"]}
+
+
+@pytest.mark.parametrize(("receipt", "why"), [
+    (drop_key, "receipt_invalid"), (say_not_filed, "receipt_invalid"), (drop_issue, "key_dropped")])
+def test_a_file_receipt_without_every_key_sent_admits_nothing_and_is_counted(
+    ledger: Ledger, receipt: Callable[[list[dict[str, Any]]], object], why: str,
+) -> None:
+    """A receipt that is not a `FileReceipt`, or whose keys are not the keys sent, admits no filed
+    issue from anything else: the item stops for a person (the issues may be filed), and the daily
+    `refused_drafts.replacement_refusals` count is the alarm."""
+    stop_for_an_agent(ledger)
+    assert Runner(ledger, JobAdapters(receipt=receipt), lease_seconds=60, models=MODELS,
                   agents=["codex"]).once() == "needs_fix"
     row = ledger.get("example/project", 1)
-    assert row["chain_error"] is True
-    assert row["reason"] == ("agent job failed: file: ValueError; filing uncertain; "
+    assert row["reason"] == (f"agent job failed: replacement {why}; filing uncertain; "
                              "reconcile the tracker before retry")
+    assert row["history"][-1]["reason_code"] == "agent_job_failed"
+    assert ledger.execute("SELECT issue FROM praxis.issue_ledger WHERE issue >= 7") == []
+    counts = ledger.daily(datetime.now(UTC).date())["refused_drafts"]["replacement_refusals"]
+    assert counts == {why: 1}
 
 
 def test_command_adapter_non_object_json_raises_type_error() -> None:

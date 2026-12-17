@@ -20,10 +20,12 @@ from praxis.records import (
     DONE_REFUSAL,
     INVALID_VERDICTS,
     REJECTED_DRAFT,
+    REPLACEMENT_REFUSAL,
     SHA,
     VISIBILITIES,
     Issue,
     Replacement,
+    ReplacementRefusal,
     validated,
 )
 from praxis.sweep_day import SweepCalendar
@@ -95,12 +97,6 @@ PROPOSAL_REFUSED = "proposal refused by review"
 #: Leads a pending pull request's wait reason when its state read raised instead of answering: the
 #: item keeps waiting and the next pass reads GitHub again (`Ledger.settle_merges`).
 RECONCILE_RETRY = "reconcile retry: "
-#: Why intake refuses an issue filed from a proposal (`Ledger.replacements`): its typed record is
-#: absent, is not a `records.Replacement`, or is not the record its key names. Intake never falls
-#: back to the issue's Markdown body.
-REPLACEMENT_MISSING = "replacement record missing"
-REPLACEMENT_INVALID = "replacement record invalid"
-REPLACEMENT_MISMATCH = "replacement record does not match its key"
 #: The prefix of a review refusal of a proposal that met the contract. A proposal only reaches a
 #: reviewer after `proposal_issue` accepted it, so every such refusal is a reviewer's second opinion:
 #: it stops the item for a person (`AGENT_JOB_FAILED`), and this prefix makes it countable apart
@@ -374,6 +370,7 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold_usd double precisi
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS publication jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS pull integer;
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS replacement text;
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
@@ -417,9 +414,11 @@ def refused_drafts(evidence: list[object]) -> dict[str, Any]:
     `evidence` were located: `located` with at least one structured location, `unlocated` with none
     (their brief keeps patch order, `adapters.patch_brief`), and the given locations not recorded,
     by reason (`adapters.locate`); reviewer contract refusals (`invalid_verdicts`); and done claims
-    refused closure (`done_refusals`). A rise in `unlocated` or `dropped` points to a gate or reviewer
-    that gave missing or wrong locations. A rise in `invalid_verdicts` points to a reviewer emitter.
-    The `done_refusals` codes name the missing or unreadable closure evidence."""
+    refused closure (`done_refusals`); and filed proposals whose issues were not admitted from their
+    typed records (`replacement_refusals`). A rise in `unlocated` or `dropped` points to a gate or
+    reviewer that gave missing or wrong locations. A rise in `invalid_verdicts` points to a reviewer
+    emitter. The `done_refusals` codes name the missing or unreadable closure evidence; the
+    `replacement_refusals` codes name a file command that dropped a key or a record that was lost."""
     entries = [e for e in evidence if _is_dict(e)]
     records = [validated(REJECTED_DRAFT, e["rejected"]) for e in entries if "rejected" in e]
     dropped: dict[str, int] = {}
@@ -435,9 +434,14 @@ def refused_drafts(evidence: list[object]) -> dict[str, Any]:
         if "done_refusal" in entry:
             refused = validated(DONE_REFUSAL, entry["done_refusal"])
             done[refused] = done.get(refused, 0) + 1
+    replacements: dict[str, int] = {}
+    for entry in entries:
+        if "replacement_refusal" in entry:
+            why = validated(REPLACEMENT_REFUSAL, entry["replacement_refusal"])
+            replacements[why] = replacements.get(why, 0) + 1
     located = sum(bool(record["locations"]) for record in records)
     return {"located": located, "unlocated": len(records) - located, "dropped": dropped,
-            "invalid_verdicts": invalid, "done_refusals": done}
+            "invalid_verdicts": invalid, "done_refusals": done, "replacement_refusals": replacements}
 
 
 class Ledger:
@@ -522,40 +526,44 @@ class Ledger:
                             "ON CONFLICT DO NOTHING", (key, record.model_dump_json()))
         return keys
 
-    def replacements(self, keys: list[str]) -> dict[str, Replacement | str]:
-        """Each key's stored replacement, read with `model_validate_json`, or the reason intake
-        refuses its issue: no record (REPLACEMENT_MISSING), a record that is not one
-        (REPLACEMENT_INVALID), or one whose digest is not its key (REPLACEMENT_MISMATCH)."""
+    def replacements(self, keys: list[str]) -> dict[str, Replacement | ReplacementRefusal]:
+        """Each key's stored replacement, read with `model_validate_json`, or why its filed issue is
+        not admitted: no record, a record that is not one, or one whose digest is not its key."""
         stored = {row["key"]: row["record"] for row in self._execute(
             "SELECT key,record::text AS record FROM praxis.replacement WHERE key=ANY(%s)", (list(keys),))}
-        found: dict[str, Replacement | str] = {}
+        found: dict[str, Replacement | ReplacementRefusal] = {}
         for key in keys:
             if (document := stored.get(key)) is None:
-                found[key] = REPLACEMENT_MISSING
+                found[key] = "record_missing"
                 continue
             try:
                 record = Replacement.model_validate_json(document)
             except ValidationError:
-                found[key] = REPLACEMENT_INVALID
+                found[key] = "record_invalid"
                 continue
-            found[key] = record if record.key() == key else REPLACEMENT_MISMATCH
+            found[key] = record if record.key() == key else "record_mismatch"
         return found
 
-    def admit(self, issue: Issue, *, adopt_ready: bool = False) -> str:
+    def admit(self, issue: Issue, *, adopt_ready: bool = False, replacement: str | None = None) -> str:
         """Insert new work, explicitly adopt an unleased legacy ready issue, refresh the
         specification of this engine's own unleased ready row when intake reads it differently (its
         Files, Checks or marks changed), or return this engine's withdrawn row to the stage it was
         withdrawn from now that intake admits it again: ready, or needs_fix with its own failure
-        reason, so `requeue` applies the retry rules to it as before. Returns "admitted", "adopted",
-        "refreshed", "readmitted", or "" when nothing was written."""
+        reason, so `requeue` applies the retry rules to it as before. `replacement` is the key of the
+        typed record a filed issue's specification was read from (`Runner.admit_filed`): such a row's
+        specification is written only from that record, so an intake that reads the issue's body
+        never rewrites it. Returns "admitted", "adopted", "refreshed", "readmitted", or "" when
+        nothing was written."""
         specification = Json(issue.specification())
         rows = self._execute("""
             INSERT INTO praxis.issue_ledger
-              (repo,issue,stage,lane,owner,reason,since,updated_at,engine,specification,priority,history)
+              (repo,issue,stage,lane,owner,reason,since,updated_at,engine,specification,priority,history,
+               replacement)
             VALUES (%s,%s,'ready',%s,%s,'admitted',now(),now(),%s,%s,%s,
-                    jsonb_build_array(jsonb_build_object('stage','ready','at',now())))
+                    jsonb_build_array(jsonb_build_object('stage','ready','at',now())),%s)
             ON CONFLICT (repo,issue) DO UPDATE SET
               engine=EXCLUDED.engine, owner=EXCLUDED.owner, lane=EXCLUDED.lane,
+              replacement=EXCLUDED.replacement,
               stage=CASE WHEN praxis.issue_ledger.history->-1->>'from'='needs_fix'
                 AND praxis.issue_ledger.stage=%s THEN 'needs_fix' ELSE 'ready' END,
               specification=EXCLUDED.specification, priority=EXCLUDED.priority, updated_at=now(),
@@ -568,7 +576,10 @@ class Ledger:
                 'at',now(),'reason',CASE WHEN praxis.issue_ledger.engine=''
                   THEN 'adopted legacy ready issue' WHEN praxis.issue_ledger.stage=%s
                   THEN 'admitted again' ELSE 'specification refreshed' END))
-            WHERE praxis.issue_ledger.holder='' AND praxis.issue_ledger.lease_until IS NULL AND (
+            WHERE praxis.issue_ledger.holder='' AND praxis.issue_ledger.lease_until IS NULL
+              AND (praxis.issue_ledger.replacement IS NULL
+                   OR praxis.issue_ledger.replacement=EXCLUDED.replacement)
+              AND (
                 praxis.issue_ledger.stage='ready' AND (
                   %s AND praxis.issue_ledger.engine='' AND praxis.issue_ledger.owner='sweep'
                   OR praxis.issue_ledger.engine=%s
@@ -576,8 +587,8 @@ class Ledger:
                 OR praxis.issue_ledger.stage=%s AND praxis.issue_ledger.engine=%s)
             RETURNING (xmax=0) AS inserted, history->-1->>'reason' AS reason
             """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, specification,
-                  issue.priority, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, adopt_ready, ENGINE,
-                  WITHDRAWN, ENGINE))
+                  issue.priority, replacement, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN,
+                  adopt_ready, ENGINE, WITHDRAWN, ENGINE))
         if not rows:
             return ""
         if rows[0]["inserted"]:
@@ -1103,7 +1114,7 @@ class Ledger:
         result["refused_drafts"] = refused_drafts([row["evidence"] for row in self._execute("""
             SELECT h->'evidence' evidence FROM praxis.issue_ledger, jsonb_array_elements(history) h
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
-              AND (h->'evidence' ?| array['rejected','invalid_verdicts','done_refusal'])
+              AND (h->'evidence' ?| array['rejected','invalid_verdicts','done_refusal','replacement_refusal'])
             """, (ENGINE, start, end))])
         result[REVIEW_EXHAUSTED] = self._execute("""
             SELECT count(*) AS n FROM praxis.issue_ledger, jsonb_array_elements(history) h

@@ -2341,7 +2341,7 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
         assert (record["head"], record["locations"], record["dropped"]) == (head, [], {"invalid_verdict": 1})
     assert ledger.daily(datetime.now(UTC).date())["refused_drafts"] == {
         "located": form == "json", "unlocated": form == "plain", "dropped": record["dropped"],
-        "invalid_verdicts": {}, "done_refusals": {}}
+        "invalid_verdicts": {}, "done_refusals": {}, "replacement_refusals": {}}
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert run("other-api") == "needs_fix"  # The retry, by another model: it changes nothing.
     assert ledger.requeue_outcomes([("example/project", 1)], reason="retry", now=datetime.now(UTC),

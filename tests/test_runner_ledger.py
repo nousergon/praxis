@@ -15,9 +15,6 @@ import pytest
 
 from praxis.ledger import (
     ENGINE,
-    REPLACEMENT_INVALID,
-    REPLACEMENT_MISMATCH,
-    REPLACEMENT_MISSING,
     Claim,
     Issue,
     Ledger,
@@ -1446,33 +1443,21 @@ def test_eligibility_inputs_have_no_default_so_requeue_and_the_stale_count_canno
     assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
 
 
-def lost_file_replacement() -> Replacement:
+def stored_replacement() -> Replacement:
     return Replacement(repo="example/project", issue=ProposedIssue(
-        title="Add the service and its schema",
-        changes={"service.conf": "Declare the service", "schema.custom": "Declare its schema"},
-        inputs=[], acceptance=Acceptance(kind="file", target="service.conf", expected="names the schema")))
-
-
-def test_a_proposal_with_files_service_conf_and_schema_custom_keeps_both_files(ledger: Ledger) -> None:
-    """2026-12-16: a filed proposal whose files were `service.conf` and `schema.custom` came back from
-    the issue's Markdown body as `service.conf` alone. The typed record is stored under its key and
-    read back whole, so the item's files are the proposal's files."""
-    record = lost_file_replacement()
-    (key,) = ledger.record_replacements([record])
-    assert ledger.record_replacements([record]) == [key]  # Stored once; a retry rewrites nothing.
-    read = ledger.replacements([key])[key]
-    assert read == record
-    assert isinstance(read, Replacement)
-    assert read.specification()["files"] == ["service.conf", "schema.custom"]
+        title="Add the service", changes={"service.conf": "Declare the service"}, inputs=[],
+        acceptance=Acceptance(kind="file", target="service.conf", expected="names the schema")))
 
 
 def test_replacement_record_missing_invalid_or_not_matching_its_key_is_a_refusal(ledger: Ledger) -> None:
-    """Intake never falls back to the body: each way the typed record cannot be read is a reason."""
-    record = lost_file_replacement()
+    """Admission never falls back to the body: each way the typed record cannot be read is a reason.
+    A stored key is written once."""
+    record = stored_replacement()
     (key,) = ledger.record_replacements([record])
+    assert ledger.record_replacements([record]) == [key]
     other = Replacement(repo="example/other", issue=record.issue)
     ledger.execute("INSERT INTO praxis.replacement (key,record) VALUES (%s,%s),(%s,%s)",
                    ("a" * 64, '{"repo": "example/project"}', "b" * 64, other.model_dump_json()))
     assert ledger.replacements(["c" * 64, "a" * 64, "b" * 64, key]) == {
-        "c" * 64: REPLACEMENT_MISSING, "a" * 64: REPLACEMENT_INVALID, "b" * 64: REPLACEMENT_MISMATCH,
+        "c" * 64: "record_missing", "a" * 64: "record_invalid", "b" * 64: "record_mismatch",
         key: record}

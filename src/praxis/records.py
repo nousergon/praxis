@@ -44,6 +44,8 @@ VISIBILITIES: tuple[Visibility, ...] = get_args(Visibility)
 MARK = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: An exact commit: the one declaration of a head SHA's form.
 SHA = re.compile(r"[0-9a-f]{40}")
+#: A replacement record's key (`Replacement.key`): the SHA-256 of its canonical JSON, in hex.
+KEY = re.compile(r"[0-9a-f]{64}")
 #: A commit as a person names it: 7 to 40 lowercase hex digits.
 COMMIT = re.compile(r"[0-9a-f]{7,40}")
 #: Every character `str.isspace` calls blank, spelled out: the shorthand `\s` means a different set
@@ -154,6 +156,7 @@ NodeId = Annotated[str, _Pattern(rf"^[^:{BLANKS}][^:\n]*::[^:{BLANKS}][^\n]*{END
 #: An integer; an integral JSON float (`1.0`) is that integer, as the published schema allows.
 Whole = Annotated[int, BeforeValidator(_integral)]
 Positive = Annotated[int, Field(ge=1), BeforeValidator(_integral)]
+Key = Annotated[str, _Pattern(_whole(KEY))]
 
 
 def _aware(value: str | None) -> str | None:
@@ -469,10 +472,11 @@ class Proposal(BaseModel):
 
 class Replacement(BaseModel):
     """A reviewed replacement issue: the repository it targets and the typed issue an agent job
-    proposed. The one home of a proposal from Praxis to the tracker and back: the runner stores it
-    under `key` before filing (`Ledger.record_replacements`), the operator files the Markdown
-    `body` rendered from it for people with that key, and intake reads it back by the key
-    (`Ledger.replacements`), never from the body (2026-12-16: a proposal whose files were
+    proposed. The one home of a replacement's specification: the runner stores it under `key`
+    before filing (`Ledger.record_replacements`), the operator files the Markdown `body` rendered
+    from it for people and answers each issue's number with its key (`FileReceipt`), and the runner
+    admits each filed issue from the record that key names (`Ledger.replacements`), never from the
+    body (2026-12-16: a proposal whose files were
     `service.conf` and `schema.custom` came back from the body as `service.conf` alone)."""
     model_config = CONTRACT
     repo: Annotated[str, _Pattern(_whole(REPO))]
@@ -506,6 +510,30 @@ class Replacement(BaseModel):
         """The ledger item's files, checks and acceptance (`Issue`), from this record alone."""
         return {"files": list(self.issue.changes), "checks": [self.issue.acceptance.target.strip()],
                 "acceptance": [self.acceptance()]}
+
+
+class FiledIssue(BaseModel):
+    """One issue the operator's file command filed: its number in the tracker and the key of the
+    typed record (`Replacement.key`) it was filed from."""
+    model_config = CONTRACT
+    issue: Positive
+    key: Key
+
+
+class FileReceipt(BaseModel):
+    """The file command's whole answer: it filed, and each filed issue's number and record key. A
+    receipt without a key for an issue is not one, so a filed issue is never admitted from its body."""
+    model_config = CONTRACT
+    filed: Literal[True]
+    issues: Annotated[list[FiledIssue], Field(min_length=1)]
+
+
+#: Why the runner did not admit a filed proposal's issues (`run.Runner.admit_filed`): the receipt is
+#: not a `FileReceipt`, its keys are not the keys sent, or a key's stored record is absent, is not a
+#: `Replacement`, or is not the record the key names (`Ledger.replacements`). Counted daily as
+#: `refused_drafts.replacement_refusals`.
+ReplacementRefusal = Literal["receipt_invalid", "key_dropped", "record_missing", "record_invalid",
+                             "record_mismatch"]
 
 
 #: A drafter's structured final answer when it changes nothing: a done claim or a proposal, told
@@ -592,6 +620,8 @@ INVALID_VERDICTS: TypeAdapter[dict[VerdictRefusal, int]] = TypeAdapter(
 REPORT_LINE: TypeAdapter[PhaseReport | OtherReport] = TypeAdapter(
     Annotated[PhaseReport | OtherReport, Field(discriminator="report_type")])
 DONE_REFUSAL: TypeAdapter[DoneRefusal] = TypeAdapter(DoneRefusal)
+REPLACEMENT_REFUSAL: TypeAdapter[ReplacementRefusal] = TypeAdapter(ReplacementRefusal)
+FILE_RECEIPT: TypeAdapter[FileReceipt] = TypeAdapter(FileReceipt)
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
 LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
 REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
