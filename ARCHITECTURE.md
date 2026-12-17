@@ -14,6 +14,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
 | `work_policy.py` | Resolving a validated work policy's lane scopes and orders over configured execution settings, shared by the runner and native adapters |
 | `records.py` | The typed records read from outside the process (work policy, ledger item, a refused draft and its SARIF-style locations, the review and drafter answer contracts, the landing gate's tagged document (green, red, could_not_run) and its refusal codes, a reviewer call's refusal codes, done checks and their refusal codes, and pytest report-log lines), their validation, refusal text naming each failed field, and the one generator of the shipped JSON Schemas, with the strict structured-output check on answer schemas |
+| `issue_spec.py` | Issue-body sections, repository targeting and intake marks |
 | `verdict.py` | Reviewer answers: the forced verdict tool, each transport's typed envelope, and review verdict validation and classification (`verdict_refusal`) |
 | `credit.py` | The credit lane's thin caller of the router's `messages` command; the loopback route check and bounded read the chat client uses |
 | `credit_tools.py` | The credit-lane read, edit and test tool loop for drafting, and its conversation compaction |

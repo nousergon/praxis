@@ -26,6 +26,7 @@ from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE
 from praxis.github import API, http_transport, open_pull_request, open_redesign_issue, pull_state
 from praxis.github import Transport as GitHubTransport
+from praxis.issue_spec import RED_LINE_MARK
 from praxis.ledger import SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
@@ -78,8 +79,6 @@ AdapterStep = Literal["budget", "draft", "review", "check", "land", "state", "pr
 ADAPTER_STEPS: tuple[AdapterStep, ...] = (
     "budget", "draft", "review", "check", "land", "state", "probe", "release", "close", "file", "redesign",
 )
-#: The item mark whose pull request is never handed to auto-merge: a person merges it.
-RED_LINE_MARK = "red_line"
 
 
 def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
