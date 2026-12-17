@@ -109,3 +109,91 @@ def test_no_timer_unit_is_shipped() -> None:
     """The sweep is an always-on per-lane worker; a timer would bring back the 20-minute slot."""
     timers = [p for p in ROOT.rglob("*.timer") if ".git" not in p.parts]
     assert timers == []
+
+
+#: The one JSON Lines reader: an `events` CLI's stdout is JSON Lines, every line a whole document,
+#: read strictly (`verdict.cli_rows`); any other per-line parse of output is scavenging.
+JSON_LINES_READER = ("verdict.py", "cli_rows")
+PARSERS = frozenset({"loads", "model_validate_json", "validate_json"})
+OUTPUT = re.compile(r"\b(?:std(?:out|err)|err|errors|output)\b")
+
+
+def text_scavenging(source: str, module: str = "x.py") -> list[str]:
+    """Pure. Each place `source` recovers structure from process output text: a search for an
+    opening brace (`find("{")`, `rfind`, `index`, `rindex`), a decoder's `raw_decode`, a document
+    parsed per output line (`for line in out.splitlines(): json.loads(line)`, or a comprehension)
+    outside the one JSON Lines reader, a document or field read from one line of output
+    (`json.loads(lines[-1])`, `splitlines()[-1]`, `lines[-1].partition(":")`), a regular expression
+    that matches a brace or runs over a process's stdout, stderr or output. The rules of the
+    nous-ergon-ops gate guard, applied to every Praxis module."""
+    found: list[str] = []
+    tree = ast.parse(source)
+    lines_names = {target.id for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                   and "splitlines(" in ast.unparse(node.value)
+                   for target in node.targets if isinstance(target, ast.Name)}
+    reader = {id(node) for function in ast.walk(tree) if isinstance(function, ast.FunctionDef)
+              and (module, function.name) == JSON_LINES_READER for node in ast.walk(function)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            name = node.func.attr
+            first = node.args[0] if node.args else None
+            if name in {"find", "rfind", "index", "rindex"} and isinstance(first, ast.Constant) \
+                    and first.value in ("{", "["):
+                found.append(f"line {node.lineno}: {name}({first.value!r})")
+            if name == "raw_decode":
+                found.append(f"line {node.lineno}: raw_decode")
+            if name in {"compile", "search", "match", "fullmatch", "findall"} \
+                    and isinstance(first, ast.Constant) and isinstance(first.value, str) \
+                    and re.search(r"(?<!\$)(?<!\\\{)\\\{|\[\{]", first.value):
+                found.append(f"line {node.lineno}: regex over a brace")
+            if node.args:
+                argument = ast.unparse(node.args[0])
+                if name in PARSERS and (isinstance(node.args[0], ast.Subscript)
+                                        or "splitlines" in argument or "[-1]" in argument):
+                    found.append(f"line {node.lineno}: {name} over one line of output")
+                if name in {"search", "match", "fullmatch", "findall", "finditer"} and any(
+                        OUTPUT.search(ast.unparse(arg)) for arg in node.args):
+                    found.append(f"line {node.lineno}: regex over process output")
+        if isinstance(node, (ast.For, ast.comprehension)) and id(node) not in reader \
+                and "splitlines" in ast.unparse(node.iter):
+            body = node if isinstance(node, ast.For) else node.iter
+            scope = [body] if isinstance(node, ast.For) else [
+                n for n in ast.walk(tree) if isinstance(n, (ast.ListComp, ast.GeneratorExp, ast.SetComp))
+                and node in n.generators]
+            if any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and n.func.attr in PARSERS
+                   for s in scope for n in ast.walk(s)):
+                found.append(f"line {node.iter.lineno}: a document parsed per output line")
+        if isinstance(node, ast.Subscript) and ast.unparse(node.slice) == "-1" and (
+                (isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute)
+                 and node.value.func.attr == "splitlines")
+                or (isinstance(node.value, ast.Name) and node.value.id in lines_names)):
+            found.append(f"line {node.lineno}: last line of output")
+    return found
+
+
+def test_the_text_scavenging_guard_catches_each_pattern_the_reviews_found() -> None:
+    assert text_scavenging('start = stdout.find("{")\n')
+    assert text_scavenging('start = text.rfind("{")\n')
+    assert text_scavenging("import json\nobj, end = json.JSONDecoder().raw_decode(text)\n")
+    assert text_scavenging("import json\nfor line in reversed(text.splitlines()):\n    json.loads(line)\n")
+    assert text_scavenging("import json\nrows = [json.loads(line) for line in out.splitlines()]\n")
+    assert text_scavenging('import re\nre.search(r"\\{.*\\}", out)\n')
+    assert not text_scavenging('import re\nre.compile(r"^\\$\\{\\{ x \\}\\}$")\n')
+    assert not text_scavenging("import json\njson.loads(path.read_text())\n")
+    assert text_scavenging("import json\nlines = out.splitlines()\njson.loads(lines[-1])\n")
+    assert text_scavenging("value = proc.stdout.strip().splitlines()[-1]\n")
+    assert text_scavenging("M.model_validate_json(lines[-1] if lines else '')\n")
+    assert text_scavenging('lines = text.rstrip().splitlines()\n'
+                           'name, _, d = (lines[-1] if lines else "").partition(":")\n')
+    assert text_scavenging("GATE_STEP.search(stderr)\n")
+    assert text_scavenging("PATTERN.search(proc.stdout)\n")
+    reader = "def cli_rows(out):\n    return [M.model_validate_json(line) for line in out.splitlines()]\n"
+    assert text_scavenging(reader) and not text_scavenging(reader, "verdict.py")
+
+
+def test_no_praxis_module_reads_structure_out_of_process_output_text() -> None:
+    """The class two cross-family reviews of praxis#94 failed: a verdict, a failure or a report
+    recovered from one line of stdout or stderr. Each must be a whole typed document
+    (`GateVerdict`, `StepFailure`, `RunReport`, `CliRow`)."""
+    assert {p.name: found for p in SOURCES if (found := text_scavenging(p.read_text(), p.name))} == {}

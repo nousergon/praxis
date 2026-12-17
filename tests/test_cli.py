@@ -121,3 +121,71 @@ def test_agent_lanes_are_listed_models_with_both_commands(
     monkeypatch.setattr(sys, "argv", ["praxis-run", "--config", str(config), "--dry-run"])
     with pytest.raises(ValueError, match=error):
         main()
+
+
+def test_a_worker_pass_writes_its_report_as_one_typed_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The ops host reads a pass's outcome from `--result-file` (`records.RunReport`), never from
+    stdout's last line; a stale file from an earlier pass is removed first, so a pass that dies
+    before its report leaves no file to misread."""
+    from praxis import run as run_mod
+    from praxis.records import RUN_REPORT, CycleReport
+
+    class Pass:
+        lane = "codex"
+        reason = "review did not pass"
+        trace_spool = None
+        ledger = Ledger("postgres://unused-lazy")
+        def once(self) -> str:
+            return "needs_fix"
+
+        def agent_lanes(self) -> tuple[dict[str, list[str]], ...]:
+            return ()
+
+    def bare_runner(config: dict[str, object], args: argparse.Namespace) -> Pass:
+        return Pass()
+
+    def no_day(self: Ledger, day: date, *, old_engine_lines: int, package_lines: int,
+               agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, object]:
+        return {}
+
+    monkeypatch.setattr(run_mod, "runner", bare_runner)
+    monkeypatch.setattr(Ledger, "publish_daily", no_day)
+    config, result = tmp_path / "config.json", tmp_path / "result.json"
+    config.write_text(json.dumps({"dsn_env": "PRAXIS_TEST_DSN", "command_timeout_seconds": 1,
+                                  "lease_seconds": 64, "sweep_day": {"timezone_name": "UTC", "start_hour": 0},
+                                  "commands": {}, "old_engine_files": [], **ORDERS}))
+    monkeypatch.setenv("PRAXIS_TEST_DSN", "postgres://unused-lazy")
+    monkeypatch.setattr(sys, "argv", ["praxis-run", "--config", str(config), "--result-file", str(result)])
+    assert main() == 1
+    assert RUN_REPORT.validate_json(result.read_bytes()) == CycleReport(
+        kind="cycle", lane="codex", result="needs_fix", reason="review did not pass")
+    assert json.loads(capsys.readouterr().out)["result"] == "needs_fix"  # Stdout stays for people.
+    result.write_text("stale")
+
+    def broken(config: dict[str, object], args: argparse.Namespace) -> Pass:
+        raise ValueError("no database")
+
+    monkeypatch.setattr(run_mod, "runner", broken)
+    with pytest.raises(ValueError, match="no database"):
+        main()
+    assert not result.exists()
+    monkeypatch.setattr(sys, "argv", ["praxis-run", "--config", str(config), "--dry-run",
+                                      "--result-file", str(result)])
+    with pytest.raises(ValueError, match="--result-file reports a probe, a canary or a worker pass"):
+        main()
+
+
+def test_a_probe_report_is_typed_from_the_probe() -> None:
+    """The probe and canary reports carry exactly what the ops host reads (model, family, route,
+    stop, sent, ok), typed; a refused route has no family."""
+    from praxis.records import RUN_REPORT, ProbeReport
+    from praxis.run import probe_report
+    refused = probe_report({"model": "m", "route": "refused: Refusal: agent command not installed",
+                            "stop": "allowed", "ok": False})
+    assert refused == ProbeReport(kind="probe", model="m", family=None, route=refused.route,
+                                  stop="allowed", sent=False, ok=False)
+    sent = probe_report({"model": "m", "family": "f", "route": "resolved", "sent": True, "usage": {},
+                         "stop": "allowed", "ok": True})
+    assert RUN_REPORT.validate_json(RUN_REPORT.dump_json(sent)) == sent
