@@ -95,7 +95,7 @@ class Gemini(Adapters):
                 self.meet.wait(timeout=30)
             if self.fail:
                 raise RuntimeError("provider outage")
-            return {"head": HEAD, "verdict": "pass", "family": "google", "reason": "ok"}
+            return {"head": HEAD, "verdict": "pass", "family": "google", "reason": "ok", "findings": []}
         return super().invoke(step, payload)
 
 

@@ -197,6 +197,9 @@ table with its draft and review orders ([the model table](credit-lane.md#the-mod
   environment variable that holds the token, and optionally api for a non-public endpoint).
 
 Every command consumes JSON on stdin and emits one JSON object. No shell is involved.
+A `review` command returns the [review verdict](../src/praxis/review_verdict.schema.json) with
+the exact head from stdin and the reviewer's `family` alongside it. The runner records refused
+verdicts in `invalid_verdicts`.
 The outer command deadline kills the process group. The fixed lease must cover all four
 effectful command deadlines plus at least 60 seconds. Worktrees remain available for diagnosis.
 The optional `state` step receives `{"repo", "pull"}` and answers `{"state"}` from GitHub; the

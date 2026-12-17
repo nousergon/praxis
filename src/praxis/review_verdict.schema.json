@@ -62,7 +62,7 @@
     }
   },
   "additionalProperties": false,
-  "description": "A reviewer's answer, parsed only by `model_validate_json` (`verdict.review_verdict`); its JSON\nSchema (`REVIEW_VERDICT_SCHEMA`) is the credit transport's forced tool input and is shipped for a\nCLI's output schema, so it is an answer schema: every field required, none defaulted (`STRICT`).",
+  "description": "A reviewer's answer for the head supplied in validation context. Its JSON Schema is\nthe credit tool input and the CLI output schema, with every field required (`STRICT`).",
   "properties": {
     "findings": {
       "items": {

@@ -1211,7 +1211,7 @@ def test_adopt_refreshed_requires_a_new_review_at_the_new_head(ledger: Ledger) -
             if step == "review":
                 assert payload["draft_family"] == "openai"
                 assert payload["reviewer"] == "claude-api"
-                return {"head": payload["head"], "family": "anthropic", "verdict": "pass"}
+                return {**super().invoke(step, payload), "head": payload["head"]}
             if step == "check":
                 return {"head": payload["head"], "passed": True}
             if step == "land":

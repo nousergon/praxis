@@ -25,6 +25,7 @@ from pydantic import (
     GetJsonSchemaHandler,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     model_validator,
     with_config,
 )
@@ -314,9 +315,8 @@ class Finding(BaseModel):
 
 
 class ReviewVerdict(BaseModel):
-    """A reviewer's answer, parsed only by `model_validate_json` (`verdict.review_verdict`); its JSON
-    Schema (`REVIEW_VERDICT_SCHEMA`) is the credit transport's forced tool input and is shipped for a
-    CLI's output schema, so it is an answer schema: every field required, none defaulted (`STRICT`)."""
+    """A reviewer's answer for the head supplied in validation context. Its JSON Schema is
+    the credit tool input and the CLI output schema, with every field required (`STRICT`)."""
     model_config = CONTRACT
     #: The exact head reviewed; a CLI or chat reviewer must name it (`adapters.review`), null when the
     #: transport binds the head itself (the credit tool call).
@@ -326,11 +326,16 @@ class ReviewVerdict(BaseModel):
     findings: list[Finding]
 
     @model_validator(mode="after")
-    def _consistent(self) -> ReviewVerdict:
-        if self.verdict == "findings" and not self.findings:
-            raise ValueError("a findings verdict gives at least one finding")
+    def _check_verdict(self, info: ValidationInfo) -> ReviewVerdict:
         if self.verdict == "pass" and self.findings:
             raise ValueError("a pass verdict cannot have blocking findings")
+        if self.verdict == "findings" and not self.findings:
+            raise ValueError("a findings verdict gives at least one finding")
+        context: dict[str, object] = info.context or {}
+        expected = context.get("head")
+        if expected is None or (self.head != expected and
+                                not (self.head is None and context.get("head_bound") is True)):
+            raise PydanticCustomError("wrong_head", "review did not name the exact head")
         return self
 
 
@@ -460,6 +465,17 @@ class RejectedDraft(TypedDict):
     branch: Text
     locations: list[Location]
     dropped: dict[DropReason, Annotated[int, Field(ge=1)]]
+
+
+class ReviewStepResult(ReviewVerdict):
+    """A review verdict returned alongside metadata from the adapter step."""
+    family: str | None = None
+    usage: dict[str, object] | None = None
+    model: str | None = None
+    proposal_checked: bool = False
+    locations: list[Location] = []
+    dropped: dict[DropReason, Annotated[int, Field(ge=1)]] = {}
+    rejected: RejectedDraft | None = None
 
 
 def _legacy_rejected_draft(value: object) -> object:

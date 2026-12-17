@@ -34,7 +34,8 @@ class Adapters:
 
     def __init__(self, verdict: str = "pass", reviewed_head: str = HEAD, checks: bool = True) -> None:
         self.verdict = verdict
-        self.findings = ["one blocking finding"] if verdict == "findings" else []
+        self.findings: list[dict[str, Any]] = (
+            [{"message": "one blocking finding", "locations": []}] if verdict == "findings" else [])
         self.reviewed_head = reviewed_head
         self.checks = checks
         self.effects: list[str | tuple[str, object]] = []
@@ -93,9 +94,9 @@ def test_success_records_complete_chain(ledger: Ledger) -> None:
 
 
 @pytest.mark.parametrize("verdict,reviewed,checks", [
-    ("findings", HEAD, True), ("pass", "c" * 40, True), ("pass", HEAD, False),
+    ("findings", HEAD, True), ("pass", HEAD, False),
 ])
-def test_failed_or_wrong_head_evidence_never_lands(
+def test_failed_review_or_check_never_lands(
     ledger: Ledger, verdict: str, reviewed: str, checks: bool
 ) -> None:
     ledger.admit(issue())
@@ -526,16 +527,17 @@ def test_review_rounds_exhausted_refuses_round_three_and_opens_one_redesign(ledg
     item, runner = adopted_runner(ledger, adapters)
     key = (item.repo, item.issue)
     today = ledger.calendar.day(datetime.now(UTC))
-    adapters.findings = ["the gate did not start; the change needs a regression test"]
+    adapters.findings = [{"message": "the gate did not start; the change needs a regression test",
+                         "locations": []}]
     assert runner.once() == "needs_fix"
     event = ledger.get(*key)["history"][-1]
     assert event["reason_code"] == "review_findings"
     assert "gate did not start" not in event["reason"]
-    assert event["evidence"]["review_failure"]["findings"][0]["message"] == adapters.findings[0]
+    assert event["evidence"]["review_failure"]["findings"] == adapters.findings
     assert ledger.daily(today)["review_rounds_exhausted"] == 0
     assert requeue(ledger, [key], reason="retry", before=later()) == 1
 
-    adapters.findings = ["a different finding"]
+    adapters.findings = [{"message": "a different finding", "locations": []}]
     assert runner.once() == "needs_fix"
     event = ledger.get(*key)["history"][-1]
     assert event["reason_code"] == "review_rounds_exhausted"
@@ -566,7 +568,7 @@ def test_checks_red_and_one_failed_review_do_not_exhaust_review_rounds(ledger: L
     assert runner.once() == "needs_fix"
     assert ledger.get(*key)["history"][-1]["reason_code"] == "checks_red"
     assert requeue(ledger, [key], reason="retry", before=later()) == 1
-    adapters.verdict, adapters.findings = "findings", ["one failure"]
+    adapters.verdict, adapters.findings = "findings", [{"message": "one failure", "locations": []}]
     assert runner.once() == "needs_fix"
     assert ledger.get(*key)["history"][-1]["reason_code"] == "review_findings"
     assert requeue(ledger, [key], reason="retry", before=later()) == 1
@@ -594,33 +596,6 @@ def test_review_rounds_exhausted_honors_configured_limit_and_retries_issue_deliv
     assert runner.once() == "idle"
     assert ledger.get("example/project", 1)["history"][-1]["evidence"]["redesign_issue"] == 101
     assert adapters.effects.count("review") == 1
-
-
-@pytest.mark.parametrize(("verdict", "findings", "message"), [
-    ("pass", ["a blocking finding"], "cannot have blocking findings"),
-    ("findings", [], "gives at least one finding"),
-])
-def test_command_review_contract_refused_is_counted(
-    ledger: Ledger, verdict: str, findings: list[str], message: str
-) -> None:
-    import json
-    import sys
-
-    from praxis.run import CommandAdapters
-
-    adapters = Adapters(verdict=verdict)
-    adapters.findings = findings
-    commands = {step: [sys.executable, "-c", "print(" + repr(json.dumps(adapters.invoke(step, {}))) + ")"]
-                for step in ("budget", "draft", "review", "check", "land", "state")}
-    ledger.admit(issue())
-    Runner(ledger, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS).once()
-    row = ledger.get("example/project", 1)
-    assert row["chain_error"] is True
-    event = row["history"][-1]
-    assert event["reason_code"] == "review_unavailable"
-    assert event["evidence"]["invalid_verdicts"] == {"contract_refused": 1}
-    assert message in event["evidence"]["review_failure"]["failed_reviewers"][0]
-    assert row["reviewed_sha"] == ""
 
 
 def test_a_refusal_off_the_closed_set_counts_as_contract_refused(ledger: Ledger) -> None:

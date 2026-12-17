@@ -47,11 +47,11 @@ from praxis.records import (
     CycleReport,
     ProbeReport,
     Refused,
-    ReviewVerdict,
+    ReviewStepResult,
     StepFailure,
-    refusal,
     validated,
 )
+from praxis.verdict import verdict_refusal
 
 DEFAULT_REVIEW_ROUND_LIMIT = 2
 
@@ -162,31 +162,20 @@ def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str,
     record = validated(REJECTED_DRAFT, {"head": head, "branch": branch,
                                         "locations": evidence.get("locations") or [],
                                         "dropped": evidence.get("dropped") or {}})
-    return {**{k: v for k, v in evidence.items() if k not in ("locations", "dropped", "rules")},
+    return {**{k: v for k, v in evidence.items() if k not in ("locations", "dropped")},
             "rejected": REJECTED_DRAFT.dump_python(record, mode="json")}
 
 
-def review_result(result: dict[str, Any]) -> Refused | None:
-    """Apply the model's verdict contract to the adapter's answer as well."""
-    findings: object = result.get("findings", [])
-    if _is_list(findings):
-        no_locations: list[object] = []
-        findings = [{"message": finding, "locations": no_locations} if isinstance(finding, str) else finding
-                    for finding in findings]
+def review_result(result: dict[str, Any], head: str) -> Refused | None:
+    """Validate the adapter's whole result at the requested head."""
     try:
         if "invalid_verdict" in result:
             return Refused.model_validate(result["invalid_verdict"])
-        answer = ReviewVerdict.model_validate({
-            "head": result.get("head"), "verdict": result.get("verdict"),
-            "reason": result.get("reviewer_reason", result.get("reason", "No explanation supplied")),
-            "findings": findings,
-        })
+        answer = ReviewStepResult.model_validate(result, context={"head": head})
     except ValidationError as exc:
-        return Refused(code="contract_refused", detail="review verdict refused: " + refusal(exc))
-    result.pop("reason", None)
-    result.pop("rules", None)
+        return verdict_refusal(exc)
+    del result["reason"]
     result["reviewer_reason"] = answer.reason
-    result["findings"] = [finding.model_dump(mode="json", exclude_none=True) for finding in answer.findings]
     return None
 
 
@@ -475,7 +464,7 @@ class Runner:
                 failures.append(f"{reviewer}: " + (str(exc) if isinstance(exc, CommandFailed)
                                                    else type(exc).__name__))
             else:
-                refused = review_result(review)
+                refused = review_result(review, payload["head"])
                 if refused is not None:
                     # No verdict to keep (`adapters.GitAdapters.ask`, the one place each is decided,
                     # or the command adapter contract): the next reviewer is asked, and the
@@ -740,7 +729,7 @@ class Runner:
                                      "failed_reviewers": exc.failures}, head, branch)
             return "needs_fix", self.refuse_review(
                 claim, written, str(exc), "review_unavailable")
-        if (review.get("head") != head or review.get("family") != self.review_family
+        if (review.get("family") != self.review_family
                 or (not waiver and review.get("family") == self.draft_family)
                 or review.get("verdict") != ("waived" if waiver else "pass")):
             written = refused_draft(review, head, branch)
@@ -800,7 +789,7 @@ class Runner:
             reason = "found_done_gate_green"
         else:
             review = self.review(claim, payload, reviewers)
-            if (review.get("head") != base or review.get("family") != self.review_family
+            if (review.get("family") != self.review_family
                     or review.get("family") == self.draft_family or review.get("verdict") != "pass"):
                 return "needs_fix", self.fail(claim, review, reason=PROPOSAL_REFUSED)
             evidence = {"proposal": found, "review": review}

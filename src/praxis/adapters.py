@@ -56,7 +56,7 @@ from praxis.records import (
     validated,
 )
 from praxis.telemetry import Spool, receipt
-from praxis.verdict import VERDICT_TOOL, OutputForm, cli_rows, cli_text, envelope, review_verdict
+from praxis.verdict import VERDICT_TOOL, OutputForm, cli_rows, cli_text, envelope, verdict_refusal
 
 AdapterStep = Literal["budget", "draft", "review", "check", "land", "state", "probe", "release", "close",
                       "file", "redesign"]
@@ -1197,11 +1197,9 @@ class GitAdapters:
         self.pinned(payload)
         # History keeps the findings' messages for display; their locations live only in the
         # refused draft's record, filtered once (`located`, then `run.refused_draft`).
-        result = {**called, "verdict": answer.verdict, "reviewer_reason": answer.reason,
+        result = {**called, "verdict": answer.verdict, "reason": answer.reason,
                   "findings": [finding.model_copy(update={"locations": []}).model_dump(
                       mode="json", exclude_none=True) for finding in answer.findings]}
-        if found or offer or answer.verdict == "pass":
-            return result
         return {**result, **self.located(tree, base, payload["head"],
                                          [loc for finding in answer.findings for loc in finding.locations])}
 
@@ -1244,11 +1242,10 @@ class GitAdapters:
         except ValueError as exc:
             return Refused(code="malformed_envelope", detail=failure_tail(str(exc))), usage, model
         try:
-            verdict = review_verdict(text)
-        except ValueError as exc:
-            return Refused(code="contract_refused", detail=failure_tail(str(exc))), usage, model
-        if transport != "credit" and verdict.head != head:
-            return Refused(code="wrong_head", detail="review did not name the exact head"), usage, model
+            verdict = ReviewVerdict.model_validate_json(
+                text, context={"head": head, "head_bound": transport == "credit"})
+        except ValidationError as exc:
+            return verdict_refusal(exc), usage, model
         return verdict, usage, model
 
     def refusal(self, payload: dict[str, Any], tree: Path) -> str | None:
@@ -1388,9 +1385,8 @@ class GitAdapters:
                                   "sent": False}
         if payload.get("send") is True:
             head = "0" * 40
-            asked = ReviewVerdict(head=head, verdict="pass", reason="probe", findings=[])
             prompt = ("This is a connectivity probe. Reply with only this JSON object: "
-                      + asked.model_dump_json())
+                      + json.dumps({"head": head, "verdict": "pass", "reason": "probe", "findings": []}))
             with tempfile.TemporaryDirectory() as tree:
                 answer, usage, model = self.ask(name, Path(tree), prompt, payload, head)
             if isinstance(answer, Refused) or answer.verdict != "pass":
