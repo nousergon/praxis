@@ -180,6 +180,18 @@ def test_draft_step_deadline_reached_before_the_landing_gate_ran_green(tmp_path:
         "draft step deadline reached before the landing gate ran green")
 
 
+def test_draft_step_deadline_reached_during_a_credit_turn_leaves_edits_ungated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import praxis.credit_tools as tools
+    clock = iter([0.0, 0.0, 0.0, 2.0])
+    monkeypatch.setattr(tools.time, "monotonic", lambda: next(clock))
+    reason = tools.draft(model([WRITE, FINISH]), tmp_path, PAYLOAD, "task",
+                         checks=lambda: pytest.fail("gated after the deadline"), deadline=1.0)
+    assert reason.startswith(tools.DEADLINE)
+    assert (tmp_path / "example.py").read_text() == "after"
+
+
 DEADLINE_TURNS: list[dict[str, Any]] = [
     FINISH,
     {"stop_reason": "tool_use", "content": [
@@ -194,7 +206,7 @@ def test_draft_step_deadline_reached_with_the_landing_gate_red(
     """The step's time runs out while the gate is red, by the runner's run on a finish or by the
     model's run_checks: a needs_fix whose reason names the red checks, never a killed step."""
     import praxis.credit_tools as tools
-    clock = iter([0.0, 0.0, 2.0])
+    clock = iter([0.0, 0.0, 0.0, 0.0, 2.0])
     monkeypatch.setattr(tools.time, "monotonic", lambda: next(clock))
     why = tools.draft(model([WRITE, turn]), tmp_path, PAYLOAD, "task",
                       checks=lambda: "tests red: failing: tests/test_x.py::test_y\noutput", deadline=1.0)

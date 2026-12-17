@@ -355,7 +355,8 @@ def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(le
 
 CHECKS_FAILURE = "draft refused before push: draft checks red: tests red | failing: test_total"
 DRAFT_FAILURE = "draft: ValueError"
-GATE = "draft: adapter command failed: python exited 1: TimeoutExpired"
+GATE = ('draft: adapter command failed: python exited 1: GateCouldNotRun: python '
+        'exited 2: {"error": "TimeoutExpired"}')
 CLOSED_PULL = "pull request closed unmerged: https://github.example/pull/7"
 FAILED_PROPOSAL = "agent job failed: proposal refused by review: the split leaves out refunds"
 
@@ -705,7 +706,6 @@ def test_a_setup_failed_before_a_model_call_never_spends_one_of_the_items_attemp
     "draft refused before push: draft checks red: the landing gate did not finish before the "
     "draft step deadline",
     "checks did not pass at the exact head: the landing gate did not start before the step deadline",
-    "draft: adapter command failed: python exited 1: TimeoutExpired",
 ])
 def test_a_gate_that_never_judged_the_draft_never_spends_one_of_the_items_attempts(
     ledger: Ledger, never_judged: str,

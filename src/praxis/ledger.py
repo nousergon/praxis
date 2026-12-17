@@ -61,12 +61,12 @@ ENGINE = "praxis-run"
 SETUP_FAILURE = (r"^(setup failed before a model call|draft: adapter command failed: python exited 1: "
                  r"(CommandFailed: git exited [0-9]{1,3}|OSError)$)")
 #: A needs_fix whose landing gate never judged the draft: it could not run (GateCouldNotRun: a
-#: timeout, a host permit wait that expired, a crashed checker), it ran out of the step's time or
-#: never started, or the draft step itself timed out. Like a setup failure it says nothing about the
-#: item, so it never spends the one retry (2026-12-11: gates sharing one memory-capped service
-#: failed this way on 31 of 229 ready needs_fix rows, 14 of which had already spent their retry).
-GATE_NEVER_JUDGED = (r"(GateCouldNotRun: |the landing gate did not (finish before|start)"
-                     r"|^draft: adapter command failed: python exited 1: TimeoutExpired$)")
+#: timeout, a host permit wait that expired, a crashed checker), or it ran out of the step's time or
+#: never started. Like a setup failure it says nothing about the item, so it never spends the one
+#: retry (2026-12-11: gates sharing one memory-capped service failed this way on 31 of 229 ready
+#: needs_fix rows, 14 of which had already spent their retry). A drafter that ran out of the step's
+#: time is not this: it is `credit_tools.DEADLINE`, a counted `draft_failed`.
+GATE_NEVER_JUDGED = r"(GateCouldNotRun: |the landing gate did not (finish before|start))"
 #: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
 #: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.
 WAITING_ON_MERGE = "waiting on merge"
