@@ -59,6 +59,7 @@ def test_every_shipped_answer_schema_is_in_the_strict_structured_output_subset(n
     if SCHEMAS[name].answer:
         assert strict_violations(published) == []
     assert any(shipped.answer for shipped in SCHEMAS.values())
+    assert {"reason", "findings"} <= set(REVIEW_VERDICT_SCHEMA["required"])
     assert VERDICT_TOOL["input_schema"] == REVIEW_VERDICT_SCHEMA == json.loads(
         files("praxis").joinpath("review_verdict.schema.json").read_text())
 
@@ -102,7 +103,7 @@ def test_the_wire_schema_is_the_shape_and_the_record_keeps_every_value_constrain
     location: dict[str, Any] = {"path": "a.py", "startLine": 1, "endLine": 1}
     good: dict[str, Any] = {"head": HEAD, "verdict": "findings", "reason": "r",
                             "findings": [{"message": "m", "locations": [location]}]}
-    ReviewVerdict.model_validate_json(json.dumps(good))
+    ReviewVerdict.model_validate_json(json.dumps(good), context={"head": HEAD})
     refused: list[dict[str, Any]] = [
         {**good, "head": "A" * 40}, {**good, "head": HEAD + "\n"}, {**good, "reason": " \u3000"},
         {**good, "findings": [{"message": "\t", "locations": []}]},
@@ -111,7 +112,7 @@ def test_the_wire_schema_is_the_shape_and_the_record_keeps_every_value_constrain
         {**good, "findings": [{"message": "m", "locations": [{**location, "startLine": -1}]}]}]
     for bad in refused:
         with pytest.raises(ValidationError):
-            ReviewVerdict.model_validate_json(json.dumps(bad))
+            ReviewVerdict.model_validate_json(json.dumps(bad), context={"head": HEAD})
 
 
 def test_a_valid_item_and_policy_pass() -> None:

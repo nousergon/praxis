@@ -8,7 +8,8 @@ from typing import Any, Literal, assert_never
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from praxis.models import Transport
-from praxis.records import REVIEW_VERDICT_SCHEMA, ReviewVerdict, refusal
+from praxis.process import failure_tail
+from praxis.records import REVIEW_VERDICT_SCHEMA, Refused, refusal
 
 OutputForm = Literal["events", "result"]
 #: A Messages-wire reviewer answers through this forced tool, so its verdict arrives as
@@ -81,14 +82,11 @@ class _Reply(BaseModel):
 
 
 
-def review_verdict(text: str) -> ReviewVerdict:
-    """A reviewer's whole answer as the findings contract, parsed only by `model_validate_json`.
-    An answer that is anything else, a verdict wrapped in a fence or prose among them, is a
-    ValueError naming each failed field: nothing is searched for inside it."""
-    try:
-        return ReviewVerdict.model_validate_json(text)
-    except ValidationError as error:
-        raise ValueError("review verdict refused: " + refusal(error)) from None
+def verdict_refusal(error: ValidationError) -> Refused:
+    """Report the model's validation error by code, with masked detail."""
+    kind = error.errors(include_input=False)[0]["type"]
+    code = "wrong_head" if kind == "wrong_head" else "contract_refused"
+    return Refused(code=code, detail=failure_tail("review verdict refused: " + refusal(error)))
 
 
 def cli_text(output: str, form: OutputForm) -> str:
