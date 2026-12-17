@@ -366,6 +366,7 @@ REASON_EXAMPLES: dict[ReasonCode, str] = {
     "issue_unclear": "review did not pass at the exact head: the reviewer says unclear: which page?",
     "found_done_refused": "found done refused by review: the total is still wrong",
     "claimed_done_gate_red": "claimed_done_gate_red: the landing gate exited 1",
+    "done_unproven": "done_unproven: no_tests_selected",
     "spec_blocked": "spec_blocked: the drafter says blocked: needs .github/workflows/ci.yml",
     "out_of_scope_files": ("out_of_scope_files: draft changed 1 file(s) outside the issue files: "
                            "outside.txt"),

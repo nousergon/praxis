@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any, Literal, assert_never
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from praxis.models import Transport
 from praxis.process import failure_tail
-from praxis.records import REVIEW_VERDICT_SCHEMA, Refused, refusal
+from praxis.records import REVIEW_VERDICT_SCHEMA, Refused, json_lines, refusal
 
 OutputForm = Literal["events", "result"]
 #: A Messages-wire reviewer answers through this forced tool, so its verdict arrives as
@@ -53,16 +53,18 @@ class CliRow(BaseModel):
     permission_denials: list[_Denial] | None = None
 
 
+CLI_ROW: TypeAdapter[CliRow] = TypeAdapter(CliRow)
+
+
 def cli_rows(output: str, form: OutputForm) -> list[CliRow]:
     """The one reader of an agent CLI's stdout, by its declared form: `result` is one JSON document
-    (the whole output); `events` is JSON Lines, where every line is a whole document. Nothing is
-    searched for: any row that is not a document of `CliRow`'s shape makes the output malformed
-    (a ValueError)."""
+    (the whole output); `events` is JSON Lines, where every line is a whole document
+    (`records.json_lines`). Any row outside the `CliRow` contract makes the output malformed."""
     match form:
         case "result":
             return [CliRow.model_validate_json(output)]
         case "events":
-            return [CliRow.model_validate_json(line) for line in output.splitlines()]
+            return json_lines(CLI_ROW, output)
         case _:
             assert_never(form)
 
