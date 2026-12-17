@@ -180,8 +180,10 @@ unclaimable_agent_jobs (item counts; the last counts agent jobs no configured ag
 `Runner.agent_lanes` builds every agent-job filter from the routing `pick` claims with, a reviewer
 of another family that sees the visibility (no waiver claims an agent job), and `ledger.lane_takes`, the
 filter `claim` applies, decides each job against them);
-gate_refusals (needs_fix entries whose landing gate's stdout proved no outcome, by reason code:
-`verdict_missing`, `verdict_invalid`, `verdict_exit_mismatch`; `adapters.gate_document`);
+gate_refusals (needs_fix entries whose landing gate's stdout proved no outcome, by the typed
+`evidence.gate_refusal` each carries (`records.GateRefusal`: `verdict_missing`, `verdict_invalid`,
+`verdict_exit_mismatch`; `adapters.gate_document`), never matched in the reason text; the entry keeps
+its own reason code, `gate_could_not_run` or `checks_red`);
 old_engine_lines/package_lines (non-blank, non-comment source lines); clean/complete_day (booleans).
 A clean observation requires a completed configured sweep day and at least one landed item,
 all claims terminal, no chain error and no expired claim.

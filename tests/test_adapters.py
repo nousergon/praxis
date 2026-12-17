@@ -564,11 +564,12 @@ def test_verdict_missing_exit_0_with_no_document_could_not_run(repository: Repos
     gate_says(adapter, "\n", 0)
     with pytest.raises(GateCouldNotRun) as broken:
         adapter.invoke("check", p)
-    assert broken.value.returncode == 0
+    assert broken.value.returncode == 0 and broken.value.gate_refusal == "verdict_missing"
     assert broken.value.detail == "verdict_missing: exit 0 with no document on stdout"
     gate_says(adapter, "", 1)  # A red gate with no document stays red, its refusal recorded.
     result = adapter.invoke("check", p)
     assert result["passed"] is False and result["dropped"] == {"invalid_verdict": 1}
+    assert result["gate_refusal"] == "verdict_missing"
     assert "gate verdict refused: verdict_missing: exit 1 with no document on stdout" in result["detail"]
 
 
@@ -580,9 +581,10 @@ def test_verdict_invalid_exit_0_with_a_broken_document_could_not_run(repository:
     with pytest.raises(GateCouldNotRun) as broken:
         adapter.invoke("check", p)
     assert broken.value.detail == "verdict_invalid: green.ok: Extra inputs are not permitted"
+    assert broken.value.gate_refusal == "verdict_invalid"
     gate_says(adapter, "FAILED t", 1)  # Prose is no document: red, its refusal recorded.
     result = adapter.invoke("check", p)
-    assert result["passed"] is False
+    assert result["passed"] is False and result["gate_refusal"] == "verdict_invalid"
     assert "gate verdict refused: verdict_invalid: Invalid JSON" in result["detail"]
 
 
@@ -599,10 +601,31 @@ def test_verdict_exit_mismatch_exit_0_with_a_red_document_could_not_run(reposito
     with pytest.raises(GateCouldNotRun) as broken:
         adapter.invoke("check", p)
     assert broken.value.detail == "verdict_exit_mismatch: exit 3 with a green document: banner"
+    assert broken.value.gate_refusal == "verdict_exit_mismatch"
     gate_says(adapter, GREEN_DOCUMENT, 1)
     result = adapter.invoke("check", p)
-    assert result["passed"] is False
+    assert result["passed"] is False and result["gate_refusal"] == "verdict_exit_mismatch"
+    gate_says(adapter, red_document("FAILED t"), 1)  # A proven red carries no refusal code.
+    assert "gate_refusal" not in adapter.invoke("check", p)
     assert "gate verdict refused: verdict_exit_mismatch: exit 1 with a green document" in result["detail"]
+
+
+def test_a_red_draft_gate_whose_document_was_refused_carries_its_code_as_a_field(
+    repository: Repository,
+) -> None:
+    """The drafter's own gate run, red at exit 1 with no document: the draft is refused before push
+    and its result carries the refusal as `gate_refusal`, the typed field its needs_fix entry
+    records; a proven red document carries none."""
+    adapter, _, _ = repository
+    gate_says(adapter, "", 1)
+    result = adapter.invoke("draft", payload())
+    assert result["pushed"] is False and result["reason"].startswith("draft checks red: ")
+    assert result["gate_refusal"] == "verdict_missing"
+    adapter.config["routes"]["example/project"]["check"] = RED_GATE
+    adapter.verdicts.clear()  # The same tree's run is reused within one adapter process.
+    p = {**payload(), "claim": "test-claim-2"}
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith("draft checks red: ") and "gate_refusal" not in result
 
 
 def test_a_gate_refusal_code_survives_the_chain_error_summary() -> None:
@@ -615,8 +638,8 @@ def test_a_gate_refusal_code_survives_the_chain_error_summary() -> None:
 
 
 def test_a_gate_that_could_not_run_names_its_reason_in_the_chain_error() -> None:
-    """2026-12-09: alpha-engine-config#14276's chain error read only "CommandFailed: python exited 2",
-    the gate's own reason cut off. A gate that could not run is the operator's command, not a model
+    """2026-12-09: a chain error read only "CommandFailed: python exited 2", the gate's own reason
+    cut off. A gate that could not run is the operator's command, not a model
     CLI: its stderr tail reaches the record through the adapter's failure summary, masked and bounded.
     Only Praxis's own GateCouldNotRun is forwarded; another module's class of that name is not."""
     from praxis.process import TAIL_CHARS, failure_summary
@@ -1547,9 +1570,10 @@ def test_drafter_deadline_is_counted_on_every_session(
     tree = Path(adapter.config["worktrees"]) / p["claim"]
     gates: list[str] = []
 
-    def gate(_route: dict[str, Any], _base: str, _head: str, tree: Path) -> tuple[CommandFailed, str]:
+    def gate(_route: dict[str, Any], _base: str, _head: str, tree: Path,
+             ) -> tuple[CommandFailed, tuple[str, str]]:
         gates.append((tree / "example.txt").read_text())
-        return CommandFailed("gate", 1, "tests red"), "gate verdict refused: verdict_missing: exit 1"
+        return CommandFailed("gate", 1, "tests red"), ("verdict_missing", "exit 1")
 
     def time_out() -> None:
         (tree / "example.txt").write_text("partial edit before timeout")

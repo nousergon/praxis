@@ -357,11 +357,6 @@ class Refused(BaseModel):
     detail: str
 
 
-class StepFailure(BaseModel):
-    """A child adapter step that failed, as its whole stdout (`process.run_step`): the failure's
-    summary from the exception object (`process.failure_summary`), never read from stderr."""
-    model_config = CONTRACT
-    failure: str
 
 
 class GateVerdict(BaseModel):
@@ -400,10 +395,18 @@ GateDocument = Annotated[GateVerdict | GatePassed | GateNoVerdict, Field(discrim
 #: The gate document's `outcome` each exit status must carry; any other status is `could_not_run`.
 GATE_OUTCOMES: dict[int, str] = {0: "green", 1: "red"}
 #: Why a gate's stdout proved no outcome (`adapters.gate_document`): it wrote no document, a document
-#: that failed `GateDocument`, or one whose `outcome` disagrees with its exit status. Each leads the
-#: detail of the `GateCouldNotRun` (or a red gate's refusal) it causes, and the daily record counts it.
+#: that failed `GateDocument`, or one whose `outcome` disagrees with its exit status. The needs_fix
+#: entry it causes carries it as `evidence.gate_refusal`, and the daily record counts it from there.
 GateRefusal = Literal["verdict_missing", "verdict_invalid", "verdict_exit_mismatch"]
-GATE_REFUSALS: tuple[GateRefusal, ...] = get_args(GateRefusal)
+
+
+class StepFailure(BaseModel):
+    """A child adapter step that failed, as its whole stdout (`process.run_step`): the failure's
+    summary from the exception object (`process.failure_summary`), never read from stderr, and the
+    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`)."""
+    model_config = CONTRACT
+    failure: str
+    gate_refusal: GateRefusal | None = None
 
 
 class DoneClaim(BaseModel):
@@ -578,6 +581,7 @@ INVALID_VERDICTS: TypeAdapter[dict[VerdictRefusal, int]] = TypeAdapter(
 REPORT_LINE: TypeAdapter[PhaseReport | OtherReport] = TypeAdapter(
     Annotated[PhaseReport | OtherReport, Field(discriminator="report_type")])
 DONE_REFUSAL: TypeAdapter[DoneRefusal] = TypeAdapter(DoneRefusal)
+GATE_REFUSAL: TypeAdapter[GateRefusal] = TypeAdapter(GateRefusal)
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
 LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
 REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)

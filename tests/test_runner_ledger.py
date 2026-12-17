@@ -1438,21 +1438,32 @@ def test_verdict_missing_verdict_invalid_and_verdict_exit_mismatch_are_counted_b
     ledger: Ledger,
 ) -> None:
     """A landing gate whose stdout proved no outcome stays a gate that could not run (its action and
-    backoff unchanged), or red at exit 1, and the day's record counts each by its reason code, so a
-    gate emitter that stops writing its document is seen the day it starts."""
-    refused = {1: "GateCouldNotRun: python exited 0: verdict_missing: exit 0 with no document on stdout",
-               2: "GateCouldNotRun: gate exited 0: verdict_invalid: green.steps: List should have at least",
-               3: "GateCouldNotRun: gate exited 3: verdict_exit_mismatch: exit 3 with a green document",
-               4: "GateCouldNotRun: python exited 0: verdict_missing: exit 0 with no document on stdout",
-               6: "gate exited 1 | gate verdict refused: verdict_invalid: Invalid JSON"}
-    prefix = {6: "checks did not pass at the exact head: "}
-    for number, said in refused.items():
+    backoff unchanged), or red at exit 1, and the day's record counts each by the typed reason code
+    its entry carries (`evidence.gate_refusal`), so a gate emitter that stops writing its document is
+    seen the day it starts. A reason whose text merely names a code, with no such field, is not
+    counted: nothing is read out of prose."""
+    could_not_run = "draft: adapter command failed: python exited 1: GateCouldNotRun: gate exited 0: "
+    refused: dict[int, tuple[str, str]] = {
+        1: (could_not_run + "verdict_missing: exit 0 with no document on stdout", "verdict_missing"),
+        2: (could_not_run + "verdict_invalid: green.steps: List should have at least", "verdict_invalid"),
+        3: (could_not_run + "verdict_exit_mismatch: exit 3 with a green document", "verdict_exit_mismatch"),
+        4: (could_not_run + "verdict_missing: exit 0 with no document on stdout", "verdict_missing"),
+        6: ("checks did not pass at the exact head: gate exited 1 | gate verdict refused: "
+            "verdict_invalid: Invalid JSON", "verdict_invalid")}
+    for number, (said, given) in refused.items():
         ledger.admit(issue(number))
         ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix",
-                       reason=prefix.get(number, "draft: adapter command failed: python exited 1: ") + said)
+                       reason=said, evidence={"gate_refusal": given},
+                       reason_code="checks_red" if number == 6 else None)
         assert ledger.get("example/project", number)["history"][-1]["reason_code"] == (
             "gate_could_not_run" if number < 6 else "checks_red")
-    ledger.admit(issue(5))
-    ledger.advance(_must_claim(ledger, item="example/project#5"), "needs_fix", reason=GATE)
+    for number, said in ((5, GATE), (7, "verdict_missing: exit 0 with no document on stdout"),
+                         (8, could_not_run + "verdict_invalid: Invalid JSON")):
+        ledger.admit(issue(number))  # The code in the text, never in a field: not a refusal.
+        ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=said)
     assert ledger.daily(ledger.calendar.day(datetime.now(UTC)))["gate_refusals"] == {
         "verdict_missing": 2, "verdict_invalid": 2, "verdict_exit_mismatch": 1}
+    ledger.admit(issue(9))
+    with pytest.raises(ValueError, match="Input should be 'verdict_missing'"):  # Typed at the write.
+        ledger.advance(_must_claim(ledger, item="example/project#9"), "needs_fix",
+                       reason=could_not_run + "verdict_unknown", evidence={"gate_refusal": "verdict_unknown"})

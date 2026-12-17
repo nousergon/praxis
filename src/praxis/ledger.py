@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ from praxis.models import marks, words
 from praxis.records import (
     COMPLEXITIES,
     DONE_REFUSAL,
-    GATE_REFUSALS,
+    GATE_REFUSAL,
     INVALID_VERDICTS,
     REJECTED_DRAFT,
     SHA,
@@ -68,11 +69,6 @@ SETUP_FAILURE = (r"^(setup failed before a model call|draft: adapter command fai
 #: needs_fix rows, 14 of which had already spent their retry). A drafter that ran out of the step's
 #: time is not this: it is `credit_tools.DEADLINE`, a counted `draft_failed`.
 GATE_NEVER_JUDGED = r"(GateCouldNotRun: |the landing gate did not (finish before|start))"
-#: A needs_fix reason whose landing gate's stdout proved no outcome (`adapters.gate_document`): its
-#: reason code (`records.GateRefusal`) leads the GateCouldNotRun detail, or a red gate's refusal.
-#: The daily record counts each (`gate_refusals`), matched in SQL.
-GATE_REFUSAL = (r"(?:GateCouldNotRun: [^ ]+ exited -?[0-9]+|gate verdict refused): ("
-                + "|".join(GATE_REFUSALS) + "):")
 #: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
 #: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.
 WAITING_ON_MERGE = "waiting on merge"
@@ -301,8 +297,8 @@ def rejected(head: str, branch: str) -> str:
     its exact head on its pushed branch. The record itself is the refusal's history evidence
     (`records.RejectedDraft`, read back as `Claim.rejected`); this text is never parsed. The findings
     cite that draft's lines, and the next drafter or agent job starts at the base, so a reason
-    without it asks for a fix to code no one can see (2026-12-15: an agent fix job on
-    alpha-engine-config-I14111 stopped spec_blocked asking for "the rejected head or diff")."""
+    without it asks for a fix to code no one can see (2026-12-15: an agent fix job stopped
+    spec_blocked asking for "the rejected head or diff")."""
     return f" {head} on {branch}"
 
 
@@ -782,6 +778,9 @@ class Ledger:
             if claim.job and job_failure:
                 reason = AGENT_JOB_FAILED + reason
             reason_code = reason_code or code(reason)
+        if evidence and "gate_refusal" in evidence:
+            # Typed at the write, so the daily count (`gate_refusals`) reads only a valid code.
+            validated(GATE_REFUSAL, evidence["gate_refusal"])
         previous = previous_stages(stage)
         terminal = stage in TERMINAL
         rows = self._execute("""
@@ -1072,13 +1071,14 @@ class Ledger:
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
               AND (h->'evidence' ?| array['rejected','invalid_verdicts','done_refusal'])
             """, (ENGINE, start, end))])
-        # Each landing gate whose document proved nothing, by reason code, on the day it was written.
-        result["gate_refusals"] = {row["code"]: row["n"] for row in self._execute("""
-            SELECT substring(h->>'reason' from %s) code, count(*) n
+        # Each landing gate whose document proved nothing, by its typed reason code
+        # (`evidence.gate_refusal`, `records.GateRefusal`), on the day its entry was written.
+        refusals = self._execute("""
+            SELECT h->'evidence'->'gate_refusal' code
             FROM praxis.issue_ledger, jsonb_array_elements(history) h
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
-              AND h->>'stage'='needs_fix' AND h->>'reason' ~ %s GROUP BY 1""",
-            (GATE_REFUSAL, ENGINE, start, end, GATE_REFUSAL))}
+              AND h->>'stage'='needs_fix' AND h->'evidence' ? 'gate_refusal'""", (ENGINE, start, end))
+        result["gate_refusals"] = dict(Counter(validated(GATE_REFUSAL, row["code"]) for row in refusals))
         result[REVIEW_EXHAUSTED] = self._execute("""
             SELECT count(*) AS n FROM praxis.issue_ledger, jsonb_array_elements(history) h
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
