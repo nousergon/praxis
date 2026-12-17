@@ -6,6 +6,7 @@ import urllib.error
 import urllib.request
 from argparse import Namespace
 from email.message import Message
+from http import HTTPStatus
 from pathlib import Path
 from types import TracebackType
 from typing import Any, NoReturn, Self
@@ -81,7 +82,7 @@ def test_a_new_agent_model_is_one_config_row(repository: Repository) -> None:
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    verdict = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked"})
+    verdict = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": []})
     adapter.models["newcomer"] = table({"newcomer": {
         "family": "another-family", "transport": "cli", "visibility": ["public"], "meter": "pace",
         "prompt": "arg", "output": "result", "review_argv": agent({
@@ -165,7 +166,8 @@ def test_draft_response_hit_the_output_token_limit_on_the_chat_wire(
             return reply
 
     assert draft(Api(), tmp_path, {"run_id": "r", "specification": {"files": []}}, "task",
-                 checks=lambda: "", deadline=float("inf")) == "draft response hit the output token limit"
+                 checks=lambda: "", has_changes=lambda: True,
+                 deadline=float("inf")) == "draft response hit the output token limit"
 
 
 def test_a_chat_model_drafts_through_the_shared_tool_loop(
@@ -218,7 +220,7 @@ def test_a_chat_model_drafts_through_the_shared_tool_loop(
                         max_tokens=100, timeout=5, emit=events.append, left_usd=1.0)
     (tmp_path / "a.txt").write_text("old")
     assert draft(client, tmp_path, {"run_id": "r1", "specification": {"files": ["a.txt"]}}, "task",
-                 checks=lambda: "", deadline=float("inf")) == ""
+                 checks=lambda: "", has_changes=lambda: True, deadline=float("inf")) == ""
     assert (tmp_path / "a.txt").read_text() == "new"
     tools = ["read_file", "write_file", "edit_file", "run_checks"]
     assert [t["function"]["name"] for t in sent[0]["tools"]] == tools
@@ -237,7 +239,7 @@ def test_probe_refuses_an_agent_command_not_installed(repository: Repository) ->
 
 def test_probe_makes_one_verdict_round_trip_only_when_asked(repository: Repository) -> None:
     adapter, _, _ = repository
-    good = json.dumps({"head": "0" * 40, "verdict": "pass", "reason": "probe"})
+    good = json.dumps({"head": "0" * 40, "verdict": "pass", "reason": "probe", "findings": []})
     adapter.models["codex"].update(prompt="arg", output="result",
                                    review_argv=agent({"type": "result", "result": good}))
     base = {"model": "codex", "run_id": "probe-1", "claim": "probe-1"}
@@ -339,19 +341,13 @@ def test_an_oversized_call_is_refused_unsent_and_unrecorded(monkeypatch: pytest.
     assert sent == [] and events == [] and client.committed_usd == 0
 
 
-@pytest.mark.parametrize("status", [402, 400])
-def test_draft_failed_never_recorded_for_a_provider_that_refused_payment(
-    monkeypatch: pytest.MonkeyPatch, status: int,
-) -> None:
-    """2026-12-12: a provider whose credit had ended answered HTTP 402 and the draft was recorded as
-    `draft failed: HTTPError status=402`, spending the item's retry. A 402 is the provider's state:
-    a credit stop, billed nothing, the item untouched (CreditClosed). Any other refusal still raises."""
-    from praxis.credit import CreditClosed
-    events: list[dict[str, Any]] = []
+def _refuse_chat_request(monkeypatch: pytest.MonkeyPatch, status: HTTPStatus) -> list[int]:
+    sent: list[int] = []
 
     class Opener:
         def open(self, request: urllib.request.Request, timeout: float) -> object:
-            del timeout
+            assert isinstance(request.data, bytes)
+            sent.append(len(request.data))
             raise urllib.error.HTTPError(request.full_url, status, "refused", Message(),
                                          io.BytesIO(b"provider body"))
 
@@ -359,13 +355,29 @@ def test_draft_failed_never_recorded_for_a_provider_that_refused_payment(
         return Opener()
 
     monkeypatch.setattr("urllib.request.build_opener", build_opener)
+    return sent
+
+
+def test_payment_refusal_records_unknown_cost(monkeypatch: pytest.MonkeyPatch) -> None:
+    from praxis.credit import CreditClosed
+
+    sent = _refuse_chat_request(monkeypatch, HTTPStatus.PAYMENT_REQUIRED)
+    events: list[dict[str, Any]] = []
     client = gemini(0.32, events)
-    expected = CreditClosed if status == 402 else urllib.error.HTTPError
-    with pytest.raises(expected) as raised:
+    with pytest.raises(CreditClosed, match="billing unknown"):
         client.send([{"role": "user", "content": "x"}], run_id="r", step="draft")
-    if status == 402:
-        assert str(raised.value) == "HTTP 402: the provider refused the call for payment; nothing billed"
-        assert client.committed_usd == 0 and events[-1]["cost_usd"] == 0.0
+    assert events[-1]["status"] == "failed"
+    assert "cost_usd" not in events[-1]
+    assert len(sent) == 1 and client.committed_usd == client.bound_usd(sent[0])
+
+
+def test_a_nonpayment_http_error_still_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    _refuse_chat_request(monkeypatch, HTTPStatus.BAD_REQUEST)
+    events: list[dict[str, Any]] = []
+    client = gemini(0.32, events)
+    with pytest.raises(urllib.error.HTTPError) as raised:
+        client.send([{"role": "user", "content": "x"}], run_id="r", step="draft")
+    assert raised.value.code == HTTPStatus.BAD_REQUEST
     assert events[-1]["status"] == "failed"
 
 
@@ -393,7 +405,7 @@ def test_draft_stopped_at_the_admitted_spend_line_is_a_reason_not_a_chain_error(
                     {"id": "r", "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'}}]}})
     (tmp_path / "a.txt").write_text("x" * 60_000)
     why = draft(gemini(0.32, events), tmp_path, {"run_id": "r", "specification": {"files": ["a.txt"]}},
-                "task", checks=lambda: "", deadline=float("inf"))
+                "task", checks=lambda: "", has_changes=lambda: True, deadline=float("inf"))
     assert why == "draft stopped at the admitted spend line" and len(sent) == 1
 
 
@@ -411,7 +423,7 @@ def test_draft_conversation_over_the_request_cap_is_a_reason_not_a_chain_error(
                     {"id": f"r{n}", **read} for n in range(3)]}})
     (tmp_path / "a.txt").write_text("x" * 140_000)
     why = draft(gemini(1000.0, events), tmp_path, {"run_id": "r", "specification": {"files": ["a.txt"]}},
-                "task", checks=lambda: "", deadline=float("inf"))
+                "task", checks=lambda: "", has_changes=lambda: True, deadline=float("inf"))
     assert why == "draft conversation outgrew the chat request cap" and len(sent) == 1
     with pytest.raises(RequestTooLarge):
         gemini(1000.0, events).send([{"role": "user", "content": "x" * MAX_BODY_BYTES}],
@@ -432,7 +444,7 @@ def test_declared_file_over_the_tool_loops_file_cap_is_refused_before_any_call(
     (tmp_path / "big.py").write_text("x" * 150_001)
     spec = {"files": ["small.py", "big.py"]}
     why = draft(gemini(0.32, events), tmp_path, {"run_id": "r", "specification": spec}, "task",
-                checks=lambda: "", deadline=float("inf"))
+                checks=lambda: "", has_changes=lambda: True, deadline=float("inf"))
     assert why == "declared file over the tool loop's 150000 B file cap: big.py (150001 B)"
     assert sent == [] and events == []
 

@@ -7,13 +7,13 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import psycopg2
 import psycopg2.extras
 import pytest
 
-from praxis.ledger import Claim, Issue, Ledger, LostLease, ReasonCode, action, code
+from praxis.ledger import ENGINE, Claim, Issue, Ledger, LostLease, ReasonCode, action, code
 from praxis.records import COMPLEXITIES
 
 if TYPE_CHECKING:
@@ -271,6 +271,79 @@ def requeue(ledger: Ledger, keys: list[tuple[str, int]], **kwargs: Any) -> int:
                                    environment=kwargs.pop("environment", ""), **kwargs).ready
 
 
+def test_spec_blocked_and_issue_unclear_with_restored_context_return_to_ready(ledger: Ledger) -> None:
+    context = "Issue context: "
+    restored = ["Returns the expected result", context + "A minimal input reproduces the failure"]
+    scenarios: tuple[tuple[str, dict[str, Any], dict[str, Any], bool, bool], ...] = (
+        ("to_agent: fix (spec_blocked): missing context", {}, {}, True, True),
+        ("the drafter says unclear", {}, {}, True, True),
+        ("to_agent: fix (draft_failed): the drafter says unclear", {}, {}, True, False),
+        ("draft: ValueError", {}, {}, True, False),
+        ("spec_blocked: missing context", {}, {"acceptance": ["An updated criterion"]}, True, False),
+        ("spec_blocked: missing context", {}, {"holder": "worker"}, False, False),
+        ("spec_blocked: missing context", {"acceptance": [context + "Prior evidence"]}, {}, True, False),
+        ("spec_blocked: missing context", {},
+         {"lease_until": datetime.now(UTC) + timedelta(hours=1)}, False, False),
+        ("spec_blocked: missing context", {}, {"engine": "other"}, False, False),
+        ("spec_blocked: missing context", {"adopt": {}}, {}, False, False),
+        ("spec_blocked: missing context", {}, {"stage": "ready"}, False, False),
+    )
+    repo = issue().repo
+    fresh: dict[tuple[str, int], dict[str, Any]] = {}
+    for number, (reason, previous, fields, _, _) in enumerate(scenarios, 1):
+        current = issue(number)
+        ledger.admit(current)
+        ledger.execute("""
+            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,specification=%s,engine=%s,lease_until=%s,
+              holder=%s,claim_token='previous',chain_error=true,hold='{"old":true}'::jsonb,done_at=now(),
+              history=jsonb_build_array(jsonb_build_object('stage','needs_fix','at',now(),'reason',%s::text))
+            WHERE repo=%s AND issue=%s""",
+            (fields.get("stage", "needs_fix"), reason,
+             psycopg2.extras.Json(current.specification() | previous),
+             fields.get("engine", ENGINE), fields.get("lease_until"), fields.get("holder", ""),
+             reason, repo, number))
+        fresh[repo, number] = current.specification() | {"acceptance": fields.get("acceptance", restored)}
+
+    for refused in ("reconcile", "gate_could_not_run", cast(ReasonCode, "unknown")):
+        with pytest.raises(ValueError, match=f"not issue rewrite reasons: {refused}"):
+            ledger.refresh_specifications(fresh, retry_reasons=(refused,), context_prefix=context)
+
+    def refresh() -> tuple[int, int]:
+        return ledger.refresh_specifications(fresh, retry_reasons=("spec_blocked", "issue_unclear"),
+                                             context_prefix=context)
+
+    with ThreadPoolExecutor(2) as workers:
+        attempts = [workers.submit(refresh) for _ in range(2)]
+        assert sorted(attempt.result() for attempt in attempts) == [(0, 0), (6, 2)]
+    assert refresh() == (0, 0)
+
+    for number, (reason, _, fields, refreshed, released) in enumerate(scenarios, 1):
+        row = ledger.get(repo, number)
+        assert (row["specification"] == fresh[repo, number]) == refreshed
+        assert row["history"][0]["reason"] == reason
+        if released:
+            assert (row["stage"], row["reason"], row["claim_token"], row["hold"], row["chain_error"],
+                    row["done_at"]) == ("ready", "specification refreshed", "", {}, False, None)
+            assert len(row["history"]) == 2 and row["history"][-1]["stage"] == "ready"
+            assert row["history"][-1]["held_reason"] == reason
+        else:
+            assert row["stage"] == fields.get("stage", "needs_fix")
+            assert row["reason"] == reason and len(row["history"]) == 1
+
+
+def test_spec_blocked_refresh_rolls_back_if_the_ready_transition_fails(ledger: Ledger) -> None:
+    current = issue()
+    ledger.admit(current)
+    ledger.execute("UPDATE praxis.issue_ledger SET stage='needs_fix',reason='spec_blocked: missing context'")
+    ledger.execute("ALTER TABLE praxis.issue_ledger ADD CHECK (stage <> 'ready')")
+    fresh = current.specification() | {"acceptance": ["Context: Reproduce with an empty request"]}
+    with pytest.raises(psycopg2.errors.CheckViolation):
+        ledger.refresh_specifications({(current.repo, current.issue): fresh},
+                                      retry_reasons=("spec_blocked",), context_prefix="Context: ")
+    row = ledger.get(current.repo, current.issue)
+    assert row["stage"] == "needs_fix" and row["specification"] == current.specification()
+
+
 def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(ledger: Ledger) -> None:
     # 2026-12-07: a same-day requeue left 14 of 34 claims in ready, counted unresolved.
     ledger.admit(issue())
@@ -299,6 +372,8 @@ REASON_EXAMPLES: dict[ReasonCode, str] = {
     "no_cross_family_reviewer": ("no_cross_family_reviewer: no reviewer of another family is "
                                  "configured for this item"),
     "checks_red": "draft refused before push: draft checks red: tests red | failing: test_total",
+    "review_rounds_exhausted": "review_rounds_exhausted: redesign required before another review",
+    "review_unavailable": "review could not produce a verdict",
     "review_findings": "review did not pass at the exact head: the total skips refunds",
     "merge_closed": "pull request closed unmerged: https://github.example/pull/7",
     "merge_ejected": "merge queue ejected the pull request: https://github.example/pull/7",
@@ -330,12 +405,12 @@ def test_a_fixable_failure_gets_one_more_draft_by_another_model_then_stops_for_a
     assert ledger.claim(60, lane="codex") is None
     claim = _must_claim(ledger, lane="deepseek")
     assert claim.failures == (first,)
-    review = REASON_EXAMPLES["review_findings"]
-    ledger.advance(claim, "needs_fix", reason=review)
+    second = REASON_EXAMPLES["draft_failed"]
+    ledger.advance(claim, "needs_fix", reason=second)
     assert requeue(ledger, keys, reason="again", before=later()) == 0
     assert requeue(ledger, keys, reason="again", before=later()) == 0
     row = ledger.get("example/project", 1)
-    assert (row["stage"], row["reason"]) == ("needs_fix", "to_agent: fix (review_findings): " + review)
+    assert (row["stage"], row["reason"]) == ("needs_fix", "to_agent: fix (draft_failed): " + second)
 
 
 def test_an_item_only_its_last_drafter_may_draft_is_retried_there_once_not_stranded(
@@ -490,6 +565,27 @@ def test_an_agent_lane_takes_an_item_stopped_for_an_agent_before_any_ready_item(
     assert job.startswith("to_agent: split (token_limit): ")
     ready = _must_claim(ledger, lane="codex", jobs=COMPLEXITIES)
     assert (ready.issue, ready.job) == (2, "")
+
+
+def test_a_refreshed_agent_job_needs_a_new_verdict_before_a_public_lane_can_claim_it(ledger: Ledger) -> None:
+    current = issue()
+    ledger.admit(current)
+    assert ledger.publish(lambda _: ("private", "private: initial verdict")) == 1
+    stopped(ledger)
+    key = (current.repo, current.issue)
+    fresh = current.specification() | {"visibility": "public", "acceptance": ["Context: check a small input"]}
+
+    assert ledger.refresh_specifications({key: fresh}, retry_reasons=("spec_blocked",),
+                                         context_prefix="Context: ") == (1, 0)
+    assert ledger.claim(60, lane="public-lane", jobs=COMPLEXITIES, visibilities=("public",)) is None
+
+    def recheck(specification: dict[str, Any]) -> tuple[str, str]:
+        assert specification == fresh
+        return "public", "public: refreshed text checked"
+
+    assert ledger.publish(recheck) == 1
+    claim = _must_claim(ledger, lane="public-lane", jobs=COMPLEXITIES, visibilities=("public",))
+    assert claim.job.startswith("to_agent: split") and claim.visibility == "public"
 
 
 def test_agent_jobs_no_configured_agent_lane_may_claim_are_counted_in_the_run_metrics(
@@ -745,7 +841,7 @@ def test_merge_unknown_never_recorded_for_a_state_read_that_raised(ledger: Ledge
     raised: Exception = {"GitHubError": GitHubError("HTTP 502"),
                          "CalledProcessError": subprocess.CalledProcessError(1, ["gh"], stderr="body"),
                          "TimeoutExpired": subprocess.TimeoutExpired(["gh"], 60),
-                         "HTTP 503": GitHubError("HTTP 503")}[error]
+                         "HTTP 503": GitHubError("HTTP 503", 503)}[error]
 
     def failing(_repo: str, _pull: int) -> str:
         raise raised
@@ -777,7 +873,7 @@ def test_a_merge_queue_ejection_retries_the_same_as_a_red_check(ledger: Ledger) 
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix"
     assert REASONS["merge_ejected"][1] == REASONS["checks_red"][1]
-    assert requeue_bucket(action(row["reason"], [])[0]) == "requeue"
+    assert requeue_bucket(action(row["reason"], 0)[0]) == "requeue"
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
@@ -1222,7 +1318,7 @@ def test_adopt_refreshed_requires_a_new_review_at_the_new_head(ledger: Ledger) -
             if step == "review":
                 assert payload["draft_family"] == "openai"
                 assert payload["reviewer"] == "claude-api"
-                return {"head": payload["head"], "family": "anthropic", "verdict": "pass"}
+                return {**super().invoke(step, payload), "head": payload["head"]}
             if step == "check":
                 return {"head": payload["head"], "passed": True}
             if step == "land":
@@ -1306,7 +1402,7 @@ def test_merge_unknown_when_an_adopted_merge_carries_another_head(ledger: Ledger
     row = ledger.get(claim.repo, 1)
     assert row["stage"] == "needs_fix" and row["done_at"] is None
     assert code(row["reason"]) == "merge_unknown"
-    assert action(row["reason"], [])[0] == "park"
+    assert action(row["reason"], 0)[0] == "park"
 
 
 @pytest.mark.parametrize("method", ["requeue_outcomes", "withdraw", "stale_needs_fix"])

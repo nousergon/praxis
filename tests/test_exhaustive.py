@@ -106,7 +106,7 @@ def test_git_adapters_ask_rejects_unknown_transport(tmp_path: Path) -> None:
     adapters = _adapter(tmp_path)
     adapters.models["m"]["transport"] = "grpc"
     with pytest.raises(AssertionError):
-        adapters.ask("m", tmp_path, "prompt", {"claim": "c1"})
+        adapters.ask("m", tmp_path, "prompt", {"claim": "c1"}, "0" * 40)
 
 
 def test_git_adapters_budget_rejects_unknown_meter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
