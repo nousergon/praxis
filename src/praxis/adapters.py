@@ -45,6 +45,7 @@ from praxis.records import (
     DRAFTER_ANSWER,
     REJECTED_DRAFTS,
     REPORT_LINE,
+    DoneCheck,
     DoneClaim,
     DropReason,
     GateVerdict,
@@ -59,6 +60,7 @@ from praxis.records import (
     refusal,
     validated,
 )
+from praxis.run import unproven
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, OutputForm, cli_rows, cli_text, envelope, review_verdict
 
@@ -1119,11 +1121,13 @@ class GitAdapters:
         if not argv:
             raise Refusal("no close command configured")
         repo, tree = self.pinned(payload)
-        check = payload.get("check")
-        if (not isinstance(payload.get("found_done"), dict) or not _is_dict(check)
+        found, check = payload.get("found_done"), payload.get("check")
+        if (not _is_dict(found) or not _is_dict(check)
                 or check.get("head") != payload["head"] or check.get("passed") is not True):
             raise Refusal("found_done_gate_green requires a green check at the exact base")
         if why := self.done_base_moved(payload, repo):
+            return {"closed": False, "reason": why}
+        if why := unproven(found, payload["head"], check):
             return {"closed": False, "reason": why}
         request = {"repo": payload["tracker_repo"], "issue": payload["tracker_issue"],
                    "comment": payload["comment"]}
@@ -1328,13 +1332,15 @@ class GitAdapters:
             return {"head": payload["head"], "passed": False, "detail": why}
         measures = self.measure(payload, tree)
         found = payload.get("found_done")
-        # A done claim is gated over the change its evidence names (`since`), never an empty range.
+        # A done claim is gated over the range its evidence names (`since`).
         since = found.get("since") if _is_dict(found) else None
         since = since if isinstance(since, str) and SHA.fullmatch(since) else payload["base"]
+        head = payload["head"]
+        changed = self.tree_changed(tree, since, head) if _is_dict(found) else False
         with tempfile.TemporaryDirectory() as scratch:
             report = Path(scratch) / "report-log.jsonl"
             try:
-                red = self.gate(self.route(payload)[0], since, payload["head"], tree, report=report)
+                red = self.gate(self.route(payload)[0], since, head, tree, report=report)
             except GateNotStarted as exc:
                 return {"head": payload["head"], "passed": False, "detail": str(exc), "measures": measures}
             outcomes = ran(report.read_text()) if report.is_file() else "the gate wrote no report-log"
@@ -1355,7 +1361,19 @@ class GitAdapters:
         cited = [t for t in given if isinstance(t, str)] if _is_list(given) else []
         tests = ({"report": outcomes} if isinstance(outcomes, str) else
                  {"selected": len(outcomes), "tests": {t: outcomes.get(t, "not_selected") for t in cited}})
-        return {"head": payload["head"], "passed": True, "measures": measures, "since": since, **tests}
+        check = DoneCheck.model_validate({"head": head, "since": since, "changed": changed,
+                                          "passed": True, "measures": measures, **tests})
+        return check.model_dump(exclude_unset=True)
+
+    def tree_changed(self, tree: Path, since: str, head: str) -> bool:
+        """Git exits 1 for a tree difference and 0 for identical trees. Other exits are errors."""
+        try:
+            self.git(tree, "diff", "--quiet", since, head, "--")
+        except CommandFailed as exc:
+            if exc.returncode != 1:
+                raise
+            return True
+        return False
 
     def located(self, tree: Path, base: str, head: str, given: list[Location],
                 invalid: bool = False) -> dict[str, Any]:

@@ -373,15 +373,27 @@ class DoneClaim(BaseModel):
     tests: list[NodeId] = []
 
 
-#: Why a done claim does not close (`run.unproven`, the one place each is decided): it cites no test,
-#: the gate's range is empty (its base is its head, so a gate that selects by change runs nothing
-#: about the claim), the gate wrote no readable report-log, the report lists no test, or a cited test
-#: did not run and pass. The runner records each (`done_refusal`) and the daily report counts them.
-DoneRefusal = Literal["no_cited_test", "no_diff", "no_test_report", "no_tests_selected",
+#: The runner records each refusal from `run.unproven` and the daily report counts it.
+DoneRefusal = Literal["no_cited_test", "range_mismatch", "no_diff", "no_test_report", "no_tests_selected",
                       "cited_test_not_passed"]
 #: A test's outcome in one gate run: `passed` only when its call passed and no phase failed (an
 #: unexpected pass of an expected failure is `xpassed`); `skipped` when it never ran its call.
 TestOutcome = Literal["passed", "failed", "skipped", "xpassed"]
+
+
+class DoneCheck(BaseModel):
+    """A green done gate's checked range, Git tree diff result and cited test outcomes."""
+    model_config = CONTRACT
+    since: Sha
+    head: Sha
+    changed: bool
+    passed: Literal[True]
+    measures: dict[str, object] = {}
+    report: str | None = None
+    selected: int | None = None
+    tests: dict[str, TestOutcome | Literal["not_selected"]] | None = None
+
+
 #: What pytest's report-log (`pytest-reportlog`, JSON Lines) calls each line; the gate's record of
 #: the tests it ran. A line of another kind refuses the report: an unknown is never read as a pass.
 ReportType = Literal["SessionStart", "SessionFinish", "CollectReport", "WarningMessage"]

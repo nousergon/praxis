@@ -1427,23 +1427,48 @@ def test_found_done_is_checked_over_the_change_its_evidence_names(repository: Re
     p.update(head=base, base=base, found_done=found)
     check = adapter.invoke("check", p)
     assert check == {"head": base, "passed": True, "measures": {}, "since": found["since"],
-                     "selected": 1, "tests": {"test_x.py::test_it": "passed"}}
+                     "changed": True, "selected": 1, "tests": {"test_x.py::test_it": "passed"}}
     assert unproven(found, base, check) is None
     # The same gate over base..base, as every found-done check ran before: green, and it ran nothing.
     empty = {**found, "since": base}
     check = adapter.invoke("check", {**p, "found_done": empty})
     assert (check["passed"], check["selected"]) == (True, 0)
-    assert unproven(empty, base) == unproven(empty, base, check) == "no_diff"
-    assert unproven(found, base, {**check, "since": found["since"]}) == "no_tests_selected"
+    assert unproven(empty, base, check) == "no_diff"
 
 
 def test_done_unproven_no_diff_when_the_evidence_commit_has_no_parent(repository: Repository) -> None:
     """Evidence resting on a root commit leaves no commit to check from: the range is empty."""
     adapter, _, _ = repository
-    _, result = found_done_draft(adapter, done("example.txt:1 says it", ("example.txt", 1, 1),
+    p, result = found_done_draft(adapter, done("example.txt:1 says it", ("example.txt", 1, 1),
                                                tests=("test_x.py::test_it",)))
-    assert result["found_done"]["since"] == result["base"]
-    assert unproven(result["found_done"], result["base"]) == "no_diff"
+    base, found = result["base"], result["found_done"]
+    assert found["since"] == base
+    check = adapter.invoke("check", {**p, "head": base, "base": base, "found_done": found})
+    assert unproven(found, base, check) == "no_diff"
+
+
+def test_empty_tree_diff_refuses_done(repository: Repository) -> None:
+    adapter, repo, _ = repository
+    (repo / "test_x.py").write_text("def test_it():\n    assert True\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Add a test")
+    since = git(repo, "rev-parse", "HEAD")
+    git(repo, "commit", "--allow-empty", "-m", "Keep the same tree")
+    git(repo, "push", "origin", "HEAD:stage")
+    cited = "test_x.py::test_it"
+    report = "".join(phase(cited, when, "passed") + "\n" for when in ("setup", "call", "teardown"))
+    adapter.config["routes"]["example/project"]["check"] = [
+        sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
+        "{report_log}", report,
+    ]
+    p, result = found_done_draft(adapter, done("test_it passes", ("test_x.py", 1, 2), tests=(cited,)))
+    base, found = result["base"], {**result["found_done"], "since": since}
+    assert since != base
+    p.update(head=base, base=base, found_done=found, comment="Found done.")
+    check = adapter.invoke("check", p)
+    assert (check["passed"], check["changed"], check["tests"]) == (True, False, {cited: "passed"})
+    assert unproven(found, base, check) == "no_diff"
+    assert adapter.invoke("close", {**p, "check": check}) == {"closed": False, "reason": "no_diff"}
 
 
 def test_done_unproven_no_test_report_when_the_gate_writes_none(repository: Repository) -> None:
@@ -1551,8 +1576,14 @@ def test_found_done_review_is_of_the_base_with_the_claim_and_no_diff(
 def test_found_done_close_sends_the_tracker_issue_and_comment_to_the_close_command(
     repository: Repository,
 ) -> None:
-    adapter, _, _ = repository
-    p, result = found_done_draft(adapter, EXAMPLE_DONE)
+    adapter, repo, _ = repository
+    (repo / "test_x.py").write_text("def test_it():\n    assert True\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Add a test")
+    git(repo, "push", "origin", "HEAD:stage")
+    adapter.config["routes"]["example/project"]["check"] = SELECTING_GATE
+    p, result = found_done_draft(adapter, done("test_it passes", ("test_x.py", 1, 2),
+                                               tests=("test_x.py::test_it",)))
     p.update(head=result["base"], base=result["base"], found_done=result["found_done"],
              comment="Found already done.")
     p["check"] = adapter.invoke("check", p)

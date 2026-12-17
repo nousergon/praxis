@@ -44,6 +44,7 @@ from praxis.records import (
     VISIBILITIES,
     CanaryReport,
     CycleReport,
+    DoneCheck,
     DoneRefusal,
     ProbeReport,
     Refused,
@@ -183,15 +184,17 @@ def unproven(found: dict[str, Any], base: str, check: dict[str, Any] | None = No
     cited = found.get("tests")
     if not _is_list(cited) or not cited:
         return "no_cited_test"
-    since = (check or found).get("since")
-    if not isinstance(since, str) or not SHA.fullmatch(since) or since == base:
-        return "no_diff"
     if check is None:
         return None
-    selected, tests = check.get("selected"), check.get("tests")
-    if type(selected) is not int or not _is_dict(tests):
+    if check.get("since") != found.get("since") or check.get("head") != base:
+        return "range_mismatch"
+    record = DoneCheck.model_validate(check)
+    if not record.changed:
+        return "no_diff"
+    tests = record.tests
+    if record.selected is None or tests is None:
         return "no_test_report"
-    if selected < 1:
+    if record.selected < 1:
         return "no_tests_selected"
     passed = all(isinstance(t, str) and tests.get(t) == "passed" for t in cited)
     return None if passed else "cited_test_not_passed"
@@ -771,7 +774,7 @@ class Runner:
                 return "needs_fix", self.fail(claim, {"found": found, "done_refusal": why},
                                               reason=f"{DONE_UNPROVEN}: {why}")
             check = self.call(claim, "check", payload)
-            if check.get("head") != base or check.get("passed") is not True:
+            if check.get("passed") is not True:
                 detail = check.get("detail")
                 return "needs_fix", self.fail(
                     claim, check, job_failure=False,
@@ -782,7 +785,7 @@ class Runner:
                                               reason=f"{DONE_UNPROVEN}: {why}")
             payload["check"] = check
             payload["comment"] = found_done_comment(claim, found, check, self.lane)
-            evidence = {"found": found, "check": check, "base": base}
+            evidence = {"found": found, "check": check}
             reason = "found_done_gate_green"
         else:
             review = self.review(claim, payload, reviewers)

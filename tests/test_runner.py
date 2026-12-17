@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, ClassVar, get_args
 
 import pytest
+from pydantic import ValidationError
 from test_runner_ledger import issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
@@ -855,7 +856,7 @@ FOUND: dict[str, Any] = {
     "commits": ["abc1234def56 Return it"], "pulls": [], "tests": [CITED], "since": SINCE,
 }
 #: A green gate's check of FOUND: its range, and the cited test ran and passed (`adapters.ran`).
-PROVED: dict[str, Any] = {"head": BASE, "passed": True, "since": SINCE, "selected": 3,
+PROVED: dict[str, Any] = {"head": BASE, "passed": True, "since": SINCE, "changed": True, "selected": 3,
                           "tests": {CITED: "passed"}}
 
 
@@ -909,7 +910,7 @@ def test_found_done_gate_green_closes_current_base_and_never_redrafts(
     assert [h["stage"] for h in row["history"]] == ["ready", "claimed", "found_done"]
     assert (row["stage"], row["reason"], row["receipt"]["closed"]) == (
         "found_done", "found_done_gate_green", True)
-    assert row["history"][-1]["evidence"] == {"found": FOUND, "check": close["check"], "base": BASE}
+    assert row["history"][-1]["evidence"] == {"found": FOUND, "check": close["check"]}
     run = ledger.execute("SELECT outcome,reason FROM praxis.runs WHERE run_id=%s", (row["claim_token"],))[0]
     assert (run["outcome"], run["reason"]) == ("found_done", "found_done_gate_green")
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
@@ -921,21 +922,16 @@ def test_found_done_gate_green_closes_current_base_and_never_redrafts(
 #: issue never closes it, whatever the gate said.
 UNPROVEN: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {
     "no_cited_test": ({**FOUND, "tests": []}, None),
-    "no_diff": ({**FOUND, "since": BASE}, None),
-    "no_test_report": (FOUND, {"head": BASE, "passed": True, "since": SINCE,
+    "no_diff": (FOUND, {**PROVED, "changed": False}),
+    "no_test_report": (FOUND, {"head": BASE, "passed": True, "since": SINCE, "changed": True,
                                "report": "the gate wrote no report-log"}),
     "no_tests_selected": (FOUND, {**PROVED, "selected": 0, "tests": {CITED: "not_selected"}}),
     "cited_test_not_passed": (FOUND, {**PROVED, "tests": {CITED: "skipped"}}),
 }
 
 
-@pytest.mark.parametrize("refusal", list(UNPROVEN))
-def test_done_unproven_refuses_closure_records_the_code_and_counts_it(ledger: Ledger, refusal: str) -> None:
-    """The reproduction: a green gate at base == head selected zero tests, and the item closed. Now a
-    done claim closes only when it cites a test that the gate ran over a non-empty range ending at the
-    base and that passed; any other is a recorded refusal by code, counted in the daily report, and
-    the item goes to another drafter. A claim that cannot close spends no gate run."""
-    found, check = UNPROVEN[refusal]
+def assert_done_refused(ledger: Ledger, found: dict[str, Any], check: dict[str, Any] | None,
+                        refusal: str) -> None:
     assert unproven(found, BASE, check) == refusal
 
     class Unproven(FoundAdapters):
@@ -958,18 +954,29 @@ def test_done_unproven_refuses_closure_records_the_code_and_counts_it(ledger: Le
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
 
 
+@pytest.mark.parametrize("refusal", list(UNPROVEN))
+def test_done_unproven_refuses_closure_records_the_code_and_counts_it(ledger: Ledger, refusal: str) -> None:
+    assert_done_refused(ledger, *UNPROVEN[refusal], refusal)
+
+
+@pytest.mark.parametrize("endpoint", ["since", "head"])
+def test_range_mismatch_refuses_done(ledger: Ledger, endpoint: str) -> None:
+    assert_done_refused(ledger, FOUND, {**PROVED, endpoint: HEAD}, "range_mismatch")
+
+
 def test_done_proven_needs_every_cited_test_to_pass() -> None:
     assert unproven(FOUND, BASE) is None and unproven(FOUND, BASE, PROVED) is None
     two = {**FOUND, "tests": [CITED, "tests/test_example.py::test_other"]}
     assert unproven(two, BASE, PROVED) == "cited_test_not_passed"
     assert unproven(FOUND, BASE, {**PROVED, "tests": {CITED: "xpassed"}}) == "cited_test_not_passed"
-    assert unproven(FOUND, BASE, {**PROVED, "since": BASE}) == "no_diff"
+    with pytest.raises(ValidationError, match="changed"):
+        unproven(FOUND, BASE, {k: v for k, v in PROVED.items() if k != "changed"})
 
 
 @pytest.mark.parametrize("check", [
     {"head": BASE, "passed": False, "detail": "gate red"},
     {"head": BASE, "passed": None},
-    {"head": HEAD, "passed": True},
+    {"head": BASE, "passed": 1},
 ])
 def test_claimed_done_gate_red_keeps_needs_fix_without_closing(
     ledger: Ledger, check: dict[str, Any],
