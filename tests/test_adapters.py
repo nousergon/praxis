@@ -23,6 +23,7 @@ from praxis.adapters import (
     REJECTED,
     REVIEW_DIFF_BYTES,
     Brief,
+    GateRed,
     GitAdapters,
     locate,
     patch_brief,
@@ -74,7 +75,12 @@ class _StubCreditClient(CreditClient):
         return self._handler(messages)
 
 
-def _no_gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path) -> CommandFailed | None:
+#: A valid green landing-gate document: the only stdout an exit-0 gate may carry.
+GREEN_GATE = [sys.executable, "-c",
+              "import json; print(json.dumps({'outcome': 'green', 'steps': ['checks']}))"]
+
+
+def _no_gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path) -> GateRed | None:
     return None
 
 
@@ -138,8 +144,7 @@ def repository(tmp_path: Path) -> Repository:
         "repositories": {"example/project": str(repo)}, "worktrees": str(tmp_path / "worktrees"),
         "models": {**MODELS, "codex": {**MODELS["codex"], "draft_argv": [sys.executable, "-c",
                    "from pathlib import Path; Path('example.txt').write_text('after\\n')"]}},
-        "routes": {"example/project": {"base": "stage", "target": "stage",
-                                       "check": [sys.executable, "-c", "print('checks passed')"]}},
+        "routes": {"example/project": {"base": "stage", "target": "stage", "check": GREEN_GATE}},
         "budget_command": [sys.executable, "-c", 'print(\'{"allowed": true}\')'],
         "timeout_seconds": 20, "step_seconds": 600,
         "trace_spool": str(tmp_path / "traces"),
@@ -533,6 +538,83 @@ def test_a_gate_that_could_not_run_names_its_reason_in_the_chain_error() -> None
         "unclassified child failure")
 
 
+def gate_command(document: object | None, status: int) -> list[str]:
+    text = "" if document is None else (document if isinstance(document, str) else json.dumps(document))
+    return [sys.executable, "-c",
+            f"import sys; sys.stdout.write({text!r}); sys.exit({status})"]
+
+
+@pytest.mark.reason("verdict_missing")
+def test_verdict_missing_on_exit_zero_is_gate_could_not_run(repository: Repository) -> None:
+    """A gate that exits 0 with no document proves nothing: it fails closed, never green."""
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["routes"]["example/project"]["check"] = gate_command("", 0)
+    with pytest.raises(GateCouldNotRun) as broken:
+        adapter.invoke("check", p)
+    assert broken.value.returncode == 0 and broken.value.detail.startswith("verdict_missing")
+    assert code(f"check: adapter command failed: {broken.value}") == "verdict_missing"
+
+
+@pytest.mark.reason("verdict_invalid")
+def test_verdict_invalid_on_exit_zero_is_gate_could_not_run(repository: Repository) -> None:
+    """A gate that exits 0 with prose or an off-contract document fails closed, never green."""
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    for document in ("FAILED tests/test_x.py::test_y\n", {"passed": True, "steps": ["tests"]}):
+        adapter.config["routes"]["example/project"]["check"] = gate_command(document, 0)
+        with pytest.raises(GateCouldNotRun) as broken:
+            adapter.invoke("check", p)
+        assert broken.value.detail.startswith("verdict_invalid")
+        assert code(f"check: adapter command failed: {broken.value}") == "verdict_invalid"
+
+
+@pytest.mark.reason("verdict_exit_mismatch")
+def test_verdict_exit_mismatch_on_exit_zero_is_gate_could_not_run(repository: Repository) -> None:
+    """Exit 0 must carry a green document: a valid red or could-not-run document is a mismatch."""
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    for document in ({"outcome": "red", "failed_step": "tests"},
+                     {"outcome": "could_not_run", "could_not_run": "tests", "reason": "crashed"}):
+        adapter.config["routes"]["example/project"]["check"] = gate_command(document, 0)
+        with pytest.raises(GateCouldNotRun) as broken:
+            adapter.invoke("check", p)
+        assert broken.value.detail.startswith("verdict_exit_mismatch")
+        assert code(f"check: adapter command failed: {broken.value}") == "verdict_exit_mismatch"
+
+
+@pytest.mark.parametrize(("status", "document", "passed"), [
+    (0, {"outcome": "green", "steps": ["tests"]}, True),
+    (0, {"outcome": "red", "failed_step": "tests"}, None),
+    (0, {"outcome": "could_not_run", "could_not_run": "tests", "reason": "crashed"}, None),
+    (1, {"outcome": "red", "failed_step": "tests"}, False),
+    (1, {"outcome": "green", "steps": ["tests"]}, False),
+    (2, {"outcome": "could_not_run", "could_not_run": "typing", "reason": "out of memory"}, None),
+    (2, {"outcome": "green", "steps": ["tests"]}, None),
+])
+def test_exit_zero_with_a_valid_green_document_is_the_only_green(
+    repository: Repository, status: int, document: dict[str, Any], passed: bool | None,
+) -> None:
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["routes"]["example/project"]["check"] = gate_command(document, status)
+    if passed is None:
+        with pytest.raises(GateCouldNotRun) as broken:
+            adapter.invoke("check", p)
+        if status not in (0, 1) and document["outcome"] == "could_not_run":
+            assert document["could_not_run"] in broken.value.detail
+            assert document["reason"] in broken.value.detail
+    else:
+        result = adapter.invoke("check", p)
+        assert result["passed"] is passed
+        if status == 1 and document["outcome"] == "green":
+            assert "verdict_exit_mismatch" in result["detail"]
+
+
 def test_credit_draft_gets_codex_review_only(repository: Repository) -> None:
     adapter, _, _ = repository
     p = payload()
@@ -644,7 +726,7 @@ def test_commands_do_not_inherit_runner_secrets(
     probe = "import os; assert 'TEST_REVIEW_KEY' not in os.environ; assert 'PRAXIS_DSN' not in os.environ; "
     argv = [sys.executable, "-c", probe + {
         "draft": "from pathlib import Path; Path('example.txt').write_text('after')",
-        "check": "print('ok')",
+        "check": "import json; print(json.dumps({'outcome': 'green', 'steps': ['checks']}))",
         "policy": ("import json,sys; p=json.load(sys.stdin); "
                    "print(json.dumps(dict(allowed=True,head=p['head'])))"),
     }[step]]
@@ -692,7 +774,7 @@ def test_red_gate_detail_comes_from_its_stdout_verdict(repository: Repository) -
     p = payload()
     p.update(adapter.invoke("draft", p))
     verdict: dict[str, Any] = {
-        "ok": False, "failed_step": "typecheck", "failing": [],
+        "outcome": "red", "failed_step": "typecheck", "failing": [],
         "detail": "/t/scripts/x.py\n"
                   "  /t/scripts/x.py:3:5 - error: Type of \"a\" is partially unknown\n"
                   "    Type of \"a\" is \"dict[Unknown, Unknown]\"\n" + "    note\n" * 20
@@ -713,7 +795,7 @@ def test_red_gate_names_failing_tests_and_masks_them(repository: Repository) -> 
     p = payload()
     p.update(adapter.invoke("draft", p))
     secret = "ghs_" + "A1b2C3d4" * 5
-    verdict = {"ok": False, "failed_step": "suite", "failing": ["tests/test_x.py::test_y"],
+    verdict = {"outcome": "red", "failed_step": "suite", "failing": ["tests/test_x.py::test_y"],
                "detail": f"FAILED tests/test_x.py::test_y - token={secret}\n1 failed"}
     adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
         f"import json, sys; print(json.dumps({verdict!r})); sys.exit(1)"]
@@ -734,7 +816,8 @@ def test_a_red_suite_reason_carries_the_first_failing_assertion_line(repository:
               f"E       AssertionError: pass failed: token={secret}\n"
               "E       assert 1 == 0\n\ntests/test_x.py:3: AssertionError\n"
               + "x" * 3000 + "\nFAILED tests/test_x.py::test_y\n1 failed in 0.1s")
-    verdict = {"ok": False, "failed_step": "suite", "failing": ["tests/test_x.py::test_y"], "detail": detail}
+    verdict = {"outcome": "red", "failed_step": "suite", "failing": ["tests/test_x.py::test_y"],
+               "detail": detail}
     adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
         f"import json, sys; print(json.dumps({verdict!r})); sys.exit(1)"]
     first = adapter.invoke("check", p)["detail"].splitlines()[0]
@@ -919,8 +1002,10 @@ def test_check_carries_the_report_only_measures_and_a_broken_measure_is_never_a_
     assert result["passed"] is True and result["measures"] == {"error": "CommandFailed"}
 
 
-RED_GATE = [sys.executable, "-c", "import sys; print('FAILED tests/test_x.py::test_y - assert 1 == 2'); "
-            "sys.exit(1)"]
+RED_GATE = [sys.executable, "-c",
+            "import json, sys; print(json.dumps({'outcome': 'red', 'failed_step': 'tests', "
+            "'failing': ['tests/test_x.py::test_y'], "
+            "'detail': 'FAILED tests/test_x.py::test_y - assert 1 == 2'})); sys.exit(1)"]
 
 
 def credit_model(
@@ -996,8 +1081,10 @@ def test_the_drafter_gets_the_red_gate_back_and_lands_its_fix(
 ) -> None:
     adapter, repo, _ = repository
     adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
-        "import sys; from pathlib import Path; text = Path('example.txt').read_text(); "
-        "print('FAILED tests/test_x.py::test_y') if text != 'fixed' else None; sys.exit(text != 'fixed')"]
+        "import json, sys; from pathlib import Path; text = Path('example.txt').read_text(); "
+        "print(json.dumps({'outcome': 'red', 'failed_step': 'tests', 'detail': "
+        "'FAILED tests/test_x.py::test_y'}) if text != 'fixed' else "
+        "json.dumps({'outcome': 'green', 'steps': ['tests']})); sys.exit(0 if text == 'fixed' else 1)"]
     fix: dict[str, Any] = {
         "stop_reason": "tool_use",
         "content": [{"type": "tool_use", "id": "f", "name": "write_file",
@@ -1037,7 +1124,7 @@ def test_the_drafter_check_and_the_landing_gate_run_one_command(
     ) -> str:
         if argv[0] == "gate-tool":
             ran.append(argv)
-            return "green"
+            return json.dumps({"outcome": "green", "steps": ["checks"]})
         return original(argv, cwd, text, environment=environment, timeout=timeout, deadline=deadline,
                         raw=raw)
 
@@ -1085,10 +1172,11 @@ def test_the_landing_gate_did_not_finish_before_the_draft_step_deadline(
 def gate_script(queue: float, run: float, *, start: bool = True, code: int = 0, said: str = "") -> list[str]:
     """A route check that waits `queue` seconds for its host, says it started, then runs `run`."""
     from praxis.process import GATE_STARTED
+    green = "; print(json.dumps({'outcome': 'green', 'steps': ['checks']}))" if code == 0 else ""
     return [sys.executable, "-c",
-            f"import sys, time; time.sleep({queue}); "
+            f"import json, sys, time; time.sleep({queue}); "
             + (f"sys.stderr.write({GATE_STARTED!r} + '\\n'); sys.stderr.flush(); " if start else "")
-            + f"time.sleep({run}); sys.stderr.write({said!r}); sys.exit({code})"]
+            + f"time.sleep({run}); sys.stderr.write({said!r}){green}; sys.exit({code})"]
 
 
 def test_a_gate_queued_for_a_host_permit_is_not_charged_its_own_limit_for_the_wait(
@@ -1391,8 +1479,10 @@ SEND_BACK_DRAFTER = [sys.executable, "-c",
     "calls = Path('../calls'); calls.write_text(calls.read_text() + 'x' if calls.exists() else 'x'); "
     "Path('example.txt').write_text('fixed' if 'gate is red on them' in prompt else 'after\\n')"]
 FIXED_GATE = [sys.executable, "-c",
-    "import sys; from pathlib import Path; text = Path('example.txt').read_text(); "
-    "print('FAILED tests/test_x.py::test_y') if text != 'fixed' else None; sys.exit(text != 'fixed')"]
+    "import json, sys; from pathlib import Path; text = Path('example.txt').read_text(); "
+    "print(json.dumps({'outcome': 'red', 'failed_step': 'tests', 'detail': "
+    "'FAILED tests/test_x.py::test_y'}) if text != 'fixed' else "
+    "json.dumps({'outcome': 'green', 'steps': ['tests']})); sys.exit(0 if text == 'fixed' else 1)"]
 
 
 def test_draft_checks_red_a_cli_drafter_gets_the_red_gate_back_and_lands_its_fix(
@@ -1445,9 +1535,9 @@ def test_drafter_deadline_is_counted_on_every_session(
     tree = Path(adapter.config["worktrees"]) / p["claim"]
     gates: list[str] = []
 
-    def gate(_route: dict[str, Any], _base: str, _head: str, tree: Path) -> CommandFailed:
+    def gate(_route: dict[str, Any], _base: str, _head: str, tree: Path) -> GateRed:
         gates.append((tree / "example.txt").read_text())
-        return CommandFailed("gate", 1, "tests red")
+        return GateRed(CommandFailed("gate", 1, "tests red"), "gate verdict refused: tests red")
 
     def time_out() -> None:
         (tree / "example.txt").write_text("partial edit before timeout")
@@ -1621,7 +1711,8 @@ SELECTING_GATE = [sys.executable, "-c", (
     "            lines.append({'$report_type': 'TestReport', 'nodeid': path + '::test_it', 'when': when,"
     " 'outcome': 'passed', 'location': [path, 3, 'test_it'], 'longrepr': None})\n"
     "lines.append({'$report_type': 'SessionFinish', 'exitstatus': 0})\n"
-    "open(out, 'w').write(''.join(json.dumps(line) + '\\n' for line in lines))\n"),
+    "open(out, 'w').write(''.join(json.dumps(line) + '\\n' for line in lines))\n"
+    "print(json.dumps({'outcome': 'green', 'steps': ['tests']}))\n"),
     "{base}", "{head}", "{report_log}"]
 
 
@@ -1674,7 +1765,9 @@ def test_empty_tree_diff_refuses_done(repository: Repository) -> None:
     cited = "test_x.py::test_it"
     report = "".join(phase(cited, when, "passed") + "\n" for when in ("setup", "call", "teardown"))
     adapter.config["routes"]["example/project"]["check"] = [
-        sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
+        sys.executable, "-c", "import json, pathlib, sys; "
+        "pathlib.Path(sys.argv[1]).write_text(sys.argv[2]); "
+        "print(json.dumps({'outcome': 'green', 'steps': ['tests']}))",
         "{report_log}", report,
     ]
     p, result = found_done_draft(adapter, done("test_it passes", ("test_x.py", 1, 2), tests=(cited,)))
@@ -2071,7 +2164,9 @@ def test_a_prompt_carrying_an_operator_box_path_is_refused_for_a_public_only_mod
     adapter, _, _ = repository
     p = public_only(adapter)
     adapter.config["routes"]["example/project"]["check"] = [
-        sys.executable, "-c", "print('checks passed')", f"--root={BOX}/venv"]
+        sys.executable, "-c",
+        "import json; print(json.dumps({'outcome': 'green', 'steps': ['checks']}))",
+        f"--root={BOX}/venv"]
     result = adapter.invoke("draft", p)
     assert (result["drafted"], result["pushed"], result["reason"]) == (
         False, False, "a public-only model may not read this issue: "
@@ -2232,9 +2327,12 @@ RED_WHEN_FLAGGED = (
     "import json, sys; from pathlib import Path\n"
     "flag, cited, form, forged = sys.argv[1:]\n"
     "said = cited + ':201: AssertionError: holds the wrong value; see part00.txt:3' + forged\n"
-    "if Path(flag).exists():\n"
+    "if not Path(flag).exists():\n"
+    "    print(json.dumps({'outcome': 'green', 'steps': ['tests']}))\n"
+    "else:\n"
     "    print('gate: tests ran', file=sys.stderr)\n"
-    "    print(json.dumps({'failed_step': 'tests', 'failing': ['test_cited'], 'detail': said,\n"
+    "    print(json.dumps({'outcome': 'red', 'failed_step': 'tests', 'failing': ['test_cited'],\n"
+    "                      'detail': said,\n"
     "                      'locations': [\n"
     "        {'path': cited, 'startLine': 201, 'endLine': 201},\n"
     "        {'path': 'not-changed.txt', 'startLine': 1, 'endLine': 1}]})\n"
@@ -2558,7 +2656,7 @@ def test_no_brief_builder_reads_a_prose_field() -> None:
     prose = {"message", "reason", "detail", "failing", "findings", "evidence", "output"}
     builders = [praxis.adapters.locate, praxis.adapters.patch_brief, GitAdapters.located,
                 GitAdapters.rejected_changes, GitAdapters.done_evidence, run.refused_draft]
-    ingress = [praxis.adapters.gate_verdict, praxis.adapters.drafter_answer,
+    ingress = [praxis.adapters.gate_document, praxis.adapters.drafter_answer,
                GitAdapters.ask, GitAdapters.review, GitAdapters.check]
     scavenging = {"raw_decode", "JSONDecoder", "loads", "find", "index", "findall", "finditer", "search"}
 
@@ -2587,24 +2685,23 @@ def test_no_brief_builder_reads_a_prose_field() -> None:
         assert not hasattr(praxis.adapters, retired), retired
     for retired in ("object_text", "one_object", "verdict_object", "VERDICTS"):
         assert not hasattr(praxis.verdict, retired), retired
-    # The gate's verdict is the contract or a refusal: its prose is display only.
-    def red(output: str) -> CommandFailed:
-        exc = CommandFailed("gate", 1, "")
-        exc.output = output
-        return exc
-    verdict = praxis.adapters.gate_verdict
-    assert isinstance(verdict(red("FAILED a.py:3 is wrong\n")), str)
+    # The gate's document is the contract or a refusal: its prose is display only.
+    verdict = praxis.adapters.gate_document
+    assert isinstance(verdict("FAILED a.py:3 is wrong\n"), str)
     row: dict[str, object] = {"pin_replay_row": {}}
-    undeclared = json.dumps({"failed_step": "lint", "detail": "a.py:3", **row})
-    assert str(verdict(red(undeclared))).startswith("gate verdict refused: pin_replay_row")
-    bagged = json.dumps({"failed_step": "lint", "detail": "a.py:3", "properties": row}) + "\n"
-    assert verdict(red(bagged)) == GateVerdict(failed_step="lint", detail="a.py:3", properties=row)
+    undeclared = json.dumps({"outcome": "red", "failed_step": "lint", "detail": "a.py:3", **row})
+    assert "pin_replay_row" in str(verdict(undeclared)) and str(verdict(undeclared)).startswith(
+        "gate verdict refused: ")
+    bagged = json.dumps({"outcome": "red", "failed_step": "lint", "detail": "a.py:3",
+                         "properties": row}) + "\n"
+    assert verdict(bagged) == GateVerdict(outcome="red", failed_step="lint", detail="a.py:3",
+                                          properties=row)
     # The whole stdout is the one document: a log line before it, or a second document, refuses it.
-    assert str(verdict(red("log\n" + bagged))).startswith("gate verdict refused: Invalid JSON")
-    assert str(verdict(red(bagged + bagged))).startswith("gate verdict refused: Invalid JSON")
+    assert str(verdict("log\n" + bagged)).startswith("gate verdict refused: Invalid JSON")
+    assert str(verdict(bagged + bagged)).startswith("gate verdict refused: Invalid JSON")
     # Over the size bound: refused by its size, never cut to a tail that happens to parse.
     over = " " * (STDOUT_BYTES + 1 - len(bagged)) + bagged
-    assert verdict(red(over)) == f"gate verdict refused: stdout over limit: {STDOUT_BYTES + 1} bytes"
+    assert verdict(over) == f"gate verdict refused: stdout over limit: {STDOUT_BYTES + 1} bytes"
 
 
 def test_a_failed_draft_back_in_the_shared_queue_is_drafted_with_its_failure_note(

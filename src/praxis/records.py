@@ -365,17 +365,39 @@ class StepFailure(BaseModel):
 
 
 class GateVerdict(BaseModel):
-    """A red landing gate's verdict, the last line of its stdout, parsed only by
-    `model_validate_json` (`adapters.gate_verdict`). `properties` is the SARIF property bag: a
-    gate's own extras ride there and Praxis reads none of them."""
+    """A red landing gate's verdict, the whole of its stdout, parsed only as part of
+    `records.GateDocument`. `properties` is the SARIF property bag: a gate's own extras ride there
+    and Praxis reads none of them."""
     model_config = CONTRACT
+    outcome: Literal["red"]
     failed_step: Text
-    #: A precheck's own pass flag, carried on its red verdict; the gate's exit status decides red.
-    ok: bool = False
     failing: list[str] = []
     detail: str = ""
     locations: list[Location] = []
     properties: dict[str, object] = {}
+
+
+class GatePassed(BaseModel):
+    """A green landing gate's verdict, the whole of its stdout, parsed only as part of
+    `records.GateDocument`: the steps it ran, non-empty, and any extras in its property bag."""
+    model_config = CONTRACT
+    outcome: Literal["green"]
+    steps: Annotated[list[Text], Field(min_length=1)]
+    properties: dict[str, object] = {}
+
+
+class GateNoVerdict(BaseModel):
+    """A landing gate that could not run, the whole of its stdout, parsed only as part of
+    `records.GateDocument`: the step it could not run and why."""
+    model_config = CONTRACT
+    outcome: Literal["could_not_run"]
+    could_not_run: Text
+    reason: str
+
+
+#: The one landing-gate document: red, green or could-not-run, told apart by its explicit `outcome`
+#: tag (JSON Schema `oneOf` with `const`). Its JSON Schema is the shipped `gate_verdict.schema.json`.
+GateDocument = Annotated[GateVerdict | GatePassed | GateNoVerdict, Field(discriminator="outcome")]
 
 
 class DoneClaim(BaseModel):
@@ -553,6 +575,7 @@ DONE_REFUSAL: TypeAdapter[DoneRefusal] = TypeAdapter(DoneRefusal)
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
 LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
 REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
+GATE_DOCUMENT: TypeAdapter[GateVerdict | GatePassed | GateNoVerdict] = TypeAdapter(GateDocument)
 RUN_REPORT: TypeAdapter[ProbeReport | CanaryReport | CycleReport] = TypeAdapter(RunReport)
 
 
@@ -571,7 +594,7 @@ class Shipped:
 SCHEMAS: dict[str, Shipped] = {"work_policy.schema.json": Shipped(WORK_POLICY, answer=False),
                                "ledger_item.schema.json": Shipped(ISSUE, answer=False),
                                "review_verdict.schema.json": Shipped(REVIEW_VERDICT, answer=True),
-                               "gate_verdict.schema.json": Shipped(TypeAdapter(GateVerdict), answer=False),
+                               "gate_verdict.schema.json": Shipped(TypeAdapter(GateDocument), answer=False),
                                "run_report.schema.json": Shipped(RUN_REPORT, answer=False)}
 #: The keywords an answer schema may carry: its shape only (types, required keys, enums, closed
 #: objects, nullable unions), the part every strict structured-output facility reads alike. Codex

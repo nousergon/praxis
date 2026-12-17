@@ -13,10 +13,13 @@ from typing_extensions import TypedDict
 
 from praxis.records import (
     BLANKS,
+    GATE_DOCUMENT,
     ISSUE,
     REVIEW_VERDICT_SCHEMA,
     SCHEMAS,
     WORK_POLICY,
+    GateNoVerdict,
+    GatePassed,
     GateVerdict,
     Issue,
     Shipped,
@@ -115,6 +118,22 @@ def test_the_wire_schema_is_the_shape_and_the_record_keeps_every_value_constrain
             ReviewVerdict.model_validate_json(json.dumps(bad), context={"head": HEAD})
 
 
+def test_the_gate_document_is_a_tagged_union_with_one_home() -> None:
+    """Red, green and could-not-run are one document told apart by its explicit outcome tag; extra
+    fields (including the retired red `ok`) and wrong shapes are refused."""
+    red = {"outcome": "red", "failed_step": "lint"}
+    green = {"outcome": "green", "steps": ["tests"]}
+    broke = {"outcome": "could_not_run", "could_not_run": "typing", "reason": "timed out"}
+    assert GATE_DOCUMENT.validate_json(json.dumps(red)) == GateVerdict(outcome="red", failed_step="lint")
+    assert GATE_DOCUMENT.validate_json(json.dumps(green)) == GatePassed(outcome="green", steps=["tests"])
+    assert GATE_DOCUMENT.validate_json(json.dumps(broke)) == GateNoVerdict(
+        outcome="could_not_run", could_not_run="typing", reason="timed out")
+    for bad in ({**red, "ok": False}, {**green, "steps": []}, {**green, "steps": [" "]},
+                {**broke, "could_not_run": " "}, {**red, "outcome": "maybe"}):
+        with pytest.raises(ValidationError):
+            GATE_DOCUMENT.validate_json(json.dumps(bad))
+
+
 def test_a_valid_item_and_policy_pass() -> None:
     item(adopt={"pull": 1, "branch": "work/x", "head": HEAD, "author_family": "one"}).validate()
     policy = {"lanes": [{"lane": "a", "draft": ["low"], "visibility": ["public"]}],
@@ -204,7 +223,7 @@ VALID: dict[str, dict[str, Any]] = {
         "probe": {"kind": "probe", "model": "m", "family": "f", "route": "resolved", "stop": "allowed",
                   "sent": True, "ok": True}},
     "gate_verdict.schema.json": {
-        "failed_step": "lint", "ok": False, "failing": ["t"], "detail": "d",
+        "outcome": "red", "failed_step": "lint", "failing": ["t"], "detail": "d",
         "locations": [{"path": "src/a.py", "startLine": 1, "endLine": 1}], "properties": {"k": "v"}},
 }
 #: Values every field is set to in turn: blanks under each regex dialect's idea of whitespace,

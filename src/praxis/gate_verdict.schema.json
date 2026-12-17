@@ -1,5 +1,113 @@
 {
   "$defs": {
+    "GateNoVerdict": {
+      "additionalProperties": false,
+      "description": "A landing gate that could not run, the whole of its stdout, parsed only as part of\n`records.GateDocument`: the step it could not run and why.",
+      "properties": {
+        "could_not_run": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Could Not Run",
+          "type": "string"
+        },
+        "outcome": {
+          "const": "could_not_run",
+          "title": "Outcome",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "outcome",
+        "could_not_run",
+        "reason"
+      ],
+      "title": "GateNoVerdict",
+      "type": "object"
+    },
+    "GatePassed": {
+      "additionalProperties": false,
+      "description": "A green landing gate's verdict, the whole of its stdout, parsed only as part of\n`records.GateDocument`: the steps it ran, non-empty, and any extras in its property bag.",
+      "properties": {
+        "outcome": {
+          "const": "green",
+          "title": "Outcome",
+          "type": "string"
+        },
+        "properties": {
+          "additionalProperties": true,
+          "default": {},
+          "title": "Properties",
+          "type": "object"
+        },
+        "steps": {
+          "items": {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Steps",
+          "type": "array"
+        }
+      },
+      "required": [
+        "outcome",
+        "steps"
+      ],
+      "title": "GatePassed",
+      "type": "object"
+    },
+    "GateVerdict": {
+      "additionalProperties": false,
+      "description": "A red landing gate's verdict, the whole of its stdout, parsed only as part of\n`records.GateDocument`. `properties` is the SARIF property bag: a gate's own extras ride there\nand Praxis reads none of them.",
+      "properties": {
+        "detail": {
+          "default": "",
+          "title": "Detail",
+          "type": "string"
+        },
+        "failed_step": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Failed Step",
+          "type": "string"
+        },
+        "failing": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Failing",
+          "type": "array"
+        },
+        "locations": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Location"
+          },
+          "title": "Locations",
+          "type": "array"
+        },
+        "outcome": {
+          "const": "red",
+          "title": "Outcome",
+          "type": "string"
+        },
+        "properties": {
+          "additionalProperties": true,
+          "default": {},
+          "title": "Properties",
+          "type": "object"
+        }
+      },
+      "required": [
+        "outcome",
+        "failed_step"
+      ],
+      "title": "GateVerdict",
+      "type": "object"
+    },
     "Location": {
       "additionalProperties": false,
       "description": "One structured location in a refused draft, in the shape of a SARIF 2.1.0 physical location\nflattened to its file and region (`artifactLocation.uri`, `region.startLine`, `region.endLine`):\na repository-relative path, exactly as Git names it, and its first and last line; lines 0-0\nstand for the whole file. A gate or reviewer gives it as data, read from its tools' own JSON\n(ruff `--output-format json`, basedpyright `--outputjson`, pytest junit); it is never read out\nof prose.",
@@ -32,50 +140,23 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "additionalProperties": false,
-  "description": "A red landing gate's verdict, the last line of its stdout, parsed only by\n`model_validate_json` (`adapters.gate_verdict`). `properties` is the SARIF property bag: a\ngate's own extras ride there and Praxis reads none of them.",
-  "properties": {
-    "detail": {
-      "default": "",
-      "title": "Detail",
-      "type": "string"
+  "discriminator": {
+    "mapping": {
+      "could_not_run": "#/$defs/GateNoVerdict",
+      "green": "#/$defs/GatePassed",
+      "red": "#/$defs/GateVerdict"
     },
-    "failed_step": {
-      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-      "title": "Failed Step",
-      "type": "string"
-    },
-    "failing": {
-      "default": [],
-      "items": {
-        "type": "string"
-      },
-      "title": "Failing",
-      "type": "array"
-    },
-    "locations": {
-      "default": [],
-      "items": {
-        "$ref": "#/$defs/Location"
-      },
-      "title": "Locations",
-      "type": "array"
-    },
-    "ok": {
-      "default": false,
-      "title": "Ok",
-      "type": "boolean"
-    },
-    "properties": {
-      "additionalProperties": true,
-      "default": {},
-      "title": "Properties",
-      "type": "object"
-    }
+    "propertyName": "outcome"
   },
-  "required": [
-    "failed_step"
-  ],
-  "title": "GateVerdict",
-  "type": "object"
+  "oneOf": [
+    {
+      "$ref": "#/$defs/GateVerdict"
+    },
+    {
+      "$ref": "#/$defs/GatePassed"
+    },
+    {
+      "$ref": "#/$defs/GateNoVerdict"
+    }
+  ]
 }

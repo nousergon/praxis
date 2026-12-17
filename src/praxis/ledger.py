@@ -27,7 +27,8 @@ from praxis.records import (
 from praxis.sweep_day import SweepCalendar
 
 ReasonCode = Literal[
-    "adopt_stopped", "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
+    "adopt_stopped", "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run",
+    "verdict_missing", "verdict_invalid", "verdict_exit_mismatch", "token_limit",
     "issue_unclear", "found_done_refused", "claimed_done_gate_red", "done_unproven", "spec_blocked",
     "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_rounds_exhausted",
     "review_findings", "review_unavailable",
@@ -115,6 +116,12 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "reconcile": (r"^lease expired|landing uncertain|closing uncertain|filing uncertain|" + WAITING_ON_MERGE,
                   PARK),
     "setup_failed": (SETUP_FAILURE, UNCOUNTED),
+    #: The landing gate exited 0 without a valid green document: a missing, invalid or non-green
+    #: document fails closed as GateCouldNotRun, and each cause has its own code so the operator's
+    #: per-reason rules count and alarm it apart from a gate that exited other than 0/1.
+    "verdict_missing": (r"\bverdict_missing\b", UNCOUNTED),
+    "verdict_invalid": (r"\bverdict_invalid\b", UNCOUNTED),
+    "verdict_exit_mismatch": (r"\bverdict_exit_mismatch\b", UNCOUNTED),
     "gate_could_not_run": (GATE_NEVER_JUDGED, UNCOUNTED),
     "token_limit": (r"hit the output token limit", "to_agent: split"),
     "issue_unclear": (r"the (drafter|reviewer) says unclear", "to_agent: rewrite"),
