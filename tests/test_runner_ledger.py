@@ -829,17 +829,30 @@ def test_an_unknown_pull_request_state_is_a_refusal(ledger: Ledger) -> None:
     assert code(row["reason"]) == "merge_unknown"
 
 
-def test_a_github_api_error_is_an_unknown_state_never_landed(ledger: Ledger) -> None:
+@pytest.mark.parametrize("error", [
+    "GitHubError", "CalledProcessError", "TimeoutExpired", "HTTP 503"])
+def test_merge_unknown_never_recorded_for_a_state_read_that_raised(ledger: Ledger, error: str) -> None:
+    """2026-12-15: a merged pull request was parked merge_unknown ("CalledProcessError") because the
+    operator's state read raised after GitHub had answered merged. A read that raised answered
+    nothing: the item keeps waiting with the error class, and the next answer settles it."""
+    import subprocess
+
     from praxis.github import GitHubError
     waiting(ledger)
+    raised: Exception = {"GitHubError": GitHubError("HTTP 502"),
+                         "CalledProcessError": subprocess.CalledProcessError(1, ["gh"], stderr="body"),
+                         "TimeoutExpired": subprocess.TimeoutExpired(["gh"], 60),
+                         "HTTP 503": GitHubError("HTTP 503", 503)}[error]
 
     def failing(_repo: str, _pull: int) -> str:
-        raise GitHubError("HTTP 503", 503)
+        raise raised
 
-    assert ledger.settle_merges(failing)["unknown"] == 1
+    assert ledger.settle_merges(failing) == {"merged": 0, "closed": 0, "ejected": 0, "unknown": 0, "open": 1}
     row = ledger.get("example/project", 1)
-    assert row["stage"] == "needs_fix"
-    assert row["reason"] == "pull request state unknown: GitHubError"
+    assert row["stage"] == "pending_merge" and row["done_at"] is None
+    assert row["reason"] == "reconcile retry: " + ("HTTP 502" if error == "GitHubError" else error)
+    assert ledger.settle_merges(lambda _repo, _pull: "merged")["merged"] == 1
+    assert ledger.get("example/project", 1)["stage"] == "landed"
 
 
 def test_a_closed_or_unknown_pull_request_is_never_requeued(ledger: Ledger) -> None:
@@ -1354,17 +1367,17 @@ def test_adopt_conflicted_is_parked_and_reconcile_failures_stay_visible(ledger: 
 
     assert ledger.settle_merges(lambda _repo, _pull: "open", inspect=failed)["open"] == 1
     waiting = ledger.get(claim.repo, 1)
-    assert waiting["reason"] == "adoption reconcile retry: OSError"
+    assert waiting["reason"] == "reconcile retry: OSError"
     result = ledger.settle_merges(
         lambda _repo, _pull: "open", inspect=lambda _: {"state": "retry", "reason": "HTTP 502"})
     assert result["open"] == 1
-    assert ledger.get(claim.repo, 1)["reason"] == "adoption reconcile retry: HTTP 502"
+    assert ledger.get(claim.repo, 1)["reason"] == "reconcile retry: HTTP 502"
     result = ledger.settle_merges(
         lambda _repo, _pull: "open", inspect=lambda _: {"state": "adopt_refreshed"})
     assert result["open"] == 1
     row = ledger.get(claim.repo, 1)
     assert row["since"] == waiting["since"]
-    assert row["reason"] == "adoption reconcile retry: invalid refreshed head"
+    assert row["reason"] == "reconcile retry: invalid refreshed head"
     assert ledger.settle_merges(
         lambda _repo, _pull: "open", inspect=lambda _: {"state": "open"})["open"] == 1
     assert ledger.get(claim.repo, 1)["reason"] == "waiting on merge"

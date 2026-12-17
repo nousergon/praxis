@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import json
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from decimal import ROUND_CEILING, Decimal
+from http import HTTPStatus
 from typing import Any, TypeGuard
 
-from praxis.credit import loopback, read
+from praxis.credit import CreditClosed, loopback, read
 from praxis.telemetry import receipt
 
 
@@ -209,9 +211,16 @@ class ChatClient:
                      model=self.route["model"]) as event:  # Durable record before the physical request.
             try:
                 timeout = min(self.timeout, max(1.0, self.deadline - time.monotonic()))
-                result = read(urllib.request.Request(self.route["url"], method="POST", data=data, headers={
-                    **self.route["headers"], "Content-Type": "application/json",
-                    "x-llm-trace-id": event["call_id"]}), timeout)
+                try:
+                    result = read(urllib.request.Request(
+                        self.route["url"], method="POST", data=data, headers={
+                            **self.route["headers"], "Content-Type": "application/json",
+                            "x-llm-trace-id": event["call_id"]}), timeout)
+                except urllib.error.HTTPError as exc:
+                    if exc.code != HTTPStatus.PAYMENT_REQUIRED:
+                        raise
+                    raise CreditClosed(f"HTTP {exc.code}: the provider refused the call for payment, "
+                                       "billing unknown") from None
                 raw_usage = result.get("usage")
                 usage: dict[str, Any] = raw_usage if _is_dict(raw_usage) else {}
                 cost = self.cost(usage)

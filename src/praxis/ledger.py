@@ -90,6 +90,9 @@ AGENT_JOB_FAILED = "agent job failed: "
 #: pull request, so a person decides, with the stop it would have had after this prefix.
 ADOPT_STOPPED = "adopt_stopped: "
 PROPOSAL_REFUSED = "proposal refused by review"
+#: Leads a pending pull request's wait reason when its state read raised instead of answering: the
+#: item keeps waiting and the next pass reads GitHub again (`Ledger.settle_merges`).
+RECONCILE_RETRY = "reconcile retry: "
 #: The prefix of a review refusal of a proposal that met the contract. A proposal only reaches a
 #: reviewer after `proposal_issue` accepted it, so every such refusal is a reviewer's second opinion:
 #: it stops the item for a person (`AGENT_JOB_FAILED`), and this prefix makes it countable apart
@@ -864,8 +867,13 @@ class Ledger:
                       inspect: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, int]:
         """Act on each pending pull request from GitHub's own state (`read(repo, pull)`): merged is
         landed; closed unmerged is needs_fix; a queue ejection is needs_fix; still open waits; an
-        unknown state, a missing pull number or a read that cannot answer is a refusal with its
-        reason, never landed. Returns the count of each state acted on (open included)."""
+        answered unknown state or a missing pull number is a refusal with its reason, never landed.
+        A read that raised gave no answer, so the item keeps waiting with `RECONCILE_RETRY` and its
+        error class, and the next pass reads GitHub again: an outcome is only ever read, never
+        inferred from a failed read (2026-12-15: a merged pull request was parked `merge_unknown`
+        because the operator's tracker close raised after GitHub reported it merged). A read that
+        never answers keeps the row at `pending_merge`, where the operator's stuck-merge alarm
+        sees it. Returns the count of each state acted on (open included)."""
         counts = {"merged": 0, "closed": 0, "ejected": 0, "unknown": 0, "open": 0}
         for row in self.pending(limit):
             receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
@@ -883,9 +891,9 @@ class Ledger:
                     state, why = str(status.get("state", "")), ""
                     if adoption and state == "merged" and status.get("head") != adoption["head"]:
                         state, why = "unknown", "merge did not verify the adopted head"
-                except Exception as exc:  # noqa: BLE001 - an unanswered read is unknown, never landed.
-                    state, why = ("retry" if adoption else "unknown"), type(exc).__name__
-                    if adoption and re.fullmatch(r"HTTP [1-5][0-9]{2}", str(exc)):
+                except Exception as exc:  # noqa: BLE001 - an unanswered read waits, never landed or parked.
+                    state, why = "retry", type(exc).__name__
+                    if re.fullmatch(r"HTTP [1-5][0-9]{2}", str(exc)):
                         why = str(exc)
                 if adoption and state == "adopt_refreshed":
                     head = status.get("head")
@@ -901,14 +909,14 @@ class Ledger:
                     why = "adopt_conflicted: GitHub could not merge the base into the head"
                     counts[state] += self._settle_merge(row, "needs_fix", why, state)
                     continue
-                if adoption and state in ("open", "retry"):
+                if state == "retry" or (adoption and state == "open"):
                     if state == "retry":
                         detail = why or str(status.get("reason") or "")
                         if not re.fullmatch(
                                 r"(?:HTTP [1-5][0-9]{2}|[A-Za-z][A-Za-z0-9_]*|invalid refreshed head)",
                                 detail):
                             detail = "GitHub state check failed"
-                        why = f"adoption reconcile retry: {detail}"
+                        why = RECONCILE_RETRY + detail
                     else:
                         why = str(status.get("reason") or receipt.get("reason") or WAITING_ON_MERGE)
                     self._record_merge_wait(row, why)

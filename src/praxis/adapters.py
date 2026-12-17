@@ -131,6 +131,8 @@ NO_CHANGE = ("If this issue needs no change at this base, or you cannot make the
              + "\nOtherwise end your answer with exactly one line `NO-CHANGE: <kind>: <evidence>`, "
              "where <kind> is unclear (the issue does not say what to change: name the open question) "
              "or blocked (the work needs a file, tool or decision you do not have: name it).\n")
+#: The one follow-up for a tool-loop finish without changes or a reason.
+NO_REASON = "You finished without changing any file or giving a reason. " + NO_CHANGE
 #: A `done` line is still shown in the reason, but it claims nothing: a done claim is typed.
 NO_CHANGE_LINE = re.compile(r"(?mi)^[\s`*>-]*NO-CHANGE:\s*(done|unclear|blocked)\b[\s`*:.,;-]*(.*?)[\s`*]*$")
 #: A CLI drafter has no shell and runs no gate itself, so the runner hands its red gate back: a new
@@ -523,6 +525,12 @@ def drafter_answer(answer: str) -> DoneClaim | Proposal | str:
         return DRAFTER_ANSWER.validate_json(answer)
     except ValidationError as error:
         return "the answer is not one done claim or proposal: " + refusal(error)
+
+
+def missing_draft_reason(answer: str) -> str:
+    if no_change_line(answer)[0] or not isinstance(drafter_answer(answer), str):
+        return ""
+    return NO_REASON
 
 
 def proposal(offer: Proposal, repo: str, source_exists: Callable[[str], bool],
@@ -1017,16 +1025,18 @@ class GitAdapters:
                 said: list[str] = []
                 why = draft(self.client(name, payload, deadline=self.deadline), tree, payload,
                             prompt, checks=checks,
-                            deadline=self.deadline, answer=said)
+                            has_changes=lambda: bool(self.changed_paths(tree, base)),
+                            deadline=self.deadline, answer=said,
+                            missing_reason=missing_draft_reason)
                 answer = said[-1] if said else ""
         except (subprocess.TimeoutExpired, TimeoutError, URLError) as exc:
             if isinstance(exc, URLError) and not isinstance(exc.reason, TimeoutError):
                 raise
             why = DEADLINE
         except CreditClosed as exc:
-            # The current call did not reach the provider, so the lane idles.
+            # The route or provider refused for credit. Return the item untouched and idle the lane.
             return {"drafted": False, "pushed": False, "unclaim": True, "family": family,
-                    "reason": f"credit closed before a call was sent: {exc}"}
+                    "reason": f"credit closed: {exc}"}
         if why.startswith(DEADLINE):
             # Keep any earlier gate findings as evidence, outside the reason the ledger classifies.
             outcome = {"drafted": False, "pushed": False, "family": family, "reason": DEADLINE}
@@ -1176,13 +1186,16 @@ class GitAdapters:
             raise ValueError("file receipt is missing or does not say filed")
         return receipt
 
+    def changed_paths(self, tree: Path, base: str) -> set[str]:
+        """Git paths differing from the base, including untracked files."""
+        return (set(self.names(tree, "diff", "--name-only", base))
+                | set(self.names(tree, "ls-files", "--others", "--exclude-standard")))
+
     def surface(self, tree: Path, base: str, files: list[str], unpushable: tuple[str, ...],
                 answer: str) -> str:
         """Why the worktree's change may not be gated or pushed, or "": no change, a path the runner
         cannot push, or a file outside the declared ones (no declared files: the gate is the bound)."""
-        # Include untracked files; a gate run may already have committed them on base.
-        changed = set(self.names(tree, "diff", "--name-only", base))
-        changed.update(self.names(tree, "ls-files", "--others", "--exclude-standard"))
+        changed = self.changed_paths(tree, base)
         outside: set[str] = changed - set(files) if files else set()
         blocked = sorted(path for path in changed if unpushable and path.startswith(unpushable))
         kind, _ = no_change_line(answer)
