@@ -361,7 +361,8 @@ REASON_EXAMPLES: dict[ReasonCode, str] = {
     "agent_job_failed": "agent job failed: proposal refused by review: the split leaves out refunds",
     "reconcile": "land: ValueError; landing uncertain; reconcile remote before retry",
     "setup_failed": "draft: adapter command failed: python exited 1: OSError",
-    "gate_could_not_run": "draft: adapter command failed: python exited 1: TimeoutExpired",
+    "gate_could_not_run": ('draft: adapter command failed: python exited 1: GateCouldNotRun: python '
+                           'exited 2: {"error": "TimeoutExpired"}'),
     "token_limit": "draft refused before push: draft response hit the output token limit",
     "issue_unclear": "review did not pass at the exact head: the reviewer says unclear: which page?",
     "found_done_refused": "found done refused by review: the total is still wrong",
@@ -725,7 +726,6 @@ def test_a_setup_failed_before_a_model_call_never_spends_one_of_the_items_attemp
     "draft refused before push: draft checks red: the landing gate did not finish before the "
     "draft step deadline",
     "checks did not pass at the exact head: the landing gate did not start before the step deadline",
-    "draft: adapter command failed: python exited 1: TimeoutExpired",
 ])
 def test_a_gate_that_never_judged_the_draft_never_spends_one_of_the_items_attempts(
     ledger: Ledger, never_judged: str,

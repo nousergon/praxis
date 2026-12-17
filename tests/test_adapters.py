@@ -10,6 +10,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
+from urllib.error import URLError
 
 import pytest
 from pydantic import ValidationError
@@ -29,6 +30,7 @@ from praxis.adapters import (
     rejected_brief,
 )
 from praxis.credit import CreditClient
+from praxis.credit_tools import DEADLINE
 from praxis.ledger import SHA, Issue, Ledger, code, rejected
 from praxis.models import Transport, table
 from praxis.process import STDOUT_BYTES, CommandFailed, GateCouldNotRun, Refusal
@@ -81,7 +83,8 @@ def _stub_client(
     monkeypatch: pytest.MonkeyPatch,
     handler: Callable[[list[dict[str, Any]]], dict[str, Any]],
 ) -> None:
-    def get_client(_name: str, _payload: dict[str, Any] | None = None) -> CreditClient:
+    def get_client(_name: str, _payload: dict[str, Any] | None = None, *,
+                   deadline: float = float("inf")) -> CreditClient:
         return _StubCreditClient(handler)
 
     monkeypatch.setattr(adapter, "client", get_client)
@@ -962,7 +965,7 @@ def test_draft_checks_red_never_push_whatever_the_drafter(
     class _Clock:
         @staticmethod
         def monotonic() -> float:
-            return 0.0 if next(calls) < 3 else float("inf")
+            return 0.0 if next(calls) < 6 else float("inf")
 
     monkeypatch.setattr("praxis.credit_tools.time", _Clock)
     pushed: list[tuple[str, ...]] = []
@@ -978,9 +981,13 @@ def test_draft_checks_red_never_push_whatever_the_drafter(
     result = adapter.invoke("draft", p)
     assert pushed == [] and result["pushed"] is False and result["drafted"] is False
     named = "FAILED tests/test_x.py::test_y"
-    assert named in result["reason"]
-    assert result["reason"].startswith("draft checks red: " if lane == "codex"
-                                       else "draft step deadline reached with the landing gate red: ")
+    if lane == "codex":
+        assert result["reason"].startswith("draft checks red: ")
+        assert named in result["reason"]
+    else:
+        assert result["reason"] == DEADLINE
+        assert result["detail"].startswith(DEADLINE + " with the landing gate red: ")
+        assert named in result["detail"]
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
@@ -1347,6 +1354,79 @@ def test_draft_checks_red_after_every_send_back_is_refused_before_push(
     assert result["pushed"] is False and result["reason"].startswith("draft checks red: ")
     assert (Path(adapter.config["worktrees"]) / "calls").read_text() == "x" * (SEND_BACKS + 1)
     assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+@pytest.mark.parametrize("lane", ["codex", "claude-api", "chat"])
+@pytest.mark.parametrize("session", ["first", "send_back"])
+def test_drafter_deadline_is_counted_on_every_session(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, lane: str, session: str,
+) -> None:
+    from test_credit import ANSWER
+    adapter, _, remote = repository
+    p = payload()
+    p.update(lane=lane, run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    router = ["test-router"]
+    adapter.config.update(router_command=router, router_context="test", router_registry="test",
+                          credit={"max_tokens": 1, "reserve_microusd": 1})
+    adapter.timeout = 3600
+    tree = Path(adapter.config["worktrees"]) / p["claim"]
+    gates: list[str] = []
+
+    def gate(_route: dict[str, Any], _base: str, _head: str, tree: Path) -> CommandFailed:
+        gates.append((tree / "example.txt").read_text())
+        return CommandFailed("gate", 1, "tests red")
+
+    def time_out() -> None:
+        (tree / "example.txt").write_text("partial edit before timeout")
+        if lane == "chat":
+            raise URLError(TimeoutError())
+        raise subprocess.TimeoutExpired(["drafter"], 1.0)
+
+    original = adapter.command
+
+    def command(argv: list[str], cwd: Path, text: str = "", **kwargs: Any) -> str:
+        if argv == SEND_BACK_DRAFTER and (session == "first" or "gate is red on them" in text):
+            time_out()
+        if argv[:1] == router:
+            assert 0 < kwargs["timeout"] < adapter.step_seconds
+            return json.dumps({**ANSWER, **send([])})
+        return original(argv, cwd, text, **kwargs)
+
+    replies = [] if session == "first" else [WRITE, FINISH]
+
+    def send(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if not replies:
+            time_out()
+        return replies.pop(0)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    monkeypatch.setattr(adapter, "command", command)
+    if lane == "chat":
+        _stub_client(adapter, monkeypatch, send)
+
+    result = adapter.invoke("draft", p)
+    assert result["drafted"] is False and result["pushed"] is False
+    assert result["reason"] == DEADLINE
+    assert (tree / "example.txt").read_text() == "partial edit before timeout"
+    first_edit = "after\n" if lane == "codex" else "credit change"
+    assert gates == ([] if session == "first" else [first_edit])
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+    ledger.admit(issue())
+    runner = Runner(ledger, adapter, lease_seconds=60, models=MODELS)
+    claim = ledger.claim(60)
+    assert claim is not None and len(claim.failures) == 0
+    recorded = runner.refused(claim, "draft", result)
+    assert code(recorded) == "draft_failed"
+    keys = [("example/project", 1)]
+    assert requeue(ledger, keys, reason="retry the draft", before=later()) == 1
+    retry = ledger.claim(60, lane="deepseek")
+    assert retry is not None and retry.failures == (recorded,)
+    runner.refused(retry, "draft", result)
+    assert requeue(ledger, keys, reason="draft attempts exhausted", before=later()) == 0
 
 
 def test_draft_checks_red_with_no_time_left_for_another_session_sends_nothing_back(

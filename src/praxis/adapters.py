@@ -17,11 +17,13 @@ from contextlib import suppress
 from importlib import resources
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TypeGuard, assert_never
+from urllib.error import URLError
 
 from pydantic import ValidationError
 
 from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
+from praxis.credit_tools import DEADLINE
 from praxis.github import API, http_transport, open_pull_request, open_redesign_issue, pull_state
 from praxis.github import Transport as GitHubTransport
 from praxis.ledger import SHA, code
@@ -685,14 +687,16 @@ class GitAdapters:
             raise ValueError(f"stdout over limit: {size} bytes")
         return output if raw else output.strip()
 
-    def client(self, name: str, payload: dict[str, Any] | None = None) -> CreditClient | ChatClient:
+    def client(self, name: str, payload: dict[str, Any] | None = None, *,
+               deadline: float = float("inf")) -> CreditClient | ChatClient:
         """The router-resolved client for a `credit` or `chat` row; chat sends within `payload`'s headroom."""
         spec = self.models[name]
 
         def router(args: list[str], text: str = "") -> str:
             argv = [*self.config["router_command"], *args, "--exec-context", self.config["router_context"]]
             registry = {"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}
-            return self.command(argv, Path.cwd(), text, environment=registry)
+            timeout = min(self.timeout, max(1.0, deadline - time.monotonic()))
+            return self.command(argv, Path.cwd(), text, environment=registry, timeout=timeout)
         source, family = "praxis-" + name, str(spec["family"])
         emit = Spool(Path(self.config["trace_spool"])).emit
         if spec["transport"] == "credit":
@@ -705,7 +709,7 @@ class GitAdapters:
         left = raw_left.get(name) if _is_dict(raw_left) else None
         return ChatClient(route, provider=spec["provider"], source=source, family=family,
                           max_tokens=spec["max_tokens"], timeout=self.timeout, emit=emit,
-                          left_usd=left, thinking=level)
+                          left_usd=left, thinking=level, deadline=deadline)
 
     def native_call(self, name: str, tree: Path, prompt: str, payload: dict[str, Any],
                     step: str, timeout: float | None = None) -> tuple[str, dict[str, Any]]:
@@ -1001,24 +1005,34 @@ class GitAdapters:
             return self.shown(name, self.draft_checks(tree, base, payload, route))
 
         files = payload["specification"]["files"]
-        if spec["transport"] == "cli":
-            output = self.send_back(name, tree, told, payload, base, files, unpushable, checks)
-            why, note = "", cli_note(cli_result(output, spec["output"]))
-            answer = final_answer(output, spec["output"])
-        else:
-            from praxis.credit_tools import draft
-            note = ""
-            said: list[str] = []
-            try:
-                why = draft(self.client(name, payload), tree, payload, prompt, checks=checks,
+        family = spec["family"]
+        why, note, answer = "", "", ""
+        try:
+            if spec["transport"] == "cli":
+                output = self.send_back(name, tree, told, payload, base, files, unpushable, checks)
+                note = cli_note(cli_result(output, spec["output"]))
+                answer = final_answer(output, spec["output"])
+            else:
+                from praxis.credit_tools import draft
+                said: list[str] = []
+                why = draft(self.client(name, payload, deadline=self.deadline), tree, payload,
+                            prompt, checks=checks,
                             deadline=self.deadline, answer=said)
                 answer = said[-1] if said else ""
-            except CreditClosed as exc:
-                # Nothing reached the provider on this call: the family's budget is closed, so the
-                # item is returned untouched and the lane idles. Never a needs_fix or chain error.
-                return {"drafted": False, "pushed": False, "unclaim": True, "family": spec["family"],
-                        "reason": f"credit closed before a call was sent: {exc}"}
-        family = spec["family"]
+        except (subprocess.TimeoutExpired, TimeoutError, URLError) as exc:
+            if isinstance(exc, URLError) and not isinstance(exc.reason, TimeoutError):
+                raise
+            why = DEADLINE
+        except CreditClosed as exc:
+            # The current call did not reach the provider, so the lane idles.
+            return {"drafted": False, "pushed": False, "unclaim": True, "family": family,
+                    "reason": f"credit closed before a call was sent: {exc}"}
+        if why.startswith(DEADLINE):
+            # Keep any earlier gate findings as evidence, outside the reason the ledger classifies.
+            outcome = {"drafted": False, "pushed": False, "family": family, "reason": DEADLINE}
+            if why != DEADLINE:
+                outcome["detail"] = why
+            return outcome
         why = why or self.surface(tree, base, files, unpushable, answer)
         kind, _ = no_change_line(answer)
         # A drafter that changed nothing and gave no NO-CHANGE line may have answered with its typed
@@ -1181,24 +1195,21 @@ class GitAdapters:
 
     def send_back(self, name: str, tree: Path, prompt: str, payload: dict[str, Any], base: str,
                   files: list[str], unpushable: tuple[str, ...], checks: Callable[[], str]) -> str:
-        """A CLI drafter's sessions: the first, then one more per red gate on an in-bounds change
-        (`SEND_BACKS`), each given the red output, while the step has the last session's duration
-        left. Returns the last session's output; the caller judges the worktree as it stands."""
+        """Return a CLI drafter's last output after up to `SEND_BACKS` retries on a red gate.
+        A timed-out session exits the draft before its changes can reach the gate."""
         output = ""
         for attempt in range(SEND_BACKS + 1):
             red = checks() if attempt else ""
-            if attempt and not red:
-                break
             started = time.monotonic()
-            try:
-                told = prompt + (SEND_BACK + red[-RED_CHARS:] if red else "")
-                output, _ = self.native_call(name, tree, told, payload, "draft", timeout=self.remaining())
-            except subprocess.TimeoutExpired:
-                if not attempt:
-                    raise
-                break  # A send-back that ran out of time: the draft is judged as it stands.
+            if attempt and (not red or started >= self.deadline):
+                break
+            told = prompt + (SEND_BACK + red[-RED_CHARS:] if red else "")
+            output, _ = self.native_call(name, tree, told, payload, "draft", timeout=self.remaining())
+            finished = time.monotonic()
+            if finished >= self.deadline:
+                raise TimeoutError
             answer = final_answer(output, self.models[name]["output"])
-            if (self.remaining() < time.monotonic() - started
+            if (self.remaining() < finished - started
                     or self.surface(tree, base, files, unpushable, answer)):
                 break
         return output

@@ -6,6 +6,7 @@ one contract whichever wire a model answers on.
 from __future__ import annotations
 
 import json
+import time
 import urllib.request
 from collections.abc import Callable
 from decimal import ROUND_CEILING, Decimal
@@ -131,7 +132,8 @@ class RequestTooLarge(ValueError):
 class ChatClient:
     def __init__(self, route: dict[str, Any], *, provider: str, source: str, family: str,
                  max_tokens: int, timeout: int, emit: Callable[[dict[str, Any]], None],
-                 left_usd: float | None = None, thinking: str | None = None) -> None:
+                 left_usd: float | None = None, thinking: str | None = None,
+                 deadline: float = float("inf")) -> None:
         self.route = route_config(route, provider, thinking)
         # The headroom the runner held in the ledger for this step: within the daily line less today's
         # own spend and every other live hold, and the period line less every known spend and the
@@ -143,6 +145,7 @@ class ChatClient:
             raise ValueError("invalid chat token bound")
         self.source, self.family = source, family
         self.max_tokens, self.timeout, self.emit = max_tokens, timeout, emit
+        self.deadline = deadline
 
     def bound_usd(self, body_bytes: int, known_tokens: int = 0) -> float:
         """The most a call with this body costs: each byte a full-rate input token, framing, all output.
@@ -205,9 +208,10 @@ class ChatClient:
         with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
                      model=self.route["model"]) as event:  # Durable record before the physical request.
             try:
+                timeout = min(self.timeout, max(1.0, self.deadline - time.monotonic()))
                 result = read(urllib.request.Request(self.route["url"], method="POST", data=data, headers={
                     **self.route["headers"], "Content-Type": "application/json",
-                    "x-llm-trace-id": event["call_id"]}), self.timeout)
+                    "x-llm-trace-id": event["call_id"]}), timeout)
                 raw_usage = result.get("usage")
                 usage: dict[str, Any] = raw_usage if _is_dict(raw_usage) else {}
                 cost = self.cost(usage)
