@@ -256,7 +256,7 @@ _DELETE = object()
 def _runtime_errors(name: str, record: dict[str, Any]) -> set[str]:
     """The runtime's refusal types; empty when it accepts."""
     try:
-        SCHEMAS[name].adapter.validate_json(json.dumps(record))
+        SCHEMAS[name].adapter.validate_json(json.dumps(record), context={"head": HEAD})
     except ValidationError as error:
         return {e["type"] for e in error.errors()}
     return set()
