@@ -146,6 +146,10 @@ Text = Annotated[str, Field(pattern=f"[^{BLANKS}]")]
 Mark = Annotated[str, _Pattern(_whole(MARK))]
 Sha = Annotated[str, _Pattern(_whole(SHA))]
 RelativePath = Annotated[str, _Pattern(RELATIVE_PATH, "files must be repository-relative")]
+#: A test as pytest names it (its node id): a file, `::`, then the test, its class and parameters
+#: included (`tests/test_x.py::TestY::test_z[a]`). One line, as pytest's report-log writes it.
+NodeId = Annotated[str, _Pattern(rf"^[^:{BLANKS}][^:\n]*::[^:{BLANKS}][^\n]*{END}",
+                                 "a test is cited by its pytest node id, path::name")]
 #: An integer; an integral JSON float (`1.0`) is that integer, as the published schema allows.
 Whole = Annotated[int, BeforeValidator(_integral)]
 Positive = Annotated[int, Field(ge=1), BeforeValidator(_integral)]
@@ -378,13 +382,60 @@ class DoneClaim(BaseModel):
     """A drafter's claim that the base already meets the issue's acceptance: its whole final answer,
     parsed only through `DRAFTER_ANSWER` (`adapters.drafter_answer`). `evidence` is for people;
     `locations` (a test is the lines of its function), `commits` and `pulls` are what the runner
-    checks at the base (`adapters.done_evidence`)."""
+    checks at the base (`adapters.done_evidence`), and `tests` the tests that prove it, each of which
+    the landing gate must run and pass before the item closes (`run.unproven`)."""
     model_config = CONTRACT
     action: Literal["done"]
     evidence: Text
     locations: list[Location] = []
     commits: list[Annotated[str, _Pattern(_whole(COMMIT))]] = []
     pulls: list[Positive] = []
+    tests: list[NodeId] = []
+
+
+#: The runner records each refusal from `run.unproven` and the daily report counts it.
+DoneRefusal = Literal["no_cited_test", "range_mismatch", "no_diff", "no_test_report", "no_tests_selected",
+                      "cited_test_not_passed", "check_unreadable"]
+#: A test's outcome in one gate run: `passed` only when its call passed and no phase failed (an
+#: unexpected pass of an expected failure is `xpassed`); `skipped` when it never ran its call.
+TestOutcome = Literal["passed", "failed", "skipped", "xpassed"]
+
+
+class DoneCheck(BaseModel):
+    """A green done gate's checked range, Git tree diff result and cited test outcomes."""
+    model_config = CONTRACT
+    since: Sha
+    head: Sha
+    changed: bool
+    passed: Literal[True]
+    measures: dict[str, object] = {}
+    report: str | None = None
+    selected: int | None = None
+    tests: dict[str, TestOutcome | Literal["not_selected"]] | None = None
+
+
+#: What pytest's report-log (`pytest-reportlog`, JSON Lines) calls each line; the gate's record of
+#: the tests it ran. A line of another kind refuses the report: an unknown is never read as a pass.
+ReportType = Literal["SessionStart", "SessionFinish", "CollectReport", "WarningMessage"]
+#: pytest's own lines: Praxis declares only what it reads, and ignores the rest of each.
+REPORT_LOG = ConfigDict(extra="ignore", frozen=True, strict=True)
+
+
+class PhaseReport(BaseModel):
+    """One test phase's line in the gate's report-log (`$report_type` `TestReport`)."""
+    model_config = REPORT_LOG
+    report_type: Literal["TestReport"] = Field(alias="$report_type")
+    nodeid: str
+    when: Literal["setup", "call", "teardown"]
+    outcome: Literal["passed", "failed", "skipped"]
+    #: Set on the report of a test marked as an expected failure.
+    wasxfail: str | None = None
+
+
+class OtherReport(BaseModel):
+    """A report-log line that is not a test phase; Praxis reads nothing from it."""
+    model_config = REPORT_LOG
+    report_type: ReportType = Field(alias="$report_type")
 
 
 class Acceptance(BaseModel):
@@ -496,6 +547,9 @@ REJECTED_DRAFTS: TypeAdapter[list[RejectedDraft]] = TypeAdapter(list[RejectedDra
 #: A history entry's count of reviewer calls that yielded no verdict, by reason code.
 INVALID_VERDICTS: TypeAdapter[dict[VerdictRefusal, int]] = TypeAdapter(
     dict[VerdictRefusal, Annotated[int, Field(ge=1)]])
+REPORT_LINE: TypeAdapter[PhaseReport | OtherReport] = TypeAdapter(
+    Annotated[PhaseReport | OtherReport, Field(discriminator="report_type")])
+DONE_REFUSAL: TypeAdapter[DoneRefusal] = TypeAdapter(DoneRefusal)
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
 LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
 REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
@@ -600,6 +654,13 @@ REVIEW_VERDICT_SCHEMA = json_schema(SCHEMAS["review_verdict.schema.json"])
 
 def _location(loc: tuple[int | str, ...]) -> str:
     return "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in loc).lstrip(".")
+
+
+def json_lines(adapter: TypeAdapter[T], text: str) -> list[T]:
+    """The one JSON Lines reader (an agent CLI's `events` stream, a gate's pytest report-log): every
+    line is a whole document of `adapter`'s record, read only by `validate_json`. Nothing is searched
+    for: a line that is not one, a blank line included, is a ValidationError for the whole text."""
+    return [adapter.validate_json(line) for line in text.splitlines()]
 
 
 def refusal(error: ValidationError) -> str:

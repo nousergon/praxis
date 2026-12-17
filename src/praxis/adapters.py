@@ -44,17 +44,23 @@ from praxis.publication import decide, sent
 from praxis.records import (
     DRAFTER_ANSWER,
     REJECTED_DRAFTS,
+    REPORT_LINE,
+    DoneCheck,
     DoneClaim,
     DropReason,
     GateVerdict,
     Location,
+    PhaseReport,
     Proposal,
     ProposedIssue,
     Refused,
     ReviewVerdict,
+    TestOutcome,
+    json_lines,
     refusal,
     validated,
 )
+from praxis.run import unproven
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, OutputForm, cli_rows, cli_text, envelope, verdict_refusal
 
@@ -117,11 +123,12 @@ DONE_LINE = "a done claim is the whole answer as one JSON object (records.DoneCl
 NO_CHANGE = ("If this issue needs no change at this base, or you cannot make the change, change nothing. "
              "If the base already meets the acceptance, your whole final answer is one JSON object, "
              "nothing before or after it, matching this JSON Schema (a done claim; give each file and "
-             "line range that shows it as a location, a test as the lines of its function, and the "
-             "commits or pull requests that made the change): " + DONE_SCHEMA + "\nOtherwise end your "
-             "answer with exactly one line `NO-CHANGE: <kind>: <evidence>`, where <kind> is unclear (the "
-             "issue does not say what to change: name the open question) or blocked (the work needs a "
-             "file, tool or decision you do not have: name it).\n")
+             "line range that shows it as a location, a test as the lines of its function, the "
+             "commits or pull requests that made the change, and in `tests` the pytest node id of "
+             "each test that proves it, which the landing gate must run and pass): " + DONE_SCHEMA
+             + "\nOtherwise end your answer with exactly one line `NO-CHANGE: <kind>: <evidence>`, "
+             "where <kind> is unclear (the issue does not say what to change: name the open question) "
+             "or blocked (the work needs a file, tool or decision you do not have: name it).\n")
 #: A `done` line is still shown in the reason, but it claims nothing: a done claim is typed.
 NO_CHANGE_LINE = re.compile(r"(?mi)^[\s`*>-]*NO-CHANGE:\s*(done|unclear|blocked)\b[\s`*:.,;-]*(.*?)[\s`*]*$")
 #: A CLI drafter has no shell and runs no gate itself, so the runner hands its red gate back: a new
@@ -553,6 +560,29 @@ def gate_verdict(exc: CommandFailed) -> GateVerdict | str:
         return "gate verdict refused: " + refusal(error)
 
 
+def ran(report: str) -> dict[str, TestOutcome] | str:
+    """Pure. Each test the gate's report-log lists (pytest's own record of the tests it ran, JSON
+    Lines read by the one reader, `records.json_lines`, as `records.REPORT_LINE`) and its outcome,
+    or why the report is refused: a line off its record refuses the whole report, so an unknown is
+    never a pass. A test passed only when its call passed and no phase failed."""
+    try:
+        phases = json_lines(REPORT_LINE, report)
+    except ValidationError as error:
+        return "report-log refused: " + refusal(error)
+    outcomes: dict[str, TestOutcome] = {}
+    for phase in phases:
+        if not isinstance(phase, PhaseReport):
+            continue
+        was = outcomes.get(phase.nodeid, "skipped")
+        if phase.outcome == "failed" or was == "failed":
+            outcomes[phase.nodeid] = "failed"
+        elif phase.when == "call" and phase.outcome == "passed":
+            outcomes[phase.nodeid] = "xpassed" if phase.wasxfail is not None else "passed"
+        else:
+            outcomes[phase.nodeid] = was
+    return outcomes
+
+
 def locate(changed: set[bytes], given: list[Location]) -> tuple[list[Location], dict[DropReason, int]]:
     """Pure. The structured locations a validated gate verdict or review verdict gives, as the
     refusal records them (`records.RejectedDraft`), and how many it gave that are not recorded, by
@@ -843,13 +873,16 @@ class GitAdapters:
             raise Refusal("worktree changed after drafting")
         return repo, tree
 
-    def gate(self, route: dict[str, Any], base: str, head: str, tree: Path) -> CommandFailed | None:
+    def gate(self, route: dict[str, Any], base: str, head: str, tree: Path,
+             report: Path | None = None) -> CommandFailed | None:
         """The route's landing gate on `head`, the one command both the drafter and the check step
         run: None when green, its red verdict (exit 1) otherwise. Any other status means the gate
         could not run, and stays a chain error that carries the gate's stderr (GateCouldNotRun).
         Its own time limit (`timeout_seconds`) runs from its start (GATE_STARTED), never past the
-        step's deadline; a gate that never started raises GateNotStarted."""
-        argv = [str(a).replace("{head}", head).replace("{base}", base) for a in route["check"]]
+        step's deadline; a gate that never started raises GateNotStarted. `{report_log}` names the
+        file the gate writes pytest's report-log to (`ran`): `report`, else the null device."""
+        argv = [str(a).replace("{head}", head).replace("{base}", base)
+                .replace("{report_log}", str(report) if report else os.devnull) for a in route["check"]]
         try:
             self.command(argv, tree, timeout=self.timeout, deadline=self.deadline)
         except CommandFailed as exc:
@@ -1059,6 +1092,7 @@ class GitAdapters:
                 full = self.git(tree, "rev-parse", "--verify", "--quiet", sha + "^{commit}")
                 self.git(tree, "merge-base", "--is-ancestor", full, base)
                 commits.setdefault(full, "")
+        since = self.since(tree, base, list(commits))
         for sha in list(commits)[:10]:
             commits[sha] = self.git(tree, "log", "-1", "--format=%s", sha)
         pulls = [f"#{n}" for n in sorted(set(claim.pulls))]
@@ -1067,7 +1101,20 @@ class GitAdapters:
         return ({"evidence": failure_tail(claim.evidence), "locations": locations,
                  "excerpts": excerpts[:EXCERPT_LINES],
                  "commits": [f"{sha[:12]} {subject}" for sha, subject in list(commits.items())[:10]],
-                 "pulls": pulls}, missing)
+                 "pulls": pulls, "tests": list(dict.fromkeys(claim.tests)), "since": since}, missing)
+
+    def since(self, tree: Path, base: str, commits: list[str]) -> str:
+        """The base the gate checks a done claim from: the merge base of each evidence commit's
+        parent, so the gate's range holds every change the claim rests on and a gate that selects
+        tests by change runs them. `base` itself, an empty range (`no_diff`), when there is no
+        evidence commit or one has no parent."""
+        parents: list[str] = []
+        for sha in commits:
+            try:
+                parents.append(self.git(tree, "rev-parse", "--verify", "--quiet", sha + "^"))
+            except CommandFailed:
+                return base
+        return self.git(tree, "merge-base", "--octopus", *parents) if parents else base
 
     def read_base(self, tree: Path, path: str) -> list[str] | None:
         """A repository-relative file's lines at the worktree's base, or None when it is not there."""
@@ -1085,11 +1132,13 @@ class GitAdapters:
         if not argv:
             raise Refusal("no close command configured")
         repo, tree = self.pinned(payload)
-        check = payload.get("check")
-        if (not isinstance(payload.get("found_done"), dict) or not _is_dict(check)
+        found, check = payload.get("found_done"), payload.get("check")
+        if (not _is_dict(found) or not _is_dict(check)
                 or check.get("head") != payload["head"] or check.get("passed") is not True):
             raise Refusal("found_done_gate_green requires a green check at the exact base")
         if why := self.done_base_moved(payload, repo):
+            return {"closed": False, "reason": why}
+        if why := unproven(found, payload["head"], check):
             return {"closed": False, "reason": why}
         request = {"repo": payload["tracker_repo"], "issue": payload["tracker_issue"],
                    "comment": payload["comment"]}
@@ -1284,22 +1333,50 @@ class GitAdapters:
         if why := self.done_base_moved(payload, repo) or self.refusal(payload, tree):
             return {"head": payload["head"], "passed": False, "detail": why}
         measures = self.measure(payload, tree)
-        try:
-            red = self.gate(self.route(payload)[0], payload["base"], payload["head"], tree)
-        except GateNotStarted as exc:
-            return {"head": payload["head"], "passed": False, "reason_code": "gate_could_not_run",
-                    "detail": str(exc), "measures": measures}
+        found = payload.get("found_done")
+        # A done claim is gated over the range its evidence names (`since`).
+        since = found.get("since") if _is_dict(found) else None
+        since = since if isinstance(since, str) and SHA.fullmatch(since) else payload["base"]
+        head = payload["head"]
+        changed = self.tree_changed(tree, since, head) if _is_dict(found) else False
+        with tempfile.TemporaryDirectory() as scratch:
+            report = Path(scratch) / "report-log.jsonl"
+            try:
+                red = self.gate(self.route(payload)[0], since, head, tree, report=report)
+            except GateNotStarted as exc:
+                return {"head": payload["head"], "passed": False, "reason_code": "gate_could_not_run",
+                        "detail": str(exc), "measures": measures}
+            outcomes = ran(report.read_text()) if report.is_file() else "the gate wrote no report-log"
         self.pinned(payload)
         if why := self.done_base_moved(payload, repo):
             return {"head": payload["head"], "passed": False, "detail": why, "measures": measures}
         if red:
             verdict = gate_verdict(red)
             parsed = isinstance(verdict, GateVerdict)
-            located = self.located(tree, payload["base"], payload["head"],
+            located = self.located(tree, since, head,
                                    verdict.locations if parsed else [], invalid=not parsed)
             return {"head": payload["head"], "passed": False, "detail": red_detail(red, verdict),
                     "measures": measures, **located}
-        return {"head": payload["head"], "passed": True, "measures": measures}
+        if not _is_dict(found):
+            return {"head": payload["head"], "passed": True, "measures": measures}
+        # What the gate ran, for the runner to decide whether it proves the claim (`run.unproven`).
+        given: object = found.get("tests")
+        cited = [t for t in given if isinstance(t, str)] if _is_list(given) else []
+        tests = ({"report": outcomes} if isinstance(outcomes, str) else
+                 {"selected": len(outcomes), "tests": {t: outcomes.get(t, "not_selected") for t in cited}})
+        check = DoneCheck.model_validate({"head": head, "since": since, "changed": changed,
+                                          "passed": True, "measures": measures, **tests})
+        return check.model_dump(exclude_unset=True)
+
+    def tree_changed(self, tree: Path, since: str, head: str) -> bool:
+        """Git exits 1 for a tree difference and 0 for identical trees. Other exits are errors."""
+        try:
+            self.git(tree, "diff", "--quiet", since, head, "--")
+        except CommandFailed as exc:
+            if exc.returncode != 1:
+                raise
+            return True
+        return False
 
     def located(self, tree: Path, base: str, head: str, given: list[Location],
                 invalid: bool = False) -> dict[str, Any]:

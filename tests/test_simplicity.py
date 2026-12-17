@@ -111,9 +111,10 @@ def test_no_timer_unit_is_shipped() -> None:
     assert timers == []
 
 
-#: The one JSON Lines reader: an `events` CLI's stdout is JSON Lines, every line a whole document,
-#: read strictly (`verdict.cli_rows`); any other per-line parse of output is scavenging.
-JSON_LINES_READER = ("verdict.py", "cli_rows")
+#: The one JSON Lines reader: an `events` CLI's stdout and a gate's pytest report-log are JSON Lines,
+#: every line a whole document, read strictly (`records.json_lines`); any other per-line parse of
+#: output is scavenging.
+JSON_LINES_READER = ("records.py", "json_lines")
 PARSERS = frozenset({"loads", "model_validate_json", "validate_json"})
 OUTPUT = re.compile(r"\b(?:std(?:out|err)|err|errors|output)\b")
 
@@ -188,8 +189,9 @@ def test_the_text_scavenging_guard_catches_each_pattern_the_reviews_found() -> N
                            'name, _, d = (lines[-1] if lines else "").partition(":")\n')
     assert text_scavenging("GATE_STEP.search(stderr)\n")
     assert text_scavenging("PATTERN.search(proc.stdout)\n")
-    reader = "def cli_rows(out):\n    return [M.model_validate_json(line) for line in out.splitlines()]\n"
-    assert text_scavenging(reader) and not text_scavenging(reader, "verdict.py")
+    reader = "def json_lines(a, out):\n    return [a.validate_json(line) for line in out.splitlines()]\n"
+    assert text_scavenging(reader) and not text_scavenging(reader, "records.py")
+    assert text_scavenging(reader.replace("json_lines", "cli_rows"), "verdict.py")
 
 
 def test_no_praxis_module_reads_structure_out_of_process_output_text() -> None:
