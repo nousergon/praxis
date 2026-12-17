@@ -171,10 +171,7 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         "Work only through read_file, edit_file, write_file and run_checks. Read repository instructions, "
         "run checks after edits, and finish with a short result.\n" + task}]
     red, wrote = "", False
-    while True:
-        if time.monotonic() >= deadline:
-            return (DEADLINE + " with the landing gate red: " + red.splitlines()[0] if red
-                    else DEADLINE + " before the landing gate ran green")
+    while time.monotonic() < deadline:
         compact(messages)
         try:
             result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
@@ -185,6 +182,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         except RequestTooLarge:
             # Compaction keeps only the task and the latest exchange whole: those alone are over the cap.
             return "draft conversation outgrew the chat request cap"
+        if time.monotonic() >= deadline:
+            break
         if result["stop_reason"] == "max_tokens":
             return "draft response hit the output token limit"
         content = result.get("content")
@@ -220,3 +219,5 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
             outputs.append({"type": "tool_result", "tool_use_id": call["id"],
                             "content": output, "is_error": failed})
         messages.append({"role": "user", "content": outputs})
+    return (DEADLINE + " with the landing gate red: " + red.splitlines()[0] if red
+            else DEADLINE + " before the landing gate ran green")

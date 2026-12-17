@@ -1,0 +1,138 @@
+{
+  "$defs": {
+    "CanaryReport": {
+      "additionalProperties": false,
+      "description": "`praxis-run --canary MODEL`: the probe with a round trip, then one item end to end\n(`models.canary`); ok only when it landed.",
+      "properties": {
+        "canary": {
+          "title": "Canary",
+          "type": "string"
+        },
+        "kind": {
+          "const": "canary",
+          "title": "Kind",
+          "type": "string"
+        },
+        "ok": {
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "probe": {
+          "$ref": "#/$defs/ProbeReport"
+        }
+      },
+      "required": [
+        "kind",
+        "probe",
+        "canary",
+        "ok"
+      ],
+      "title": "CanaryReport",
+      "type": "object"
+    },
+    "CycleReport": {
+      "additionalProperties": false,
+      "description": "`praxis-run`'s worker pass: its lane, outcome and the reason it recorded (the day's metrics\nare in the `sweep_day` table, their one home).",
+      "properties": {
+        "kind": {
+          "const": "cycle",
+          "title": "Kind",
+          "type": "string"
+        },
+        "lane": {
+          "title": "Lane",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "result": {
+          "title": "Result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "lane",
+        "result",
+        "reason"
+      ],
+      "title": "CycleReport",
+      "type": "object"
+    },
+    "ProbeReport": {
+      "additionalProperties": false,
+      "description": "`praxis-run --probe MODEL`: one model's turn-on evidence (`models.probe`): its route as\nresolved or refused, its family, its stop as the runner reads it, whether a round trip was\nsent, and whether all of that is what was asked.",
+      "properties": {
+        "family": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Family"
+        },
+        "kind": {
+          "const": "probe",
+          "title": "Kind",
+          "type": "string"
+        },
+        "model": {
+          "title": "Model",
+          "type": "string"
+        },
+        "ok": {
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "route": {
+          "title": "Route",
+          "type": "string"
+        },
+        "sent": {
+          "title": "Sent",
+          "type": "boolean"
+        },
+        "stop": {
+          "title": "Stop",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "model",
+        "family",
+        "route",
+        "stop",
+        "sent",
+        "ok"
+      ],
+      "title": "ProbeReport",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "discriminator": {
+    "mapping": {
+      "canary": "#/$defs/CanaryReport",
+      "cycle": "#/$defs/CycleReport",
+      "probe": "#/$defs/ProbeReport"
+    },
+    "propertyName": "kind"
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/ProbeReport"
+    },
+    {
+      "$ref": "#/$defs/CanaryReport"
+    },
+    {
+      "$ref": "#/$defs/CycleReport"
+    }
+  ]
+}

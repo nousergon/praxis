@@ -39,7 +39,7 @@ def loopback(route: dict[str, Any], expected: dict[str, str]) -> str:
     return str(raw_url).rstrip("/")
 
 
-def read(request: urllib.request.Request | str, timeout: int) -> dict[str, Any]:
+def read(request: urllib.request.Request | str, timeout: float) -> dict[str, Any]:
     """One bounded JSON object, with no ambient forward proxy, redirects, retry middleware or
     endpoint fallback."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
