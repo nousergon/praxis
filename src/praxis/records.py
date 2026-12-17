@@ -13,10 +13,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal, NotRequired, TypeVar, get_args
+from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, get_args
 
 from pydantic import (
     AfterValidator,
+    BaseModel,
     BeforeValidator,
     ConfigDict,
     Field,
@@ -24,9 +25,11 @@ from pydantic import (
     GetJsonSchemaHandler,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
+    model_validator,
     with_config,
 )
-from pydantic.json_schema import JsonSchemaValue
+from pydantic.json_schema import GenerateJsonSchema, JsonSchemaMode, JsonSchemaValue
 from pydantic_core import CoreSchema, PydanticCustomError, core_schema
 from typing_extensions import TypedDict
 
@@ -40,18 +43,23 @@ VISIBILITIES: tuple[Visibility, ...] = get_args(Visibility)
 MARK = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: An exact commit: the one declaration of a head SHA's form.
 SHA = re.compile(r"[0-9a-f]{40}")
+#: A commit as a person names it: 7 to 40 lowercase hex digits.
+COMMIT = re.compile(r"[0-9a-f]{7,40}")
 #: Every character `str.isspace` calls blank, spelled out: the shorthand `\s` means a different set
 #: in Python, ECMA-262 and the validator's own engine, so the published schema and the runtime would
 #: disagree about a value such as U+001C (`tests/test_records.py` checks this list against `isspace`).
 BLANKS = (r"\u0009\u000a\u000b\u000c\u000d\u001c\u001d\u001e\u001f\u0020\u0085\u00a0"
           r"\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000")
-#: A path that leaves the repository: absolute, or with a `..` segment.
 #: The end of the value, read alike by Python's `re` and ECMA-262. `$` is not: in Python it also
 #: matches before a final line feed, so `red_line\n` would pass as a mark there and nowhere else.
 END = r"(?![\s\S])"
-#: A path that leaves the repository: absolute, or with a `..` segment. `a/..\n` ends in the
-#: segment `..\n`, which stays inside, as main read it.
-ESCAPING_PATH = rf"^/|(^|/)\.\.(/|{END})"
+#: One path segment that is not `..`: empty, `.`, or any other run of non-slash characters. `..\n`
+#: is such a segment, as main read it.
+_SEGMENT = r"(?:[^/.][^/]*|\.(?:[^/.][^/]*)?|\.\.[^/]+)"
+#: A path that stays in the repository, stated positively (the structured-output subset has no
+#: `not`): at least one non-blank character, a first segment that is not empty (not absolute), and
+#: no `..` segment anywhere.
+RELATIVE_PATH = rf"^(?=[\s\S]*[^{BLANKS}]){_SEGMENT}(?:/{_SEGMENT}?)*{END}"
 REPO = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?")
 TARGET_REPO = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?")
 #: Fail closed: a field the record does not declare refuses the record, and a value of the wrong
@@ -98,22 +106,20 @@ class _Unique:
 
 @dataclass(frozen=True)
 class _Pattern:
-    """A regex constraint declared once: its schema keyword and the same pattern at runtime. `whole`
-    patterns must match the entire value (`pattern`); otherwise `reason` names a value the pattern
-    must not match anywhere (`not: {pattern}`). The runtime searches with Python's `re`, as
-    `jsonschema` does; the patterns use only syntax ECMA-262 reads the same way, and end a value at
-    `END`, never `$`."""
+    """A regex constraint declared once: its schema `pattern` and the same pattern at runtime, which
+    must match the entire value. `reason`, when given, is the refusal's message in place of the
+    generic one. The runtime searches with Python's `re`, as `jsonschema` does; the patterns use
+    only syntax ECMA-262 reads the same way, and end a value at `END`, never `$`."""
     pattern: str
     reason: str = ""
 
     def _refusal(self, value: str) -> PydanticCustomError | None:
-        found = re.search(self.pattern, value) is not None
-        if not self.reason and not found:
-            return PydanticCustomError("string_pattern_mismatch", "String should match pattern '{pattern}'",
-                                       {"pattern": self.pattern})
-        if self.reason and found:
+        if re.search(self.pattern, value) is not None:
+            return None
+        if self.reason:
             return PydanticCustomError("pattern_refused", "{reason}", {"reason": self.reason})
-        return None
+        return PydanticCustomError("string_pattern_mismatch", "String should match pattern '{pattern}'",
+                                   {"pattern": self.pattern})
 
     def __get_pydantic_core_schema__(self, source: object, handler: GetCoreSchemaHandler) -> CoreSchema:
         def check(value: str) -> str:
@@ -125,8 +131,7 @@ class _Pattern:
 
     def __get_pydantic_json_schema__(
             self, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        constraint = {"not": {"pattern": self.pattern}} if self.reason else {"pattern": self.pattern}
-        return {**handler(schema), **constraint}
+        return {**handler(schema), "pattern": self.pattern}
 
 
 def _integral(value: object) -> object:
@@ -140,7 +145,7 @@ Name = Annotated[str, Field(min_length=1)]
 Text = Annotated[str, Field(pattern=f"[^{BLANKS}]")]
 Mark = Annotated[str, _Pattern(_whole(MARK))]
 Sha = Annotated[str, _Pattern(_whole(SHA))]
-RelativePath = Annotated[Text, _Pattern(ESCAPING_PATH, "files must be repository-relative")]
+RelativePath = Annotated[str, _Pattern(RELATIVE_PATH, "files must be repository-relative")]
 #: An integer; an integral JSON float (`1.0`) is that integer, as the published schema allows.
 Whole = Annotated[int, BeforeValidator(_integral)]
 Positive = Annotated[int, Field(ge=1), BeforeValidator(_integral)]
@@ -258,13 +263,340 @@ def _issue(item: Issue) -> Issue:
     return item
 
 
+#: The largest line number a location records (a signed 32-bit bound, as SARIF readers hold one).
+LINE_MAX = 2**31 - 1
+#: A line of a location; 0 stands for the whole file.
+Line = Annotated[int, Field(ge=0, le=LINE_MAX), BeforeValidator(_integral)]
+#: Why a structured location a gate or reviewer gave was not recorded (`adapters.locate`):
+#: `not_changed` names a path the draft did not change, `over_cap` is past the cap of locations one
+#: refusal records, `invalid_verdict` is a gate verdict that failed `GateVerdict` (its locations are
+#: all lost, and the refusal records why).
+DropReason = Literal["not_changed", "over_cap", "invalid_verdict"]
+#: A reviewer's verdicts: `unclear` says the issue does not say what to change, so no draft can meet
+#: it, and stops the item for an agent (`ledger.REASONS`).
+VerdictKind = Literal["pass", "findings", "unclear"]
+#: The findings contract: a model, never a loose dict. A field it does not declare refuses the whole
+#: verdict, a value of the wrong type is refused, never coerced, and a parsed verdict cannot change.
+CONTRACT = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+class Location(BaseModel):
+    """One structured location in a refused draft, in the shape of a SARIF 2.1.0 physical location
+    flattened to its file and region (`artifactLocation.uri`, `region.startLine`, `region.endLine`):
+    a repository-relative path, exactly as Git names it, and its first and last line; lines 0-0
+    stand for the whole file. A gate or reviewer gives it as data, read from its tools' own JSON
+    (ruff `--output-format json`, basedpyright `--outputjson`, pytest junit); it is never read out
+    of prose."""
+    model_config = CONTRACT
+    path: RelativePath
+    startLine: Line
+    endLine: Line
+
+    @model_validator(mode="after")
+    def _region(self) -> Location:
+        if self.endLine < self.startLine or (self.startLine == 0) != (self.endLine == 0):
+            raise ValueError("a location's lines run from startLine to endLine, or are both 0 for the file")
+        return self
+
+
+class Finding(BaseModel):
+    """A review finding in SARIF form, with an optional reporting identifier."""
+    ruleId: str | None = None
+    message: Text
+    locations: list[Location]
+
+    @staticmethod
+    def wire_fields(schema: dict[str, Any]) -> None:
+        # Strict structured outputs represent an optional value as required and nullable.
+        schema["properties"]["ruleId"].pop("default", None)
+        schema["required"].append("ruleId")
+
+    model_config: ClassVar[ConfigDict] = {**CONTRACT, "json_schema_extra": wire_fields}
+
+
+class ReviewVerdict(BaseModel):
+    """A reviewer's answer for the head supplied in validation context. Its JSON Schema is
+    the credit tool input and the CLI output schema, with every field required (`STRICT`)."""
+    model_config = CONTRACT
+    #: The exact head reviewed; a CLI or chat reviewer must name it (`adapters.review`), null when the
+    #: transport binds the head itself (the credit tool call).
+    head: Sha | None
+    verdict: VerdictKind
+    reason: Text
+    findings: list[Finding]
+
+    @model_validator(mode="after")
+    def _check_verdict(self, info: ValidationInfo) -> ReviewVerdict:
+        if self.verdict == "pass" and self.findings:
+            raise ValueError("a pass verdict cannot have blocking findings")
+        if self.verdict == "findings" and not self.findings:
+            raise ValueError("a findings verdict gives at least one finding")
+        context: dict[str, object] = info.context or {}
+        expected = context.get("head")
+        if expected is None or (self.head != expected and
+                                not (self.head is None and context.get("head_bound") is True)):
+            raise PydanticCustomError("wrong_head", "review did not name the exact head")
+        return self
+
+
+#: Why a reviewer call yielded no verdict (`adapters.GitAdapters.ask`, the one place each is decided):
+#: the agent command failed (a CLI that rejects its output schema exits here), the transport's
+#: envelope was malformed (no completed answer, a reply of the wrong shape), the answer broke the
+#: findings contract, or it named another head. The runner counts each (`invalid_verdicts`).
+VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head"]
+
+
+class Refused(BaseModel):
+    """A reviewer call that yielded no verdict: its reason code and masked detail."""
+    model_config = CONTRACT
+    code: VerdictRefusal
+    detail: str
+
+
+class StepFailure(BaseModel):
+    """A child adapter step that failed, as its whole stdout (`process.run_step`): the failure's
+    summary from the exception object (`process.failure_summary`), never read from stderr."""
+    model_config = CONTRACT
+    failure: str
+
+
+class GateVerdict(BaseModel):
+    """A red landing gate's verdict, the last line of its stdout, parsed only by
+    `model_validate_json` (`adapters.gate_verdict`). `properties` is the SARIF property bag: a
+    gate's own extras ride there and Praxis reads none of them."""
+    model_config = CONTRACT
+    failed_step: Text
+    #: A precheck's own pass flag, carried on its red verdict; the gate's exit status decides red.
+    ok: bool = False
+    failing: list[str] = []
+    detail: str = ""
+    locations: list[Location] = []
+    properties: dict[str, object] = {}
+
+
+class DoneClaim(BaseModel):
+    """A drafter's claim that the base already meets the issue's acceptance: its whole final answer,
+    parsed only through `DRAFTER_ANSWER` (`adapters.drafter_answer`). `evidence` is for people;
+    `locations` (a test is the lines of its function), `commits` and `pulls` are what the runner
+    checks at the base (`adapters.done_evidence`)."""
+    model_config = CONTRACT
+    action: Literal["done"]
+    evidence: Text
+    locations: list[Location] = []
+    commits: list[Annotated[str, _Pattern(_whole(COMMIT))]] = []
+    pulls: list[Positive] = []
+
+
+class Acceptance(BaseModel):
+    """A proposed issue's one observable acceptance: a file, a named test (`path::test`), a
+    command or an S3 object, and its expected result."""
+    model_config = CONTRACT
+    kind: Literal["file", "test", "command", "s3"]
+    target: str
+    expected: str
+
+
+class ProposedIssue(BaseModel):
+    """One replacement issue an agent job proposes: its title, each file to change with its
+    instruction, the base files it reads, and its acceptance (`adapters.proposal_issue`)."""
+    model_config = CONTRACT
+    title: str
+    changes: dict[str, str]
+    inputs: list[str]
+    acceptance: Acceptance
+
+
+class Proposal(BaseModel):
+    """An agent job's split (2 or more issues) or rewrite (one issue): its whole final answer,
+    parsed only through `DRAFTER_ANSWER`."""
+    model_config = CONTRACT
+    action: Literal["split", "rewrite"]
+    issues: list[ProposedIssue]
+    reason: str = ""
+
+
+#: A drafter's structured final answer when it changes nothing: a done claim or a proposal, told
+#: apart by `action`. Anything else is not one (a `NO-CHANGE:` line says why it changed nothing).
+DrafterAnswer = Annotated[DoneClaim | Proposal, Field(discriminator="action")]
+
+
+class ProbeReport(BaseModel):
+    """`praxis-run --probe MODEL`: one model's turn-on evidence (`models.probe`): its route as
+    resolved or refused, its family, its stop as the runner reads it, whether a round trip was
+    sent, and whether all of that is what was asked."""
+    model_config = CONTRACT
+    kind: Literal["probe"]
+    model: str
+    family: str | None
+    route: str
+    stop: str
+    sent: bool
+    ok: bool
+
+
+class CanaryReport(BaseModel):
+    """`praxis-run --canary MODEL`: the probe with a round trip, then one item end to end
+    (`models.canary`); ok only when it landed."""
+    model_config = CONTRACT
+    kind: Literal["canary"]
+    probe: ProbeReport
+    canary: str
+    ok: bool
+
+
+class CycleReport(BaseModel):
+    """`praxis-run`'s worker pass: its lane, outcome and the reason it recorded (the day's metrics
+    are in the `sweep_day` table, their one home)."""
+    model_config = CONTRACT
+    kind: Literal["cycle"]
+    lane: str
+    result: str
+    reason: str
+
+
+#: What `praxis-run --result-file PATH` writes: one document, told apart by `kind`.
+RunReport = Annotated[ProbeReport | CanaryReport | CycleReport, Field(discriminator="kind")]
+
+
+@with_config(CLOSED)
+class RejectedDraft(TypedDict):
+    """The identity and structured locations of a pushed draft that review or checks refused."""
+    head: Sha
+    branch: Text
+    locations: list[Location]
+    dropped: dict[DropReason, Annotated[int, Field(ge=1)]]
+
+
+class ReviewStepResult(ReviewVerdict):
+    """A review verdict returned alongside metadata from the adapter step."""
+    family: str | None = None
+    usage: dict[str, object] | None = None
+    model: str | None = None
+    proposal_checked: bool = False
+    locations: list[Location] = []
+    dropped: dict[DropReason, Annotated[int, Field(ge=1)]] = {}
+    rejected: RejectedDraft | None = None
+
+
+def _legacy_rejected_draft(value: object) -> object:
+    """Older history carried an aggregate reporting field."""
+    if not isinstance(value, dict):
+        return value
+    record: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
+    return {key: item for key, item in record.items() if key != "rules"}
+
+
+RejectedDraftRecord = Annotated[RejectedDraft, BeforeValidator(_legacy_rejected_draft)]
+
+
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
+DRAFTER_ANSWER: TypeAdapter[DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
+REJECTED_DRAFT: TypeAdapter[RejectedDraft] = TypeAdapter(RejectedDraftRecord)
+REJECTED_DRAFTS: TypeAdapter[list[RejectedDraft]] = TypeAdapter(list[RejectedDraftRecord])
+#: A history entry's count of reviewer calls that yielded no verdict, by reason code.
+INVALID_VERDICTS: TypeAdapter[dict[VerdictRefusal, int]] = TypeAdapter(
+    dict[VerdictRefusal, Annotated[int, Field(ge=1)]])
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
 LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
-#: The published schemas, by file name; `tests/test_records.py` fails when a file drifts from its record.
-SCHEMAS: dict[str, TypeAdapter[Any]] = {"work_policy.schema.json": WORK_POLICY,
-                                        "ledger_item.schema.json": ISSUE}
+REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
+RUN_REPORT: TypeAdapter[ProbeReport | CanaryReport | CycleReport] = TypeAdapter(RunReport)
 
+
+@dataclass(frozen=True)
+class Shipped:
+    """One published schema: its record, and whether a model answers in it. An answer schema is
+    handed to a model's structured-output facility (a CLI's `--output-schema`, a forced tool), so it
+    must lie in the strict structured-output subset (`STRICT`); a record schema describes a file or
+    process output an operator writes, whose optional keys may be omitted, as plain Draft 2020-12."""
+    adapter: TypeAdapter[Any]
+    answer: bool
+
+
+#: The published schemas, by file name: the package ships exactly these (`tests/test_records.py`
+#: fails when a file drifts from its record, or an answer schema leaves the strict subset).
+SCHEMAS: dict[str, Shipped] = {"work_policy.schema.json": Shipped(WORK_POLICY, answer=False),
+                               "ledger_item.schema.json": Shipped(ISSUE, answer=False),
+                               "review_verdict.schema.json": Shipped(REVIEW_VERDICT, answer=True),
+                               "gate_verdict.schema.json": Shipped(TypeAdapter(GateVerdict), answer=False),
+                               "run_report.schema.json": Shipped(RUN_REPORT, answer=False)}
+#: The keywords an answer schema may carry: its shape only (types, required keys, enums, closed
+#: objects, nullable unions), the part every strict structured-output facility reads alike. Codex
+#: CLI's `--output-schema` refused keywords outside a documented list (`default`, `not`) and then
+#: `pattern` regexes its engine does not read (lookaround), so a value constraint is never put on
+#: the wire: the record enforces it on parse (`model_validate_json`), where a failure is a recorded
+#: contract refusal. Any keyword outside this list fails `tests/test_records.py`.
+STRICT = frozenset({"$defs", "$ref", "title", "description", "type", "properties", "required",
+                    "additionalProperties", "items", "anyOf", "enum", "const"})
+#: The value constraints the wire schema drops (`WireSchema`): each is enforced by the record itself.
+VALUE_KEYWORDS = frozenset({"pattern", "format", "minLength", "maxLength", "minimum", "maximum",
+                            "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minItems",
+                            "maxItems", "uniqueItems"})
+
+
+def _shape(node: object) -> object:
+    """`node` without its value constraints (`VALUE_KEYWORDS`), at every depth of its structure."""
+    if not isinstance(node, dict):
+        return node
+    schema: dict[str, Any] = {k: v for k, v in node.items() if k not in VALUE_KEYWORDS}  # pyright: ignore[reportUnknownVariableType]
+    for section in ("properties", "$defs"):
+        if section in schema:
+            schema[section] = {name: _shape(child) for name, child in schema[section].items()}
+    if "anyOf" in schema:
+        schema["anyOf"] = [_shape(child) for child in schema["anyOf"]]
+    if "items" in schema:
+        schema["items"] = _shape(schema["items"])
+    return schema
+
+
+class WireSchema(GenerateJsonSchema):
+    """The one generator of an answer schema: the record's JSON Schema with its value constraints
+    dropped, so the model is handed only the shape and the record refuses a bad value on parse."""
+
+    def generate(self, schema: CoreSchema, mode: JsonSchemaMode = "validation") -> JsonSchemaValue:
+        shape: JsonSchemaValue = _shape(super().generate(schema, mode))  # pyright: ignore[reportAssignmentType]
+        return shape
+
+
+def strict_violations(node: object, at: str = "#") -> list[str]:
+    """Pure. Each place `node`, a JSON Schema, leaves the strict structured-output subset: a keyword
+    outside `STRICT`; an object that is not closed (`additionalProperties: false`) or does not list
+    every property in `required` (an optional field is a nullable type, never an omitted key); a
+    root that is not an object."""
+    if not isinstance(node, dict):
+        return [f"{at}: not a schema"]
+    schema: dict[str, Any] = node  # pyright: ignore[reportUnknownVariableType]
+    found = [f"{at}: {key} is outside the strict subset" for key in sorted(schema.keys() - STRICT)]
+    if at == "#" and schema.get("type") != "object":
+        found.append("#: the root is not an object")
+    if schema.get("type") == "object":
+        properties: dict[str, Any] = schema.get("properties", {})
+        if schema.get("additionalProperties") is not False:
+            found.append(f"{at}: additionalProperties is not false")
+        if sorted(schema.get("required", [])) != sorted(properties):
+            found.append(f"{at}: required does not list every property")
+    children: list[tuple[str, object]] = [(f"{at}/properties/{k}", v)
+                                          for k, v in schema.get("properties", {}).items()]
+    children += [(f"{at}/$defs/{k}", v) for k, v in schema.get("$defs", {}).items()]
+    children += [(f"{at}/anyOf/{i}", v) for i, v in enumerate(schema.get("anyOf", []))]
+    children += [(f"{at}/items", schema["items"])] if "items" in schema else []
+    return found + [problem for where, child in children for problem in strict_violations(child, where)]
+
+
+def json_schema(shipped: Shipped) -> dict[str, Any]:
+    """The one generator of a published schema: its record's JSON Schema. An answer schema outside
+    the strict subset is refused here, so no model is handed one (a ValueError naming each place).
+    An answer schema is the shape alone (`WireSchema`); a record schema keeps its value constraints."""
+    if shipped.answer:
+        body = shipped.adapter.json_schema(schema_generator=WireSchema)
+        if found := strict_violations(body):
+            raise ValueError("answer schema outside the strict subset: " + "; ".join(found))
+        return body
+    body = shipped.adapter.json_schema()
+    return {"$schema": "https://json-schema.org/draft/2020-12/schema", **body}
+
+
+#: The reviewer's answer schema: the forced verdict tool's input and the CLI's output schema.
+REVIEW_VERDICT_SCHEMA = json_schema(SCHEMAS["review_verdict.schema.json"])
 
 def _location(loc: tuple[int | str, ...]) -> str:
     return "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in loc).lstrip(".")
@@ -284,16 +616,15 @@ def validated(adapter: TypeAdapter[T], value: object) -> T:
         raise ValueError(refusal(error)) from None
 
 
-def schema(adapter: TypeAdapter[Any]) -> str:
-    """The published JSON Schema text of one record."""
-    body = {"$schema": "https://json-schema.org/draft/2020-12/schema", **adapter.json_schema()}
-    return json.dumps(body, indent=2, sort_keys=True) + "\n"
+def schema(shipped: Shipped) -> str:
+    """The published JSON Schema text of one record (`json_schema`)."""
+    return json.dumps(json_schema(shipped), indent=2, sort_keys=True) + "\n"
 
 
 def export(directory: Path) -> None:
     """Write every published schema; `python -m praxis.records DIR` (the package ships them)."""
-    for name, adapter in SCHEMAS.items():
-        (directory / name).write_text(schema(adapter))
+    for name, shipped in SCHEMAS.items():
+        (directory / name).write_text(schema(shipped))
 
 
 if __name__ == "__main__":

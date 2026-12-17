@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from typing import Any, Literal, TypeGuard
 
-from praxis.records import SHA
+from praxis.records import REPO, SHA
 
 #: The public GitHub REST endpoint. A private deployment may name another one in its config.
 API = "https://api.github.com"
@@ -19,7 +20,12 @@ Transport = Callable[[str, str, dict[str, Any] | None], object]
 
 
 class GitHubError(RuntimeError):
-    """A GitHub call failed. Only its status or error class is recorded, never the response body."""
+    """A GitHub call failed. Only its status or error class is recorded, never the response body;
+    `status` is the HTTP status when GitHub answered with one."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
@@ -45,7 +51,7 @@ def http_transport(token: str, api: str = API) -> Transport:
             with urllib.request.urlopen(request, timeout=30) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
-            raise GitHubError(f"HTTP {exc.code}") from None
+            raise GitHubError(f"HTTP {exc.code}", exc.code) from None
         except urllib.error.URLError as exc:
             raise GitHubError(type(exc.reason).__name__) from None
         return json.loads(raw) if raw else {}
@@ -77,6 +83,40 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
             raise GitHubError("GitHub did not accept the merge request")
         result["auto_merge"] = True
     return result
+
+
+def open_redesign_issue(transport: Transport, *, repo: str, original: int, epoch: int) -> dict[str, int]:
+    """Open one tracker issue for this review budget, reusing a receipt after an interrupted run."""
+    if not REPO.fullmatch(repo) or "/" not in repo:
+        raise ValueError("redesign requires a full tracker repository name")
+    path = f"/repos/{repo}/issues"
+    source = transport("GET", f"{path}/{original}", None)
+    if not _is_dict(source) or not isinstance(source.get("created_at"), str):
+        raise GitHubError("the original issue has no creation time")
+    marker = f"<!-- praxis-review-redesign:{original}:{epoch} -->"
+    page = 1
+    while True:
+        query = urllib.parse.urlencode({"state": "all", "per_page": 100, "page": page,
+                                       "since": source["created_at"]})
+        rows = transport("GET", f"{path}?{query}", None)
+        if not _is_list(rows):
+            raise GitHubError("the issue list was not returned")
+        for row in rows:
+            if (_is_dict(row) and "pull_request" not in row and marker in str(row.get("body") or "")
+                    and type(row.get("number")) is int and row["number"] > 0):
+                return {"issue": row["number"]}
+        if len(rows) < 100:
+            break
+        page += 1
+    created = transport("POST", path, {
+        "title": f"Redesign #{original} after failed review rounds",
+        "body": (f"Redesign the change for #{original}. Review its recorded findings, address the underlying "
+                 "problem, and define the regression check before another implementation round."
+                 f"\n\n{marker}"),
+    })
+    if not _is_dict(created) or type(created.get("number")) is not int or created["number"] < 1:
+        raise GitHubError("the redesign receipt carried no issue number")
+    return {"issue": created["number"]}
 
 
 def pull_state(transport: Transport, *, repo: str, number: int,
@@ -148,13 +188,13 @@ def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
         transport("PUT", f"/repos/{repo}/pulls/{adoption['pull']}/update-branch",
                   {"expected_head_sha": head})
     except GitHubError as exc:
-        if str(exc) != "HTTP 422":
+        if exc.status != 422:
             raise
         current = transport("GET", f"/repos/{repo}/pulls/{adoption['pull']}", None)
         moved = current.get("head") if _is_dict(current) else None
         new_head = moved.get("sha") if _is_dict(moved) else None
         if not isinstance(new_head, str) or not SHA.fullmatch(new_head):
-            raise GitHubError("HTTP 422") from None
+            raise GitHubError("HTTP 422", 422) from None
         if new_head == head:
             return {"state": "adopt_conflicted"}
         if before_update is not None:

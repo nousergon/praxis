@@ -78,7 +78,7 @@ the native configuration.
 Every non-landing outcome records what it is, so a failure is not re-drafted when its cause is the
 item's specification or the operator's configuration:
 
-- `claimed_done_gate_red`: the drafter's evidenced `NO-CHANGE: done` claim was checked at the
+- `claimed_done_gate_red`: the drafter's typed done claim (`records.DoneClaim`) was checked at the
   unchanged base, and the landing gate was red. No reviewer is called, no close runs, and the item
   waits for a person; the evidence names the base and the gate's detail.
 - `spec_blocked`: the drafter says the work needs a file outside the issue's Files, a tool, or an
@@ -86,6 +86,21 @@ item's specification or the operator's configuration:
   the specification before the refile path.
 - `out_of_scope_files`: the draft changed files outside the issue's Files. The reason lists them, and
   the item stops for an agent rewrite so the rewritten specification declares the real edit surface.
+- `review_rounds_exhausted` stops the original item once its failed review rounds reach the
+  configured `review_round_limit` (default 2). Checks have their own routing and use none of this budget.
+  The ledger records the stop before the tracker adapter opens a linked redesign issue and keeps
+  the request pending if delivery fails. The daily report counts the structured stop code.
+  Native delivery uses the token named by `native.github.token_env` with Issues write access.
+  Set `native.github.tracker_repo` to `owner/repo` when intake uses a short tracker key.
+  A command adapter can provide `commands.redesign`, which receives `tracker_repo`,
+  `tracker_issue` and `review_epoch` and returns the linked `issue` number. It must reuse the
+  same issue for reruns with the same original and epoch.
+  The replacement issue begins with a fresh budget. An adopted PR can resume at a new exact head
+  through `refresh_adopted(..., redesign_issue=...)` using the recorded replacement issue number.
+- `review_unavailable` records a review step that could not produce a verdict. Transport and
+  contract refusals for individual reviewer calls are counted separately under `invalid_verdicts`.
+  Reviewer explanations and findings are stored in history evidence.
+
 - `no_cross_family_reviewer`: no reviewer of another family was configured for the item. The
   runner no longer records it (such an agent job is never claimed); rows that carry it still wait
   for a person.
@@ -182,6 +197,9 @@ table with its draft and review orders ([the model table](credit-lane.md#the-mod
   environment variable that holds the token, and optionally api for a non-public endpoint).
 
 Every command consumes JSON on stdin and emits one JSON object. No shell is involved.
+A `review` command returns the [review verdict](../src/praxis/review_verdict.schema.json) with
+the exact head from stdin and the reviewer's `family` alongside it. The runner records refused
+verdicts in `invalid_verdicts`.
 The outer command deadline kills the process group. The fixed lease must cover all four
 effectful command deadlines plus at least 60 seconds. Worktrees remain available for diagnosis.
 The optional `state` step receives `{"repo", "pull"}` and answers `{"state"}` from GitHub; the

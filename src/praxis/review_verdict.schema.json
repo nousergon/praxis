@@ -1,0 +1,107 @@
+{
+  "$defs": {
+    "Finding": {
+      "additionalProperties": false,
+      "description": "A review finding in SARIF form, with an optional reporting identifier.",
+      "properties": {
+        "locations": {
+          "items": {
+            "$ref": "#/$defs/Location"
+          },
+          "title": "Locations",
+          "type": "array"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        },
+        "ruleId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ruleid"
+        }
+      },
+      "required": [
+        "message",
+        "locations",
+        "ruleId"
+      ],
+      "title": "Finding",
+      "type": "object"
+    },
+    "Location": {
+      "additionalProperties": false,
+      "description": "One structured location in a refused draft, in the shape of a SARIF 2.1.0 physical location\nflattened to its file and region (`artifactLocation.uri`, `region.startLine`, `region.endLine`):\na repository-relative path, exactly as Git names it, and its first and last line; lines 0-0\nstand for the whole file. A gate or reviewer gives it as data, read from its tools' own JSON\n(ruff `--output-format json`, basedpyright `--outputjson`, pytest junit); it is never read out\nof prose.",
+      "properties": {
+        "endLine": {
+          "title": "Endline",
+          "type": "integer"
+        },
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "startLine": {
+          "title": "Startline",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "startLine",
+        "endLine"
+      ],
+      "title": "Location",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "A reviewer's answer for the head supplied in validation context. Its JSON Schema is\nthe credit tool input and the CLI output schema, with every field required (`STRICT`).",
+  "properties": {
+    "findings": {
+      "items": {
+        "$ref": "#/$defs/Finding"
+      },
+      "title": "Findings",
+      "type": "array"
+    },
+    "head": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Head"
+    },
+    "reason": {
+      "title": "Reason",
+      "type": "string"
+    },
+    "verdict": {
+      "enum": [
+        "pass",
+        "findings",
+        "unclear"
+      ],
+      "title": "Verdict",
+      "type": "string"
+    }
+  },
+  "required": [
+    "head",
+    "verdict",
+    "reason",
+    "findings"
+  ],
+  "title": "ReviewVerdict",
+  "type": "object"
+}

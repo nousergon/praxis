@@ -78,7 +78,7 @@ def test_a_new_agent_model_is_one_config_row(repository: Repository) -> None:
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    verdict = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked"})
+    verdict = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": []})
     adapter.models["newcomer"] = table({"newcomer": {
         "family": "another-family", "transport": "cli", "visibility": ["public"], "meter": "pace",
         "prompt": "arg", "output": "result", "review_argv": agent({
@@ -234,7 +234,7 @@ def test_probe_refuses_an_agent_command_not_installed(repository: Repository) ->
 
 def test_probe_makes_one_verdict_round_trip_only_when_asked(repository: Repository) -> None:
     adapter, _, _ = repository
-    good = json.dumps({"head": "0" * 40, "verdict": "pass", "reason": "probe"})
+    good = json.dumps({"head": "0" * 40, "verdict": "pass", "reason": "probe", "findings": []})
     adapter.models["codex"].update(prompt="arg", output="result",
                                    review_argv=agent({"type": "result", "result": good}))
     base = {"model": "codex", "run_id": "probe-1", "claim": "probe-1"}
