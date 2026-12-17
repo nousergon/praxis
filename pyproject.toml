@@ -36,6 +36,8 @@ ignore = ["TRY003"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = ["reason(code): regression test that asserts the ledger records this ReasonCode"]
 
 [tool.basedpyright]
 typeCheckingMode = "strict"

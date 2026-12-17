@@ -770,10 +770,12 @@ class Ledger:
             raise ValueError("invalid transition")
         if stage != "needs_fix" and not SHA.fullmatch(head):
             raise ValueError("exact head SHA required")
-        if stage == "needs_fix" and not reason.strip():
-            raise ValueError("needs_fix requires a reason")
-        if stage == "needs_fix" and claim.job and job_failure:
-            reason = AGENT_JOB_FAILED + reason
+        if stage == "needs_fix":
+            if not reason.strip():
+                raise ValueError("needs_fix requires a reason")
+            if claim.job and job_failure:
+                reason = AGENT_JOB_FAILED + reason
+            reason_code = reason_code or code(reason)
         previous = previous_stages(stage)
         terminal = stage in TERMINAL
         rows = self._execute("""
@@ -982,7 +984,8 @@ class Ledger:
                 specification=jsonb_set(specification,'{adopt,head}',to_jsonb(%s::text)),
                 head_sha='',reviewed_sha='',receipt='{}',pull=NULL,done_at=NULL,chain_error=false,
                 updated_at=now(),since=now(),history=history || jsonb_build_array(jsonb_build_object(
-                   'stage','ready','at',now(),'reason','adopt_refreshed','head',%s::text,'run',claim_token)
+                   'stage','ready','at',now(),'reason','adopt_refreshed','reason_code','adopt_refreshed',
+                   'head',%s::text,'run',claim_token)
                   || CASE WHEN %s::int IS NULL THEN '{}'::jsonb
                           ELSE jsonb_build_object('redesign_issue',%s::int) END)
               WHERE repo=%s AND issue=%s AND engine=%s AND holder='' AND lease_until IS NULL
@@ -1003,13 +1006,15 @@ class Ledger:
 
     def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str) -> int:
         """Move one pending row to its settled stage and record the reason and its run outcome."""
+        reason_code = code(why) if stage == "needs_fix" else None
         rows = self._execute("""
             UPDATE praxis.issue_ledger SET stage=%s,reason=%s,updated_at=now(),since=now(),
               done_at=CASE WHEN %s='landed' THEN now() ELSE done_at END,holder='',lease_until=NULL,
               history=history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason',%s,'state',%s,'pull',pull,'run',claim_token))
+                'stage',%s,'at',now(),'reason',%s,'state',%s,'pull',pull,'run',claim_token)
+                || jsonb_strip_nulls(jsonb_build_object('reason_code',%s::text)))
             WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
-            RETURNING claim_token""", (stage, why, stage, stage, why, state,
+            RETURNING claim_token""", (stage, why, stage, stage, why, state, reason_code,
                                        row["repo"], row["issue"], ENGINE, row["claim_token"]))
         if not rows:
             return 0
@@ -1025,13 +1030,13 @@ class Ledger:
         return len(self._execute("""
             WITH expired AS (UPDATE praxis.issue_ledger SET stage='needs_fix',holder='',lease_until=NULL,
               reason=%s,updated_at=now(),done_at=now(),history=history || jsonb_build_array(
-                jsonb_build_object('stage','needs_fix','at',now(),'reason',%s))
+                jsonb_build_object('stage','needs_fix','at',now(),'reason',%s,'reason_code',%s::text))
             WHERE engine=%s AND stage=ANY(%s) AND lease_until<=now() RETURNING claim_token)
             , observed AS (UPDATE praxis.runs SET outcome='needs_fix',ended_at=now(),
               last_seen=now(),updated_at=now(),reason=%s
             WHERE run_id IN (SELECT claim_token FROM expired) RETURNING run_id)
             SELECT claim_token FROM expired
-            """, (reason, reason, ENGINE, list(ACTIVE), reason)))
+            """, (reason, reason, code(reason), ENGINE, list(ACTIVE), reason)))
 
     def daily(self, day: date) -> dict[str, Any]:
         """Sweep-day outcomes for claims made by this engine, never draft counts as output."""
@@ -1291,7 +1296,9 @@ class Ledger:
         stop = [(r, stopped(then, c, r["reason"], adopted=r["adopted"]))
                 for r, then, c in acted if requeue_bucket(then) == "stop"]
         stop_reason = "SET reason=s.why,updated_at=now()"
-        self._rewrite(stop_reason, [s for s in stop if s[0]["adopted"]], before)
+        self._rewrite(stop_reason + """,history=l.history || jsonb_build_array(jsonb_build_object(
+                          'stage','adopt_stopped','at',now(),'reason',s.why,'reason_code','adopt_stopped'))""",
+                      [s for s in stop if s[0]["adopted"]], before)
         agent_jobs = self._rewrite(stop_reason, [s for s in stop if not s[0]["adopted"]], before)
         ready = self._requeue_ready(
             [r for r, then, _ in acted if requeue_bucket(then) == "requeue"], reason=reason, before=before)
