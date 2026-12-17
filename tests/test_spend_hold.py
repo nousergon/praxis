@@ -95,7 +95,7 @@ class Gemini(Adapters):
                 self.meet.wait(timeout=30)
             if self.fail:
                 raise RuntimeError("provider outage")
-            return {"head": HEAD, "verdict": "pass", "family": "google", "reason": "ok"}
+            return {"head": HEAD, "verdict": "pass", "family": "google", "reason": "ok", "findings": []}
         return super().invoke(step, payload)
 
 
@@ -129,7 +129,8 @@ def test_a_failed_review_releases_its_hold(ledger: Ledger) -> None:
     assert slot(ledger, adapters).once() == "needs_fix"
     assert adapters.left == {"gemini": pytest.approx(3.0)}
     assert held(ledger) == [0.0]
-    assert "gemini: RuntimeError" in ledger.get("example/project", 1)["reason"]
+    event = ledger.get("example/project", 1)["history"][-1]
+    assert event["evidence"]["review_failure"]["failed_reviewers"] == ["gemini: RuntimeError"]
 
 
 def test_a_settled_hold_is_the_steps_actual_cost(ledger: Ledger, tmp_path: Path) -> None:

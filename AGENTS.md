@@ -42,8 +42,9 @@ private copy is deleted in the same change that starts using the package.
   daily report), not a gate.
 - No behaviour keyed on a specific repository, issue number or model id: that is config.
 - Every fixed failure gets a regression test named for its failure reason, and the fix
-  goes in the shared path, never a special case. `tests/test_simplicity.py` checks that
-  each reason code is named by a test.
+  goes in the shared path, never a special case. Ledger reason-code tests use
+  `@pytest.mark.reason("<code>")` and assert the code in the ledger's history.
+  The full pytest suite requires a collected, non-skipped test for each `ReasonCode`.
 - A reviewer checks the four pass conditions: the change fixes the whole class of
   failure and adds the alarm that would have caught it; adds nothing existing code,
   a standard or a tool already does; deletes what it replaces and anything left

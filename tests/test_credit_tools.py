@@ -27,7 +27,7 @@ def test_edit_and_test_loop_changes_only_declared_files(tmp_path: Path) -> None:
             return replies.pop(0)
 
     draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-          checks=lambda: checks.append(True) or "", deadline=float("inf"))
+          checks=lambda: checks.append(True) or "", has_changes=lambda: True, deadline=float("inf"))
     assert (tmp_path / "example.py").read_text() == "after"
     # The tool's run, then the runner's own run when the model finished.
     assert checks == [True, True]
@@ -97,7 +97,7 @@ def test_each_turn_goes_back_to_the_router_unchanged(tmp_path: Path) -> None:
             return replies.pop(0)
 
     assert draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-                 checks=lambda: "", deadline=float("inf")) == ""
+                 checks=lambda: "", has_changes=lambda: True, deadline=float("inf")) == ""
     assert seen[1][1] == {"role": "assistant", "content": turn}
     assert (tmp_path / "example.py").read_text() == "after"
 
@@ -123,7 +123,7 @@ def test_a_model_output_the_rules_turn_down_is_a_reason_not_a_chain_error(
             return replies.pop(0)
 
     assert draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["example.py"]}}, "task",
-                 checks=lambda: "", deadline=float("inf")) == why
+                 checks=lambda: "", has_changes=lambda: True, deadline=float("inf")) == why
 
 
 def test_an_edit_replaces_one_exact_occurrence_and_costs_only_the_change(tmp_path: Path) -> None:
@@ -168,7 +168,7 @@ def test_a_finish_while_the_landing_gate_is_red_goes_back_to_the_model(tmp_path:
     verdicts = ["tests red\nFAILED tests/test_x.py::test_y", ""]
     seen: list[list[dict[str, Any]]] = []
     assert draft(model([WRITE, FINISH, FINISH], seen), tmp_path, PAYLOAD, "task",
-                 checks=lambda: verdicts.pop(0), deadline=float("inf")) == ""
+                 checks=lambda: verdicts.pop(0), has_changes=lambda: True, deadline=float("inf")) == ""
     assert verdicts == []
     assert seen[2][-1] == {"role": "user", "content": RED + "tests red\nFAILED tests/test_x.py::test_y"}
     assert seen[2][-2] == {"role": "assistant", "content": FINISH["content"]}
@@ -176,8 +176,22 @@ def test_a_finish_while_the_landing_gate_is_red_goes_back_to_the_model(tmp_path:
 
 def test_draft_step_deadline_reached_before_the_landing_gate_ran_green(tmp_path: Path) -> None:
     from praxis.credit_tools import draft
-    assert draft(model([]), tmp_path, PAYLOAD, "task", checks=lambda: pytest.fail("ran"), deadline=0.0) == (
+    assert draft(model([]), tmp_path, PAYLOAD, "task", checks=lambda: pytest.fail("ran"),
+                 has_changes=lambda: False, deadline=0.0) == (
         "draft step deadline reached before the landing gate ran green")
+
+
+def test_draft_step_deadline_reached_during_a_credit_turn_leaves_edits_ungated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import praxis.credit_tools as tools
+    clock = iter([0.0, 0.0, 0.0, 2.0])
+    monkeypatch.setattr(tools.time, "monotonic", lambda: next(clock))
+    reason = tools.draft(model([WRITE, FINISH]), tmp_path, PAYLOAD, "task",
+                         checks=lambda: pytest.fail("gated after the deadline"),
+                         has_changes=lambda: True, deadline=1.0)
+    assert reason.startswith(tools.DEADLINE)
+    assert (tmp_path / "example.py").read_text() == "after"
 
 
 DEADLINE_TURNS: list[dict[str, Any]] = [
@@ -194,10 +208,11 @@ def test_draft_step_deadline_reached_with_the_landing_gate_red(
     """The step's time runs out while the gate is red, by the runner's run on a finish or by the
     model's run_checks: a needs_fix whose reason names the red checks, never a killed step."""
     import praxis.credit_tools as tools
-    clock = iter([0.0, 0.0, 2.0])
+    clock = iter([0.0, 0.0, 0.0, 0.0, 2.0])
     monkeypatch.setattr(tools.time, "monotonic", lambda: next(clock))
     why = tools.draft(model([WRITE, turn]), tmp_path, PAYLOAD, "task",
-                      checks=lambda: "tests red: failing: tests/test_x.py::test_y\noutput", deadline=1.0)
+                      checks=lambda: "tests red: failing: tests/test_x.py::test_y\noutput",
+                      has_changes=lambda: True, deadline=1.0)
     assert why == ("draft step deadline reached with the landing gate red: "
                    "tests red: failing: tests/test_x.py::test_y")
 
@@ -211,7 +226,7 @@ def test_a_finish_with_nothing_written_ends_without_a_gate_run_and_keeps_its_ans
     finish: dict[str, Any] = {"stop_reason": "end_turn", "content": [
         {"type": "text", "text": "Already in place.\nNO-CHANGE: done: scripts/x.py:12 holds it"}]}
     assert draft(model([finish]), tmp_path, PAYLOAD, "task", checks=lambda: pytest.fail("ran"),
-                 deadline=float("inf"), answer=said) == ""
+                 has_changes=lambda: False, deadline=float("inf"), answer=said) == ""
     assert said == ["Already in place.\nNO-CHANGE: done: scripts/x.py:12 holds it"]
 
 
@@ -244,7 +259,8 @@ def test_draft_conversation_outgrew_the_chat_request_cap_is_compacted_not_ended(
             assert len(messages) == 1 or messages[-1]["content"][0]["content"] != ELIDED
             return replies.pop(0)
 
-    assert draft(Api(), tmp_path, PAYLOAD, "task", checks=lambda: "", deadline=float("inf")) == ""
+    assert draft(Api(), tmp_path, PAYLOAD, "task", checks=lambda: "", has_changes=lambda: True,
+    deadline=float("inf")) == ""
     assert replies == [] and len(seen) == 41
     assert max(seen) < MAX_BODY_BYTES and max(seen) > COMPACT_AT // 2  # compacted, never over the cap
     assert (tmp_path / "example.py").read_text().endswith("done = True\n")
@@ -303,5 +319,5 @@ def test_a_tool_refused_by_the_loops_rules_tells_the_model_which_rule(
             return replies.pop(0)
 
     draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": files}}, "task",
-          checks=lambda: "", deadline=float("inf"))
+          checks=lambda: "", has_changes=lambda: True, deadline=float("inf"))
     assert seen[0]["is_error"] is True and seen[0]["content"] == told

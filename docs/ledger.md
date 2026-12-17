@@ -43,12 +43,14 @@ rewrite, close, or fix after `ATTEMPTS` counted drafts) stopped for an agent. On
 the runner configuration's `agent_lanes` claims it, before any ready item, at any complexity (its
 model's `draft` complexities bound only the ready items it drafts, since an agent job pushes no
 draft) and under the same visibility, mark and hold filters, as an agent job: its draft step is
-briefed with that reason instead of the implementation task and changes no file. It ends one of three ways. A `NO-CHANGE:
-done` line takes the found-done path: the deterministic landing gate checks the current base
-(`head == base`), then `close_command` must confirm closure. No reviewer model is called. The terminal
-`found_done` row records `found_done_gate_green`, the drafter's evidence and the gate verdict; the item
-is never requeued. A moved base or red or missing verdict prevents closure; an uncertain close parks
-the item for reconciliation without recording terminal success.
+briefed with that reason instead of the implementation task and changes no file. A typed done claim takes the found-done path: the deterministic landing gate checks the current base over
+the exact range from the merge base of the evidence commits' parents to the pinned base.
+Closure requires a non-empty Git tree diff and confirmation from `close_command`. No reviewer model is called. The claim must
+cite each test that proves it by pytest node id (`records.DoneClaim.tests`), and every cited test
+must be in the gate's report-log and have passed (`run.unproven`). The terminal `found_done` row
+records `found_done_gate_green`, the drafter's evidence and the gate verdict; the item is never
+requeued. A moved base or red or missing verdict prevents closure; an uncertain close parks the item
+for reconciliation without recording terminal success.
 A split or rewrite proposes one acceptance result per replacement issue. The proposer names the
 files to edit, the changes to make, any needed files at the current base, and a concrete file,
 named test, command or S3 object key with its expected result. Missing inputs or an invalid
@@ -86,11 +88,32 @@ item's specification or the operator's configuration:
 - `claimed_done_gate_red`: the drafter's typed done claim (`records.DoneClaim`) was checked at the
   unchanged base, and the landing gate was red. No reviewer is called, no close runs, and the item
   waits for a person; the evidence names the base and the gate's detail.
+- `done_unproven`: the done claim's evidence does not prove the issue, for one reason
+  (`records.DoneRefusal`): `no_cited_test`, `range_mismatch`, `check_unreadable` (the gate result
+  failed validation), `no_diff` (the range has no tree changes), `no_test_report` (no readable
+  report-log), `no_tests_selected`, or `cited_test_not_passed`.
+  Nothing closes; the evidence carries the code as `done_refusal`, the daily report counts each under
+  `refused_drafts.done_refusals`, and another model drafts the item.
 - `spec_blocked`: the drafter says the work needs a file outside the issue's Files, a tool, or an
   exception to a frozen area. Its text is kept, and the item stops for an agent rewrite that changes
   the specification before the refile path.
 - `out_of_scope_files`: the draft changed files outside the issue's Files. The reason lists them, and
   the item stops for an agent rewrite so the rewritten specification declares the real edit surface.
+- `review_rounds_exhausted` stops the original item once its failed review rounds reach the
+  configured `review_round_limit` (default 2). Checks have their own routing and use none of this budget.
+  The ledger records the stop before the tracker adapter opens a linked redesign issue and keeps
+  the request pending if delivery fails. The daily report counts the structured stop code.
+  Native delivery uses the token named by `native.github.token_env` with Issues write access.
+  Set `native.github.tracker_repo` to `owner/repo` when intake uses a short tracker key.
+  A command adapter can provide `commands.redesign`, which receives `tracker_repo`,
+  `tracker_issue` and `review_epoch` and returns the linked `issue` number. It must reuse the
+  same issue for reruns with the same original and epoch.
+  The replacement issue begins with a fresh budget. An adopted PR can resume at a new exact head
+  through `refresh_adopted(..., redesign_issue=...)` using the recorded replacement issue number.
+- `review_unavailable` records a review step that could not produce a verdict. Transport and
+  contract refusals for individual reviewer calls are counted separately under `invalid_verdicts`.
+  Reviewer explanations and findings are stored in history evidence.
+
 - `no_cross_family_reviewer`: no reviewer of another family was configured for the item. The
   runner no longer records it (such an agent job is never claimed); rows that carry it still wait
   for a person.
@@ -187,11 +210,14 @@ table with its draft and review orders ([the model table](credit-lane.md#the-mod
   environment variable that holds the token, and optionally api for a non-public endpoint).
 
 Every command consumes JSON on stdin and emits one JSON object. No shell is involved.
+A `review` command returns the [review verdict](../src/praxis/review_verdict.schema.json) with
+the exact head from stdin and the reviewer's `family` alongside it. The runner records refused
+verdicts in `invalid_verdicts`.
 The outer command deadline kills the process group. The fixed lease must cover all four
 effectful command deadlines plus at least 60 seconds. Worktrees remain available for diagnosis.
 The optional `state` step receives `{"repo", "pull"}` and answers `{"state"}` from GitHub; the
 runner runs it before claiming, so a merged pull request becomes the day's landing and a closed,
-ejected or unknown one becomes its recorded reason.
+ejected or unknown one becomes its recorded reason, and a read that raised waits for the next pass.
 
 Only draft and review may call a model. Budget, policy, checks, landing and state must be deterministic.
 Budget returns a `models` object keyed by `draft` and `review`, each containing usage_percent,
@@ -212,8 +238,10 @@ Policy consumes the pinned payload and returns allowed:true plus the same head o
 inside the operator's merge authority; it must enforce reserved paths and holds.
 Each target repository has one route, as data: `base` (the branch a draft is cut from),
 `target` (the branch the pull request is opened against, whose native merge queue lands it;
-`{claim}` makes a per-claim branch) and `check` (the repository's actual gate argv; `{base}` and
-`{head}` are substituted). Exit 1 is a red verdict. A repository with no route is refused before
+`{claim}` makes a per-claim branch) and `check` (the repository's actual gate argv; `{base}`,
+`{head}` and `{report_log}` are substituted). `{report_log}` is the file the gate writes pytest's
+report-log to (`pytest --report-log`, JSON Lines), the record of the tests it ran; a found-done claim
+closes only on it. Exit 1 is a red verdict. A repository with no route is refused before
 any effect.
 Optional route field: `trailer` (the commit's anchored line; `{tracker}` and `{issue}` are
 substituted, default `Tracker: {tracker}`).
@@ -226,8 +254,10 @@ GitHub to merge it through the repository's configured merge action. A red-line 
 same pull request but is never handed to auto-merge: a person merges it. Praxis never pushes to
 the target branch. The item records the pull request and waits at `pending_merge`; a later loop
 reads GitHub's state. Merged is `landed`; closed unmerged or ejected from the merge queue is
-`needs_fix` with its reason; an unknown state, or a read that cannot answer, is a refusal with its
-reason and is never recorded as landed.
+`needs_fix` with its reason; an answered unknown state is a refusal with its reason and is never
+recorded as landed. A read that raised answered nothing: the item keeps waiting with
+`reconcile retry: <error class>` as its reason and the next pass reads GitHub again, so an
+outcome is always read, never inferred from a failed read.
 Configure the draft command with workspace sandboxing and without network/production credentials.
 The reviewer uses the API key named by key_env and returns pass/findings with a reason.
 A review is only an input to the deterministic gates, never permission to widen authority.

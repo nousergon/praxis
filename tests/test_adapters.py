@@ -9,11 +9,13 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, ClassVar, get_args
+from typing import Any, ClassVar
+from urllib.error import URLError
 
 import pytest
-from test_runner import MODELS, Adapters
-from test_runner_ledger import later, requeue
+from pydantic import ValidationError
+from test_runner import HEAD, MODELS, Adapters
+from test_runner_ledger import issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import (
@@ -24,9 +26,11 @@ from praxis.adapters import (
     GitAdapters,
     locate,
     patch_brief,
+    ran,
     rejected_brief,
 )
 from praxis.credit import CreditClient
+from praxis.credit_tools import DEADLINE
 from praxis.ledger import SHA, Issue, Ledger, code, rejected
 from praxis.models import Transport, table
 from praxis.process import STDOUT_BYTES, CommandFailed, GateCouldNotRun, Refusal
@@ -38,9 +42,8 @@ from praxis.records import (
     Refused,
     RejectedDraft,
     ReviewVerdict,
-    VerdictRefusal,
 )
-from praxis.run import Runner
+from praxis.run import CommandAdapters, Runner, unproven
 
 Repository = tuple[GitAdapters, Path, Path]
 
@@ -80,7 +83,8 @@ def _stub_client(
     monkeypatch: pytest.MonkeyPatch,
     handler: Callable[[list[dict[str, Any]]], dict[str, Any]],
 ) -> None:
-    def get_client(_name: str, _payload: dict[str, Any] | None = None) -> CreditClient:
+    def get_client(_name: str, _payload: dict[str, Any] | None = None, *,
+                   deadline: float = float("inf")) -> CreditClient:
         return _StubCreditClient(handler)
 
     monkeypatch.setattr(adapter, "client", get_client)
@@ -320,6 +324,7 @@ def test_review_uses_exact_diff_and_records_usage(
     assert result["head"] == p["head"]
     assert result["family"] == "anthropic"
     assert result["usage"]["input_tokens"] == 10
+    assert result["locations"] == [] and result["dropped"] == {}
     body = calls[0][1]
     assert body is not None
     prompt = body["messages"][0]["content"]
@@ -338,13 +343,9 @@ def test_review_uses_exact_diff_and_records_usage(
 ])
 def test_a_verdict_embedded_in_prose_is_refused(text: str) -> None:
     """The whole answer is one verdict or none: a verdict-shaped object in a fence, after a preamble
-    or before a note is not searched for (`verdict.review_verdict`)."""
-    from praxis.verdict import review_verdict
-    with pytest.raises(ValueError, match="review verdict refused: "):
-        review_verdict(text)
-    whole = ' {"head": null, "verdict": "findings", "reason": "missing test", "findings": []}\n'
-    assert review_verdict(whole) == ReviewVerdict(head=None, verdict="findings", reason="missing test",
-                                                  findings=[])
+    or before a note is not searched for (`ReviewVerdict`)."""
+    with pytest.raises(ValidationError, match="Invalid JSON"):
+        ReviewVerdict.model_validate_json(text, context={"head": "a" * 40})
 
 
 @pytest.mark.parametrize(("answer", "refused"), [
@@ -364,9 +365,10 @@ def test_a_verdict_off_the_findings_contract_is_refused_with_its_reason(
     """Fail closed: a reviewer answer that is not the typed findings contract (`records.ReviewVerdict`:
     a loose finding string, an undeclared field, a reversed or escaping location, a string line) is
     refused with the failed field named, never read as text for what it might mean."""
-    from praxis.verdict import review_verdict
-    with pytest.raises(ValueError, match="review verdict refused: .*" + re.escape(refused)):
-        review_verdict(json.dumps(answer))
+    from praxis.records import refusal
+    with pytest.raises(ValidationError) as error:
+        ReviewVerdict.model_validate({"head": "a" * 40, **answer}, context={"head": "a" * 40})
+    assert refused in refusal(error.value)
 
 
 def _events(text: object, completed: bool = True) -> list[dict[str, Any]]:
@@ -380,22 +382,11 @@ REFUSAL_EXITS: dict[str, str] = {
     "command_failed": "import sys; sys.stderr.write('invalid_json_schema'); sys.exit(1)",
     "malformed_envelope": "print('{\"type\": \"item.completed\", \"item\": {\"type\": \"agent_message\"'"
                           " + ', \"text\": 5}}\\n{\"type\": \"turn.completed\"}')",
-    "contract_refused": "print(" + repr("\n".join(json.dumps(e) for e in _events(
-        json.dumps({"head": "x", "verdict": "pass", "reason": "r"})))) + ")",
-    "wrong_head": "print(" + repr("\n".join(json.dumps(e) for e in _events(
-        json.dumps({"head": "b" * 40, "verdict": "pass", "reason": "r", "findings": []})))) + ")",
 }
 
 
 @pytest.mark.parametrize("code", sorted(REFUSAL_EXITS))
-def test_every_way_a_review_yields_no_verdict_leaves_through_ask_with_its_code(
-    repository: Repository, code: str
-) -> None:
-    """The one choke point (`GitAdapters.ask`): a CLI that exits non-zero (as Codex does when the
-    service rejects its output schema), a malformed event stream, an answer off the contract and
-    an answer naming another head each come back as a refusal with its code, never as an exception
-    that escapes the count. Every code in `VerdictRefusal` has its exit here."""
-    assert set(REFUSAL_EXITS) == set(get_args(VerdictRefusal))
+def test_cli_review_failure_before_validation_is_reported(repository: Repository, code: str) -> None:
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
@@ -404,6 +395,94 @@ def test_every_way_a_review_yields_no_verdict_leaves_through_ask_with_its_code(
     result = adapter.invoke("review", p)
     assert "verdict" not in result and result["invalid_verdict"]["code"] == code
     Refused.model_validate(result["invalid_verdict"])
+
+
+@pytest.fixture(params=["cli", "chat", "credit", "command"])
+def verdict_transport(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+
+
+@pytest.fixture
+def submit_verdict(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, verdict_transport: str,
+    request: pytest.FixtureRequest,
+) -> Callable[[dict[str, Any]], str]:
+    adapter, _, _ = repository
+
+    def submit(answer: dict[str, Any]) -> str:
+        if verdict_transport == "command":
+            # Run the actual JSON command step and inspect the runner's invalid-verdict alarm.
+            store: Ledger = request.getfixturevalue("ledger")
+            item = issue()
+            store.admit(item)
+            executed = Adapters()
+            replies = {step: executed.invoke(step, {})
+                       for step in ("budget", "draft", "check", "land", "state")}
+            replies["review"] = {"family": "anthropic", **answer}
+            commands = {step: [sys.executable, "-c", f"print({json.dumps(result)!r})"]
+                        for step, result in replies.items()}
+            runner = Runner(store, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS)
+            assert runner.once() == "needs_fix"
+            row = store.get(item.repo, item.issue)
+            assert row["reviewed_sha"] == ""
+            counts = row["history"][-1]["evidence"]["invalid_verdicts"]
+            assert sum(counts.values()) == 1
+            return str(next(iter(counts)))
+        text = json.dumps(answer)
+        match verdict_transport:
+            case "cli":
+                name = "codex"
+                events = "\n".join(json.dumps(row) for row in _events(text))
+                adapter.models[name]["review_argv"] = [sys.executable, "-c", f"print({events!r})"]
+            case "chat":
+                name = "gemini"
+                _stub_client(adapter, monkeypatch, lambda _: {
+                    "content": [{"type": "text", "text": text}], "usage": {}, "model": name})
+            case "credit":
+                name = "claude-api"
+                _stub_client(adapter, monkeypatch, lambda _: {
+                    "content": [{"type": "tool_use", "name": "verdict", "input": answer}],
+                    "usage": {}, "model": name})
+            case _:
+                raise AssertionError(verdict_transport)
+        result, _, _ = adapter.ask(name, repository[1], "review", {"claim": "contract-test"}, HEAD)
+        assert isinstance(result, Refused)
+        return result.code
+
+    return submit
+
+
+PASS_ANSWER: dict[str, Any] = {"head": HEAD, "verdict": "pass", "reason": "ok", "findings": []}
+
+
+CONTRADICTORY: list[tuple[str, list[object]]] = [
+    ("pass", [{"message": "missing test", "locations": []}]), ("findings", []),
+]
+
+
+@pytest.mark.parametrize("verdict,findings", CONTRADICTORY)
+def test_contradictory_verdict_is_refused(
+    submit_verdict: Callable[[dict[str, Any]], str], verdict: str, findings: list[object],
+) -> None:
+    assert submit_verdict({**PASS_ANSWER, "verdict": verdict, "findings": findings}) == "contract_refused"
+
+
+@pytest.mark.parametrize("missing", ["head", "reason", "findings", "verdict"])
+def test_incomplete_verdict_is_refused(
+    submit_verdict: Callable[[dict[str, Any]], str], missing: str,
+) -> None:
+    answer = {key: value for key, value in PASS_ANSWER.items() if key != missing}
+    assert submit_verdict(answer) == "contract_refused"
+
+
+@pytest.mark.parametrize(("verdict_transport", "wrong_head"), [
+    ("cli", "b" * 40), ("chat", "b" * 40), ("credit", "b" * 40), ("command", "b" * 40),
+    ("cli", None), ("chat", None), ("command", None),
+], indirect=["verdict_transport"])
+def test_wrong_head_verdict_is_refused(
+    submit_verdict: Callable[[dict[str, Any]], str], wrong_head: str | None,
+) -> None:
+    assert submit_verdict({**PASS_ANSWER, "head": wrong_head}) == "wrong_head"
 
 
 def test_a_malformed_chat_or_credit_envelope_is_a_refusal_not_an_exception() -> None:
@@ -698,15 +777,6 @@ def test_a_praxis_refusal_reaches_the_needs_fix_reason() -> None:
     assert failure_summary(_raised("raise ValueError('provider said something')", __file__)) == "ValueError"
 
 
-def test_value_error_from_praxis_keeps_its_message() -> None:
-    """A ValueError raised by Praxis's own code says which rule failed, not just "ValueError"."""
-    from praxis.process import failure_summary
-    from praxis.verdict import review_verdict
-    with pytest.raises(ValueError) as refused:
-        review_verdict("no json")
-    assert failure_summary(refused.value).startswith("ValueError: review verdict refused: Invalid JSON")
-
-
 def test_a_praxis_message_is_masked_and_bounded() -> None:
     """Own-code text is forwarded like a Refusal: masked over the whole line, then bounded."""
     import praxis
@@ -895,7 +965,7 @@ def test_draft_checks_red_never_push_whatever_the_drafter(
     class _Clock:
         @staticmethod
         def monotonic() -> float:
-            return 0.0 if next(calls) < 3 else float("inf")
+            return 0.0 if next(calls) < 6 else float("inf")
 
     monkeypatch.setattr("praxis.credit_tools.time", _Clock)
     pushed: list[tuple[str, ...]] = []
@@ -911,9 +981,13 @@ def test_draft_checks_red_never_push_whatever_the_drafter(
     result = adapter.invoke("draft", p)
     assert pushed == [] and result["pushed"] is False and result["drafted"] is False
     named = "FAILED tests/test_x.py::test_y"
-    assert named in result["reason"]
-    assert result["reason"].startswith("draft checks red: " if lane == "codex"
-                                       else "draft step deadline reached with the landing gate red: ")
+    if lane == "codex":
+        assert result["reason"].startswith("draft checks red: ")
+        assert named in result["reason"]
+    else:
+        assert result["reason"] == DEADLINE
+        assert result["detail"].startswith(DEADLINE + " with the landing gate red: ")
+        assert named in result["detail"]
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
@@ -1093,7 +1167,7 @@ def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(
     p["specification"]["complexity"] = "mid"
     result = adapter.invoke("draft", p)
     assert result["unclaim"] is True and result["pushed"] is False
-    assert result["reason"] == ("credit closed before a call was sent: HTTP 502: credit proxy refused "
+    assert result["reason"] == ("credit closed: HTTP 502: credit proxy refused "
                                 "admission; no upstream request sent")
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
@@ -1201,6 +1275,76 @@ def test_a_tool_loop_drafters_no_change_line_reaches_the_reason_without_a_gate_r
         "draft made no changes: the drafter says unclear: the issue names no file")
 
 
+@pytest.mark.parametrize("second", [
+    "NO-CHANGE: blocked: the alert record is outside the declared files", "I looked around."])
+def test_draft_failed_the_drafter_gave_no_reason_is_asked_once_for_its_no_change_line(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, second: str,
+) -> None:
+    """2026-12-16: a tool-loop drafter finished with no change and no NO-CHANGE line, recorded as
+    `draft_failed: the drafter gave no reason`; its next claim stated the blocker. The finish is
+    asked once for the line, so the reason is the drafter's own; a second silent finish ends as
+    before, and no third turn is spent."""
+    from praxis.adapters import NO_REASON
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = RED_GATE  # never run: nothing was written
+    seen: list[list[dict[str, Any]]] = []
+    credit_model(adapter, monkeypatch, [
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Nothing to do here."}]},
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": second}]}], seen)
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    reason = adapter.invoke("draft", p)["reason"]
+    assert len(seen) == 2 and seen[1][-1] == {"role": "user", "content": NO_REASON}
+    assert reason == ("spec_blocked: the drafter says blocked: the alert record is outside the declared files"
+                      if second.startswith("NO-CHANGE") else
+                      "draft made no changes: the drafter gave no reason")
+
+
+def _assert_no_change_prompts_after_tools(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]],
+) -> None:
+    from praxis.adapters import NO_REASON
+
+    adapter, _, _ = repository
+    def unexpected_gate(*_args: object) -> str:
+        pytest.fail("ran the gate on the base")
+
+    monkeypatch.setattr(adapter, "draft_checks", unexpected_gate)
+    seen: list[list[dict[str, Any]]] = []
+    credit_model(adapter, monkeypatch, [
+        {"stop_reason": "tool_use", "content": calls},
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Finished."}]},
+        {"stop_reason": "end_turn", "content": [
+            {"type": "text", "text": "NO-CHANGE: unclear: need details"}]},
+    ], seen)
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+
+    assert adapter.invoke("draft", p)["reason"] == (
+        "draft made no changes: the drafter says unclear: need details")
+    assert len(seen) == 3
+    assert [result["is_error"] for result in seen[1][-1]["content"]] == [False] * len(calls)
+    assert seen[2][-1] == {"role": "user", "content": NO_REASON}
+
+
+def test_identical_write_counts_as_no_change(repository: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_no_change_prompts_after_tools(repository, monkeypatch, [
+        {"type": "tool_use", "id": "write", "name": "write_file",
+         "input": {"path": "example.txt", "content": "before\n"}},
+    ])
+
+
+def test_reverted_edit_counts_as_no_change(repository: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_no_change_prompts_after_tools(repository, monkeypatch, [
+        {"type": "tool_use", "id": "edit", "name": "edit_file",
+         "input": {"path": "example.txt", "old": "before", "new": "after"}},
+        {"type": "tool_use", "id": "revert", "name": "edit_file",
+         "input": {"path": "example.txt", "old": "after", "new": "before"}},
+    ])
+
+
 def test_a_no_change_reason_is_masked_and_bounded() -> None:
     from praxis.adapters import no_change
     said = no_change("NO-CHANGE: blocked: token AKIA" + "A" * 16 + " " + "x" * 2000)
@@ -1282,6 +1426,79 @@ def test_draft_checks_red_after_every_send_back_is_refused_before_push(
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
+@pytest.mark.parametrize("lane", ["codex", "claude-api", "chat"])
+@pytest.mark.parametrize("session", ["first", "send_back"])
+def test_drafter_deadline_is_counted_on_every_session(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, lane: str, session: str,
+) -> None:
+    from test_credit import ANSWER
+    adapter, _, remote = repository
+    p = payload()
+    p.update(lane=lane, run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    router = ["test-router"]
+    adapter.config.update(router_command=router, router_context="test", router_registry="test",
+                          credit={"max_tokens": 1, "reserve_microusd": 1})
+    adapter.timeout = 3600
+    tree = Path(adapter.config["worktrees"]) / p["claim"]
+    gates: list[str] = []
+
+    def gate(_route: dict[str, Any], _base: str, _head: str, tree: Path) -> CommandFailed:
+        gates.append((tree / "example.txt").read_text())
+        return CommandFailed("gate", 1, "tests red")
+
+    def time_out() -> None:
+        (tree / "example.txt").write_text("partial edit before timeout")
+        if lane == "chat":
+            raise URLError(TimeoutError())
+        raise subprocess.TimeoutExpired(["drafter"], 1.0)
+
+    original = adapter.command
+
+    def command(argv: list[str], cwd: Path, text: str = "", **kwargs: Any) -> str:
+        if argv == SEND_BACK_DRAFTER and (session == "first" or "gate is red on them" in text):
+            time_out()
+        if argv[:1] == router:
+            assert 0 < kwargs["timeout"] < adapter.step_seconds
+            return json.dumps({**ANSWER, **send([])})
+        return original(argv, cwd, text, **kwargs)
+
+    replies = [] if session == "first" else [WRITE, FINISH]
+
+    def send(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if not replies:
+            time_out()
+        return replies.pop(0)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    monkeypatch.setattr(adapter, "command", command)
+    if lane == "chat":
+        _stub_client(adapter, monkeypatch, send)
+
+    result = adapter.invoke("draft", p)
+    assert result["drafted"] is False and result["pushed"] is False
+    assert result["reason"] == DEADLINE
+    assert (tree / "example.txt").read_text() == "partial edit before timeout"
+    first_edit = "after\n" if lane == "codex" else "credit change"
+    assert gates == ([] if session == "first" else [first_edit])
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+    ledger.admit(issue())
+    runner = Runner(ledger, adapter, lease_seconds=60, models=MODELS)
+    claim = ledger.claim(60)
+    assert claim is not None and len(claim.failures) == 0
+    recorded = runner.refused(claim, "draft", result)
+    assert code(recorded) == "draft_failed"
+    keys = [("example/project", 1)]
+    assert requeue(ledger, keys, reason="retry the draft", before=later()) == 1
+    retry = ledger.claim(60, lane="deepseek")
+    assert retry is not None and retry.failures == (recorded,)
+    runner.refused(retry, "draft", result)
+    assert requeue(ledger, keys, reason="draft attempts exhausted", before=later()) == 0
+
+
 def test_draft_checks_red_with_no_time_left_for_another_session_sends_nothing_back(
     repository: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1346,9 +1563,10 @@ CLOSE_TOOL = [sys.executable, "-c", "import json, sys; from pathlib import Path;
 
 
 def done(evidence: str, *locations: tuple[str, int, int], commits: tuple[str, ...] = (),
-         pulls: tuple[int, ...] = ()) -> str:
+         pulls: tuple[int, ...] = (), tests: tuple[str, ...] = ()) -> str:
     """A drafter's whole answer as a typed done claim (`records.DoneClaim`)."""
     return json.dumps({"action": "done", "evidence": evidence, "commits": list(commits), "pulls": list(pulls),
+                       "tests": list(tests),
                        "locations": [{"path": p, "startLine": a, "endLine": b} for p, a, b in locations]})
 
 
@@ -1386,6 +1604,132 @@ def test_found_done_cites_a_test_and_a_pull_request(repository: Repository) -> N
     assert result["found_done"]["locations"] == ["test_x.py:4-5"]
     assert result["found_done"]["pulls"] == ["#42"]
     assert "test_x.py:4: def test_it():" in result["found_done"]["excerpts"]
+
+
+#: A landing gate that selects tests by change, as a diff-scoped gate does: it writes pytest's
+#: report-log (`{report_log}`) for each test file changed between `{base}` and `{head}`, so at
+#: base == head it runs nothing and still exits 0.
+SELECTING_GATE = [sys.executable, "-c", (
+    "import json, subprocess, sys\n"
+    "base, head, out = sys.argv[1:]\n"
+    "changed = subprocess.run(['git', 'diff', '--name-only', base, head], capture_output=True,"
+    " text=True, check=True).stdout.split()\n"
+    "lines = [{'$report_type': 'SessionStart', 'pytest_version': '9'}]\n"
+    "for path in changed:\n"
+    "    if path.startswith('test_'):\n"
+    "        for when in ('setup', 'call', 'teardown'):\n"
+    "            lines.append({'$report_type': 'TestReport', 'nodeid': path + '::test_it', 'when': when,"
+    " 'outcome': 'passed', 'location': [path, 3, 'test_it'], 'longrepr': None})\n"
+    "lines.append({'$report_type': 'SessionFinish', 'exitstatus': 0})\n"
+    "open(out, 'w').write(''.join(json.dumps(line) + '\\n' for line in lines))\n"),
+    "{base}", "{head}", "{report_log}"]
+
+
+def test_found_done_is_checked_over_the_change_its_evidence_names(repository: Repository) -> None:
+    """A done claim's gate runs from the commit before its evidence (`since`) to the base, never over
+    an empty range: a gate that selects by change then runs the cited test, and the check reports it
+    from the gate's report-log, so the runner can tell the claim is proven (`run.unproven`)."""
+    adapter, repo, _ = repository
+    (repo / "test_x.py").write_text("import os\n\n\ndef test_it():\n    assert True\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "test")
+    git(repo, "push", "origin", "HEAD:stage")
+    adapter.config["routes"]["example/project"]["check"] = SELECTING_GATE
+    p, result = found_done_draft(adapter, done("test_it covers it", ("test_x.py", 4, 5),
+                                               tests=("test_x.py::test_it", "test_x.py::test_it")))
+    found, base = result["found_done"], result["base"]
+    assert found["tests"] == ["test_x.py::test_it"]
+    assert found["since"] == git(repo, "rev-parse", "HEAD^") != base
+    p.update(head=base, base=base, found_done=found)
+    check = adapter.invoke("check", p)
+    assert check == {"head": base, "passed": True, "measures": {}, "since": found["since"],
+                     "changed": True, "selected": 1, "tests": {"test_x.py::test_it": "passed"}}
+    assert unproven(found, base, check) is None
+    # The same gate over base..base, as every found-done check ran before: green, and it ran nothing.
+    empty = {**found, "since": base}
+    check = adapter.invoke("check", {**p, "found_done": empty})
+    assert (check["passed"], check["selected"]) == (True, 0)
+    assert unproven(empty, base, check) == "no_diff"
+
+
+def test_done_unproven_no_diff_when_the_evidence_commit_has_no_parent(repository: Repository) -> None:
+    """Evidence resting on a root commit leaves no commit to check from: the range is empty."""
+    adapter, _, _ = repository
+    p, result = found_done_draft(adapter, done("example.txt:1 says it", ("example.txt", 1, 1),
+                                               tests=("test_x.py::test_it",)))
+    base, found = result["base"], result["found_done"]
+    assert found["since"] == base
+    check = adapter.invoke("check", {**p, "head": base, "base": base, "found_done": found})
+    assert unproven(found, base, check) == "no_diff"
+
+
+def test_empty_tree_diff_refuses_done(repository: Repository) -> None:
+    adapter, repo, _ = repository
+    (repo / "test_x.py").write_text("def test_it():\n    assert True\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Add a test")
+    since = git(repo, "rev-parse", "HEAD")
+    git(repo, "commit", "--allow-empty", "-m", "Keep the same tree")
+    git(repo, "push", "origin", "HEAD:stage")
+    cited = "test_x.py::test_it"
+    report = "".join(phase(cited, when, "passed") + "\n" for when in ("setup", "call", "teardown"))
+    adapter.config["routes"]["example/project"]["check"] = [
+        sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
+        "{report_log}", report,
+    ]
+    p, result = found_done_draft(adapter, done("test_it passes", ("test_x.py", 1, 2), tests=(cited,)))
+    base, found = result["base"], {**result["found_done"], "since": since}
+    assert since != base
+    p.update(head=base, base=base, found_done=found, comment="Found done.")
+    check = adapter.invoke("check", p)
+    assert (check["passed"], check["changed"], check["tests"]) == (True, False, {cited: "passed"})
+    assert unproven(found, base, check) == "no_diff"
+    assert adapter.invoke("close", {**p, "check": check}) == {"closed": False, "reason": "no_diff"}
+
+
+def test_done_unproven_no_test_report_when_the_gate_writes_none(repository: Repository) -> None:
+    """A route whose gate takes no `{report_log}` proves no test ran: green, and not proof."""
+    adapter, repo, _ = repository
+    (repo / "test_x.py").write_text("def test_it():\n    assert True\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "test")
+    git(repo, "push", "origin", "HEAD:stage")
+    p, result = found_done_draft(adapter, done("test_it", ("test_x.py", 1, 2), tests=("test_x.py::test_it",)))
+    p.update(head=result["base"], base=result["base"], found_done=result["found_done"])
+    check = adapter.invoke("check", p)
+    assert check["passed"] is True and check["report"] == "the gate wrote no report-log"
+    assert unproven(result["found_done"], result["base"], check) == "no_test_report"
+
+
+def phase(nodeid: str, when: str, outcome: str, **extra: object) -> str:
+    return json.dumps({"$report_type": "TestReport", "nodeid": nodeid, "when": when, "outcome": outcome,
+                       "duration": 0.1, **extra})
+
+
+def test_the_report_log_is_read_only_as_its_record() -> None:
+    """Each test's outcome comes from pytest's report-log lines alone: a call that passed with no
+    failed phase is a pass, a failed teardown fails it, an unexpected pass of an expected failure is
+    not a pass, and a test that skipped never ran its call. A line off its record refuses the whole
+    report (fail closed), and nothing else in the gate's output is read."""
+    report = "\n".join([
+        json.dumps({"$report_type": "SessionStart", "pytest_version": "9.1"}),
+        json.dumps({"$report_type": "CollectReport", "nodeid": "", "outcome": "passed", "result": []}),
+        phase("t.py::a", "setup", "passed"), phase("t.py::a", "call", "passed"),
+        phase("t.py::a", "teardown", "passed"),
+        phase("t.py::b", "call", "passed"), phase("t.py::b", "teardown", "failed"),
+        phase("t.py::c", "call", "passed", wasxfail="flaky"),
+        phase("t.py::d", "setup", "skipped"),
+        json.dumps({"$report_type": "WarningMessage", "message": "w"}),
+        json.dumps({"$report_type": "SessionFinish", "exitstatus": 1}),
+    ])
+    assert ran(report) == {"t.py::a": "passed", "t.py::b": "failed", "t.py::c": "xpassed",
+                           "t.py::d": "skipped"}
+    assert ran("") == {}
+    for line in ("tests passed: t.py::a", json.dumps({"$report_type": "Unknown"}),
+                 phase("t.py::a", "call", "PASSED"), ""):
+        refused = ran("\n".join([phase("t.py::a", "call", "passed"), line,
+                                  phase("t.py::b", "call", "passed")]))
+        assert isinstance(refused, str) and refused.startswith("report-log refused: ")
 
 
 @pytest.mark.parametrize("answer", [
@@ -1448,8 +1792,14 @@ def test_found_done_review_is_of_the_base_with_the_claim_and_no_diff(
 def test_found_done_close_sends_the_tracker_issue_and_comment_to_the_close_command(
     repository: Repository,
 ) -> None:
-    adapter, _, _ = repository
-    p, result = found_done_draft(adapter, EXAMPLE_DONE)
+    adapter, repo, _ = repository
+    (repo / "test_x.py").write_text("def test_it():\n    assert True\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Add a test")
+    git(repo, "push", "origin", "HEAD:stage")
+    adapter.config["routes"]["example/project"]["check"] = SELECTING_GATE
+    p, result = found_done_draft(adapter, done("test_it passes", ("test_x.py", 1, 2),
+                                               tests=("test_x.py::test_it",)))
     p.update(head=result["base"], base=result["base"], found_done=result["found_done"],
              comment="Found already done.")
     p["check"] = adapter.invoke("check", p)
@@ -1842,8 +2192,10 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
     p = payload()
     p.update(lane="claude-api", run_id="test-run",
              failures=[f"checks did not pass at the exact head {gone} on praxis/gone-claim", reason],
-             rejected=[{"head": gone, "branch": "praxis/gone-claim", "locations": [], "dropped": {}},
-                       {"head": head, "branch": "praxis/old-claim", "locations": [CITED_AT], "dropped": {}}])
+             rejected=[{"head": gone, "branch": "praxis/gone-claim", "locations": [], "dropped": {},
+                        "rules": []},
+                       {"head": head, "branch": "praxis/old-claim", "locations": [CITED_AT], "dropped": {},
+                        "rules": []}])
     if job:
         p["job"] = "to_agent: fix (checks_red): " + reason
     p["specification"]["complexity"] = "mid"
@@ -1989,7 +2341,7 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
         assert (record["head"], record["locations"], record["dropped"]) == (head, [], {"invalid_verdict": 1})
     assert ledger.daily(datetime.now(UTC).date())["refused_drafts"] == {
         "located": form == "json", "unlocated": form == "plain", "dropped": record["dropped"],
-        "invalid_verdicts": {}}
+        "invalid_verdicts": {}, "done_refusals": {}}
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert run("other-api") == "needs_fix"  # The retry, by another model: it changes nothing.
     assert ledger.requeue_outcomes([("example/project", 1)], reason="retry", now=datetime.now(UTC),
@@ -2018,8 +2370,9 @@ def test_an_older_refused_draft_that_does_not_fit_beside_newer_ones_is_named_not
     headings = len(f"=== {newer} on praxis/newer\n=== {older} on praxis/older\n")
     monkeypatch.setattr("praxis.adapters.REVIEW_DIFF_BYTES", len(REJECTED) + headings + size + 80)
     base = git(repo, "rev-parse", "origin/stage")
-    drafts: list[RejectedDraft] = [{"head": older, "branch": "praxis/older", "locations": [], "dropped": {}},
-                                   {"head": newer, "branch": "praxis/newer", "locations": [], "dropped": {}}]
+    drafts: list[RejectedDraft] = [
+        {"head": older, "branch": "praxis/older", "locations": [], "dropped": {}},
+        {"head": newer, "branch": "praxis/newer", "locations": [], "dropped": {}}]
     brief = adapter.rejected_changes("claude-api", repo, base, drafts)
     first = brief.index(f"=== {newer} on praxis/newer\n")
     assert first < brief.index(f"=== {older} on praxis/older\n[omitted past the brief's size bound: "
@@ -2128,10 +2481,12 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     p = payload()
     p.update(adapter.invoke("draft", p))
     from test_credit import ANSWER, client
-    located: dict[str, Any] = {"message": "example.txt:1 holds the old value; other.txt:9 too",
+    located: dict[str, Any] = {"ruleId": "correctness",
+                               "message": "example.txt:1 holds the old value; other.txt:9 too",
                                "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1},
                                              {"path": "other.txt", "startLine": 9, "endLine": 9}]}
-    prose: dict[str, Any] = {"message": "see example.txt:2 and example.txt", "locations": []}
+    prose: dict[str, Any] = {"message": "see example.txt:2 and example.txt",
+                             "locations": []}
     answer = {"head": None, "verdict": "findings", "reason": "example.txt:1 is wrong",
               "findings": [located, prose]}
     verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
@@ -2148,7 +2503,7 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     assert result["locations"] == [{"path": "example.txt", "startLine": 1, "endLine": 1}]
     assert result["dropped"] == {"not_changed": 1}
     # One home: history keeps the findings' messages; their locations only in the filtered record.
-    assert result["findings"] == [located["message"], prose["message"]]
+    assert result["findings"] == [{**located, "locations": []}, prose]
     body = calls[0][1]
     assert body is not None
     assert body["tools"][0]["input_schema"] == REVIEW_VERDICT_SCHEMA
@@ -2203,7 +2558,7 @@ def test_no_brief_builder_reads_a_prose_field() -> None:
     prose = {"message", "reason", "detail", "failing", "findings", "evidence", "output"}
     builders = [praxis.adapters.locate, praxis.adapters.patch_brief, GitAdapters.located,
                 GitAdapters.rejected_changes, GitAdapters.done_evidence, run.refused_draft]
-    ingress = [praxis.verdict.review_verdict, praxis.adapters.gate_verdict, praxis.adapters.drafter_answer,
+    ingress = [praxis.adapters.gate_verdict, praxis.adapters.drafter_answer,
                GitAdapters.ask, GitAdapters.review, GitAdapters.check]
     scavenging = {"raw_decode", "JSONDecoder", "loads", "find", "index", "findall", "finditer", "search"}
 
@@ -2325,7 +2680,8 @@ def test_found_done_gate_green_refuses_a_moved_current_base(
     if when == "before_gate":
         move()
     elif when == "during_gate":
-        def gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path) -> CommandFailed | None:
+        def gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path,
+                 report: Path | None = None) -> CommandFailed | None:
             move()
             return None
         monkeypatch.setattr(adapter, "gate", gate)
@@ -2492,3 +2848,27 @@ def test_merge_unknown_when_pull_head_differs_from_expected_head(
     pull["head"] = {"sha": "a" * 40}
     assert pull_state(send, repo="example/project", number=7, expected_head="a" * 40) == (
         "merged" if merged else "open")
+
+
+def test_redesign_reuses_one_linked_tracker_issue_after_a_lost_receipt(repository: Repository) -> None:
+    adapter, _, _ = repository
+    requests: list[tuple[str, str]] = []
+    issues: list[dict[str, object]] = []
+
+    def tracker(method: str, path: str, body: dict[str, Any] | None) -> object:
+        requests.append((method, path))
+        if method == "POST":
+            assert body and "#17" in body["body"]
+            issue: dict[str, object] = {"number": 42, **body}
+            issues.append(issue)
+            return issue
+        if "?" in path:
+            return issues
+        return {"created_at": "2026-01-01T00:00:00Z"}
+
+    adapter.github = tracker
+    adapter.config["github"] = {"tracker_repo": "example/project"}
+    context = {"tracker_repo": "project", "tracker_issue": 17, "review_epoch": 0}
+    assert adapter.invoke("redesign", context) == {"issue": 42}
+    assert adapter.invoke("redesign", context) == {"issue": 42}
+    assert [path for method, path in requests if method == "POST"] == ["/repos/example/project/issues"]

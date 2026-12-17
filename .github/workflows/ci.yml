@@ -18,7 +18,8 @@ jobs:
     timeout-minutes: 10
     services:
       postgres:
-        image: postgres:17
+        # Docker Official Image via ECR Public to avoid Docker Hub's anonymous token limit.
+        image: public.ecr.aws/docker/library/postgres:17
         env:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test

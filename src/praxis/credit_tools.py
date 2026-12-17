@@ -9,6 +9,12 @@ from typing import Any, Protocol, TypeGuard
 
 from praxis.chat import RequestTooLarge, SpendLineReached
 
+#: Leads the reason of a draft whose drafter ran out of the draft step's time, whatever its
+#: transport: the tool loop stops itself here, and a CLI session is killed at it (`send_back`). It
+#: says the item did not fit one step for this drafter, so it is a counted `draft_failed` with a
+#: retry by another model, never a chain error retried without bound.
+DEADLINE = "draft step deadline reached"
+
 
 def _is_list(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
@@ -145,7 +151,9 @@ def over_cap(tree: Path, files: list[str]) -> str:
 
 
 def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
-          checks: Callable[[], str], deadline: float, answer: list[str] | None = None) -> str:
+          checks: Callable[[], str], has_changes: Callable[[], bool], deadline: float,
+          answer: list[str] | None = None,
+          missing_reason: Callable[[str], str] | None = None) -> str:
     """Run the tool loop on ``task``, the same prompt every drafter gets (edit surface, landing
     gate, specification). Returns "" when the model finished with the landing gate green, or why
     the drafting rules turned its output down: a certain non-draft, not a chain error. Endpoint
@@ -157,18 +165,16 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     No turn or token line: the only spend ceiling is the family's monthly budget (the credit
     tranche), which fails closed at the router. ``deadline`` (a monotonic time) is the step's own
     timeout less the runner's closing work; past it, the draft stops with the red checks named.
-    ``answer`` collects each finish's text, so a draft that changed nothing says why; a finish with
-    nothing written returns "" at once, and the runner names it from that text."""
+    ``has_changes`` checks the worktree against the base. ``answer`` collects each finish's text.
+    When the worktree matches the base, ``missing_reason`` returns "" for a finish that gives a
+    reason, or the follow-up prompt to send once."""
     if big := over_cap(tree, payload["specification"].get("files") or []):
         return f"declared file over the tool loop's {FILE_CAP_BYTES} B file cap: {big}"
     messages: list[dict[str, Any]] = [{"role": "user", "content":
         "Work only through read_file, edit_file, write_file and run_checks. Read repository instructions, "
         "run checks after edits, and finish with a short result.\n" + task}]
-    red, wrote = "", False
-    while True:
-        if time.monotonic() >= deadline:
-            return ("draft step deadline reached with the landing gate red: " + red.splitlines()[0] if red
-                    else "draft step deadline reached before the landing gate ran green")
+    red, asked = "", False
+    while time.monotonic() < deadline:
         compact(messages)
         try:
             result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
@@ -179,6 +185,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         except RequestTooLarge:
             # Compaction keeps only the task and the latest exchange whole: those alone are over the cap.
             return "draft conversation outgrew the chat request cap"
+        if time.monotonic() >= deadline:
+            break
         if result["stop_reason"] == "max_tokens":
             return "draft response hit the output token limit"
         content = result.get("content")
@@ -186,10 +194,16 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
             return "invalid tool response"
         calls = [b for b in content if b.get("type") == "tool_use"]
         if result["stop_reason"] == "end_turn" and not calls:
+            said = "\n".join(str(b.get("text", "")) for b in content if b.get("type") == "text")
             if answer is not None:  # The finish's own words: why it changed nothing, when it did not.
-                answer.append("\n".join(str(b.get("text", "")) for b in content if b.get("type") == "text"))
-            if not wrote:
-                return ""  # Nothing written: the gate would only re-test the base. The runner names it.
+                answer.append(said)
+            if not has_changes():
+                ask = "" if asked or missing_reason is None else missing_reason(said)
+                if not ask:
+                    return ""  # The gate would only re-test the base.
+                asked = True
+                messages += [{"role": "assistant", "content": content}, {"role": "user", "content": ask}]
+                continue
             red = checks()
             if not red:
                 return ""
@@ -210,7 +224,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
                                   else type(exc).__name__), True
             if call["name"] == "run_checks" and not failed:
                 red = "" if output == GREEN else output
-            wrote = wrote or (call["name"] in ("write_file", "edit_file") and not failed)
             outputs.append({"type": "tool_result", "tool_use_id": call["id"],
                             "content": output, "is_error": failed})
         messages.append({"role": "user", "content": outputs})
+    return (DEADLINE + " with the landing gate red: " + red.splitlines()[0] if red
+            else DEADLINE + " before the landing gate ran green")

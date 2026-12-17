@@ -20,17 +20,20 @@ from pydantic import ValidationError
 
 from praxis.ledger import (
     CHECKS_REFUSED,
+    DONE_UNPROVEN,
     FOUND_DONE,
     PROPOSAL_REFUSED,
     PROPOSAL_REFUSED_VALID,
     REASONS,
     REFILED,
+    REVIEW_EXHAUSTED,
     REVIEW_REFUSED,
     SHA,
     Claim,
     Issue,
     Ledger,
     LostLease,
+    ReasonCode,
     TerminalStage,
     rejected,
 )
@@ -43,12 +46,18 @@ from praxis.records import (
     VISIBILITIES,
     CanaryReport,
     CycleReport,
+    DoneCheck,
+    DoneRefusal,
     ProbeReport,
     Refused,
     Replacement,
+    ReviewStepResult,
     StepFailure,
     validated,
 )
+from praxis.verdict import verdict_refusal
+
+DEFAULT_REVIEW_ROUND_LIMIT = 2
 
 SettledKind = Literal["found_done", "proposal"]
 RefusalStep = Literal["draft", "land"]
@@ -90,8 +99,9 @@ class ReviewUnavailable(RuntimeError):
     """Every allowed reviewer failed; the item waits with each reviewer's reason, and the count of
     calls that yielded no verdict by reason code (`invalid_verdicts`), recorded with the chain error."""
 
-    def __init__(self, reason: str, invalid_verdicts: dict[str, int]) -> None:
-        super().__init__(reason)
+    def __init__(self, failures: list[str], invalid_verdicts: dict[str, int]) -> None:
+        super().__init__("review could not produce a verdict")
+        self.failures = failures
         self.invalid_verdicts = invalid_verdicts
 
 
@@ -105,26 +115,29 @@ class CommandAdapters:
     Only draft and review may invoke models. Others are deterministic probes/actions.
     Subprocess groups are killed on timeout so a child cannot continue landing.
     """
-    def __init__(self, commands: dict[str, list[str]], timeout_seconds: int) -> None:
+    def __init__(self, commands: dict[str, list[str]], timeout_seconds: int, *,
+                 redesign_token_env: str | None = None) -> None:
         required = {"budget", "draft", "review", "check", "land"}
-        optional = {"state", "probe", "release", "close", "file"}
+        optional = {"state", "probe", "release", "close", "file", "redesign"}
         if not required <= set(commands) <= required | optional or not all(map(argv, commands.values())):
             raise ValueError("five step argv command lists, and optionally state, probe, release, close "
-                             "and file, are required")
+                             "file and redesign, are required")
         if not 1 <= timeout_seconds <= 3600:
             raise ValueError("invalid command timeout")
         self.commands = commands
         self.timeout_seconds = timeout_seconds
+        self.redesign_token_env = redesign_token_env
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         """The step's result: the child's whole stdout as one JSON object. A child that failed writes
         its `records.StepFailure` there instead (`process.run_step`), which names the failure; one
         that wrote no such record is an unclassified child failure. Stderr is never read."""
         # A temporary file bounds Python memory; stdout over STDOUT_BYTES is refused by its size.
+        extra = (self.redesign_token_env,) if step == "redesign" and self.redesign_token_env else ()
         with tempfile.TemporaryFile() as output:
             with subprocess.Popen(self.commands[step], stdin=subprocess.PIPE, stdout=output,
                                   stderr=subprocess.DEVNULL, start_new_session=True,
-                                  env=child_environment()) as proc:
+                                  env=child_environment(extra)) as proc:
                 try:
                     proc.communicate(json.dumps(payload).encode(), timeout=self.timeout_seconds)
                 finally:
@@ -149,12 +162,7 @@ class CommandAdapters:
 
 
 def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str, Any]:
-    """Pure. A review or checks refusal's evidence as it is written: the step's evidence with its
-    loose `locations` and `dropped` consumed into the refused pushed draft's record
-    (`records.RejectedDraft`: head, branch, the structured locations its gate or reviewer gave that
-    the draft changed, and the count not recorded by reason), validated, so the record is the one
-    copy. The next draft or agent job reads it back (`Claim.rejected`), never the reason text, which
-    carries the reviewer's or gate's own words."""
+    """Move the step's locations into the one record describing its refused draft."""
     record = validated(REJECTED_DRAFT, {"head": head, "branch": branch,
                                         "locations": evidence.get("locations") or [],
                                         "dropped": evidence.get("dropped") or {}})
@@ -162,24 +170,56 @@ def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str,
             "rejected": REJECTED_DRAFT.dump_python(record, mode="json")}
 
 
-def review_evidence(review: dict[str, Any]) -> str:
-    """Pure. A failed review's evidence for its needs_fix reason: an `unclear` verdict, then the
-    reviewer's findings (else its reason), masked and bounded; "" for an answer that was no verdict."""
-    if review.get("verdict") not in ("findings", "unclear"):
-        return ""
-    found: object = review.get("findings")
-    why = "\n".join(map(str, found)) if _is_list(found) and found else review.get("reason")
-    return ((": the reviewer says unclear" if review.get("verdict") == "unclear" else "")
-            + (": " + failure_tail(why) if isinstance(why, str) and why else ""))
+def review_result(result: dict[str, Any], head: str) -> Refused | None:
+    """Validate the adapter's whole result at the requested head."""
+    try:
+        if "invalid_verdict" in result:
+            return Refused.model_validate(result["invalid_verdict"])
+        answer = ReviewStepResult.model_validate(result, context={"head": head})
+    except ValidationError as exc:
+        return verdict_refusal(exc)
+    del result["reason"]
+    result["reviewer_reason"] = answer.reason
+    return None
+
+
+def unproven(found: dict[str, Any], base: str, check: dict[str, Any] | None = None) -> DoneRefusal | None:
+    """Pure. Why a done claim's evidence does not prove the issue (`records.DoneRefusal`), or None:
+    the claim must cite a test, the gate must check a non-empty range ending at the base, and its
+    report must list tests among which every cited one ran and passed. Without `check`, only what
+    the claim itself decides, so a claim that cannot close spends no gate run. Reads only the
+    adapters' typed fields, never prose."""
+    cited = found.get("tests")
+    if not _is_list(cited) or not cited:
+        return "no_cited_test"
+    if check is None:
+        return None
+    if check.get("since") != found.get("since") or check.get("head") != base:
+        return "range_mismatch"
+    try:
+        record = DoneCheck.model_validate(check)
+    except ValidationError:
+        return "check_unreadable"
+    if not record.changed:
+        return "no_diff"
+    tests = record.tests
+    if record.selected is None or tests is None:
+        return "no_test_report"
+    if record.selected < 1:
+        return "no_tests_selected"
+    passed = all(isinstance(t, str) and tests.get(t) == "passed" for t in cited)
+    return None if passed else "cited_test_not_passed"
 
 
 def found_done_comment(claim: Claim, found: dict[str, Any], check: dict[str, Any], lane: str) -> str:
     """The closing evidence and deterministic gate verdict, without attributing a model review."""
     target = claim.specification.get("target_repo") or claim.repo
-    lines = [f"Found already done at `{check['head']}` in {target}. The landing gate passed at the "
-             "current base. No reviewer model was called. Closed by Praxis with this evidence.",
+    lines = [f"Found already done at `{check['head']}` in {target}. The landing gate passed over "
+             f"`{check['since']}..{check['head']}`, the change the evidence names, and ran and passed "
+             "each cited test. No reviewer model was called. Closed by Praxis with this evidence.",
              "", "**Drafter's evidence:** " + str(found.get("evidence") or ""), ""]
-    for title, key in (("Locations", "locations"), ("Commits", "commits"), ("Pull requests", "pulls")):
+    for title, key in (("Tests passed", "tests"), ("Locations", "locations"), ("Commits", "commits"),
+                       ("Pull requests", "pulls")):
         if found.get(key):
             lines += [f"**{title}:**", *(f"- `{item}`" for item in found[key]), ""]
     lines += ["**Gate verdict:** green (`found_done_gate_green`).", "",
@@ -253,7 +293,11 @@ class Runner:
                  heartbeat: str | None = None,
                  publish: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
                  agents: list[str] | None = None, work_policy: dict[str, Any] | None = None,
-                 configured: list[str] | None = None) -> None:
+                 configured: list[str] | None = None,
+                 review_round_limit: int = DEFAULT_REVIEW_ROUND_LIMIT) -> None:
+        if type(review_round_limit) is not int or review_round_limit < 1:
+            raise ValueError("review_round_limit must be a positive integer")
+        self.review_round_limit = review_round_limit
         self.models, self.item = models, item  # `item`: claim only this repo#issue (a canary)
         self.drafters = validate_order(drafters or list(models)[:1], "drafting", models)
         #: Every model the configuration lets draft (`eligible_drafters`: the standing list, whatever
@@ -450,21 +494,22 @@ class Runner:
                 review = self.call(claim, "review", {**payload, "reviewer": reviewer}, reviewer)
             except LostLease:
                 raise
-            except (RuntimeError, ValueError, TypeError, OSError) as exc:
+            except (RuntimeError, ValueError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
                 failures.append(f"{reviewer}: " + (str(exc) if isinstance(exc, CommandFailed)
                                                    else type(exc).__name__))
             else:
-                if "invalid_verdict" in review:
-                    # No verdict to keep (`adapters.GitAdapters.ask`, the one place each is decided):
-                    # the next reviewer is asked, and the refusal is counted by its code.
-                    refused = Refused.model_validate(review["invalid_verdict"])
+                refused = review_result(review, payload["head"])
+                if refused is not None:
+                    # No verdict to keep (`adapters.GitAdapters.ask`, the one place each is decided,
+                    # or the command adapter contract): the next reviewer is asked, and the
+                    # refusal is counted by its code.
                     failures.append(f"{reviewer}: {refused.code}: {refused.detail}")
                     invalid[refused.code] = invalid.get(refused.code, 0) + 1
                     continue
                 review.update(seconds=time.monotonic() - started, reviewer=reviewer,
                               failed_reviewers=failures, **({"invalid_verdicts": invalid} if invalid else {}))
                 return review
-        raise ReviewUnavailable("; ".join(failures) or "no allowed reviewer for this item", invalid)
+        raise ReviewUnavailable(failures, invalid)
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
         """One step of a held claim: its run row, the lease check, then the adapter."""
@@ -502,10 +547,18 @@ class Runner:
                             job_failure=job_failure)
         return reason
 
-    def refuse(self, claim: Claim, evidence: dict[str, Any], head: str, branch: str, reason: str) -> str:
-        """The one writer of a refused pushed draft's record: a review or checks refusal (`reason`
-        leads with `REVIEW_REFUSED` or `CHECKS_REFUSED`, by which `ledger.REJECTED` selects it)."""
-        self.ledger.advance(claim, "needs_fix", reason=reason, evidence=refused_draft(evidence, head, branch))
+    def refuse_review(self, claim: Claim, evidence: dict[str, Any],
+                      reason: str, reason_code: ReasonCode, *, failed: bool = True) -> str:
+        """Record one failed review step, and commission a redesign when its budget is spent."""
+        if failed:
+            evidence["review_failure"] = {key: evidence.pop(key) for key in
+                                          ("verdict", "reviewer_reason", "findings", "failed_reviewers")
+                                          if key in evidence}
+        if len(claim.review_failures) + failed >= self.review_round_limit:
+            reason_code = REVIEW_EXHAUSTED
+            reason = f"{REVIEW_EXHAUSTED}: {reason}"
+        self.ledger.advance(claim, "needs_fix", reason=reason, reason_code=reason_code, evidence=evidence,
+                            chain_error=reason_code == "review_unavailable")
         return reason
 
     @staticmethod
@@ -675,6 +728,10 @@ class Runner:
                                    "run_id": claim.token, "draft_family": self.draft_family,
                                    "failures": list(claim.failures), "job": claim.job,
                                    "rejected": list(claim.rejected)}
+        payload["review_failures"] = list(claim.review_failures)
+        if not claim.job and len(claim.review_failures) >= self.review_round_limit:
+            return "needs_fix", self.refuse_review(
+                claim, {}, "redesign required before another review", REVIEW_EXHAUSTED, failed=False)
         started = time.monotonic()
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started
@@ -699,19 +756,31 @@ class Runner:
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
         # Operator waiver for this complexity or drafter: land on checks alone, recorded as
         # waived, never as a pass; a red line's merge is still held.
-        review = self.waived_review(claim, head) if waiver else self.review(claim, payload, reviewers)
-        if (review.get("head") != head or review.get("family") != self.review_family
+        try:
+            review = self.waived_review(claim, head) if waiver else self.review(claim, payload, reviewers)
+        except ReviewUnavailable as exc:
+            written = refused_draft({"invalid_verdicts": exc.invalid_verdicts,
+                                     "failed_reviewers": exc.failures}, head, branch)
+            return "needs_fix", self.refuse_review(
+                claim, written, str(exc), "review_unavailable")
+        if (review.get("family") != self.review_family
                 or (not waiver and review.get("family") == self.draft_family)
                 or review.get("verdict") != ("waived" if waiver else "pass")):
-            return "needs_fix", self.refuse(claim, review, head, branch,
-                                            REVIEW_REFUSED + rejected(head, branch) + review_evidence(review))
+            written = refused_draft(review, head, branch)
+            reason_code: ReasonCode = "issue_unclear" if review["verdict"] == "unclear" else "review_findings"
+            return "needs_fix", self.refuse_review(
+                claim, written, REVIEW_REFUSED + rejected(head, branch), reason_code)
         self.ledger.advance(claim, "reviewed", head=head, evidence=review)
         check = self.call(claim, "check", payload)
         if check.get("head") != head or check.get("passed") is not True:
             detail = check.get("detail")
-            return "needs_fix", self.refuse(claim, check, head, branch,
-                                            CHECKS_REFUSED + rejected(head, branch)
-                                            + (": " + detail if isinstance(detail, str) and detail else ""))
+            reason = (CHECKS_REFUSED + rejected(head, branch)
+                      + (": " + detail if isinstance(detail, str) and detail else ""))
+            reason_code = ("gate_could_not_run" if check.get("reason_code") == "gate_could_not_run"
+                           else "checks_red")
+            self.ledger.advance(claim, "needs_fix", reason=reason,
+                                evidence=refused_draft(check, head, branch), reason_code=reason_code)
+            return "needs_fix", reason
         receipt = self.call(claim, "land", payload)
         if reason := self.refused(claim, "land", receipt):
             return "needs_fix", reason
@@ -741,24 +810,28 @@ class Runner:
         payload.update({"head": base, "base": base, kind: found})
         reason = ""
         if kind == "found_done":
+            if why := unproven(found, base):
+                return "needs_fix", self.fail(claim, {"found": found, "done_refusal": why},
+                                              reason=f"{DONE_UNPROVEN}: {why}")
             check = self.call(claim, "check", payload)
-            if check.get("head") != base or check.get("passed") is not True:
+            if check.get("passed") is not True:
                 detail = check.get("detail")
                 return "needs_fix", self.fail(
                     claim, check, job_failure=False,
                     reason="claimed_done_gate_red" + (
                         ": " + failure_tail(detail) if isinstance(detail, str) and detail else ""))
+            if why := unproven(found, base, check):
+                return "needs_fix", self.fail(claim, {"found": found, "check": check, "done_refusal": why},
+                                              reason=f"{DONE_UNPROVEN}: {why}")
             payload["check"] = check
             payload["comment"] = found_done_comment(claim, found, check, self.lane)
-            evidence = {"found": found, "check": check, "base": base}
+            evidence = {"found": found, "check": check}
             reason = "found_done_gate_green"
         else:
             review = self.review(claim, payload, reviewers)
-            if (review.get("head") != base or review.get("family") != self.review_family
+            if (review.get("family") != self.review_family
                     or review.get("family") == self.draft_family or review.get("verdict") != "pass"):
-                why = review.get("reason")
-                detail = ": " + failure_tail(why) if isinstance(why, str) and why else ""
-                return "needs_fix", self.fail(claim, review, reason=PROPOSAL_REFUSED + detail)
+                return "needs_fix", self.fail(claim, review, reason=PROPOSAL_REFUSED)
             evidence = {"proposal": found, "review": review}
             # The typed records are stored before filing, so every filed issue's record is there
             # for intake to read back by its key (`Ledger.replacements`), never from the body.
@@ -791,8 +864,22 @@ class Runner:
 
         return self.ledger.settle_merges(state, inspect=inspect or native_state)
 
+    def open_redesign(self, repo: str, issue: int, epoch: int) -> int:
+        """Use the tracker adapter to deliver a recorded request without a model call."""
+        try:
+            result = self.adapters.invoke("redesign", {
+                "tracker_repo": repo, "tracker_issue": issue, "review_epoch": epoch,
+            })
+        except (KeyError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError("redesign adapter unavailable") from exc
+        replacement = result.get("issue")
+        if type(replacement) is not int or replacement <= 0 or replacement == issue:
+            raise ValueError("redesign receipt requires a new issue number")
+        return replacement
+
     def once(self) -> str:
         self.reconcile()
+        self.ledger.open_redesign(self.open_redesign)
         picked = self.pick()
         if isinstance(picked, str):
             return picked
@@ -810,8 +897,8 @@ class Runner:
             reason += UNCERTAIN.get(self.step, "")
             try:
                 self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True, evidence=(
-                    {"invalid_verdicts": exc.invalid_verdicts}
-                    if isinstance(exc, ReviewUnavailable) and exc.invalid_verdicts else None))
+                    {"invalid_verdicts": exc.invalid_verdicts, "failed_reviewers": exc.failures}
+                    if isinstance(exc, ReviewUnavailable) else None))
             except LostLease:
                 self.ledger.recover()
                 outcome = "lease_lost"
@@ -819,6 +906,8 @@ class Runner:
             self.run_row(claim, outcome, reason=reason, terminal=True)
             self.reason = reason
             self.release(claim)
+        if outcome == "needs_fix":
+            self.ledger.open_redesign(self.open_redesign, token=claim.token)
         if outcome == "pending_merge" and self.reconcile():
             row = self.ledger.get(claim.repo, claim.issue)
             if row["stage"] in ("landed", "needs_fix"):
@@ -874,14 +963,18 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     if lease < 4 * timeout + 60:
         raise ValueError("lease must cover all four command timeouts plus 60 seconds")
     commands: dict[str, list[str]]
+    token_env = None
     if "native" in config:
+        github = config["native"].get("github")
+        if _is_dict(github) and isinstance(github.get("token_env"), str):
+            token_env = github["token_env"]
         module = [sys.executable, "-m", "praxis.adapters", "--config", str(args.config.resolve())]
         if "work_policy" in config:
             module = [sys.executable, "-c",
                       "from praxis.work_policy import adapter_main; adapter_main()",
                       str(args.config.resolve())]
-        commands = {step: [*module, step] for step in ("budget", "draft", "review", "check", "land",
-                                                       "state", "probe", "release", "close", "file")}
+        from praxis.adapters import ADAPTER_STEPS
+        commands = {step: [*module, step] for step in ADAPTER_STEPS}
     else:
         raw_commands = config.get("commands")
         if not _is_dict(raw_commands):
@@ -897,13 +990,15 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     drafters, reviewers = roles(config, models, args, draft_order(config, now, models))
     spool = config.get("native", {}).get("trace_spool")
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
-                  CommandAdapters(commands, timeout), lease_seconds=lease, models=models,
+                  CommandAdapters(commands, timeout, redesign_token_env=token_env),
+                  lease_seconds=lease, models=models,
                   trace_spool=Path(spool) if spool else None, drafters=drafters, reviewers=reviewers,
                   item=args.item, review_waiver=waiver(config, models, args),
                   heartbeat=config.get("heartbeat", {}).get("destination"),
                   publish=publisher(config.get("native", {})), agents=agents,
                   work_policy=config.get("work_policy"),
-                  configured=eligible_drafters(config, now, models))
+                  configured=eligible_drafters(config, now, models),
+                  review_round_limit=config.get("review_round_limit", DEFAULT_REVIEW_ROUND_LIMIT))
 
 
 def publisher(native: dict[str, Any]) -> Callable[[dict[str, Any]], tuple[str, str]] | None:

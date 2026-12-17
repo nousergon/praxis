@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any, Literal, assert_never
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from praxis.models import Transport
-from praxis.records import REVIEW_VERDICT_SCHEMA, ReviewVerdict, refusal
+from praxis.process import failure_tail
+from praxis.records import REVIEW_VERDICT_SCHEMA, Refused, json_lines, refusal
 
 OutputForm = Literal["events", "result"]
 #: A Messages-wire reviewer answers through this forced tool, so its verdict arrives as
@@ -52,16 +53,18 @@ class CliRow(BaseModel):
     permission_denials: list[_Denial] | None = None
 
 
+CLI_ROW: TypeAdapter[CliRow] = TypeAdapter(CliRow)
+
+
 def cli_rows(output: str, form: OutputForm) -> list[CliRow]:
     """The one reader of an agent CLI's stdout, by its declared form: `result` is one JSON document
-    (the whole output); `events` is JSON Lines, where every line is a whole document. Nothing is
-    searched for: any row that is not a document of `CliRow`'s shape makes the output malformed
-    (a ValueError)."""
+    (the whole output); `events` is JSON Lines, where every line is a whole document
+    (`records.json_lines`). Any row outside the `CliRow` contract makes the output malformed."""
     match form:
         case "result":
             return [CliRow.model_validate_json(output)]
         case "events":
-            return [CliRow.model_validate_json(line) for line in output.splitlines()]
+            return json_lines(CLI_ROW, output)
         case _:
             assert_never(form)
 
@@ -81,14 +84,11 @@ class _Reply(BaseModel):
 
 
 
-def review_verdict(text: str) -> ReviewVerdict:
-    """A reviewer's whole answer as the findings contract, parsed only by `model_validate_json`.
-    An answer that is anything else, a verdict wrapped in a fence or prose among them, is a
-    ValueError naming each failed field: nothing is searched for inside it."""
-    try:
-        return ReviewVerdict.model_validate_json(text)
-    except ValidationError as error:
-        raise ValueError("review verdict refused: " + refusal(error)) from None
+def verdict_refusal(error: ValidationError) -> Refused:
+    """Report the model's validation error by code, with masked detail."""
+    kind = error.errors(include_input=False)[0]["type"]
+    code = "wrong_head" if kind == "wrong_head" else "contract_refused"
+    return Refused(code=code, detail=failure_tail("review verdict refused: " + refusal(error)))
 
 
 def cli_text(output: str, form: OutputForm) -> str:

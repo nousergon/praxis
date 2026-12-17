@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from jsonschema import Draft202012Validator
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import TypedDict
 
 from praxis.records import (
     BLANKS,
@@ -49,14 +50,16 @@ def test_the_package_ships_exactly_the_registered_schemas() -> None:
 
 @pytest.mark.parametrize("name", sorted(SCHEMAS))
 def test_every_shipped_answer_schema_is_in_the_strict_structured_output_subset(name: str) -> None:
-    """The alarm for a schema a model's structured-output facility refuses (Codex CLI rejected the
-    shipped review verdict schema: "'required' is required to be supplied and to be an array
-    including every key in properties"). Each shipped file is walked; an answer schema must have no
-    violation, and the verdict tool is handed the same schema the CLI is."""
+    """The alarm for the class "a schema a model's structured-output facility refuses" (Codex CLI
+    rejected the shipped review verdict schema for a defaulted key, then for a lookaround `pattern`).
+    Each shipped file is walked; an answer schema may carry no keyword outside the explicit allowed
+    list (`STRICT`), so the next unsupported keyword of any kind fails here, not in a live probe; and
+    the verdict tool is handed the same schema the CLI is."""
     published = json.loads(files("praxis").joinpath(name).read_text())
     if SCHEMAS[name].answer:
         assert strict_violations(published) == []
     assert any(shipped.answer for shipped in SCHEMAS.values())
+    assert {"reason", "findings"} <= set(REVIEW_VERDICT_SCHEMA["required"])
     assert VERDICT_TOOL["input_schema"] == REVIEW_VERDICT_SCHEMA == json.loads(
         files("praxis").joinpath("review_verdict.schema.json").read_text())
 
@@ -68,7 +71,8 @@ def test_the_strict_walk_names_each_violation_class() -> None:
         "head": {"type": "string", "default": None},
         "path": {"type": "string", "not": {"pattern": "^/"}},
         "findings": {"type": "array", "uniqueItems": True, "items": {
-            "type": "object", "properties": {"m": {"type": "string", "minLength": 1}}}}},
+            "type": "object", "properties": {"m": {"type": "string", "minLength": 1}}}},
+        "sha": {"type": "string", "pattern": "^(?=a)"}},
         "required": ["path"], "additionalProperties": False}
     assert strict_violations(loose) == [
         "#: required does not list every property",
@@ -77,11 +81,38 @@ def test_the_strict_walk_names_each_violation_class() -> None:
         "#/properties/findings: uniqueItems is outside the strict subset",
         "#/properties/findings/items: additionalProperties is not false",
         "#/properties/findings/items: required does not list every property",
-        "#/properties/findings/items/properties/m: minLength is outside the strict subset"]
+        "#/properties/findings/items/properties/m: minLength is outside the strict subset",
+        "#/properties/sha: pattern is outside the strict subset"]
     assert strict_violations({"anyOf": [{"type": "object"}]}) == [
         "#: the root is not an object", "#/anyOf/0: additionalProperties is not false"]
     with pytest.raises(ValueError, match=r"answer schema outside the strict subset: .*default"):
         json_schema(Shipped(TypeAdapter(GateVerdict), answer=True))
+
+
+def test_the_wire_schema_is_the_shape_and_the_record_keeps_every_value_constraint() -> None:
+    """An answer schema drops its value constraints at every depth, and only those (a property
+    named like a keyword stays); the record still refuses each dropped constraint on parse."""
+    from praxis.records import ReviewVerdict, Sha, WireSchema
+    shape = TypeAdapter(dict[str, ReviewVerdict]).json_schema(schema_generator=WireSchema)
+    assert "pattern" not in json.dumps(shape) and "minimum" not in json.dumps(shape)
+    assert json_schema(SCHEMAS["review_verdict.schema.json"])["properties"]["findings"]["items"] == {
+        "$ref": "#/$defs/Finding"}
+    named = TypedDict("named", {"pattern": Sha})  # noqa: UP013 (a field named like a keyword)
+    assert TypeAdapter(named).json_schema(schema_generator=WireSchema)["properties"] == {
+        "pattern": {"title": "Pattern", "type": "string"}}
+    location: dict[str, Any] = {"path": "a.py", "startLine": 1, "endLine": 1}
+    good: dict[str, Any] = {"head": HEAD, "verdict": "findings", "reason": "r",
+                            "findings": [{"message": "m", "locations": [location]}]}
+    ReviewVerdict.model_validate_json(json.dumps(good), context={"head": HEAD})
+    refused: list[dict[str, Any]] = [
+        {**good, "head": "A" * 40}, {**good, "head": HEAD + "\n"}, {**good, "reason": " \u3000"},
+        {**good, "findings": [{"message": "\t", "locations": []}]},
+        {**good, "findings": [{"message": "m", "locations": [{**location, "path": "/a.py"}]}]},
+        {**good, "findings": [{"message": "m", "locations": [{**location, "path": "a/../../b"}]}]},
+        {**good, "findings": [{"message": "m", "locations": [{**location, "startLine": -1}]}]}]
+    for bad in refused:
+        with pytest.raises(ValidationError):
+            ReviewVerdict.model_validate_json(json.dumps(bad), context={"head": HEAD})
 
 
 def test_a_valid_item_and_policy_pass() -> None:
@@ -166,7 +197,8 @@ VALID: dict[str, dict[str, Any]] = {
         "draft": ["a"], "review": ["a"]},
     "review_verdict.schema.json": {
         "head": HEAD, "verdict": "findings", "reason": "r",
-        "findings": [{"message": "m", "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}]},
+        "findings": [{"ruleId": "one_home", "message": "m",
+                      "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}]},
     "run_report.schema.json": {
         "kind": "canary", "canary": "landed", "ok": True,
         "probe": {"kind": "probe", "model": "m", "family": "f", "route": "resolved", "stop": "allowed",
@@ -225,7 +257,7 @@ _DELETE = object()
 def _runtime_errors(name: str, record: dict[str, Any]) -> set[str]:
     """The runtime's refusal types; empty when it accepts."""
     try:
-        SCHEMAS[name].adapter.validate_json(json.dumps(record))
+        SCHEMAS[name].adapter.validate_json(json.dumps(record), context={"head": HEAD})
     except ValidationError as error:
         return {e["type"] for e in error.errors()}
     return set()
@@ -246,12 +278,19 @@ def _schema_refuses(name: str, record: dict[str, Any]) -> bool:
 def _disagreements(name: str) -> list[str]:
     """Each mutation on which the runtime and the published schema disagree. The runtime may refuse
     alone only by a named cross-field rule (`value_error`: a short key without target_repo, an
-    adoption of another pull, an unknown lane, a naive time), which no schema can express."""
+    adoption of another pull, an unknown lane, a naive time), which no schema can express. An answer
+    schema is the shape alone (`records.WireSchema`), so there the runtime refuses each value
+    constraint alone; the schema must still never refuse what the runtime accepts."""
     found: list[str] = []
     for path, value in _mutations(VALID[name]):
         record = _set(VALID[name], path, value)
         runtime, refused = _runtime_errors(name, record), _schema_refuses(name, record)
-        if (refused and not runtime) or (runtime - {"value_error"} and not refused):
+        if SCHEMAS[name].answer and path == ("findings", 0, "ruleId") and value is _DELETE:
+            # The wire uses nullable required fields; the runtime also accepts an omitted ruleId.
+            assert refused and not runtime
+            continue
+        if (refused and not runtime) or (runtime - {"value_error"} and not refused
+                                         and not SCHEMAS[name].answer):
             found.append(f"{path}={value!r}: runtime {sorted(runtime) or 'accepts'}, "
                          f"schema {'refuses' if refused else 'accepts'}")
     return found

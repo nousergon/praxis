@@ -9,10 +9,10 @@ import pytest
 from test_runner_ledger import issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
-from praxis.ledger import Ledger, RequeueOutcome, code
+from praxis.ledger import Issue, Ledger, RequeueOutcome, code
 from praxis.models import table
 from praxis.records import COMPLEXITIES, Acceptance, ProposedIssue, Replacement, VerdictRefusal
-from praxis.run import NO_STATE_STEP, Runner
+from praxis.run import NO_STATE_STEP, Runner, unproven
 
 HEAD = "a" * 40
 BOTH = ["public", "private"]
@@ -34,6 +34,8 @@ class Adapters:
 
     def __init__(self, verdict: str = "pass", reviewed_head: str = HEAD, checks: bool = True) -> None:
         self.verdict = verdict
+        self.findings: list[dict[str, Any]] = (
+            [{"message": "one blocking finding", "locations": []}] if verdict == "findings" else [])
         self.reviewed_head = reviewed_head
         self.checks = checks
         self.effects: list[str | tuple[str, object]] = []
@@ -52,20 +54,28 @@ class Adapters:
             return {"models": {"draft": record, "review": record},
                     "credit": {"claude-api": {"allowed": True}}}
         if step == "draft":
-            return {"head": HEAD, "branch": "work/example", "family": "openai", "target": "stage"}
+            adoption = payload.get("specification", {}).get("adopt")
+            return {"head": adoption["head"] if adoption else HEAD, "branch": "work/example",
+                    "family": "openai", "target": "stage"}
         if step == "review":
             # As GitAdapters.review: the field says only that this review is of a proposal, which
             # reached it after the contract check; the verdict is the reviewer's.
             return {"head": self.reviewed_head, "verdict": self.verdict, "reason": "review result",
-                    "family": "anthropic", "proposal_checked": bool(payload.get("proposal"))}
+                    "family": "anthropic", "proposal_checked": bool(payload.get("proposal")),
+                    "findings": self.findings}
         if step == "check":
-            return {"head": HEAD, "passed": self.checks}
+            return {"head": payload.get("head", HEAD), "passed": self.checks}
+        if step == "redesign":
+            return {"issue": payload["tracker_issue"] + 100}
         if step == "land":
-            return {"head": HEAD, "pending_merge": True, "pull": 3,
+            adoption = payload.get("specification", {}).get("adopt")
+            return {"head": payload.get("head", HEAD), "pending_merge": True,
+                    "pull": adoption["pull"] if adoption else 3,
                     "url": "https://github.example.test/example/project/pull/3",
                     "auto_merge": True, "repo": "example/project", "target": "stage"}
         if step == "state":
-            return {"state": self.pull_state}
+            adoption = payload.get("adopt")
+            return {"state": self.pull_state, **({"head": adoption["head"]} if adoption else {})}
         raise AssertionError(step)
 
 
@@ -84,9 +94,9 @@ def test_success_records_complete_chain(ledger: Ledger) -> None:
 
 
 @pytest.mark.parametrize("verdict,reviewed,checks", [
-    ("findings", HEAD, True), ("pass", "c" * 40, True), ("pass", HEAD, False),
+    ("findings", HEAD, True), ("pass", HEAD, False),
 ])
-def test_failed_or_wrong_head_evidence_never_lands(
+def test_failed_review_or_check_never_lands(
     ledger: Ledger, verdict: str, reviewed: str, checks: bool
 ) -> None:
     ledger.admit(issue())
@@ -135,6 +145,7 @@ def test_a_refusal_before_push_is_a_requeueable_needs_fix(ledger: Ledger) -> Non
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
 
 
+@pytest.mark.reason("reconcile")
 def test_a_landing_receipt_without_pushed_false_stays_uncertain(ledger: Ledger) -> None:
     ledger.admit(issue())
 
@@ -147,6 +158,7 @@ def test_a_landing_receipt_without_pushed_false_stays_uncertain(ledger: Ledger) 
     assert Runner(ledger, Odd(), lease_seconds=60, models=MODELS).once() == "needs_fix"
     row = ledger.get("example/project", 1)
     assert "landing uncertain" in row["reason"]
+    assert row["history"][-1]["reason_code"] == "reconcile"
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
 
 
@@ -158,7 +170,10 @@ def test_dry_run_is_read_only_and_calls_no_adapter(ledger: Ledger) -> None:
     assert adapters.effects == []
 
 
-def test_adapter_error_is_recorded_without_leaking_error_text(ledger: Ledger) -> None:
+@pytest.mark.reason("draft_failed")
+def test_draft_failed_an_adapter_error_is_recorded_without_leaking_error_text(ledger: Ledger) -> None:
+    """A failure no `REASONS` row names is `OTHER` (draft_failed): recorded by its class, never
+    the provider's text, and retried once by another model."""
     ledger.admit(issue())
 
     class Fails(Adapters):
@@ -169,6 +184,8 @@ def test_adapter_error_is_recorded_without_leaking_error_text(ledger: Ledger) ->
 
     assert Runner(ledger, Fails(), lease_seconds=60, models=MODELS).once() == "needs_fix"
     assert ledger.get("example/project", 1)["reason"] == "draft: RuntimeError"
+    assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "draft_failed"
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
 
 
 def test_command_failure_reason_names_the_masked_cause(ledger: Ledger) -> None:
@@ -378,9 +395,12 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger: Led
     ledger.admit(issue())
     assert Runner(ledger, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS).once() == "needs_fix"
     row = ledger.get("example/project", 1)
-    assert row["reason"].startswith("review: claude-api: adapter command failed:")
-    assert "JSONDecodeError line=1 column=1" in row["reason"]
-    assert "private" not in row["reason"]
+    event = row["history"][-1]
+    assert event["reason_code"] == "review_unavailable"
+    detail = event["evidence"]["review_failure"]["failed_reviewers"][0]
+    assert detail.startswith("claude-api: adapter command failed:")
+    assert "JSONDecodeError line=1 column=1" in detail
+    assert "private" not in detail
     assert row["reviewed_sha"] == ""
     assert row["receipt"] == {}
 
@@ -411,21 +431,30 @@ def test_recovery_records_a_reason_even_when_model_times_out(ledger: Ledger) -> 
             return super().invoke(step, payload)
 
     assert Runner(ledger, Timeout(), lease_seconds=60, models=MODELS).once() == "needs_fix"
-    assert ledger.get("example/project", 1)["reason"] == "review: TimeoutExpired"
+    event = ledger.get("example/project", 1)["history"][-1]
+    assert event["reason_code"] == "review_unavailable"
+    assert event["evidence"]["review_failure"]["failed_reviewers"] == ["claude-api: TimeoutExpired"]
 
 
-@pytest.mark.parametrize(("verdict", "reason"), [
-    ("findings", f"review did not pass at the exact head {HEAD} on work/example: review result"),
-    ("unclear", f"review did not pass at the exact head {HEAD} on work/example: the reviewer says unclear: "
-                "review result")])
-def test_a_failed_review_records_its_verdict_and_evidence_in_the_reason(
-    ledger: Ledger, verdict: str, reason: str
+@pytest.mark.parametrize(("verdict", "reason_code", "requeued"), [
+    pytest.param("findings", "review_findings", 1, marks=pytest.mark.reason("review_findings")),
+    pytest.param("unclear", "issue_unclear", 0, marks=pytest.mark.reason("issue_unclear")),
+])
+def test_a_failed_review_records_verdict_and_prose_separately(
+    ledger: Ledger, verdict: str, reason_code: str, requeued: int
 ) -> None:
-    """The next drafter's brief and the item's code read the reviewer's own evidence, and an
-    `unclear` verdict stops the item for an agent (`ledger.REASONS`)."""
     ledger.admit(issue())
     assert Runner(ledger, Adapters(verdict=verdict), lease_seconds=60, models=MODELS).once() == "needs_fix"
-    assert ledger.get("example/project", 1)["reason"] == reason
+    event = ledger.get("example/project", 1)["history"][-1]
+    assert event["reason"] == f"review did not pass at the exact head {HEAD} on work/example"
+    assert event["reason_code"] == reason_code
+    assert event["evidence"]["review_failure"]["reviewer_reason"] == "review result"
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == requeued
+    if verdict == "unclear":
+        stopped = f"to_agent: rewrite (issue_unclear): {event['reason']}"
+        assert ledger.get("example/project", 1)["reason"] == stopped
+    else:
+        assert code("review did not pass at the exact head: the total skips refunds") == reason_code
 
 
 def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Ledger) -> None:
@@ -445,7 +474,7 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert Runner(ledger, Cited(verdict="findings"), lease_seconds=60, models=MODELS).once() == "needs_fix"
     row = ledger.get("example/project", 1)
     assert code(row["reason"]) == "review_findings"
-    assert row["reason"].startswith(f"review did not pass at the exact head {HEAD} on work/example: ")
+    assert row["reason"].startswith(f"review did not pass at the exact head {HEAD} on work/example")
     # One copy: the step's loose `locations` and `dropped` became the runner's record; an adapter's
     # own `rejected` did not.
     record = {"head": HEAD, "branch": "work/example", "locations": locations, "dropped": {"not_changed": 2}}
@@ -453,12 +482,13 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert "locations" not in evidence and "dropped" not in evidence and evidence["rejected"] == record
     # The daily report counts it located and its dropped locations by reason (`ledger.refused_drafts`).
     assert ledger.daily(datetime.now(UTC).date())["refused_drafts"] == {
-        "located": 1, "unlocated": 0, "dropped": {"not_changed": 2}, "invalid_verdicts": {}}
+        "located": 1, "unlocated": 0, "dropped": {"not_changed": 2}, "invalid_verdicts": {},
+        "done_refusals": {}}
     # A needs_fix of another kind whose evidence holds a well-formed record is never read as one.
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     other = ledger.claim(60, complexities=("low",), lane="claude-api", visibilities=("public", "private"))
     assert other is not None and other.rejected == (record,)
-    ledger.advance(other, "needs_fix", reason="draft refused before push: no change",
+    ledger.advance(other, "needs_fix", reason="spec_blocked: the draft needs an undeclared file",
                    evidence={"rejected": forged})
     assert ledger.requeue_outcomes([("example/project", 1)], reason="retry", now=datetime.now(UTC),
                                    environment="", before=later()).agent_jobs == 1
@@ -484,8 +514,11 @@ def test_an_answer_that_is_no_verdict_is_counted_once_on_its_day(ledger: Ledger,
     ledger.admit(issue())
     Runner(ledger, Invalid(), lease_seconds=60, models=MODELS).once()
     row = ledger.get("example/project", 1)
-    assert row["chain_error"] is True and f"claude-api: {code}: review verdict refused: x" in row["reason"]
-    assert row["history"][-1]["evidence"] == {"invalid_verdicts": {code: 1}}
+    event = row["history"][-1]
+    assert row["chain_error"] is True and event["reason_code"] == "review_unavailable"
+    assert event["evidence"]["invalid_verdicts"] == {code: 1}
+    assert event["evidence"]["review_failure"]["failed_reviewers"] == [
+        f"claude-api: {code}: review verdict refused: x"]
     today = datetime.now(UTC).date()
     assert ledger.daily(today)["refused_drafts"]["invalid_verdicts"] == {code: 1}
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
@@ -494,9 +527,98 @@ def test_an_answer_that_is_no_verdict_is_counted_once_on_its_day(ledger: Ledger,
     assert ledger.daily(today - timedelta(days=1))["refused_drafts"]["invalid_verdicts"] == {}
 
 
-def test_a_refusal_off_the_closed_set_is_a_chain_error_not_a_count(ledger: Ledger) -> None:
-    """Fail closed: an adapter's refusal with a code outside `VerdictRefusal` is not counted under a
-    guessed code; the review step fails as a chain error."""
+def adopted_runner(ledger: Ledger, adapters: Adapters) -> tuple[Issue, Runner]:
+    """An adopted pull request and a runner that reviews it: a refused head is fixed by the operator
+    pushing a new one, so the item comes back to review as often as it is pushed."""
+    item = dataclasses.replace(issue(), adopt={"pull": 1, "branch": "work/existing",
+                                               "head": HEAD, "author_family": "openai"})
+    ledger.admit(item)
+    return item, Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
+                        reviewers=["claude-api"], agents=["codex"])
+
+
+def test_review_rounds_exhausted_refuses_round_three_and_opens_one_redesign(ledger: Ledger) -> None:
+    adapters = Adapters(verdict="findings")
+    item, runner = adopted_runner(ledger, adapters)
+    key = (item.repo, item.issue)
+    today = ledger.calendar.day(datetime.now(UTC))
+    adapters.findings = [{"message": "the gate did not start; the change needs a regression test",
+                         "locations": []}]
+    assert runner.once() == "needs_fix"
+    event = ledger.get(*key)["history"][-1]
+    assert event["reason_code"] == "review_findings"
+    assert "gate did not start" not in event["reason"]
+    assert event["evidence"]["review_failure"]["findings"] == adapters.findings
+    assert ledger.daily(today)["review_rounds_exhausted"] == 0
+    assert requeue(ledger, [key], reason="retry", before=later()) == 1
+
+    adapters.findings = [{"message": "a different finding", "locations": []}]
+    assert runner.once() == "needs_fix"
+    event = ledger.get(*key)["history"][-1]
+    assert event["reason_code"] == "review_rounds_exhausted"
+    assert event["evidence"]["redesign_issue"] == item.issue + 100
+    assert ledger.refresh_adopted(*key, HEAD, "d" * 40) == 0
+    assert requeue(ledger, [key], reason="retry", before=later()) == 0
+    assert runner.once() == "idle"
+    assert adapters.effects.count("review") == 2
+    assert adapters.effects.count("redesign") == ledger.daily(today)["review_rounds_exhausted"] == 1
+
+    # A new item starts fresh, as does an adopted head explicitly tied to its recorded redesign.
+    replacement = dataclasses.replace(issue(), issue=item.issue + 100)
+    ledger.admit(replacement)
+    adapters.verdict, adapters.findings = "pass", []
+    assert runner.once() == "landed"
+    assert ledger.refresh_adopted(*key, HEAD, "d" * 40, redesign_issue=999) == 0
+    assert ledger.refresh_adopted(*key, HEAD, "d" * 40, redesign_issue=replacement.issue) == 1
+    adapters.reviewed_head = "d" * 40
+    assert runner.once() == "landed"
+    assert ledger.get(*key)["reviewed_sha"] == "d" * 40
+    assert adapters.effects.count("review") == 4
+
+
+@pytest.mark.reason("checks_red")
+def test_checks_red_and_one_failed_review_do_not_exhaust_review_rounds(ledger: Ledger) -> None:
+    adapters = Adapters(checks=False)
+    item, runner = adopted_runner(ledger, adapters)
+    key = (item.repo, item.issue)
+    assert runner.once() == "needs_fix"
+    assert ledger.get(*key)["history"][-1]["reason_code"] == "checks_red"
+    assert requeue(ledger, [key], reason="retry", before=later()) == 1
+    adapters.verdict, adapters.findings = "findings", [{"message": "one failure", "locations": []}]
+    assert runner.once() == "needs_fix"
+    assert ledger.get(*key)["history"][-1]["reason_code"] == "review_findings"
+    assert requeue(ledger, [key], reason="retry", before=later()) == 1
+    assert "redesign" not in adapters.effects
+    assert ledger.daily(ledger.calendar.day(datetime.now(UTC)))["review_rounds_exhausted"] == 0
+
+
+@pytest.mark.reason("review_rounds_exhausted")
+def test_review_rounds_exhausted_honors_configured_limit_and_retries_issue_delivery(ledger: Ledger) -> None:
+    class Interrupted(Adapters):
+        failed = False
+
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "redesign" and not self.failed:
+                self.failed = True
+                raise OSError("tracker temporarily unavailable")
+            return super().invoke(step, payload)
+
+    ledger.admit(issue())
+    adapters = Interrupted(verdict="findings")
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, review_round_limit=1)
+    assert runner.once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["chain_error"] is True
+    assert row["history"][-1]["reason_code"] == "review_rounds_exhausted"
+    assert row["history"][-1]["evidence"]["redesign_error"] == "OSError"
+    assert runner.once() == "idle"
+    assert ledger.get("example/project", 1)["history"][-1]["evidence"]["redesign_issue"] == 101
+    assert adapters.effects.count("review") == 1
+
+
+@pytest.mark.reason("review_unavailable")
+def test_a_refusal_off_the_closed_set_counts_as_contract_refused(ledger: Ledger) -> None:
+    """An adapter response with an unknown refusal code breaks the adapter's contract."""
 
     class Unknown(Adapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -508,8 +630,11 @@ def test_a_refusal_off_the_closed_set_is_a_chain_error_not_a_count(ledger: Ledge
     ledger.admit(issue())
     Runner(ledger, Unknown(), lease_seconds=60, models=MODELS).once()
     row = ledger.get("example/project", 1)
-    assert row["chain_error"] is True and row["reason"].startswith("review: ValidationError")
-    assert ledger.daily(datetime.now(UTC).date())["refused_drafts"]["invalid_verdicts"] == {}
+    assert row["chain_error"] is True
+    assert row["history"][-1]["reason_code"] == "review_unavailable"
+    assert code("review could not produce a verdict") == "review_unavailable"
+    invalid = ledger.daily(datetime.now(UTC).date())["refused_drafts"]["invalid_verdicts"]
+    assert invalid == {"contract_refused": 1}
 
 
 def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
@@ -519,7 +644,8 @@ def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
     Runner(ledger, Adapters(verdict="findings"), lease_seconds=60, models=MODELS).once()
     report = ledger.daily(datetime.now(UTC).date())
     # The refused draft's review gave no structured location: its brief falls back to patch order.
-    assert report["refused_drafts"] == {"located": 0, "unlocated": 1, "dropped": {}, "invalid_verdicts": {}}
+    assert report["refused_drafts"] == {"located": 0, "unlocated": 1, "dropped": {}, "invalid_verdicts": {},
+                                        "done_refusals": {}}
     assert report["landed"] == 1
     assert report["drafted_by"] == {"example/project#1": "codex"}
     assert report["needs_fix"] == 1
@@ -586,6 +712,7 @@ def test_a_draft_without_pushed_false_is_still_a_chain_error(ledger: Ledger) -> 
     assert ledger.get("example/project", 1)["chain_error"] is True
 
 
+@pytest.mark.reason("spec_blocked")
 def test_spec_blocked_records_the_drafters_text_and_refiles(ledger: Ledger) -> None:
     """A drafter that needs a file outside the issue's Files, or an exception to a frozen area, says
     so: the issue's specification must change, so the item stops for an agent rewrite, not another
@@ -606,13 +733,14 @@ def test_spec_blocked_records_the_drafters_text_and_refiles(ledger: Ledger) -> N
     row = ledger.get("example/project", 1)
     assert row["reason"] == ("spec_blocked: the drafter says blocked: needs "
                              ".github/workflows/ci.yml, which is not declared")
-    assert code(row["reason"]) == "spec_blocked"
+    assert row["history"][-1]["reason_code"] == "spec_blocked"
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
     assert ledger.get("example/project", 1)["reason"] == (
         "to_agent: rewrite (spec_blocked): the drafter says blocked: needs "
         ".github/workflows/ci.yml, which is not declared")
 
 
+@pytest.mark.reason("out_of_scope_files")
 def test_out_of_scope_files_lists_the_files_and_refiles(ledger: Ledger) -> None:
     """A draft that changed files outside the issue's Files names them, so the rewritten issue can
     declare its real edit surface; it stops for the refile path, never another draft."""
@@ -632,7 +760,7 @@ def test_out_of_scope_files_lists_the_files_and_refiles(ledger: Ledger) -> None:
     row = ledger.get("example/project", 1)
     assert row["reason"] == ("out_of_scope_files: draft changed 1 file(s) outside the issue "
                              "files: outside.txt")
-    assert code(row["reason"]) == "out_of_scope_files"
+    assert row["history"][-1]["reason_code"] == "out_of_scope_files"
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
     assert ledger.get("example/project", 1)["reason"] == (
         "to_agent: rewrite (out_of_scope_files): draft changed 1 file(s) outside the issue "
@@ -692,9 +820,10 @@ def test_an_agent_job_a_reviewer_may_see_is_claimable_and_not_counted(ledger: Le
     assert claim is not None and claim.issue == 1
 
 
+@pytest.mark.reason("adopt_stopped")
 def test_adopt_stopped_an_adopted_pull_request_never_becomes_an_agent_job(ledger: Ledger) -> None:
     """praxis PR 93 review: a public low adopted pull request, an opposite-family reviewer and an
-    eligible agent lane; two exact-head review failures and a requeue made it `to_agent: fix`, which
+    eligible agent lane; two exact-head check failures and a requeue made it `to_agent: fix`, which
     the adoption claim (no job filter) and the agent claim (no adopted rows) both refused, so the
     runner idled while `unclaimable_agent_jobs` read 0. No agent action reaches an existing pull
     request, so it parks for a person (`adopt_stopped`); and claim and the count share one
@@ -705,19 +834,20 @@ def test_adopt_stopped_an_adopted_pull_request_never_becomes_an_agent_job(ledger
     item = dataclasses.replace(issue(), adopt={"pull": 1, "branch": "work/existing",
                                                "head": HEAD, "author_family": "openai"})
     ledger.admit(item)
-    adapters = Adapters(verdict="fail")
+    adapters = Adapters(checks=False)
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
                     reviewers=["claude-api"], agents=["codex"])
     outcomes: list[RequeueOutcome] = []
     for _ in range(2):
         assert runner.once() == "needs_fix"
-        assert code(ledger.get(item.repo, item.issue)["reason"]) == "review_findings"
+        assert code(ledger.get(item.repo, item.issue)["reason"]) == "checks_red"
         outcomes.append(ledger.requeue_outcomes([(item.repo, item.issue)], reason="retry", before=later(),
                                                 now=datetime.now(UTC), environment=""))
     assert [(o.ready, o.agent_jobs) for o in outcomes] == [(1, 0), (0, 0)]
     row = ledger.get(item.repo, item.issue)
     assert row["stage"] == "needs_fix"
-    assert row["reason"].startswith("adopt_stopped: to_agent: fix (review_findings): ")
+    assert row["reason"].startswith("adopt_stopped: to_agent: fix (checks_red): ")
+    assert row["history"][-1]["reason_code"] == "adopt_stopped"
     assert code(row["reason"]) == "adopt_stopped"
     assert requeue(ledger, [(item.repo, item.issue)], reason="retry", before=later()) == 0
     assert ledger.get(item.repo, item.issue)["reason"] == row["reason"]
@@ -844,11 +974,17 @@ def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(
 
 
 BASE = "c" * 40
+#: The commit before the done claim's evidence: the gate checks SINCE..BASE.
+SINCE = "d" * 40
+CITED = "tests/test_example.py::test_returns_expected"
 FOUND: dict[str, Any] = {
     "evidence": "src/example.py:3 already returns it; abc1234 made it",
     "locations": ["src/example.py:3"], "excerpts": ["src/example.py:3: return expected"],
-    "commits": ["abc1234def56 Return it"], "pulls": [],
+    "commits": ["abc1234def56 Return it"], "pulls": [], "tests": [CITED], "since": SINCE,
 }
+#: A green gate's check of FOUND: its range, and the cited test ran and passed (`adapters.ran`).
+PROVED: dict[str, Any] = {"head": BASE, "passed": True, "since": SINCE, "changed": True, "selected": 3,
+                          "tests": {CITED: "passed"}}
 
 
 class FoundAdapters(Adapters):
@@ -869,7 +1005,7 @@ class FoundAdapters(Adapters):
                     "reason": "draft made no changes: the drafter says done: src/example.py:3"}
         if step == "check":
             self.effects.append(step)
-            return {"head": BASE, "passed": self.checks}
+            return {**PROVED, "passed": self.checks}
         if step == "close":
             self.effects.append(step)
             return {"closed": self.closed, "comment_url": "https://example.invalid/c/1"}
@@ -892,15 +1028,16 @@ def test_found_done_gate_green_closes_current_base_and_never_redrafts(
     checked = adapters.payloads["check"]
     assert (checked["head"], checked["base"], checked["found_done"]) == (BASE, BASE, FOUND)
     close = adapters.payloads["close"]
-    assert close["check"] == {"head": BASE, "passed": True}
+    assert close["check"] == PROVED
     comment = close["comment"]
     assert f"`{BASE}`" in comment and FOUND["evidence"] in comment
+    assert f"`{SINCE}..{BASE}`" in comment and f"- `{CITED}`" in comment
     assert "found_done_gate_green" in comment and "No reviewer model was called" in comment
     row = ledger.get("example/project", 1)
     assert [h["stage"] for h in row["history"]] == ["ready", "claimed", "found_done"]
     assert (row["stage"], row["reason"], row["receipt"]["closed"]) == (
         "found_done", "found_done_gate_green", True)
-    assert row["history"][-1]["evidence"] == {"found": FOUND, "check": close["check"], "base": BASE}
+    assert row["history"][-1]["evidence"] == {"found": FOUND, "check": close["check"]}
     run = ledger.execute("SELECT outcome,reason FROM praxis.runs WHERE run_id=%s", (row["claim_token"],))[0]
     assert (run["outcome"], run["reason"]) == ("found_done", "found_done_gate_green")
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
@@ -908,11 +1045,74 @@ def test_found_done_gate_green_closes_current_base_and_never_redrafts(
     assert adapters.effects.count("draft") == 1
 
 
+#: One found-done draft or green check per `records.DoneRefusal`: evidence that does not prove the
+#: issue never closes it, whatever the gate said.
+UNPROVEN: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {
+    "no_cited_test": ({**FOUND, "tests": []}, None),
+    "no_diff": (FOUND, {**PROVED, "changed": False}),
+    "no_test_report": (FOUND, {"head": BASE, "passed": True, "since": SINCE, "changed": True,
+                               "report": "the gate wrote no report-log"}),
+    "no_tests_selected": (FOUND, {**PROVED, "selected": 0, "tests": {CITED: "not_selected"}}),
+    "cited_test_not_passed": (FOUND, {**PROVED, "tests": {CITED: "skipped"}}),
+}
+
+
+def assert_done_refused(ledger: Ledger, found: dict[str, Any], check: dict[str, Any] | None,
+                        refusal: str) -> None:
+    assert unproven(found, BASE, check) == refusal
+
+    class Unproven(FoundAdapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                return {**super().invoke(step, payload), "found_done": found}
+            if step == "check" and check is not None:
+                self.effects.append(step)
+                return check
+            return super().invoke(step, payload)
+    ledger.admit(issue())
+    adapters = Unproven()
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert "close" not in adapters.effects and "review" not in adapters.effects
+    assert ("check" in adapters.effects) is (check is not None)
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == f"done_unproven: {refusal}" and code(row["reason"]) == "done_unproven"
+    assert row["history"][-1]["reason_code"] == "done_unproven"
+    assert row["history"][-1]["evidence"]["done_refusal"] == refusal
+    assert ledger.daily(datetime.now(UTC).date())["refused_drafts"]["done_refusals"] == {refusal: 1}
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+
+
+@pytest.mark.reason("done_unproven")
+@pytest.mark.parametrize("refusal", list(UNPROVEN))
+def test_done_unproven_refuses_closure_records_the_code_and_counts_it(ledger: Ledger, refusal: str) -> None:
+    assert_done_refused(ledger, *UNPROVEN[refusal], refusal)
+
+
+@pytest.mark.reason("done_unproven")
+@pytest.mark.parametrize("endpoint", ["since", "head"])
+def test_range_mismatch_refuses_done(ledger: Ledger, endpoint: str) -> None:
+    assert_done_refused(ledger, FOUND, {**PROVED, endpoint: HEAD}, "range_mismatch")
+
+
+def test_done_proven_needs_every_cited_test_to_pass() -> None:
+    assert unproven(FOUND, BASE) is None and unproven(FOUND, BASE, PROVED) is None
+    two = {**FOUND, "tests": [CITED, "tests/test_example.py::test_other"]}
+    assert unproven(two, BASE, PROVED) == "cited_test_not_passed"
+    assert unproven(FOUND, BASE, {**PROVED, "tests": {CITED: "xpassed"}}) == "cited_test_not_passed"
+
+
+@pytest.mark.parametrize("invalid", [{}, {"changed": 1}])
+def test_unreadable_check_refuses_done(ledger: Ledger, invalid: dict[str, Any]) -> None:
+    check = {key: value for key, value in PROVED.items() if key != "changed"}
+    assert_done_refused(ledger, FOUND, {**check, **invalid}, "check_unreadable")
+
+
 @pytest.mark.parametrize("check", [
     {"head": BASE, "passed": False, "detail": "gate red"},
     {"head": BASE, "passed": None},
-    {"head": HEAD, "passed": True},
+    {"head": BASE, "passed": 1},
 ])
+@pytest.mark.reason("claimed_done_gate_red")
 def test_claimed_done_gate_red_keeps_needs_fix_without_closing(
     ledger: Ledger, check: dict[str, Any],
 ) -> None:
@@ -928,7 +1128,7 @@ def test_claimed_done_gate_red_keeps_needs_fix_without_closing(
     assert "close" not in adapters.effects and "review" not in adapters.effects
     row = ledger.get("example/project", 1)
     assert row["reason"].startswith("claimed_done_gate_red")
-    assert code(row["reason"]) == "claimed_done_gate_red"
+    assert row["history"][-1]["reason_code"] == "claimed_done_gate_red"
     if isinstance(check.get("detail"), str):
         assert check["detail"] in row["reason"]
 
@@ -1088,7 +1288,7 @@ def test_a_proposal_refused_by_review_parks_the_item_with_the_reviewers_reason(l
     assert "file" not in adapters.effects
     row = ledger.get("example/project", 1)
     assert row["reason"] == ("agent job failed: proposal refused by review of a contract-valid "
-                             "proposal: review result")
+                             "proposal: ")
     assert row["history"][-1]["evidence"]["proposal_checked"] is True
     assert requeue(ledger, [("example/project", 1)], reason="intake", before=later()) == 0
     assert ledger.claim(60, lane="claude-api", item="example/project#1", jobs=COMPLEXITIES) is None
@@ -1106,7 +1306,7 @@ def test_a_refused_proposal_says_it_met_the_contract(ledger: Ledger) -> None:
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "needs_fix"
     row = ledger.get("example/project", 1)
     assert row["reason"] == ("agent job failed: proposal refused by review of a contract-valid "
-                             "proposal: review result")
+                             "proposal: ")
     assert code(row["reason"]) == "agent_job_failed"
     assert requeue(ledger, [("example/project", 1)], reason="intake", before=later()) == 0
 
@@ -1132,12 +1332,19 @@ def test_a_proposal_with_no_file_command_is_a_needs_fix_before_any_review(
     assert ledger.get("example/project", 1)["reason"].endswith("; proposal: no file command")
 
 
-def test_an_agent_job_may_not_push_a_draft(ledger: Ledger) -> None:
+@pytest.mark.reason("agent_job_failed")
+def test_agent_job_failed_an_agent_job_that_pushes_a_draft_waits_for_a_person(ledger: Ledger) -> None:
+    """An agent job that ends without its action done is parked: a person looks next, and no
+    lane claims it again, so an agent job never loops between lanes."""
     stop_for_an_agent(ledger)
     adapters = JobAdapters(draft={"head": HEAD, "branch": "work/x", "family": "openai", "target": "stage"})
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"]).once() == "needs_fix"
     assert adapters.effects[-1] == "draft"
-    assert ledger.get("example/project", 1)["reason"] == "agent job failed: an agent job may not push a draft"
+    reason = ledger.get("example/project", 1)["reason"]
+    assert reason == "agent job failed: an agent job may not push a draft"
+    assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "agent_job_failed"
+    assert requeue(ledger, [("example/project", 1)], reason="intake", before=later()) == 0
+    assert ledger.claim(60, lane="claude-api", item="example/project#1", jobs=COMPLEXITIES) is None
 
 
 def test_a_file_receipt_that_does_not_say_filed_leaves_filing_uncertain(ledger: Ledger) -> None:
@@ -1171,11 +1378,47 @@ def test_ready_reason_never_makes_an_adopted_claim_an_agent_job(ledger: Ledger) 
     item = dataclasses.replace(issue(), adopt={"pull": 1, "branch": "work/existing",
                                                "head": HEAD, "author_family": "openai"})
     ledger.admit(item)
-    runner = Runner(ledger, Adapters(verdict="fail"), lease_seconds=60, models=MODELS, drafters=["codex"],
-                    reviewers=["claude-api"], agents=["codex"])
+    runner = Runner(ledger, Adapters(verdict="findings"), lease_seconds=60, models=MODELS, drafters=["codex"],
+                    reviewers=["claude-api"], agents=["codex"], review_round_limit=3)
     assert runner.once() == "needs_fix"
     assert ledger.requeue_outcomes([(item.repo, item.issue)], reason="to_agent: retry note",
                                    before=later(), now=datetime.now(UTC), environment="").ready == 1
     assert ledger.get(item.repo, item.issue)["stage"] == "ready"
     assert runner.once() == "needs_fix"
     assert code(ledger.get(item.repo, item.issue)["reason"]) == "review_findings"
+
+
+def test_tracker_token_is_forwarded_only_to_redesign(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from praxis.run import CommandAdapters
+
+    monkeypatch.setenv("TEST_TRACKER_TOKEN", "test-credential")
+    command = [sys.executable, "-c",
+               "import os,json; print(json.dumps({'available': 'TEST_TRACKER_TOKEN' in os.environ}))"]
+    adapters = CommandAdapters(
+        dict.fromkeys(("budget", "draft", "review", "check", "land", "redesign"), command),
+        5, redesign_token_env="TEST_TRACKER_TOKEN")
+    assert adapters.invoke("redesign", {}) == {"available": True}
+    assert all(adapters.invoke(step, {}) == {"available": False}
+               for step in ("budget", "draft", "review", "check", "land"))
+
+
+def test_review_rounds_exhausted_stops_a_ready_item_with_legacy_review_failures(ledger: Ledger) -> None:
+    ledger.admit(issue())
+    key = ("example/project", 1)
+    for lane, head in (("codex", "a" * 40), ("claude-api", "b" * 40)):
+        claim = ledger.claim(60, lane=lane)
+        assert claim
+        ledger.advance(claim, "needs_fix",
+                       reason=f"review did not pass at the exact head {head} on work/example")
+        ledger.execute("UPDATE praxis.issue_ledger SET history=history #- '{-1,reason_code}'")
+        assert requeue(ledger, [key], reason="retry", before=later()) == 1
+
+    adapters = Adapters()
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
+    event = ledger.get(*key)["history"][-1]
+    assert event["reason_code"] == "review_rounds_exhausted"
+    assert code(event["reason"]) == "review_rounds_exhausted"
+    assert event["evidence"] == {"redesign_issue": 101}
+    assert "draft" not in adapters.effects and "review" not in adapters.effects
