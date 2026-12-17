@@ -3,29 +3,24 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
-from pathlib import Path
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path, PurePosixPath
 
-from praxis.records import COMPLEXITIES as COMPLEXITIES
+from markdown_it import MarkdownIt
+
 from praxis.records import Complexity, Issue, Visibility
 
 SPEC_BODY_CHARS = 20_000
 ISSUE_CONTEXT = "Issue context:\n"
 
-# Only headings outside fences delimit issue sections.
-FENCE = re.compile(
-    r"^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n(?P<code>.*?)(?:^[ \t]*(?P=fence)[ \t]*$|\Z)",
-    re.M | re.S,
-)
-ISSUE_HEADING = re.compile(
-    r"^(?:##[ \t]+(?P<heading>[^\n]+)|\*\*(?P<label>[^*\n]+?)\*\*:?[ \t]*)", re.M,
-)
+# GitHub renders issue bodies as GitHub Flavored Markdown: CommonMark plus tables, among other
+# extensions that do not change where a block starts.
+MARKDOWN = MarkdownIt("commonmark").enable("table")
+SECTIONS = ("Files", "Checks", "Acceptance")
+CODE = ("fence", "code_block")
 ISSUE_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
-
-GENERATED_FILE = re.compile(r"(?:^|/)\.basedpyright/baseline\.json$")
-GENERATED_NOTE = (
-    "`.basedpyright/baseline.json` is generated: do not edit it. Fix the typing in the listed files."
-)
+# The source text of a bold label at the start of a line, its colon, and the spaces after it.
+LABEL = re.compile(r"[ \t]*\*\*[^*\n]+?\*\*:?[ \t]*")
 
 # A path or glob has a directory component, a known file extension, or a leading dot.
 PATH_LIKE = re.compile(
@@ -41,21 +36,54 @@ REPO_LINES = (
 )
 BLOCKED_BY = re.compile(r"^[ \t]*Blocked[- ]by:?[ \t]*(.+)$", re.I | re.M)
 
-# Issues marked as current failures are claimed first.
-BROKEN_NOW = "broken-now"
-
 # Lanes can decline restricted items, items awaiting classification, or items too large for their tools.
 RED_LINE_MARK = "red_line"
 UNCLASSIFIED_MARK = "unclassified"
 OVER_TOOL_CAP_MARK = "over_tool_cap"
 
 
+def _headings(body: str) -> Iterator[tuple[int, int, str, bool]]:
+    """Yield each top-level section heading as GitHub renders it: its start, where its content
+    starts, its name, and whether it is a level-two heading rather than a bold label.
+
+    A bold label opens a line of a top-level paragraph, as `**Files:**` or `**Files**:`; the rest of
+    that line is the section's content.
+    """
+    lines = body.split("\n")
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
+    tokens = MARKDOWN.parse(body)
+    for index, token in enumerate(tokens):
+        if token.level or token.map is None or token.type not in ("heading_open", "paragraph_open"):
+            continue
+        first, last = token.map
+        inline = tokens[index + 1]
+        if token.type == "heading_open":
+            if token.tag == "h2":
+                yield starts[first], starts[last], inline.content.strip(), True
+            continue
+        line, children = first, [child for child in inline.children or [] if child.content or
+                                  child.type != "text"]
+        for at, child in enumerate(children):
+            if child.type in ("softbreak", "hardbreak"):
+                line += 1
+            elif (child.type == "strong_open" and child.markup == "**"
+                  and (at == 0 or children[at - 1].type in ("softbreak", "hardbreak"))
+                  and [c.type for c in children[at + 1:at + 3]] == ["text", "strong_close"]
+                  and (label := LABEL.match(lines[line]))):
+                yield starts[line], starts[line] + label.end(), children[at + 1].content.strip(), False
+
+
 def _entries(text: str) -> str:
-    """Treat each nonblank line in a fenced Files or Checks entry like inline code."""
-    return FENCE.sub(
-        lambda match: "\n".join(f"`{line.strip()}`" for line in match["code"].splitlines() if line.strip()),
-        text,
-    )
+    """Treat each nonblank line of a code block in a Files or Checks entry like inline code."""
+    lines = text.split("\n")
+    for token in reversed(MARKDOWN.parse(text)):
+        if token.type in CODE and token.map:
+            lines[token.map[0]:token.map[1]] = [
+                f"`{line.strip()}`" for line in token.content.splitlines() if line.strip()
+            ]
+    return "\n".join(lines)
 
 
 def specification(
@@ -67,26 +95,31 @@ def specification(
     complexity: Complexity = "low",
     default_checks: list[str] | None = None,
     visibility: Visibility = "private",
+    preparer_heading: str | None = None,
+    generated_files: Mapping[str, str] | None = None,
 ) -> Issue:
     """Read prepared sections and validate the ledger item.
 
     Preserve surrounding prose in acceptance so it travels with the issue. The operator supplies
-    fallback checks when an issue omits them and sets visibility for the issue text.
+    fallback checks when an issue omits them and sets visibility for the issue text. A `##` heading
+    that starts with `preparer_heading` is dropped from that prose and its text kept.
+    `generated_files` maps repository-relative path patterns of generated files to the note a
+    drafter reads instead of editing them.
     """
-    body = ISSUE_COMMENT.sub("", body.replace("\r\n", "\n"))
-    masked = FENCE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), body)
-    headings = list(ISSUE_HEADING.finditer(masked))
-    context = [body[:headings[0].start()] if headings else body]
+    # CommonMark line endings, so that block line numbers index these lines.
+    body = ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
+    headings = list(_headings(body))
+    context = [body[:headings[0][0]] if headings else body]
     prepared: dict[str, str] = {}
-    for index, heading in enumerate(headings):
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(body)
-        name = (heading["heading"] or heading["label"]).strip().removesuffix(":")
-        if name in ("Files", "Checks", "Acceptance"):
-            prepared.setdefault(name, body[heading.end():end].strip())
-        elif name.startswith("Prepared by Codex ") and heading["heading"]:
-            context.append(body[heading.end():end])
+    for index, (start, content, title, is_heading) in enumerate(headings):
+        end = headings[index + 1][0] if index + 1 < len(headings) else len(body)
+        name = title.removesuffix(":")
+        if name in SECTIONS:
+            prepared.setdefault(name, body[content:end].strip())
+        elif preparer_heading and is_heading and name.startswith(preparer_heading):
+            context.append(body[content:end])
         else:
-            context.append(body[heading.start():end])
+            context.append(body[start:end])
 
     declared = prepared.get("Acceptance", "")[:SPEC_BODY_CHARS].rstrip()
     available = SPEC_BODY_CHARS - len(declared) - (len(ISSUE_CONTEXT) if declared else 0)
@@ -99,9 +132,13 @@ def specification(
         acceptance = [prose or ("Satisfy the issue's declared checks." if prepared else "")]
 
     files = file_paths(_entries(prepared.get("Files", "")))
-    editable = [path for path in files if not GENERATED_FILE.search(path)]
-    if len(editable) != len(files):
-        acceptance.append(GENERATED_NOTE)
+    patterns = generated_files or {}
+    generated = {
+        path: [note for pattern, note in patterns.items() if PurePosixPath(path).match(pattern)]
+        for path in files
+    }
+    editable = [path for path in files if not generated[path]]
+    acceptance += dict.fromkeys(note for notes in generated.values() for note in notes)
     checks = re.findall(r"`([^`]+)`", _entries(prepared.get("Checks", ""))) or list(default_checks or [])
     return Issue(
         repo=tracker_key,

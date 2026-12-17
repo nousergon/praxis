@@ -34,20 +34,41 @@ def test_fenced_files_and_checks_are_read_one_entry_per_nonblank_line() -> None:
     assert row.checks == ["pytest -q a.py", "ruff check a.py"]
 
 
-@pytest.mark.parametrize(("opening", "closing"), [
-    ("    ```", "    ```"),
-    ("```", "````"),
+@pytest.mark.parametrize(("opening", "closing", "checks", "context"), [
+    # A four-space-indented opener is an indented code block, which the next heading ends.
+    ("    ```", "    ```", ["fake"], "```text"),
+    # A longer closing fence closes a shorter opener.
+    ("```", "````", DEFAULT_CHECKS, "```text\n## Checks\n`fake`\n````"),
 ])
-def test_issue_fences_keep_legacy_section_boundaries(opening: str, closing: str) -> None:
+def test_a_heading_github_renders_is_never_lost_to_a_misread_fence(
+    opening: str, closing: str, checks: list[str], context: str,
+) -> None:
     body = f"{opening}text\n## Checks\n`fake`\n{closing}\n## Acceptance\nExample\n"
     row = issue_spec.specification(
         body, 1, tracker_key=TRACKER, target=APP, default_checks=DEFAULT_CHECKS,
     )
-    assert row.checks == DEFAULT_CHECKS
-    if opening.startswith(" "):
-        assert row.acceptance[0] == "Example"
-    else:
-        assert "## Acceptance" in row.acceptance[0]
+    assert row.checks == checks
+    assert row.acceptance == ["Example", issue_spec.ISSUE_CONTEXT + context]
+
+
+def test_a_bold_label_opens_a_section_on_any_line_of_a_paragraph_but_not_inside_a_list() -> None:
+    body = "**Repo:** app\n**Checks:** `pytest`\n\n- **Files:** `nested.py`\n\n**Acceptance**: Works\n"
+    row = issue_spec.specification(body, 1, tracker_key=TRACKER, target=APP)
+    assert (row.files, row.checks) == ([], ["pytest", "nested.py"])
+    assert row.acceptance == ["Works", issue_spec.ISSUE_CONTEXT + "**Repo:** app"]
+
+
+def test_the_operator_preparer_heading_is_dropped_from_context_and_its_text_kept() -> None:
+    body = "## Prepared by a drafter on day 1\nWhy it matters.\n## Acceptance\nWorks\n"
+    kept = issue_spec.specification(body, 1, tracker_key=TRACKER, target=APP, default_checks=DEFAULT_CHECKS)
+    assert kept.acceptance[1] == (
+        f"{issue_spec.ISSUE_CONTEXT}## Prepared by a drafter on day 1\nWhy it matters."
+    )
+    dropped = issue_spec.specification(
+        body, 1, tracker_key=TRACKER, target=APP, default_checks=DEFAULT_CHECKS,
+        preparer_heading="Prepared by ",
+    )
+    assert dropped.acceptance[1] == issue_spec.ISSUE_CONTEXT + "Why it matters."
 
 
 def test_prepared_bold_sections_preserve_configured_complexity_and_checks() -> None:
@@ -94,16 +115,25 @@ def test_acceptance_and_context_share_the_character_budget() -> None:
     assert sum(map(len, row.acceptance)) == issue_spec.SPEC_BODY_CHARS
 
 
-def test_a_generated_typing_baseline_is_never_a_declared_file_to_edit() -> None:
+def test_an_operator_generated_file_is_never_a_declared_file_to_edit() -> None:
     body = (
-        "## Files\n- `scripts/a.py`\n- `.basedpyright/baseline.json` (remove its entries)\n"
-        "- `sub/.basedpyright/baseline.json`\n## Acceptance\nscripts/a.py passes type checking\n"
+        "## Files\n- `scripts/a.py`\n- `.cache/baseline.json` (remove its entries)\n"
+        "- `sub/.cache/baseline.json`\n## Acceptance\nscripts/a.py passes type checking\n"
     )
-    row = issue_spec.specification(body, 1, tracker_key=TRACKER, target=APP, default_checks=DEFAULT_CHECKS)
+    note = "The baseline is generated: do not edit it."
+    generated = {".cache/baseline.json": note}
+    row = issue_spec.specification(
+        body, 1, tracker_key=TRACKER, target=APP, default_checks=DEFAULT_CHECKS, generated_files=generated,
+    )
     assert row.files == ["scripts/a.py"]
-    assert row.acceptance == ["scripts/a.py passes type checking", issue_spec.GENERATED_NOTE]
+    assert row.acceptance == ["scripts/a.py passes type checking", note]
+    unconfigured = issue_spec.specification(
+        body, 1, tracker_key=TRACKER, target=APP, default_checks=DEFAULT_CHECKS,
+    )
+    assert unconfigured.files == ["scripts/a.py", ".cache/baseline.json", "sub/.cache/baseline.json"]
     files_only = issue_spec.specification(
         "## Files\n- `scripts/a.py`\n", 2, tracker_key=TRACKER, target=APP, default_checks=DEFAULT_CHECKS,
+        generated_files=generated,
     )
     assert files_only.acceptance == ["Satisfy the issue's declared checks."]
 
