@@ -31,7 +31,9 @@ from praxis.models import Meter, Transport, table
 from praxis.process import (
     GATE_NOT_STARTED,
     GATE_STARTED,
+    REFUSAL_CHARS,
     STDOUT_BYTES,
+    TAIL_CHARS,
     CommandFailed,
     GateCouldNotRun,
     GateNotStarted,
@@ -45,11 +47,16 @@ from praxis.process import (
 from praxis.publication import decide, sent
 from praxis.records import (
     DRAFTER_ANSWER,
+    GATE_DOCUMENT,
+    GATE_OUTCOMES,
     REJECTED_DRAFTS,
     REPORT_LINE,
     DoneCheck,
     DoneClaim,
     DropReason,
+    GateNoVerdict,
+    GatePassed,
+    GateRefusal,
     GateVerdict,
     Location,
     PhaseReport,
@@ -556,18 +563,36 @@ def final_answer(output: str, form: str) -> str:
         return ""
 
 
-def gate_verdict(exc: CommandFailed) -> GateVerdict | str:
-    """A red gate's verdict (`records.GateVerdict`): its WHOLE stdout as one document, parsed only by
-    `model_validate_json` (the gate writes everything else on stderr), or why it is refused. Stdout
-    over STDOUT_BYTES is refused by its size, never cut. A refused verdict fails closed: the checks
-    stay red, its refusal is recorded, and its text is never read for locations."""
-    size = len(os.fsencode(exc.output))
+def gate_document(output: str, status: int,
+                  ) -> GateVerdict | GatePassed | GateNoVerdict | tuple[GateRefusal, str]:
+    """Pure. A landing gate's WHOLE stdout as one `records.GateDocument`, parsed only by
+    `GATE_DOCUMENT.validate_json` (the gate writes everything else on stderr), when its `outcome`
+    agrees with the exit `status` (`GATE_OUTCOMES`: 0 green, 1 red, any other could_not_run); else
+    why it proves nothing, by reason code. Stdout over STDOUT_BYTES is refused by its size, never
+    cut. A refused document is never green and its text is never read for locations."""
+    size = len(os.fsencode(output))
     if size > STDOUT_BYTES:
-        return f"gate verdict refused: stdout over limit: {size} bytes"
+        return "verdict_invalid", f"stdout over limit: {size} bytes"
+    if not output.strip():
+        return "verdict_missing", f"exit {status} with no document on stdout"
     try:
-        return GateVerdict.model_validate_json(exc.output)
+        document = GATE_DOCUMENT.validate_json(output)
     except ValidationError as error:
-        return "gate verdict refused: " + refusal(error)
+        return "verdict_invalid", refusal(error)
+    if document.outcome != GATE_OUTCOMES.get(status, "could_not_run"):
+        return "verdict_exit_mismatch", f"exit {status} with a {document.outcome} document"
+    return document
+
+
+def led(lead: str, text: str) -> str:
+    """`lead` (bounded), then `text`'s masked tail, on one line within TAIL_CHARS, so the tail a
+    failure summary keeps (`process.failure_summary`) still starts with `lead`."""
+    lead = failure_tail(lead)[:REFUSAL_CHARS]
+    tail = failure_tail(text)
+    room = TAIL_CHARS - len(lead) - 2
+    if len(tail) > room:
+        tail = "..." + tail[-(room - 3):]
+    return f"{lead}: {tail}" if tail else lead
 
 
 def ran(report: str) -> dict[str, TestOutcome] | str:
@@ -618,7 +643,7 @@ def locate(changed: set[bytes], given: list[Location]) -> tuple[list[Location], 
 
 
 def red_detail(exc: CommandFailed, verdict: GateVerdict | str) -> str:
-    """Why a gate said red, from its parsed stdout verdict (`gate_verdict`), masked and bounded, or
+    """Why a gate said red, from its red document (`gate_document`), masked and bounded, or
     its refusal and stdout tail when it gave none.
 
     A box-style gate prints `{"failed_step", "failing", "detail"}` on stdout and only a
@@ -691,7 +716,7 @@ class GitAdapters:
                 failed.output = output
                 raise failed
         size = len(os.fsencode(output))
-        if size > STDOUT_BYTES:
+        if size > STDOUT_BYTES and deadline is None:  # A gate's document reader refuses it by size.
             raise ValueError(f"stdout over limit: {size} bytes")
         return output if raw else output.strip()
 
@@ -886,24 +911,39 @@ class GitAdapters:
         return repo, tree
 
     def gate(self, route: dict[str, Any], base: str, head: str, tree: Path,
-             report: Path | None = None) -> CommandFailed | None:
+             report: Path | None = None) -> tuple[CommandFailed, GateVerdict | str] | None:
         """The route's landing gate on `head`, the one command both the drafter and the check step
-        run: None when green, its red verdict (exit 1) otherwise. Any other status means the gate
-        could not run, and stays a chain error that carries the gate's stderr (GateCouldNotRun).
-        Its own time limit (`timeout_seconds`) runs from its start (GATE_STARTED), never past the
-        step's deadline; a gate that never started raises GateNotStarted. `{report_log}` names the
-        file the gate writes pytest's report-log to (`ran`): `report`, else the null device."""
+        run, judged by its exit status AND its stdout document (`gate_document`), which must agree.
+        None only for exit 0 with a green document. Exit 1 is red: the failure and its red document,
+        or why the document was refused (it stays red). Anything else raises GateCouldNotRun, a
+        chain error whose detail leads with the refusal's reason code (`records.GateRefusal`) or the
+        could_not_run document's step and reason, then the gate's stderr; so exit 0 without a green
+        document is never green. Its own time limit (`timeout_seconds`) runs from its start
+        (GATE_STARTED), never past the step's deadline; a gate that never started raises
+        GateNotStarted. `{report_log}` names the file the gate writes pytest's report-log to
+        (`ran`): `report`, else the null device."""
         argv = [str(a).replace("{head}", head).replace("{base}", base)
                 .replace("{report_log}", str(report) if report else os.devnull) for a in route["check"]]
         try:
-            self.command(argv, tree, timeout=self.timeout, deadline=self.deadline)
+            output = self.command(argv, tree, timeout=self.timeout, deadline=self.deadline)
+            failed = CommandFailed(Path(argv[0]).name, 0, "")
         except CommandFailed as exc:
             if exc.returncode == GATE_NOT_STARTED:
                 raise GateNotStarted(f"the landing gate did not start: {exc.detail}") from exc
-            if exc.returncode != 1:
-                raise GateCouldNotRun(exc.program, exc.returncode, exc.detail) from exc
-            return exc
-        return None
+            output, failed = exc.output, exc
+        document = gate_document(output, failed.returncode)
+        if isinstance(document, GatePassed):
+            return None  # Exit 0: `gate_document` returns a green document for no other status.
+        if isinstance(document, GateVerdict):
+            return failed, document  # Exit 1, likewise.
+        if isinstance(document, GateNoVerdict):
+            lead = f"{document.could_not_run} could not run: {document.reason}"
+        elif failed.returncode == 1:
+            return failed, "gate verdict refused: {}: {}".format(*document)
+        else:
+            lead = "{}: {}".format(*document)
+        raise GateCouldNotRun(failed.program, failed.returncode, led(lead, failed.detail)) from (
+            failed if failed.returncode else None)
 
     def remaining(self) -> float:
         return max(1.0, self.deadline - time.monotonic())
@@ -931,8 +971,8 @@ class GitAdapters:
         if key not in self.verdicts:
             try:
                 red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree)
-                self.verdicts[key] = (f"{red_detail(red, gate_verdict(red))}\n"
-                                      f"{masked(red.output)[-RED_CHARS:]}\n{red.detail}" if red else "")
+                self.verdicts[key] = (f"{red_detail(*red)}\n"
+                                      f"{masked(red[0].output)[-RED_CHARS:]}\n{red[0].detail}" if red else "")
             except subprocess.TimeoutExpired:
                 self.verdicts[key] = "the landing gate did not finish before the draft step deadline"
             except GateNotStarted as exc:
@@ -1375,11 +1415,11 @@ class GitAdapters:
         if why := self.done_base_moved(payload, repo):
             return {"head": payload["head"], "passed": False, "detail": why, "measures": measures}
         if red:
-            verdict = gate_verdict(red)
+            failed, verdict = red
             parsed = isinstance(verdict, GateVerdict)
             located = self.located(tree, since, head,
                                    verdict.locations if parsed else [], invalid=not parsed)
-            return {"head": payload["head"], "passed": False, "detail": red_detail(red, verdict),
+            return {"head": payload["head"], "passed": False, "detail": red_detail(failed, verdict),
                     "measures": measures, **located}
         if not _is_dict(found):
             return {"head": payload["head"], "passed": True, "measures": measures}

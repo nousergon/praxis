@@ -163,8 +163,9 @@ class CommandFailed(RuntimeError):
 
 
 class GateCouldNotRun(CommandFailed):
-    """The route's landing gate exited with neither green (0) nor red (1): it could not judge the
-    draft, a chain error. Its stderr tail is the operator's gate's own report of why, so a failure
+    """The route's landing gate proved neither green (exit 0 with a green document) nor red (exit 1):
+    it could not judge the draft, a chain error (`adapters.gate_document`). Its detail leads with why
+    (a reason code, or its could_not_run document), then the gate's own stderr report; a failure
     summary forwards it, masked and bounded, and the chain-error record names the cause
     (2026-12-09: alpha-engine-config#14276 recorded only "CommandFailed: python exited 2")."""
 

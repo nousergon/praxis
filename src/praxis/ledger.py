@@ -17,6 +17,7 @@ from praxis.models import marks, words
 from praxis.records import (
     COMPLEXITIES,
     DONE_REFUSAL,
+    GATE_REFUSALS,
     INVALID_VERDICTS,
     REJECTED_DRAFT,
     SHA,
@@ -67,6 +68,11 @@ SETUP_FAILURE = (r"^(setup failed before a model call|draft: adapter command fai
 #: needs_fix rows, 14 of which had already spent their retry). A drafter that ran out of the step's
 #: time is not this: it is `credit_tools.DEADLINE`, a counted `draft_failed`.
 GATE_NEVER_JUDGED = r"(GateCouldNotRun: |the landing gate did not (finish before|start))"
+#: A needs_fix reason whose landing gate's stdout proved no outcome (`adapters.gate_document`): its
+#: reason code (`records.GateRefusal`) leads the GateCouldNotRun detail, or a red gate's refusal.
+#: The daily record counts each (`gate_refusals`), matched in SQL.
+GATE_REFUSAL = (r"(?:GateCouldNotRun: [^ ]+ exited -?[0-9]+|gate verdict refused): ("
+                + "|".join(GATE_REFUSALS) + "):")
 #: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
 #: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.
 WAITING_ON_MERGE = "waiting on merge"
@@ -1066,6 +1072,13 @@ class Ledger:
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
               AND (h->'evidence' ?| array['rejected','invalid_verdicts','done_refusal'])
             """, (ENGINE, start, end))])
+        # Each landing gate whose document proved nothing, by reason code, on the day it was written.
+        result["gate_refusals"] = {row["code"]: row["n"] for row in self._execute("""
+            SELECT substring(h->>'reason' from %s) code, count(*) n
+            FROM praxis.issue_ledger, jsonb_array_elements(history) h
+            WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
+              AND h->>'stage'='needs_fix' AND h->>'reason' ~ %s GROUP BY 1""",
+            (GATE_REFUSAL, ENGINE, start, end, GATE_REFUSAL))}
         result[REVIEW_EXHAUSTED] = self._execute("""
             SELECT count(*) AS n FROM praxis.issue_ledger, jsonb_array_elements(history) h
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s

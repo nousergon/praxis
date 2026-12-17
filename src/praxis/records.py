@@ -273,8 +273,8 @@ LINE_MAX = 2**31 - 1
 Line = Annotated[int, Field(ge=0, le=LINE_MAX), BeforeValidator(_integral)]
 #: Why a structured location a gate or reviewer gave was not recorded (`adapters.locate`):
 #: `not_changed` names a path the draft did not change, `over_cap` is past the cap of locations one
-#: refusal records, `invalid_verdict` is a gate verdict that failed `GateVerdict` (its locations are
-#: all lost, and the refusal records why).
+#: refusal records, `invalid_verdict` is a red gate whose document did not prove red (`GateDocument`; its
+#: locations are all lost, and the refusal records why).
 DropReason = Literal["not_changed", "over_cap", "invalid_verdict"]
 #: A reviewer's verdicts: `unclear` says the issue does not say what to change, so no draft can meet
 #: it, and stops the item for an agent (`ledger.REASONS`).
@@ -365,17 +365,45 @@ class StepFailure(BaseModel):
 
 
 class GateVerdict(BaseModel):
-    """A red landing gate's verdict, the last line of its stdout, parsed only by
-    `model_validate_json` (`adapters.gate_verdict`). `properties` is the SARIF property bag: a
-    gate's own extras ride there and Praxis reads none of them."""
+    """A red landing gate's document (exit 1): the step that failed and what it found.
+    `properties` is the SARIF property bag: a gate's own extras ride there and Praxis reads none."""
     model_config = CONTRACT
+    outcome: Literal["red"]
     failed_step: Text
-    #: A precheck's own pass flag, carried on its red verdict; the gate's exit status decides red.
-    ok: bool = False
     failing: list[str] = []
     detail: str = ""
     locations: list[Location] = []
     properties: dict[str, object] = {}
+
+
+class GatePassed(BaseModel):
+    """A green landing gate's document (exit 0): the steps it ran, at least one. Only this document
+    with exit 0 is green (`adapters.gate_document`); `properties` is the SARIF property bag."""
+    model_config = CONTRACT
+    outcome: Literal["green"]
+    steps: Annotated[list[Text], Field(min_length=1)]
+    properties: dict[str, object] = {}
+
+
+class GateNoVerdict(BaseModel):
+    """A landing gate's document when it could not judge the draft (any exit other than 0, 1 and
+    `process.GATE_NOT_STARTED`): the step that could not run, and why."""
+    model_config = CONTRACT
+    outcome: Literal["could_not_run"]
+    could_not_run: Text
+    reason: str
+
+
+#: A landing gate's whole stdout, told apart by its explicit `outcome` tag (a discriminated union,
+#: JSON Schema `oneOf` with `const`), never by which keys it happens to carry.
+GateDocument = Annotated[GateVerdict | GatePassed | GateNoVerdict, Field(discriminator="outcome")]
+#: The gate document's `outcome` each exit status must carry; any other status is `could_not_run`.
+GATE_OUTCOMES: dict[int, str] = {0: "green", 1: "red"}
+#: Why a gate's stdout proved no outcome (`adapters.gate_document`): it wrote no document, a document
+#: that failed `GateDocument`, or one whose `outcome` disagrees with its exit status. Each leads the
+#: detail of the `GateCouldNotRun` (or a red gate's refusal) it causes, and the daily record counts it.
+GateRefusal = Literal["verdict_missing", "verdict_invalid", "verdict_exit_mismatch"]
+GATE_REFUSALS: tuple[GateRefusal, ...] = get_args(GateRefusal)
 
 
 class DoneClaim(BaseModel):
@@ -553,6 +581,7 @@ DONE_REFUSAL: TypeAdapter[DoneRefusal] = TypeAdapter(DoneRefusal)
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
 LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
 REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
+GATE_DOCUMENT: TypeAdapter[GateVerdict | GatePassed | GateNoVerdict] = TypeAdapter(GateDocument)
 RUN_REPORT: TypeAdapter[ProbeReport | CanaryReport | CycleReport] = TypeAdapter(RunReport)
 
 
@@ -571,7 +600,7 @@ class Shipped:
 SCHEMAS: dict[str, Shipped] = {"work_policy.schema.json": Shipped(WORK_POLICY, answer=False),
                                "ledger_item.schema.json": Shipped(ISSUE, answer=False),
                                "review_verdict.schema.json": Shipped(REVIEW_VERDICT, answer=True),
-                               "gate_verdict.schema.json": Shipped(TypeAdapter(GateVerdict), answer=False),
+                               "gate_document.schema.json": Shipped(GATE_DOCUMENT, answer=False),
                                "run_report.schema.json": Shipped(RUN_REPORT, answer=False)}
 #: The keywords an answer schema may carry: its shape only (types, required keys, enums, closed
 #: objects, nullable unions), the part every strict structured-output facility reads alike. Codex

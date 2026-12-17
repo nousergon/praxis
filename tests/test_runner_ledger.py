@@ -1432,3 +1432,27 @@ def test_eligibility_inputs_have_no_default_so_requeue_and_the_stale_count_canno
     parameter = inspect.signature(getattr(Ledger, method)).parameters[argument]
     assert parameter.default is inspect.Parameter.empty
     assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_verdict_missing_verdict_invalid_and_verdict_exit_mismatch_are_counted_by_the_daily_record(
+    ledger: Ledger,
+) -> None:
+    """A landing gate whose stdout proved no outcome stays a gate that could not run (its action and
+    backoff unchanged), or red at exit 1, and the day's record counts each by its reason code, so a
+    gate emitter that stops writing its document is seen the day it starts."""
+    refused = {1: "GateCouldNotRun: python exited 0: verdict_missing: exit 0 with no document on stdout",
+               2: "GateCouldNotRun: gate exited 0: verdict_invalid: green.steps: List should have at least",
+               3: "GateCouldNotRun: gate exited 3: verdict_exit_mismatch: exit 3 with a green document",
+               4: "GateCouldNotRun: python exited 0: verdict_missing: exit 0 with no document on stdout",
+               6: "gate exited 1 | gate verdict refused: verdict_invalid: Invalid JSON"}
+    prefix = {6: "checks did not pass at the exact head: "}
+    for number, said in refused.items():
+        ledger.admit(issue(number))
+        ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix",
+                       reason=prefix.get(number, "draft: adapter command failed: python exited 1: ") + said)
+        assert ledger.get("example/project", number)["history"][-1]["reason_code"] == (
+            "gate_could_not_run" if number < 6 else "checks_red")
+    ledger.admit(issue(5))
+    ledger.advance(_must_claim(ledger, item="example/project#5"), "needs_fix", reason=GATE)
+    assert ledger.daily(ledger.calendar.day(datetime.now(UTC)))["gate_refusals"] == {
+        "verdict_missing": 2, "verdict_invalid": 2, "verdict_exit_mismatch": 1}
