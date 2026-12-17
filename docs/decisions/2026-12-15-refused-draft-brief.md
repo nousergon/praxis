@@ -48,11 +48,17 @@ verdicts that carry it:
   `--output-schema` (the shipped `review_verdict.schema.json`), and told in full to any other
   transport, whose whole reply must be the object. Because a model's structured-output facility
   reads it, it is an answer schema in the OpenAI Structured Outputs strict subset: every object
-  closed, every property required (an optional value is a nullable type, never an omitted key), no
-  `default`, `not` or other keyword outside the subset. `records.json_schema` is the one generator
-  of every shipped schema and refuses an answer schema that leaves the subset
+  closed, every property required (an optional value is a nullable type, never an omitted key).
+  The wire schema carries the shape only: its keywords are an explicit allowed list
+  (`records.STRICT`: types, properties, required, items, enum, const, closed objects, `anyOf`,
+  `$defs`, `$ref`, title and description). Every value constraint (non-blank text, path syntax, the
+  40-hex head, line bounds) is enforced by the record on parse, where a failure is a recorded
+  `contract_refused`, never put on the wire: `records.WireSchema`, a Pydantic `GenerateJsonSchema`,
+  drops them in one place, so the record stays their one home. `records.json_schema` is the one
+  generator of every shipped schema and refuses an answer schema with any keyword outside the list
   (`records.strict_violations`); `tests/test_records.py` walks every shipped file. Codex CLI
-  0.174.0 had rejected the earlier schema for a non-required `locations`.
+  0.174.0 had rejected earlier schemas for a non-required `locations`, then for lookaround in a
+  `pattern`; record schemas, which no model reads, keep their value constraints.
 - `records.DoneClaim` (or `records.Proposal`, told apart by `action`, `records.DRAFTER_ANSWER`):
   a drafter's whole answer when it changes nothing. A done claim's `locations` reuse
   `records.Location` (a test is the lines of its function, so no test-id field is needed),
@@ -104,9 +110,8 @@ is read from a line of text: a gate's verdict is its whole stdout; a child adapt
 or its failure (`records.StepFailure`, summarized from the exception object by
 `process.failure_summary` inside the child's boundary `process.run_step`), is its whole stdout,
 and its stderr is never read; an agent CLI's output is one `result` document or JSON Lines, read
-only by `verdict.cli_rows` through the one JSON Lines reader `records.json_lines` (which also reads a
-gate's pytest report-log); and `praxis-run --result-file PATH` writes a probe, canary or worker
+only by `verdict.cli_rows`; and `praxis-run --result-file PATH` writes a probe, canary or worker
 pass report as one `records.RunReport` document (`run_report.schema.json`) for the operator's
 host, with stdout left for people. `tests/test_simplicity.py` (`text_scavenging`, the rules of the
 operator's gate guard) fails on any last-line read, brace search, `raw_decode`, per-line parse
-outside `json_lines`, or regular expression over process output under `src/praxis`.
+outside `cli_rows`, or regular expression over process output under `src/praxis`.

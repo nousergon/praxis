@@ -29,7 +29,8 @@ from praxis.sweep_day import SweepCalendar
 ReasonCode = Literal[
     "adopt_stopped", "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
     "issue_unclear", "found_done_refused", "claimed_done_gate_red", "done_unproven", "spec_blocked",
-    "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_findings",
+    "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_rounds_exhausted",
+    "review_findings", "review_unavailable",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
 ]
 ActionKind = Literal[
@@ -98,8 +99,8 @@ PROPOSAL_REFUSED_VALID = PROPOSAL_REFUSED + " of a contract-valid proposal: "
 #: refusals that write a refused draft's record (`run.Runner.refuse`, REJECTED).
 REVIEW_REFUSED = "review did not pass at the exact head"
 CHECKS_REFUSED = "checks did not pass at the exact head"
-#: Leads the reason of a done claim whose evidence does not prove the issue (`run.unproven`); its
-#: `records.DoneRefusal` code follows and rides the evidence as `done_refusal`.
+REVIEW_EXHAUSTED: Literal["review_rounds_exhausted"] = "review_rounds_exhausted"
+#: Prefix for a done claim whose evidence the gate could not prove.
 DONE_UNPROVEN = "done_unproven"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
@@ -132,7 +133,9 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     #: cannot pass, so the claim refuses before any draft. A person configures the reviewer.
     "no_cross_family_reviewer": (r"^no_cross_family_reviewer\b", PARK),
     "checks_red": (r"draft checks red|^" + CHECKS_REFUSED, RETRY),
+    REVIEW_EXHAUSTED: (r"^" + REVIEW_EXHAUSTED + r"\b", PARK),
     "review_findings": (r"^" + REVIEW_REFUSED, RETRY),
+    "review_unavailable": (r"^review could not produce a verdict$", RETRY),
     "merge_closed": (r"^pull request closed unmerged", PARK),
     "merge_ejected": (r"^merge queue ejected the pull request", RETRY),
     "merge_unknown": (r"^pull request state unknown", PARK),
@@ -151,21 +154,34 @@ BACKOFF, BACKOFF_CAP = timedelta(minutes=15), timedelta(hours=4)
 ROUTE_HELD = 2
 #: The needs_fix reasons that never count toward an item's attempts, matched in SQL.
 NO_RETRY_SPENT = "|".join(f"({pattern})" for pattern, action in REASONS.values() if action == UNCOUNTED)
-#: The counted failures of an item, oldest first: the send-back note its next drafter is given.
-FAILURES = ("(SELECT coalesce(jsonb_agg(h->>'reason'),'[]'::jsonb) FROM jsonb_array_elements(history) h "
-            "WHERE h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s)")
-#: Each refused pushed draft in an item's history, oldest first: the `rejected` record the runner
-#: wrote in the evidence of a review or checks refusal (`run.Runner.refuse`), selected by that
-#: refusal's reason, never by the evidence's shape: an entry of any other kind is not read.
-REJECTED = ("(SELECT coalesce(jsonb_agg(e.h->'evidence'->'rejected' ORDER BY e.n),'[]'::jsonb) FROM "
-            "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE e.h->>'stage'='needs_fix' "
-            f"AND (starts_with(e.h->>'reason','{REVIEW_REFUSED}') "
-            f"OR starts_with(e.h->>'reason','{CHECKS_REFUSED}')) "
-            "AND e.h->'evidence' ? 'rejected')")
+#: The most recent recorded redesign is the start of a fresh review budget.
+REVIEW_EPOCH = ("coalesce((SELECT max(n) FROM jsonb_array_elements(history) WITH ORDINALITY e(h,n)"
+                " WHERE h->>'stage'='ready' AND h ? 'redesign_issue'),0)")
+REVIEW_FAILURE = ("(coalesce(h->'evidence','{}') ? 'review_failure' OR (NOT h ? 'reason_code' AND "
+                  f"starts_with(h->>'reason','{REVIEW_REFUSED}')))")
+REVIEW_FAILURES = ("(SELECT coalesce(jsonb_agg(h->'evidence'->'review_failure' ORDER BY n),'[]'::jsonb)"
+                   " FROM jsonb_array_elements(history) WITH ORDINALITY e(h,n)"
+                   " WHERE h->>'stage'='needs_fix' AND " + REVIEW_FAILURE + " AND n>" + REVIEW_EPOCH + ")")
+#: The refused pushed drafts and their structured locations, oldest first.
+REJECTED = ("(SELECT coalesce(jsonb_agg(h->'evidence'->'rejected' ORDER BY n),'[]'::jsonb) FROM "
+            "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE h->>'stage'='needs_fix' "
+            "AND (" + REVIEW_FAILURE + " OR h->>'reason_code' IN ('checks_red','gate_could_not_run')"
+            f" OR (NOT h ? 'reason_code' AND starts_with(h->>'reason','{CHECKS_REFUSED}')))"
+            " AND h->'evidence' ? 'rejected')")
+#: Shared retry eligibility for structured history and older failures with only a display reason.
+COUNTED_FAILURE = ("h->>'stage'='needs_fix' AND CASE WHEN h ? 'reason_code' "
+                   "THEN NOT h->>'reason_code'=ANY(%s) ELSE coalesce(h->>'reason','') !~ %s END")
+UNCOUNTED_CODES = [name for name, (_, then) in REASONS.items() if then == UNCOUNTED]
+FAILURES = ("(SELECT coalesce(jsonb_agg(h->>'reason' ORDER BY n),'[]'::jsonb) FROM "
+            "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE " + COUNTED_FAILURE + ")")
+DRAFT_ATTEMPTS = ("(SELECT count(*) FROM jsonb_array_elements(history) h WHERE "
+                  + COUNTED_FAILURE + " AND NOT " + REVIEW_FAILURE + ")")
+LAST_FAILURE_CODE = ("(SELECT h->>'reason_code' FROM jsonb_array_elements(history) WITH ORDINALITY e(h,n)"
+                     " WHERE h->>'stage'='needs_fix' AND h->>'reason'=reason ORDER BY n DESC LIMIT 1)")
 #: The lane that drafted an item's last counted failure, or NULL: the retry goes to another model.
-LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT e.h->>'run' FROM "
-                "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE e.h->>'stage'='needs_fix' "
-                "AND coalesce(e.h->>'reason','') !~ %s ORDER BY e.n DESC LIMIT 1))")
+LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT h->>'run' FROM "
+                "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE "
+                + COUNTED_FAILURE + " ORDER BY n DESC LIMIT 1))")
 
 
 def code(reason: str) -> ReasonCode:
@@ -196,7 +212,7 @@ def backoff(history: list[dict[str, Any]], now: datetime, environment: str,
     failures = [h for h in history if h.get("stage") == "needs_fix"]
     streak = 0
     for entry in reversed(failures):
-        if code(str(entry.get("reason") or "")) != BACKOFF_CODE:
+        if (entry.get("reason_code") or code(str(entry.get("reason") or ""))) != BACKOFF_CODE:
             break
         streak += 1
     if not streak:
@@ -210,13 +226,13 @@ def backoff(history: list[dict[str, Any]], now: datetime, environment: str,
     return {"code": BACKOFF_CODE, "streak": streak, "until": until.isoformat(), "environment": held}
 
 
-def action(reason: str, failures: list[str] | tuple[str, ...]) -> tuple[ActionKind, ReasonCode]:
+def action(reason: str, attempts: int, *,
+           reason_code: ReasonCode | None = None) -> tuple[ActionKind, ReasonCode]:
     """Pure. What a needs_fix row calls for, with the code it acts on: its reason's own action, and
-    for a counted failure (`failures`: the item's counted reasons, oldest first) a `TO_AGENT` fix at
-    the ATTEMPTS-th."""
-    acted = code(reason)
+    for a counted draft failure a `TO_AGENT` fix at the ATTEMPTS-th."""
+    acted = reason_code or code(reason)
     then: ActionKind = REASONS[acted][1] if acted in REASONS else RETRY
-    if then == RETRY and len(failures) >= ATTEMPTS:
+    if then == RETRY and acted not in ("review_findings", "review_unavailable") and attempts >= ATTEMPTS:
         return "to_agent: fix", acted
     return then, acted
 
@@ -374,6 +390,7 @@ class Claim:
     #: Each refused pushed draft in the item's history, oldest first (`REJECTED`): the record the
     #: runner wrote with that refusal (`records.RejectedDraft`), unvalidated until the adapter reads it.
     rejected: tuple[object, ...] = ()
+    review_failures: tuple[object, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -386,12 +403,10 @@ def refused_drafts(evidence: list[object]) -> dict[str, Any]:
     """Pure. How the refused drafts' records (`records.RejectedDraft`) among one day's history
     `evidence` were located: `located` with at least one structured location, `unlocated` with none
     (their brief keeps patch order, `adapters.patch_brief`), and the given locations not recorded,
-    by reason (`adapters.locate`); each reviewer call that yielded no verdict, by its reason code
-    (`invalid_verdicts`, `verdict.VerdictRefusal`); and each done claim refused closure, by its code
-    (`done_refusals`, `records.DoneRefusal`). A rise in `unlocated` or `dropped` means a gate
-    or reviewer gives no locations, or wrong ones; a rise in `invalid_verdicts` names the reviewer
-    route to fix: fix its emitter; a rise in `done_refusals` names what done claims lack, or, as
-    `no_test_report`, a route whose gate writes no report-log."""
+    by reason (`adapters.locate`); reviewer contract refusals (`invalid_verdicts`); and done claims
+    refused closure (`done_refusals`). A rise in `unlocated` or `dropped` points to a gate or reviewer
+    that gave missing or wrong locations. A rise in `invalid_verdicts` points to a reviewer emitter.
+    The `done_refusals` codes name the missing or unreadable closure evidence."""
     entries = [e for e in evidence if _is_dict(e)]
     records = [validated(REJECTED_DRAFT, e["rejected"]) for e in entries if "rejected" in e]
     dropped: dict[str, int] = {}
@@ -718,20 +733,23 @@ class Ledger:
               ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1) p
             WHERE (repo,issue)=(pick_repo,pick_issue)
             RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
-              """ + FAILURES + """ AS failures,pick_job AS job,""" + REJECTED + """ AS rejected),
+              """ + FAILURES + """ AS failures,pick_job AS job,""" + REJECTED + """ AS rejected,
+              """ + REVIEW_FAILURES + """ AS review_failures),
             recorded AS (
               INSERT INTO praxis.runs
                 (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""",
-            (ENGINE, token, lease_seconds, ENGINE, adopting, NO_RETRY_SPENT, lane, others, others,
+            (ENGINE, token, lease_seconds, ENGINE, adopting, UNCOUNTED_CODES, NO_RETRY_SPENT,
+             lane, others, others,
              *own(complexities), *own(jobs), adopting, list(author_families),
              Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
-             NO_RETRY_SPENT, token, lane, "praxis-" + lane))
+             UNCOUNTED_CODES, NO_RETRY_SPENT, token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
-                     rows[0]["job"], tuple(rows[0]["rejected"])) if rows else None
+                     rows[0]["job"], tuple(rows[0]["rejected"]),
+                     tuple(rows[0]["review_failures"])) if rows else None
 
     def assert_owned(self, claim: Claim) -> None:
         rows = self._execute("""
@@ -743,7 +761,8 @@ class Ledger:
 
     def advance(self, claim: Claim, stage: str, *, head: str = "", reason: str = "",
                 receipt: dict[str, Any] | None = None, chain_error: bool = False,
-                evidence: dict[str, Any] | None = None, job_failure: bool = True) -> None:
+                evidence: dict[str, Any] | None = None, job_failure: bool = True,
+                reason_code: ReasonCode | None = None) -> None:
         if not _is_advance_stage(stage):
             raise ValueError("invalid transition")
         if stage != "needs_fix" and not SHA.fullmatch(head):
@@ -764,7 +783,9 @@ class Ledger:
               lease_until=CASE WHEN %s THEN NULL ELSE lease_until END,
               done_at=CASE WHEN %s THEN now() ELSE done_at END,
               history=history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason',%s,'evidence',%s::jsonb,'run',claim_token))
+                'stage',%s,'at',now(),'reason',%s,'evidence',%s::jsonb,'run',claim_token)
+                || CASE WHEN %s::text IS NULL THEN '{}'::jsonb
+                        ELSE jsonb_build_object('reason_code',%s::text) END)
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage=ANY(%s)
               AND (%s=ANY(ARRAY['drafted','needs_fix','found_done','refiled']) OR head_sha=%s)
@@ -776,7 +797,7 @@ class Ledger:
               WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)
             SELECT claim_token FROM advanced
             """, (stage, reason, chain_error, stage, head, stage, head, stage, Json(receipt or {}),
-                  terminal, terminal, terminal, stage, reason, Json(evidence or {}),
+                  terminal, terminal, terminal, stage, reason, Json(evidence or {}), reason_code, reason_code,
                   claim.repo, claim.issue, ENGINE,
                   claim.token, ENGINE, previous, stage, head, stage, head,
                   stage, terminal, stage, terminal, reason))
@@ -915,9 +936,36 @@ class Ledger:
               AND reason IS DISTINCT FROM %s
             """, (reason, row["repo"], row["issue"], ENGINE, row["claim_token"], reason))
 
+    def open_redesign(self, open_issue: Callable[[str, int, int], int], *, token: str = "") -> None:
+        """Deliver one recorded redesign request. Serialize delivery and keep failed requests pending."""
+        with self._cursor() as cursor:
+            cursor.execute("""
+                SELECT repo,issue,""" + REVIEW_EPOCH + """ AS epoch FROM praxis.issue_ledger
+                WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
+                  AND history->-1->>'reason_code'=%s AND NOT history->-1->'evidence' ? 'redesign_issue'
+                  AND (%s='' OR claim_token=%s)
+                ORDER BY updated_at,repo,issue LIMIT 1 FOR UPDATE SKIP LOCKED
+                """, (ENGINE, REVIEW_EXHAUSTED, token, token))
+            row = cursor.fetchone()
+            if row is None:
+                return
+            try:
+                issue = open_issue(row["repo"], row["issue"], row["epoch"])
+            except (RuntimeError, ValueError, OSError) as exc:
+                evidence = {"redesign_error": type(exc).__name__}
+            else:
+                evidence = {"redesign_issue": issue}
+            cursor.execute("""
+                UPDATE praxis.issue_ledger SET
+                  history=jsonb_set(history,'{-1,evidence}',
+                    ((history->-1->'evidence') - 'redesign_error'::text) || %s::jsonb),
+                  chain_error=%s,updated_at=now()
+                WHERE repo=%s AND issue=%s
+                """, (Json(evidence), "redesign_error" in evidence, row["repo"], row["issue"]))
+
     def refresh_adopted(self, repo: str, pull: int, previous: str, head: str, *,
-                        pending_token: str | None = None) -> int:
-        """Requeue a changed head and invalidate every exact-head receipt from the old attempt."""
+                        pending_token: str | None = None, redesign_issue: int | None = None) -> int:
+        """Requeue a changed head. Only a recorded redesign starts a fresh review budget."""
         if not SHA.fullmatch(head) or not SHA.fullmatch(previous) or head == previous:
             raise ValueError("adopted refresh requires a new exact head")
         rows = self._execute("""
@@ -926,16 +974,23 @@ class Ledger:
                 specification=jsonb_set(specification,'{adopt,head}',to_jsonb(%s::text)),
                 head_sha='',reviewed_sha='',receipt='{}',pull=NULL,done_at=NULL,chain_error=false,
                 updated_at=now(),since=now(),history=history || jsonb_build_array(jsonb_build_object(
-                  'stage','ready','at',now(),'reason','adopt_refreshed','head',%s::text,'run',claim_token))
+                   'stage','ready','at',now(),'reason','adopt_refreshed','head',%s::text,'run',claim_token)
+                  || CASE WHEN %s::int IS NULL THEN '{}'::jsonb
+                          ELSE jsonb_build_object('redesign_issue',%s::int) END)
               WHERE repo=%s AND issue=%s AND engine=%s AND holder='' AND lease_until IS NULL
                 AND specification->'adopt'->>'head'=%s
                 AND (stage='needs_fix' AND %s::text IS NULL OR stage='pending_merge' AND claim_token=%s)
+                AND CASE WHEN %s::int IS NULL THEN history->-1->>'reason_code' IS DISTINCT FROM %s
+                         ELSE history->-1->>'reason_code'=%s
+                              AND history->-1->'evidence'->>'redesign_issue'=%s::text END
               RETURNING claim_token),
             recorded AS (
               UPDATE praxis.runs SET outcome='adopt_refreshed',reason='adopt_refreshed',updated_at=now(),
                 ended_at=coalesce(ended_at,now()) WHERE run_id IN (SELECT claim_token FROM refreshed))
             SELECT claim_token FROM refreshed
-            """, (head, head, repo, pull, ENGINE, previous, pending_token, pending_token))
+            """, (head, head, redesign_issue, redesign_issue, repo, pull, ENGINE, previous,
+                  pending_token, pending_token, redesign_issue, REVIEW_EXHAUSTED, REVIEW_EXHAUSTED,
+                  redesign_issue))
         return len(rows)
 
     def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str) -> int:
@@ -998,6 +1053,11 @@ class Ledger:
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
               AND (h->'evidence' ?| array['rejected','invalid_verdicts','done_refusal'])
             """, (ENGINE, start, end))])
+        result[REVIEW_EXHAUSTED] = self._execute("""
+            SELECT count(*) AS n FROM praxis.issue_ledger, jsonb_array_elements(history) h
+            WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
+              AND h->>'stage'='needs_fix' AND h->>'reason_code'=%s""",
+                                         (ENGINE, start, end, REVIEW_EXHAUSTED))[0]["n"]
         result["ready"] = self._execute("SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND "
                                         "stage='ready'", (ENGINE,))[0]["n"]
         result["complete_day"] = end <= datetime.now(UTC)
@@ -1265,17 +1325,19 @@ class Ledger:
         (`backoff`) at `now`."""
         scope = "" if keys is None else "AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[]))"
         rows = self._execute("SELECT repo,issue,reason,history,hold,claim_token,"
-                             "specification ? 'adopt' AS adopted," + FAILURES + """ AS failures
+                             + LAST_FAILURE_CODE + " AS reason_code,"
+                             "specification ? 'adopt' AS adopted," + DRAFT_ATTEMPTS + """ AS attempts
             FROM praxis.issue_ledger
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
               """ + scope + """ AND updated_at < %s AND reason NOT LIKE %s""",
-            (NO_RETRY_SPENT, ENGINE, *(() if keys is None else ([k[0] for k in keys], [k[1] for k in keys])),
+            (UNCOUNTED_CODES, NO_RETRY_SPENT, ENGINE,
+             *(() if keys is None else ([k[0] for k in keys], [k[1] for k in keys])),
              before, TO_AGENT + "%"))
         # Give legacy review refusals one repair through the checked proposal path. A review
         # refusal on that path records its contract check, so subsequent requeues leave it parked.
         acted: list[tuple[dict[str, Any], ActionKind, ReasonCode]] = [
             (r, "to_agent: fix", "agent_job_failed") if legacy_proposal_refusal(r)
-            else (r, *action(r["reason"], r["failures"])) for r in rows
+            else (r, *action(r["reason"], r["attempts"], reason_code=r["reason_code"])) for r in rows
         ]
         return [(r, then, c,
                  backoff(r["history"], now, environment, r["hold"]) if c == BACKOFF_CODE else None)

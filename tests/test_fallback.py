@@ -114,7 +114,7 @@ def test_codex_usage_refusal_mid_item_moves_to_gemini(ledger: Ledger) -> None:
 def test_findings_are_never_reshopped_to_another_reviewer(ledger: Ledger) -> None:
     ledger.admit(issue())
     pool = Pool()
-    pool.verdict = "findings"
+    pool.verdict, pool.findings = "findings", [{"message": "a blocking finding", "locations": []}]
     assert run(ledger, pool) == "needs_fix"
     assert pool.reviews == ["codex"]
 

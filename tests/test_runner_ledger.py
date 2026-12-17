@@ -373,6 +373,8 @@ REASON_EXAMPLES: dict[ReasonCode, str] = {
     "no_cross_family_reviewer": ("no_cross_family_reviewer: no reviewer of another family is "
                                  "configured for this item"),
     "checks_red": "draft refused before push: draft checks red: tests red | failing: test_total",
+    "review_rounds_exhausted": "review_rounds_exhausted: redesign required before another review",
+    "review_unavailable": "review could not produce a verdict",
     "review_findings": "review did not pass at the exact head: the total skips refunds",
     "merge_closed": "pull request closed unmerged: https://github.example/pull/7",
     "merge_ejected": "merge queue ejected the pull request: https://github.example/pull/7",
@@ -404,12 +406,12 @@ def test_a_fixable_failure_gets_one_more_draft_by_another_model_then_stops_for_a
     assert ledger.claim(60, lane="codex") is None
     claim = _must_claim(ledger, lane="deepseek")
     assert claim.failures == (first,)
-    review = REASON_EXAMPLES["review_findings"]
-    ledger.advance(claim, "needs_fix", reason=review)
+    second = REASON_EXAMPLES["draft_failed"]
+    ledger.advance(claim, "needs_fix", reason=second)
     assert requeue(ledger, keys, reason="again", before=later()) == 0
     assert requeue(ledger, keys, reason="again", before=later()) == 0
     row = ledger.get("example/project", 1)
-    assert (row["stage"], row["reason"]) == ("needs_fix", "to_agent: fix (review_findings): " + review)
+    assert (row["stage"], row["reason"]) == ("needs_fix", "to_agent: fix (draft_failed): " + second)
 
 
 def test_an_item_only_its_last_drafter_may_draft_is_retried_there_once_not_stranded(
@@ -859,7 +861,7 @@ def test_a_merge_queue_ejection_retries_the_same_as_a_red_check(ledger: Ledger) 
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix"
     assert REASONS["merge_ejected"][1] == REASONS["checks_red"][1]
-    assert requeue_bucket(action(row["reason"], [])[0]) == "requeue"
+    assert requeue_bucket(action(row["reason"], 0)[0]) == "requeue"
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
@@ -1304,7 +1306,7 @@ def test_adopt_refreshed_requires_a_new_review_at_the_new_head(ledger: Ledger) -
             if step == "review":
                 assert payload["draft_family"] == "openai"
                 assert payload["reviewer"] == "claude-api"
-                return {"head": payload["head"], "family": "anthropic", "verdict": "pass"}
+                return {**super().invoke(step, payload), "head": payload["head"]}
             if step == "check":
                 return {"head": payload["head"], "passed": True}
             if step == "land":
@@ -1388,7 +1390,7 @@ def test_merge_unknown_when_an_adopted_merge_carries_another_head(ledger: Ledger
     row = ledger.get(claim.repo, 1)
     assert row["stage"] == "needs_fix" and row["done_at"] is None
     assert code(row["reason"]) == "merge_unknown"
-    assert action(row["reason"], [])[0] == "park"
+    assert action(row["reason"], 0)[0] == "park"
 
 
 @pytest.mark.parametrize("method", ["requeue_outcomes", "withdraw", "stale_needs_fix"])

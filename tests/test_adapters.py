@@ -9,11 +9,12 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, ClassVar, get_args
+from typing import Any, ClassVar
 
 import pytest
-from test_runner import MODELS, Adapters
-from test_runner_ledger import later, requeue
+from pydantic import ValidationError
+from test_runner import HEAD, MODELS, Adapters
+from test_runner_ledger import issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import (
@@ -39,9 +40,8 @@ from praxis.records import (
     Refused,
     RejectedDraft,
     ReviewVerdict,
-    VerdictRefusal,
 )
-from praxis.run import Runner, unproven
+from praxis.run import CommandAdapters, Runner, unproven
 
 Repository = tuple[GitAdapters, Path, Path]
 
@@ -321,6 +321,7 @@ def test_review_uses_exact_diff_and_records_usage(
     assert result["head"] == p["head"]
     assert result["family"] == "anthropic"
     assert result["usage"]["input_tokens"] == 10
+    assert result["locations"] == [] and result["dropped"] == {}
     body = calls[0][1]
     assert body is not None
     prompt = body["messages"][0]["content"]
@@ -339,13 +340,9 @@ def test_review_uses_exact_diff_and_records_usage(
 ])
 def test_a_verdict_embedded_in_prose_is_refused(text: str) -> None:
     """The whole answer is one verdict or none: a verdict-shaped object in a fence, after a preamble
-    or before a note is not searched for (`verdict.review_verdict`)."""
-    from praxis.verdict import review_verdict
-    with pytest.raises(ValueError, match="review verdict refused: "):
-        review_verdict(text)
-    whole = ' {"head": null, "verdict": "findings", "reason": "missing test", "findings": []}\n'
-    assert review_verdict(whole) == ReviewVerdict(head=None, verdict="findings", reason="missing test",
-                                                  findings=[])
+    or before a note is not searched for (`ReviewVerdict`)."""
+    with pytest.raises(ValidationError, match="Invalid JSON"):
+        ReviewVerdict.model_validate_json(text, context={"head": "a" * 40})
 
 
 @pytest.mark.parametrize(("answer", "refused"), [
@@ -365,9 +362,10 @@ def test_a_verdict_off_the_findings_contract_is_refused_with_its_reason(
     """Fail closed: a reviewer answer that is not the typed findings contract (`records.ReviewVerdict`:
     a loose finding string, an undeclared field, a reversed or escaping location, a string line) is
     refused with the failed field named, never read as text for what it might mean."""
-    from praxis.verdict import review_verdict
-    with pytest.raises(ValueError, match="review verdict refused: .*" + re.escape(refused)):
-        review_verdict(json.dumps(answer))
+    from praxis.records import refusal
+    with pytest.raises(ValidationError) as error:
+        ReviewVerdict.model_validate({"head": "a" * 40, **answer}, context={"head": "a" * 40})
+    assert refused in refusal(error.value)
 
 
 def _events(text: object, completed: bool = True) -> list[dict[str, Any]]:
@@ -381,22 +379,11 @@ REFUSAL_EXITS: dict[str, str] = {
     "command_failed": "import sys; sys.stderr.write('invalid_json_schema'); sys.exit(1)",
     "malformed_envelope": "print('{\"type\": \"item.completed\", \"item\": {\"type\": \"agent_message\"'"
                           " + ', \"text\": 5}}\\n{\"type\": \"turn.completed\"}')",
-    "contract_refused": "print(" + repr("\n".join(json.dumps(e) for e in _events(
-        json.dumps({"head": "x", "verdict": "pass", "reason": "r"})))) + ")",
-    "wrong_head": "print(" + repr("\n".join(json.dumps(e) for e in _events(
-        json.dumps({"head": "b" * 40, "verdict": "pass", "reason": "r", "findings": []})))) + ")",
 }
 
 
 @pytest.mark.parametrize("code", sorted(REFUSAL_EXITS))
-def test_every_way_a_review_yields_no_verdict_leaves_through_ask_with_its_code(
-    repository: Repository, code: str
-) -> None:
-    """The one choke point (`GitAdapters.ask`): a CLI that exits non-zero (as Codex does when the
-    service rejects its output schema), a malformed event stream, an answer off the contract and
-    an answer naming another head each come back as a refusal with its code, never as an exception
-    that escapes the count. Every code in `VerdictRefusal` has its exit here."""
-    assert set(REFUSAL_EXITS) == set(get_args(VerdictRefusal))
+def test_cli_review_failure_before_validation_is_reported(repository: Repository, code: str) -> None:
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
@@ -405,6 +392,94 @@ def test_every_way_a_review_yields_no_verdict_leaves_through_ask_with_its_code(
     result = adapter.invoke("review", p)
     assert "verdict" not in result and result["invalid_verdict"]["code"] == code
     Refused.model_validate(result["invalid_verdict"])
+
+
+@pytest.fixture(params=["cli", "chat", "credit", "command"])
+def verdict_transport(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+
+
+@pytest.fixture
+def submit_verdict(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, verdict_transport: str,
+    request: pytest.FixtureRequest,
+) -> Callable[[dict[str, Any]], str]:
+    adapter, _, _ = repository
+
+    def submit(answer: dict[str, Any]) -> str:
+        if verdict_transport == "command":
+            # Run the actual JSON command step and inspect the runner's invalid-verdict alarm.
+            store: Ledger = request.getfixturevalue("ledger")
+            item = issue()
+            store.admit(item)
+            executed = Adapters()
+            replies = {step: executed.invoke(step, {})
+                       for step in ("budget", "draft", "check", "land", "state")}
+            replies["review"] = {"family": "anthropic", **answer}
+            commands = {step: [sys.executable, "-c", f"print({json.dumps(result)!r})"]
+                        for step, result in replies.items()}
+            runner = Runner(store, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS)
+            assert runner.once() == "needs_fix"
+            row = store.get(item.repo, item.issue)
+            assert row["reviewed_sha"] == ""
+            counts = row["history"][-1]["evidence"]["invalid_verdicts"]
+            assert sum(counts.values()) == 1
+            return str(next(iter(counts)))
+        text = json.dumps(answer)
+        match verdict_transport:
+            case "cli":
+                name = "codex"
+                events = "\n".join(json.dumps(row) for row in _events(text))
+                adapter.models[name]["review_argv"] = [sys.executable, "-c", f"print({events!r})"]
+            case "chat":
+                name = "gemini"
+                _stub_client(adapter, monkeypatch, lambda _: {
+                    "content": [{"type": "text", "text": text}], "usage": {}, "model": name})
+            case "credit":
+                name = "claude-api"
+                _stub_client(adapter, monkeypatch, lambda _: {
+                    "content": [{"type": "tool_use", "name": "verdict", "input": answer}],
+                    "usage": {}, "model": name})
+            case _:
+                raise AssertionError(verdict_transport)
+        result, _, _ = adapter.ask(name, repository[1], "review", {"claim": "contract-test"}, HEAD)
+        assert isinstance(result, Refused)
+        return result.code
+
+    return submit
+
+
+PASS_ANSWER: dict[str, Any] = {"head": HEAD, "verdict": "pass", "reason": "ok", "findings": []}
+
+
+CONTRADICTORY: list[tuple[str, list[object]]] = [
+    ("pass", [{"message": "missing test", "locations": []}]), ("findings", []),
+]
+
+
+@pytest.mark.parametrize("verdict,findings", CONTRADICTORY)
+def test_contradictory_verdict_is_refused(
+    submit_verdict: Callable[[dict[str, Any]], str], verdict: str, findings: list[object],
+) -> None:
+    assert submit_verdict({**PASS_ANSWER, "verdict": verdict, "findings": findings}) == "contract_refused"
+
+
+@pytest.mark.parametrize("missing", ["head", "reason", "findings", "verdict"])
+def test_incomplete_verdict_is_refused(
+    submit_verdict: Callable[[dict[str, Any]], str], missing: str,
+) -> None:
+    answer = {key: value for key, value in PASS_ANSWER.items() if key != missing}
+    assert submit_verdict(answer) == "contract_refused"
+
+
+@pytest.mark.parametrize(("verdict_transport", "wrong_head"), [
+    ("cli", "b" * 40), ("chat", "b" * 40), ("credit", "b" * 40), ("command", "b" * 40),
+    ("cli", None), ("chat", None), ("command", None),
+], indirect=["verdict_transport"])
+def test_wrong_head_verdict_is_refused(
+    submit_verdict: Callable[[dict[str, Any]], str], wrong_head: str | None,
+) -> None:
+    assert submit_verdict({**PASS_ANSWER, "head": wrong_head}) == "wrong_head"
 
 
 def test_a_malformed_chat_or_credit_envelope_is_a_refusal_not_an_exception() -> None:
@@ -697,15 +772,6 @@ def test_a_praxis_refusal_reaches_the_needs_fix_reason() -> None:
     assert failure_summary(Refusal("draft made no changes")) == "Refusal: draft made no changes"
     # Any other ValueError still forwards its class only: its text may be provider data.
     assert failure_summary(_raised("raise ValueError('provider said something')", __file__)) == "ValueError"
-
-
-def test_value_error_from_praxis_keeps_its_message() -> None:
-    """A ValueError raised by Praxis's own code says which rule failed, not just "ValueError"."""
-    from praxis.process import failure_summary
-    from praxis.verdict import review_verdict
-    with pytest.raises(ValueError) as refused:
-        review_verdict("no json")
-    assert failure_summary(refused.value).startswith("ValueError: review verdict refused: Invalid JSON")
 
 
 def test_a_praxis_message_is_masked_and_bounded() -> None:
@@ -1976,8 +2042,10 @@ def test_a_tool_loop_retry_or_fix_job_reads_the_refused_draft_its_findings_cite(
     p = payload()
     p.update(lane="claude-api", run_id="test-run",
              failures=[f"checks did not pass at the exact head {gone} on praxis/gone-claim", reason],
-             rejected=[{"head": gone, "branch": "praxis/gone-claim", "locations": [], "dropped": {}},
-                       {"head": head, "branch": "praxis/old-claim", "locations": [CITED_AT], "dropped": {}}])
+             rejected=[{"head": gone, "branch": "praxis/gone-claim", "locations": [], "dropped": {},
+                        "rules": []},
+                       {"head": head, "branch": "praxis/old-claim", "locations": [CITED_AT], "dropped": {},
+                        "rules": []}])
     if job:
         p["job"] = "to_agent: fix (checks_red): " + reason
     p["specification"]["complexity"] = "mid"
@@ -2152,8 +2220,9 @@ def test_an_older_refused_draft_that_does_not_fit_beside_newer_ones_is_named_not
     headings = len(f"=== {newer} on praxis/newer\n=== {older} on praxis/older\n")
     monkeypatch.setattr("praxis.adapters.REVIEW_DIFF_BYTES", len(REJECTED) + headings + size + 80)
     base = git(repo, "rev-parse", "origin/stage")
-    drafts: list[RejectedDraft] = [{"head": older, "branch": "praxis/older", "locations": [], "dropped": {}},
-                                   {"head": newer, "branch": "praxis/newer", "locations": [], "dropped": {}}]
+    drafts: list[RejectedDraft] = [
+        {"head": older, "branch": "praxis/older", "locations": [], "dropped": {}},
+        {"head": newer, "branch": "praxis/newer", "locations": [], "dropped": {}}]
     brief = adapter.rejected_changes("claude-api", repo, base, drafts)
     first = brief.index(f"=== {newer} on praxis/newer\n")
     assert first < brief.index(f"=== {older} on praxis/older\n[omitted past the brief's size bound: "
@@ -2262,10 +2331,12 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     p = payload()
     p.update(adapter.invoke("draft", p))
     from test_credit import ANSWER, client
-    located: dict[str, Any] = {"message": "example.txt:1 holds the old value; other.txt:9 too",
+    located: dict[str, Any] = {"ruleId": "correctness",
+                               "message": "example.txt:1 holds the old value; other.txt:9 too",
                                "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1},
                                              {"path": "other.txt", "startLine": 9, "endLine": 9}]}
-    prose: dict[str, Any] = {"message": "see example.txt:2 and example.txt", "locations": []}
+    prose: dict[str, Any] = {"message": "see example.txt:2 and example.txt",
+                             "locations": []}
     answer = {"head": None, "verdict": "findings", "reason": "example.txt:1 is wrong",
               "findings": [located, prose]}
     verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
@@ -2282,7 +2353,7 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     assert result["locations"] == [{"path": "example.txt", "startLine": 1, "endLine": 1}]
     assert result["dropped"] == {"not_changed": 1}
     # One home: history keeps the findings' messages; their locations only in the filtered record.
-    assert result["findings"] == [located["message"], prose["message"]]
+    assert result["findings"] == [{**located, "locations": []}, prose]
     body = calls[0][1]
     assert body is not None
     assert body["tools"][0]["input_schema"] == REVIEW_VERDICT_SCHEMA
@@ -2337,7 +2408,7 @@ def test_no_brief_builder_reads_a_prose_field() -> None:
     prose = {"message", "reason", "detail", "failing", "findings", "evidence", "output"}
     builders = [praxis.adapters.locate, praxis.adapters.patch_brief, GitAdapters.located,
                 GitAdapters.rejected_changes, GitAdapters.done_evidence, run.refused_draft]
-    ingress = [praxis.verdict.review_verdict, praxis.adapters.gate_verdict, praxis.adapters.drafter_answer,
+    ingress = [praxis.adapters.gate_verdict, praxis.adapters.drafter_answer,
                GitAdapters.ask, GitAdapters.review, GitAdapters.check]
     scavenging = {"raw_decode", "JSONDecoder", "loads", "find", "index", "findall", "finditer", "search"}
 
@@ -2627,3 +2698,27 @@ def test_merge_unknown_when_pull_head_differs_from_expected_head(
     pull["head"] = {"sha": "a" * 40}
     assert pull_state(send, repo="example/project", number=7, expected_head="a" * 40) == (
         "merged" if merged else "open")
+
+
+def test_redesign_reuses_one_linked_tracker_issue_after_a_lost_receipt(repository: Repository) -> None:
+    adapter, _, _ = repository
+    requests: list[tuple[str, str]] = []
+    issues: list[dict[str, object]] = []
+
+    def tracker(method: str, path: str, body: dict[str, Any] | None) -> object:
+        requests.append((method, path))
+        if method == "POST":
+            assert body and "#17" in body["body"]
+            issue: dict[str, object] = {"number": 42, **body}
+            issues.append(issue)
+            return issue
+        if "?" in path:
+            return issues
+        return {"created_at": "2026-01-01T00:00:00Z"}
+
+    adapter.github = tracker
+    adapter.config["github"] = {"tracker_repo": "example/project"}
+    context = {"tracker_repo": "project", "tracker_issue": 17, "review_epoch": 0}
+    assert adapter.invoke("redesign", context) == {"issue": 42}
+    assert adapter.invoke("redesign", context) == {"issue": 42}
+    assert [path for method, path in requests if method == "POST"] == ["/repos/example/project/issues"]

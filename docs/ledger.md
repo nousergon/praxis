@@ -43,10 +43,9 @@ rewrite, close, or fix after `ATTEMPTS` counted drafts) stopped for an agent. On
 the runner configuration's `agent_lanes` claims it, before any ready item, at any complexity (its
 model's `draft` complexities bound only the ready items it drafts, since an agent job pushes no
 draft) and under the same visibility, mark and hold filters, as an agent job: its draft step is
-briefed with that reason instead of the implementation task and changes no file. It ends one of three ways. A `NO-CHANGE:
-done` line takes the found-done path: the deterministic landing gate checks the current base over
-the change the claim's evidence names (from the merge base of its evidence commits' parents, never an
-empty range), then `close_command` must confirm closure. No reviewer model is called. The claim must
+briefed with that reason instead of the implementation task and changes no file. A typed done claim takes the found-done path: the deterministic landing gate checks the current base over
+the exact range from the merge base of the evidence commits' parents to the pinned base.
+Closure requires a non-empty Git tree diff and confirmation from `close_command`. No reviewer model is called. The claim must
 cite each test that proves it by pytest node id (`records.DoneClaim.tests`), and every cited test
 must be in the gate's report-log and have passed (`run.unproven`). The terminal `found_done` row
 records `found_done_gate_green`, the drafter's evidence and the gate verdict; the item is never
@@ -85,8 +84,9 @@ item's specification or the operator's configuration:
   unchanged base, and the landing gate was red. No reviewer is called, no close runs, and the item
   waits for a person; the evidence names the base and the gate's detail.
 - `done_unproven`: the done claim's evidence does not prove the issue, for one reason
-  (`records.DoneRefusal`): `no_cited_test`, `no_diff` (the gate's range is empty), `no_test_report`
-  (the route's gate wrote no readable report-log), `no_tests_selected`, or `cited_test_not_passed`.
+  (`records.DoneRefusal`): `no_cited_test`, `range_mismatch`, `check_unreadable` (the gate result
+  failed validation), `no_diff` (the range has no tree changes), `no_test_report` (no readable
+  report-log), `no_tests_selected`, or `cited_test_not_passed`.
   Nothing closes; the evidence carries the code as `done_refusal`, the daily report counts each under
   `refused_drafts.done_refusals`, and another model drafts the item.
 - `spec_blocked`: the drafter says the work needs a file outside the issue's Files, a tool, or an
@@ -94,6 +94,21 @@ item's specification or the operator's configuration:
   the specification before the refile path.
 - `out_of_scope_files`: the draft changed files outside the issue's Files. The reason lists them, and
   the item stops for an agent rewrite so the rewritten specification declares the real edit surface.
+- `review_rounds_exhausted` stops the original item once its failed review rounds reach the
+  configured `review_round_limit` (default 2). Checks have their own routing and use none of this budget.
+  The ledger records the stop before the tracker adapter opens a linked redesign issue and keeps
+  the request pending if delivery fails. The daily report counts the structured stop code.
+  Native delivery uses the token named by `native.github.token_env` with Issues write access.
+  Set `native.github.tracker_repo` to `owner/repo` when intake uses a short tracker key.
+  A command adapter can provide `commands.redesign`, which receives `tracker_repo`,
+  `tracker_issue` and `review_epoch` and returns the linked `issue` number. It must reuse the
+  same issue for reruns with the same original and epoch.
+  The replacement issue begins with a fresh budget. An adopted PR can resume at a new exact head
+  through `refresh_adopted(..., redesign_issue=...)` using the recorded replacement issue number.
+- `review_unavailable` records a review step that could not produce a verdict. Transport and
+  contract refusals for individual reviewer calls are counted separately under `invalid_verdicts`.
+  Reviewer explanations and findings are stored in history evidence.
+
 - `no_cross_family_reviewer`: no reviewer of another family was configured for the item. The
   runner no longer records it (such an agent job is never claimed); rows that carry it still wait
   for a person.
@@ -190,6 +205,9 @@ table with its draft and review orders ([the model table](credit-lane.md#the-mod
   environment variable that holds the token, and optionally api for a non-public endpoint).
 
 Every command consumes JSON on stdin and emits one JSON object. No shell is involved.
+A `review` command returns the [review verdict](../src/praxis/review_verdict.schema.json) with
+the exact head from stdin and the reviewer's `family` alongside it. The runner records refused
+verdicts in `invalid_verdicts`.
 The outer command deadline kills the process group. The fixed lease must cover all four
 effectful command deadlines plus at least 60 seconds. Worktrees remain available for diagnosis.
 The optional `state` step receives `{"repo", "pull"}` and answers `{"state"}` from GitHub; the
