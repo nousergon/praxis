@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import subprocess
 from collections.abc import Collection, Sequence
@@ -21,6 +20,8 @@ REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 SCHEMA = Draft202012Validator(json.loads(
     files("praxis").joinpath("review_verdict.schema.json").read_text(encoding="utf-8")
 ))
+POLICY_PATH = Path(".github/release-policy.json")
+POLICY_SCHEMA_PATH = POLICY_PATH.with_suffix(".schema.json")
 
 
 def gh_api(path: str, *, body: dict[str, Any] | None = None, paginate: bool = False) -> Any:  # noqa: ANN401 - GitHub JSON wire result
@@ -40,13 +41,12 @@ def exact_sha(value: object) -> str:
     return value
 
 
-def configured_names(raw: str, name: str) -> frozenset[str]:
-    parsed: object = json.loads(raw) if raw else None
-    names = cast(list[object], parsed) if isinstance(parsed, list) else []
-    if not names or any(not isinstance(value, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", value)
-                        for value in names):
-        raise ValueError(f"{name} must be a nonempty JSON array of lowercase names")
-    return frozenset(cast(list[str], names))
+def load_policy(path: Path) -> dict[str, list[str]]:
+    policy = json.loads(path.read_text(encoding="utf-8"))
+    schema = Draft202012Validator(json.loads(POLICY_SCHEMA_PATH.read_text(encoding="utf-8")))
+    if not schema.is_valid(policy):  # pyright: ignore[reportUnknownMemberType]
+        raise ValueError(f"{path} does not match the release policy schema")
+    return cast(dict[str, list[str]], policy)
 
 
 def validate_record(record: dict[str, Any], sha: str, families: Collection[str]) -> ReviewVerdict:
@@ -180,14 +180,14 @@ def main() -> None:
         parser.error("expected GitHub OWNER/REPO")
     try:
         sha = exact_sha(args.sha)
-        families = configured_names(os.environ.get("PRAXIS_RELEASE_FAMILIES", ""), "PRAXIS_RELEASE_FAMILIES")
+        policy = load_policy(POLICY_PATH)
+        families = frozenset(policy["families"])
         if args.command == "post":
             record = {"review_verdict": json.loads(args.verdict.read_text(encoding="utf-8")),
                       "author_family": args.author_family, "reviewer_family": args.reviewer_family}
             print(post_record(args.repo, args.pull, sha, record, families))
         else:
-            publishers = configured_names(os.environ.get("PRAXIS_RELEASE_REVIEW_PUBLISHERS", ""),
-                                          "PRAXIS_RELEASE_REVIEW_PUBLISHERS")
+            publishers = frozenset(policy["review_publishers"])
             print(release_review(args.repo, sha, publishers, families))
     except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"release review refused: {exc}\n")

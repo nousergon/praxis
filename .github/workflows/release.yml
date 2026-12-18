@@ -31,12 +31,6 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Require immutable releases
-        env:
-          GH_TOKEN: ${{ secrets.PRAXIS_IMMUTABILITY_READ_TOKEN }}
-        run: |
-          test -n "$GH_TOKEN"
-          python src/praxis/release_channel.py require-immutable "$GITHUB_REPOSITORY"
       - name: Verify exact main CI and download its tested wheel
         id: candidate
         env:
@@ -58,8 +52,6 @@ jobs:
         id: review
         env:
           GH_TOKEN: ${{ github.token }}
-          PRAXIS_RELEASE_FAMILIES: ${{ vars.PRAXIS_RELEASE_FAMILIES }}
-          PRAXIS_RELEASE_REVIEW_PUBLISHERS: ${{ vars.PRAXIS_RELEASE_REVIEW_PUBLISHERS }}
           WHEEL: ${{ steps.candidate.outputs.wheel }}
         run: |
           python -m pip install "candidate/${WHEEL}[dev]"
@@ -69,10 +61,6 @@ jobs:
         with:
           subject-path: candidate/${{ steps.candidate.outputs.wheel }}
           create-storage-record: false
-      - name: Recheck the setting before publication
-        env:
-          GH_TOKEN: ${{ secrets.PRAXIS_IMMUTABILITY_READ_TOKEN }}
-        run: python src/praxis/release_channel.py require-immutable "$GITHUB_REPOSITORY"
       - name: Publish tested wheel and verify immutability
         env:
           GH_TOKEN: ${{ github.token }}
@@ -98,8 +86,5 @@ jobs:
           } > release-notes.md
           gh release create "$tag" "candidate/$WHEEL" candidate/praxis-wheel.json \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "Praxis $VERSION" --notes-file release-notes.md
-          published_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)
-          test "$published_sha" = "$GITHUB_SHA"
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" | \
-            jq -e --arg wheel "$WHEEL" --arg digest "sha256:$DIGEST" \
-              '.immutable == true and .draft == false and any(.assets[]; .name == $wheel and .digest == $digest)'
+          python src/praxis/release_channel.py verify-release "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
+            "$tag" "$WHEEL" "sha256:$DIGEST"

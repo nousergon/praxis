@@ -1,15 +1,15 @@
 """Release refusal paths use deterministic GitHub response and artifact fixtures."""
 import json
+import sys
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
 
 import pytest
 
-from praxis import release_review
+from praxis import release_channel, release_review
 from praxis.release_channel import (
     MANIFEST,
-    require_immutable,
     successful_checks,
     verify_binding,
     wheel_binding,
@@ -77,11 +77,68 @@ def test_a_current_non_pass_verdict_refuses_publication_even_with_a_pass():
                     submitted(release_review.fenced(record(verdict="unclear"))))
 
 
-@pytest.mark.parametrize("setting", [{"enabled": False}, {}, {"enabled": "true"}])
-def test_immutable_setting_off_or_unknown_is_refused(setting: dict[str, Any]) -> None:
-    with pytest.raises(ValueError, match="Enable release immutability"):
-        require_immutable(setting)
-    require_immutable({"enabled": True})
+def test_mutable_release_deletes_release_and_tag_and_fails_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    tag = "v0.0.1"
+    calls: list[list[str]] = []
+
+    def github(path: str) -> dict[str, bool]:
+        assert path == f"repos/{REPO}/releases/tags/{tag}"
+        return {"immutable": False}
+
+    def delete(args: list[str], *, check: bool, timeout: int) -> None:
+        assert check and timeout > 0
+        calls.append(args)
+
+    monkeypatch.setattr(release_channel, "github", github)
+    monkeypatch.setattr(release_channel.subprocess, "run", delete)
+    command = ["release_channel", "verify-release", REPO, SHA, tag, "wheel", "sha256:test"]
+    monkeypatch.setattr(sys, "argv", command)
+
+    with pytest.raises(SystemExit) as failure:
+        release_channel.main()
+    assert failure.value.code == 1
+    assert calls == [["gh", "release", "delete", tag, "--repo", REPO, "--cleanup-tag", "--yes"]]
+
+
+def test_immutable_release_still_requires_exact_tag_and_wheel(monkeypatch: pytest.MonkeyPatch) -> None:
+    tag = "v0.0.1"
+    release = {"immutable": True, "draft": False, "assets": [{"name": "wheel", "digest": "sha256:test"}]}
+    responses: dict[str, object] = {
+        f"repos/{REPO}/releases/tags/{tag}": release,
+        f"repos/{REPO}/git/ref/tags/{tag}": {"object": {"sha": SHA}},
+    }
+
+    def refuse_deletion(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("immutable releases must never be deleted")
+
+    monkeypatch.setattr(release_channel, "github", responses.__getitem__)
+    monkeypatch.setattr(release_channel.subprocess, "run", refuse_deletion)
+    release_channel.verify_release(REPO, SHA, tag, "wheel", "sha256:test")
+    with pytest.raises(ValueError, match="tag does not match the source SHA"):
+        release_channel.verify_release(REPO, OLD, tag, "wheel", "sha256:test")
+    with pytest.raises(ValueError, match="does not contain the published tested wheel"):
+        release_channel.verify_release(REPO, SHA, tag, "wheel", "sha256:wrong")
+
+
+def test_committed_release_policy_matches_schema() -> None:
+    release_review.load_policy(release_review.POLICY_PATH)
+
+
+@pytest.mark.parametrize("invalid", [
+    {"families": ["openai"]},
+    {"families": ["openai", "openai"]},
+    {"families": ["openai", "anthropic\n"]},
+    {"review_publishers": []},
+    {"review_publishers": ["--operator"]},
+    {"review_publishers": ["Operator"]},
+    {"unexpected": []},
+])
+def test_malformed_release_policy_is_refused(tmp_path: Path, invalid: dict[str, list[str]]) -> None:
+    path = tmp_path / "release-policy.json"
+    policy = {"families": sorted(FAMILIES), "review_publishers": sorted(PUBLISHERS), **invalid}
+    path.write_text(json.dumps(policy))
+    with pytest.raises(ValueError, match="does not match the release policy schema"):
+        release_review.load_policy(path)
 
 
 def test_verdict_command_posts_comment_on_exact_commit(monkeypatch: pytest.MonkeyPatch) -> None:

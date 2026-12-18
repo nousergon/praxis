@@ -87,8 +87,9 @@ full clone with tags when building from Git.
 
 To record a review, capture the full PR head SHA before requesting a structured
 verdict from a reviewer from a different model family. Install the development
-dependencies and authenticate `gh` as a trusted review publisher. Set
-`PRAXIS_RELEASE_FAMILIES` to the configured JSON array of model-family names.
+dependencies and authenticate `gh` as a trusted review publisher. Run the command
+from the checkout root. The allowed model families and trusted GitHub logins
+are defined in the schema-validated [.github/release-policy.json](.github/release-policy.json).
 
 ```sh
 python -m praxis.release_review OWNER/REPO FULL_SHA post PR_NUMBER verdict.json \
@@ -102,20 +103,12 @@ with that SHA on the merged PR. The release workflow verifies GitHub's associati
 between the landed commit and the merged PR. After posting a landed-commit
 verdict, rerun the release workflow for that main push.
 
-Configure the repository before the first release.
-
-- In **Settings → General → Releases**, select **Enable release immutability**.
-  [GitHub Docs](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)
-- In **Settings → Secrets and variables → Actions**, set
-  `PRAXIS_RELEASE_FAMILIES` and `PRAXIS_RELEASE_REVIEW_PUBLISHERS` as repository
-  variables containing JSON arrays of lowercase family names and trusted GitHub
-  logins, respectively.
-- In the same settings screen, add `PRAXIS_IMMUTABILITY_READ_TOKEN` as an Actions
-  secret. Use a fine-grained token scoped to this repository with read-only
-  **Administration** permission for the settings API. GitHub Actions uses its own
-  workflow token for attestation and publication.
+Before the first release, select **Enable release immutability** in
+**Settings → General → Releases**.
+[GitHub Docs](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)
 
 The release workflow waits for the required `checks` job on the exact main SHA.
 It verifies the tested wheel against CI's manifest, verifies the trusted review,
 attests the wheel, and attaches the wheel and manifest to an immutable GitHub
-Release. The release notes link to the exact CI run and review.
+Release. If GitHub reports the release as mutable, the workflow deletes it and
+its tag and fails. The release notes link to the exact CI run and review.

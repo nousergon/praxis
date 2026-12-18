@@ -20,9 +20,21 @@ def github(path: str) -> Any:  # noqa: ANN401 - GitHub JSON wire result
     return json.loads(subprocess.check_output(["gh", "api", path], text=True, timeout=30))
 
 
-def require_immutable(setting: dict[str, Any]) -> None:
-    if setting.get("enabled") is not True:
-        raise ValueError("repository setting Enable release immutability is off or unavailable")
+def verify_release(repo: str, sha: str, tag: str, wheel: str, digest: str) -> None:
+    root = f"repos/{repo}"
+    release = github(f"{root}/releases/tags/{tag}")
+    if release.get("immutable") is not True:
+        subprocess.run(["gh", "release", "delete", tag, "--repo", repo, "--cleanup-tag", "--yes"],
+                       check=True, timeout=60)
+        raise ValueError(
+            f"Release {tag} was not immutable and was deleted with its tag. Enable release immutability."
+        )
+    if github(f"{root}/git/ref/tags/{tag}")["object"]["sha"] != sha:
+        raise ValueError(f"Release {tag} tag does not match the source SHA")
+    if release["draft"] is not False or not any(
+        asset.get("name") == wheel and asset.get("digest") == digest for asset in release["assets"]
+    ):
+        raise ValueError(f"Release {tag} does not contain the published tested wheel")
 
 
 def successful_checks(run: dict[str, Any], jobs: list[dict[str, Any]], repo: str, sha: str) -> None:
@@ -83,24 +95,30 @@ def verify_binding(directory: Path, sha: str) -> dict[str, str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for operation in ("wait-ci", "require-immutable"):
-        command = commands.add_parser(operation)
-        command.add_argument("repo")
-        if operation == "wait-ci":
-            command.add_argument("sha")
+    wait_ci = commands.add_parser("wait-ci")
+    wait_ci.add_argument("repo")
+    wait_ci.add_argument("sha")
+    verify = commands.add_parser("verify-release")
+    verify.add_argument("repo")
+    verify.add_argument("sha")
+    verify.add_argument("tag")
+    verify.add_argument("wheel")
+    verify.add_argument("digest")
     for operation in ("record-wheel", "verify-wheel"):
         command = commands.add_parser(operation)
         command.add_argument("directory", type=Path)
         command.add_argument("sha")
     args = parser.parse_args()
-    if args.command == "require-immutable":
-        require_immutable(github(f"repos/{args.repo}/immutable-releases"))
-        return
     if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
         parser.error("expected the full lowercase source SHA")
     if args.command == "wait-ci":
         run_id, attempt = wait_for_ci(args.repo, args.sha)
         print(run_id, attempt)
+    elif args.command == "verify-release":
+        try:
+            verify_release(args.repo, args.sha, args.tag, args.wheel, args.digest)
+        except (ValueError, subprocess.SubprocessError) as exc:
+            parser.exit(1, f"release verification failed: {exc}\n")
     elif args.command == "record-wheel":
         manifest = wheel_binding(args.directory, args.sha)
         (args.directory / MANIFEST).write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
