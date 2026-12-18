@@ -6,6 +6,7 @@ cannot express is a named validator here, never a check at a call site.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -43,6 +44,8 @@ VISIBILITIES: tuple[Visibility, ...] = get_args(Visibility)
 MARK = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: An exact commit: the one declaration of a head SHA's form.
 SHA = re.compile(r"[0-9a-f]{40}")
+#: A replacement record's key (`Replacement.key`): the SHA-256 of its canonical JSON, in hex.
+KEY = re.compile(r"[0-9a-f]{64}")
 #: A commit as a person names it: 7 to 40 lowercase hex digits.
 COMMIT = re.compile(r"[0-9a-f]{7,40}")
 #: Every character `str.isspace` calls blank, spelled out: the shorthand `\s` means a different set
@@ -153,6 +156,7 @@ NodeId = Annotated[str, _Pattern(rf"^[^:{BLANKS}][^:\n]*::[^:{BLANKS}][^\n]*{END
 #: An integer; an integral JSON float (`1.0`) is that integer, as the published schema allows.
 Whole = Annotated[int, BeforeValidator(_integral)]
 Positive = Annotated[int, Field(ge=1), BeforeValidator(_integral)]
+Key = Annotated[str, _Pattern(_whole(KEY))]
 
 
 def _aware(value: str | None) -> str | None:
@@ -245,10 +249,19 @@ class Issue:
     #: The operator's classes for this item (e.g. `red_line`); a model row's `decline` never claims them.
     marks: Annotated[Sequence[Mark], UNIQUE] = ()
     adopt: Adoption | None = None
+    #: The tracker marker travels through intake and is stored only in the ledger key column.
+    replacement: str | None = None
+
+    @classmethod
+    def from_refile(cls, repo: str, issue: int, key: str) -> Issue:
+        """An intake reference. Admission resolves its specification before validation."""
+        return cls(repo=repo, issue=issue, files=[], checks=[], acceptance=[],
+                   visibility="private", complexity="low", replacement=key)
 
     def specification(self) -> dict[str, Any]:
         """The validated record as the ledger writes it: the value checked is the value stored."""
         values = ISSUE.dump_python(self.validate(), mode="json")
+        del values["replacement"]
         if self.adopt is None:
             del values["adopt"]
         return values
@@ -497,6 +510,103 @@ class Proposal(BaseModel):
     reason: str = ""
 
 
+class ReplacementPolicy(BaseModel):
+    """The original item's policy inherited by its reviewed children."""
+    model_config = CONTRACT
+    visibility: Visibility = "private"
+    complexity: Complexity = "low"
+    priority: Whole = 99
+    marks: Annotated[list[Mark], UNIQUE] = Field(default_factory=list)
+
+
+class ReplacementSpecification(TypedDict):
+    files: list[str]
+    checks: list[str]
+    acceptance: list[str]
+
+
+class Replacement(BaseModel):
+    """The reviewed issue and its target. The tracker renders it for people and carries its key."""
+    model_config = CONTRACT
+    repo: Annotated[str, _Pattern(_whole(REPO))]
+    issue: ProposedIssue
+    policy: ReplacementPolicy | None = None
+
+    def key(self) -> str:
+        """The SHA-256 of canonical JSON. Records written before policy keep their original key."""
+        canonical = json.dumps(self.model_dump(mode="json", exclude_none=True),
+                               sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+    def acceptance(self) -> str:
+        """The acceptance, each change's instruction and each base file read, as Markdown."""
+        item = self.issue
+        kind, target = item.acceptance.kind, item.acceptance.target.strip()
+        expected = item.acceptance.expected
+        text = (f"Done when the {kind} `{target}` has this result: {expected.strip()}\n\n"
+                "### Implementation\n" + "\n".join(
+                    f"- `{path}`: {instruction.strip()}" for path, instruction in item.changes.items()))
+        if item.inputs:
+            text += "\n\n### Required base files\n" + "\n".join(f"- `{path}`" for path in item.inputs)
+        return text
+
+    def body(self) -> str:
+        """The issue body people read, rendered from this record alone."""
+        files = "\n".join(f"- `{path}`" for path in self.issue.changes)
+        target = self.issue.acceptance.target.strip()
+        return (f"Repo: {self.repo}\n\n## Files\n{files}\n\n## Checks\n- `{target}`"
+                f"\n\n## Acceptance\n{self.acceptance()}")
+
+    def specification(self) -> ReplacementSpecification:
+        """The ledger item's files, checks and acceptance (`Issue`), from this record alone."""
+        return {"files": list(self.issue.changes), "checks": [self.issue.acceptance.target.strip()],
+                "acceptance": [self.acceptance()]}
+
+    def ledger_item(self, repo: str, issue: int) -> Issue:
+        """Resolve an intake reference entirely from the stored record."""
+        policy = self.policy or ReplacementPolicy()
+        return Issue(repo=repo, issue=issue, target_repo="" if self.repo == repo else self.repo,
+                     visibility=policy.visibility, complexity=policy.complexity,
+                     priority=policy.priority, marks=policy.marks, **self.specification())
+
+
+class FiledIssue(BaseModel):
+    """One tracker issue and the key of the typed record it was filed from."""
+    model_config = CONTRACT
+    issue: Positive
+    key: Key
+
+
+class FileReceipt(BaseModel):
+    """A confirmed close and the one-to-one mapping from replacement keys to tracker issues."""
+    model_config = CONTRACT
+    filed: Literal[True]
+    issues: Annotated[list[FiledIssue], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def unique_issues(self) -> FileReceipt:
+        if (len({item.issue for item in self.issues}) != len(self.issues)
+                or len({item.key for item in self.issues}) != len(self.issues)):
+            raise ValueError("a receipt needs a distinct issue and key for each replacement")
+        return self
+
+
+#: Why the runner did not admit a filed proposal's issues (`run.Runner.admit_filed`): the receipt is
+#: not a `FileReceipt`, its keys are not the keys sent, or a key's stored record is absent, is not a
+#: `Replacement`, or is not the record the key names (`Ledger.replacements`). Counted daily as
+#: `refused_drafts.replacement_refusals`.
+ReplacementRefusal = Literal["receipt_invalid", "key_dropped", "record_missing", "record_invalid",
+                             "record_mismatch"]
+
+
+class ReplacementRefused(ValueError):
+    """A filed issue could not be admitted by its key."""
+
+    def __init__(self, reason: ReplacementRefusal) -> None:
+        super().__init__(reason)
+        self.reason: ReplacementRefusal = reason
+
+
 #: A drafter's structured final answer when it changes nothing: a done claim or a proposal, told
 #: apart by `action`. Anything else is not one (a `NO-CHANGE:` line says why it changed nothing).
 DrafterAnswer = Annotated[DoneClaim | Proposal, Field(discriminator="action")]
@@ -581,6 +691,8 @@ INVALID_VERDICTS: TypeAdapter[dict[VerdictRefusal, int]] = TypeAdapter(
 REPORT_LINE: TypeAdapter[PhaseReport | OtherReport] = TypeAdapter(
     Annotated[PhaseReport | OtherReport, Field(discriminator="report_type")])
 DONE_REFUSAL: TypeAdapter[DoneRefusal] = TypeAdapter(DoneRefusal)
+REPLACEMENT_REFUSAL: TypeAdapter[ReplacementRefusal] = TypeAdapter(ReplacementRefusal)
+FILE_RECEIPT: TypeAdapter[FileReceipt] = TypeAdapter(FileReceipt)
 GATE_REFUSAL: TypeAdapter[GateRefusal] = TypeAdapter(GateRefusal)
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
 LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)

@@ -3,6 +3,7 @@ import json
 import sys
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import pytest
 from test_runner import MODELS
@@ -106,12 +107,13 @@ def test_cli_cannot_enable_disabled_credit_lane(
 
 
 @pytest.mark.parametrize(("native", "agents", "error"), [
-    ({}, ["codex"], "agent lanes need the native close_command and file_command"),
-    ({"close_command": ["c"], "file_command": ["f"]}, ["nobody"], "invalid agent order"),
+    ({}, ["codex"], "agent lanes need native close_command and github.tracker_repo"),
+    ({"close_command": ["c"], "github": {"tracker_repo": "example/tracker"}},
+     ["nobody"], "invalid agent order"),
 ])
-def test_agent_lanes_are_listed_models_with_both_commands(
+def test_agent_lanes_require_listed_models_and_native_tracker_settings(
     ledger: Ledger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    native: dict[str, list[str]], agents: list[str], error: str,
+    native: dict[str, Any], agents: list[str], error: str,
 ) -> None:
     config = tmp_path / "config.json"
     config.write_text(json.dumps({"dsn_env": "PRAXIS_TEST_DSN", "command_timeout_seconds": 1,

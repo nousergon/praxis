@@ -13,8 +13,18 @@ import psycopg2
 import psycopg2.extras
 import pytest
 
-from praxis.ledger import ENGINE, Claim, Issue, Ledger, LostLease, ReasonCode, action, code
-from praxis.records import COMPLEXITIES
+from praxis import issue_spec
+from praxis.ledger import (
+    ENGINE,
+    Claim,
+    Issue,
+    Ledger,
+    LostLease,
+    ReasonCode,
+    action,
+    code,
+)
+from praxis.records import COMPLEXITIES, Acceptance, ProposedIssue, Replacement, ReplacementRefused
 
 if TYPE_CHECKING:
     from praxis.run import Runner
@@ -1432,6 +1442,67 @@ def test_eligibility_inputs_have_no_default_so_requeue_and_the_stale_count_canno
     parameter = inspect.signature(getattr(Ledger, method)).parameters[argument]
     assert parameter.default is inspect.Parameter.empty
     assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def stored_replacement() -> Replacement:
+    return Replacement(repo="example/project", issue=ProposedIssue(
+        title="Add the service", changes={"service.conf": "Declare the service"}, inputs=[],
+        acceptance=Acceptance(kind="file", target="service.conf", expected="names the schema")))
+
+
+def test_ordinary_intake_counts_missing_invalid_mismatched_or_dropped_keys(ledger: Ledger) -> None:
+    """Admission never falls back to the body: each way the typed record cannot be read is a reason.
+    A stored key is written once."""
+    record = stored_replacement()
+    (key,) = ledger.record_replacements([record])
+    assert ledger.record_replacements([record]) == [key]
+    other = Replacement(repo="example/other", issue=record.issue)
+    ledger.execute("INSERT INTO praxis.replacement (key,record) VALUES (%s,%s),(%s,%s)",
+                   ("a" * 64, '{"repo": "example/project"}', "b" * 64, other.model_dump_json()))
+    assert ledger.replacements(["c" * 64, "a" * 64, "b" * 64, key]) == {
+        "c" * 64: "record_missing", "a" * 64: "record_invalid", "b" * 64: "record_mismatch",
+        key: record}
+    for body, why in [
+        (issue_spec.refile_marker(1, "c" * 64), "record_missing"),
+        (issue_spec.refile_marker(1, "a" * 64), "record_invalid"),
+        (issue_spec.refile_marker(1, "b" * 64), "record_mismatch"),
+        ("<!-- praxis-replacement:1: -->", "key_dropped"),
+    ]:
+        parsed = issue_spec.specification(body, 7, tracker_key="example/project", target="example/other")
+        with pytest.raises(ReplacementRefused, match=why):
+            ledger.admit(parsed)
+    assert not ledger.execute("SELECT issue FROM praxis.issue_ledger WHERE issue=7")
+    assert ledger.daily(datetime.now(UTC).date())["refused_drafts"]["replacement_refusals"] == {
+        "record_missing": 1, "record_invalid": 1, "record_mismatch": 1, "key_dropped": 1}
+
+
+def test_refresh_never_rewrites_a_keyed_row(ledger: Ledger) -> None:
+    record = stored_replacement()
+    (key,) = ledger.record_replacements([record])
+    assert ledger.admit(Issue.from_refile("example/project", 1, key)) == "admitted"
+    specification = ledger.get("example/project", 1)["specification"]
+    assert ledger.admit(issue()) == ""
+    assert ledger.get("example/project", 1)["specification"] == specification
+    claim = ledger.claim(60)
+    assert claim is not None
+    ledger.advance(claim, "needs_fix", reason="spec_blocked: needs context")
+    updated = issue().specification()
+    updated["acceptance"] = ["Issue context:\nFresh body"]
+    assert ledger.refresh_specifications({("example/project", 1): updated},
+                                         retry_reasons=("spec_blocked",),
+                                         context_prefix="Issue context:\n") == (0, 0)
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["replacement"], row["specification"]) == ("needs_fix", key, specification)
+
+
+def test_intake_cannot_rebind_a_keyed_row_to_another_record(ledger: Ledger) -> None:
+    record = stored_replacement()
+    different = Replacement(repo="example/other", issue=record.issue)
+    first, second = ledger.record_replacements([record, different])
+    assert ledger.admit(Issue.from_refile("example/project", 1, first)) == "admitted"
+    with pytest.raises(ReplacementRefused, match="record_mismatch"):
+        ledger.admit(Issue.from_refile("example/project", 1, second))
+    assert ledger.get("example/project", 1)["replacement"] == first
 
 
 def test_verdict_missing_verdict_invalid_and_verdict_exit_mismatch_are_counted_by_the_daily_record(

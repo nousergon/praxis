@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
+from pydantic import ValidationError
 
 from praxis.models import marks, words
 from praxis.records import (
@@ -20,10 +21,16 @@ from praxis.records import (
     DONE_REFUSAL,
     GATE_REFUSAL,
     INVALID_VERDICTS,
+    KEY,
     REJECTED_DRAFT,
+    REPLACEMENT_REFUSAL,
     SHA,
     VISIBILITIES,
+    FiledIssue,
     Issue,
+    Replacement,
+    ReplacementRefusal,
+    ReplacementRefused,
     validated,
 )
 from praxis.sweep_day import SweepCalendar
@@ -270,7 +277,7 @@ NEXT: dict[ActiveStage, AdvanceStage] = {"claimed": "drafted", "drafted": "revie
 #: 2026-12-11 02:26Z). Reached from `claimed`: nothing was drafted.
 FOUND_DONE: Literal["found_done"] = "found_done"
 #: The terminal stage of an agent job whose split or rewrite an opposite-family reviewer passed at the
-#: exact base and the operator's file command filed as new issues, which intake admits. Reached from
+#: exact base and whose filed issues were admitted from their stored records. Reached from
 #: `claimed`: nothing was drafted.
 REFILED: Literal["refiled"] = "refiled"
 #: Each sweep day's terminal outcomes.
@@ -368,10 +375,14 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold_usd double precisi
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS publication jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS pull integer;
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS replacement text;
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS budget_metrics jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS intake_replacement_refusals jsonb NOT NULL DEFAULT '{}';
+CREATE TABLE IF NOT EXISTS praxis.replacement (
+ key text PRIMARY KEY, record jsonb NOT NULL, recorded_at timestamptz NOT NULL DEFAULT now());
 """
 
 
@@ -409,9 +420,11 @@ def refused_drafts(evidence: list[object]) -> dict[str, Any]:
     `evidence` were located: `located` with at least one structured location, `unlocated` with none
     (their brief keeps patch order, `adapters.patch_brief`), and the given locations not recorded,
     by reason (`adapters.locate`); reviewer contract refusals (`invalid_verdicts`); and done claims
-    refused closure (`done_refusals`). A rise in `unlocated` or `dropped` points to a gate or reviewer
-    that gave missing or wrong locations. A rise in `invalid_verdicts` points to a reviewer emitter.
-    The `done_refusals` codes name the missing or unreadable closure evidence."""
+    refused closure (`done_refusals`); and filed proposals whose issues were not admitted from their
+    typed records (`replacement_refusals`). A rise in `unlocated` or `dropped` points to a gate or
+    reviewer that gave missing or wrong locations. A rise in `invalid_verdicts` points to a reviewer
+    emitter. The `done_refusals` codes name the missing or unreadable closure evidence; the
+    `replacement_refusals` codes name a failed receipt, key or record."""
     entries = [e for e in evidence if _is_dict(e)]
     records = [validated(REJECTED_DRAFT, e["rejected"]) for e in entries if "rejected" in e]
     dropped: dict[str, int] = {}
@@ -427,9 +440,14 @@ def refused_drafts(evidence: list[object]) -> dict[str, Any]:
         if "done_refusal" in entry:
             refused = validated(DONE_REFUSAL, entry["done_refusal"])
             done[refused] = done.get(refused, 0) + 1
+    replacements: dict[str, int] = {}
+    for entry in entries:
+        if "replacement_refusal" in entry:
+            why = validated(REPLACEMENT_REFUSAL, entry["replacement_refusal"])
+            replacements[why] = replacements.get(why, 0) + 1
     located = sum(bool(record["locations"]) for record in records)
     return {"located": located, "unlocated": len(records) - located, "dropped": dropped,
-            "invalid_verdicts": invalid, "done_refusals": done}
+            "invalid_verdicts": invalid, "done_refusals": done, "replacement_refusals": replacements}
 
 
 class Ledger:
@@ -504,24 +522,94 @@ class Ledger:
                      row["may_draft"], row["review"], row["reviewers"], row.get("ruling"),
                      row.get("ruled_at"), row.get("validator_flag")))
 
+    def record_replacements(self, records: list[Replacement]) -> list[str]:
+        """Store each reviewed replacement under its key before the operator files it, and return
+        the keys in order. A stored key is never rewritten: the key is the record's own digest."""
+        keys = [record.key() for record in records]
+        with self._cursor() as cur:
+            for key, record in zip(keys, records, strict=True):
+                cur.execute("INSERT INTO praxis.replacement (key,record) VALUES (%s,%s) "
+                            "ON CONFLICT DO NOTHING", (key, record.model_dump_json()))
+        return keys
+
+    def replacements(self, keys: list[str]) -> dict[str, Replacement | ReplacementRefusal]:
+        """Each key's stored replacement, read with `model_validate_json`, or why its filed issue is
+        not admitted: no record, a record that is not one, or one whose digest is not its key."""
+        stored = {row["key"]: row["record"] for row in self._execute(
+            "SELECT key,record::text AS record FROM praxis.replacement WHERE key=ANY(%s)", (list(keys),))}
+        found: dict[str, Replacement | ReplacementRefusal] = {}
+        for key in keys:
+            if (document := stored.get(key)) is None:
+                found[key] = "record_missing"
+                continue
+            try:
+                record = Replacement.model_validate_json(document)
+            except ValidationError:
+                found[key] = "record_invalid"
+                continue
+            found[key] = record if record.key() == key else "record_mismatch"
+        return found
+
+    def _admission_item(self, issue: Issue) -> tuple[Issue, Json]:
+        key = issue.replacement
+        if key is None:
+            return issue, Json(issue.specification())
+        if not KEY.fullmatch(key):
+            raise ReplacementRefused("key_dropped")
+        record = self.replacements([key])[key]
+        if isinstance(record, str):
+            raise ReplacementRefused(record)
+        resolved = record.ledger_item(issue.repo, issue.issue)
+        try:
+            return resolved, Json(resolved.specification())
+        except ValueError as exc:
+            raise ReplacementRefused("record_invalid") from exc
+
+    def _count_intake_refusal(self, reason: ReplacementRefusal) -> None:
+        # Intake can refuse before there is an issue row. Keep those counts in the existing day row.
+        day = self.calendar.day(datetime.now(UTC))
+        start, _ = self.calendar.bounds(day)
+        self._execute("""
+            INSERT INTO praxis.sweep_day(day,day_start,status,written_at,intake_replacement_refusals)
+            VALUES (%s,%s,'open',now(),jsonb_build_object(%s::text,1))
+            ON CONFLICT(day) DO UPDATE SET intake_replacement_refusals=
+              praxis.sweep_day.intake_replacement_refusals || jsonb_build_object(%s::text,
+                coalesce((praxis.sweep_day.intake_replacement_refusals->>%s)::int,0)+1)
+            """, (day, start, reason, reason, reason))
+
     def admit(self, issue: Issue, *, adopt_ready: bool = False) -> str:
-        """Insert new work, explicitly adopt an unleased legacy ready issue, refresh the
-        specification of this engine's own unleased ready row when intake reads it differently (its
-        Files, Checks or marks changed), or return this engine's withdrawn row to the stage it was
-        withdrawn from now that intake admits it again: ready, or needs_fix with its own failure
-        reason, so `requeue` applies the retry rules to it as before. Returns "admitted", "adopted",
-        "refreshed", "readmitted", or "" when nothing was written."""
-        specification = Json(issue.specification())
-        rows = self._execute("""
+        """Admit, adopt, refresh, or readmit work. Keyed work resolves its stored record first."""
+        try:
+            with self._cursor() as cur:
+                return self._admit(cur, issue, adopt_ready=adopt_ready)
+        except ReplacementRefused as refused:
+            self._count_intake_refusal(refused.reason)
+            raise
+
+    def admit_replacements(self, repo: str, issues: list[FiledIssue]) -> None:
+        """Admit a whole receipt through the intake writer, or roll it all back on refusal."""
+        with self._cursor() as cur:
+            for item in sorted(issues, key=lambda item: item.issue):
+                self._admit(cur, Issue.from_refile(repo, item.issue, item.key))
+
+    def _admit(self, cur: RealDictCursor, issue: Issue, *, adopt_ready: bool = False) -> str:
+        replacement = issue.replacement
+        issue, specification = self._admission_item(issue)
+        cur.execute("""
             INSERT INTO praxis.issue_ledger
-              (repo,issue,stage,lane,owner,reason,since,updated_at,engine,specification,priority,history)
+              (repo,issue,stage,lane,owner,reason,since,updated_at,engine,specification,priority,history,
+               replacement)
             VALUES (%s,%s,'ready',%s,%s,'admitted',now(),now(),%s,%s,%s,
-                    jsonb_build_array(jsonb_build_object('stage','ready','at',now())))
+                    jsonb_build_array(jsonb_build_object('stage','ready','at',now())),%s)
             ON CONFLICT (repo,issue) DO UPDATE SET
               engine=EXCLUDED.engine, owner=EXCLUDED.owner, lane=EXCLUDED.lane,
+              replacement=EXCLUDED.replacement,
               stage=CASE WHEN praxis.issue_ledger.history->-1->>'from'='needs_fix'
                 AND praxis.issue_ledger.stage=%s THEN 'needs_fix' ELSE 'ready' END,
-              specification=EXCLUDED.specification, priority=EXCLUDED.priority, updated_at=now(),
+              specification=CASE WHEN praxis.issue_ledger.replacement IS NULL
+                THEN EXCLUDED.specification ELSE praxis.issue_ledger.specification END,
+              priority=CASE WHEN praxis.issue_ledger.replacement IS NULL
+                THEN EXCLUDED.priority ELSE praxis.issue_ledger.priority END, updated_at=now(),
               reason=CASE WHEN praxis.issue_ledger.stage<>%s THEN praxis.issue_ledger.reason
                 ELSE coalesce(praxis.issue_ledger.history->-1->>'held_reason','admitted again') END,
               since=CASE WHEN praxis.issue_ledger.stage=%s THEN now() ELSE praxis.issue_ledger.since END,
@@ -531,22 +619,33 @@ class Ledger:
                 'at',now(),'reason',CASE WHEN praxis.issue_ledger.engine=''
                   THEN 'adopted legacy ready issue' WHEN praxis.issue_ledger.stage=%s
                   THEN 'admitted again' ELSE 'specification refreshed' END))
-            WHERE praxis.issue_ledger.holder='' AND praxis.issue_ledger.lease_until IS NULL AND (
-                praxis.issue_ledger.stage='ready' AND (
+            WHERE praxis.issue_ledger.holder='' AND praxis.issue_ledger.lease_until IS NULL
+              AND (praxis.issue_ledger.replacement IS NULL
+                   OR praxis.issue_ledger.replacement=EXCLUDED.replacement)
+              AND (
+                praxis.issue_ledger.stage='ready' AND praxis.issue_ledger.replacement IS NULL AND (
                   %s AND praxis.issue_ledger.engine='' AND praxis.issue_ledger.owner='sweep'
                   OR praxis.issue_ledger.engine=%s
-                     AND praxis.issue_ledger.specification IS DISTINCT FROM EXCLUDED.specification)
+                     AND (praxis.issue_ledger.specification IS DISTINCT FROM EXCLUDED.specification
+                          OR EXCLUDED.replacement IS NOT NULL))
                 OR praxis.issue_ledger.stage=%s AND praxis.issue_ledger.engine=%s)
             RETURNING (xmax=0) AS inserted, history->-1->>'reason' AS reason
             """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, specification,
-                  issue.priority, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, adopt_ready, ENGINE,
-                  WITHDRAWN, ENGINE))
-        if not rows:
+                  issue.priority, replacement, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN,
+                  adopt_ready, ENGINE, WITHDRAWN, ENGINE))
+        row = cur.fetchone()
+        if row is None:
+            if replacement is not None:
+                cur.execute("SELECT replacement FROM praxis.issue_ledger WHERE repo=%s AND issue=%s",
+                            (issue.repo, issue.issue))
+                existing = cur.fetchone()
+                if existing is None or existing["replacement"] != replacement:
+                    raise ReplacementRefused("record_mismatch")
             return ""
-        if rows[0]["inserted"]:
+        if row["inserted"]:
             return "admitted"
         return {"specification refreshed": "refreshed", "admitted again": "readmitted"}.get(
-            rows[0]["reason"], "adopted")
+            row["reason"], "adopted")
 
     def withdraw(self, refused: dict[tuple[str, int], str], *, environment: str,
                  now: datetime, before: datetime | None = None) -> int:
@@ -598,12 +697,17 @@ class Ledger:
         engine of this package owns, that no live lease holds and that is not ``done``. The
         history records ``note`` and the stage the row left. Returns that stage, or None.
         """
-        specification = Json(issue.specification())
         if not note.strip():
             raise ValueError("adoption requires a note")
+        replacement = issue.replacement
+        try:
+            issue, specification = self._admission_item(issue)
+        except ReplacementRefused as refused:
+            self._count_intake_refusal(refused.reason)
+            raise
         rows = self._execute("""
             UPDATE praxis.issue_ledger AS l SET
-              stage='ready',engine=%s,owner=%s,lane=%s,specification=%s,priority=%s,reason=%s,
+              stage='ready',engine=%s,owner=%s,lane=%s,specification=%s,priority=%s,replacement=%s,reason=%s,
               since=now(),updated_at=now(),holder='',lease_until=NULL,claim_token='',
               chain_error=false,done_at=NULL,head_sha='',reviewed_sha='',receipt='{}'::jsonb,
               history=l.history || jsonb_build_array(jsonb_build_object(
@@ -612,9 +716,10 @@ class Ledger:
                   WHERE repo=%s AND issue=%s FOR UPDATE) AS old
             WHERE l.repo=old.repo AND l.issue=old.issue
               AND l.engine='' AND l.stage NOT IN ('ready','done') AND l.holder<>%s
+              AND l.replacement IS NULL
               AND (l.lease_until IS NULL OR l.lease_until<=now())
             RETURNING old.stage
-            """, (ENGINE, ENGINE, ENGINE, specification, issue.priority, note, note,
+            """, (ENGINE, ENGINE, ENGINE, specification, issue.priority, replacement, note, note,
                   issue.repo, issue.issue, ENGINE))
         return str(rows[0]["stage"]) if rows else None
 
@@ -1069,7 +1174,7 @@ class Ledger:
         result["refused_drafts"] = refused_drafts([row["evidence"] for row in self._execute("""
             SELECT h->'evidence' evidence FROM praxis.issue_ledger, jsonb_array_elements(history) h
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
-              AND (h->'evidence' ?| array['rejected','invalid_verdicts','done_refusal'])
+              AND (h->'evidence' ?| array['rejected','invalid_verdicts','done_refusal','replacement_refusal'])
             """, (ENGINE, start, end))])
         # Each landing gate whose document proved nothing, by its typed reason code
         # (`evidence.gate_refusal`, `records.GateRefusal`), on the day its entry was written.
@@ -1087,7 +1192,12 @@ class Ledger:
         result["ready"] = self._execute("SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND "
                                         "stage='ready'", (ENGINE,))[0]["n"]
         result["complete_day"] = end <= datetime.now(UTC)
-        metrics = self._execute("SELECT budget_metrics FROM praxis.sweep_day WHERE day=%s", (day,))
+        metrics = self._execute(
+            "SELECT budget_metrics,intake_replacement_refusals FROM praxis.sweep_day WHERE day=%s", (day,))
+        if metrics:
+            counts: Counter[str] = Counter(result["refused_drafts"]["replacement_refusals"])
+            counts.update(metrics[0]["intake_replacement_refusals"])
+            result["refused_drafts"]["replacement_refusals"] = dict(counts)
         result["no_reviewer_waits"] = (metrics[0]["budget_metrics"].get("no_reviewer_waits", {})
                                        if metrics else {})
         result["clean"] = bool(result["complete_day"] and result["landed"] >= 1 and not any(
@@ -1264,6 +1374,7 @@ class Ledger:
                   FROM praxis.issue_ledger l
                   JOIN unnest(%s::text[],%s::int[],%s::jsonb[]) AS f(repo,issue,spec) USING (repo,issue)
                   WHERE l.engine=%s AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
+                    AND l.replacement IS NULL
                     AND NOT l.specification ? 'adopt' AND l.specification IS DISTINCT FROM f.spec
                   ORDER BY l.repo,l.issue FOR UPDATE OF l
                 )

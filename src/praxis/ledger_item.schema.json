@@ -113,6 +113,18 @@
       "title": "Priority",
       "type": "integer"
     },
+    "replacement": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Replacement"
+    },
     "repo": {
       "pattern": "^(?:[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?)(?![\\s\\S])",
       "title": "Repo",

@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 
 from markdown_it import MarkdownIt
 
-from praxis.records import Complexity, Issue, Visibility
+from praxis.records import KEY, Complexity, Issue, Visibility
 
 SPEC_BODY_CHARS = 20_000
 ISSUE_CONTEXT = "Issue context:\n"
@@ -40,6 +40,21 @@ BLOCKED_BY = re.compile(r"^[ \t]*Blocked[- ]by:?[ \t]*(.+)$", re.I | re.M)
 RED_LINE_MARK = "red_line"
 UNCLASSIFIED_MARK = "unclassified"
 OVER_TOOL_CAP_MARK = "over_tool_cap"
+
+# Not `praxis-refile:`: the earlier filer wrote that prefix with a content digest of the same shape
+# into issues still open, which name no stored record and are read from their bodies.
+REFILE_PREFIX = "<!-- praxis-replacement:"
+REFILE_MARKER = re.compile(rf"(?m)^{REFILE_PREFIX}[1-9][0-9]*:({KEY.pattern}) -->[ \t]*\r?$")
+
+
+def refile_marker(original: int, key: str) -> str:
+    """The standalone GitHub issue marker for a filed replacement."""
+    return f"{REFILE_PREFIX}{original}:{key} -->"
+
+
+def refile_reference(body: str) -> re.Match[str] | None:
+    """A single well-formed marker, shared by retry lookup and ordinary intake."""
+    return REFILE_MARKER.search(body) if body.count(REFILE_PREFIX) == 1 else None
 
 
 def _headings(body: str) -> Iterator[tuple[int, int, str, bool]]:
@@ -131,6 +146,10 @@ def specification(
     `generated_files` maps repository-relative path patterns of generated files to the note a
     drafter reads instead of editing them.
     """
+    if REFILE_PREFIX in body:
+        marker = refile_reference(body)
+        # A damaged or ambiguous marker still identifies a refile and must fail closed at admission.
+        return Issue.from_refile(tracker_key, number, marker[1] if marker else "")
     prepared, context = _sections(body, preparer_heading)
     declared = prepared.get("Acceptance", "")[:SPEC_BODY_CHARS].rstrip()
     available = SPEC_BODY_CHARS - len(declared) - (len(ISSUE_CONTEXT) if declared else 0)

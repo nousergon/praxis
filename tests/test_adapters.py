@@ -1947,10 +1947,6 @@ def test_no_close_command_configured_refuses_to_close_and_never_claims_found_don
     assert "found_done" not in adapter.invoke("draft", {**payload(), "claim": "second-claim"})
 
 
-FILE_TOOL = [sys.executable, "-c", "import json, sys; from pathlib import Path; "
-             "request = json.load(sys.stdin); "
-             "Path('../filed.json').write_text(json.dumps(request)); "
-             "print(json.dumps({'filed': True, 'issues': [7, 8]}))"]
 JOB = "to_agent: split (token_limit): draft refused before push: draft response hit the output token limit"
 SPLIT: dict[str, Any] = {"action": "split", "reason": "two halves", "issues": [
     {"title": "Return the total", "changes": {"example.txt": "Write the total on line 1"}, "inputs": [],
@@ -1961,7 +1957,7 @@ SPLIT: dict[str, Any] = {"action": "split", "reason": "two halves", "issues": [
 
 def agent_job(adapter: GitAdapters, answer: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """A codex agent job on the stopped item, its answer `answer`; the payload and the draft result."""
-    adapter.config.update(close_command=CLOSE_TOOL, file_command=FILE_TOOL)
+    adapter.config.update(close_command=CLOSE_TOOL)
     rows = [{"type": "item.completed", "item": {"type": "agent_message", "text": answer}},
             {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}]
     adapter.models["codex"]["draft_argv"] = [sys.executable, "-c", (
@@ -2105,7 +2101,6 @@ def test_an_agent_job_that_changes_files_is_refused_and_pushes_nothing(
     repository: Repository,
 ) -> None:
     adapter, _, remote = repository
-    adapter.config.update(file_command=FILE_TOOL)  # the fixture's codex writes example.txt
     p = payload()
     p.update(lane="codex", run_id="test-run", job=JOB)
     result = adapter.invoke("draft", p)
@@ -2167,15 +2162,36 @@ def test_a_proposal_review_records_that_the_proposal_met_the_contract(
     assert adapter.invoke("review", p)["proposal_checked"] is True
 
 
-def test_file_sends_the_stop_and_proposal_to_the_file_command(repository: Repository) -> None:
+def test_file_passes_typed_records_to_the_native_github_transport(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from praxis import github
+    from praxis.records import FiledIssue, FileReceipt, Replacement
+
     adapter, _, _ = repository
     p, result = agent_job(adapter, json.dumps(SPLIT))
-    p.update(head=result["base"], proposal=result["proposal"])
-    assert adapter.invoke("file", p)["issues"] == [7, 8]
-    sent = json.loads((Path(adapter.config["worktrees"]) / "filed.json").read_text())
-    assert sent == {"repo": "tracker", "issue": 1, "stop": JOB, "proposal": result["proposal"]}
-    del adapter.config["file_command"]
-    with pytest.raises(Exception, match="no file command configured"):
+    documents = [row["record"] for row in result["proposal"]["issues"]]
+    p.update(head=result["base"], replacements=documents)
+    adapter.config["github"] = {"tracker_repo": "example/tracker"}
+
+    def transport(*_args: object) -> object:
+        pytest.fail("the stub filer owns the transport")
+
+    def file_issues(client: github.Transport, tracker: str, number: int,
+                    records: list[Replacement]) -> FileReceipt:
+        assert client is transport
+        assert (tracker, number) == ("example/tracker", 1)
+        assert records == [Replacement.model_validate(document) for document in documents]
+        return FileReceipt(filed=True, issues=[
+            FiledIssue(issue=number, key=record.key()) for number, record in enumerate(records, 7)])
+
+    adapter.github = transport
+    monkeypatch.setattr(github, "file_issues", file_issues)
+    receipt = adapter.file(p)
+    assert isinstance(receipt, FileReceipt)
+    assert adapter.invoke("file", p) == receipt.model_dump(mode="json")
+    p["tracker_repo"] = "somewhere-else"
+    with pytest.raises(Exception, match="filing requires the configured GitHub tracker"):
         adapter.invoke("file", p)
 
 
@@ -2471,7 +2487,7 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
         assert (record["head"], record["locations"], record["dropped"]) == (head, [], {"invalid_verdict": 1})
     assert ledger.daily(datetime.now(UTC).date())["refused_drafts"] == {
         "located": form == "json", "unlocated": form == "plain", "dropped": record["dropped"],
-        "invalid_verdicts": {}, "done_refusals": {}}
+        "invalid_verdicts": {}, "done_refusals": {}, "replacement_refusals": {}}
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert run("other-api") == "needs_fix"  # The retry, by another model: it changes nothing.
     assert ledger.requeue_outcomes([("example/project", 1)], reason="retry", now=datetime.now(UTC),

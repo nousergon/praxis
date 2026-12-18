@@ -54,11 +54,21 @@ for reconciliation without recording terminal success.
 A split or rewrite proposes one acceptance result per replacement issue. The proposer names the
 files to edit, the changes to make, any needed files at the current base, and a concrete file,
 named test, command or S3 object key with its expected result. Missing inputs or an invalid
-proposal produce `spec_blocked` before review or filing. Praxis renders the checked proposal into
-issue bodies, sends them to an opposite-family reviewer at the exact base, and uses the operator's
-native `file_command` on a pass. The command receives the tracker repository, issue, stop and
-proposal as JSON and must answer `"filed": true`;
-it files the issues where intake admits them and retires the original, and the row ends `refiled`.
+proposal produce `spec_blocked` before review or filing. Each checked replacement is a typed
+`records.Replacement`. Praxis sends its rendered title and body to an opposite-family reviewer at
+the exact base. On a pass it stores the record, including the inherited issue policy, in
+`praxis.replacement` under the SHA-256 of its canonical JSON.
+
+Native filing uses the GitHub transport and `native.github.tracker_repo`. Each child carries
+`<!-- praxis-replacement:<original>:<record key> -->`, which identifies the issue on a retry. Once the
+original is closed, the filer returns a `records.FileReceipt` mapping issue numbers to record keys.
+
+Ordinary intake reads the marker, and receipt admission reads the same key from the receipt. Both
+resolve the stored record in the ledger, which writes its specification and keeps the key in
+`issue_ledger.replacement`. Refresh skips keyed rows. A filing exception, invalid receipt, dropped
+key or missing, invalid or mismatched record stops the reviewed proposal with `filing uncertain`.
+Intake refuses unreadable keys before inserting a child. Both paths count refusals by code in
+`refused_drafts.replacement_refusals`.
 That reviewer decides only what the contract leaves open: whether the proposal answers the stop and
 its issues together cover the original acceptance, and whether each issue says what to change in its
 named files and how that is checked. The contract already settled the form (writable files, one

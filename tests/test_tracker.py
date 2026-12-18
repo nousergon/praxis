@@ -3,13 +3,13 @@ reviewed refiling."""
 from __future__ import annotations
 
 import copy
-from pathlib import Path
 from typing import Any
 
 import pytest
 
 from praxis import issue_spec
 from praxis.github import GitHubError, close_issue, close_landed, file_issues
+from praxis.records import Acceptance, FiledIssue, FileReceipt, ProposedIssue, Replacement, ReplacementPolicy
 
 TRACKER = "example/tracker"
 ISSUE = f"/repos/{TRACKER}/issues/7"
@@ -185,87 +185,71 @@ class FilingApi:
         return copy.deepcopy(self.original)
 
 
-def filing_request() -> dict[str, Any]:
-    return {"repo": "tracker", "issue": 7, "proposal": {"action": "rewrite", "issues": [{
-        "title": "Fix the queue", "body": "Repo: app\n\n## Files\n`queue.py`\n"
-        "## Acceptance\nThe queue drains.\n## Checks\n`pytest tests/test_queue.py`\nComplexity: low"}]}}
+def replacement(priority: int = 99) -> Replacement:
+    return Replacement(repo=APP, policy=ReplacementPolicy(priority=priority), issue=ProposedIssue(
+        title="Fix the queue", changes={"queue.py": "Drain pending items in order"}, inputs=[],
+        acceptance=Acceptance(kind="command", target="make check-queue", expected="exit status 0")))
 
 
-def file(api: FilingApi, request: dict[str, Any], checkout: Path | None = None) -> dict[str, Any]:
-    def exists(name: str, path: str) -> bool:
-        return checkout is not None and name == "app" and issue_spec.holds(checkout, path)
-
-    return file_issues(api, TRACKER, request, targets={"app": APP}, exists=exists, repo_org="example")
-
-
-def test_file_command_retries_interrupted_close_without_duplicate_replacements() -> None:
+def test_filing_retries_interrupted_close_without_duplicate_replacements() -> None:
     api = FilingApi()
+    record = replacement()
     api.fail_close = True
     with pytest.raises(GitHubError):
-        file(api, filing_request())
+        file_issues(api, TRACKER, 7, [record])
     api.fail_close = False
-    receipt = file(api, filing_request())
-    assert receipt == {"filed": True, "issues": [100], "original": 7}
+    receipt = file_issues(api, TRACKER, 7, [record])
+    assert receipt == FileReceipt(filed=True, issues=[FiledIssue(issue=100, key=record.key())])
+    assert file_issues(api, TRACKER, 7, [record]) == receipt
     assert len(api.children) == 1
-    assert api.children[0]["labels"] == ["P0", "ready:agent", "complexity:low"]
-    assert "Replaces #7." in api.children[0]["body"]
+    assert api.children[0]["labels"] == ["P0", "ready:agent", "complexity:mid"]
+    assert api.children[0]["title"] == record.issue.title
+    marker = f"<!-- praxis-replacement:7:{record.key()} -->"
+    assert api.children[0]["body"] == f"{record.body()}\n\nReplaces #7.\n{marker}"
     assert "https://example.invalid/issues/100" in api.comments[-1]
     assert len(api.comments) == 1
     assert api.original["state"] == "closed"
 
 
-def test_a_replacement_already_filed_with_the_same_title_and_body_is_never_filed_again() -> None:
+def test_a_retry_with_the_same_title_and_body_but_a_different_key_never_rebinds() -> None:
     api = FilingApi()
-    file(api, filing_request())
-    api.original["state"] = "open"
-    assert file(api, filing_request())["issues"] == [100]
-    assert len(api.children) == 1
-    renamed = filing_request()
-    renamed["proposal"]["issues"][0]["title"] = "Fix the queue order"
-    api.original["state"] = "open"
-    assert file(api, renamed)["issues"] == [101]
+    original, different = replacement(), replacement(priority=1)
+    assert original.body() == different.body()
+    assert original.issue.title == different.issue.title
+    assert original.key() != different.key()
+    assert file_issues(api, TRACKER, 7, [original]).issues == [FiledIssue(issue=100, key=original.key())]
+    assert api.original["state"] == "closed"
+    assert file_issues(api, TRACKER, 7, [different]).issues == [FiledIssue(issue=101, key=different.key())]
+    assert file_issues(api, TRACKER, 7, [original]).issues == [FiledIssue(issue=100, key=original.key())]
+    assert len(api.children) == 2
 
 
-@pytest.mark.parametrize("failure", ["repo", "pull", "missing_checks", "changed_target", "count", "title"])
-def test_file_command_refuses_invalid_replacements_before_writing(failure: str) -> None:
+@pytest.mark.parametrize("failure", ["repo", "pull", "empty", "duplicate"])
+def test_filing_refuses_an_invalid_tracker_issue_or_replacement_batch(failure: str) -> None:
     api = FilingApi()
-    request = filing_request()
-    replacement = request["proposal"]["issues"][0]
-    if failure == "repo":
-        request["repo"] = "example/other"
-    elif failure == "pull":
+    record = replacement()
+    if failure == "pull":
         api.original["pull_request"] = {}
-    elif failure == "missing_checks":
-        replacement["body"] = "Repo: app\n## Files\n`a.py`\n## Acceptance\nWorks"
-    elif failure == "changed_target":
-        replacement["body"] = replacement["body"].replace("Repo: app", "Repo: other")
-    elif failure == "count":
-        request["proposal"]["action"] = "split"
-    else:
-        replacement["title"] = "x" * 201
+    records = {"empty": [], "duplicate": [record, record]}.get(failure, [record])
     with pytest.raises(ValueError):
-        file(api, request)
+        file_issues(api, "tracker" if failure == "repo" else TRACKER, 7, records)
     assert not api.children and not api.comments
     assert api.original["state"] == "open"
 
 
-def test_checkable_proposal_keeps_the_inferred_target_and_instructions_for_intake(tmp_path: Path) -> None:
+def test_tracker_marker_is_the_same_reference_read_by_intake() -> None:
     api = FilingApi()
-    (tmp_path / "queue.py").touch()
-    api.original["body"] = "## Files\n- `queue.py`"
-    request = filing_request()
-    request["proposal"]["issues"][0]["body"] = (
-        "Repo: example/app\n\n## Files\n- `queue.py`\n- `Makefile`\n\n"
-        "## Checks\n- `make check-queue`\n\n## Acceptance\n"
-        "Done when the command `make check-queue` has this result: exit status 0\n\n"
-        "### Implementation\n- `queue.py`: drain pending items in order\n"
-        "- `Makefile`: add the check-queue target"
-    )
-    assert file(api, request, tmp_path)["filed"]
-    body = api.children[0]["body"]
-    spec = issue_spec.specification(body, 100, tracker_key=TRACKER, target=APP)
-    assert spec.files == ["queue.py", "Makefile"]
-    assert spec.checks == ["make check-queue"]
-    assert "exit status 0" in spec.acceptance[0]
-    assert "drain pending items in order" in spec.acceptance[0]
-    assert issue_spec.repo_lines(body, repo_org="example") == {"app"}
+    record = replacement()
+    file_issues(api, TRACKER, 7, [record])
+    spec = issue_spec.specification(api.children[0]["body"], 100, tracker_key=TRACKER, target=APP)
+    assert spec.replacement == record.key()
+
+
+def test_filing_refuses_to_retry_an_ambiguous_marker() -> None:
+    api = FilingApi()
+    record = replacement()
+    file_issues(api, TRACKER, 7, [record])
+    api.children[0]["body"] += f"\n{issue_spec.refile_marker(7, replacement(priority=1).key())}"
+    with pytest.raises(GitHubError, match="marker is ambiguous"):
+        file_issues(api, TRACKER, 7, [record])
+    assert len(api.children) == 1
