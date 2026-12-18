@@ -37,7 +37,7 @@ from praxis.ledger import (
     rejected,
 )
 from praxis.models import Meter, argv, uncapped_until
-from praxis.process import STDOUT_BYTES, CommandFailed, child_environment, failure_tail
+from praxis.process import GITHUB_STEPS, STDOUT_BYTES, CommandFailed, child_environment, failure_tail
 from praxis.records import (
     COMPLEXITIES,
     FILE_RECEIPT,
@@ -116,7 +116,7 @@ class CommandAdapters:
     Subprocess groups are killed on timeout so a child cannot continue landing.
     """
     def __init__(self, commands: dict[str, list[str]], timeout_seconds: int, *,
-                 redesign_token_env: str | None = None) -> None:
+                 github_token_env: str | None = None) -> None:
         required = {"budget", "draft", "review", "check", "land"}
         optional = {"state", "probe", "release", "close", "file", "redesign"}
         if not required <= set(commands) <= required | optional or not all(map(argv, commands.values())):
@@ -126,7 +126,7 @@ class CommandAdapters:
             raise ValueError("invalid command timeout")
         self.commands = commands
         self.timeout_seconds = timeout_seconds
-        self.redesign_token_env = redesign_token_env
+        self.github_token_env = github_token_env
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         """The step's result: the child's whole stdout as one JSON object. A child that failed writes
@@ -134,7 +134,9 @@ class CommandAdapters:
         carries a landing gate's refusal code as `CommandFailed.gate_refusal`; one that wrote no such
         record is an unclassified child failure. Stderr is never read."""
         # A temporary file bounds Python memory; stdout over STDOUT_BYTES is refused by its size.
-        extra = (self.redesign_token_env,) if step == "redesign" and self.redesign_token_env else ()
+        # The GitHub token reaches only the steps that call GitHub (adapters.GITHUB_STEPS), never a
+        # model step: every other child gets the bare environment.
+        extra = (self.github_token_env,) if step in GITHUB_STEPS and self.github_token_env else ()
         with tempfile.TemporaryFile() as output:
             with subprocess.Popen(self.commands[step], stdin=subprocess.PIPE, stdout=output,
                                   stderr=subprocess.DEVNULL, start_new_session=True,
@@ -1021,7 +1023,7 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     drafters, reviewers = roles(config, models, args, draft_order(config, now, models))
     spool = config.get("native", {}).get("trace_spool")
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
-                  CommandAdapters(commands, timeout, redesign_token_env=token_env),
+                  CommandAdapters(commands, timeout, github_token_env=token_env),
                   lease_seconds=lease, models=models,
                   trace_spool=Path(spool) if spool else None, drafters=drafters, reviewers=reviewers,
                   item=args.item, review_waiver=waiver(config, models, args),
