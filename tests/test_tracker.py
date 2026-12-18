@@ -204,7 +204,7 @@ def test_filing_retries_interrupted_close_without_duplicate_replacements() -> No
     assert len(api.children) == 1
     assert api.children[0]["labels"] == ["P0", "ready:agent", "complexity:mid"]
     assert api.children[0]["title"] == record.issue.title
-    marker = f"<!-- praxis-refile:7:{record.key()} -->"
+    marker = f"<!-- praxis-replacement:7:{record.key()} -->"
     assert api.children[0]["body"] == f"{record.body()}\n\nReplaces #7.\n{marker}"
     assert "https://example.invalid/issues/100" in api.comments[-1]
     assert len(api.comments) == 1

@@ -60,7 +60,7 @@ the exact base. On a pass it stores the record, including the inherited issue po
 `praxis.replacement` under the SHA-256 of its canonical JSON.
 
 Native filing uses the GitHub transport and `native.github.tracker_repo`. Each child carries
-`<!-- praxis-refile:<original>:<record key> -->`, which identifies the issue on a retry. Once the
+`<!-- praxis-replacement:<original>:<record key> -->`, which identifies the issue on a retry. Once the
 original is closed, the filer returns a `records.FileReceipt` mapping issue numbers to record keys.
 
 Ordinary intake reads the marker, and receipt admission reads the same key from the receipt. Both

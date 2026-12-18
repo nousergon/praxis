@@ -1466,7 +1466,7 @@ def test_ordinary_intake_counts_missing_invalid_mismatched_or_dropped_keys(ledge
         (issue_spec.refile_marker(1, "c" * 64), "record_missing"),
         (issue_spec.refile_marker(1, "a" * 64), "record_invalid"),
         (issue_spec.refile_marker(1, "b" * 64), "record_mismatch"),
-        ("<!-- praxis-refile:1: -->", "key_dropped"),
+        ("<!-- praxis-replacement:1: -->", "key_dropped"),
     ]:
         parsed = issue_spec.specification(body, 7, tracker_key="example/project", target="example/other")
         with pytest.raises(ReplacementRefused, match=why):

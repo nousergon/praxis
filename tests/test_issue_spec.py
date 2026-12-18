@@ -218,3 +218,18 @@ def test_target_resolution_prefers_explicit_routes_then_checkout_matches(
         return path in checkout_files[repo]
 
     assert issue_spec.target_of(body, files, own, routes, exists, repo_org="example") == expected
+
+
+def test_an_issue_the_earlier_filer_marked_is_read_from_its_body_not_refused_as_a_replacement() -> None:
+    """The earlier filer wrote `<!-- praxis-refile:<n>:<64-hex digest> -->` into issues still open.
+    The digest names no stored record, so reading it as a replacement key would refuse every one of
+    them as record_missing; they are read from their bodies, and only the new marker is a key."""
+    body = ("## Files\n`example.py`\n## Checks\n`pytest`\n## Acceptance\nWorks\n\nReplaces #7.\n"
+            f"<!-- praxis-refile:7:{'d' * 64} -->")
+    row = issue_spec.specification(body, 9, tracker_key=TRACKER, target=APP)
+    assert (row.files, row.checks) == (["example.py"], ["pytest"])
+    assert row == issue_spec.specification(body.replace("praxis-refile", "unrelated"), 9,
+                                           tracker_key=TRACKER, target=APP)
+    marker = issue_spec.refile_marker(7, "d" * 64)
+    keyed = issue_spec.specification(marker, 9, tracker_key=TRACKER, target=APP)
+    assert keyed != row and keyed == Issue.from_refile(TRACKER, 9, "d" * 64)

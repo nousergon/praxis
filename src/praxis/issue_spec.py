@@ -41,7 +41,9 @@ RED_LINE_MARK = "red_line"
 UNCLASSIFIED_MARK = "unclassified"
 OVER_TOOL_CAP_MARK = "over_tool_cap"
 
-REFILE_PREFIX = "<!-- praxis-refile:"
+# Not `praxis-refile:`: the earlier filer wrote that prefix with a content digest of the same shape
+# into issues still open, which name no stored record and are read from their bodies.
+REFILE_PREFIX = "<!-- praxis-replacement:"
 REFILE_MARKER = re.compile(rf"(?m)^{REFILE_PREFIX}[1-9][0-9]*:({KEY.pattern}) -->[ \t]*\r?$")
 
 
