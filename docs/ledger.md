@@ -55,21 +55,20 @@ A split or rewrite proposes one acceptance result per replacement issue. The pro
 files to edit, the changes to make, any needed files at the current base, and a concrete file,
 named test, command or S3 object key with its expected result. Missing inputs or an invalid
 proposal produce `spec_blocked` before review or filing. Each checked replacement is a typed
-`records.Replacement` (its target repository and proposed issue) with the title and Markdown body
-rendered from it for people; Praxis sends them to an opposite-family reviewer at the exact base and,
-on a pass, stores each record in `praxis.replacement` under its key (the SHA-256 of its canonical
-JSON) before the operator's native `file_command` runs. The command receives the tracker repository,
-issue, stop and proposal, each issue with its `key`, as JSON, files the issues in the tracker
-repository and retires the original. Its stdout is one `records.FileReceipt`:
-`{"filed": true, "issues": [{"issue": <number>, "key": <key>}, ...]}`, every key sent answered once.
-Praxis then admits each filed issue itself, its files, checks and acceptance read from the record its
-key names (`Ledger.replacements`, `model_validate_json` over the stored JSONB), never from the body,
-and the row ends `refiled`. The admitted row keeps the key (`issue_ledger.replacement`), so a later
-intake that reads the issue's body never rewrites its specification. A receipt that is not a
-`FileReceipt` (`receipt_invalid`), whose keys are not the keys sent (`key_dropped`), or a key whose
-record is absent, invalid or not the record it names (`record_missing`, `record_invalid`,
-`record_mismatch`) admits nothing: the item stops for a person to reconcile the tracker, and the
-daily `refused_drafts.replacement_refusals` counts it by that code.
+`records.Replacement`. Praxis sends its rendered title and body to an opposite-family reviewer at
+the exact base. On a pass it stores the record, including the inherited issue policy, in
+`praxis.replacement` under the SHA-256 of its canonical JSON.
+
+Native filing uses the GitHub transport and `native.github.tracker_repo`. Each child carries
+`<!-- praxis-refile:<original>:<record key> -->`, which identifies the issue on a retry. Once the
+original is closed, the filer returns a `records.FileReceipt` mapping issue numbers to record keys.
+
+Ordinary intake reads the marker, and receipt admission reads the same key from the receipt. Both
+resolve the stored record in the ledger, which writes its specification and keeps the key in
+`issue_ledger.replacement`. Refresh skips keyed rows. A filing exception, invalid receipt, dropped
+key or missing, invalid or mismatched record stops the reviewed proposal with `filing uncertain`.
+Intake refuses unreadable keys before inserting a child. Both paths count refusals by code in
+`refused_drafts.replacement_refusals`.
 That reviewer decides only what the contract leaves open: whether the proposal answers the stop and
 its issues together cover the original acceptance, and whether each issue says what to change in its
 named files and how that is checked. The contract already settled the form (writable files, one

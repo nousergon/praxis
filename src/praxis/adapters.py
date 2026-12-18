@@ -21,6 +21,7 @@ from urllib.error import URLError
 
 from pydantic import ValidationError
 
+from praxis import github
 from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE
@@ -55,6 +56,7 @@ from praxis.records import (
     DoneCheck,
     DoneClaim,
     DropReason,
+    FileReceipt,
     GateNoVerdict,
     GatePassed,
     GateRefusal,
@@ -165,7 +167,7 @@ FAILURE_CHARS = 1500
 #: An agent job (`ledger.Claim.job`): an item stopped for an agent, briefed with its stop instead of
 #: the implementation task. It changes no file. It closes the issue through a typed done claim
 #: (NO_CHANGE), or proposes replacement issues (PROPOSAL) that a reviewer of another family
-#: checks before the operator's `file_command` files them for intake.
+#: checks before Praxis files them in the tracker.
 AGENT_JOB = ("This issue stopped for an agent. Do not implement it and change no files. Its stop, as "
              "`to_agent: <action> (<code>): <evidence>`:\n")
 #: The largest diff a reviewer is sent whole; a larger draft is refused unreviewed (`review`). It
@@ -1100,7 +1102,7 @@ class GitAdapters:
                         "family": family, "reason": why + note}
             why += f"; done evidence not verifiable: {missing}"
         if job:
-            # An agent job never pushes: a proposal goes to review and the file command, else it ends
+            # An agent job never pushes: a proposal goes to review and filing, else it ends
             # with why it proposed nothing.
             offer, wrong = None, claim if isinstance(claim, str) else ""
             if isinstance(claim, Proposal):
@@ -1110,7 +1112,7 @@ class GitAdapters:
                                           base, "--", path) == "blob",
                     unpushable,
                 )
-            if offer and self.config.get("file_command"):
+            if offer:
                 return {"drafted": False, "pushed": False, "proposal": offer, "base": base,
                         "family": family, "reason": why + note}
             why = (f"spec_blocked: proposal: {wrong}" if wrong else
@@ -1217,19 +1219,15 @@ class GitAdapters:
             raise ValueError("close receipt is missing or does not say closed")
         return receipt
 
-    def file(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """File an agent job's reviewed split or rewrite: the operator's `file_command`, given the
-        tracker repository, the issue, its stop and the proposal (each issue with its record `key`)
-        as JSON on stdin. It files the proposed issues in the tracker repository and retires the
-        original; its stdout is one JSON document, the receipt the runner reads as a
-        `records.FileReceipt` (`run.Runner.admit_filed`)."""
-        argv = self.config.get("file_command")
-        if not argv:
-            raise Refusal("no file command configured")
-        _, tree = self.pinned(payload)
-        request = {"repo": payload["tracker_repo"], "issue": payload["tracker_issue"],
-                   "stop": payload["job"], "proposal": payload["proposal"]}
-        return json.loads(self.command(list(argv), tree, json.dumps(request)))
+    def file(self, payload: dict[str, Any]) -> FileReceipt:
+        """File the reviewed records over the same native transport as landing."""
+        settings = self.config.get("github")
+        tracker = settings.get("tracker_repo") if _is_dict(settings) else None
+        if not isinstance(tracker, str) or payload["tracker_repo"] not in (tracker, tracker.split("/")[-1]):
+            raise Refusal("filing requires the configured GitHub tracker")
+        self.pinned(payload)
+        replacements = [Replacement.model_validate(record) for record in payload["replacements"]]
+        return github.file_issues(self.github_transport(), tracker, payload["tracker_issue"], replacements)
 
     def changed_paths(self, tree: Path, base: str) -> set[str]:
         """Git paths differing from the base, including untracked files."""
@@ -1625,7 +1623,7 @@ class GitAdapters:
             case "close":
                 return self.close(payload)
             case "file":
-                return self.file(payload)
+                return self.file(payload).model_dump(mode="json")
             case "redesign":
                 return self.redesign(payload)
             case _:

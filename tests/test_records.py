@@ -189,7 +189,8 @@ VALID: dict[str, dict[str, Any]] = {
         "repo": "example/project", "issue": 1, "files": ["src/example.py", "docs/a b.md"],
         "checks": ["pytest"], "acceptance": ["Works"], "visibility": "public", "complexity": "low",
         "priority": 1, "target_repo": "owner/name", "defaults": ["complexity defaulted to mid"],
-        "marks": ["red_line"], "adopt": {"pull": 1, "branch": "b", "head": HEAD, "author_family": "one"}},
+        "marks": ["red_line"], "adopt": {"pull": 1, "branch": "b", "head": HEAD, "author_family": "one"},
+        "replacement": "a" * 64},
     "work_policy.schema.json": {
         "lanes": [{"lane": "a", "draft": ["low"], "visibility": ["public"], "decline": ["red_line"]}],
         "metadata": [{"model": "a", "complexity": "low", "visibility": "public", "ruling": "r",

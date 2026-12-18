@@ -34,7 +34,6 @@ from praxis.ledger import (
     Ledger,
     LostLease,
     ReasonCode,
-    TerminalStage,
     rejected,
 )
 from praxis.models import Meter, argv, uncapped_until
@@ -52,7 +51,8 @@ from praxis.records import (
     ProbeReport,
     Refused,
     Replacement,
-    ReplacementRefusal,
+    ReplacementPolicy,
+    ReplacementRefused,
     ReviewStepResult,
     StepFailure,
     validated,
@@ -75,12 +75,10 @@ def _is_list(value: object) -> TypeGuard[list[object]]:
 
 #: The no-change outcomes a draft step may end with instead of a draft: a found-done claim, or an agent
 #: job's split or rewrite proposal. Found-done claims use the deterministic landing gate at the
-#: current base; proposals use an opposite-family reviewer. Then the operator carries out the
-#: command: (step, receipt key, terminal stage,
-#: the name its reasons give it).
-SETTLED: dict[SettledKind, tuple[str, str, TerminalStage, str]] = {
-    "found_done": ("close", "closed", FOUND_DONE, "found done"),
-    "proposal": ("file", "filed", REFILED, "proposal"),
+#: current base; proposals use an opposite-family reviewer. Each names its effectful step.
+SETTLED: dict[SettledKind, tuple[str, str]] = {
+    "found_done": ("close", "found done"),
+    "proposal": ("file", "proposal"),
 }
 #: What a failed effectful step leaves uncertain, added to its chain-error reason (`ledger.REASONS`).
 UNCERTAIN = {"land": "; landing uncertain; reconcile remote before retry",
@@ -804,7 +802,7 @@ class Runner:
                reviewers: list[str]) -> tuple[str, str]:
         """Close an evidenced already-done claim on its current-base landing gate, without a model.
         A split or rewrite proposal still requires an opposite-family review before filing."""
-        step, said, stage, name = SETTLED[kind]
+        step, name = SETTLED[kind]
         base, found = draft.get("base", ""), draft[kind]
         if not isinstance(base, str) or not SHA.fullmatch(base):
             raise ValueError(f"{name} requires the exact base it was made at")
@@ -837,56 +835,45 @@ class Runner:
                     or review.get("family") == self.draft_family or review.get("verdict") != "pass"):
                 return "needs_fix", self.fail(claim, review, reason=PROPOSAL_REFUSED)
             evidence = {"proposal": found, "review": review}
-            # The typed records are stored before filing, so every filed issue's record is there
-            # to be admitted by its key (`admit_filed`), never from the body.
-            keys = self.ledger.record_replacements(
-                [Replacement.model_validate_json(json.dumps(issue["record"])) for issue in found["issues"]])
-            payload[kind] = {**found, "issues": [{**issue, "key": key}
-                                                 for issue, key in zip(found["issues"], keys, strict=True)]}
-            return self.admit_filed(claim, self.call(claim, step, payload), keys, base, evidence)
+            try:
+                original = claim.specification
+                policy = ReplacementPolicy(
+                    visibility=original["visibility"], complexity=original["complexity"],
+                    priority=original.get("priority", 99), marks=list(original.get("marks", ())))
+                replacements = [Replacement.model_validate({**issue["record"], "policy": policy})
+                                for issue in found["issues"]]
+                keys = self.ledger.record_replacements(replacements)
+                payload["replacements"] = [record.model_dump(mode="json") for record in replacements]
+                receipt = self.admit_filed(claim, self.call(claim, step, payload), keys)
+            except LostLease:
+                raise
+            except Exception as exc:  # noqa: BLE001 - every uncertain filing requires reconciliation.
+                why = exc.reason if isinstance(exc, ReplacementRefused) else "receipt_invalid"
+                evidence.update(replacement_refusal=why, filing_error=type(exc).__name__)
+                reason = f"replacement {why}" + UNCERTAIN["file"]
+                return "needs_fix", self.fail(claim, evidence, reason=reason)
+            self.ledger.advance(claim, REFILED, head=base, receipt=receipt, evidence=evidence)
+            return REFILED, ""
         receipt = self.call(claim, step, payload)
-        if receipt.get(said) is False and isinstance(receipt.get("reason"), str):
+        if receipt.get("closed") is False and isinstance(receipt.get("reason"), str):
             return "needs_fix", self.fail(claim, receipt,
                                           reason=f"{name} refused before {step}: {receipt['reason']}")
-        if receipt.get(said) is not True:
-            raise ValueError(f"{step} receipt is missing or does not say {said}")
-        self.ledger.advance(claim, stage, head=base, receipt=receipt, reason=reason, evidence=evidence)
-        return stage, reason
+        if receipt.get("closed") is not True:
+            raise ValueError("close receipt is missing or does not say closed")
+        self.ledger.advance(claim, FOUND_DONE, head=base, receipt=receipt, reason=reason, evidence=evidence)
+        return FOUND_DONE, reason
 
-    def admit_filed(self, claim: Claim, receipt: dict[str, Any], keys: list[str], base: str,
-                    evidence: dict[str, Any]) -> tuple[str, str]:
-        """Admit each issue the file command filed from the typed record its key names
-        (`Ledger.replacements`), then end the item `refiled`. The receipt must be a whole
-        `records.FileReceipt` whose keys are exactly the keys sent; otherwise, or when a key's record
-        cannot be read, nothing is admitted and the item stops for a person with the refusal's code,
-        counted daily (`refused_drafts.replacement_refusals`): the issues may already be filed."""
+    def admit_filed(self, claim: Claim, receipt: object, keys: list[str]) -> dict[str, Any]:
+        """Validate the whole receipt and admit each child through the keyed ledger writer."""
         try:
             filed = FILE_RECEIPT.validate_python(receipt)
-        except ValidationError:
-            filed = None
-        records: dict[str, Replacement | ReplacementRefusal] = {}
-        why: ReplacementRefusal | None = "receipt_invalid"
-        if filed is not None:
-            why = "key_dropped"
-            if sorted(item.key for item in filed.issues) == sorted(keys):
-                records = self.ledger.replacements(keys)
-                why = next((r for r in records.values() if isinstance(r, str)), None)
-        if filed is None or why is not None:
-            return "needs_fix", self.fail(claim, {**evidence, "receipt": receipt, "replacement_refusal": why},
-                                          reason=f"replacement {why}" + UNCERTAIN["file"])
-        original = claim.specification
-        for item in filed.issues:
-            record = records[item.key]
-            assert isinstance(record, Replacement)
-            spec = record.specification()
-            self.ledger.admit(Issue(
-                repo=claim.repo, issue=item.issue, files=spec["files"], checks=spec["checks"],
-                acceptance=spec["acceptance"], visibility=original["visibility"],
-                complexity=original["complexity"], priority=original.get("priority", 99),
-                marks=original.get("marks", ()),
-                target_repo="" if record.repo == claim.repo else record.repo), replacement=item.key)
-        self.ledger.advance(claim, REFILED, head=base, receipt=receipt, evidence=evidence)
-        return REFILED, ""
+        except ValidationError as exc:
+            raise ReplacementRefused("receipt_invalid") from exc
+        if sorted(item.key for item in filed.issues) != sorted(keys):
+            raise ReplacementRefused("key_dropped")
+        self.ledger.assert_owned(claim)
+        self.ledger.admit_replacements(claim.repo, filed.issues)
+        return filed.model_dump(mode="json")
 
     def reconcile(self, inspect: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, int]:
         """Settle every item waiting at `pending_merge` from the operator's `state` step: merged lands
@@ -1025,9 +1012,11 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
         commands = raw_commands
     models = table(config.get("models"))
     agents: list[str] = config.get("agent_lanes") or []
-    if agents and "native" in config and not all(config["native"].get(k) for k in ("close_command",
-                                                                                   "file_command")):
-        raise ValueError("agent lanes need the native close_command and file_command")
+    if agents and "native" in config:
+        native = config["native"]
+        github = native.get("github")
+        if not native.get("close_command") or not _is_dict(github) or not github.get("tracker_repo"):
+            raise ValueError("agent lanes need native close_command and github.tracker_repo")
     now = datetime.now(UTC)
     drafters, reviewers = roles(config, models, args, draft_order(config, now, models))
     spool = config.get("native", {}).get("trace_spool")

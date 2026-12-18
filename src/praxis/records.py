@@ -249,10 +249,19 @@ class Issue:
     #: The operator's classes for this item (e.g. `red_line`); a model row's `decline` never claims them.
     marks: Annotated[Sequence[Mark], UNIQUE] = ()
     adopt: Adoption | None = None
+    #: The tracker marker travels through intake and is stored only in the ledger key column.
+    replacement: str | None = None
+
+    @classmethod
+    def from_refile(cls, repo: str, issue: int, key: str) -> Issue:
+        """An intake reference. Admission resolves its specification before validation."""
+        return cls(repo=repo, issue=issue, files=[], checks=[], acceptance=[],
+                   visibility="private", complexity="low", replacement=key)
 
     def specification(self) -> dict[str, Any]:
         """The validated record as the ledger writes it: the value checked is the value stored."""
         values = ISSUE.dump_python(self.validate(), mode="json")
+        del values["replacement"]
         if self.adopt is None:
             del values["adopt"]
         return values
@@ -501,21 +510,32 @@ class Proposal(BaseModel):
     reason: str = ""
 
 
+class ReplacementPolicy(BaseModel):
+    """The original item's policy inherited by its reviewed children."""
+    model_config = CONTRACT
+    visibility: Visibility = "private"
+    complexity: Complexity = "low"
+    priority: Whole = 99
+    marks: Annotated[list[Mark], UNIQUE] = Field(default_factory=list)
+
+
+class ReplacementSpecification(TypedDict):
+    files: list[str]
+    checks: list[str]
+    acceptance: list[str]
+
+
 class Replacement(BaseModel):
-    """A reviewed replacement issue: the repository it targets and the typed issue an agent job
-    proposed. The one home of a replacement's specification: the runner stores it under `key`
-    before filing (`Ledger.record_replacements`), the operator files the Markdown `body` rendered
-    from it for people and answers each issue's number with its key (`FileReceipt`), and the runner
-    admits each filed issue from the record that key names (`Ledger.replacements`), never from the
-    body (2026-12-16: a proposal whose files were
-    `service.conf` and `schema.custom` came back from the body as `service.conf` alone)."""
+    """The reviewed issue and its target. The tracker renders it for people and carries its key."""
     model_config = CONTRACT
     repo: Annotated[str, _Pattern(_whole(REPO))]
     issue: ProposedIssue
+    policy: ReplacementPolicy | None = None
 
     def key(self) -> str:
-        """The record's stable id: the SHA-256 of its canonical JSON."""
-        canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        """The SHA-256 of canonical JSON. Records written before policy keep their original key."""
+        canonical = json.dumps(self.model_dump(mode="json", exclude_none=True),
+                               sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()
 
     def acceptance(self) -> str:
@@ -537,26 +557,38 @@ class Replacement(BaseModel):
         return (f"Repo: {self.repo}\n\n## Files\n{files}\n\n## Checks\n- `{target}`"
                 f"\n\n## Acceptance\n{self.acceptance()}")
 
-    def specification(self) -> dict[str, list[str]]:
+    def specification(self) -> ReplacementSpecification:
         """The ledger item's files, checks and acceptance (`Issue`), from this record alone."""
         return {"files": list(self.issue.changes), "checks": [self.issue.acceptance.target.strip()],
                 "acceptance": [self.acceptance()]}
 
+    def ledger_item(self, repo: str, issue: int) -> Issue:
+        """Resolve an intake reference entirely from the stored record."""
+        policy = self.policy or ReplacementPolicy()
+        return Issue(repo=repo, issue=issue, target_repo="" if self.repo == repo else self.repo,
+                     visibility=policy.visibility, complexity=policy.complexity,
+                     priority=policy.priority, marks=policy.marks, **self.specification())
+
 
 class FiledIssue(BaseModel):
-    """One issue the operator's file command filed: its number in the tracker and the key of the
-    typed record (`Replacement.key`) it was filed from."""
+    """One tracker issue and the key of the typed record it was filed from."""
     model_config = CONTRACT
     issue: Positive
     key: Key
 
 
 class FileReceipt(BaseModel):
-    """The file command's whole answer: it filed, and each filed issue's number and record key. A
-    receipt without a key for an issue is not one, so a filed issue is never admitted from its body."""
+    """A confirmed close and the one-to-one mapping from replacement keys to tracker issues."""
     model_config = CONTRACT
     filed: Literal[True]
     issues: Annotated[list[FiledIssue], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def unique_issues(self) -> FileReceipt:
+        if (len({item.issue for item in self.issues}) != len(self.issues)
+                or len({item.key for item in self.issues}) != len(self.issues)):
+            raise ValueError("a receipt needs a distinct issue and key for each replacement")
+        return self
 
 
 #: Why the runner did not admit a filed proposal's issues (`run.Runner.admit_filed`): the receipt is
@@ -565,6 +597,14 @@ class FileReceipt(BaseModel):
 #: `refused_drafts.replacement_refusals`.
 ReplacementRefusal = Literal["receipt_invalid", "key_dropped", "record_missing", "record_invalid",
                              "record_mismatch"]
+
+
+class ReplacementRefused(ValueError):
+    """A filed issue could not be admitted by its key."""
+
+    def __init__(self, reason: ReplacementRefusal) -> None:
+        super().__init__(reason)
+        self.reason: ReplacementRefusal = reason
 
 
 #: A drafter's structured final answer when it changes nothing: a done claim or a proposal, told

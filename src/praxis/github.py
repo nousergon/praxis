@@ -2,9 +2,7 @@
 replace and close tracker issues."""
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -12,7 +10,7 @@ from collections.abc import Callable, Collection, Mapping
 from typing import Any, Literal, TypeGuard
 
 from praxis import issue_spec
-from praxis.records import KEY, REPO, SHA
+from praxis.records import REPO, SHA, FiledIssue, FileReceipt, Replacement
 
 #: The public GitHub REST endpoint. A private deployment may name another one in its config.
 API = "https://api.github.com"
@@ -90,9 +88,8 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
 
 
 def _marked_issues(transport: Transport, path: str, since: str,
-                   markers: Collection[str]) -> dict[str, dict[str, Any]]:
-    """The first issue (never a pull request) whose body carries each receipt marker, among the
-    issues updated since `since`, read through every page of GitHub's 100-a-page listing."""
+                   markers: Collection[str], *, refile: bool = False) -> dict[str, dict[str, Any]]:
+    """Look up receipt markers across GitHub's issue pages, skipping pull requests."""
     found: dict[str, dict[str, Any]] = {}
     page = 1
     while True:
@@ -104,8 +101,15 @@ def _marked_issues(transport: Transport, path: str, since: str,
         for row in rows:
             if _is_dict(row) and "pull_request" not in row:
                 body = str(row.get("body") or "")
+                if refile:
+                    reference = issue_spec.refile_reference(body)
+                    if reference is None and any(marker in body for marker in markers):
+                        raise GitHubError("a replacement marker is ambiguous")
+                    body = reference[0].rstrip() if reference else ""
                 for marker in markers:
                     if marker in body:
+                        if refile and marker in found and found[marker]["number"] != row["number"]:
+                            raise GitHubError("multiple issues carry the same replacement marker")
                         found.setdefault(marker, row)
         if len(rows) < 100:
             return found
@@ -225,11 +229,6 @@ CLOSE_COMMENT_CHARS = 60_000
 COMMENT_PAGE = 100
 #: Backstop only: more pages than this of comments on one tracker issue is a runaway listing.
 COMMENT_PAGES_MAX = 100
-#: The longest replacement title, and the most replacements one split files.
-TITLE_CHARS = 200
-SPLIT_MAX = 10
-COMPLEXITY_LINE = re.compile(r"(?im)^Complexity:[ \t]*(low|mid|high)[ \t]*$")
-ACCEPTANCE_LINE = re.compile(r"(?im)^(?:## Acceptance|\*\*Acceptance:?(?:\*\*))")
 
 
 def _tracker_issue(tracker: str, repo: object, number: object) -> int | None:
@@ -313,81 +312,45 @@ def close_landed(transport: Transport, tracker: str, *, repo: str, pull: int, it
     return closed
 
 
-def file_issues(transport: Transport, tracker: str, request: Mapping[str, object], *,
-                targets: Mapping[str, str], exists: Callable[[str, str], bool],
-                repo_org: str) -> dict[str, Any]:
-    """File a reviewed proposal's replacement issues in the tracker, then retire the original with a
-    found-done close naming them. `targets` maps the short names of routable repositories to their
-    full names, and `exists(name, path)` says whether a target holds a path; both come from the
-    operator's configuration. Every replacement names the original's one target repository and
-    declares Files, Checks and Acceptance, and the key of the typed record it was rendered from
-    (`records.Replacement.key`). Each carries a content-addressed receipt marker, read back on a
-    retry, so an interrupted create or close never files a replacement twice. The answer is a
-    `records.FileReceipt`: each filed issue's number with the key it was sent with."""
-    number = _tracker_issue(tracker, request.get("repo"), request.get("issue"))
-    offer = request.get("proposal")
-    if number is None:
-        raise ValueError("a file request names one tracker issue")
-    action = offer.get("action") if _is_dict(offer) else None
-    if not _is_dict(offer) or action not in ("split", "rewrite"):
-        raise ValueError("a proposal must split or rewrite")
-    proposed = offer.get("issues")
-    if not _is_list(proposed) or not (2 <= len(proposed) <= SPLIT_MAX if action == "split"
-                                      else len(proposed) == 1):
-        raise ValueError("wrong replacement count")
+def file_issues(transport: Transport, tracker: str, number: int,
+                replacements: list[Replacement]) -> FileReceipt:
+    """File typed replacements by record key and confirm the original issue closed."""
+    if _tracker_issue(tracker, tracker, number) is None:
+        raise ValueError("filing requires one tracker issue")
+    markers = {issue_spec.refile_marker(number, record.key()): record for record in replacements}
+    if not markers or len(markers) != len(replacements):
+        raise ValueError("filing requires distinct replacements")
     path = f"/repos/{tracker}/issues"
     original = _read(transport, f"{path}/{number}")
     if "pull_request" in original:
         raise ValueError("a proposal never closes a pull request")
-    original_body = str(original.get("body") or "")
-    own = str(original.get("repository_url") or tracker).rsplit("/", 1)[-1]
-    target = issue_spec.target_of(original_body, issue_spec.declared_files(original_body), own,
-                                  dict(targets), exists, repo_org=repo_org)
-    if target not in targets:
-        raise ValueError("the original needs one routable repository")
     listed = original.get("labels")
     labels = [str(label.get("name")) for label in (listed if _is_list(listed) else []) if _is_dict(label)]
-    inherited = [label for label in labels if label.startswith("complexity:")]
-    prepared: list[dict[str, Any]] = []
-    for candidate in proposed:
-        row: dict[str, Any] = candidate if _is_dict(candidate) else {}
-        title, body, key = row.get("title"), row.get("body"), row.get("key")
-        if not isinstance(key, str) or not KEY.fullmatch(key):
-            raise ValueError("a replacement needs the key of its typed record")
-        if (not isinstance(title, str) or not 0 < len(title.strip()) <= TITLE_CHARS
-                or not isinstance(body, str) or not 0 < len(body.strip()) <= issue_spec.SPEC_BODY_CHARS):
-            raise ValueError("a replacement needs a bounded title and body")
-        try:
-            parsed = issue_spec.specification(body, number, tracker_key=tracker, target=targets[target])
-        except ValueError:
-            parsed = None
-        if (parsed is None or issue_spec.repo_lines(body, repo_org=repo_org) != {target}
-                or not parsed.files or not ACCEPTANCE_LINE.search(body)):
-            raise ValueError("a replacement needs the same Repo, Files, Checks and Acceptance")
-        tier = COMPLEXITY_LINE.search(body)
-        complexity = [f"complexity:{tier[1]}"] if tier else inherited or ["complexity:mid"]
-        digest = hashlib.sha256(json.dumps({"title": title.strip(), "body": body},
-                                           sort_keys=True).encode()).hexdigest()
-        marker = f"<!-- praxis-refile:{number}:{digest} -->"
-        prepared.append({"title": title.strip(), "body": body + f"\n\nReplaces #{number}.\n{marker}",
-                         "labels": [label for label in labels if not label.startswith("complexity:")]
-                         + complexity, "marker": marker, "key": key})
+    if not any(label.startswith("complexity:") for label in labels):
+        labels.append("complexity:mid")
     # The original's creation time precedes every possible replacement, including a partial retry.
     existing = _marked_issues(transport, path, str(original.get("created_at") or ""),
-                              [row["marker"] for row in prepared])
-    filed: list[dict[str, Any]] = []
-    for row in prepared:
-        child = existing.get(row["marker"])
+                              markers, refile=True)
+    filed: list[FiledIssue] = []
+    links: list[str] = []
+    for marker, record in markers.items():
+        child = existing.get(marker)
         if child is None:
-            if original.get("state") != "open":
-                raise ValueError("a closed original has no matching replacement receipt")
-            created = transport("POST", path, {k: v for k, v in row.items() if k not in ("marker", "key")})
+            created = transport("POST", path, {
+                "title": record.issue.title.strip(),
+                "body": f"{record.body()}\n\nReplaces #{number}.\n{marker}",
+                "labels": labels,
+            })
             child = created if _is_dict(created) else {}
-        if type(child.get("number")) is not int or not child.get("html_url"):
+        child_number = child.get("number")
+        if type(child_number) is not int or not child.get("html_url"):
             raise GitHubError("the replacement receipt carried no issue number or link")
-        filed.append({**child, "key": row["key"]})
-    links = ", ".join(str(child["html_url"]) for child in filed)
-    closed = close_issue(transport, tracker, {"repo": request.get("repo"), "issue": number,
-                                              "comment": f"Reviewed {action}: replaced by {links}."})
-    return {"filed": closed["closed"],
-            "issues": [{"issue": child["number"], "key": child["key"]} for child in filed]}
+        filed.append(FiledIssue(issue=child_number, key=record.key()))
+        links.append(str(child["html_url"]))
+    receipt = FileReceipt(filed=True, issues=filed)
+    action = "rewrite" if len(replacements) == 1 else "split"
+    comment = f"Reviewed {action}: replaced by {', '.join(links)}."
+    closed = close_issue(transport, tracker, {"repo": tracker, "issue": number, "comment": comment})
+    if closed["closed"] is not True:
+        raise GitHubError("the original issue's close was not confirmed")
+    return receipt
