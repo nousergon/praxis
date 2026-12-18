@@ -100,7 +100,9 @@ def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str) 
     already on is left as it is. Returns `auto_merge`, or the merge request's status (pending,
     enqueued or merged). Anything else GitHub answers is a `GitHubError`."""
     pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
-    node = pull.get("node_id") if _is_dict(pull) else None
+    if not _is_dict(pull):
+        raise GitHubError("the pull request was not returned")
+    node = pull.get("node_id")
     if not isinstance(node, str) or not node:
         raise GitHubError("the pull request was not returned")
     if _is_dict(pull.get("auto_merge")):
