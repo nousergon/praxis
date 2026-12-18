@@ -198,6 +198,7 @@ GITHUB_STEPS = frozenset({"land", "state", "file", "redesign"})
 
 
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
+    """The allow-listed parent environment plus the named extra variables, for a step's child process."""
     names = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP")
     return {name: os.environ[name] for name in (*names, *extra) if name in os.environ}
 
