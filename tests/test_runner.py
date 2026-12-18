@@ -1505,7 +1505,9 @@ def test_ready_reason_never_makes_an_adopted_claim_an_agent_job(ledger: Ledger) 
     assert code(ledger.get(item.repo, item.issue)["reason"]) == "review_findings"
 
 
-def test_tracker_token_is_forwarded_only_to_redesign(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_native_github_step_gets_the_token_and_no_model_step_does(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native filing refused `no GitHub token in the configured environment`: the runner forwarded
+    the token to redesign alone, though file, land and state also call GitHub."""
     import sys
 
     from praxis.run import CommandAdapters
@@ -1513,12 +1515,28 @@ def test_tracker_token_is_forwarded_only_to_redesign(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("TEST_TRACKER_TOKEN", "test-credential")
     command = [sys.executable, "-c",
                "import os,json; print(json.dumps({'available': 'TEST_TRACKER_TOKEN' in os.environ}))"]
-    adapters = CommandAdapters(
-        dict.fromkeys(("budget", "draft", "review", "check", "land", "redesign"), command),
-        5, redesign_token_env="TEST_TRACKER_TOKEN")
-    assert adapters.invoke("redesign", {}) == {"available": True}
-    assert all(adapters.invoke(step, {}) == {"available": False}
-               for step in ("budget", "draft", "review", "check", "land"))
+    steps = ("budget", "draft", "review", "check", "land", "state", "probe", "release", "close", "file",
+             "redesign")
+    adapters = CommandAdapters(dict.fromkeys(steps, command), 5, github_token_env="TEST_TRACKER_TOKEN")
+    assert {step for step in steps if adapters.invoke(step, {}) == {"available": True}} == {
+        "land", "state", "file", "redesign"}
+
+
+def test_the_github_steps_are_exactly_the_adapter_steps_that_call_github() -> None:
+    """A new adapter step that calls GitHub without being listed would refuse for want of a token."""
+    import ast
+    import inspect
+
+    from praxis import adapters
+    from praxis.process import GITHUB_STEPS
+
+    tree = ast.parse(inspect.getsource(adapters.GitAdapters))
+    calling = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+               and node.name in adapters.ADAPTER_STEPS
+               and any(isinstance(call, ast.Attribute) and call.attr == "github_transport"
+                       for call in ast.walk(node))}
+    assert calling == GITHUB_STEPS
+    assert not GITHUB_STEPS & {"draft", "review"}
 
 
 def test_review_rounds_exhausted_stops_a_ready_item_with_legacy_review_failures(ledger: Ledger) -> None:
