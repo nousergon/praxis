@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import praxis
-from praxis.records import StepFailure
+from praxis.records import GateRefusal, StepFailure
 
 TAIL_LINES = 8
 TAIL_CHARS = 600
@@ -141,7 +141,9 @@ def run_step(step: Callable[[], object]) -> int:
     try:
         result = step()
     except Exception as exc:  # noqa: BLE001 - the step boundary: every failure becomes its record.
-        sys.stdout.write(StepFailure(failure=failure_summary(exc)).model_dump_json() + "\n")
+        refused = exc.gate_refusal if isinstance(exc, CommandFailed) else None
+        sys.stdout.write(StepFailure(failure=failure_summary(exc), gate_refusal=refused)
+                         .model_dump_json(exclude_none=True) + "\n")
         return 1
     sys.stdout.write(json.dumps(result) + "\n")
     return 0
@@ -151,11 +153,15 @@ class CommandFailed(RuntimeError):
     """A child command exited non-zero; the message says which program, its status and why.
 
     The detail is the child's stderr tail with credentials masked (`failure_tail`), so a
-    journal line built from it names the cause instead of a bare exception type.
+    journal line built from it names the cause instead of a bare exception type. `gate_refusal` is
+    the landing gate's refusal code (`records.GateRefusal`) when its document proved no outcome: a
+    typed field the needs_fix entry records, never read back out of the message.
     """
 
-    def __init__(self, program: str, returncode: int, detail: str) -> None:
+    def __init__(self, program: str, returncode: int, detail: str, *,
+                 gate_refusal: GateRefusal | None = None) -> None:
         self.program, self.returncode, self.detail = program, returncode, detail
+        self.gate_refusal: GateRefusal | None = gate_refusal
         #: The child's stdout tail, for a caller that reads a verdict there; never in the message.
         self.output = ""
         super().__init__(f"adapter command failed: {program} exited {returncode}"
@@ -163,10 +169,11 @@ class CommandFailed(RuntimeError):
 
 
 class GateCouldNotRun(CommandFailed):
-    """The route's landing gate exited with neither green (0) nor red (1): it could not judge the
-    draft, a chain error. Its stderr tail is the operator's gate's own report of why, so a failure
-    summary forwards it, masked and bounded, and the chain-error record names the cause
-    (2026-12-09: alpha-engine-config#14276 recorded only "CommandFailed: python exited 2")."""
+    """The route's landing gate proved neither green (exit 0 with a green document) nor red (exit 1):
+    it could not judge the draft, a chain error (`adapters.gate_document`). Its detail leads with why
+    (a reason code, or its could_not_run document), then the gate's own stderr report; a failure
+    summary forwards it, masked and bounded, so the chain-error record names the cause, never only
+    the class, program and exit status. A refusal code rides as `gate_refusal`, not in the text."""
 
 
 #: The landing gate's start contract. A route's `check` command may queue for its host first (a

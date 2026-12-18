@@ -20,7 +20,7 @@ The native adapter requires these operator-owned settings:
 | `credit.reserve_microusd` | Nonnegative retained credit reserve |
 | `credit.max_tokens` | The Messages API's required output parameter: the model's own maximum, not a spend line |
 
-There is no turn, token, per-run or per-day spend line (Brian, 2026-12-07, aec#15209 c7494272914): the
+There is no turn, token, per-run or per-day spend line: the
 only ceiling is the credit tranche, which the custodial proxy reserves against and refuses at, failing
 closed. A draft loop ends when the model finishes with the landing gate green, or at the step's
 command timeout (`command_timeout_seconds`, less the runner's closing minute), when the needs_fix

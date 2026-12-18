@@ -86,6 +86,31 @@ def _entries(text: str) -> str:
     return "\n".join(lines)
 
 
+def _sections(body: str, preparer_heading: str | None = None) -> tuple[dict[str, str], list[str]]:
+    """Split a body into its prepared sections and the surrounding prose, in order."""
+    # CommonMark line endings, so that block line numbers index these lines.
+    body = ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
+    headings = list(_headings(body))
+    context = [body[:headings[0][0]] if headings else body]
+    prepared: dict[str, str] = {}
+    for index, (start, content, title, is_heading) in enumerate(headings):
+        end = headings[index + 1][0] if index + 1 < len(headings) else len(body)
+        name = title.removesuffix(":")
+        if name in SECTIONS:
+            prepared.setdefault(name, body[content:end].strip())
+        elif preparer_heading and is_heading and name.startswith(preparer_heading):
+            context.append(body[content:end])
+        else:
+            context.append(body[start:end])
+    return prepared, context
+
+
+def declared_files(body: str) -> list[str]:
+    """The paths a body's Files section declares, read as `specification` reads them, without
+    validating the rest of the issue."""
+    return file_paths(_entries(_sections(body)[0].get("Files", "")))
+
+
 def specification(
     body: str,
     number: int,
@@ -106,21 +131,7 @@ def specification(
     `generated_files` maps repository-relative path patterns of generated files to the note a
     drafter reads instead of editing them.
     """
-    # CommonMark line endings, so that block line numbers index these lines.
-    body = ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
-    headings = list(_headings(body))
-    context = [body[:headings[0][0]] if headings else body]
-    prepared: dict[str, str] = {}
-    for index, (start, content, title, is_heading) in enumerate(headings):
-        end = headings[index + 1][0] if index + 1 < len(headings) else len(body)
-        name = title.removesuffix(":")
-        if name in SECTIONS:
-            prepared.setdefault(name, body[content:end].strip())
-        elif preparer_heading and is_heading and name.startswith(preparer_heading):
-            context.append(body[content:end])
-        else:
-            context.append(body[start:end])
-
+    prepared, context = _sections(body, preparer_heading)
     declared = prepared.get("Acceptance", "")[:SPEC_BODY_CHARS].rstrip()
     available = SPEC_BODY_CHARS - len(declared) - (len(ISSUE_CONTEXT) if declared else 0)
     prose = "".join(context).strip()[:max(0, available)].rstrip()

@@ -132,8 +132,9 @@ class CommandAdapters:
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         """The step's result: the child's whole stdout as one JSON object. A child that failed writes
-        its `records.StepFailure` there instead (`process.run_step`), which names the failure; one
-        that wrote no such record is an unclassified child failure. Stderr is never read."""
+        its `records.StepFailure` there instead (`process.run_step`), which names the failure and
+        carries a landing gate's refusal code as `CommandFailed.gate_refusal`; one that wrote no such
+        record is an unclassified child failure. Stderr is never read."""
         # A temporary file bounds Python memory; stdout over STDOUT_BYTES is refused by its size.
         extra = (self.redesign_token_env,) if step == "redesign" and self.redesign_token_env else ()
         with tempfile.TemporaryFile() as output:
@@ -153,10 +154,11 @@ class CommandAdapters:
             document = output.read()
         if proc.returncode:
             try:
-                summary = StepFailure.model_validate_json(document).failure
+                failure = StepFailure.model_validate_json(document)
             except ValidationError:
-                summary = "unclassified child failure"
-            raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode, summary)
+                failure = StepFailure(failure="unclassified child failure")
+            raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode, failure.failure,
+                                gate_refusal=failure.gate_refusal)
         result = json.loads(document)
         if not _is_dict(result):
             raise TypeError("adapter must return a JSON object")
@@ -936,7 +938,9 @@ class Runner:
             try:
                 self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True, evidence=(
                     {"invalid_verdicts": exc.invalid_verdicts, "failed_reviewers": exc.failures}
-                    if isinstance(exc, ReviewUnavailable) else None))
+                    if isinstance(exc, ReviewUnavailable) else
+                    {"gate_refusal": exc.gate_refusal}
+                    if isinstance(exc, CommandFailed) and exc.gate_refusal else None))
             except LostLease:
                 self.ledger.recover()
                 outcome = "lease_lost"

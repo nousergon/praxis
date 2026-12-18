@@ -406,6 +406,29 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger: Led
     assert row["receipt"] == {}
 
 
+def test_a_gate_refusal_reaches_the_ledger_as_a_typed_field_from_the_child_record(ledger: Ledger) -> None:
+    """A check child whose landing gate's document proved no outcome fails with `GateCouldNotRun`;
+    its refusal code crosses the step boundary as `StepFailure.gate_refusal` and the chain error's
+    needs_fix entry records it as `evidence.gate_refusal`, never parsed back out of the summary.
+    The reason code stays `gate_could_not_run`, so its backoff and route hold are unchanged."""
+    import json
+    import sys
+
+    from praxis.run import CommandAdapters
+
+    commands = {step: [sys.executable, "-c", "print(" + repr(json.dumps(Adapters().invoke(step, {}))) + ")"]
+                for step in ("budget", "draft", "review", "check", "land", "state")}
+    commands["check"] = [sys.executable, "-c", stepped(
+        "from praxis.process import GateCouldNotRun; raise GateCouldNotRun("
+        "'gate', 0, 'verdict_missing: exit 0 with no document on stdout', gate_refusal='verdict_missing')")]
+    ledger.admit(issue())
+    assert Runner(ledger, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    event = ledger.get("example/project", 1)["history"][-1]
+    assert event["reason_code"] == "gate_could_not_run"
+    assert event["evidence"] == {"gate_refusal": "verdict_missing"}
+    assert "GateCouldNotRun: gate exited 0: verdict_missing" in event["reason"]
+
+
 def test_outer_adapter_scrubs_every_runner_secret_from_every_step(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
 
