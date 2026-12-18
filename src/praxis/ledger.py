@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from praxis.models import marks, words
 from praxis.records import (
     COMPLEXITIES,
     DONE_REFUSAL,
+    GATE_REFUSAL,
     INVALID_VERDICTS,
     REJECTED_DRAFT,
     SHA,
@@ -295,8 +297,8 @@ def rejected(head: str, branch: str) -> str:
     its exact head on its pushed branch. The record itself is the refusal's history evidence
     (`records.RejectedDraft`, read back as `Claim.rejected`); this text is never parsed. The findings
     cite that draft's lines, and the next drafter or agent job starts at the base, so a reason
-    without it asks for a fix to code no one can see (2026-12-15: an agent fix job on
-    alpha-engine-config-I14111 stopped spec_blocked asking for "the rejected head or diff")."""
+    without it asks for a fix to code no one can see (2026-12-15: an agent fix job stopped
+    spec_blocked asking for "the rejected head or diff")."""
     return f" {head} on {branch}"
 
 
@@ -776,6 +778,9 @@ class Ledger:
             if claim.job and job_failure:
                 reason = AGENT_JOB_FAILED + reason
             reason_code = reason_code or code(reason)
+        if evidence and "gate_refusal" in evidence:
+            # Typed at the write, so the daily count (`gate_refusals`) reads only a valid code.
+            validated(GATE_REFUSAL, evidence["gate_refusal"])
         previous = previous_stages(stage)
         terminal = stage in TERMINAL
         rows = self._execute("""
@@ -1066,6 +1071,14 @@ class Ledger:
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
               AND (h->'evidence' ?| array['rejected','invalid_verdicts','done_refusal'])
             """, (ENGINE, start, end))])
+        # Each landing gate whose document proved nothing, by its typed reason code
+        # (`evidence.gate_refusal`, `records.GateRefusal`), on the day its entry was written.
+        refusals = self._execute("""
+            SELECT h->'evidence'->'gate_refusal' code
+            FROM praxis.issue_ledger, jsonb_array_elements(history) h
+            WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
+              AND h->>'stage'='needs_fix' AND h->'evidence' ? 'gate_refusal'""", (ENGINE, start, end))
+        result["gate_refusals"] = dict(Counter(validated(GATE_REFUSAL, row["code"]) for row in refusals))
         result[REVIEW_EXHAUSTED] = self._execute("""
             SELECT count(*) AS n FROM praxis.issue_ledger, jsonb_array_elements(history) h
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s

@@ -269,7 +269,7 @@ def test_probe_reports_the_stop_and_sends_nothing_while_stopped(ledger: Ledger) 
     assert ledger.preview() == [] and "draft" not in adapters.effects
 
 
-# ── each chat call admitted at its own request's bound (aec#15209, red line 3) ──
+# ── each chat call admitted at its own request's bound ──
 GEMINI_ROUTE: dict[str, Any] = {
     **ROUTE, "provider": "gemini",
     "cache_pricing": {"cost_per_1m_input": 1.5, "cost_per_1m_output": 9.0,
@@ -567,7 +567,7 @@ def test_every_step_carries_the_admitted_headroom(ledger: Ledger) -> None:
     assert seen == [("budget", {"gemini": 0.2})]
 
 
-# ── the canary: a family's first switch-on (aec#15209) ──
+# ── the canary: a family's first switch-on ──
 class Canaried(Adapters):
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         if step == "probe":
