@@ -203,9 +203,15 @@ VALID: dict[str, dict[str, Any]] = {
         "kind": "canary", "canary": "landed", "ok": True,
         "probe": {"kind": "probe", "model": "m", "family": "f", "route": "resolved", "stop": "allowed",
                   "sent": True, "ok": True}},
-    "gate_verdict.schema.json": {
-        "failed_step": "lint", "ok": False, "failing": ["t"], "detail": "d",
+    "gate_document.schema.json": {
+        "outcome": "red", "failed_step": "lint", "failing": ["t"], "detail": "d",
         "locations": [{"path": "src/a.py", "startLine": 1, "endLine": 1}], "properties": {"k": "v"}},
+}
+#: The other members of a tagged union whose VALID record is one member: each is mutated too.
+MEMBERS: dict[str, list[dict[str, Any]]] = {
+    "gate_document.schema.json": [
+        {"outcome": "green", "steps": ["lint", "suite"], "properties": {"k": "v"}},
+        {"outcome": "could_not_run", "could_not_run": "suite", "reason": "image build failed"}],
 }
 #: Values every field is set to in turn: blanks under each regex dialect's idea of whitespace,
 #: escaping and near-escaping paths, mark, SHA and repository shapes, final line feeds (where
@@ -275,15 +281,16 @@ def _schema_refuses(name: str, record: dict[str, Any]) -> bool:
     return not _published(name).is_valid(record)  # pyright: ignore[reportUnknownMemberType]
 
 
-def _disagreements(name: str) -> list[str]:
+def _disagreements(name: str, valid: dict[str, Any] | None = None) -> list[str]:
     """Each mutation on which the runtime and the published schema disagree. The runtime may refuse
     alone only by a named cross-field rule (`value_error`: a short key without target_repo, an
     adoption of another pull, an unknown lane, a naive time), which no schema can express. An answer
     schema is the shape alone (`records.WireSchema`), so there the runtime refuses each value
     constraint alone; the schema must still never refuse what the runtime accepts."""
     found: list[str] = []
-    for path, value in _mutations(VALID[name]):
-        record = _set(VALID[name], path, value)
+    valid = VALID[name] if valid is None else valid
+    for path, value in _mutations(valid):
+        record = _set(valid, path, value)
         runtime, refused = _runtime_errors(name, record), _schema_refuses(name, record)
         if SCHEMAS[name].answer and path == ("findings", 0, "ruleId") and value is _DELETE:
             # The wire uses nullable required fields; the runtime also accepts an omitted ruleId.
@@ -307,6 +314,13 @@ def test_the_runtime_and_the_published_schema_refuse_the_same_records(name: str)
     """The alarm for schema drift, generated from each record's fields rather than listed: duplicate
     marks once passed the schema alone, and `../x` or a U+001C blank passed one side only."""
     assert _disagreements(name) == []
+
+
+@pytest.mark.parametrize(("name", "valid"), [(n, m) for n, ms in MEMBERS.items() for m in ms])
+def test_every_member_of_a_tagged_union_is_refused_alike_by_both(name: str, valid: dict[str, Any]) -> None:
+    """A gate's green and could_not_run documents are held to the same drift alarm as its red one."""
+    assert not _runtime_errors(name, valid) and not _schema_refuses(name, valid)
+    assert _disagreements(name, valid) == []
 
 
 @pytest.mark.parametrize(("path", "value"), [
