@@ -78,3 +78,44 @@ Each cell is unique and names a configured policy lane. `ruled_at` must include 
 time zone; annotation values may be absent or null. Annotations do not change
 pairing or waivers. They are included in the policy digest and archived in
 `praxis.model_policy`, so a changed annotation preserves the previous snapshot.
+
+## Release channel
+
+Hatch derives the package version from the nearest `praxis-version/*` Git anchor.
+The separate `v<version>` release tags leave version discovery unchanged. Use a
+full clone with tags when building from Git.
+
+To record a review, capture the full PR head SHA before requesting a structured
+verdict from a reviewer from a different model family. Install the development
+dependencies and authenticate `gh` as a trusted review publisher. Set
+`PRAXIS_RELEASE_FAMILIES` to the configured JSON array of model-family names.
+
+```sh
+python -m praxis.release_review OWNER/REPO FULL_SHA post PR_NUMBER verdict.json \
+  --author-family AUTHOR_FAMILY --reviewer-family REVIEWER_FAMILY
+```
+
+The command checks the verdict against the shipped schema, checks the current
+GitHub PR head, and submits a COMMENT review on that commit. If the landed tree
+differs from the reviewed tree, review the exact landed SHA and run the command
+with that SHA on the merged PR. The release workflow verifies GitHub's association
+between the landed commit and the merged PR. After posting a landed-commit
+verdict, rerun the release workflow for that main push.
+
+Configure the repository before the first release.
+
+- In **Settings → General → Releases**, select **Enable release immutability**.
+  [GitHub Docs](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)
+- In **Settings → Secrets and variables → Actions**, set
+  `PRAXIS_RELEASE_FAMILIES` and `PRAXIS_RELEASE_REVIEW_PUBLISHERS` as repository
+  variables containing JSON arrays of lowercase family names and trusted GitHub
+  logins, respectively.
+- In the same settings screen, add `PRAXIS_IMMUTABILITY_READ_TOKEN` as an Actions
+  secret. Use a fine-grained token scoped to this repository with read-only
+  **Administration** permission for the settings API. GitHub Actions uses its own
+  workflow token for attestation and publication.
+
+The release workflow waits for the required `checks` job on the exact main SHA.
+It verifies the tested wheel against CI's manifest, verifies the trusted review,
+attests the wheel, and attaches the wheel and manifest to an immutable GitHub
+Release. The release notes link to the exact CI run and review.

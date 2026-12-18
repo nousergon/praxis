@@ -1,0 +1,197 @@
+"""Post and verify the exact-commit review records used by the release workflow."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+from collections.abc import Collection, Sequence
+from importlib.resources import files
+from pathlib import Path
+from typing import Any, cast
+
+from jsonschema import Draft202012Validator
+from markdown_it import MarkdownIt
+
+from praxis.records import SHA, ReviewVerdict
+
+FENCE = "praxis-review-verdict"
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+SCHEMA = Draft202012Validator(json.loads(
+    files("praxis").joinpath("review_verdict.schema.json").read_text(encoding="utf-8")
+))
+
+
+def gh_api(path: str, *, body: dict[str, Any] | None = None, paginate: bool = False) -> Any:  # noqa: ANN401 - GitHub JSON wire result
+    args = ["gh", "api", path]
+    if body is not None:
+        args.extend(["--method", "POST", "--input", "-"])
+    if paginate:
+        args.extend(["--paginate", "--slurp"])
+    result = subprocess.run(args, input=json.dumps(body) if body is not None else None,
+                            check=True, stdout=subprocess.PIPE, text=True, timeout=60)
+    return json.loads(result.stdout)
+
+
+def exact_sha(value: object) -> str:
+    if not isinstance(value, str) or not SHA.fullmatch(value):
+        raise ValueError("a full lowercase commit SHA is required")
+    return value
+
+
+def configured_names(raw: str, name: str) -> frozenset[str]:
+    parsed: object = json.loads(raw) if raw else None
+    names = cast(list[object], parsed) if isinstance(parsed, list) else []
+    if not names or any(not isinstance(value, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", value)
+                        for value in names):
+        raise ValueError(f"{name} must be a nonempty JSON array of lowercase names")
+    return frozenset(cast(list[str], names))
+
+
+def validate_record(record: dict[str, Any], sha: str, families: Collection[str]) -> ReviewVerdict:
+    if record.keys() != {"review_verdict", "author_family", "reviewer_family"}:
+        raise ValueError("invalid verdict record fields")
+    author, reviewer = record["author_family"], record["reviewer_family"]
+    if any(not isinstance(name, str) or name not in families for name in (author, reviewer)):
+        raise ValueError("unknown author or reviewer family")
+    if author == reviewer:
+        raise ValueError("same-family verdict")
+    verdict = record["review_verdict"]
+    if not SCHEMA.is_valid(verdict):  # pyright: ignore[reportUnknownMemberType]
+        raise ValueError("review_verdict does not match the shipped schema")
+    if verdict["head"] != exact_sha(sha):
+        raise ValueError("stale verdict SHA")
+    return ReviewVerdict.model_validate(verdict, context={"head": sha})
+
+
+def fenced(record: dict[str, Any]) -> str:
+    return f"```{FENCE}\n{json.dumps(record, sort_keys=True)}\n```"
+
+
+def review_record(body: str) -> dict[str, Any] | None:
+    parser = MarkdownIt("commonmark")
+    blocks = [token for token in parser.parse(body)
+              if token.type == "fence" and token.level == 0 and token.info == FENCE]
+    if not blocks:
+        return None
+    lines = body.splitlines()
+    block = blocks[0]
+    if (len(blocks) != 1 or block.map is None or not block.markup.startswith("`")
+            or not re.fullmatch(re.escape(block.markup) + r"`*", lines[block.map[1] - 1].strip())):
+        raise ValueError("expected one closed praxis-review-verdict block")
+    record = json.loads(block.content)
+    if not isinstance(record, dict):
+        raise TypeError("expected a JSON object in the verdict block")
+    return cast(dict[str, Any], record)
+
+
+def merged_at(pull: dict[str, Any], repo: str, sha: str) -> bool:
+    return bool(pull.get("merged_at") and pull.get("merge_commit_sha") == sha
+                and pull["base"]["ref"] == "main" and pull["base"]["repo"]["full_name"] == repo)
+
+
+def post_record(repo: str, number: int, sha: str, record: dict[str, Any], families: Collection[str]) -> str:
+    validate_record(record, sha, families)
+    path = f"repos/{repo}/pulls/{number}"
+    pull = gh_api(path)
+    head = exact_sha(pull["head"]["sha"])
+    if pull["state"] == "open":
+        if sha != head:
+            raise ValueError("stale PR head SHA")
+    elif not merged_at(pull, repo, sha):
+        raise ValueError("closed PR requires its exact landed main SHA")
+    review = gh_api(f"{path}/reviews", body={"commit_id": head, "event": "COMMENT", "body": fenced(record)})
+    if review["state"] != "COMMENTED" or review["commit_id"] != head:
+        raise ValueError("GitHub did not submit the COMMENT on the specified review commit")
+    return str(review["html_url"])
+
+
+def pass_review(
+    reviews: Sequence[dict[str, Any]], *, sha: str, head: str, same_tree: bool,
+    publishers: Collection[str], families: Collection[str],
+) -> str:
+    eligible = {sha, head} if same_tree else {sha}
+    passes: dict[tuple[str, str], str] = {}
+    for review in reviews:
+        user: dict[str, Any] = review.get("user") or {}
+        if (review["state"] != "COMMENTED" or not review.get("submitted_at")
+                or str(user.get("login", "")).lower() not in publishers):
+            continue
+        record = review_record(review.get("body") or "")
+        if record is None:
+            continue
+        verdict = record.get("review_verdict")
+        reviewed = cast(dict[str, Any], verdict).get("head") if isinstance(verdict, dict) else None
+        commit = review.get("commit_id")
+        if reviewed not in (sha, head) and commit not in eligible:
+            continue  # Earlier reviews do not speak for either release candidate.
+        if not same_tree and reviewed == head and commit == head and head != sha:
+            continue  # A changed landed tree requires a verdict on the landed SHA itself.
+        if not isinstance(reviewed, str) or reviewed not in eligible:
+            raise ValueError("stale verdict SHA")
+        if commit != reviewed and not (reviewed == sha and commit == head):
+            raise ValueError("verdict SHA does not match GitHub's review commit")
+        if validate_record(record, reviewed, families).verdict != "pass":
+            raise ValueError("non-PASS verdict for the release candidate")
+        url = review.get("html_url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise ValueError("missing GitHub review URL")
+        passes[(record["author_family"], record["reviewer_family"])] = url
+    if len(passes) > 1:
+        raise ValueError("conflicting family attributions")
+    if not passes:
+        raise ValueError("missing exact-SHA cross-family PASS")
+    return next(iter(passes.values()))
+
+
+def release_review(repo: str, sha: str, publishers: Collection[str], families: Collection[str]) -> str:
+    root = f"repos/{repo}"
+    associated = gh_api(f"{root}/commits/{sha}/pulls?per_page=100", paginate=True)
+    pulls = [gh_api(f"{root}/pulls/{row['number']}") for page in associated for row in page
+             if row.get("merge_commit_sha") == sha]
+    merged = [pull for pull in pulls if merged_at(pull, repo, sha)]
+    if len(merged) != 1:
+        raise ValueError("expected one GitHub-associated PR merged at this main SHA")
+    pull = merged[0]
+    head = exact_sha(pull["head"]["sha"])
+    same_tree = head == sha or (
+        gh_api(f"{root}/git/commits/{head}")["tree"]["sha"]
+        == gh_api(f"{root}/git/commits/{sha}")["tree"]["sha"]
+    )
+    pages = gh_api(f"{root}/pulls/{pull['number']}/reviews?per_page=100", paginate=True)
+    return pass_review([row for page in pages for row in page], sha=sha, head=head, same_tree=same_tree,
+                       publishers=publishers, families=families)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repo", help="GitHub OWNER/REPO")
+    parser.add_argument("sha", help="full reviewed commit SHA (post) or landed main SHA (verify)")
+    commands = parser.add_subparsers(dest="command", required=True)
+    post = commands.add_parser("post", help="submit a COMMENT review")
+    post.add_argument("pull", type=int)
+    post.add_argument("verdict", type=Path)
+    post.add_argument("--author-family", required=True)
+    post.add_argument("--reviewer-family", required=True)
+    commands.add_parser("verify", help="print the trusted review evidence URL")
+    args = parser.parse_args()
+    if not REPOSITORY.fullmatch(args.repo):
+        parser.error("expected GitHub OWNER/REPO")
+    try:
+        sha = exact_sha(args.sha)
+        families = configured_names(os.environ.get("PRAXIS_RELEASE_FAMILIES", ""), "PRAXIS_RELEASE_FAMILIES")
+        if args.command == "post":
+            record = {"review_verdict": json.loads(args.verdict.read_text(encoding="utf-8")),
+                      "author_family": args.author_family, "reviewer_family": args.reviewer_family}
+            print(post_record(args.repo, args.pull, sha, record, families))
+        else:
+            publishers = configured_names(os.environ.get("PRAXIS_RELEASE_REVIEW_PUBLISHERS", ""),
+                                          "PRAXIS_RELEASE_REVIEW_PUBLISHERS")
+            print(release_review(args.repo, sha, publishers, families))
+    except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"release review refused: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,90 @@
+{
+  "history": [
+    {
+      "at": "<time>",
+      "stage": "ready"
+    },
+    {
+      "at": "<time>",
+      "stage": "claimed",
+      "visibility": "public",
+      "visibility_reason": "intake: the specification visibility"
+    },
+    {
+      "at": "<time>",
+      "evidence": {
+        "base": "<base>",
+        "branch": "praxis/<claim>",
+        "family": "openai",
+        "head": "<head>",
+        "seconds": "<duration>",
+        "target": "stage"
+      },
+      "reason": "",
+      "run": "<claim>",
+      "stage": "drafted"
+    },
+    {
+      "at": "<time>",
+      "evidence": {
+        "dropped": {},
+        "failed_reviewers": [],
+        "family": "anthropic",
+        "findings": [],
+        "head": "<head>",
+        "locations": [],
+        "model": null,
+        "proposal_checked": false,
+        "reviewer": "fixture-reviewer",
+        "reviewer_reason": "Synthetic change meets acceptance",
+        "seconds": "<duration>",
+        "usage": {},
+        "verdict": "pass"
+      },
+      "reason": "",
+      "run": "<claim>",
+      "stage": "reviewed"
+    },
+    {
+      "at": "<time>",
+      "evidence": {
+        "check": {
+          "head": "<head>",
+          "measures": {},
+          "passed": true
+        },
+        "receipt": {
+          "auto_merge": true,
+          "head": "<head>",
+          "pending_merge": true,
+          "pull": 7,
+          "repo": "example/project",
+          "target": "stage",
+          "url": "https://github.example.test/example/project/pull/7"
+        }
+      },
+      "reason": "",
+      "run": "<claim>",
+      "stage": "pending_merge"
+    },
+    {
+      "at": "<time>",
+      "pull": 7,
+      "reason": "merged",
+      "run": "<claim>",
+      "stage": "landed",
+      "state": "merged"
+    }
+  ],
+  "receipt": {
+    "auto_merge": true,
+    "head": "<head>",
+    "pending_merge": true,
+    "pull": 7,
+    "repo": "example/project",
+    "target": "stage",
+    "url": "https://github.example.test/example/project/pull/7"
+  },
+  "reviewed_sha": "<head>",
+  "stage": "landed"
+}
