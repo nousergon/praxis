@@ -19,6 +19,7 @@ from praxis.records import Issue
 
 TRACKER = "example/tracker"
 TARGET = "example/project"
+READY_LABEL = "ready-for-work"
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
 BODY = "Repo: project\n\n## Files\n- `src/app.py`\n\n## Acceptance\nWorks as described."
 
@@ -26,21 +27,25 @@ BODY = "Repo: project\n\n## Files\n- `src/app.py`\n\n## Acceptance\nWorks as des
 @pytest.fixture
 def config(tmp_path: Path) -> intake.Config:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    return intake.Config(TRACKER, "tracker", {TARGET: tmp_path}, {TARGET: ["pytest -q"]},
-                         (".github/workflows/",), timedelta(minutes=5),
-                         classifier_command=(sys.executable, "-c", "print('false')"))
+    return intake.Config(
+        tracker=TRACKER, tracker_key="tracker", checkouts={TARGET: tmp_path},
+        default_checks={TARGET: ["pytest -q"]}, stale_after=timedelta(minutes=5),
+        ready_label=READY_LABEL, urgent_labels=("outage", "security-fix"),
+        priority_labels=("critical", "important", "normal", "backlog"),
+        classifier_command=(sys.executable, "-c", "print('false')"),
+    )
 
 
 def ready(number: int = 1, body: str = BODY, *labels: str, **fields: Any) -> dict[str, Any]:
     return {"number": number, "body": body, "state": "open",
-            "labels": [{"name": name} for name in (intake.READY_LABEL, *labels)], **fields}
+            "labels": [{"name": name} for name in (READY_LABEL, *labels)], **fields}
 
 
 def listing(*issues: dict[str, Any], dependencies: Mapping[int, object] | None = None) -> github.Transport:
     def request(method: str, path: str, data: object) -> object:
         assert method == "GET" and data is None
         if path.startswith(f"/repos/{TRACKER}/issues?"):
-            assert parse_qs(urlsplit(path).query)["labels"] == [intake.READY_LABEL]
+            assert parse_qs(urlsplit(path).query)["labels"] == [READY_LABEL]
             return list(issues)
         number = int(path.rsplit("/", 1)[-1])
         return (dependencies or {})[number]
@@ -65,9 +70,9 @@ def fail(ledger: Ledger, number: int, reason: str, history: list[dict[str, str]]
 
 
 @pytest.mark.parametrize(("fields", "labels", "expected"), [
-    ({"state": "closed"}, (), "not an open ready:codex issue"),
-    ({"pull_request": {}}, (), "not an open ready:codex issue"),
-    ({"labels": []}, (), "not an open ready:codex issue"),
+    ({"state": "closed"}, (), "not an open ready issue"),
+    ({"pull_request": {}}, (), "not an open ready issue"),
+    ({"labels": []}, (), "not an open ready issue"),
     ({}, ("gate:external",), "gated"),
     ({}, ("complexity:unknown",), "complexity not drafted"),
 ])
@@ -80,9 +85,10 @@ def test_unready_gated_or_unsupported_work_never_enters_ready(
 def test_urgent_and_first_list_work_cannot_wait_behind_priority_labels(config: intake.Config) -> None:
     config = replace(config, first_issues=frozenset({3}))
     observed = [row(config, entry) for entry in (
-        ready(1, BODY, "P0", "P2"), ready(2, BODY, "P3", "broken-now"), ready(3), ready(4),
+        ready(1, BODY, "backlog", "critical"), ready(2, BODY, "normal", "security-fix"),
+        ready(3), ready(4), ready(5, BODY, "backlog"), ready(6, BODY, "outage"),
     )]
-    assert [entry.priority for entry in observed if isinstance(entry, Issue)] == [1, 0, 0, 5]
+    assert [entry.priority for entry in observed if isinstance(entry, Issue)] == [1, 0, 0, 5, 4, 0]
 
 
 def test_highest_complexity_wins_and_an_omitted_label_defaults_to_mid(config: intake.Config) -> None:
@@ -92,12 +98,23 @@ def test_highest_complexity_wins_and_an_omitted_label_defaults_to_mid(config: in
     assert isinstance(unlabelled, Issue) and unlabelled.complexity == "mid"
 
 
-def test_workflow_files_and_missing_push_guards_fail_closed(config: intake.Config) -> None:
+def test_workflow_files_are_refused_when_the_runner_cannot_push_them(config: intake.Config) -> None:
+    config = replace(config, unpushable=(".github/workflows/",))
     assert row(config, ready(body=BODY.replace("src/app.py", ".github/workflows/ci.yml"))) == (
         "workflow files: the runner cannot push them"
     )
+
+
+def test_blank_unpushable_prefix_cannot_block_every_file(config: intake.Config) -> None:
     with pytest.raises(ValueError, match="unpushable"):
-        replace(config, unpushable=())
+        replace(config, unpushable=("",))
+
+
+def test_empty_unpushable_admits_workflow_files(config: intake.Config, ledger: Ledger) -> None:
+    workflow = ".github/workflows/ci.yml"
+    assert config.unpushable == ()
+    assert run(config, ledger, listing(ready(body=BODY.replace("src/app.py", workflow))))["admitted"] == 1
+    assert ledger.get("tracker", 1)["specification"]["files"] == [workflow]
 
 
 def test_path_inference_does_not_guess_a_target_for_empty_scope(config: intake.Config) -> None:
@@ -142,7 +159,9 @@ def test_full_listing_crosses_pages_and_excludes_pull_requests() -> None:
             return [ready(n) for n in range(1, 101)]
         return [ready(101, pull_request={}), ready(102)]
 
-    assert [issue["number"] for issue in intake.ready_issues(pages, TRACKER)] == [*range(1, 101), 102]
+    assert [issue["number"] for issue in intake.ready_issues(pages, TRACKER, READY_LABEL)] == [
+        *range(1, 101), 102,
+    ]
 
 
 def test_malformed_listing_cannot_be_treated_as_a_successful_empty_tick(config: intake.Config) -> None:
@@ -203,7 +222,7 @@ def test_command_classifier_receives_text_labels_and_files_and_refreshes_marks(
 ) -> None:
     assert run(config, ledger, listing(ready()))["admitted"] == 1
     command = (sys.executable, "-c", "import json, sys; row=json.load(sys.stdin); "
-               "print(json.dumps(row['labels']==['ready:codex'] and row['files']==['src/app.py'] "
+               f"print(json.dumps(row['labels']=={[READY_LABEL]!r} and row['files']==['src/app.py'] "
                "and row['title']=='Title' and 'Works' in row['body']))")
     root = config.checkouts[TARGET]
     (root / "src").mkdir()
@@ -220,6 +239,11 @@ def test_configured_frozen_files_never_enter_ready(config: intake.Config, ledger
     (root / paths).write_text("# Frozen files\nsrc/app.py # frozen\n")
     counts = run(replace(config, frozen_list=paths), ledger, listing(ready()))
     assert counts["target file is frozen"] == 1
+
+
+def test_missing_configured_frozen_path_list_is_unreadable(config: intake.Config) -> None:
+    config = replace(config, frozen_list=Path("missing.txt"))
+    assert run(config, Ledger(""), listing(ready())) == {"frozen path list unreadable": 1}
 
 
 def test_generated_files_are_removed_and_held_specs_refresh_before_release(

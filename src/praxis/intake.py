@@ -20,7 +20,6 @@ from praxis.ledger import retry_spent as retry_spent
 from praxis.process import locked
 from praxis.records import COMPLEXITIES, KEY, REPO, Complexity, Issue, Mark, ReplacementRefused
 
-READY_LABEL = "ready:codex"
 REQUEUE_REASON = "requeued at once after a failed attempt, with its failure note; issue still ready"
 STALE_NEEDS_FIX = "stale needs_fix"
 ADOPTED = "adopted from old sweep"
@@ -48,12 +47,17 @@ class StaleRecovery(Recovery):
 
 @dataclass(frozen=True)
 class Config:
+    """Tracker policy. List priority labels from highest to lowest."""
+
     tracker: str
     tracker_key: str
     checkouts: Mapping[str, Path]
     default_checks: Mapping[str, list[str]]
-    unpushable: tuple[str, ...]
     stale_after: timedelta
+    ready_label: str
+    urgent_labels: tuple[str, ...]
+    priority_labels: tuple[str, ...]
+    unpushable: tuple[str, ...] = ()
     classifier_command: tuple[str, ...] = ()
     excluded_targets: frozenset[str] = frozenset()
     first_issues: frozenset[int] = frozenset()
@@ -73,8 +77,8 @@ class Config:
                 or self.checkouts.keys() != self.default_checks.keys()):
             raise ValueError("intake requires unique repository names and one check route per checkout")
         paths = cast(tuple[object, ...], self.unpushable)
-        if not paths or any(not isinstance(path, str) or not path.strip() for path in paths):
-            raise ValueError("unpushable must be a nonempty tuple of path prefixes")
+        if any(not isinstance(path, str) or not path.strip() for path in paths):
+            raise ValueError("unpushable entries must be nonempty path prefixes")
         if self.stale_after <= timedelta(0):
             raise ValueError("stale_after must be positive")
         if self.frozen_list is not None and (
@@ -123,9 +127,9 @@ def red_line_marks(issue: Mapping[str, Any], files: list[str], command: tuple[st
     return [issue_spec.RED_LINE_MARK] if decision else []
 
 
-def ready_issues(transport: github.Transport, tracker: str) -> list[dict[str, Any]]:
+def ready_issues(transport: github.Transport, tracker: str, ready_label: str) -> list[dict[str, Any]]:
     """Read the entire ready listing before any ledger change."""
-    issues = github.issues_with_label(transport, tracker, READY_LABEL)
+    issues = github.issues_with_label(transport, tracker, ready_label)
     for issue in issues:
         if (issue.get("state") not in ("open", "closed")
                 or (issue.get("body") is not None and not isinstance(issue["body"], str))):
@@ -152,11 +156,8 @@ def landed(ledger: Ledger, tracker_key: str, number: int) -> bool:
 
 
 def frozen_paths(root: Path, relative_list: Path) -> frozenset[str]:
-    """Read a configured list of frozen paths, one per line with optional hash comments."""
-    try:
-        lines = (root / relative_list).read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return frozenset()
+    """Read one frozen path per line with optional hash comments. A missing list is unreadable."""
+    lines = (root / relative_list).read_text(encoding="utf-8").splitlines()
     return frozenset(path for line in lines if (path := line.split("#", 1)[0].strip()))
 
 
@@ -178,8 +179,8 @@ def intake_row(
 ) -> Issue | str:
     """Build a candidate specification or return the reason the issue cannot enter ready."""
     labels = _labels(issue)
-    if "pull_request" in issue or issue.get("state") != "open" or READY_LABEL not in labels:
-        return "not an open ready:codex issue"
+    if "pull_request" in issue or issue.get("state") != "open" or config.ready_label not in labels:
+        return "not an open ready issue"
     if any(label.startswith("gate:") for label in labels):
         return "gated"
     number: int = issue["number"]
@@ -201,7 +202,7 @@ def intake_row(
         return issue_spec.specification(body, number, tracker_key=config.tracker_key, target=config.tracker)
 
     files = issue_spec.declared_files(body)
-    if any(path.startswith(config.unpushable) for path in files):
+    if config.unpushable and any(path.startswith(config.unpushable) for path in files):
         return "workflow files: the runner cannot push them"
     by_name = {repo.rsplit("/", 1)[-1]: repo for repo in targets}
     own = str(issue.get("repository_url") or config.tracker).rsplit("/", 1)[-1]
@@ -237,8 +238,11 @@ def intake_row(
         defaults.append("complexity defaulted to mid")
     if blockers.intersection(released):
         defaults.append("blocker released because landed")
-    level = min((int(label[1]) for label in labels if label in ("P0", "P1", "P2", "P3")), default=4)
-    priority = 0 if number in config.first_issues or "broken-now" in labels else 1 + level
+    if number in config.first_issues or any(label in labels for label in config.urgent_labels):
+        priority = 0
+    else:
+        priority = next((rank for rank, label in enumerate(config.priority_labels, 1) if label in labels),
+                        len(config.priority_labels) + 1)
     return replace(candidate, defaults=defaults, priority=priority)
 
 
@@ -291,7 +295,7 @@ def intake(
     if not environment.strip():
         raise ValueError("intake requires the current gate environment digest")
     try:
-        issues = ready_issues(transport, config.tracker)
+        issues = ready_issues(transport, config.tracker, config.ready_label)
     except Exception:  # noqa: BLE001 - Refuse the whole listing and record no transport details.
         return {TRACKER_UNREADABLE: 1}
 
@@ -304,7 +308,7 @@ def intake(
 
     now = now or datetime.now(UTC)
     ready = {issue["number"] for issue in issues
-             if issue["state"] == "open" and READY_LABEL in _labels(issue)}
+             if issue["state"] == "open" and config.ready_label in _labels(issue)}
     named = {n for issue in issues for n in issue_spec.blockers(
         str(issue.get("body") or ""), tracker_key=config.tracker_key)}
     released = {n for n in sorted(named) if landed(ledger, config.tracker_key, n)}
