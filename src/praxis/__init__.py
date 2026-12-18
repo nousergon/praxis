@@ -1,3 +1,8 @@
 """Praxis: a deterministic control plane for multi-model coding-agent sweeps."""
 
-__version__ = "0.0.1"
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("praxis-sweep")
+except PackageNotFoundError:
+    __version__ = "0+unknown"
