@@ -1502,7 +1502,7 @@ class GitAdapters:
             sha=payload["head"])
         return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],
                 "url": opened["url"], "auto_merge": opened["auto_merge"], "repo": payload["repo"],
-                "target": target}
+                "target": target, **({"handoff": opened["handoff"]} if "handoff" in opened else {})}
 
     def redesign(self, payload: dict[str, Any]) -> dict[str, int]:
         """Open a redesign in the original tracker, which intake may address by its short key."""
@@ -1522,14 +1522,15 @@ class GitAdapters:
         adoption = payload.get("adopt")
         head = adoption["head"] if adoption else None
         transport = self.github_transport()
-        state = pull_state(transport, repo=repo, number=pull, expected_head=head)
+        read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
+        state = pull_state(transport, repo=repo, number=pull, expected_head=head, pull=read)
         # A landing whose receipt asked to merge is handed to GitHub's auto-merge while it is open:
         # idempotent, and it recovers one opened before land turned auto-merge on. A red line
         # never asked, so it is never handed over here.
         reviewed = payload.get("head")
         if (state == "open" and not adoption and payload.get("auto_merge") is True
                 and isinstance(reviewed, str) and SHA.fullmatch(reviewed)):
-            merge_when_ready(transport, repo=repo, number=pull, sha=reviewed)
+            merge_when_ready(transport, repo=repo, number=pull, sha=reviewed, pull=read)
         return {"state": state, **({"head": head} if adoption else {})}
 
     def probe(self, payload: dict[str, Any]) -> dict[str, Any]:

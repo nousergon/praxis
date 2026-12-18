@@ -31,7 +31,7 @@ from praxis.adapters import (
 )
 from praxis.credit import CreditClient
 from praxis.credit_tools import DEADLINE
-from praxis.github import ENABLE_AUTO_MERGE
+from praxis.github import ENABLE_AUTO_MERGE, GitHubError
 from praxis.ledger import SHA, Issue, Ledger, code, rejected
 from praxis.models import Transport, table
 from praxis.process import STDOUT_BYTES, CommandFailed, GateCouldNotRun, Refusal
@@ -96,8 +96,12 @@ class FakeGitHub:
     PULL = 7
     URL = "https://github.example.test/example/project/pull/7"
 
-    def __init__(self, state: str = "open", *, mergeable_now: bool = False) -> None:
+    def __init__(self, state: str = "open", *, mergeable_now: bool = False,
+                 graphql_errors: list[str] | None = None, graphql_raises: bool = False) -> None:
         self.state = state
+        #: GitHub's refusal messages for auto-merge, or a transport failure on the call.
+        self.graphql_errors = graphql_errors
+        self.graphql_raises = graphql_raises
         #: GitHub's answer to auto-merge on a pull request that can already merge.
         self.mergeable_now = mergeable_now
         self.auto_merge: dict[str, Any] | None = None
@@ -108,6 +112,10 @@ class FakeGitHub:
         if method == "POST" and path == "/repos/example/project/pulls":
             return {"number": self.PULL, "html_url": self.URL, "state": "open"}
         if method == "POST" and path == "/graphql":
+            if self.graphql_raises:
+                raise GitHubError("HTTP 502", 502)
+            if self.graphql_errors is not None:
+                return {"errors": [{"message": message} for message in self.graphql_errors]}
             if self.mergeable_now:
                 return {"errors": [{"message": "Pull request Pull request is in clean status"}]}
             self.auto_merge = {"enabled_at": "2026-01-01T00:00:00Z"}
@@ -3093,3 +3101,45 @@ def test_any_other_auto_merge_refusal_is_an_error_not_a_merge() -> None:
 
     with pytest.raises(GitHubError, match="refused auto-merge"):
         merge_when_ready(send, repo="example/project", number=7, sha="b" * 40)
+
+
+def test_a_pull_request_whose_auto_merge_handoff_failed_still_gets_a_pending_merge_receipt(
+    repository: Repository,
+) -> None:
+    """The pull request exists once it is created: a handoff that raises after that still records
+    the landing as asked to merge, so the state step hands it over again and the pending-merge age
+    alarm sees it, instead of an open pull request with no receipt."""
+    adapter, _, _ = repository
+    github = FakeGitHub(graphql_raises=True)
+    adapter.github = github
+    p = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
+    p.update(adapter.invoke("draft", p))
+    receipt = adapter.invoke("land", p)
+    assert receipt["pending_merge"] is True and receipt["auto_merge"] is True
+    assert receipt["pull"] == FakeGitHub.PULL and receipt["handoff"] == "retry: HTTP 502"
+
+
+@pytest.mark.parametrize("messages", [
+    ["Pull request Pull request is in unstable status"],
+    ["Pull request Pull request is in has_hooks status"],
+    ["Pull request Pull request is in clean status", "Resource not accessible by integration"],
+])
+def test_only_an_unambiguous_clean_status_refusal_merges_now(
+    repository: Repository, messages: list[str],
+) -> None:
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", graphql_errors=messages)
+    adapter.github = github
+    with pytest.raises(GitHubError, match="refused auto-merge"):
+        adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
+                                 "head": "b" * 40})
+    assert not [call for call in github.calls if call[0] == "PUT"]
+
+
+def test_the_state_step_reads_the_pull_request_once(repository: Repository) -> None:
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open")
+    adapter.github = github
+    adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True, "head": "b" * 40})
+    assert [call for call in github.calls if call[:2] == ("GET", "/repos/example/project/pulls/7")] == [
+        ("GET", "/repos/example/project/pulls/7", None)]

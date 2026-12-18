@@ -78,8 +78,14 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
     result: dict[str, Any] = {"number": number, "url": url if isinstance(url, str) else "",
                               "auto_merge": False}
     if auto_merge:
-        merge_when_ready(transport, repo=repo, number=number, sha=sha)
+        # Recorded as asked before the handoff: the pull request already exists, so a handoff that
+        # raises must still leave a pending-merge receipt, where the state step hands it over again
+        # and the pending-merge age alarm sees it.
         result["auto_merge"] = True
+        try:
+            merge_when_ready(transport, repo=repo, number=number, sha=sha)
+        except GitHubError as exc:
+            result["handoff"] = f"retry: {exc}"
     return result
 
 
@@ -89,17 +95,22 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
 ENABLE_AUTO_MERGE = ("mutation($id: ID!, $head: GitObjectID!) { enablePullRequestAutoMerge("
                      "input: {pullRequestId: $id, expectedHeadOid: $head}) "
                      "{ pullRequest { autoMergeRequest { enabledAt } } } }")
-#: GitHub refuses auto-merge for a pull request that can already merge; that one merges now.
-ALREADY_MERGEABLE = re.compile(r"\b(clean|unstable|has_hooks) status\b", re.IGNORECASE)
+#: GitHub refuses auto-merge for a pull request whose rules already pass ("clean status"); only a
+#: refusal that says that and nothing else merges now. Any other status (unstable, has_hooks,
+#: blocked) or a second refusal in the same answer is an error, never a merge.
+ALREADY_MERGEABLE = re.compile(r".*\bis in clean status\b.*", re.IGNORECASE)
 
 
-def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str) -> str:
+def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
+                     pull: object = None) -> str:
     """Hand one pull request to GitHub to merge when its rules pass, pinned to `sha`: native
     auto-merge, or, when GitHub answers that it can already merge, the asynchronous merge of that
     head (a merge queue if the branch has one). Idempotent: a pull request whose auto-merge is
     already on is left as it is. Returns `auto_merge`, or the merge request's status (pending,
-    enqueued or merged). Anything else GitHub answers is a `GitHubError`."""
-    pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+    enqueued or merged). Anything else GitHub answers is a `GitHubError`. `pull` is the pull request
+    as the caller already read it, if it did."""
+    if pull is None:
+        pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
     if not _is_dict(pull):
         raise GitHubError("the pull request was not returned")
     node = pull.get("node_id")
@@ -118,8 +129,8 @@ def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str) 
             return "auto_merge"
         raise GitHubError("GitHub did not turn on auto-merge")
     listed: list[object] = errors if _is_list(errors) else []
-    messages = [str(error.get("message") or "") for error in listed if _is_dict(error)]
-    if not any(ALREADY_MERGEABLE.search(message) for message in messages):
+    messages = [str(error.get("message") or "") if _is_dict(error) else "" for error in listed]
+    if not messages or not all(ALREADY_MERGEABLE.fullmatch(message) for message in messages):
         raise GitHubError("GitHub refused auto-merge")
     try:
         queued = transport("PUT", f"/repos/{repo}/pulls/{number}/merge-async",
@@ -187,10 +198,12 @@ def open_redesign_issue(transport: Transport, *, repo: str, original: int, epoch
 
 
 def pull_state(transport: Transport, *, repo: str, number: int,
-               expected_head: str | None = None) -> PullState:
+               expected_head: str | None = None, pull: object = None) -> PullState:
     """A pull request's state: merged, closed unmerged, ejected from the merge queue, still open, or
-    unknown. Ejection is the last merge-queue timeline event being a removal, not an addition."""
-    pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+    unknown. Ejection is the last merge-queue timeline event being a removal, not an addition.
+    `pull` is the pull request as the caller already read it, if it did."""
+    if pull is None:
+        pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
     if not _is_dict(pull):
         return "unknown"
     source = pull.get("head")
