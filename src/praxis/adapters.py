@@ -28,10 +28,10 @@ from praxis.credit_tools import DEADLINE
 from praxis.github import (
     API,
     http_transport,
+    merge_when_ready,
     open_pull_request,
     open_redesign_issue,
     pull_state,
-    request_merge,
 )
 from praxis.github import Transport as GitHubTransport
 from praxis.issue_spec import RED_LINE_MARK
@@ -1498,7 +1498,8 @@ class GitAdapters:
         message = commit_message(payload, route)
         opened = open_pull_request(
             self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,
-            title=message.splitlines()[0], body=message, auto_merge=auto_merge)
+            title=message.splitlines()[0], body=message, auto_merge=auto_merge,
+            sha=payload["head"])
         return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],
                 "url": opened["url"], "auto_merge": opened["auto_merge"], "repo": payload["repo"],
                 "target": target}
@@ -1522,13 +1523,13 @@ class GitAdapters:
         head = adoption["head"] if adoption else None
         transport = self.github_transport()
         state = pull_state(transport, repo=repo, number=pull, expected_head=head)
-        # A landing asked to merge (`auto_merge` on its receipt) that is still open, outside any
-        # queue, had its merge request fail where it ran (a direct merge tried before the required
-        # checks finished): ask again, pinned to the reviewed head. A red line never asked.
+        # A landing whose receipt asked to merge is handed to GitHub's auto-merge while it is open:
+        # idempotent, and it recovers one opened before land turned auto-merge on. A red line
+        # never asked, so it is never handed over here.
         reviewed = payload.get("head")
         if (state == "open" and not adoption and payload.get("auto_merge") is True
-                and isinstance(reviewed, str) and reviewed):
-            request_merge(transport, repo=repo, number=pull, sha=reviewed)
+                and isinstance(reviewed, str) and SHA.fullmatch(reviewed)):
+            merge_when_ready(transport, repo=repo, number=pull, sha=reviewed)
         return {"state": state, **({"head": head} if adoption else {})}
 
     def probe(self, payload: dict[str, Any]) -> dict[str, Any]:

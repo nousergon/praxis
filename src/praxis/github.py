@@ -3,6 +3,7 @@ replace and close tracker issues."""
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -62,10 +63,10 @@ def http_transport(token: str, api: str = API) -> Transport:
 
 
 def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, title: str,
-                      body: str, auto_merge: bool) -> dict[str, Any]:
-    """Open the pull request from `head` to `base` and, unless `auto_merge` is false, ask GitHub to
-    merge it through the repository's configured merge action. A red line passes `auto_merge=False`:
-    its pull request stays open for a person to merge."""
+                      body: str, auto_merge: bool, sha: str) -> dict[str, Any]:
+    """Open the pull request from branch `head` to `base` and, unless `auto_merge` is false, turn on
+    GitHub's native auto-merge pinned to the reviewed commit `sha` (`merge_when_ready`). A red line
+    passes `auto_merge=False`: its pull request stays open for a person to merge."""
     created = transport("POST", f"/repos/{repo}/pulls",
                         {"title": title, "head": head, "base": base, "body": body})
     if not _is_dict(created):
@@ -77,23 +78,52 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
     result: dict[str, Any] = {"number": number, "url": url if isinstance(url, str) else "",
                               "auto_merge": False}
     if auto_merge:
-        request_merge(transport, repo=repo, number=number)
+        merge_when_ready(transport, repo=repo, number=number, sha=sha)
         result["auto_merge"] = True
     return result
 
 
-def request_merge(transport: Transport, *, repo: str, number: int, sha: str | None = None) -> str:
-    """Ask GitHub to merge one pull request through the branch's configured merge action (its merge
-    queue, else a direct merge), pinned to `sha` when given. GitHub checks only the pull request's
-    own state here; its rules are applied when the request runs, so a direct merge requested while
-    the required checks are still running fails there and the pull request stays open. Asking
-    again is how it lands once they pass: a request already pending answers 409, which is that
-    request, not a failure. Returns GitHub's status: pending, enqueued or merged."""
-    body: dict[str, Any] = {"merge_action": "default", **({"sha": sha} if sha else {})}
+#: GitHub's native auto-merge (GraphQL `enablePullRequestAutoMerge`): GitHub merges the pull
+#: request, or adds it to the branch's merge queue, once its required checks and rules pass, and
+#: only while its head is still `expectedHeadOid`.
+ENABLE_AUTO_MERGE = ("mutation($id: ID!, $head: GitObjectID!) { enablePullRequestAutoMerge("
+                     "input: {pullRequestId: $id, expectedHeadOid: $head}) "
+                     "{ pullRequest { autoMergeRequest { enabledAt } } } }")
+#: GitHub refuses auto-merge for a pull request that can already merge; that one merges now.
+ALREADY_MERGEABLE = re.compile(r"\b(clean|unstable|has_hooks) status\b", re.IGNORECASE)
+
+
+def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str) -> str:
+    """Hand one pull request to GitHub to merge when its rules pass, pinned to `sha`: native
+    auto-merge, or, when GitHub answers that it can already merge, the asynchronous merge of that
+    head (a merge queue if the branch has one). Idempotent: a pull request whose auto-merge is
+    already on is left as it is. Returns `auto_merge`, or the merge request's status (pending,
+    enqueued or merged). Anything else GitHub answers is a `GitHubError`."""
+    pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+    node = pull.get("node_id") if _is_dict(pull) else None
+    if not isinstance(node, str) or not node:
+        raise GitHubError("the pull request was not returned")
+    if _is_dict(pull.get("auto_merge")):
+        return "auto_merge"
+    answer = transport("POST", "/graphql", {"query": ENABLE_AUTO_MERGE,
+                                            "variables": {"id": node, "head": sha}})
+    errors = answer.get("errors") if _is_dict(answer) else None
+    if not errors:
+        data = answer.get("data") if _is_dict(answer) else None
+        enabled = data.get("enablePullRequestAutoMerge") if _is_dict(data) else None
+        request = enabled.get("pullRequest") if _is_dict(enabled) else None
+        if _is_dict(request) and _is_dict(request.get("autoMergeRequest")):
+            return "auto_merge"
+        raise GitHubError("GitHub did not turn on auto-merge")
+    listed: list[object] = errors if _is_list(errors) else []
+    messages = [str(error.get("message") or "") for error in listed if _is_dict(error)]
+    if not any(ALREADY_MERGEABLE.search(message) for message in messages):
+        raise GitHubError("GitHub refused auto-merge")
     try:
-        queued = transport("PUT", f"/repos/{repo}/pulls/{number}/merge-async", body)
+        queued = transport("PUT", f"/repos/{repo}/pulls/{number}/merge-async",
+                           {"merge_action": "default", "sha": sha})
     except GitHubError as exc:
-        if exc.status == 409:
+        if exc.status == 409:  # a request for this pull request is already pending
             return "pending"
         raise
     status = queued.get("status") if _is_dict(queued) else None
