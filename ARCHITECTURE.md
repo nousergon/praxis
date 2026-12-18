@@ -21,6 +21,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `chat.py` | The router-resolved chat-wire client, spoken to callers in the Messages shape |
 | `publication.py` | Which items a public-only model may read: the target repository's visibility and the publication check on the exact issue text, and the generic deployment-fact patterns |
 | `budget.py` | Usage and spend pacing from meter records |
+| `sandbox.py` | The offline test container contract for operators: ordered image input digests and OCI tags, Podman and Docker argv and worker flag policy, request and result handling, and the spooled run record |
 | `process.py` | Child environments, output masking, the child step boundary and its typed failure summary, the shared-checkout lock and `Refusal` |
 | `telemetry.py` | Content-free call receipts: each call's receipt, the spool and its drain to Postgres (the agent heartbeat and log line are `nousergon_lib.agent_heartbeat`) |
 | `sweep_day.py` | The configured sweep calendar day |
