@@ -77,14 +77,29 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
     result: dict[str, Any] = {"number": number, "url": url if isinstance(url, str) else "",
                               "auto_merge": False}
     if auto_merge:
-        # The asynchronous merge is the REST call that hands the pull request to the repository's
-        # own merge queue; it is a request, not a merge, and GitHub's queue decides when it lands.
-        queued = transport("PUT", f"/repos/{repo}/pulls/{number}/merge-async", {"merge_action": "default"})
-        status = queued.get("status") if _is_dict(queued) else None
-        if status not in ("pending", "enqueued", "merged"):
-            raise GitHubError("GitHub did not accept the merge request")
+        request_merge(transport, repo=repo, number=number)
         result["auto_merge"] = True
     return result
+
+
+def request_merge(transport: Transport, *, repo: str, number: int, sha: str | None = None) -> str:
+    """Ask GitHub to merge one pull request through the branch's configured merge action (its merge
+    queue, else a direct merge), pinned to `sha` when given. GitHub checks only the pull request's
+    own state here; its rules are applied when the request runs, so a direct merge requested while
+    the required checks are still running fails there and the pull request stays open. Asking
+    again is how it lands once they pass: a request already pending answers 409, which is that
+    request, not a failure. Returns GitHub's status: pending, enqueued or merged."""
+    body: dict[str, Any] = {"merge_action": "default", **({"sha": sha} if sha else {})}
+    try:
+        queued = transport("PUT", f"/repos/{repo}/pulls/{number}/merge-async", body)
+    except GitHubError as exc:
+        if exc.status == 409:
+            return "pending"
+        raise
+    status = queued.get("status") if _is_dict(queued) else None
+    if status not in ("pending", "enqueued", "merged"):
+        raise GitHubError("GitHub did not accept the merge request")
+    return str(status)
 
 
 def _marked_issues(transport: Transport, path: str, since: str,

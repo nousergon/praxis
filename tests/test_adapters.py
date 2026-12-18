@@ -3019,3 +3019,49 @@ def test_redesign_reuses_one_linked_tracker_issue_after_a_lost_receipt(repositor
     assert adapter.invoke("redesign", context) == {"issue": 42}
     assert adapter.invoke("redesign", context) == {"issue": 42}
     assert [path for method, path in requests if method == "POST"] == ["/repos/example/project/issues"]
+
+
+def test_an_open_landing_whose_direct_merge_failed_is_asked_to_merge_again_at_its_reviewed_head(
+    repository: Repository,
+) -> None:
+    """A direct merge requested before the required checks finished fails where it runs, and the
+    pull request stays open with no queue to retry it (2026-12-18: four green pull requests sat
+    open). The state step asks again, pinned to the reviewed head; a pending request (409) is it."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open")
+    adapter.github = github
+    head = "b" * 40
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
+                                    "head": head}) == {"state": "open"}
+    assert ("PUT", "/repos/example/project/pulls/7/merge-async",
+            {"merge_action": "default", "sha": head}) in github.calls
+
+
+@pytest.mark.parametrize("payload_extra", [
+    {"auto_merge": False, "head": "b" * 40},  # a red line: a person merges it
+    {"head": "b" * 40},  # no landing receipt said to merge
+])
+def test_a_red_line_or_unrequested_landing_is_never_asked_to_merge_by_the_state_step(
+    repository: Repository, payload_extra: dict[str, Any],
+) -> None:
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open")
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, **payload_extra}) == {
+        "state": "open"}
+    assert not [call for call in github.calls if call[0] == "PUT"]
+
+
+def test_a_merge_request_already_pending_is_that_request_not_a_failure() -> None:
+    from praxis.github import GitHubError, request_merge
+
+    def send(method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        raise GitHubError("HTTP 409", 409)
+
+    assert request_merge(send, repo="example/project", number=7, sha="b" * 40) == "pending"
+
+    def refused(method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        raise GitHubError("HTTP 400", 400)
+
+    with pytest.raises(GitHubError):
+        request_merge(refused, repo="example/project", number=7)

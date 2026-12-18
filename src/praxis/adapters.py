@@ -25,7 +25,14 @@ from praxis import github
 from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE
-from praxis.github import API, http_transport, open_pull_request, open_redesign_issue, pull_state
+from praxis.github import (
+    API,
+    http_transport,
+    open_pull_request,
+    open_redesign_issue,
+    pull_state,
+    request_merge,
+)
 from praxis.github import Transport as GitHubTransport
 from praxis.issue_spec import RED_LINE_MARK
 from praxis.ledger import SHA, code
@@ -1513,8 +1520,16 @@ class GitAdapters:
             raise ValueError("state requires a repository and pull number")
         adoption = payload.get("adopt")
         head = adoption["head"] if adoption else None
-        return {"state": pull_state(self.github_transport(), repo=repo, number=pull, expected_head=head),
-                **({"head": head} if adoption else {})}
+        transport = self.github_transport()
+        state = pull_state(transport, repo=repo, number=pull, expected_head=head)
+        # A landing asked to merge (`auto_merge` on its receipt) that is still open, outside any
+        # queue, had its merge request fail where it ran (a direct merge tried before the required
+        # checks finished): ask again, pinned to the reviewed head. A red line never asked.
+        reviewed = payload.get("head")
+        if (state == "open" and not adoption and payload.get("auto_merge") is True
+                and isinstance(reviewed, str) and reviewed):
+            request_merge(transport, repo=repo, number=pull, sha=reviewed)
+        return {"state": state, **({"head": head} if adoption else {})}
 
     def probe(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Prove one model's route before it is listed: resolve it (an agent command must be

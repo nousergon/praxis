@@ -889,7 +889,9 @@ class Runner:
         def native_state(payload: dict[str, Any]) -> dict[str, Any]:
             if payload.get("adopt"):
                 return self.adapters.invoke("state", payload)
-            return {"state": state(payload["repo"], payload["pull"])}
+            return self.adapters.invoke("state", {
+                "repo": payload["repo"], "pull": payload["pull"],
+                **{key: payload[key] for key in ("auto_merge", "head") if key in payload}})
 
         return self.ledger.settle_merges(state, inspect=inspect or native_state)
 
