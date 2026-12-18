@@ -656,21 +656,11 @@ def _location(loc: tuple[int | str, ...]) -> str:
     return "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in loc).lstrip(".")
 
 
-def json_lines(adapter: TypeAdapter[T], text: str, *, last_record: bool = False) -> list[T]:
-    """Read whole records in a stream using the supplied type.
-
-    In strict streams every line must validate. A legacy container writes a result record
-    alongside diagnostics, so that caller requests only the last complete, valid record.
-    """
-    if not last_record:
-        return [adapter.validate_json(line) for line in text.splitlines()]
-
-    for line in reversed(text.strip().splitlines()):
-        try:
-            return [adapter.validate_json(line)]
-        except ValidationError:
-            continue
-    return []
+def json_lines(adapter: TypeAdapter[T], text: str) -> list[T]:
+    """The one JSON Lines reader (an agent CLI's `events` stream, a gate's pytest report-log): every
+    line is a whole document of `adapter`'s record, read only by `validate_json`. Nothing is searched
+    for: a line that is not one, a blank line included, is a ValidationError for the whole text."""
+    return [adapter.validate_json(line) for line in text.splitlines()]
 
 
 def refusal(error: ValidationError) -> str:

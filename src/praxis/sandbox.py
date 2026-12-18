@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import ast
-import base64
-import gzip
 import hashlib
 import json
 import re
@@ -12,18 +9,18 @@ import shutil
 import subprocess
 import tempfile
 import time
-import urllib.parse
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from praxis.records import CLOSED, json_lines
+from praxis.records import CLOSED
 
 NO_VERDICT = 2
+RESULT_PATH = Path("/praxis-result.json")
 _TAG_LENGTH = 16
 _NAME_LENGTH = 12
 
@@ -85,25 +82,26 @@ class SandboxConfig:
     pull_hint: str = "provision the image"
 
 
-def image_inputs(root: Path, candidates: Sequence[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
-    """Select ordered checkout paths and context names for a flat build recipe.
+def input_digest(root: Path, inputs: Sequence[tuple[str, str]], *, context: Path | None = None) -> str:
+    """Hash a recipe's declared (checkout path, context name) pairs in order.
 
-    The first pair identifies the Containerfile. Include retired candidates when
-    older revisions need to build their original inputs.
+    A historical recipe supplies its own list. When staging a build, pass a new
+    context path to write exactly the files and bytes included in the digest.
     """
-    containerfile = (root / candidates[0][0]).read_text()
-    return tuple(
-        (path, name)
-        for path, name in candidates
-        if name == "Containerfile" or f"COPY {name} " in containerfile or f"COPY {name}\n" in containerfile
-    )
+    names = [name for _, name in inputs]
+    if ("Containerfile" not in names or len(set(names)) != len(names)
+            or any(Path(name).name != name or name in ("", ".", "..") for name in names)):
+        raise ValueError("image inputs must declare Containerfile and distinct flat context names")
 
-
-def input_digest(root: Path, candidates: Sequence[tuple[str, str]]) -> str:
-    """Hash the input names and bytes, each NUL-terminated, in recipe order."""
     digest = hashlib.sha256()
-    for path, name in image_inputs(root, candidates):
-        digest.update(name.encode() + b"\0" + (root / path).read_bytes() + b"\0")
+    if context is not None:
+        context.mkdir()
+    for path, name in inputs:
+        content = (root / path).read_bytes()
+        digest.update(name.encode() + b"\0" + content + b"\0")
+        if context is not None:
+            with (context / name).open("xb") as staged:
+                staged.write(content)
     return digest.hexdigest()
 
 
@@ -188,6 +186,7 @@ def run_argv(
     *,
     config: SandboxConfig,
     request: Path,
+    result: Path,
     clone: Path,
     siblings: str,
     name: str,
@@ -227,6 +226,8 @@ def run_argv(
         "-v",
         f"{request}:{config.request_path}:ro",
         "-v",
+        f"{result}:{RESULT_PATH}:rw",
+        "-v",
         f"{clone}:{config.src}:ro",
     ]
     for source, dest in extra_mounts:
@@ -264,6 +265,25 @@ def container_request(request: RunRequest, *, config: SandboxConfig) -> dict[str
     }
 
 
+class ResultRecord(BaseModel):
+    """One image result. The image owns any additional diagnostic fields."""
+
+    model_config = ConfigDict(extra="allow", strict=True, revalidate_instances="always")
+    ok: bool
+    network_attempt: bool = False
+    harness: str = ""
+    failing: list[str] = Field(default_factory=list[str])
+
+
+def write_result(record: ResultRecord) -> None:
+    """Publish the image's one result document. Set network_attempt on a blocked network operation."""
+    # The engine mounts this file itself, so write in place.
+    RESULT_PATH.write_text(record.model_dump_json(exclude_unset=True), encoding="utf-8")
+
+
+HarnessReason = Literal["missing_result", "invalid_result", "network_attempt"]
+
+
 class Outcome(BaseModel):
     """The image's result, its identity, and the run's wall time."""
 
@@ -274,6 +294,7 @@ class Outcome(BaseModel):
     image_id: str
     seconds: float
     engine: str
+    harness_reason: HarnessReason | None = None
 
     @property
     def verdict(self) -> Literal["green", "red", "no-verdict"]:
@@ -315,14 +336,17 @@ def run(
 
     digest = ""
 
-    def outcome(code: int, result: dict[str, object], installed_id: str = "") -> Outcome:
+    def outcome(
+        code: int, result: dict[str, object], installed_id: str = "", reason: HarnessReason | None = None,
+    ) -> Outcome:
         return Outcome(
             code=code,
-            result=result,
+            result={**result, "ok": False, "harness": reason} if reason is not None else result,
             input_digest=digest,
             image_id=installed_id,
             seconds=round(time.monotonic() - started, 1),
             engine=engine,
+            harness_reason=reason,
         )
 
     try:
@@ -356,12 +380,16 @@ def run(
         path = Path(tmp) / "request.json"
         path.write_text(json.dumps(container_request(request, config=config)))
         path.chmod(0o644)
-        Path(tmp).chmod(0o755)
+        result_path = Path(tmp) / RESULT_PATH.name
+        result_path.touch()
+        # The image UID can differ from the runner UID. The host directory stays private.
+        result_path.chmod(0o622)
         argv = run_argv(
             engine,
             ref,
             config=config,
             request=path,
+            result=result_path,
             clone=clone.resolve(),
             siblings=request.siblings or "",
             name=name,
@@ -372,7 +400,7 @@ def run(
             memory=config.coverage_memory if request.coverage else config.memory,
         )
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=budget + 120)
+            proc = subprocess.run(argv, capture_output=True, check=False, timeout=budget + 120)
         except subprocess.TimeoutExpired:
             subprocess.run(
                 [*_engine_argv(engine, config, cgroup_parent), "kill", name],
@@ -385,82 +413,34 @@ def run(
                 installed_id,
             )
 
-    code, result = _run_result(proc, config.name)
-    return outcome(code, result, installed_id)
+        code, result, reason = _run_result(result_path, proc.returncode, config.name)
+    return outcome(code, result, installed_id, reason)
 
 
-def _run_result(proc: subprocess.CompletedProcess[str], name: str) -> tuple[int, dict[str, object]]:
-    result: dict[str, object] = parse_result(proc.stdout)
-    code = proc.returncode if proc.returncode in (0, 1, NO_VERDICT) else NO_VERDICT
-    if not result:
-        code = NO_VERDICT
-        detail = proc.stderr.strip()[-600:]
-        result.update(ok=False, harness=f"{name} exited {proc.returncode} with no result: {detail}")
-    elif (code == 0) != bool(result.get("ok")):
-        code = NO_VERDICT
-        result.update(ok=False, harness=f"{name} exit {proc.returncode} contradicts its result")
-    if code != 0:
-        try:
-            download = runtime_download(result, proc.stderr)
-        except (ValueError, OSError):
-            return NO_VERDICT, {"ok": False, "harness": "GateCouldNotRun: unreadable gate log"}
-        if download:
-            return NO_VERDICT, {
-                **result,
-                "ok": False,
-                "harness": f"GateCouldNotRun: runtime download forbidden in offline gate: {download}",
-            }
-    return code, result
+def _run_result(
+    path: Path, returncode: int, name: str,
+) -> tuple[int, dict[str, object], HarnessReason | None]:
+    try:
+        payload = path.read_bytes()
+    except FileNotFoundError:
+        payload = b""
+    except OSError:
+        return NO_VERDICT, {}, "invalid_result"
+    if not payload:
+        return NO_VERDICT, {}, "missing_result"
+    try:
+        record = ResultRecord.model_validate_json(payload)
+    except ValidationError:
+        return NO_VERDICT, {}, "invalid_result"
 
-
-_RESULT_PAYLOAD = TypeAdapter(dict[str, object])
-
-
-def parse_result(stdout: str) -> dict[str, object]:
-    """Read the last complete result object from the legacy container stream."""
-    results = json_lines(_RESULT_PAYLOAD, stdout, last_record=True)
-    return results[0] if results else {}
-
-
-def runtime_download_url(text: str) -> str:
-    """First download URL, before log truncation, with userinfo and signed queries removed."""
-    text = re.sub(r"\\\r?\n\s*", " ", text)
-    for line in text.splitlines():
-        match = re.search(
-            r"\b(?:curl|wget|downloading|fetching)\b[^\n]*?"
-            r"(https?://[^\s\\\"'<>]+)",
-            line,
-            re.I,
-        )
-        if not match:
-            continue
-        # pytest quotes source, assertion values and failure summaries here. They describe
-        # the test, not a download; captured stdout/stderr remains eligible below.
-        if re.match(r"^\s*(?:>\s|E\s|FAILED\s)", line):
-            continue
-        if line[:1].isspace():
-            try:
-                ast.parse(line.strip())
-            except SyntaxError:
-                pass
-            else:
-                continue  # indented Python source in a traceback, including unmarked lines
-        parsed = urllib.parse.urlsplit(match[1].rstrip(";,)"))
-        return urllib.parse.urlunsplit((parsed.scheme, parsed.hostname or "", parsed.path, "", ""))
-    return ""
-
-
-def runtime_download(result: dict[str, object], stderr: str) -> str:
-    """Read the full compressed logs before discarding artifacts."""
-    text = stderr + "\n" + str(result.get("detail") or "")
-    if url := runtime_download_url(text):
-        return url
-    for name, packed in cast(dict[str, str], result.get("artifacts") or {}).items():
-        if name.endswith("_log"):
-            log = gzip.decompress(base64.b64decode(packed)).decode(errors="replace")
-            if url := runtime_download_url(log):
-                return url
-    return ""
+    result = record.model_dump(exclude_unset=True)
+    if record.network_attempt:
+        return NO_VERDICT, result, "network_attempt"
+    code = returncode if returncode in (0, 1, NO_VERDICT) else NO_VERDICT
+    if (code == 0) != record.ok:
+        result.update(ok=False, harness=f"{name} exit {returncode} contradicts its result")
+        return NO_VERDICT, result, None
+    return code, result, None
 
 
 class RunRecord(BaseModel):
