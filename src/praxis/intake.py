@@ -1,0 +1,440 @@
+"""Admit tracker work and reconcile failed drafts through the ledger."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from collections import Counter
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any, cast
+
+from praxis import github, issue_spec
+from praxis.credit_tools import over_cap
+from praxis.ledger import Ledger
+from praxis.ledger import retry_spent as retry_spent
+from praxis.process import locked
+from praxis.records import COMPLEXITIES, KEY, REPO, Complexity, Issue, Mark, ReplacementRefused
+
+READY_LABEL = "ready:codex"
+REQUEUE_REASON = "requeued at once after a failed attempt, with its failure note; issue still ready"
+STALE_NEEDS_FIX = "stale needs_fix"
+ADOPTED = "adopted from old sweep"
+TRACKER_UNREADABLE = "tracker unreadable"
+
+
+@dataclass(frozen=True)
+class Recovery:
+    marker: Path
+    reason: str
+
+
+@dataclass(frozen=True)
+class InfraRecovery(Recovery):
+    """Operator-approved failure classes in match order."""
+    classes: Mapping[str, re.Pattern[str]]
+
+
+@dataclass(frozen=True)
+class StaleRecovery(Recovery):
+    """The original recovery reason and a refusal pattern capturing the obsolete file as path."""
+    prior_reason: str
+    file_refusal: re.Pattern[str]
+
+
+@dataclass(frozen=True)
+class Config:
+    tracker: str
+    tracker_key: str
+    checkouts: Mapping[str, Path]
+    default_checks: Mapping[str, list[str]]
+    unpushable: tuple[str, ...]
+    stale_after: timedelta
+    classifier_command: tuple[str, ...] = ()
+    excluded_targets: frozenset[str] = frozenset()
+    first_issues: frozenset[int] = frozenset()
+    frozen_list: Path | None = None
+    frozen_adoption_note: str = ""
+    infra_recovery: InfraRecovery | None = None
+    stale_recovery: StaleRecovery | None = None
+
+    def __post_init__(self) -> None:
+        targets = set(self.checkouts) | self.excluded_targets
+        if (not REPO.fullmatch(self.tracker) or "/" not in self.tracker
+                or not REPO.fullmatch(self.tracker_key)):
+            raise ValueError("intake requires a valid tracker repository and ledger key")
+        if (any(not REPO.fullmatch(name) or "/" not in name for name in targets)
+                or len(targets) != len({name.rsplit("/", 1)[-1] for name in targets})
+                or self.checkouts.keys() & self.excluded_targets
+                or self.checkouts.keys() != self.default_checks.keys()):
+            raise ValueError("intake requires unique repository names and one check route per checkout")
+        paths = cast(tuple[object, ...], self.unpushable)
+        if not paths or any(not isinstance(path, str) or not path.strip() for path in paths):
+            raise ValueError("unpushable must be a nonempty tuple of path prefixes")
+        if self.stale_after <= timedelta(0):
+            raise ValueError("stale_after must be positive")
+        if self.frozen_list is not None and (
+                self.frozen_list.is_absolute() or ".." in self.frozen_list.parts):
+            raise ValueError("frozen_list must be relative to a checkout")
+        note = cast(object, self.frozen_adoption_note)
+        if not isinstance(note, str):
+            raise TypeError("frozen_adoption_note must be text")
+        if self.stale_recovery is not None and "path" not in self.stale_recovery.file_refusal.groupindex:
+            raise ValueError("stale recovery requires a refusal pattern capturing path")
+
+    @property
+    def repo_org(self) -> str:
+        return self.tracker.split("/", 1)[0]
+
+
+def _labels(issue: Mapping[str, Any]) -> list[str]:
+    labels: object = issue.get("labels")
+    if not isinstance(labels, list):
+        raise github.GitHubError("invalid tracker labels")
+    names: list[str] = []
+    for label in cast(list[object], labels):
+        if not isinstance(label, dict):
+            raise github.GitHubError("invalid tracker label")
+        name: object = cast(dict[str, object], label).get("name")
+        if not isinstance(name, str):
+            raise github.GitHubError("invalid tracker label name")
+        names.append(name)
+    return names
+
+
+def red_line_marks(issue: Mapping[str, Any], files: list[str], command: tuple[str, ...]) -> list[Mark]:
+    """Run the operator classifier with JSON {title, body, labels, files}. Read a JSON boolean."""
+    if not command:
+        return [issue_spec.UNCLASSIFIED_MARK]
+    try:
+        payload = {"title": issue.get("title") or "", "body": issue.get("body") or "",
+                   "labels": _labels(issue), "files": files}
+        result = subprocess.run(command, input=json.dumps(payload), capture_output=True, text=True,
+                                check=True, timeout=30)
+        decision: object = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return [issue_spec.UNCLASSIFIED_MARK]
+    if not isinstance(decision, bool):
+        return [issue_spec.UNCLASSIFIED_MARK]
+    return [issue_spec.RED_LINE_MARK] if decision else []
+
+
+def ready_issues(transport: github.Transport, tracker: str) -> list[dict[str, Any]]:
+    """Read the entire ready listing before any ledger change."""
+    issues = github.issues_with_label(transport, tracker, READY_LABEL)
+    for issue in issues:
+        if (issue.get("state") not in ("open", "closed")
+                or (issue.get("body") is not None and not isinstance(issue["body"], str))):
+            raise github.GitHubError("invalid tracker issue")
+        _labels(issue)
+    return issues
+
+
+def issue_open(transport: github.Transport, tracker: str, number: int) -> bool:
+    """Treat an unreadable prerequisite as still open."""
+    try:
+        issue = github.read_issue(transport, tracker, number)
+        return issue.get("number") != number or issue.get("state") != "closed" or "pull_request" in issue
+    except Exception:  # noqa: BLE001 - A transport failure cannot discharge a prerequisite.
+        return True
+
+
+def landed(ledger: Ledger, tracker_key: str, number: int) -> bool:
+    """A landed or independently verified done item can discharge a prerequisite."""
+    try:
+        return ledger.get(tracker_key, number)["stage"] in ("landed", "found_done")
+    except KeyError:
+        return False
+
+
+def frozen_paths(root: Path, relative_list: Path) -> frozenset[str]:
+    """Read a configured list of frozen paths, one per line with optional hash comments."""
+    try:
+        lines = (root / relative_list).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return frozenset()
+    return frozenset(path for line in lines if (path := line.split("#", 1)[0].strip()))
+
+
+def repo_generated(root: Path, paths: list[str]) -> list[str]:
+    """Return declared files Git marks linguist-generated."""
+    if not paths:
+        return []
+    result = subprocess.run(["git", "-C", str(root), "check-attr", "-z", "linguist-generated", "--", *paths],
+                            check=True, capture_output=True, text=True, timeout=30)
+    fields = result.stdout.split("\0")
+    marked = {path for path, _, value in zip(fields[::3], fields[1::3], fields[2::3], strict=False)
+              if value in ("set", "true")}
+    return [path for path in paths if path in marked]
+
+
+def intake_row(
+    issue: Mapping[str, Any], config: Config, targets: dict[str, Path], open_blockers: Collection[int],
+    released: Collection[int], frozen: Mapping[str, frozenset[str]],
+) -> Issue | str:
+    """Build a candidate specification or return the reason the issue cannot enter ready."""
+    labels = _labels(issue)
+    if "pull_request" in issue or issue.get("state") != "open" or READY_LABEL not in labels:
+        return "not an open ready:codex issue"
+    if any(label.startswith("gate:") for label in labels):
+        return "gated"
+    number: int = issue["number"]
+    body = str(issue.get("body") or "")
+    blockers = issue_spec.blockers(body, tracker_key=config.tracker_key)
+    if blockers.intersection(open_blockers):
+        return "blocked by an open issue"
+    complexities = {label.removeprefix("complexity:") for label in labels if label.startswith("complexity:")}
+    if complexities.difference(COMPLEXITIES):
+        return "complexity not drafted"
+    complexity: Complexity = "mid"
+    for level in reversed(COMPLEXITIES):
+        if level in complexities:
+            complexity = level
+            break
+
+    # Replacement references resolve to their immutable specification through Ledger.admit.
+    if issue_spec.REFILE_PREFIX in body:
+        return issue_spec.specification(body, number, tracker_key=config.tracker_key, target=config.tracker)
+
+    files = issue_spec.declared_files(body)
+    if any(path.startswith(config.unpushable) for path in files):
+        return "workflow files: the runner cannot push them"
+    by_name = {repo.rsplit("/", 1)[-1]: repo for repo in targets}
+    own = str(issue.get("repository_url") or config.tracker).rsplit("/", 1)[-1]
+    name = issue_spec.target_of(
+        body, files, own, by_name, lambda repo, path: repo in by_name and issue_spec.holds(
+            targets[by_name[repo]], path), repo_org=config.repo_org,
+    )
+    if name in ("several Repo lines", "Repo ambiguous from Files", "no Repo line"):
+        return name
+    repo = by_name.get(name)
+    if repo is None:
+        if name in {excluded.rsplit("/", 1)[-1] for excluded in config.excluded_targets}:
+            return f"Repo excluded: {name}"
+        if name in {configured.rsplit("/", 1)[-1] for configured in config.checkouts}:
+            return f"Repo checkout missing: {name}"
+        return f"Repo not targetable: {name}"
+    if any(path.strip("/") in frozen.get(repo, ()) for path in files):
+        return "target file is frozen"
+    candidate = issue_spec.specification(
+        body, number, tracker_key=config.tracker_key, target=repo, complexity=complexity,
+        default_checks=config.default_checks[repo], record_defaults=True,
+    )
+    marked = repo_generated(targets[repo], candidate.files)
+    if marked:
+        names = ", ".join(f"`{path}`" for path in marked)
+        candidate = replace(candidate, files=[path for path in candidate.files if path not in marked],
+                            acceptance=[*candidate.acceptance, f"{names} is generated. Change its source."])
+    defaults = list(candidate.defaults)
+    if len(issue_spec.repo_lines(body, repo_org=config.repo_org)) != 1:
+        matched = any(issue_spec.holds(root, path) for root in targets.values() for path in files)
+        defaults.append("repo derived from Files" if matched else "repo defaulted to the issue's own")
+    if not complexities:
+        defaults.append("complexity defaulted to mid")
+    if blockers.intersection(released):
+        defaults.append("blocker released because landed")
+    level = min((int(label[1]) for label in labels if label in ("P0", "P1", "P2", "P3")), default=4)
+    priority = 0 if number in config.first_issues or "broken-now" in labels else 1 + level
+    return replace(candidate, defaults=defaults, priority=priority)
+
+
+def _classify(
+    candidate: Issue, issue: Mapping[str, Any], config: Config, ledger: Ledger,
+    targets: Mapping[str, Path], frozen: Mapping[str, frozenset[str]],
+) -> Issue | str:
+    key = candidate.replacement
+    specification = candidate
+    if key is not None:
+        if not KEY.fullmatch(key):
+            return "invalid replacement specification"
+        record = ledger.replacements([key])[key]
+        if isinstance(record, str):
+            return "invalid replacement specification"
+        specification = record.ledger_item(candidate.repo, candidate.issue).validate()
+        issue = {**issue, "title": record.issue.title, "body": record.body()}
+        if record.repo not in targets:
+            return "replacement target not available"
+        if (any(path.startswith(config.unpushable) or path.strip("/") in frozen.get(record.repo, ())
+                for path in specification.files)
+                or repo_generated(targets[record.repo], specification.files)):
+            return "replacement specification declares a protected file"
+
+    target = specification.target_repo or specification.repo
+    marks = red_line_marks(issue, specification.files, config.classifier_command)
+    if issue_spec.UNCLASSIFIED_MARK in marks:
+        return issue_spec.UNCLASSIFIED_MARK
+    if over_cap(targets[target], specification.files):
+        marks.append(issue_spec.OVER_TOOL_CAP_MARK)
+    if key is not None:
+        # A reviewed replacement keeps its stored policy; a newly needed mark requires review.
+        return candidate if set(marks) <= set(specification.marks) else "replacement marks changed"
+    return replace(candidate, marks=marks)
+
+
+def refresh_held(ledger: Ledger, fresh: Mapping[tuple[str, int], dict[str, Any]]) -> int:
+    """Refresh held specifications through the ledger before any recovery can release them."""
+    refreshed, _ = ledger.refresh_specifications(
+        fresh, retry_reasons=(), context_prefix=issue_spec.ISSUE_CONTEXT,
+    )
+    return refreshed
+
+
+def intake(
+    config: Config, ledger: Ledger, transport: github.Transport, *,
+    environment: str, now: datetime | None = None,
+) -> dict[str, int]:
+    """Read, admit, refresh and requeue one complete tracker snapshot."""
+    if not environment.strip():
+        raise ValueError("intake requires the current gate environment digest")
+    try:
+        issues = ready_issues(transport, config.tracker)
+    except Exception:  # noqa: BLE001 - Refuse the whole listing and record no transport details.
+        return {TRACKER_UNREADABLE: 1}
+
+    targets = {repo: root for repo, root in config.checkouts.items() if (root / ".git").exists()}
+    try:
+        frozen = ({repo: frozen_paths(root, config.frozen_list) for repo, root in targets.items()}
+                  if config.frozen_list is not None else {})
+    except (OSError, UnicodeError):
+        return {"frozen path list unreadable": 1}
+
+    now = now or datetime.now(UTC)
+    ready = {issue["number"] for issue in issues
+             if issue["state"] == "open" and READY_LABEL in _labels(issue)}
+    named = {n for issue in issues for n in issue_spec.blockers(
+        str(issue.get("body") or ""), tracker_key=config.tracker_key)}
+    released = {n for n in sorted(named) if landed(ledger, config.tracker_key, n)}
+    open_blockers = {n for n in sorted(named - released)
+                     if n in ready or issue_open(transport, config.tracker, n)}
+    counts: Counter[str] = Counter()
+    keys: list[tuple[str, int]] = []
+    fresh: dict[tuple[str, int], dict[str, Any]] = {}
+    refused: dict[tuple[str, int], str] = {}
+    for issue in issues:
+        key = (config.tracker_key, issue["number"])
+        written = ""
+        try:
+            candidate = intake_row(issue, config, targets, open_blockers, released, frozen)
+            if isinstance(candidate, Issue):
+                candidate = _classify(candidate, issue, config, ledger, targets, frozen)
+            if isinstance(candidate, Issue):
+                written = ledger.admit(candidate, adopt_ready=True)
+        except (OSError, subprocess.SubprocessError):
+            candidate = "target checkout unreadable"
+        except ReplacementRefused:
+            candidate = "invalid replacement specification"
+        except ValueError:
+            candidate = "invalid specification"
+        if isinstance(candidate, str):
+            counts[candidate] += 1
+            refused[key] = candidate
+            continue
+        keys.append(key)
+        if candidate.replacement is None:
+            fresh[key] = candidate.specification()
+        if written:
+            counts["refreshed" if written == "refreshed" else "admitted"] += 1
+        elif candidate.replacement is None and config.frozen_adoption_note.strip() and (
+            left := ledger.adopt_frozen(candidate, note=config.frozen_adoption_note)
+        ):
+            counts[ADOPTED] += 1
+            counts[f"{ADOPTED} {left}"] += 1
+        else:
+            counts["already in ledger"] += 1
+
+    counts["specification refreshed while held"] = refresh_held(ledger, fresh)
+    if config.infra_recovery is not None:
+        counts.update(infra_retry(ledger, keys, config.infra_recovery, now=now))
+    if config.stale_recovery is not None:
+        counts.update(infra_retry_stale(ledger, keys, config.stale_recovery, now=now))
+    queued = ledger.requeue_outcomes(
+        keys, reason=REQUEUE_REASON, before=now, environment=environment, now=now,
+    )
+    counts["requeued"] = queued.ready
+    counts["agent jobs queued"] = queued.agent_jobs
+    if refused and (withdrawn := ledger.withdraw(refused, environment=environment, before=now, now=now)):
+        counts["withdrawn"] = withdrawn
+    counts[STALE_NEEDS_FIX] = ledger.stale_needs_fix(
+        before=now - config.stale_after, environment=environment, now=now,
+    )
+    return dict(counts)
+
+
+def infra_retry_class(reason: str, classes: Mapping[str, re.Pattern[str]]) -> str | None:
+    """Match the entire failure reason against the operator's approved infrastructure classes."""
+    return next((label for label, pattern in classes.items() if pattern.fullmatch(reason)), None)
+
+
+def _recover(
+    recovery: Recovery, now: datetime, release: Callable[[], dict[str, int]],
+) -> dict[str, int]:
+    """Serialize one run per marker, writing its receipt only after ledger recovery commits."""
+    marker = recovery.marker
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    with locked(marker.with_name(marker.name + ".lock")):
+        if marker.exists():
+            return {}
+        counts = release()
+        temporary: Path | None = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=marker.parent, delete=False) as handle:
+                temporary = Path(handle.name)
+                json.dump({"ran_at": now.isoformat(), "counts": counts, "reason": recovery.reason},
+                          handle, sort_keys=True)
+                handle.write("\n")
+            temporary.replace(marker)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    return counts
+
+
+def infra_retry(
+    ledger: Ledger, keys: Collection[tuple[str, int]], recovery: InfraRecovery, *, now: datetime,
+) -> dict[str, int]:
+    """Give one additional attempt to rows whose last failure matches an approved class."""
+    labels: dict[tuple[str, int], str] = {}
+    spent: Counter[str] = Counter()
+
+    def eligible(row: dict[str, Any]) -> bool:
+        label = infra_retry_class(row["reason"], recovery.classes)
+        if label is None:
+            return False
+        labels[row["repo"], row["issue"]] = label
+        if retry_spent(row["history"]):
+            spent[label] += 1
+        return True
+
+    def release() -> dict[str, int]:
+        released = ledger.recover_needs_fix(keys, reason=recovery.reason, eligible=eligible)
+        counts = {f"infra retry: {label}": 0 for label in labels.values()}
+        for key in released:
+            counts[f"infra retry: {labels[key]}"] += 1
+        for label, count in spent.items():
+            counts[f"infra retry: {label} (candidates that had spent their retry)"] = count
+        return counts
+
+    return _recover(recovery, now, release)
+
+
+def infra_retry_stale(
+    ledger: Ledger, keys: Collection[tuple[str, int]], recovery: StaleRecovery, *, now: datetime,
+) -> dict[str, int]:
+    """Retry a prior recovery whose failed file is absent from the refreshed specification."""
+    def eligible(row: dict[str, Any]) -> bool:
+        match = recovery.file_refusal.fullmatch(row["reason"])
+        files: object = row["specification"].get("files")
+        history = cast(list[dict[str, Any]], row["history"])
+        return (match is not None and match["path"] is not None and isinstance(files, list)
+                and match["path"] not in files
+                and any(step.get("reason") == recovery.prior_reason for step in history))
+
+    def release() -> dict[str, int]:
+        released = ledger.recover_needs_fix(keys, reason=recovery.reason, eligible=eligible)
+        return {"infra retry: released again after a stale specification": len(released)}
+
+    return _recover(recovery, now, release)

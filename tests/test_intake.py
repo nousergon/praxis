@@ -1,0 +1,342 @@
+import json
+import re
+import subprocess
+import sys
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from test_runner_ledger import ledger as ledger
+
+from praxis import github, intake, issue_spec
+from praxis.credit_tools import FILE_CAP_BYTES
+from praxis.ledger import ENGINE, Ledger
+from praxis.records import Issue
+
+TRACKER = "example/tracker"
+TARGET = "example/project"
+NOW = datetime(2030, 1, 1, tzinfo=UTC)
+BODY = "Repo: project\n\n## Files\n- `src/app.py`\n\n## Acceptance\nWorks as described."
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> intake.Config:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    return intake.Config(TRACKER, "tracker", {TARGET: tmp_path}, {TARGET: ["pytest -q"]},
+                         (".github/workflows/",), timedelta(minutes=5),
+                         classifier_command=(sys.executable, "-c", "print('false')"))
+
+
+def ready(number: int = 1, body: str = BODY, *labels: str, **fields: Any) -> dict[str, Any]:
+    return {"number": number, "body": body, "state": "open",
+            "labels": [{"name": name} for name in (intake.READY_LABEL, *labels)], **fields}
+
+
+def listing(*issues: dict[str, Any], dependencies: Mapping[int, object] | None = None) -> github.Transport:
+    def request(method: str, path: str, data: object) -> object:
+        assert method == "GET" and data is None
+        if path.startswith(f"/repos/{TRACKER}/issues?"):
+            assert parse_qs(urlsplit(path).query)["labels"] == [intake.READY_LABEL]
+            return list(issues)
+        number = int(path.rsplit("/", 1)[-1])
+        return (dependencies or {})[number]
+    return request
+
+
+def run(
+    config: intake.Config, ledger: Ledger, transport: github.Transport, *, environment: str = "gate-a",
+) -> dict[str, int]:
+    return intake.intake(config, ledger, transport, environment=environment, now=NOW)
+
+
+def row(config: intake.Config, issue: dict[str, Any]) -> Issue | str:
+    return intake.intake_row(issue, config, dict(config.checkouts), (), (), {})
+
+
+def fail(ledger: Ledger, number: int, reason: str, history: list[dict[str, str]] | None = None) -> None:
+    ledger.execute("""
+        UPDATE praxis.issue_ledger SET stage='needs_fix',reason=%s,since=%s,history=%s::jsonb
+        WHERE repo='tracker' AND issue=%s
+        """, (reason, NOW - timedelta(hours=1), json.dumps(history or []), number))
+
+
+@pytest.mark.parametrize(("fields", "labels", "expected"), [
+    ({"state": "closed"}, (), "not an open ready:codex issue"),
+    ({"pull_request": {}}, (), "not an open ready:codex issue"),
+    ({"labels": []}, (), "not an open ready:codex issue"),
+    ({}, ("gate:external",), "gated"),
+    ({}, ("complexity:unknown",), "complexity not drafted"),
+])
+def test_unready_gated_or_unsupported_work_never_enters_ready(
+    config: intake.Config, fields: dict[str, Any], labels: tuple[str, ...], expected: str,
+) -> None:
+    assert row(config, ready(1, BODY, *labels, **fields)) == expected
+
+
+def test_urgent_and_first_list_work_cannot_wait_behind_priority_labels(config: intake.Config) -> None:
+    config = replace(config, first_issues=frozenset({3}))
+    observed = [row(config, entry) for entry in (
+        ready(1, BODY, "P0", "P2"), ready(2, BODY, "P3", "broken-now"), ready(3), ready(4),
+    )]
+    assert [entry.priority for entry in observed if isinstance(entry, Issue)] == [1, 0, 0, 5]
+
+
+def test_highest_complexity_wins_and_an_omitted_label_defaults_to_mid(config: intake.Config) -> None:
+    mixed = row(config, ready(1, BODY, "complexity:low", "complexity:high"))
+    unlabelled = row(config, ready())
+    assert isinstance(mixed, Issue) and mixed.complexity == "high"
+    assert isinstance(unlabelled, Issue) and unlabelled.complexity == "mid"
+
+
+def test_workflow_files_and_missing_push_guards_fail_closed(config: intake.Config) -> None:
+    assert row(config, ready(body=BODY.replace("src/app.py", ".github/workflows/ci.yml"))) == (
+        "workflow files: the runner cannot push them"
+    )
+    with pytest.raises(ValueError, match="unpushable"):
+        replace(config, unpushable=())
+
+
+def test_path_inference_does_not_guess_a_target_for_empty_scope(config: intake.Config) -> None:
+    root = config.checkouts[TARGET]
+    (root / "src").mkdir()
+    (root / "src/app.py").touch()
+    inferred = row(config, ready(body=BODY.removeprefix("Repo: project\n\n")))
+    assert isinstance(inferred, Issue) and inferred.target_repo == TARGET
+    assert "repo derived from Files" in inferred.defaults
+    no_files = ready(body="## Acceptance\nWorks.", repository_url=f"/repos/{TARGET}")
+    assert row(config, no_files) == "no Repo line"
+
+
+def test_excluded_missing_and_unrouted_targets_have_distinct_refusals(
+    config: intake.Config, ledger: Ledger, tmp_path: Path,
+) -> None:
+    unavailable = "example/unavailable"
+    config = replace(config, checkouts={**config.checkouts, unavailable: tmp_path / "absent"},
+                     default_checks={**config.default_checks, unavailable: []},
+                     excluded_targets=frozenset({"example/excluded"}))
+    issues = [ready(n, BODY.replace("Repo: project", f"Repo: {name}"))
+              for n, name in enumerate(("excluded", "unavailable", "unknown"), 1)]
+    counts = run(config, ledger, listing(*issues))
+    assert counts["Repo excluded: excluded"] == counts["Repo checkout missing: unavailable"] == 1
+    assert counts["Repo not targetable: unknown"] == 1
+
+
+def test_later_page_failure_cannot_admit_or_requeue_a_partial_snapshot(config: intake.Config) -> None:
+    def unreadable(method: str, path: str, data: object) -> object:
+        page = parse_qs(urlsplit(path).query)["page"]
+        if page == ["1"]:
+            return [ready(n) for n in range(1, 101)]
+        raise github.GitHubError("HTTP 503")
+
+    assert run(config, Ledger(""), unreadable) == {intake.TRACKER_UNREADABLE: 1}
+
+
+def test_full_listing_crosses_pages_and_excludes_pull_requests() -> None:
+    def pages(method: str, path: str, data: object) -> object:
+        page = parse_qs(urlsplit(path).query)["page"]
+        if page == ["1"]:
+            return [ready(n) for n in range(1, 101)]
+        return [ready(101, pull_request={}), ready(102)]
+
+    assert [issue["number"] for issue in intake.ready_issues(pages, TRACKER)] == [*range(1, 101), 102]
+
+
+def test_malformed_listing_cannot_be_treated_as_a_successful_empty_tick(config: intake.Config) -> None:
+    assert run(config, Ledger(""), listing(ready(labels=None))) == {intake.TRACKER_UNREADABLE: 1}
+
+
+def test_unreadable_open_prerequisites_block_and_landed_or_closed_prerequisites_release(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    assert run(config, ledger, listing(ready(3), ready(4)))["admitted"] == 2
+    ledger.execute("UPDATE praxis.issue_ledger SET stage='landed' WHERE repo='tracker' AND issue=3")
+    ledger.execute("UPDATE praxis.issue_ledger SET stage='found_done' WHERE repo='tracker' AND issue=4")
+    counts = run(config, ledger, listing(
+        ready(1), *(ready(n, BODY + f"\n\nBlocked-by: #{dependency}")
+                    for n, dependency in enumerate((1, 3, 4, 20, 21, 22), 5)),
+        dependencies={20: {"number": 20, "state": "closed"}, 21: {"number": 21, "state": "open"}},
+    ))
+    assert counts["admitted"] == 4
+    assert counts["blocked by an open issue"] == 3
+    assert "blocker released because landed" in ledger.get("tracker", 6)["specification"]["defaults"]
+    assert ledger.get("tracker", 7)["stage"] == "ready"
+    assert ledger.get("tracker", 8)["stage"] == "ready"
+
+
+def test_one_invalid_specification_cannot_starve_later_admissions_or_immediate_requeue(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    run(config, ledger, listing(ready(3)))
+    fail(ledger, 3, "draft failed")
+    config = replace(config, default_checks={TARGET: []})
+    checked = BODY + "\n\n## Checks\n- `pytest -q`"
+    counts = run(config, ledger, listing(ready(1), ready(2, checked), ready(3, checked)))
+    assert counts["invalid specification"] == counts["admitted"] == counts["requeued"] == 1
+    assert ledger.get("tracker", 2)["specification"]["checks"] == ["pytest -q"]
+    assert ledger.get("tracker", 3)["stage"] == "ready"
+
+
+def test_unclassified_work_cannot_enter_ready_and_existing_ready_work_is_withdrawn(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    assert run(config, ledger, listing(ready()))["admitted"] == 1
+    counts = run(replace(config, classifier_command=()), ledger, listing(ready(), ready(2)))
+    assert counts == {"unclassified": 2, "withdrawn": 1, "specification refreshed while held": 0,
+                      "requeued": 0, "agent jobs queued": 0, intake.STALE_NEEDS_FIX: 0}
+    assert ledger.get("tracker", 1)["reason"] == "withdrawn: unclassified"
+    with pytest.raises(KeyError):
+        ledger.get("tracker", 2)
+
+
+@pytest.mark.parametrize("output", ["null", '"true"', "{}", "broken json"])
+def test_a_malformed_classifier_response_never_means_clear(output: str) -> None:
+    command = (sys.executable, "-c", f"print({output!r})")
+    assert intake.red_line_marks(ready(), [], command) == [issue_spec.UNCLASSIFIED_MARK]
+
+
+def test_command_classifier_receives_text_labels_and_files_and_refreshes_marks(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    assert run(config, ledger, listing(ready()))["admitted"] == 1
+    command = (sys.executable, "-c", "import json, sys; row=json.load(sys.stdin); "
+               "print(json.dumps(row['labels']==['ready:codex'] and row['files']==['src/app.py'] "
+               "and row['title']=='Title' and 'Works' in row['body']))")
+    root = config.checkouts[TARGET]
+    (root / "src").mkdir()
+    with (root / "src/app.py").open("wb") as handle:
+        handle.truncate(FILE_CAP_BYTES + 1)
+    counts = run(replace(config, classifier_command=command), ledger, listing(ready(title="Title")))
+    assert counts["refreshed"] == 1
+    assert ledger.get("tracker", 1)["specification"]["marks"] == ["red_line", "over_tool_cap"]
+
+
+def test_configured_frozen_files_never_enter_ready(config: intake.Config, ledger: Ledger) -> None:
+    root = config.checkouts[TARGET]
+    paths = Path("frozen.txt")
+    (root / paths).write_text("# Frozen files\nsrc/app.py # frozen\n")
+    counts = run(replace(config, frozen_list=paths), ledger, listing(ready()))
+    assert counts["target file is frozen"] == 1
+
+
+def test_generated_files_are_removed_and_held_specs_refresh_before_release(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    run(config, ledger, listing(ready()))
+    fail(ledger, 1, "draft failed")
+    (config.checkouts[TARGET] / ".gitattributes").write_text("src/app.py linguist-generated=true\n")
+    counts = run(config, ledger, listing(ready()))
+    assert counts["specification refreshed while held"] == counts["requeued"] == 1
+    result = ledger.get("tracker", 1)
+    assert result["specification"]["files"] == []
+    assert "is generated" in result["specification"]["acceptance"][-1]
+    assert result["stage"] == "ready"
+
+
+def test_frozen_legacy_work_is_adopted_only_with_an_audit_note(config: intake.Config, ledger: Ledger) -> None:
+    run(config, ledger, listing(ready()))
+    ledger.execute("UPDATE praxis.issue_ledger SET stage='drafted',engine='' WHERE repo=%s AND issue=1",
+                   (config.tracker_key,))
+    assert run(config, ledger, listing(ready()))["already in ledger"] == 1
+    config = replace(config, frozen_adoption_note="Previous engine retired")
+    counts = run(config, ledger, listing(ready()))
+    assert counts[intake.ADOPTED] == counts[f"{intake.ADOPTED} drafted"] == 1
+    assert ledger.get("tracker", 1)["engine"] == ENGINE
+    assert ledger.get("tracker", 1)["reason"] == "Previous engine retired"
+
+
+def test_stale_alarm_counts_requeueable_rows_missing_from_the_listing(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    run(config, ledger, listing(ready(1), ready(2)))
+    fail(ledger, 1, "draft failed")
+    fail(ledger, 2, "draft failed")
+    counts = run(config, ledger, listing(ready(2, BODY, "gate:external")))
+    assert counts["withdrawn"] == counts[intake.STALE_NEEDS_FIX] == 1
+    assert ledger.get("tracker", 1)["stage"] == "needs_fix"
+    assert ledger.get("tracker", 2)["stage"] == "withdrawn"
+
+
+def test_gate_digest_changes_unhold_admissible_rows_and_withdraw_refused_rows(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    run(config, ledger, listing(ready(1), ready(2)))
+    reason = "GateCouldNotRun: process unavailable"
+    history = [{"stage": "needs_fix", "reason": reason, "at": (NOW - timedelta(seconds=1)).isoformat()}]
+    fail(ledger, 1, reason, history)
+    fail(ledger, 2, reason, history)
+    assert run(config, ledger, listing(ready(1), ready(2)))["requeued"] == 0
+    counts = run(config, ledger, listing(ready(1), ready(2, BODY, "gate:external")), environment="gate-b")
+    assert counts["requeued"] == counts["withdrawn"] == 1
+
+
+def test_a_partial_match_cannot_authorize_infrastructure_recovery() -> None:
+    classes = {"provider unavailable": re.compile(r"provider unavailable: HTTP 5[0-9]{2}")}
+    assert intake.infra_retry_class("provider unavailable: HTTP 503", classes) == "provider unavailable"
+    assert intake.infra_retry_class("not provider unavailable: HTTP 503", classes) is None
+    assert intake.infra_retry_class("provider unavailable: HTTP 503; tests red", classes) is None
+
+
+def test_retry_spent_uses_structured_codes_and_legacy_exempt_reasons() -> None:
+    counted = {"stage": "needs_fix", "reason_code": "draft_failed"}
+    exempt = {"stage": "needs_fix", "reason": "GateCouldNotRun: no worker"}
+    structured_exempt = {"stage": "needs_fix", "reason": "other", "reason_code": "gate_could_not_run"}
+    assert not intake.retry_spent([counted, exempt, structured_exempt, {"stage": "ready"}, None])
+    assert intake.retry_spent([counted, {"stage": "needs_fix", "reason": "checks red"}])
+    assert not intake.retry_spent(None)
+
+
+def test_infra_recovery_can_release_spent_rows_once_even_when_its_marker_is_lost(
+    config: intake.Config, ledger: Ledger, tmp_path: Path,
+) -> None:
+    run(config, ledger, listing(*(ready(n) for n in (1, 2, 3, 4))))
+    reason = "provider unavailable: HTTP 503"
+    history = [{"stage": "needs_fix", "reason": reason}] * 2
+    for n in (1, 2, 3, 4):
+        fail(ledger, n, "checks red" if n == 2 else reason, history)
+    ledger.execute("UPDATE praxis.issue_ledger SET holder='worker' WHERE repo='tracker' AND issue=3")
+    ledger.execute("UPDATE praxis.issue_ledger SET engine='' WHERE repo='tracker' AND issue=4")
+    recovery = intake.InfraRecovery(tmp_path / "recovery.json", "One retry for provider outage",
+                                    {"provider": re.compile(re.escape(reason))})
+    config = replace(config, infra_recovery=recovery)
+    counts = run(config, ledger, listing(*(ready(n) for n in (1, 2, 3, 4))))
+    assert counts["infra retry: provider"] == 1
+    assert counts["infra retry: provider (candidates that had spent their retry)"] == 1
+    assert ledger.get("tracker", 1)["reason"] == recovery.reason
+    assert all(ledger.get("tracker", n)["stage"] == "needs_fix" for n in (2, 3, 4))
+    assert json.loads(recovery.marker.read_text())["reason"] == recovery.reason
+    fail(ledger, 1, reason, ledger.get("tracker", 1)["history"])
+    assert intake.infra_retry(ledger, [("tracker", 1)], recovery, now=NOW) == {}
+    recovery.marker.unlink()
+    assert intake.infra_retry(ledger, [("tracker", 1)], recovery, now=NOW) == {}
+    assert ledger.get("tracker", 1)["stage"] == "needs_fix"
+
+
+def test_stale_recovery_requires_prior_recovery_and_a_file_absent_from_refreshed_specs(
+    config: intake.Config, ledger: Ledger, tmp_path: Path,
+) -> None:
+    run(config, ledger, listing(ready(1), ready(2), ready(3)))
+    reason = "file cap: src/app.py"
+    prior = "Prior infrastructure recovery"
+    history = [{"stage": "ready", "reason": prior}, {"stage": "needs_fix", "reason": reason}]
+    fail(ledger, 1, reason, history)
+    fail(ledger, 2, reason, history)
+    fail(ledger, 3, reason)
+    recovery = intake.StaleRecovery(tmp_path / "stale.json", "Stale file recovery", prior,
+                                    re.compile(r"file cap: (?P<path>\S+)"))
+    config = replace(config, stale_recovery=recovery)
+    edited = BODY.replace("src/app.py", "src/new.py")
+    counts = run(config, ledger, listing(ready(1, edited), ready(2), ready(3, edited)))
+    assert counts["infra retry: released again after a stale specification"] == 1
+    assert ledger.get("tracker", 1)["reason"] == recovery.reason
+    assert ledger.get("tracker", 2)["reason"] != recovery.reason
+    assert ledger.get("tracker", 3)["reason"] != recovery.reason
+    recovered_history = ledger.get("tracker", 1)["history"]
+    fail(ledger, 1, reason, recovered_history)
+    recovery.marker.unlink()
+    assert intake.infra_retry_stale(ledger, [("tracker", 1)], recovery, now=NOW) == {
+        "infra retry: released again after a stale specification": 0,
+    }

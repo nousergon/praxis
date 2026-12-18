@@ -137,6 +137,7 @@ def specification(
     visibility: Visibility = "private",
     preparer_heading: str | None = None,
     generated_files: Mapping[str, str] | None = None,
+    record_defaults: bool = False,
 ) -> Issue:
     """Read prepared sections and validate the ledger item.
 
@@ -144,7 +145,8 @@ def specification(
     fallback checks when an issue omits them and sets visibility for the issue text. A `##` heading
     that starts with `preparer_heading` is dropped from that prose and its text kept.
     `generated_files` maps repository-relative path patterns of generated files to the note a
-    drafter reads instead of editing them.
+    drafter reads instead of editing them. With `record_defaults`, include the check and
+    acceptance defaults applied while parsing.
     """
     if REFILE_PREFIX in body:
         marker = refile_reference(body)
@@ -169,7 +171,13 @@ def specification(
     }
     editable = [path for path in files if not generated[path]]
     acceptance += dict.fromkeys(note for notes in generated.values() for note in notes)
-    checks = re.findall(r"`([^`]+)`", _entries(prepared.get("Checks", ""))) or list(default_checks or [])
+    checks = re.findall(r"`([^`]+)`", _entries(prepared.get("Checks", "")))
+    defaults: list[str] = []
+    if record_defaults:
+        if not checks and default_checks:
+            defaults.append("default gate used")
+        if not declared:
+            defaults.append("acceptance is the issue text")
     return Issue(
         repo=tracker_key,
         issue=number,
@@ -177,8 +185,9 @@ def specification(
         visibility=visibility,
         complexity=complexity,
         files=editable,
-        checks=checks,
+        checks=checks or list(default_checks or []),
         acceptance=acceptance,
+        defaults=tuple(defaults),
     ).validate()
 
 
