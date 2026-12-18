@@ -5,7 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = sorted((ROOT / "src" / "praxis").glob("*.py"))
-MODEL = re.compile(r"(?i)gpt-|claude-|gemini")
+MODEL = re.compile(r"(?i)gpt-|claude|gemini|codex|deepseek|deepinfra|cursor|openai|anthropic")
 REPO_NAME = re.compile(r"[\w.-]{2,}(/[\w.-]+)?")
 EXCEPTION = re.compile(r"(Error|Refusal)$")
 ISSUE = re.compile(r"(?i)^(issue|issue_number|number|pr)$")
@@ -65,6 +65,8 @@ def special_cases(name: str, tree: ast.AST) -> list[tuple[str, object]]:
 def test_no_behaviour_keys_on_a_specific_repository_issue_or_model() -> None:
     probe = 'if repo == "acme/app" or issue == 1234 or m.startswith("gpt-"): pass'
     assert len(special_cases("x.py", ast.parse(probe))) == 3
+    for agent in ("Prepared by Codex ", "deepseek", "DeepInfra", "cursor", "openai", "Anthropic", "claude"):
+        assert special_cases("x.py", ast.parse(f"if name.startswith({agent!r}): pass")), agent
     found = {hit for name, tree in trees() for hit in special_cases(name, tree)}
     assert found - ALLOWED.keys() == set(), "move these literals to configuration"
     assert ALLOWED.keys() <= found, "remove allowlist entries that no longer match"
