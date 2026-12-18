@@ -191,6 +191,12 @@ class GateNotStarted(RuntimeError):
     a gate that ran out of its own time, nor a gate that could not run."""
 
 
+#: The steps whose native adapter calls the GitHub API (`adapters.GitAdapters.github_transport`),
+#: and so the only steps the runner hands the configured GitHub token: a model step never gets it.
+#: tests/test_runner.py checks this set against the adapter's own source.
+GITHUB_STEPS = frozenset({"land", "state", "file", "redesign"})
+
+
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
     names = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP")
     return {name: os.environ[name] for name in (*names, *extra) if name in os.environ}
