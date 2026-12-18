@@ -196,6 +196,18 @@ LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT h->>'r
                 + COUNTED_FAILURE + " ORDER BY n DESC LIMIT 1))")
 
 
+def retry_spent(history: object) -> bool:
+    """Apply the attempt rule to both current and legacy failure records."""
+    if not isinstance(history, list):
+        return False
+    return sum(
+        1 for row in cast(list[object], history)
+        if _is_dict(row) and row.get("stage") == "needs_fix"
+        and (("reason_code" in row and row["reason_code"] not in UNCOUNTED_CODES)
+             or ("reason_code" not in row and not re.search(NO_RETRY_SPENT, str(row.get("reason") or ""))))
+    ) >= ATTEMPTS
+
+
 def code(reason: str) -> ReasonCode:
     """Pure. A needs_fix reason's code: the first `REASONS` row it matches, else `OTHER`."""
     for reason_code, (pattern, _) in REASONS.items():
@@ -1427,6 +1439,28 @@ class Ledger:
         ready = self._requeue_ready(
             [r for r, then, _ in acted if requeue_bucket(then) == "requeue"], reason=reason, before=before)
         return RequeueOutcome(ready=ready, agent_jobs=len(agent_jobs))
+
+    def recover_needs_fix(
+        self, keys: Collection[tuple[str, int]], *, reason: str, eligible: Callable[[dict[str, Any]], bool],
+    ) -> set[tuple[str, int]]:
+        """Release eligible ordinary rows once per audit reason, under the ledger's row locks."""
+        if not reason.strip():
+            raise ValueError("recovery requires an audit reason")
+        if not keys:
+            return set()
+        ordered = sorted(set(keys))
+        with self._cursor() as cur:
+            cur.execute("""
+                SELECT l.* FROM praxis.issue_ledger l
+                JOIN unnest(%s::text[], %s::int[]) AS k(repo, issue) USING (repo, issue)
+                WHERE l.engine=%s AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
+                  AND l.replacement IS NULL AND NOT l.specification ? 'adopt'
+                  AND NOT l.history @> jsonb_build_array(jsonb_build_object('reason', %s::text))
+                ORDER BY l.repo,l.issue FOR UPDATE OF l
+                """, ([repo for repo, _ in ordered], [issue for _, issue in ordered], ENGINE, reason))
+            chosen = [dict(row) for row in cur.fetchall() if eligible(dict(row))]
+            self._requeue_ready(chosen, reason=reason, cursor=cur)
+            return {(row["repo"], row["issue"]) for row in chosen}
 
     def _requeue_ready(self, rows: list[dict[str, Any]], *, reason: str,
                        before: datetime | None = None, cursor: RealDictCursor | None = None) -> int:

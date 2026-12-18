@@ -253,11 +253,35 @@ def _posted_comment(transport: Transport, path: str, comment: str) -> dict[str, 
     raise GitHubError(f"the tracker issue lists more than {COMMENT_PAGE * COMMENT_PAGES_MAX} comments")
 
 
-def _read(transport: Transport, path: str) -> dict[str, Any]:
-    issue = transport("GET", path, None)
+def read_issue(transport: Transport, tracker: str, number: int) -> dict[str, Any]:
+    """Read one tracker issue from GitHub."""
+    issue = transport("GET", f"/repos/{tracker}/issues/{number}", None)
     if not _is_dict(issue):
         raise GitHubError("the issue was not returned")
     return issue
+
+
+def issues_with_label(transport: Transport, tracker: str, label: str) -> list[dict[str, Any]]:
+    """Read a complete, bounded listing of open tracker issues with the given label."""
+    issues: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for page in range(1, 21):
+        query = urllib.parse.urlencode({"state": "open", "labels": label, "per_page": 100, "page": page})
+        rows = transport("GET", f"/repos/{tracker}/issues?{query}", None)
+        if not _is_list(rows) or len(rows) > 100:
+            raise GitHubError("invalid tracker issue listing")
+        for row in rows:
+            if not _is_dict(row):
+                raise GitHubError("invalid tracker issue listing")
+            number = row.get("number")
+            if type(number) is not int or number < 1 or number in seen:
+                raise GitHubError("invalid tracker issue number or duplicate listing")
+            seen.add(number)
+            if "pull_request" not in row:
+                issues.append(row)
+        if len(rows) < 100:
+            return issues
+    raise GitHubError("tracker issue listing exceeded its page bound")
 
 
 def close_issue(transport: Transport, tracker: str, request: Mapping[str, object]) -> dict[str, Any]:
@@ -272,7 +296,7 @@ def close_issue(transport: Transport, tracker: str, request: Mapping[str, object
             or not comment.strip() or len(comment) > CLOSE_COMMENT_CHARS):
         raise ValueError("a close request names the tracker, one issue and a bounded comment")
     path = f"/repos/{tracker}/issues/{number}"
-    issue = _read(transport, path)
+    issue = read_issue(transport, tracker, number)
     if "pull_request" in issue:
         raise ValueError("a found-done close never closes a pull request")
     receipt: dict[str, Any] = {"issue": number, "already_closed": issue.get("state") == "closed"}
@@ -282,7 +306,7 @@ def close_issue(transport: Transport, tracker: str, request: Mapping[str, object
             posted = transport("POST", f"{path}/comments", {"body": comment})
         receipt["comment_url"] = posted.get("html_url") if _is_dict(posted) else None
         transport("PATCH", path, {"state": "closed", "state_reason": "completed"})
-    receipt["closed"] = _read(transport, path).get("state") == "closed"
+    receipt["closed"] = read_issue(transport, tracker, number).get("state") == "closed"
     return receipt
 
 
@@ -321,7 +345,7 @@ def file_issues(transport: Transport, tracker: str, number: int,
     if not markers or len(markers) != len(replacements):
         raise ValueError("filing requires distinct replacements")
     path = f"/repos/{tracker}/issues"
-    original = _read(transport, f"{path}/{number}")
+    original = read_issue(transport, tracker, number)
     if "pull_request" in original:
         raise ValueError("a proposal never closes a pull request")
     listed = original.get("labels")
