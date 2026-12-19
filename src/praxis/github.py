@@ -9,7 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Collection, Mapping
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, TypeGuard, cast
 
 from praxis import issue_spec
 from praxis.records import REPO, SHA, FiledIssue, FileReceipt, Replacement
@@ -387,6 +387,52 @@ def issues_with_label(transport: Transport, tracker: str, label: str) -> list[di
         if len(rows) < 100:
             return issues
     raise GitHubError("tracker issue listing exceeded its page bound")
+
+
+class IssueTracker:
+    """Read and write labeled tracker issues through the operator's GitHub transport."""
+
+    def __init__(self, transport: Transport, repo: str, label: str) -> None:
+        self.transport = transport
+        self.label = label
+        self.issues = f"/repos/{repo}/issues"
+
+    def marked(self) -> list[dict[str, object]]:
+        """Read marked issues in every state, excluding pull requests."""
+        out: list[dict[str, object]] = []
+        page = 1
+        while True:
+            query = urllib.parse.urlencode({
+                "state": "all", "labels": self.label, "per_page": 100, "page": page,
+            })
+            value = self.transport("GET", f"{self.issues}?{query}", None)
+            if not _is_list(value):
+                raise ValueError("tracker issue list response must be an array")
+            rows = cast(list[dict[str, object]], value)
+            out.extend(row for row in rows if "pull_request" not in row)
+            if len(rows) < 100:
+                return out
+            page += 1
+
+    def create(self, payload: dict[str, object]) -> int:
+        number = cast(dict[str, object], self.transport("POST", self.issues, payload)).get("number")
+        if type(number) is not int:
+            raise TypeError("no issue number in the response")
+        return number
+
+    def update(self, number: int, payload: dict[str, object]) -> None:
+        self.transport("PATCH", f"{self.issues}/{number}", payload)
+
+    def comments(self, number: int) -> list[dict[str, object]]:
+        return cast(list[dict[str, object]], self.transport(
+            "GET", f"{self.issues}/{number}/comments?per_page={COMMENT_PAGE}", None,
+        ))
+
+    def comment(self, number: int, body: str) -> None:
+        self.transport("POST", f"{self.issues}/{number}/comments", {"body": body})
+
+    def edit_comment(self, comment_id: int, body: str) -> None:
+        self.transport("PATCH", f"{self.issues}/comments/{comment_id}", {"body": body})
 
 
 def close_issue(transport: Transport, tracker: str, request: Mapping[str, object]) -> dict[str, Any]:
