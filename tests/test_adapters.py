@@ -1,4 +1,5 @@
 """Real local Git repositories exercise landing, not mocked Git return values."""
+import http.client
 import json
 import os
 import random
@@ -98,7 +99,11 @@ class FakeGitHub:
 
     def __init__(self, state: str = "open", *, mergeable_now: bool = False,
                  graphql_errors: list[str] | None = None, graphql_raises: bool = False,
-                 head: str = "b" * 40, auto_merge_on: bool = False) -> None:
+                 head: str = "b" * 40, auto_merge_on: bool = False, create_lost: bool = False,
+                 pull_answer: object = None) -> None:
+        #: The create call reaches GitHub but its answer is lost; GitHub's answer to a pull read.
+        self.create_lost = create_lost
+        self.pull_answer = pull_answer
         self.state = state
         #: The pull request's current head commit.
         self.head = head
@@ -114,7 +119,11 @@ class FakeGitHub:
     def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
         self.calls.append((method, path, body))
         if method == "POST" and path == "/repos/example/project/pulls":
+            if self.create_lost:
+                raise GitHubError("TimeoutError")
             return {"number": self.PULL, "html_url": self.URL, "state": "open"}
+        if method == "GET" and path.startswith("/repos/example/project/pulls?"):
+            return [{"number": self.PULL, "html_url": self.URL, "state": "open"}] if self.create_lost else []
         disabling = bool(body) and "disablePullRequestAutoMerge" in str((body or {}).get("query"))
         if method == "POST" and path == "/graphql" and disabling:
             self.auto_merge = None
@@ -135,6 +144,8 @@ class FakeGitHub:
             return [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"},
                     *([{"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:01:00Z"}]
                       if self.state == "ejected" else [])]
+        if method == "GET" and "/pulls/" in path and self.pull_answer is not None:
+            return None if self.pull_answer == "null" else self.pull_answer
         if method == "GET" and "/pulls/" in path:
             merged = self.state == "merged"
             return {"state": "closed" if self.state == "closed" else "open", "merged": merged,
@@ -3174,7 +3185,8 @@ def test_a_landing_whose_head_moved_past_its_reviewed_head_is_never_read_as_merg
         assert github.auto_merge is None
 
 
-@pytest.mark.parametrize("failure", [TimeoutError("read timed out"), ValueError("not JSON")])
+@pytest.mark.parametrize("failure", [TimeoutError("read timed out"), ValueError("not JSON"),
+                                     http.client.IncompleteRead(b"{")])
 def test_a_github_call_that_fails_after_it_was_sent_is_a_github_error(
     monkeypatch: pytest.MonkeyPatch, failure: Exception,
 ) -> None:
@@ -3193,7 +3205,7 @@ def test_a_github_call_that_fails_after_it_was_sent_is_a_github_error(
             return None
 
         def read(self) -> bytes:
-            if isinstance(failure, ValueError):
+            if isinstance(failure, ValueError) and not isinstance(failure, http.client.HTTPException):
                 return b"<html>"
             raise failure
 
@@ -3203,3 +3215,29 @@ def test_a_github_call_that_fails_after_it_was_sent_is_a_github_error(
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     with pytest.raises(GitHubError):
         http_transport("token")("POST", "/graphql", {"query": "{}"})
+
+
+def test_a_pull_request_whose_create_answer_was_lost_still_gets_its_pending_merge_receipt(
+    repository: Repository,
+) -> None:
+    """GitHub created the pull request but the create answer never arrived: the open pull request
+    for the landing's branch and base is the one it opened, so the landing gets its receipt
+    instead of an uncertain landing parked outside the pending-merge alarm."""
+    adapter, _, _ = repository
+    github = FakeGitHub(create_lost=True)
+    adapter.github = github
+    p = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
+    p.update(adapter.invoke("draft", p))
+    receipt = adapter.invoke("land", p)
+    assert receipt["pending_merge"] is True and receipt["pull"] == FakeGitHub.PULL
+    assert ("GET", "/repos/example/project/pulls?state=open&head=example%3Apraxis%2Ftest-claim&base=stage",
+            None) in github.calls
+
+
+def test_a_null_pull_request_answer_is_read_once_and_unknown(repository: Repository) -> None:
+    adapter, _, _ = repository
+    github = FakeGitHub(pull_answer="null")
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
+                                    "head": "b" * 40}) == {"state": "unknown"}
+    assert len([call for call in github.calls if call[:2] == ("GET", "/repos/example/project/pulls/7")]) == 1

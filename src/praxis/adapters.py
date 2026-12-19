@@ -1522,8 +1522,8 @@ class GitAdapters:
             raise ValueError("state requires a repository and pull number")
         adoption = payload.get("adopt")
         head = adoption["head"] if adoption else None
-        # An ordinary landing is pinned to its reviewed head too: a pull request whose head moved
-        # past it is never read as merged (unknown, a refusal) and its auto-merge is turned off.
+        # An ordinary landing is pinned to its reviewed head too: `pull_state` reads a pull request
+        # whose head moved past it as unknown, a refusal, never merged.
         reviewed = payload.get("head")
         reviewed = reviewed if isinstance(reviewed, str) and SHA.fullmatch(reviewed) else None
         transport = self.github_transport()
@@ -1531,10 +1531,9 @@ class GitAdapters:
         read: dict[str, Any] = answer if _is_dict(answer) else {}
         expected = head if adoption else reviewed
         state = pull_state(transport, repo=repo, number=pull, expected_head=expected, pull=answer)
-        source = read.get("head")
-        moved = (not adoption and reviewed is not None
-                 and (not _is_dict(source) or source.get("sha") != reviewed))
-        if moved and read.get("state") == "open":
+        # Fail closed: an open pull request whose state is unknown (its head is not the reviewed
+        # one, or GitHub's answer could not be read) never keeps auto-merge on.
+        if state == "unknown" and not adoption and read.get("state") == "open":
             stop_auto_merge(transport, pull=read)
         # A landing whose receipt asks to merge is handed to GitHub's auto-merge here, never in
         # `land`: the ledger already holds its pending-merge receipt, so a failed handoff is a

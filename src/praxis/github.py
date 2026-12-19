@@ -2,6 +2,7 @@
 replace and close tracker issues."""
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import urllib.error
@@ -52,7 +53,8 @@ def http_transport(token: str, api: str = API) -> Transport:
         })
         # Every way a call can fail is a GitHubError, so a caller's one handler covers the class: an
         # HTTP status, a refused connection, a read that timed out after the request was sent
-        # (TimeoutError, an OSError that urlopen does not wrap) and an answer that is not JSON.
+        # (TimeoutError, an OSError urlopen does not wrap), a cut-off answer (http.client's
+        # IncompleteRead and its other HTTPExceptions) and an answer that is not JSON.
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 raw = response.read()
@@ -61,7 +63,7 @@ def http_transport(token: str, api: str = API) -> Transport:
             raise GitHubError(f"HTTP {exc.code}", exc.code) from None
         except urllib.error.URLError as exc:
             raise GitHubError(type(exc.reason).__name__) from None
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             raise GitHubError(type(exc).__name__) from None
 
     return send
@@ -69,14 +71,25 @@ def http_transport(token: str, api: str = API) -> Transport:
 
 def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, title: str,
                       body: str) -> dict[str, Any]:
-    """Open the pull request from branch `head` to `base`. Opening is the landing's only GitHub
-    effect: the merge handoff (`merge_when_ready`) runs from the state step, after the ledger holds
-    the pending-merge receipt, so no failure after this call can leave an open pull request
-    without one."""
-    created = transport("POST", f"/repos/{repo}/pulls",
-                        {"title": title, "head": head, "base": base, "body": body})
-    if not _is_dict(created):
-        raise GitHubError("the create response was not a pull request")
+    """Open the pull request from branch `head` to `base`, idempotently: when the create call fails
+    or its answer is lost, the open pull request for that branch and base, if GitHub has exactly
+    one, is the one this landing opened (a create whose response never arrived, or a retry after
+    one), so the landing still gets its pending-merge receipt. Opening is the landing's only
+    GitHub effect: the merge handoff (`merge_when_ready`) runs from the state step, after the
+    ledger holds that receipt."""
+    try:
+        created = transport("POST", f"/repos/{repo}/pulls",
+                            {"title": title, "head": head, "base": base, "body": body})
+    except GitHubError:
+        created = None
+    if not _is_dict(created) or type(created.get("number")) is not int or created["number"] < 1:
+        owner = repo.split("/", 1)[0]
+        query = urllib.parse.urlencode({"state": "open", "head": f"{owner}:{head}", "base": base})
+        found = transport("GET", f"/repos/{repo}/pulls?{query}", None)
+        listed = [row for row in found if _is_dict(row)] if _is_list(found) else []
+        if len(listed) != 1:
+            raise GitHubError("the pull request was not opened")
+        created = listed[0]
     number = created.get("number")
     if type(number) is not int or number < 1:
         raise GitHubError("the create response carried no pull number")
@@ -209,12 +222,17 @@ def open_redesign_issue(transport: Transport, *, repo: str, original: int, epoch
     return {"issue": created["number"]}
 
 
+#: `pull_state`'s marker for "the caller did not read the pull request": GitHub may answer null.
+UNREAD: object = object()
+
+
 def pull_state(transport: Transport, *, repo: str, number: int,
-               expected_head: str | None = None, pull: object = None) -> PullState:
+               expected_head: str | None = None, pull: object = UNREAD) -> PullState:
     """A pull request's state: merged, closed unmerged, ejected from the merge queue, still open, or
     unknown. Ejection is the last merge-queue timeline event being a removal, not an addition.
-    `pull` is the pull request as the caller already read it, if it did."""
-    if pull is None:
+    `pull` is the pull request as the caller already read it, if it did. A head that is not
+    `expected_head` is unknown, whatever else the pull request says."""
+    if pull is UNREAD:
         pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
     if not _is_dict(pull):
         return "unknown"
