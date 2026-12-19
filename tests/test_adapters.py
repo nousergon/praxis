@@ -222,6 +222,24 @@ def test_a_reviewed_draft_opens_a_pull_request_and_hands_it_to_the_merge_queue(
     assert github.calls == [github.calls[0]]
 
 
+def test_a_route_changed_since_the_draft_is_refused_before_anything_is_opened(
+    repository: Repository,
+) -> None:
+    """The land step resolved the live route for its POST while the runner recorded the draft's
+    target, so a target changed between draft and land opened a pull request the lookup never
+    found (2026-12-19 review). The draft's target is the one home; a change refuses the landing."""
+    adapter, _, _ = repository
+    github = FakeGitHub()
+    adapter.github = github
+    p: dict[str, Any] = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
+    p.update(adapter.invoke("draft", p))
+    p["target"] = "elsewhere"
+    receipt = adapter.invoke("land", p)
+    assert receipt["landed"] is False
+    assert receipt["reason"] == "the landing route changed since the draft; draft again"
+    assert github.calls == []
+
+
 @pytest.mark.parametrize("state", ["open", "merged", "closed", "ejected"])
 def test_the_state_step_reads_the_pull_request_through_github(
     repository: Repository, state: str,

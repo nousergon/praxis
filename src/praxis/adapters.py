@@ -1494,6 +1494,11 @@ class GitAdapters:
             return dict(head=payload["head"], landed=False, pushed=False, target=target, reason=why)
         if payload["specification"].get("adopt"):
             raise Refusal("adoption requires an operator landing adapter for existing pull requests")
+        # The draft's target is the one home for where it lands: the runner recorded it as the
+        # landing's intent. A route changed since the draft is refused before anything is opened.
+        if target != payload.get("target"):
+            return dict(head=payload["head"], landed=False, pushed=False, target=target,
+                        reason="the landing route changed since the draft; draft again")
         message = commit_message(payload, route)
         opened = open_pull_request(
             self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,

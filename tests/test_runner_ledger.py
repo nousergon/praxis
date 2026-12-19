@@ -799,7 +799,7 @@ def test_a_landing_whose_answer_was_lost_is_found_by_branch_and_waits_at_pending
         asked.append(intent)
         return {"state": "opened", "pull": 9, "url": "https://github.example/pull/9"}
 
-    assert ledger.resolve_landings(find) == {"opened": 1, "unopened": 0, "spent": 0, "unresolved": 0}
+    assert ledger.resolve_landings(find) == {"opened": 1, "unresolved": 0}
     assert asked[0]["branch"] == "praxis/branch" and asked[0]["run"] == claim.token
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["pull"], row["reason"]) == ("pending_merge", 9, "")
@@ -810,11 +810,17 @@ def test_a_landing_whose_answer_was_lost_is_found_by_branch_and_waits_at_pending
                           (claim.token,))[0]["outcome"] == "pending_merge"
 
 
-def test_a_landing_that_opened_nothing_is_ready_again(ledger: Ledger) -> None:
+def test_an_empty_lookup_is_never_proof_nothing_was_opened(ledger: Ledger) -> None:
+    """A create call that timed out after GitHub accepted it was looked up before the pull request
+    existed, read as unopened and requeued; GitHub then opened a pull request no record named
+    (2026-12-19 review). An empty lookup leaves the landing parked, and a later pass finds it."""
     uncertain_landing(ledger)
-    assert ledger.resolve_landings(lambda _: {"state": "unopened"})["unopened"] == 1
+    assert ledger.resolve_landings(lambda _: {"state": "unopened"}) == {"opened": 0, "unresolved": 1}
     row = ledger.get("example/project", 1)
-    assert (row["stage"], row["reason"]) == ("ready", "landing reconciled: no pull request was opened")
+    assert row["stage"] == "needs_fix" and code(row["reason"]) == "reconcile"
+    assert ledger.resolve_landings(lambda _: {"state": "opened", "pull": 9}) == {
+        "opened": 1, "unresolved": 0}
+    assert ledger.get("example/project", 1)["stage"] == "pending_merge"
 
 
 @pytest.mark.parametrize("answer", ["ambiguous", "raise"])
@@ -828,7 +834,7 @@ def test_an_unanswered_or_ambiguous_landing_lookup_stays_parked_for_a_person(
             raise OSError("lookup timed out")
         return {"state": answer}
 
-    assert ledger.resolve_landings(find) == {"opened": 0, "unopened": 0, "spent": 0, "unresolved": 1}
+    assert ledger.resolve_landings(find) == {"opened": 0, "unresolved": 1}
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix" and code(row["reason"]) == "reconcile"
 
@@ -864,47 +870,23 @@ def test_a_lease_that_expired_mid_landing_is_never_resolved_by_branch(ledger: Le
     with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
     assert ledger.recover() == 1
-    assert ledger.resolve_landings(lambda _: {"state": "unopened"}) == {
-        "opened": 0, "unopened": 0, "spent": 0, "unresolved": 0}
+    assert ledger.resolve_landings(lambda _: {"state": "opened", "pull": 9}) == {
+        "opened": 0, "unresolved": 0}
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix" and row["reason"].startswith("lease expired")
-
-
-def test_a_land_step_that_fails_before_opening_every_time_stops_at_the_attempt_rule(
-    ledger: Ledger,
-) -> None:
-    """A create call refused the same way every time (a token that cannot open pull requests) was
-    found unopened, requeued, drafted and reviewed again without end (2026-12-19 review): past the
-    attempt rule the landing stays parked for a person."""
-    uncertain_landing(ledger)
-    assert ledger.resolve_landings(lambda _: {"state": "unopened"})["unopened"] == 1
-    claim = _must_claim(ledger, lane="deepseek")
-    head = "a" * 40
-    ledger.advance(claim, "drafted", head=head)
-    ledger.advance(claim, "reviewed", head=head)
-    ledger.intend_landing(claim, head=head, intent={
-        "repo": "example/project", "branch": "praxis/again", "target": "main", "auto_merge": True})
-    ledger.advance(claim, "needs_fix", chain_error=True, reason=(
-        "land: GitHubError; landing uncertain; reconcile remote before retry"))
-    assert ledger.resolve_landings(lambda _: {"state": "unopened"}) == {
-        "opened": 0, "unopened": 0, "spent": 1, "unresolved": 0}
-    row = ledger.get("example/project", 1)
-    assert row["stage"] == "needs_fix" and code(row["reason"]) == "reconcile"
-    # Its answer is final, so GitHub is never asked about it again.
-    assert ledger.resolve_landings(lambda _: {"state": "unopened"}) == {
-        "opened": 0, "unopened": 0, "spent": 0, "unresolved": 0}
 
 
 def test_an_intent_left_by_an_earlier_attempt_is_never_resolved(ledger: Ledger) -> None:
     """A requeued item keeps its old receipt until its next landing; only the attempt that wrote
     an intent may resolve it."""
     uncertain_landing(ledger)
-    assert ledger.resolve_landings(lambda _: {"state": "unopened"})["unopened"] == 1
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:  # a person sends it back to ready
+        cur.execute("UPDATE praxis.issue_ledger SET stage='ready',claim_token='',reason='retry'")
     claim = _must_claim(ledger, lane="deepseek")  # the failed lane never retries its own draft
     ledger.advance(claim, "needs_fix", chain_error=True, reason=(
         "land: GitHubError; landing uncertain; reconcile remote before retry"))
     assert ledger.resolve_landings(lambda _: {"state": "opened", "pull": 9}) == {
-        "opened": 0, "unopened": 0, "spent": 0, "unresolved": 0}
+        "opened": 0, "unresolved": 0}
 
 
 def test_pending_merge_records_the_pull_request_and_leaves_no_lease(ledger: Ledger) -> None:

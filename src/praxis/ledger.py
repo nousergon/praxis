@@ -1010,16 +1010,17 @@ class Ledger:
         """Settle each landing parked as uncertain (`reconcile`) whose receipt is still its own
         attempt's intent, from GitHub's answer to `find(intent)`: `opened` moves it to
         `pending_merge` with that pull request, where the merge handoff and the pending-merge age
-        alarm see it (its wait's age kept from the failed landing); `unopened` means the landing
-        had no effect, so it is ready again for another drafter while the attempt rule allows,
-        else it stays parked (`spent`), so a land step that fails the same way every time never
-        loops; anything else, or a lookup that raised, leaves it parked for a person, its reconcile
-        alarm still counting it."""
-        counts = {"opened": 0, "unopened": 0, "spent": 0, "unresolved": 0}
+        alarm see it (its wait's age kept from the failed landing). Any other answer leaves it
+        parked for a person, its reconcile alarm still counting it, and it is asked about again on
+        a later pass. An empty lookup is never proof that nothing was opened: GitHub may still be
+        creating a pull request whose answer timed out, or the request may have gone elsewhere
+        (2026-12-19 review), so no landing is requeued from a lookup and none is left open with
+        no record."""
+        counts = {"opened": 0, "unresolved": 0}
         rows = self._execute("""
-            SELECT repo,issue,receipt,claim_token,reason,history FROM praxis.issue_ledger
+            SELECT repo,issue,receipt,claim_token,reason FROM praxis.issue_ledger
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
-              AND receipt ? 'branch' AND NOT receipt ? 'pull' AND NOT receipt ? 'spent'
+              AND receipt ? 'branch' AND NOT receipt ? 'pull'
               AND NOT specification ? 'adopt' AND receipt->>'run'=claim_token
               AND history->-1->>'reason_code'='reconcile' AND strpos(reason,%s)>0
             ORDER BY (receipt->>'looked_up')::timestamptz NULLS FIRST,updated_at,repo,issue
@@ -1048,31 +1049,19 @@ class Ledger:
                     SELECT claim_token FROM advanced""", (
                         pull, pull, url if isinstance(url, str) else "", why, pull, row["repo"],
                         row["issue"], ENGINE, row["claim_token"], row["reason"])))
-            elif answer.get("state") == "unopened" and retry_spent(row["history"]):
-                # A land step that fails the same way before opening anything would draft, review
-                # and fail again forever: past the attempt rule it stays parked for a person.
-                self._looked_up(row, spent=True)
-                counts["spent"] += 1
-            elif answer.get("state") == "unopened":
-                with self._cursor() as cur:
-                    counts["unopened"] += self._requeue_ready(
-                        [row], reason="landing reconciled: no pull request was opened", cursor=cur)
             else:
                 self._looked_up(row)
                 counts["unresolved"] += 1
         return counts
 
-    def _looked_up(self, row: dict[str, Any], *, spent: bool = False) -> None:
+    def _looked_up(self, row: dict[str, Any]) -> None:
         """Stamp an unresolved landing lookup, so the next pass asks about the landings asked about
-        least recently first and a page of unresolvable ones never starves a newer one. A `spent`
-        landing's answer is final, so it is never asked about again; a person decides it."""
+        least recently first and a page of unresolvable ones never starves a newer one."""
         self._execute("""
-            UPDATE praxis.issue_ledger SET receipt=receipt
-              || jsonb_build_object('looked_up',now()) || CASE WHEN %s
-                THEN jsonb_build_object('spent',true) ELSE '{}'::jsonb END
+            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('looked_up',now())
             WHERE repo=%s AND issue=%s AND engine=%s AND stage='needs_fix' AND holder=''
               AND claim_token=%s AND NOT receipt ? 'pull'
-            RETURNING issue""", (spent, row["repo"], row["issue"], ENGINE, row["claim_token"]))
+            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
     def pending(self, limit: int = 100) -> list[dict[str, Any]]:
         """Each item waiting at `pending_merge`, least recently read first: its repo, issue, pull

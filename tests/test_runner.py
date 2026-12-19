@@ -591,7 +591,7 @@ def test_an_adoptions_failed_land_is_never_reconciled_as_a_landing_it_opened(led
     row = ledger.get(item.repo, item.issue)
     assert "landing uncertain" in row["reason"] and "branch" not in (row["receipt"] or {})
     assert ledger.resolve_landings(lambda _: {"state": "opened", "pull": 1}) == {
-        "opened": 0, "unopened": 0, "spent": 0, "unresolved": 0}
+        "opened": 0, "unresolved": 0}
     assert ledger.get(item.repo, item.issue)["stage"] == "needs_fix"
 
 
