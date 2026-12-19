@@ -927,6 +927,50 @@ def test_long_waiting_merges_never_starve_a_newer_one_of_its_handoff(ledger: Led
     assert sorted(read) == [1, 2]
 
 
+def test_the_state_step_gets_the_row_it_settles_with_its_tracker_item(ledger: Ledger) -> None:
+    """An operator's state step had to re-read the ledger for the row being settled, and
+    settle_merges' own read order could page it out, so a merged pull request landed without its
+    tracker close. Runner.reconcile hands the state adapter the row whole: the pull request's own
+    repository and receipt, and the tracker item, which lives in another repository."""
+    from test_runner import MODELS, Adapters
+
+    from praxis.run import Runner
+
+    ledger.admit(issue())
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=7,
+                         receipt={"repo": "example/code", "url": "https://github.example/pull/7"})
+
+    class Recording(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "state":
+                self.effects.append((step, dict(payload)))
+                return {"state": "open"}
+            return super().invoke(step, payload)
+
+    adapters = Recording()
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).reconcile()["open"] == 1
+    asked = [payload for effect in adapters.effects
+             if isinstance(effect, tuple) and effect[0] == "state"
+             for payload in [cast(dict[str, Any], effect[1])]]
+    assert len(asked) == 1
+    assert asked[0]["item"] == {"repo": "example/project", "issue": 1}
+    assert (asked[0]["repo"], asked[0]["pull"]) == ("example/code", 7)
+    assert asked[0]["url"] == "https://github.example/pull/7"
+
+
+def test_a_state_steps_refusal_reason_is_kept_on_the_row(ledger: Ledger) -> None:
+    """An unknown state's reason from the state step was dropped, so the row said only "unknown":
+    the refusal carries the step's reason."""
+    waiting(ledger)
+    ledger.settle_merges(lambda _p: {"state": "unknown", "reason": "recovered without its classification"})
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == "pull request state unknown: recovered without its classification"
+
+
 @pytest.mark.reason("merge_closed")
 def test_merge_closed_a_pull_request_closed_unmerged_is_needs_fix_for_a_person(ledger: Ledger) -> None:
     waiting(ledger)
