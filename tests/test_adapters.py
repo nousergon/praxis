@@ -3238,6 +3238,21 @@ def test_the_state_step_finds_a_landings_pull_request_by_branch(
     ]
 
 
+@pytest.mark.parametrize("listed", [[None], [{"number": 7, "state": "open"}, "x"], {"number": 7}])
+def test_a_malformed_pull_request_list_is_an_error_never_proof_nothing_was_opened(
+    listed: object,
+) -> None:
+    """A list holding something other than pull requests (2026-12-19 review: `[null]`) proves
+    nothing about the branch, so the landing stays parked rather than ready to open again."""
+    from praxis.github import find_pull
+
+    with pytest.raises(GitHubError):
+        def send(method: str, path: str, body: dict[str, Any] | None = None) -> object:
+            return listed
+
+        find_pull(send, repo="example/project", branch="praxis/b", base="main")
+
+
 def test_a_failed_auto_merge_disable_is_an_error_not_a_confirmed_stop() -> None:
     from praxis.github import stop_auto_merge
 

@@ -196,6 +196,15 @@ LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT h->>'r
                 + COUNTED_FAILURE + " ORDER BY n DESC LIMIT 1))")
 
 
+#: The attempt's run record follows its issue to `pending_merge`: every path that moves an issue
+#: there (`pending_merge`, `resolve_landings`) writes both in one statement, after an `advanced`
+#: step that returns the claim token.
+RUN_WAITS_FOR_MERGE = """observed AS (
+              UPDATE praxis.runs SET doing='pending_merge',last_seen=now(),updated_at=now(),
+                outcome='pending_merge',ended_at=now(),reason=''
+              WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)"""
+
+
 def retry_spent(history: object) -> bool:
     """Apply the attempt rule to both current and legacy failure records."""
     if not isinstance(history, list):
@@ -967,10 +976,7 @@ class Ledger:
                 'stage','pending_merge','at',now(),'reason','','evidence',%s::jsonb,'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage='reviewed' AND head_sha=%s
-            RETURNING claim_token), observed AS (
-              UPDATE praxis.runs SET doing='pending_merge',last_seen=now(),updated_at=now(),
-                outcome='pending_merge',ended_at=now(),reason=''
-              WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)
+            RETURNING claim_token), """ + RUN_WAITS_FOR_MERGE + """
             SELECT claim_token FROM advanced
             """, (Json(receipt), pull, Json(evidence or {}), claim.repo, claim.issue, ENGINE,
                   claim.token, ENGINE, head))
@@ -1009,36 +1015,49 @@ class Ledger:
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
               AND receipt ? 'branch' AND NOT receipt ? 'pull' AND receipt->>'run'=claim_token
               AND history->-1->>'reason_code'='reconcile'
-            ORDER BY updated_at,repo,issue LIMIT %s""", (ENGINE, limit))
+            ORDER BY (receipt->>'looked_up')::timestamptz NULLS FIRST,updated_at,repo,issue
+            LIMIT %s""", (ENGINE, limit))
         for row in rows:
             intent = row["receipt"]
             try:
                 answer = find(dict(intent))
             except Exception:  # noqa: BLE001 - an unanswered lookup leaves the row parked and alarmed.
+                self._looked_up(row)
                 counts["unresolved"] += 1
                 continue
             pull, url = answer.get("pull"), answer.get("url")
             if answer.get("state") == "opened" and type(pull) is int and pull > 0:
                 why = "landing reconciled: its pull request was found by branch"
                 counts["opened"] += len(self._execute("""
-                    UPDATE praxis.issue_ledger SET stage='pending_merge',reason='',chain_error=false,
-                      done_at=NULL,updated_at=now(),pull=%s,
+                    WITH advanced AS (UPDATE praxis.issue_ledger SET stage='pending_merge',
+                      reason='',chain_error=false,done_at=NULL,updated_at=now(),pull=%s,
                       receipt=receipt || jsonb_build_object(
                         'pull',%s::int,'url',%s::text,'pending_merge',true),
                       history=history || jsonb_build_array(jsonb_build_object(
                         'stage','pending_merge','at',now(),'reason',%s,'pull',%s::int,'run',claim_token))
                     WHERE repo=%s AND issue=%s AND engine=%s AND stage='needs_fix' AND holder=''
                       AND claim_token=%s AND reason=%s AND NOT receipt ? 'pull'
-                    RETURNING issue""", (pull, pull, url if isinstance(url, str) else "", why, pull,
-                                         row["repo"], row["issue"], ENGINE, row["claim_token"],
-                                         row["reason"])))
+                    RETURNING claim_token), """ + RUN_WAITS_FOR_MERGE + """
+                    SELECT claim_token FROM advanced""", (
+                        pull, pull, url if isinstance(url, str) else "", why, pull, row["repo"],
+                        row["issue"], ENGINE, row["claim_token"], row["reason"])))
             elif answer.get("state") == "unopened":
                 with self._cursor() as cur:
                     counts["unopened"] += self._requeue_ready(
                         [row], reason="landing reconciled: no pull request was opened", cursor=cur)
             else:
+                self._looked_up(row)
                 counts["unresolved"] += 1
         return counts
+
+    def _looked_up(self, row: dict[str, Any]) -> None:
+        """Stamp an unresolved landing lookup, so the next pass asks about the landings asked about
+        least recently first and a page of unresolvable ones never starves a newer one."""
+        self._execute("""
+            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('looked_up',now())
+            WHERE repo=%s AND issue=%s AND engine=%s AND stage='needs_fix' AND holder=''
+              AND claim_token=%s AND NOT receipt ? 'pull'
+            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
     def pending(self, limit: int = 100) -> list[dict[str, Any]]:
         """Each item waiting at `pending_merge`, oldest first: its repo, issue, pull number and the

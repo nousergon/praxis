@@ -806,6 +806,8 @@ def test_a_landing_whose_answer_was_lost_is_found_by_branch_and_waits_at_pending
     assert row["receipt"]["auto_merge"] is True and row["receipt"]["head"] == "a" * 40
     assert row["history"][-1]["reason"] == "landing reconciled: its pull request was found by branch"
     assert ledger.pending()[0]["pull"] == 9
+    assert ledger.execute("SELECT outcome FROM praxis.runs WHERE run_id=%s",
+                          (claim.token,))[0]["outcome"] == "pending_merge"
 
 
 def test_a_landing_that_opened_nothing_is_ready_again(ledger: Ledger) -> None:
@@ -829,6 +831,23 @@ def test_an_unanswered_or_ambiguous_landing_lookup_stays_parked_for_a_person(
     assert ledger.resolve_landings(find) == {"opened": 0, "unopened": 0, "unresolved": 1}
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix" and code(row["reason"]) == "reconcile"
+
+
+def test_unresolvable_landings_never_starve_a_newer_one_of_its_lookup(ledger: Ledger) -> None:
+    """A full page of lookups that stay unresolved kept its place and every newer landing went
+    unasked (2026-12-19 review): each unresolved lookup is stamped, and the least recently asked
+    go first."""
+    uncertain_landing(ledger, 1)
+    uncertain_landing(ledger, 2)
+    asked: list[str] = []
+
+    def find(intent: dict[str, Any]) -> dict[str, Any]:
+        asked.append(intent["run"])
+        return {"state": "ambiguous"}
+
+    ledger.resolve_landings(find, limit=1)
+    ledger.resolve_landings(find, limit=1)
+    assert len(set(asked)) == 2
 
 
 def test_an_intent_left_by_an_earlier_attempt_is_never_resolved(ledger: Ledger) -> None:

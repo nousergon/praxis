@@ -98,6 +98,8 @@ def find_pull(transport: Transport, *, repo: str, branch: str, base: str) -> dic
     if not _is_list(found):
         raise GitHubError("the pull request list was not returned")
     pulls = [row for row in found if _is_dict(row)]
+    if len(pulls) != len(found):
+        raise GitHubError("the pull request list held an entry that is not a pull request")
     if not pulls:
         return {"state": "unopened"}
     number = pulls[0].get("number")
