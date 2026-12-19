@@ -136,7 +136,7 @@ class CommandAdapters:
         carries a landing gate's refusal code as `CommandFailed.gate_refusal`; one that wrote no such
         record is an unclassified child failure. Stderr is never read."""
         # A temporary file bounds Python memory; stdout over STDOUT_BYTES is refused by its size.
-        # The GitHub token reaches only the steps that call GitHub (adapters.GITHUB_STEPS), never a
+        # The GitHub token reaches only the steps that call GitHub (process.GITHUB_STEPS), never a
         # model step: every other child gets the bare environment.
         extra = (self.github_token_env,) if step in GITHUB_STEPS and self.github_token_env else ()
         with tempfile.TemporaryFile() as output:
