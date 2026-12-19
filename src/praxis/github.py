@@ -144,15 +144,13 @@ def stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
 
 
 def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
-                     pull: object = None) -> str:
+                     pull: object) -> str:
     """Hand one pull request to GitHub to merge when its rules pass, pinned to `sha`: native
     auto-merge, or, when GitHub answers that it can already merge, the asynchronous merge of that
     head (a merge queue if the branch has one). Idempotent: a pull request whose auto-merge is
     already on is left as it is. Returns `auto_merge`, or the merge request's status (pending,
     enqueued or merged). Anything else GitHub answers is a `GitHubError`. `pull` is the pull request
-    as the caller already read it, if it did."""
-    if pull is None:
-        pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+    as the caller already read it (the state step reads it once)."""
     if not _is_dict(pull):
         raise GitHubError("the pull request was not returned")
     node = pull.get("node_id")

@@ -788,10 +788,13 @@ class Runner:
                                 evidence=refused_draft(check, head, branch), reason_code=reason_code)
             return "needs_fix", reason
         # The intent is recorded before anything is opened, so a landing whose answer is lost is
-        # found again by branch rather than left as an open pull request with no receipt.
-        self.ledger.intend_landing(claim, head=head, intent={
-            "repo": payload["repo"], "branch": branch, "target": payload["target"],
-            "auto_merge": asks_merge(claim.specification)})
+        # found again by branch rather than left as an open pull request with no receipt. An
+        # adoption opens nothing (its pull request exists), so it has no intent: a pull request
+        # found on its branch would prove nothing about this landing.
+        if not claim.specification.get("adopt"):
+            self.ledger.intend_landing(claim, head=head, intent={
+                "repo": payload["repo"], "branch": branch, "target": payload["target"],
+                "auto_merge": asks_merge(claim.specification)})
         receipt = self.call(claim, "land", payload)
         if reason := self.refused(claim, "land", receipt):
             return "needs_fix", reason

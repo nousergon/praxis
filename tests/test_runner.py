@@ -575,6 +575,26 @@ def adopted_runner(ledger: Ledger, adapters: Adapters) -> tuple[Issue, Runner]:
                         reviewers=["claude-api"], agents=["codex"])
 
 
+def test_an_adoptions_failed_land_is_never_reconciled_as_a_landing_it_opened(ledger: Ledger) -> None:
+    """An adoption's land refusal parked as an uncertain landing, and the next pass found the
+    adopted pull request on its branch and recorded it as this landing's, waiting to merge
+    (2026-12-19 review). An adoption opens nothing, so it records no intent to resolve."""
+
+    class Refusing(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "land":
+                raise RuntimeError("adoption requires an operator landing adapter")
+            return super().invoke(step, payload)
+
+    item, runner = adopted_runner(ledger, Refusing())
+    assert runner.once() == "needs_fix"
+    row = ledger.get(item.repo, item.issue)
+    assert "landing uncertain" in row["reason"] and "branch" not in (row["receipt"] or {})
+    assert ledger.resolve_landings(lambda _: {"state": "opened", "pull": 1}) == {
+        "opened": 0, "unopened": 0, "spent": 0, "unresolved": 0}
+    assert ledger.get(item.repo, item.issue)["stage"] == "needs_fix"
+
+
 def test_review_rounds_exhausted_refuses_round_three_and_opens_one_redesign(ledger: Ledger) -> None:
     adapters = Adapters(verdict="findings")
     item, runner = adopted_runner(ledger, adapters)

@@ -1019,7 +1019,8 @@ class Ledger:
         rows = self._execute("""
             SELECT repo,issue,receipt,claim_token,reason,history FROM praxis.issue_ledger
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
-              AND receipt ? 'branch' AND NOT receipt ? 'pull' AND receipt->>'run'=claim_token
+              AND receipt ? 'branch' AND NOT receipt ? 'pull' AND NOT receipt ? 'spent'
+              AND NOT specification ? 'adopt' AND receipt->>'run'=claim_token
               AND history->-1->>'reason_code'='reconcile' AND strpos(reason,%s)>0
             ORDER BY (receipt->>'looked_up')::timestamptz NULLS FIRST,updated_at,repo,issue
             LIMIT %s""", (ENGINE, LANDING_UNCERTAIN, limit))
@@ -1050,7 +1051,7 @@ class Ledger:
             elif answer.get("state") == "unopened" and retry_spent(row["history"]):
                 # A land step that fails the same way before opening anything would draft, review
                 # and fail again forever: past the attempt rule it stays parked for a person.
-                self._looked_up(row)
+                self._looked_up(row, spent=True)
                 counts["spent"] += 1
             elif answer.get("state") == "unopened":
                 with self._cursor() as cur:
@@ -1061,14 +1062,17 @@ class Ledger:
                 counts["unresolved"] += 1
         return counts
 
-    def _looked_up(self, row: dict[str, Any]) -> None:
+    def _looked_up(self, row: dict[str, Any], *, spent: bool = False) -> None:
         """Stamp an unresolved landing lookup, so the next pass asks about the landings asked about
-        least recently first and a page of unresolvable ones never starves a newer one."""
+        least recently first and a page of unresolvable ones never starves a newer one. A `spent`
+        landing's answer is final, so it is never asked about again; a person decides it."""
         self._execute("""
-            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('looked_up',now())
+            UPDATE praxis.issue_ledger SET receipt=receipt
+              || jsonb_build_object('looked_up',now()) || CASE WHEN %s
+                THEN jsonb_build_object('spent',true) ELSE '{}'::jsonb END
             WHERE repo=%s AND issue=%s AND engine=%s AND stage='needs_fix' AND holder=''
               AND claim_token=%s AND NOT receipt ? 'pull'
-            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
+            RETURNING issue""", (spent, row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
     def pending(self, limit: int = 100) -> list[dict[str, Any]]:
         """Each item waiting at `pending_merge`, least recently read first: its repo, issue, pull

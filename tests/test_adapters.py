@@ -3097,7 +3097,8 @@ def test_any_other_auto_merge_refusal_is_an_error_not_a_merge() -> None:
         raise AssertionError("no merge may be requested")
 
     with pytest.raises(GitHubError, match="refused auto-merge"):
-        merge_when_ready(send, repo="example/project", number=7, sha="b" * 40)
+        merge_when_ready(send, repo="example/project", number=7, sha="b" * 40,
+                         pull={"node_id": "PR_node7", "auto_merge": None})
 
 
 def test_a_failed_auto_merge_handoff_happens_after_the_pending_merge_receipt_never_in_land(

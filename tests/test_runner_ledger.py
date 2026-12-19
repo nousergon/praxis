@@ -890,6 +890,9 @@ def test_a_land_step_that_fails_before_opening_every_time_stops_at_the_attempt_r
         "opened": 0, "unopened": 0, "spent": 1, "unresolved": 0}
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix" and code(row["reason"]) == "reconcile"
+    # Its answer is final, so GitHub is never asked about it again.
+    assert ledger.resolve_landings(lambda _: {"state": "unopened"}) == {
+        "opened": 0, "unopened": 0, "spent": 0, "unresolved": 0}
 
 
 def test_an_intent_left_by_an_earlier_attempt_is_never_resolved(ledger: Ledger) -> None:
