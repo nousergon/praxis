@@ -211,8 +211,7 @@ def test_a_reviewed_draft_opens_a_pull_request_and_hands_it_to_the_merge_queue(
     adapter.github = github
     receipt = adapter.invoke("land", p)
     assert receipt == {"head": p["head"], "pending_merge": True, "pull": 7,
-                       "url": FakeGitHub.URL, "auto_merge": True, "repo": "example/project",
-                       "target": "stage"}
+                       "url": FakeGitHub.URL, "repo": "example/project", "target": "stage"}
     # The adapter never pushes to the target: the repository's queue is the only landing path.
     assert git(remote, "rev-parse", "stage") != p["head"]
     assert github.calls[0] == (
@@ -221,19 +220,6 @@ def test_a_reviewed_draft_opens_a_pull_request_and_hands_it_to_the_merge_queue(
          "body": "Implement project-I1\n\nTracker: project-I1\nDrafted-by: codex"})
     # Opening is land's only GitHub effect; the merge handoff belongs to the state step.
     assert github.calls == [github.calls[0]]
-
-
-def test_a_red_line_item_opens_its_pull_request_without_auto_merge(repository: Repository) -> None:
-    adapter, _, _ = repository
-    github = FakeGitHub()
-    adapter.github = github
-    p = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1,
-         "specification": {**payload()["specification"], "marks": ["red_line"]}}
-    p.update(adapter.invoke("draft", p))
-    receipt = adapter.invoke("land", p)
-    assert receipt["pending_merge"] is True and receipt["auto_merge"] is False
-    assert [call[:2] for call in github.calls] == [
-        ("POST", "/repos/example/project/pulls")]  # no merge request: a person merges it
 
 
 @pytest.mark.parametrize("state", ["open", "merged", "closed", "ejected"])
@@ -3127,7 +3113,7 @@ def test_a_failed_auto_merge_handoff_happens_after_the_pending_merge_receipt_nev
     p = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
     p.update(adapter.invoke("draft", p))
     receipt = adapter.invoke("land", p)
-    assert receipt["pending_merge"] is True and receipt["auto_merge"] is True
+    assert receipt["pending_merge"] is True
     assert not [call for call in github.calls if call[1] == "/graphql"]
     with pytest.raises(GitHubError):
         adapter.invoke("state", {"repo": "example/project", "pull": receipt["pull"],

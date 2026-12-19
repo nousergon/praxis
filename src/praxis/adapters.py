@@ -36,7 +36,6 @@ from praxis.github import (
     stop_auto_merge,
 )
 from praxis.github import Transport as GitHubTransport
-from praxis.issue_spec import asks_merge
 from praxis.ledger import SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
@@ -1495,15 +1494,13 @@ class GitAdapters:
             return dict(head=payload["head"], landed=False, pushed=False, target=target, reason=why)
         if payload["specification"].get("adopt"):
             raise Refusal("adoption requires an operator landing adapter for existing pull requests")
-        auto_merge = asks_merge(payload["specification"])
         message = commit_message(payload, route)
         opened = open_pull_request(
             self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,
             title=message.splitlines()[0], body=message)
-        # `auto_merge` records whether the landing asks to merge; the state step hands it to GitHub.
+        # Whether to merge is the runner's recorded intent; the state step hands it to GitHub.
         return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],
-                "url": opened["url"], "auto_merge": auto_merge, "repo": payload["repo"],
-                "target": target}
+                "url": opened["url"], "repo": payload["repo"], "target": target}
 
     def redesign(self, payload: dict[str, Any]) -> dict[str, int]:
         """Open a redesign in the original tracker, which intake may address by its short key."""

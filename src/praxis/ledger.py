@@ -1010,12 +1010,14 @@ class Ledger:
         """Settle each landing parked as uncertain (`reconcile`) whose receipt is still its own
         attempt's intent, from GitHub's answer to `find(intent)`: `opened` moves it to
         `pending_merge` with that pull request, where the merge handoff and the pending-merge age
-        alarm see it; `unopened` means the landing had no effect, so it is ready again, uncounted;
-        anything else, or a lookup that raised, leaves it parked for a person, its reconcile alarm
-        still counting it."""
-        counts = {"opened": 0, "unopened": 0, "unresolved": 0}
+        alarm see it (its wait's age kept from the failed landing); `unopened` means the landing
+        had no effect, so it is ready again for another drafter while the attempt rule allows,
+        else it stays parked (`spent`), so a land step that fails the same way every time never
+        loops; anything else, or a lookup that raised, leaves it parked for a person, its reconcile
+        alarm still counting it."""
+        counts = {"opened": 0, "unopened": 0, "spent": 0, "unresolved": 0}
         rows = self._execute("""
-            SELECT repo,issue,receipt,claim_token,reason FROM praxis.issue_ledger
+            SELECT repo,issue,receipt,claim_token,reason,history FROM praxis.issue_ledger
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
               AND receipt ? 'branch' AND NOT receipt ? 'pull' AND receipt->>'run'=claim_token
               AND history->-1->>'reason_code'='reconcile' AND strpos(reason,%s)>0
@@ -1034,7 +1036,7 @@ class Ledger:
                 why = "landing reconciled: its pull request was found by branch"
                 counts["opened"] += len(self._execute("""
                     WITH advanced AS (UPDATE praxis.issue_ledger SET stage='pending_merge',
-                      reason='',chain_error=false,done_at=NULL,updated_at=now(),pull=%s,
+                      reason='',chain_error=false,done_at=NULL,pull=%s,
                       receipt=receipt || jsonb_build_object(
                         'pull',%s::int,'url',%s::text,'pending_merge',true),
                       history=history || jsonb_build_array(jsonb_build_object(
@@ -1045,6 +1047,11 @@ class Ledger:
                     SELECT claim_token FROM advanced""", (
                         pull, pull, url if isinstance(url, str) else "", why, pull, row["repo"],
                         row["issue"], ENGINE, row["claim_token"], row["reason"])))
+            elif answer.get("state") == "unopened" and retry_spent(row["history"]):
+                # A land step that fails the same way before opening anything would draft, review
+                # and fail again forever: past the attempt rule it stays parked for a person.
+                self._looked_up(row)
+                counts["spent"] += 1
             elif answer.get("state") == "unopened":
                 with self._cursor() as cur:
                     counts["unopened"] += self._requeue_ready(
