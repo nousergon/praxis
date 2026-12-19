@@ -16,7 +16,7 @@ UNTESTED = {
     "claim worktree already exists; inspect it before retry",
     "invalid claim token",
     "missing exact head",
-    "unknown or invalid usage", "unregistered worktree metadata", "worktree changed after drafting",
+    "unregistered worktree metadata", "worktree changed after drafting",
     "worktree metadata changed", "ReviewUnavailable",
 }
 
