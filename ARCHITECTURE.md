@@ -12,6 +12,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `adapters.py` | The native step adapters: worktree, draft, review prompt, model probe, agreement between the landing gate's exit status and its tagged document (including unstarted gates and the done check’s Git range, tree diff and pytest report-log), native GitHub landing, state and filing |
 | `github.py` | The GitHub REST calls through one `Transport`: pull request opening, merge queue and state, redesign issues, tracker reads and closure, and filing typed replacement issues with retry lookup by their record key |
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
+| `canary.py` | Canary item selection, scheduling, rearming, requeue decisions, run orchestration and versioned receipts with operator-supplied adapters |
 | `work_policy.py` | Resolving a validated work policy's lane scopes and orders over configured execution settings, shared by the runner and native adapters |
 | `records.py` | Typed boundaries for work policy, ledger items, refused drafts and their SARIF-style locations, review and drafter answers, the tagged landing gate document, child step failures, done checks, replacement records and filing receipts, and pytest report-log lines. Owns validation, typed refusal codes and published JSON Schema generation |
 | `intake.py` | Tracker admission, held specification refresh before requeue, operator-authorized infrastructure recovery, and refusal and stale-row counts |
