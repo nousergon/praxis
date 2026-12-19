@@ -1,10 +1,10 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.25", "hatch-vcs>=0.5,<1", "setuptools-scm>=9.2,<10"]
 build-backend = "hatchling.build"
 
 [project]
 name = "praxis-sweep"
-version = "0.0.1"
+dynamic = ["version"]
 description = "Deterministic control plane for multi-model coding-agent sweeps"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,6 +19,17 @@ praxis-run = "praxis.run:main"
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6", "basedpyright>=1.40,<2", "jsonschema>=4.18"]
 postgres = ["psycopg2-binary>=2.9"]
+
+[tool.hatch.version]
+source = "vcs"
+tag-pattern = "^praxis-version/(?P<version>[0-9]+[.][0-9]+[.][0-9]+)$"
+
+[tool.hatch.version.raw-options]
+version_scheme = "post-release"
+local_scheme = "no-local-version"
+
+[tool.hatch.version.raw-options.scm.git]
+describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match", "praxis-version/*"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/praxis"]
@@ -39,7 +50,10 @@ ignore = ["TRY003"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers"
-markers = ["reason(code): regression test that asserts the ledger records this ReasonCode"]
+markers = [
+    "reason(code): regression test that asserts the ledger records this ReasonCode",
+    "release_golden: offline release-channel end-to-end proof",
+]
 
 [tool.basedpyright]
 typeCheckingMode = "strict"

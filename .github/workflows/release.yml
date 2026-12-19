@@ -1,0 +1,90 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  actions: read
+  attestations: write
+  contents: write
+  id-token: write
+  pull-requests: read
+
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Require protected main
+        env:
+          PROTECTED_REF: ${{ github.ref_protected }}
+        run: test "$GITHUB_REF" = refs/heads/main && test "$PROTECTED_REF" = true
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Verify exact main CI and download its tested wheel
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          ci=$(python src/praxis/release_channel.py wait-ci "$GITHUB_REPOSITORY" "$GITHUB_SHA")
+          read -r run attempt <<< "$ci"
+          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "praxis-wheel-$attempt" --dir candidate
+          binding=$(python src/praxis/release_channel.py verify-wheel candidate "$GITHUB_SHA")
+          {
+            echo "run=$run"
+            echo "attempt=$attempt"
+            echo "wheel=$(jq -r .wheel <<< "$binding")"
+            echo "version=$(jq -r .version <<< "$binding")"
+            echo "digest=$(jq -r .sha256 <<< "$binding")"
+          } >> "$GITHUB_OUTPUT"
+      - name: Verify the cross-family PASS record
+        id: review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WHEEL: ${{ steps.candidate.outputs.wheel }}
+        run: |
+          python -m pip install "candidate/${WHEEL}[dev]"
+          review=$(python -m praxis.release_review "$GITHUB_REPOSITORY" "$GITHUB_SHA" verify)
+          echo "url=$review" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@v4
+        with:
+          subject-path: candidate/${{ steps.candidate.outputs.wheel }}
+          create-storage-record: false
+      - name: Publish tested wheel and verify immutability
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WHEEL: ${{ steps.candidate.outputs.wheel }}
+          VERSION: ${{ steps.candidate.outputs.version }}
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+          CI_RUN: ${{ steps.candidate.outputs.run }}
+          CI_ATTEMPT: ${{ steps.candidate.outputs.attempt }}
+          REVIEW_URL: ${{ steps.review.outputs.url }}
+        run: |
+          tag="v$VERSION"
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+          ref_sha=$(jq -r --arg ref "refs/tags/$tag" '.[] | select(.ref == $ref) | .object.sha' <<< "$refs")
+          if [[ -z "$ref_sha" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" >/dev/null
+          else
+            test "$ref_sha" = "$GITHUB_SHA"
+          fi
+          {
+            printf -- '- Version: %s\n- Source SHA: %s\n- Wheel SHA-256: %s\n' "$VERSION" "$GITHUB_SHA" "$DIGEST"
+            printf -- '- [Exact main CI](%s/%s/actions/runs/%s/attempts/%s)\n- [Cross-family review](%s)\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$CI_RUN" "$CI_ATTEMPT" "$REVIEW_URL"
+          } > release-notes.md
+          gh release create "$tag" "candidate/$WHEEL" candidate/praxis-wheel.json \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Praxis $VERSION" --notes-file release-notes.md
+          python src/praxis/release_channel.py verify-release "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
+            "$tag" "$WHEEL" "sha256:$DIGEST"

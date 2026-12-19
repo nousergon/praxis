@@ -36,11 +36,33 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: python -m pip install -e ".[dev]"
+      - name: Build and install the wheel under test
+        run: |
+          python -m pip wheel --no-deps --wheel-dir dist .
+          python src/praxis/release_channel.py record-wheel dist "$GITHUB_SHA"
+          wheel=(dist/*.whl)
+          python -m pip install "${wheel[0]}[dev]"
       - run: ruff check .
       - run: basedpyright
-      - run: pytest -q
+      - name: Golden runner proof
+        timeout-minutes: 3
+        run: timeout --kill-after=5s 175s pytest -q tests/test_release_golden.py::test_release_golden
+      - run: pytest -q -m 'not release_golden'
       - run: python scripts/check_publication.py
+      - name: Verify the tested wheel is ready to upload
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python src/praxis/release_channel.py verify-wheel dist "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: praxis-wheel-${{ github.run_attempt }}
+          path: |
+            dist/*.whl
+            dist/praxis-wheel.json
+          if-no-files-found: error
