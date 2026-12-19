@@ -1099,8 +1099,11 @@ class Ledger:
                 adoption = row.get("specification", {}).get("adopt")
                 status: dict[str, Any] = {}
                 try:
-                    status = inspect({**receipt, "repo": repo, "pull": pull, "adopt": adoption})
-                    state, why = str(status.get("state", "")), ""
+                    # The row being settled, whole: its receipt and the tracker item it implements,
+                    # so the operator's state step never re-reads the ledger for it.
+                    status = inspect({**receipt, "repo": repo, "pull": pull, "adopt": adoption,
+                                      "item": {"repo": row["repo"], "issue": row["issue"]}})
+                    state, why = str(status.get("state", "")), str(status.get("reason") or "")
                     if adoption and state == "merged" and status.get("head") != adoption["head"]:
                         state, why = "unknown", "merge did not verify the adopted head"
                 except Exception as exc:  # noqa: BLE001 - an unanswered read waits, never landed or parked.
@@ -1123,14 +1126,14 @@ class Ledger:
                     continue
                 if state == "retry" or (adoption and state == "open"):
                     if state == "retry":
-                        detail = why or str(status.get("reason") or "")
+                        detail = why
                         if not re.fullmatch(
                                 r"(?:HTTP [1-5][0-9]{2}|[A-Za-z][A-Za-z0-9_]*|invalid refreshed head)",
                                 detail):
                             detail = "GitHub state check failed"
                         why = RECONCILE_RETRY + detail
                     else:
-                        why = str(status.get("reason") or receipt.get("reason") or WAITING_ON_MERGE)
+                        why = why or str(receipt.get("reason") or WAITING_ON_MERGE)
                     self._record_merge_wait(row, why)
                     state = "open"
             if state == "open":

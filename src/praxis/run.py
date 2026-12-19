@@ -902,11 +902,7 @@ class Runner:
             return self.adapters.invoke("state", {key: intent[key] for key in ("repo", "branch", "target")})
 
         def native_state(payload: dict[str, Any]) -> dict[str, Any]:
-            if payload.get("adopt"):
-                return self.adapters.invoke("state", payload)
-            return self.adapters.invoke("state", {
-                "repo": payload["repo"], "pull": payload["pull"],
-                **{key: payload[key] for key in ("auto_merge", "head") if key in payload}})
+            return self.adapters.invoke("state", payload)
 
         resolved = self.ledger.resolve_landings(find)
         settled = self.ledger.settle_merges(inspect or native_state)
