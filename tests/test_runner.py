@@ -254,6 +254,19 @@ class CreditAdapters(Adapters):
         return result
 
 
+def test_a_red_line_is_never_handed_to_auto_merge_whatever_the_land_step_answers(
+    ledger: Ledger,
+) -> None:
+    """A command land step that answered `auto_merge: true` for a red line had its pull request
+    merged by the state step (2026-12-19 review): whether to merge is the recorded intent's."""
+    ledger.admit(issue(marks=("red_line",)))
+    adapters = Adapters()
+    adapters.pull_state = "open"
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "pending_merge"
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "pending_merge" and row["receipt"]["auto_merge"] is False
+
+
 def credit_runner(ledger: Ledger, adapters: Adapters) -> Runner:
     return Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["claude-api"])
 
@@ -560,6 +573,26 @@ def adopted_runner(ledger: Ledger, adapters: Adapters) -> tuple[Issue, Runner]:
     ledger.admit(item)
     return item, Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
                         reviewers=["claude-api"], agents=["codex"])
+
+
+def test_an_adoptions_failed_land_is_never_reconciled_as_a_landing_it_opened(ledger: Ledger) -> None:
+    """An adoption's land refusal parked as an uncertain landing, and the next pass found the
+    adopted pull request on its branch and recorded it as this landing's, waiting to merge
+    (2026-12-19 review). An adoption opens nothing, so it records no intent to resolve."""
+
+    class Refusing(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "land":
+                raise RuntimeError("adoption requires an operator landing adapter")
+            return super().invoke(step, payload)
+
+    item, runner = adopted_runner(ledger, Refusing())
+    assert runner.once() == "needs_fix"
+    row = ledger.get(item.repo, item.issue)
+    assert "landing uncertain" in row["reason"] and "branch" not in (row["receipt"] or {})
+    assert ledger.resolve_landings(lambda _: {"state": "opened", "pull": 1}) == {
+        "opened": 0, "unresolved": 0}
+    assert ledger.get(item.repo, item.issue)["stage"] == "needs_fix"
 
 
 def test_review_rounds_exhausted_refuses_round_three_and_opens_one_redesign(ledger: Ledger) -> None:

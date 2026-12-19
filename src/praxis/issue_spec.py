@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path, PurePosixPath
+from typing import cast
 
 from markdown_it import MarkdownIt
 
@@ -38,6 +39,16 @@ BLOCKED_BY = re.compile(r"^[ \t]*Blocked[- ]by:?[ \t]*(.+)$", re.I | re.M)
 
 # Lanes can decline restricted items, items awaiting classification, or items too large for their tools.
 RED_LINE_MARK = "red_line"
+
+
+def asks_merge(specification: Mapping[str, object]) -> bool:
+    """Whether a landing asks GitHub to merge its pull request: every one but a red line, whose
+    pull request stays open for a person."""
+    marks = specification.get("marks")
+    listed: list[object] = list(cast(list[object], marks)) if isinstance(marks, list) else []
+    return RED_LINE_MARK not in listed
+
+
 UNCLASSIFIED_MARK = "unclassified"
 OVER_TOOL_CAP_MARK = "over_tool_cap"
 

@@ -18,10 +18,12 @@ from typing import Any, Literal, Protocol, TypeGuard, assert_never
 
 from pydantic import ValidationError
 
+from praxis.issue_spec import asks_merge
 from praxis.ledger import (
     CHECKS_REFUSED,
     DONE_UNPROVEN,
     FOUND_DONE,
+    LANDING_UNCERTAIN,
     PROPOSAL_REFUSED,
     PROPOSAL_REFUSED_VALID,
     REASONS,
@@ -81,7 +83,7 @@ SETTLED: dict[SettledKind, tuple[str, str]] = {
     "proposal": ("file", "proposal"),
 }
 #: What a failed effectful step leaves uncertain, added to its chain-error reason (`ledger.REASONS`).
-UNCERTAIN = {"land": "; landing uncertain; reconcile remote before retry",
+UNCERTAIN = {"land": LANDING_UNCERTAIN,
              "close": "; closing uncertain; reconcile the issue before retry",
              "file": "; filing uncertain; reconcile the tracker before retry"}
 #: A land step opens pull requests, so the adapter must also answer `state`: without it every item
@@ -785,6 +787,14 @@ class Runner:
             self.ledger.advance(claim, "needs_fix", reason=reason,
                                 evidence=refused_draft(check, head, branch), reason_code=reason_code)
             return "needs_fix", reason
+        # The intent is recorded before anything is opened, so a landing whose answer is lost is
+        # found again by branch rather than left as an open pull request with no receipt. An
+        # adoption opens nothing (its pull request exists), so it has no intent: a pull request
+        # found on its branch would prove nothing about this landing.
+        if not claim.specification.get("adopt"):
+            self.ledger.intend_landing(claim, head=head, intent={
+                "repo": payload["repo"], "branch": branch, "target": payload["target"],
+                "auto_merge": asks_merge(claim.specification)})
         receipt = self.call(claim, "land", payload)
         if reason := self.refused(claim, "land", receipt):
             return "needs_fix", reason
@@ -796,6 +806,8 @@ class Runner:
                 or not isinstance(receipt.get("url"), str) or not receipt["url"]
                 or not receipt.get("target") or receipt.get("target") != payload["target"]):
             raise ValueError("pull request receipt is missing or inconsistent")
+        # Whether to merge is the intent's, never the adapter's answer: a red line is never handed over.
+        receipt = {**receipt, "auto_merge": asks_merge(claim.specification)}
         self.ledger.pending_merge(claim, head=head, pull=pull, receipt=receipt,
                                   evidence={"check": check, "receipt": receipt})
         return "pending_merge", ""
@@ -878,20 +890,27 @@ class Runner:
         return filed.model_dump(mode="json")
 
     def reconcile(self, inspect: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, int]:
-        """Settle every item waiting at `pending_merge` from the operator's `state` step: merged lands
-        it, a closed or ejected pull request is needs_fix, an unknown state is a refusal. Absent the
-        step, nothing is settled and the items keep waiting."""
+        """Settle every landing from the operator's `state` step: first each landing parked as
+        uncertain that recorded its intent, found again by branch (`Ledger.resolve_landings`); then
+        each pull request waiting at `pending_merge`, where merged lands it, a closed or ejected
+        pull request is needs_fix and an unknown state is a refusal. Absent the step, nothing is
+        settled and the items keep waiting."""
         if "state" not in getattr(self.adapters, "commands", {}):
             return {}
-        def state(repo: str, pull: int) -> str:
-            return str(self.adapters.invoke("state", {"repo": repo, "pull": pull}).get("state", ""))
+
+        def find(intent: dict[str, Any]) -> dict[str, Any]:
+            return self.adapters.invoke("state", {key: intent[key] for key in ("repo", "branch", "target")})
 
         def native_state(payload: dict[str, Any]) -> dict[str, Any]:
             if payload.get("adopt"):
                 return self.adapters.invoke("state", payload)
-            return {"state": state(payload["repo"], payload["pull"])}
+            return self.adapters.invoke("state", {
+                "repo": payload["repo"], "pull": payload["pull"],
+                **{key: payload[key] for key in ("auto_merge", "head") if key in payload}})
 
-        return self.ledger.settle_merges(state, inspect=inspect or native_state)
+        resolved = self.ledger.resolve_landings(find)
+        settled = self.ledger.settle_merges(inspect or native_state)
+        return {**settled, **{f"landing_{key}": count for key, count in resolved.items()}}
 
     def open_redesign(self, repo: str, issue: int, epoch: int) -> int:
         """Use the tracker adapter to deliver a recorded request without a model call."""

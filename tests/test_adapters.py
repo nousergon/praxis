@@ -1,4 +1,5 @@
 """Real local Git repositories exercise landing, not mocked Git return values."""
+import http.client
 import json
 import os
 import random
@@ -31,6 +32,7 @@ from praxis.adapters import (
 )
 from praxis.credit import CreditClient
 from praxis.credit_tools import DEADLINE
+from praxis.github import ENABLE_AUTO_MERGE, GitHubError
 from praxis.ledger import SHA, Issue, Ledger, code, rejected
 from praxis.models import Transport, table
 from praxis.process import STDOUT_BYTES, CommandFailed, GateCouldNotRun, Refusal
@@ -95,24 +97,54 @@ class FakeGitHub:
     PULL = 7
     URL = "https://github.example.test/example/project/pull/7"
 
-    def __init__(self, state: str = "open") -> None:
+    def __init__(self, state: str = "open", *, mergeable_now: bool = False,
+                 graphql_errors: list[str] | None = None, graphql_raises: bool = False,
+                 head: str = "b" * 40, auto_merge_on: bool = False, pull_answer: object = None) -> None:
+        #: GitHub's answer to a pull request read, when a test sets it.
+        self.pull_answer = pull_answer
         self.state = state
+        #: The pull request's current head commit.
+        self.head = head
+        #: GitHub's refusal messages for auto-merge, or a transport failure on the call.
+        self.graphql_errors = graphql_errors
+        self.graphql_raises = graphql_raises
+        #: GitHub's answer to auto-merge on a pull request that can already merge.
+        self.mergeable_now = mergeable_now
+        self.auto_merge: dict[str, Any] | None = (
+            {"enabled_at": "2026-01-01T00:00:00Z"} if auto_merge_on else None)
         self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
 
     def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
         self.calls.append((method, path, body))
         if method == "POST" and path == "/repos/example/project/pulls":
             return {"number": self.PULL, "html_url": self.URL, "state": "open"}
+        disabling = bool(body) and "disablePullRequestAutoMerge" in str((body or {}).get("query"))
+        if method == "POST" and path == "/graphql" and disabling:
+            self.auto_merge = None
+            return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
+        if method == "POST" and path == "/graphql":
+            if self.graphql_raises:
+                raise GitHubError("HTTP 502", 502)
+            if self.graphql_errors is not None:
+                return {"errors": [{"message": message} for message in self.graphql_errors]}
+            if self.mergeable_now:
+                return {"errors": [{"message": "Pull request Pull request is in clean status"}]}
+            self.auto_merge = {"enabled_at": "2026-01-01T00:00:00Z"}
+            return {"data": {"enablePullRequestAutoMerge": {"pullRequest": {
+                "autoMergeRequest": {"enabledAt": "2026-01-01T00:00:00Z"}}}}}
         if method == "PUT" and path == f"/repos/example/project/pulls/{self.PULL}/merge-async":
             return {"status": "enqueued"}
         if method == "GET" and "/timeline" in path:
             return [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"},
                     *([{"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:01:00Z"}]
                       if self.state == "ejected" else [])]
+        if method == "GET" and "/pulls/" in path and self.pull_answer is not None:
+            return None if self.pull_answer == "null" else self.pull_answer
         if method == "GET" and "/pulls/" in path:
             merged = self.state == "merged"
             return {"state": "closed" if self.state == "closed" else "open", "merged": merged,
-                    "merged_at": "2026-01-01T00:02:00Z" if merged else None}
+                    "merged_at": "2026-01-01T00:02:00Z" if merged else None, "node_id": "PR_node7",
+                    "auto_merge": self.auto_merge, "head": {"sha": self.head}}
         return {}
 
 
@@ -179,29 +211,33 @@ def test_a_reviewed_draft_opens_a_pull_request_and_hands_it_to_the_merge_queue(
     adapter.github = github
     receipt = adapter.invoke("land", p)
     assert receipt == {"head": p["head"], "pending_merge": True, "pull": 7,
-                       "url": FakeGitHub.URL, "auto_merge": True, "repo": "example/project",
-                       "target": "stage"}
+                       "url": FakeGitHub.URL, "repo": "example/project", "target": "stage"}
     # The adapter never pushes to the target: the repository's queue is the only landing path.
     assert git(remote, "rev-parse", "stage") != p["head"]
-    assert github.calls[:2] == [
-        ("POST", "/repos/example/project/pulls",
-         {"title": "Implement project-I1", "head": "praxis/test-claim", "base": "stage",
-          "body": "Implement project-I1\n\nTracker: project-I1\nDrafted-by: codex"}),
-        ("PUT", "/repos/example/project/pulls/7/merge-async", {"merge_action": "default"}),
-    ]
+    assert github.calls[0] == (
+        "POST", "/repos/example/project/pulls",
+        {"title": "Implement project-I1", "head": "praxis/test-claim", "base": "stage",
+         "body": "Implement project-I1\n\nTracker: project-I1\nDrafted-by: codex"})
+    # Opening is land's only GitHub effect; the merge handoff belongs to the state step.
+    assert github.calls == [github.calls[0]]
 
 
-def test_a_red_line_item_opens_its_pull_request_without_auto_merge(repository: Repository) -> None:
+def test_a_route_changed_since_the_draft_is_refused_before_anything_is_opened(
+    repository: Repository,
+) -> None:
+    """The land step resolved the live route for its POST while the runner recorded the draft's
+    target, so a target changed between draft and land opened a pull request the lookup never
+    found (2026-12-19 review). The draft's target is the one home; a change refuses the landing."""
     adapter, _, _ = repository
     github = FakeGitHub()
     adapter.github = github
-    p = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1,
-         "specification": {**payload()["specification"], "marks": ["red_line"]}}
+    p: dict[str, Any] = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
     p.update(adapter.invoke("draft", p))
+    p["target"] = "elsewhere"
     receipt = adapter.invoke("land", p)
-    assert receipt["pending_merge"] is True and receipt["auto_merge"] is False
-    assert [call[:2] for call in github.calls] == [
-        ("POST", "/repos/example/project/pulls")]  # no merge request: a person merges it
+    assert receipt["landed"] is False
+    assert receipt["reason"] == "the landing route changed since the draft; draft again"
+    assert github.calls == []
 
 
 @pytest.mark.parametrize("state", ["open", "merged", "closed", "ejected"])
@@ -3019,3 +3055,223 @@ def test_redesign_reuses_one_linked_tracker_issue_after_a_lost_receipt(repositor
     assert adapter.invoke("redesign", context) == {"issue": 42}
     assert adapter.invoke("redesign", context) == {"issue": 42}
     assert [path for method, path in requests if method == "POST"] == ["/repos/example/project/issues"]
+
+
+def test_an_open_landing_without_auto_merge_is_handed_to_githubs_auto_merge_at_its_reviewed_head(
+    repository: Repository,
+) -> None:
+    """A landing that asked to merge but is open with auto-merge off (2026-12-18: four green pull
+    requests sat open after a direct merge was requested before their checks finished) is handed
+    to GitHub's native auto-merge, pinned to the reviewed head; once on, it is left alone."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open")
+    adapter.github = github
+    head = "b" * 40
+    receipt = {"repo": "example/project", "pull": 7, "auto_merge": True, "head": head}
+    assert adapter.invoke("state", receipt) == {"state": "open"}
+    assert ("POST", "/graphql", {"query": ENABLE_AUTO_MERGE,
+                                 "variables": {"id": "PR_node7", "head": head}}) in github.calls
+    calls = len(github.calls)
+    assert adapter.invoke("state", receipt) == {"state": "open"}
+    assert not [call for call in github.calls[calls:] if call[1] == "/graphql"]
+
+
+def test_a_landing_that_can_already_merge_is_merged_at_its_reviewed_head(repository: Repository) -> None:
+    """GitHub refuses auto-merge for a pull request already in clean status; that one is asked to
+    merge now (the branch's queue if it has one), pinned to the same head."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", mergeable_now=True)
+    adapter.github = github
+    head = "b" * 40
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
+                                    "head": head}) == {"state": "open"}
+    assert ("PUT", "/repos/example/project/pulls/7/merge-async",
+            {"merge_action": "default", "sha": head}) in github.calls
+
+
+@pytest.mark.parametrize("payload_extra", [
+    {"auto_merge": False, "head": "b" * 40},  # a red line: a person merges it
+    {"head": "b" * 40},  # no landing receipt said to merge
+])
+def test_a_red_line_or_unrequested_landing_is_never_handed_to_auto_merge_by_the_state_step(
+    repository: Repository, payload_extra: dict[str, Any],
+) -> None:
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open")
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, **payload_extra}) == {
+        "state": "open"}
+    assert not [call for call in github.calls if call[1] == "/graphql" or call[0] == "PUT"]
+
+
+def test_any_other_auto_merge_refusal_is_an_error_not_a_merge() -> None:
+    from praxis.github import GitHubError, merge_when_ready
+
+    def send(method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        if method == "GET":
+            return {"node_id": "PR_node7", "auto_merge": None}
+        if path == "/graphql":
+            return {"errors": [{"message": "Auto merge is not allowed for this repository"}]}
+        raise AssertionError("no merge may be requested")
+
+    with pytest.raises(GitHubError, match="refused auto-merge"):
+        merge_when_ready(send, repo="example/project", number=7, sha="b" * 40,
+                         pull={"node_id": "PR_node7", "auto_merge": None})
+
+
+def test_a_failed_auto_merge_handoff_happens_after_the_pending_merge_receipt_never_in_land(
+    repository: Repository,
+) -> None:
+    """A handoff that failed inside land, after the pull request was created, left it open with no
+    pending-merge receipt (review of 3a3a250: a read timeout). land now only opens the pull
+    request and records the ask; the handoff runs from the state step, where a failure raises to
+    the reconciliation's retry wait on a row that already holds its receipt."""
+    adapter, _, _ = repository
+    github = FakeGitHub(graphql_raises=True)
+    adapter.github = github
+    p = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
+    p.update(adapter.invoke("draft", p))
+    receipt = adapter.invoke("land", p)
+    assert receipt["pending_merge"] is True
+    assert not [call for call in github.calls if call[1] == "/graphql"]
+    with pytest.raises(GitHubError):
+        adapter.invoke("state", {"repo": "example/project", "pull": receipt["pull"],
+                                 "auto_merge": True, "head": "b" * 40})
+
+
+@pytest.mark.parametrize("messages", [
+    ["Pull request Pull request is in unstable status"],
+    ["Pull request Pull request is in has_hooks status"],
+    ["Pull request Pull request is in clean status", "Resource not accessible by integration"],
+])
+def test_only_an_unambiguous_clean_status_refusal_merges_now(
+    repository: Repository, messages: list[str],
+) -> None:
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", graphql_errors=messages)
+    adapter.github = github
+    with pytest.raises(GitHubError, match="refused auto-merge"):
+        adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
+                                 "head": "b" * 40})
+    assert not [call for call in github.calls if call[0] == "PUT"]
+
+
+def test_the_state_step_reads_the_pull_request_once(repository: Repository) -> None:
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open")
+    adapter.github = github
+    adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True, "head": "b" * 40})
+    assert [call for call in github.calls if call[:2] == ("GET", "/repos/example/project/pulls/7")] == [
+        ("GET", "/repos/example/project/pulls/7", None)]
+
+
+@pytest.mark.parametrize("state", ["open", "merged"])
+def test_a_landing_whose_head_moved_past_its_reviewed_head_is_never_read_as_merged(
+    repository: Repository, state: str,
+) -> None:
+    """GitHub keeps auto-merge on when a writer pushes a new head: a pull request whose head is
+    not the reviewed one is unknown (a refusal, never landed), and an open one has its auto-merge
+    turned off so the unreviewed head cannot merge."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state=state, head="c" * 40, auto_merge_on=True)
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
+                                    "head": "b" * 40}) == {"state": "unknown"}
+    graphql = [call[2]["query"] for call in github.calls if call[1] == "/graphql" and call[2]]
+    assert not [query for query in graphql if "enablePullRequestAutoMerge" in query]
+    if state == "open":
+        assert [query for query in graphql if "disablePullRequestAutoMerge" in query]
+        assert github.auto_merge is None
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("read timed out"), ValueError("not JSON"),
+                                     http.client.IncompleteRead(b"{")])
+def test_a_github_call_that_fails_after_it_was_sent_is_a_github_error(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception,
+) -> None:
+    """A read timeout after the request was sent (an OSError urlopen does not wrap) or an answer
+    that is not JSON escaped the transport, so a handoff after creating the pull request skipped
+    its receipt handler. Every failure of a call is a GitHubError."""
+    import urllib.request
+
+    from praxis.github import http_transport
+
+    class Response:
+        def __enter__(self) -> "Response":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            if isinstance(failure, ValueError) and not isinstance(failure, http.client.HTTPException):
+                return b"<html>"
+            raise failure
+
+    def urlopen(request: object, timeout: float) -> Response:
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(GitHubError):
+        http_transport("token")("POST", "/graphql", {"query": "{}"})
+
+
+@pytest.mark.parametrize(("listed", "expected"), [
+    ([], {"state": "unopened"}),
+    ([{"number": 7, "state": "open", "html_url": "u"}], {"state": "opened", "pull": 7, "url": "u"}),
+    ([{"number": 7, "state": "closed"}], {"state": "ambiguous"}),
+    ([{"number": 7, "state": "open"}, {"number": 8, "state": "open"}], {"state": "ambiguous"}),
+])
+def test_the_state_step_finds_a_landings_pull_request_by_branch(
+    repository: Repository, listed: list[dict[str, Any]], expected: dict[str, Any],
+) -> None:
+    """A landing whose answer was lost is found again from its recorded intent: by branch and
+    target, in every state, so a closed or second pull request is a person's call, never merged."""
+    adapter, _, _ = repository
+    calls: list[str] = []
+
+    def send(method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        calls.append(path)
+        return listed
+
+    adapter.github = send
+    assert adapter.invoke("state", {"repo": "example/project", "branch": "praxis/b",
+                                    "target": "main"}) == expected
+    assert calls == [
+        "/repos/example/project/pulls"
+        "?state=all&head=example%3Apraxis%2Fb&base=main&per_page=100"
+    ]
+
+
+@pytest.mark.parametrize("listed", [[None], [{"number": 7, "state": "open"}, "x"], {"number": 7}])
+def test_a_malformed_pull_request_list_is_an_error_never_proof_nothing_was_opened(
+    listed: object,
+) -> None:
+    """A list holding something other than pull requests (2026-12-19 review: `[null]`) proves
+    nothing about the branch, so the landing stays parked rather than ready to open again."""
+    from praxis.github import find_pull
+
+    with pytest.raises(GitHubError):
+        def send(method: str, path: str, body: dict[str, Any] | None = None) -> object:
+            return listed
+
+        find_pull(send, repo="example/project", branch="praxis/b", base="main")
+
+
+def test_a_failed_auto_merge_disable_is_an_error_not_a_confirmed_stop() -> None:
+    from praxis.github import stop_auto_merge
+
+    def send(method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        return {"data": {}}
+
+    with pytest.raises(GitHubError, match="did not turn off auto-merge"):
+        stop_auto_merge(send, pull={"node_id": "PR_node7", "auto_merge": {"enabled_at": "x"}})
+
+
+def test_a_null_pull_request_answer_is_read_once_and_unknown(repository: Repository) -> None:
+    adapter, _, _ = repository
+    github = FakeGitHub(pull_answer="null")
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
+                                    "head": "b" * 40}) == {"state": "unknown"}
+    assert len([call for call in github.calls if call[:2] == ("GET", "/repos/example/project/pulls/7")]) == 1

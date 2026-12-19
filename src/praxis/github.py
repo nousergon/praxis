@@ -2,7 +2,9 @@
 replace and close tracker issues."""
 from __future__ import annotations
 
+import http.client
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,23 +51,30 @@ def http_transport(token: str, api: str = API) -> Transport:
             "Content-Type": "application/json",
             "X-GitHub-Api-Version": "2026-03-10",
         })
+        # Every way a call can fail is a GitHubError, so a caller's one handler covers the class: an
+        # HTTP status, a refused connection, a read that timed out after the request was sent
+        # (TimeoutError, an OSError urlopen does not wrap), a cut-off answer (http.client's
+        # IncompleteRead and its other HTTPExceptions) and an answer that is not JSON.
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 raw = response.read()
+            return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
             raise GitHubError(f"HTTP {exc.code}", exc.code) from None
         except urllib.error.URLError as exc:
             raise GitHubError(type(exc.reason).__name__) from None
-        return json.loads(raw) if raw else {}
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            raise GitHubError(type(exc).__name__) from None
 
     return send
 
 
 def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, title: str,
-                      body: str, auto_merge: bool) -> dict[str, Any]:
-    """Open the pull request from `head` to `base` and, unless `auto_merge` is false, ask GitHub to
-    merge it through the repository's configured merge action. A red line passes `auto_merge=False`:
-    its pull request stays open for a person to merge."""
+                      body: str) -> dict[str, Any]:
+    """Open the pull request from branch `head` to `base`. Opening is the landing's only GitHub
+    effect. The runner records the landing's intent (repository, branch, base) before this call,
+    so a create whose answer is lost is found again by branch (`find_pull`) during
+    reconciliation; the merge handoff (`merge_when_ready`) runs from the state step."""
     created = transport("POST", f"/repos/{repo}/pulls",
                         {"title": title, "head": head, "base": base, "body": body})
     if not _is_dict(created):
@@ -74,17 +83,106 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
     if type(number) is not int or number < 1:
         raise GitHubError("the create response carried no pull number")
     url = created.get("html_url")
-    result: dict[str, Any] = {"number": number, "url": url if isinstance(url, str) else "",
-                              "auto_merge": False}
-    if auto_merge:
-        # The asynchronous merge is the REST call that hands the pull request to the repository's
-        # own merge queue; it is a request, not a merge, and GitHub's queue decides when it lands.
-        queued = transport("PUT", f"/repos/{repo}/pulls/{number}/merge-async", {"merge_action": "default"})
-        status = queued.get("status") if _is_dict(queued) else None
-        if status not in ("pending", "enqueued", "merged"):
-            raise GitHubError("GitHub did not accept the merge request")
-        result["auto_merge"] = True
-    return result
+    return {"number": number, "url": url if isinstance(url, str) else ""}
+
+
+def find_pull(transport: Transport, *, repo: str, branch: str, base: str) -> dict[str, Any]:
+    """The pull request a landing opened from `branch` into `base`, read from GitHub itself:
+    `opened` with its number and URL when exactly one exists and it is open; `unopened` when none
+    exists in any state, so the landing had no effect; anything else (several, or only closed
+    ones) is `ambiguous`, for a person."""
+    owner = repo.split("/", 1)[0]
+    query = urllib.parse.urlencode({"state": "all", "head": f"{owner}:{branch}", "base": base,
+                                    "per_page": 100})
+    found = transport("GET", f"/repos/{repo}/pulls?{query}", None)
+    if not _is_list(found):
+        raise GitHubError("the pull request list was not returned")
+    pulls = [row for row in found if _is_dict(row)]
+    if len(pulls) != len(found):
+        raise GitHubError("the pull request list held an entry that is not a pull request")
+    if not pulls:
+        return {"state": "unopened"}
+    number = pulls[0].get("number")
+    if len(pulls) == 1 and pulls[0].get("state") == "open" and type(number) is int and number > 0:
+        url = pulls[0].get("html_url")
+        return {"state": "opened", "pull": number, "url": url if isinstance(url, str) else ""}
+    return {"state": "ambiguous"}
+
+
+#: GitHub's native auto-merge (GraphQL `enablePullRequestAutoMerge`): GitHub merges the pull
+#: request, or adds it to the branch's merge queue, once its required checks and rules pass, and
+#: only while its head is still `expectedHeadOid`.
+ENABLE_AUTO_MERGE = ("mutation($id: ID!, $head: GitObjectID!) { enablePullRequestAutoMerge("
+                     "input: {pullRequestId: $id, expectedHeadOid: $head}) "
+                     "{ pullRequest { autoMergeRequest { enabledAt } } } }")
+#: Turns GitHub's auto-merge off: a head that moved past the reviewed commit must not merge.
+DISABLE_AUTO_MERGE = ("mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) "
+                      "{ pullRequest { autoMergeRequest { enabledAt } } } }")
+#: GitHub refuses auto-merge for a pull request whose rules already pass ("clean status"); only a
+#: refusal that says that and nothing else merges now. Any other status (unstable, has_hooks,
+#: blocked) or a second refusal in the same answer is an error, never a merge.
+ALREADY_MERGEABLE = re.compile(r".*\bis in clean status\b.*", re.IGNORECASE)
+
+
+def stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
+    """Turn auto-merge off on a pull request that has it on. GitHub keeps auto-merge on when someone
+    with write access pushes a new head, so a landing whose head moved past its reviewed commit is
+    stopped here before it can merge unreviewed work."""
+    node = pull.get("node_id")
+    if not _is_dict(pull.get("auto_merge")):
+        return
+    if not isinstance(node, str) or not node:
+        raise GitHubError("the pull request was not returned")
+    answer = transport("POST", "/graphql", {"query": DISABLE_AUTO_MERGE, "variables": {"id": node}})
+    # Confirmed off only by GitHub's own answer: the mutation's pull request with no auto-merge.
+    data = answer.get("data") if _is_dict(answer) else None
+    disabled = data.get("disablePullRequestAutoMerge") if _is_dict(data) else None
+    request = disabled.get("pullRequest") if _is_dict(disabled) else None
+    if (not _is_dict(answer) or answer.get("errors") or not _is_dict(request)
+            or "autoMergeRequest" not in request or request["autoMergeRequest"] is not None):
+        raise GitHubError("GitHub did not turn off auto-merge")
+
+
+def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
+                     pull: object) -> str:
+    """Hand one pull request to GitHub to merge when its rules pass, pinned to `sha`: native
+    auto-merge, or, when GitHub answers that it can already merge, the asynchronous merge of that
+    head (a merge queue if the branch has one). Idempotent: a pull request whose auto-merge is
+    already on is left as it is. Returns `auto_merge`, or the merge request's status (pending,
+    enqueued or merged). Anything else GitHub answers is a `GitHubError`. `pull` is the pull request
+    as the caller already read it (the state step reads it once)."""
+    if not _is_dict(pull):
+        raise GitHubError("the pull request was not returned")
+    node = pull.get("node_id")
+    if not isinstance(node, str) or not node:
+        raise GitHubError("the pull request was not returned")
+    if _is_dict(pull.get("auto_merge")):
+        return "auto_merge"
+    answer = transport("POST", "/graphql", {"query": ENABLE_AUTO_MERGE,
+                                            "variables": {"id": node, "head": sha}})
+    errors = answer.get("errors") if _is_dict(answer) else None
+    if not errors:
+        data = answer.get("data") if _is_dict(answer) else None
+        enabled = data.get("enablePullRequestAutoMerge") if _is_dict(data) else None
+        request = enabled.get("pullRequest") if _is_dict(enabled) else None
+        if _is_dict(request) and _is_dict(request.get("autoMergeRequest")):
+            return "auto_merge"
+        raise GitHubError("GitHub did not turn on auto-merge")
+    listed: list[object] = errors if _is_list(errors) else []
+    messages = [str(error.get("message") or "") if _is_dict(error) else "" for error in listed]
+    if not messages or not all(ALREADY_MERGEABLE.fullmatch(message) for message in messages):
+        raise GitHubError("GitHub refused auto-merge")
+    try:
+        queued = transport("PUT", f"/repos/{repo}/pulls/{number}/merge-async",
+                           {"merge_action": "default", "sha": sha})
+    except GitHubError as exc:
+        if exc.status == 409:  # a request for this pull request is already pending
+            return "pending"
+        raise
+    status = queued.get("status") if _is_dict(queued) else None
+    if status not in ("pending", "enqueued", "merged"):
+        raise GitHubError("GitHub did not accept the merge request")
+    return str(status)
 
 
 def _marked_issues(transport: Transport, path: str, since: str,
@@ -139,11 +237,18 @@ def open_redesign_issue(transport: Transport, *, repo: str, original: int, epoch
     return {"issue": created["number"]}
 
 
+#: `pull_state`'s marker for "the caller did not read the pull request": GitHub may answer null.
+UNREAD: object = object()
+
+
 def pull_state(transport: Transport, *, repo: str, number: int,
-               expected_head: str | None = None) -> PullState:
+               expected_head: str | None = None, pull: object = UNREAD) -> PullState:
     """A pull request's state: merged, closed unmerged, ejected from the merge queue, still open, or
-    unknown. Ejection is the last merge-queue timeline event being a removal, not an addition."""
-    pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+    unknown. Ejection is the last merge-queue timeline event being a removal, not an addition.
+    `pull` is the pull request as the caller already read it, if it did. A head that is not
+    `expected_head` is unknown, whatever else the pull request says."""
+    if pull is UNREAD:
+        pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
     if not _is_dict(pull):
         return "unknown"
     source = pull.get("head")

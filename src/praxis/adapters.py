@@ -25,9 +25,17 @@ from praxis import github
 from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE
-from praxis.github import API, http_transport, open_pull_request, open_redesign_issue, pull_state
+from praxis.github import (
+    API,
+    find_pull,
+    http_transport,
+    merge_when_ready,
+    open_pull_request,
+    open_redesign_issue,
+    pull_state,
+    stop_auto_merge,
+)
 from praxis.github import Transport as GitHubTransport
-from praxis.issue_spec import RED_LINE_MARK
 from praxis.ledger import SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
@@ -1475,26 +1483,29 @@ class GitAdapters:
         return http_transport(token, api=api if isinstance(api, str) and api else API)
 
     def land(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Open the reviewed draft as a pull request and, unless the item is a red line, hand it to
-        the repository's native merge queue. The item waits at `pending_merge`; the runner never
-        pushes to the target branch."""
+        """Open the reviewed draft as a pull request; its receipt records whether it asks to merge
+        (not a red line). The item waits at `pending_merge`, where the state step hands it to
+        GitHub's auto-merge; the runner never pushes to the target branch."""
         route, target = self.route(payload)
         _, tree = self.pinned(payload)
         # Refused before any effect: nothing was opened, so this is a certain outcome, not an
         # uncertain landing. The runner records needs_fix and intake may requeue it once.
         if why := self.refusal(payload, tree):
             return dict(head=payload["head"], landed=False, pushed=False, target=target, reason=why)
-        marks = payload["specification"].get("marks")
         if payload["specification"].get("adopt"):
             raise Refusal("adoption requires an operator landing adapter for existing pull requests")
-        auto_merge = RED_LINE_MARK not in tuple(marks) if _is_list(marks) else True
+        # The draft's target is the one home for where it lands: the runner recorded it as the
+        # landing's intent. A route changed since the draft is refused before anything is opened.
+        if target != payload.get("target"):
+            return dict(head=payload["head"], landed=False, pushed=False, target=target,
+                        reason="the landing route changed since the draft; draft again")
         message = commit_message(payload, route)
         opened = open_pull_request(
             self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,
-            title=message.splitlines()[0], body=message, auto_merge=auto_merge)
+            title=message.splitlines()[0], body=message)
+        # Whether to merge is the runner's recorded intent; the state step hands it to GitHub.
         return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],
-                "url": opened["url"], "auto_merge": opened["auto_merge"], "repo": payload["repo"],
-                "target": target}
+                "url": opened["url"], "repo": payload["repo"], "target": target}
 
     def redesign(self, payload: dict[str, Any]) -> dict[str, int]:
         """Open a redesign in the original tracker, which intake may address by its short key."""
@@ -1507,14 +1518,38 @@ class GitAdapters:
                                    original=payload["tracker_issue"], epoch=payload["review_epoch"])
 
     def state(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """GitHub's own state for one pending pull request: merged, closed, ejected, open or unknown."""
+        """GitHub's own state for one pending pull request: merged, closed, ejected, open or unknown.
+        Given a landing's intent (`branch` and `target`, no pull number) instead, the pull request
+        that landing opened, found by branch (`github.find_pull`)."""
         repo, pull = payload.get("repo"), payload.get("pull")
+        branch, target = payload.get("branch"), payload.get("target")
+        if pull is None and isinstance(repo, str) and repo and isinstance(branch, str) and branch \
+                and isinstance(target, str) and target:
+            return find_pull(self.github_transport(), repo=repo, branch=branch, base=target)
         if not isinstance(repo, str) or not repo or type(pull) is not int or pull < 1:
             raise ValueError("state requires a repository and pull number")
         adoption = payload.get("adopt")
         head = adoption["head"] if adoption else None
-        return {"state": pull_state(self.github_transport(), repo=repo, number=pull, expected_head=head),
-                **({"head": head} if adoption else {})}
+        # An ordinary landing is pinned to its reviewed head too: `pull_state` reads a pull request
+        # whose head moved past it as unknown, a refusal, never merged.
+        reviewed = payload.get("head")
+        reviewed = reviewed if isinstance(reviewed, str) and SHA.fullmatch(reviewed) else None
+        transport = self.github_transport()
+        answer = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
+        read: dict[str, Any] = answer if _is_dict(answer) else {}
+        expected = head if adoption else reviewed
+        state = pull_state(transport, repo=repo, number=pull, expected_head=expected, pull=answer)
+        # Fail closed: an open pull request whose state is unknown (its head is not the reviewed
+        # one, or GitHub's answer could not be read) never keeps auto-merge on.
+        if state == "unknown" and not adoption and read.get("state") == "open":
+            stop_auto_merge(transport, pull=read)
+        # A landing whose receipt asks to merge is handed to GitHub's auto-merge here, never in
+        # `land`: the ledger already holds its pending-merge receipt, so a failed handoff is a
+        # retry wait on that row, seen by the pending-merge age alarm. Idempotent. A red line
+        # never asks, so it is never handed over.
+        if state == "open" and not adoption and payload.get("auto_merge") is True and reviewed:
+            merge_when_ready(transport, repo=repo, number=pull, sha=reviewed, pull=read)
+        return {"state": state, **({"head": head} if adoption else {})}
 
     def probe(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Prove one model's route before it is listed: resolve it (an agent command must be
