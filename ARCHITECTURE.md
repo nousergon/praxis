@@ -13,6 +13,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `github.py` | The GitHub REST calls through one `Transport`: pull request opening, merge queue and state, redesign issues, tracker reads and closure, and filing typed replacement issues with retry lookup by their record key |
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
 | `work_policy.py` | Resolving a validated work policy's lane scopes and orders over configured execution settings, shared by the runner and native adapters |
+| `gate.py` | Landing gate binding policy, trusted-base Actions workflow reading, lint and test execution, typing scope and memory-kill classification |
 | `records.py` | Typed boundaries for work policy, ledger items, refused drafts and their SARIF-style locations, review and drafter answers, the tagged landing gate document, child step failures, done checks, replacement records and filing receipts, and pytest report-log lines. Owns validation, typed refusal codes and published JSON Schema generation |
 | `intake.py` | Tracker admission, held specification refresh before requeue, operator-authorized infrastructure recovery, and refusal and stale-row counts |
 | `issue_spec.py` | Issue-body sections, repository targeting, intake marks and the refile record marker shared by GitHub retry lookup and ordinary intake |

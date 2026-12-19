@@ -67,6 +67,7 @@ from praxis.records import (
     FileReceipt,
     GateNoVerdict,
     GatePassed,
+    GateReasonCode,
     GateRefusal,
     GateVerdict,
     Location,
@@ -689,9 +690,10 @@ class GitAdapters:
         self.step_seconds = int(config.get("step_seconds", self.timeout))
         self.deadline = float("inf")
         #: Each drafted tree's gate run: what is red ("" when green), and its document's refusal code.
-        self.verdicts: dict[str, tuple[str, GateRefusal | None]] = {}
+        self.verdicts: dict[str, tuple[str, GateRefusal | None, GateReasonCode | None]] = {}
         #: The refusal code of the gate run `draft_checks` last returned, if its document proved none.
         self.gate_refusal: GateRefusal | None = None
+        self.gate_reason_code: GateReasonCode | None = None
         #: The GitHub transport, built from the operator's config on first use; a test replaces it.
         self.github: GitHubTransport | None = None
 
@@ -938,7 +940,9 @@ class GitAdapters:
             failed = CommandFailed(Path(argv[0]).name, 0, "")
         except CommandFailed as exc:
             if exc.returncode == GATE_NOT_STARTED:
-                raise GateNotStarted(f"the landing gate did not start: {exc.detail}") from exc
+                unstarted = gate_document(exc.output, exc.returncode)
+                code = unstarted.reason_code if isinstance(unstarted, GateNoVerdict) else None
+                raise GateNotStarted(f"the landing gate did not start: {exc.detail}", code) from exc
             output, failed = exc.output, exc
         document = gate_document(output, failed.returncode)
         if isinstance(document, GatePassed):
@@ -946,14 +950,17 @@ class GitAdapters:
         if isinstance(document, GateVerdict):
             return failed, document  # Exit 1, likewise.
         refused: GateRefusal | None = None
+        reason_code: GateReasonCode | None = None
         if isinstance(document, GateNoVerdict):
+            reason_code = document.reason_code
             lead = f"{document.could_not_run} could not run: {document.reason}"
         elif failed.returncode == 1:
             return failed, document
         else:
             refused, lead = document[0], "{}: {}".format(*document)
         raise GateCouldNotRun(failed.program, failed.returncode, led(lead, failed.detail),
-                              gate_refusal=refused) from (failed if failed.returncode else None)
+                              gate_refusal=refused, reason_code=reason_code) from (
+                                  failed if failed.returncode else None)
 
     def remaining(self) -> float:
         return max(1.0, self.deadline - time.monotonic())
@@ -984,12 +991,14 @@ class GitAdapters:
                 red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree)
                 self.verdicts[key] = (
                     (f"{red_detail(*red)}\n{masked(red[0].output)[-RED_CHARS:]}\n{red[0].detail}",
-                     None if isinstance(red[1], GateVerdict) else red[1][0]) if red else ("", None))
+                     None if isinstance(red[1], GateVerdict) else red[1][0], None)
+                    if red else ("", None, None))
             except subprocess.TimeoutExpired:
-                self.verdicts[key] = ("the landing gate did not finish before the draft step deadline", None)
+                self.verdicts[key] = (
+                    "the landing gate did not finish before the draft step deadline", None, None)
             except GateNotStarted as exc:
-                self.verdicts[key] = (str(exc), None)
-        red, self.gate_refusal = self.verdicts[key]
+                self.verdicts[key] = (str(exc), None, exc.reason_code)
+        red, self.gate_refusal, self.gate_reason_code = self.verdicts[key]
         return red
 
     def adopt(self, payload: dict[str, Any], adoption: dict[str, Any]) -> dict[str, Any]:
@@ -1128,12 +1137,15 @@ class GitAdapters:
             return {"drafted": False, "pushed": False, "reason": why, "family": family}
         if not why and self.commit_draft(tree, base, payload, route) == base:
             why = "draft produced no commit"
-        refused: dict[str, GateRefusal] = {}
+        refused: dict[str, GateReasonCode] = {}
         if not why and (red := checks()):
             # The runner's own gate run, whatever the drafter: nothing red is ever pushed. A refused
             # red document's code rides as a typed field the needs_fix entry records.
             why = "draft checks red: " + red.splitlines()[0]
-            refused = {"gate_refusal": self.gate_refusal} if self.gate_refusal else {}
+            if self.gate_refusal:
+                refused["gate_refusal"] = self.gate_refusal
+            if self.gate_reason_code:
+                refused["gate_reason_code"] = self.gate_reason_code
         if why:
             # The drafting rules turned the model's output down before any push: a certain non-draft.
             # A CLI drafter's own account (subtype, turns, permission denials) says why it changed
@@ -1420,7 +1432,8 @@ class GitAdapters:
                 red = self.gate(self.route(payload)[0], since, head, tree, report=report)
             except GateNotStarted as exc:
                 return {"head": payload["head"], "passed": False, "reason_code": "gate_could_not_run",
-                        "detail": str(exc), "measures": measures}
+                        "detail": str(exc), "measures": measures,
+                        **({"gate_reason_code": exc.reason_code} if exc.reason_code else {})}
             outcomes = ran(report.read_text()) if report.is_file() else "the gate wrote no report-log"
         self.pinned(payload)
         if why := self.done_base_moved(payload, repo):

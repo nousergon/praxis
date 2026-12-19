@@ -160,7 +160,7 @@ class CommandAdapters:
             except ValidationError:
                 failure = StepFailure(failure="unclassified child failure")
             raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode, failure.failure,
-                                gate_refusal=failure.gate_refusal)
+                                gate_refusal=failure.gate_refusal, reason_code=failure.reason_code)
         result = json.loads(document)
         if not _is_dict(result):
             raise TypeError("adapter must return a JSON object")
@@ -943,8 +943,10 @@ class Runner:
                 self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True, evidence=(
                     {"invalid_verdicts": exc.invalid_verdicts, "failed_reviewers": exc.failures}
                     if isinstance(exc, ReviewUnavailable) else
-                    {"gate_refusal": exc.gate_refusal}
-                    if isinstance(exc, CommandFailed) and exc.gate_refusal else None))
+                    {
+                        **({"gate_refusal": exc.gate_refusal} if exc.gate_refusal else {}),
+                        **({"gate_reason_code": exc.reason_code} if exc.reason_code else {}),
+                    } if isinstance(exc, CommandFailed) else None))
             except LostLease:
                 self.ledger.recover()
                 outcome = "lease_lost"

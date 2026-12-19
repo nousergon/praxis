@@ -553,13 +553,15 @@ def test_red_gate_is_a_verdict_and_a_broken_gate_is_an_error(repository: Reposit
     result = adapter.invoke("check", p)
     assert result["passed"] is False and result["head"] == p["head"]
     assert result["detail"].startswith("tests red | FAILED tests/test_x.py::test_y")
-    could_not_run = json.dumps({"outcome": "could_not_run", "could_not_run": "tests", "reason": "exit 4"})
+    could_not_run = json.dumps({"outcome": "could_not_run", "could_not_run": "tests", "reason": "exit 4",
+                                "reason_code": "gate_step_failed"})
     adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
         f"import sys; sys.stderr.write('image build failed'); print({could_not_run!r}); sys.exit(2)"]
     with pytest.raises(GateCouldNotRun) as broken:
         adapter.invoke("check", p)
     assert isinstance(broken.value, CommandFailed) and broken.value.returncode == 2
     assert broken.value.detail == "tests could not run: exit 4: image build failed"
+    assert broken.value.reason_code == "gate_step_failed"
 
 
 def gate_says(adapter: GitAdapters, stdout: str, status: int) -> list[str]:

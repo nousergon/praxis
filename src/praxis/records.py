@@ -393,6 +393,27 @@ class GatePassed(BaseModel):
     properties: dict[str, object] = {}
 
 
+#: Why a gate's stdout proved no outcome (`adapters.gate_document`): it wrote no document, a document
+#: that failed `GateDocument`, or one whose `outcome` disagrees with its exit status. The needs_fix
+#: entry it causes carries it as `evidence.gate_refusal`, and the daily record counts it from there.
+GateRefusal = Literal["verdict_missing", "verdict_invalid", "verdict_exit_mismatch"]
+
+
+GateReasonCode = Literal[
+    GateRefusal,
+    "ci_workflow_unreadable",
+    "gate_execution_failed",
+    "gate_out_of_memory",
+    "gate_permit_wait_expired",
+    "gate_python_version_mismatch",
+    "gate_runtime_download",
+    "gate_step_failed",
+    "gate_typing_permit_wait_expired",
+    "spot_worker_unavailable",
+]
+GATE_REASON_CODES: tuple[GateReasonCode, ...] = get_args(GateReasonCode)
+
+
 class GateNoVerdict(BaseModel):
     """A landing gate's document when it could not judge the draft (any exit other than 0, 1 and
     `process.GATE_NOT_STARTED`): the step that could not run, and why."""
@@ -400,6 +421,7 @@ class GateNoVerdict(BaseModel):
     outcome: Literal["could_not_run"]
     could_not_run: Text
     reason: str
+    reason_code: GateReasonCode | None = None
 
 
 #: A landing gate's whole stdout, told apart by its explicit `outcome` tag (a discriminated union,
@@ -407,10 +429,6 @@ class GateNoVerdict(BaseModel):
 GateDocument = Annotated[GateVerdict | GatePassed | GateNoVerdict, Field(discriminator="outcome")]
 #: The gate document's `outcome` each exit status must carry; any other status is `could_not_run`.
 GATE_OUTCOMES: dict[int, str] = {0: "green", 1: "red"}
-#: Why a gate's stdout proved no outcome (`adapters.gate_document`): it wrote no document, a document
-#: that failed `GateDocument`, or one whose `outcome` disagrees with its exit status. The needs_fix
-#: entry it causes carries it as `evidence.gate_refusal`, and the daily record counts it from there.
-GateRefusal = Literal["verdict_missing", "verdict_invalid", "verdict_exit_mismatch"]
 
 
 class StepFailure(BaseModel):
@@ -420,6 +438,7 @@ class StepFailure(BaseModel):
     model_config = CONTRACT
     failure: str
     gate_refusal: GateRefusal | None = None
+    reason_code: GateReasonCode | None = None
 
 
 class DoneClaim(BaseModel):
