@@ -977,6 +977,69 @@ class Ledger:
         if not rows:
             raise LostLease("claim lost, expired, or not a reviewed draft")
 
+    def intend_landing(self, claim: Claim, *, head: str, intent: dict[str, Any]) -> None:
+        """Record, before the landing opens anything, what it is about to open (repository, branch,
+        target, whether it asks to merge) as this attempt's receipt. A landing that then fails or
+        loses its answer is found again by branch (`resolve_landings`), never left open with no
+        receipt."""
+        if not SHA.fullmatch(head):
+            raise ValueError("exact head SHA required")
+        if not all(isinstance(intent.get(key), str) and intent[key] for key in ("repo", "branch", "target")):
+            raise ValueError("a landing intent names its repository, branch and target")
+        rows = self._execute("""
+            UPDATE praxis.issue_ledger SET receipt=%s,updated_at=now()
+            WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
+              AND lease_until>now() AND stage='reviewed' AND head_sha=%s
+            RETURNING issue""", (Json({**intent, "head": head, "run": claim.token}), claim.repo,
+                                 claim.issue, ENGINE, claim.token, ENGINE, head))
+        if not rows:
+            raise LostLease("claim lost, expired, or not a reviewed draft")
+
+    def resolve_landings(self, find: Callable[[dict[str, Any]], dict[str, Any]],
+                         limit: int = 100) -> dict[str, int]:
+        """Settle each landing parked as uncertain (`reconcile`) whose receipt is still its own
+        attempt's intent, from GitHub's answer to `find(intent)`: `opened` moves it to
+        `pending_merge` with that pull request, where the merge handoff and the pending-merge age
+        alarm see it; `unopened` means the landing had no effect, so it is ready again, uncounted;
+        anything else, or a lookup that raised, leaves it parked for a person, its reconcile alarm
+        still counting it."""
+        counts = {"opened": 0, "unopened": 0, "unresolved": 0}
+        rows = self._execute("""
+            SELECT repo,issue,receipt,claim_token,reason FROM praxis.issue_ledger
+            WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
+              AND receipt ? 'branch' AND NOT receipt ? 'pull' AND receipt->>'run'=claim_token
+              AND history->-1->>'reason_code'='reconcile'
+            ORDER BY updated_at,repo,issue LIMIT %s""", (ENGINE, limit))
+        for row in rows:
+            intent = row["receipt"]
+            try:
+                answer = find(dict(intent))
+            except Exception:  # noqa: BLE001 - an unanswered lookup leaves the row parked and alarmed.
+                counts["unresolved"] += 1
+                continue
+            pull, url = answer.get("pull"), answer.get("url")
+            if answer.get("state") == "opened" and type(pull) is int and pull > 0:
+                why = "landing reconciled: its pull request was found by branch"
+                counts["opened"] += len(self._execute("""
+                    UPDATE praxis.issue_ledger SET stage='pending_merge',reason='',chain_error=false,
+                      done_at=NULL,updated_at=now(),pull=%s,
+                      receipt=receipt || jsonb_build_object(
+                        'pull',%s::int,'url',%s::text,'pending_merge',true),
+                      history=history || jsonb_build_array(jsonb_build_object(
+                        'stage','pending_merge','at',now(),'reason',%s,'pull',%s::int,'run',claim_token))
+                    WHERE repo=%s AND issue=%s AND engine=%s AND stage='needs_fix' AND holder=''
+                      AND claim_token=%s AND reason=%s AND NOT receipt ? 'pull'
+                    RETURNING issue""", (pull, pull, url if isinstance(url, str) else "", why, pull,
+                                         row["repo"], row["issue"], ENGINE, row["claim_token"],
+                                         row["reason"])))
+            elif answer.get("state") == "unopened":
+                with self._cursor() as cur:
+                    counts["unopened"] += self._requeue_ready(
+                        [row], reason="landing reconciled: no pull request was opened", cursor=cur)
+            else:
+                counts["unresolved"] += 1
+        return counts
+
     def pending(self, limit: int = 100) -> list[dict[str, Any]]:
         """Each item waiting at `pending_merge`, oldest first: its repo, issue, pull number and the
         receipt that names the repository the pull request lives in."""
@@ -987,9 +1050,10 @@ class Ledger:
             WHERE engine=%s AND stage='pending_merge' AND holder='' AND lease_until IS NULL
             ORDER BY updated_at,repo,issue LIMIT %s""", (ENGINE, limit))
 
-    def settle_merges(self, read: Callable[[str, int], str], limit: int = 100, *,
-                      inspect: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, int]:
-        """Act on each pending pull request from GitHub's own state (`read(repo, pull)`): merged is
+    def settle_merges(self, inspect: Callable[[dict[str, Any]], dict[str, Any]],
+                      limit: int = 100) -> dict[str, int]:
+        """Act on each pending pull request from GitHub's own state (`inspect(receipt)`, given the
+        row's receipt with its repository, pull number and any adoption): merged is
         landed; closed unmerged is needs_fix; a queue ejection is needs_fix; still open waits; an
         answered unknown state or a missing pull number is a refusal with its reason, never landed.
         A read that raised gave no answer, so the item keeps waiting with `RECONCILE_RETRY` and its
@@ -1010,8 +1074,7 @@ class Ledger:
                 adoption = row.get("specification", {}).get("adopt")
                 status: dict[str, Any] = {}
                 try:
-                    status = (inspect({**receipt, "repo": repo, "pull": pull, "adopt": adoption})
-                              if inspect is not None else {"state": read(repo, pull)})
+                    status = inspect({**receipt, "repo": repo, "pull": pull, "adopt": adoption})
                     state, why = str(status.get("state", "")), ""
                     if adoption and state == "merged" and status.get("head") != adoption["head"]:
                         state, why = "unknown", "merge did not verify the adopted head"

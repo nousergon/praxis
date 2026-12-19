@@ -27,6 +27,7 @@ from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE
 from praxis.github import (
     API,
+    find_pull,
     http_transport,
     merge_when_ready,
     open_pull_request,
@@ -35,7 +36,7 @@ from praxis.github import (
     stop_auto_merge,
 )
 from praxis.github import Transport as GitHubTransport
-from praxis.issue_spec import RED_LINE_MARK
+from praxis.issue_spec import asks_merge
 from praxis.ledger import SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
@@ -1492,10 +1493,9 @@ class GitAdapters:
         # uncertain landing. The runner records needs_fix and intake may requeue it once.
         if why := self.refusal(payload, tree):
             return dict(head=payload["head"], landed=False, pushed=False, target=target, reason=why)
-        marks = payload["specification"].get("marks")
         if payload["specification"].get("adopt"):
             raise Refusal("adoption requires an operator landing adapter for existing pull requests")
-        auto_merge = RED_LINE_MARK not in tuple(marks) if _is_list(marks) else True
+        auto_merge = asks_merge(payload["specification"])
         message = commit_message(payload, route)
         opened = open_pull_request(
             self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,
@@ -1516,8 +1516,14 @@ class GitAdapters:
                                    original=payload["tracker_issue"], epoch=payload["review_epoch"])
 
     def state(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """GitHub's own state for one pending pull request: merged, closed, ejected, open or unknown."""
+        """GitHub's own state for one pending pull request: merged, closed, ejected, open or unknown.
+        Given a landing's intent (`branch` and `target`, no pull number) instead, the pull request
+        that landing opened, found by branch (`github.find_pull`)."""
         repo, pull = payload.get("repo"), payload.get("pull")
+        branch, target = payload.get("branch"), payload.get("target")
+        if pull is None and isinstance(repo, str) and repo and isinstance(branch, str) and branch \
+                and isinstance(target, str) and target:
+            return find_pull(self.github_transport(), repo=repo, branch=branch, base=target)
         if not isinstance(repo, str) or not repo or type(pull) is not int or pull < 1:
             raise ValueError("state requires a repository and pull number")
         adoption = payload.get("adopt")

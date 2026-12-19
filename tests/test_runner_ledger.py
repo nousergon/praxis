@@ -771,6 +771,78 @@ def waiting(ledger: Ledger, number: int = 1, pull: int = 7) -> Claim:
     return claim
 
 
+def uncertain_landing(ledger: Ledger, number: int = 1) -> Claim:
+    """Carry one item through a landing that recorded its intent and then lost its answer."""
+    ledger.admit(issue(number))
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.intend_landing(claim, head=head, intent={
+        "repo": "example/project", "branch": "praxis/branch", "target": "main", "auto_merge": True})
+    ledger.advance(claim, "needs_fix", chain_error=True, reason=(
+        "land: GitHubError; landing uncertain; reconcile remote before retry"))
+    return claim
+
+
+def test_a_landing_whose_answer_was_lost_is_found_by_branch_and_waits_at_pending_merge(
+    ledger: Ledger,
+) -> None:
+    """GitHub opened the pull request but the landing's answer was lost (2026-12-19 review): the
+    intent recorded before opening finds it again by branch, so it waits at pending_merge, where
+    the merge handoff and the pending-merge age alarm see it, never as an open pull request with
+    no receipt."""
+    claim = uncertain_landing(ledger)
+    asked: list[dict[str, Any]] = []
+
+    def find(intent: dict[str, Any]) -> dict[str, Any]:
+        asked.append(intent)
+        return {"state": "opened", "pull": 9, "url": "https://github.example/pull/9"}
+
+    assert ledger.resolve_landings(find) == {"opened": 1, "unopened": 0, "unresolved": 0}
+    assert asked[0]["branch"] == "praxis/branch" and asked[0]["run"] == claim.token
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["pull"], row["reason"]) == ("pending_merge", 9, "")
+    assert row["receipt"]["auto_merge"] is True and row["receipt"]["head"] == "a" * 40
+    assert row["history"][-1]["reason"] == "landing reconciled: its pull request was found by branch"
+    assert ledger.pending()[0]["pull"] == 9
+
+
+def test_a_landing_that_opened_nothing_is_ready_again(ledger: Ledger) -> None:
+    uncertain_landing(ledger)
+    assert ledger.resolve_landings(lambda _: {"state": "unopened"})["unopened"] == 1
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"]) == ("ready", "landing reconciled: no pull request was opened")
+
+
+@pytest.mark.parametrize("answer", ["ambiguous", "raise"])
+def test_an_unanswered_or_ambiguous_landing_lookup_stays_parked_for_a_person(
+    ledger: Ledger, answer: str,
+) -> None:
+    uncertain_landing(ledger)
+
+    def find(_intent: dict[str, Any]) -> dict[str, Any]:
+        if answer == "raise":
+            raise OSError("lookup timed out")
+        return {"state": answer}
+
+    assert ledger.resolve_landings(find) == {"opened": 0, "unopened": 0, "unresolved": 1}
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix" and code(row["reason"]) == "reconcile"
+
+
+def test_an_intent_left_by_an_earlier_attempt_is_never_resolved(ledger: Ledger) -> None:
+    """A requeued item keeps its old receipt until its next landing; only the attempt that wrote
+    an intent may resolve it."""
+    uncertain_landing(ledger)
+    assert ledger.resolve_landings(lambda _: {"state": "unopened"})["unopened"] == 1
+    claim = _must_claim(ledger, lane="deepseek")  # the failed lane never retries its own draft
+    ledger.advance(claim, "needs_fix", chain_error=True, reason=(
+        "land: GitHubError; landing uncertain; reconcile remote before retry"))
+    assert ledger.resolve_landings(lambda _: {"state": "opened", "pull": 9}) == {
+        "opened": 0, "unopened": 0, "unresolved": 0}
+
+
 def test_pending_merge_records_the_pull_request_and_leaves_no_lease(ledger: Ledger) -> None:
     waiting(ledger)
     row = ledger.get("example/project", 1)
@@ -782,9 +854,9 @@ def test_pending_merge_records_the_pull_request_and_leaves_no_lease(ledger: Ledg
 
 def test_a_merged_pull_request_lands_the_item_only_after_github_reports_it(ledger: Ledger) -> None:
     waiting(ledger)
-    counts = ledger.settle_merges(lambda _repo, _pull: "open")
+    counts = ledger.settle_merges(lambda _receipt: {"state": "open"})
     assert counts["open"] == 1 and ledger.get("example/project", 1)["stage"] == "pending_merge"
-    counts = ledger.settle_merges(lambda _repo, _pull: "merged")
+    counts = ledger.settle_merges(lambda _receipt: {"state": "merged"})
     row = ledger.get("example/project", 1)
     assert counts["merged"] == 1 and row["stage"] == "landed" and row["done_at"] is not None
     assert row["receipt"]["url"] == "https://github.example/pull/7"
@@ -795,7 +867,7 @@ def test_a_merged_pull_request_lands_the_item_only_after_github_reports_it(ledge
 @pytest.mark.reason("merge_closed")
 def test_merge_closed_a_pull_request_closed_unmerged_is_needs_fix_for_a_person(ledger: Ledger) -> None:
     waiting(ledger)
-    assert ledger.settle_merges(lambda _repo, _pull: "closed")["closed"] == 1
+    assert ledger.settle_merges(lambda _receipt: {"state": "closed"})["closed"] == 1
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix"
     assert row["reason"].startswith("pull request closed unmerged: https://github.example/pull/7")
@@ -806,7 +878,7 @@ def test_merge_closed_a_pull_request_closed_unmerged_is_needs_fix_for_a_person(l
 @pytest.mark.reason("merge_ejected")
 def test_merge_ejected_a_merge_queue_ejection_is_needs_fix_and_retried(ledger: Ledger) -> None:
     waiting(ledger)
-    assert ledger.settle_merges(lambda _repo, _pull: "ejected")["ejected"] == 1
+    assert ledger.settle_merges(lambda _receipt: {"state": "ejected"})["ejected"] == 1
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix"
     assert row["reason"].startswith("merge queue ejected the pull request: https://github.example/pull/7")
@@ -845,7 +917,7 @@ def test_no_cross_family_reviewer_a_recorded_row_waits_for_a_person(ledger: Ledg
 @pytest.mark.reason("merge_unknown")
 def test_an_unknown_pull_request_state_is_a_refusal(ledger: Ledger) -> None:
     waiting(ledger)
-    assert ledger.settle_merges(lambda _repo, _pull: "")["unknown"] == 1
+    assert ledger.settle_merges(lambda _receipt: {"state": ""})["unknown"] == 1
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix"
     assert row["reason"].startswith("pull request state unknown: ")
@@ -867,14 +939,14 @@ def test_merge_unknown_never_recorded_for_a_state_read_that_raised(ledger: Ledge
                          "TimeoutExpired": subprocess.TimeoutExpired(["gh"], 60),
                          "HTTP 503": GitHubError("HTTP 503", 503)}[error]
 
-    def failing(_repo: str, _pull: int) -> str:
+    def failing(_receipt: dict[str, Any]) -> dict[str, Any]:
         raise raised
 
     assert ledger.settle_merges(failing) == {"merged": 0, "closed": 0, "ejected": 0, "unknown": 0, "open": 1}
     row = ledger.get("example/project", 1)
     assert row["stage"] == "pending_merge" and row["done_at"] is None
     assert row["reason"] == "reconcile retry: " + ("HTTP 502" if error == "GitHubError" else error)
-    assert ledger.settle_merges(lambda _repo, _pull: "merged")["merged"] == 1
+    assert ledger.settle_merges(lambda _receipt: {"state": "merged"})["merged"] == 1
     assert ledger.get("example/project", 1)["stage"] == "landed"
 
 
@@ -882,7 +954,7 @@ def test_a_closed_or_unknown_pull_request_is_never_requeued(ledger: Ledger) -> N
     """Each already has a pull request; requeueing one would open a second for the same issue."""
     for number, state in ((1, "closed"), (3, "unknown")):
         waiting(ledger, number)
-        ledger.settle_merges(lambda _repo, _pull, state=state: state)
+        ledger.settle_merges(lambda _receipt, state=state: {"state": state})
     keys = [("example/project", number) for number in (1, 3)]
     assert requeue(ledger, keys, reason="retry", before=later()) == 0
 
@@ -893,7 +965,7 @@ def test_a_merge_queue_ejection_retries_the_same_as_a_red_check(ledger: Ledger) 
     from praxis.ledger import REASONS, action, requeue_bucket
 
     waiting(ledger)
-    ledger.settle_merges(lambda _repo, _pull: "ejected")
+    ledger.settle_merges(lambda _receipt: {"state": "ejected"})
     row = ledger.get("example/project", 1)
     assert row["stage"] == "needs_fix"
     assert REASONS["merge_ejected"][1] == REASONS["checks_red"][1]
@@ -1390,24 +1462,20 @@ def test_adopt_conflicted_is_parked_and_reconcile_failures_stay_visible(ledger: 
     def failed(_receipt: dict[str, Any]) -> dict[str, Any]:
         raise OSError("response body must stay out of the ledger")
 
-    assert ledger.settle_merges(lambda _repo, _pull: "open", inspect=failed)["open"] == 1
+    assert ledger.settle_merges(failed)["open"] == 1
     waiting = ledger.get(claim.repo, 1)
     assert waiting["reason"] == "reconcile retry: OSError"
-    result = ledger.settle_merges(
-        lambda _repo, _pull: "open", inspect=lambda _: {"state": "retry", "reason": "HTTP 502"})
+    result = ledger.settle_merges(lambda _: {"state": "retry", "reason": "HTTP 502"})
     assert result["open"] == 1
     assert ledger.get(claim.repo, 1)["reason"] == "reconcile retry: HTTP 502"
-    result = ledger.settle_merges(
-        lambda _repo, _pull: "open", inspect=lambda _: {"state": "adopt_refreshed"})
+    result = ledger.settle_merges(lambda _: {"state": "adopt_refreshed"})
     assert result["open"] == 1
     row = ledger.get(claim.repo, 1)
     assert row["since"] == waiting["since"]
     assert row["reason"] == "reconcile retry: invalid refreshed head"
-    assert ledger.settle_merges(
-        lambda _repo, _pull: "open", inspect=lambda _: {"state": "open"})["open"] == 1
+    assert ledger.settle_merges(lambda _: {"state": "open"})["open"] == 1
     assert ledger.get(claim.repo, 1)["reason"] == "waiting on merge"
-    assert ledger.settle_merges(
-        lambda _repo, _pull: "open", inspect=lambda _: {"state": "adopt_conflicted"})["adopt_conflicted"] == 1
+    assert ledger.settle_merges(lambda _: {"state": "adopt_conflicted"})["adopt_conflicted"] == 1
     assert ledger.get(claim.repo, 1)["history"][-1]["reason_code"] == "adopt_conflicted"
     assert ledger.refresh_adopted(claim.repo, 1, head, new_head) == 1
     assert ledger.get(claim.repo, 1)["stage"] == "ready"
@@ -1422,8 +1490,7 @@ def test_merge_unknown_when_an_adopted_merge_carries_another_head(ledger: Ledger
     ledger.advance(claim, "drafted", head=head)
     ledger.advance(claim, "reviewed", head=head)
     ledger.pending_merge(claim, head=head, pull=1, receipt={"repo": claim.repo})
-    result = ledger.settle_merges(
-        lambda _repo, _pull: "merged", inspect=lambda _: {"state": "merged", "head": "b" * 40})
+    result = ledger.settle_merges(lambda _: {"state": "merged", "head": "b" * 40})
     assert result["unknown"] == 1 and result["merged"] == 0
     row = ledger.get(claim.repo, 1)
     assert row["stage"] == "needs_fix" and row["done_at"] is None

@@ -71,30 +71,40 @@ def http_transport(token: str, api: str = API) -> Transport:
 
 def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, title: str,
                       body: str) -> dict[str, Any]:
-    """Open the pull request from branch `head` to `base`, idempotently: when the create call fails
-    or its answer is lost, the open pull request for that branch and base, if GitHub has exactly
-    one, is the one this landing opened (a create whose response never arrived, or a retry after
-    one), so the landing still gets its pending-merge receipt. Opening is the landing's only
-    GitHub effect: the merge handoff (`merge_when_ready`) runs from the state step, after the
-    ledger holds that receipt."""
-    try:
-        created = transport("POST", f"/repos/{repo}/pulls",
-                            {"title": title, "head": head, "base": base, "body": body})
-    except GitHubError:
-        created = None
-    if not _is_dict(created) or type(created.get("number")) is not int or created["number"] < 1:
-        owner = repo.split("/", 1)[0]
-        query = urllib.parse.urlencode({"state": "open", "head": f"{owner}:{head}", "base": base})
-        found = transport("GET", f"/repos/{repo}/pulls?{query}", None)
-        listed = [row for row in found if _is_dict(row)] if _is_list(found) else []
-        if len(listed) != 1:
-            raise GitHubError("the pull request was not opened")
-        created = listed[0]
+    """Open the pull request from branch `head` to `base`. Opening is the landing's only GitHub
+    effect. The runner records the landing's intent (repository, branch, base) before this call,
+    so a create whose answer is lost is found again by branch (`find_pull`) during
+    reconciliation; the merge handoff (`merge_when_ready`) runs from the state step."""
+    created = transport("POST", f"/repos/{repo}/pulls",
+                        {"title": title, "head": head, "base": base, "body": body})
+    if not _is_dict(created):
+        raise GitHubError("the create response was not a pull request")
     number = created.get("number")
     if type(number) is not int or number < 1:
         raise GitHubError("the create response carried no pull number")
     url = created.get("html_url")
     return {"number": number, "url": url if isinstance(url, str) else ""}
+
+
+def find_pull(transport: Transport, *, repo: str, branch: str, base: str) -> dict[str, Any]:
+    """The pull request a landing opened from `branch` into `base`, read from GitHub itself:
+    `opened` with its number and URL when exactly one exists and it is open; `unopened` when none
+    exists in any state, so the landing had no effect; anything else (several, or only closed
+    ones) is `ambiguous`, for a person."""
+    owner = repo.split("/", 1)[0]
+    query = urllib.parse.urlencode({"state": "all", "head": f"{owner}:{branch}", "base": base,
+                                    "per_page": 100})
+    found = transport("GET", f"/repos/{repo}/pulls?{query}", None)
+    if not _is_list(found):
+        raise GitHubError("the pull request list was not returned")
+    pulls = [row for row in found if _is_dict(row)]
+    if not pulls:
+        return {"state": "unopened"}
+    number = pulls[0].get("number")
+    if len(pulls) == 1 and pulls[0].get("state") == "open" and type(number) is int and number > 0:
+        url = pulls[0].get("html_url")
+        return {"state": "opened", "pull": number, "url": url if isinstance(url, str) else ""}
+    return {"state": "ambiguous"}
 
 
 #: GitHub's native auto-merge (GraphQL `enablePullRequestAutoMerge`): GitHub merges the pull
@@ -122,7 +132,12 @@ def stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
     if not isinstance(node, str) or not node:
         raise GitHubError("the pull request was not returned")
     answer = transport("POST", "/graphql", {"query": DISABLE_AUTO_MERGE, "variables": {"id": node}})
-    if not _is_dict(answer) or answer.get("errors"):
+    # Confirmed off only by GitHub's own answer: the mutation's pull request with no auto-merge.
+    data = answer.get("data") if _is_dict(answer) else None
+    disabled = data.get("disablePullRequestAutoMerge") if _is_dict(data) else None
+    request = disabled.get("pullRequest") if _is_dict(disabled) else None
+    if (not _is_dict(answer) or answer.get("errors") or not _is_dict(request)
+            or "autoMergeRequest" not in request or request["autoMergeRequest"] is not None):
         raise GitHubError("GitHub did not turn off auto-merge")
 
 
