@@ -50,23 +50,29 @@ def http_transport(token: str, api: str = API) -> Transport:
             "Content-Type": "application/json",
             "X-GitHub-Api-Version": "2026-03-10",
         })
+        # Every way a call can fail is a GitHubError, so a caller's one handler covers the class: an
+        # HTTP status, a refused connection, a read that timed out after the request was sent
+        # (TimeoutError, an OSError that urlopen does not wrap) and an answer that is not JSON.
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 raw = response.read()
+            return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
             raise GitHubError(f"HTTP {exc.code}", exc.code) from None
         except urllib.error.URLError as exc:
             raise GitHubError(type(exc.reason).__name__) from None
-        return json.loads(raw) if raw else {}
+        except (OSError, ValueError) as exc:
+            raise GitHubError(type(exc).__name__) from None
 
     return send
 
 
 def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, title: str,
-                      body: str, auto_merge: bool, sha: str) -> dict[str, Any]:
-    """Open the pull request from branch `head` to `base` and, unless `auto_merge` is false, turn on
-    GitHub's native auto-merge pinned to the reviewed commit `sha` (`merge_when_ready`). A red line
-    passes `auto_merge=False`: its pull request stays open for a person to merge."""
+                      body: str) -> dict[str, Any]:
+    """Open the pull request from branch `head` to `base`. Opening is the landing's only GitHub
+    effect: the merge handoff (`merge_when_ready`) runs from the state step, after the ledger holds
+    the pending-merge receipt, so no failure after this call can leave an open pull request
+    without one."""
     created = transport("POST", f"/repos/{repo}/pulls",
                         {"title": title, "head": head, "base": base, "body": body})
     if not _is_dict(created):
@@ -75,18 +81,7 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
     if type(number) is not int or number < 1:
         raise GitHubError("the create response carried no pull number")
     url = created.get("html_url")
-    result: dict[str, Any] = {"number": number, "url": url if isinstance(url, str) else "",
-                              "auto_merge": False}
-    if auto_merge:
-        # Recorded as asked before the handoff: the pull request already exists, so a handoff that
-        # raises must still leave a pending-merge receipt, where the state step hands it over again
-        # and the pending-merge age alarm sees it.
-        result["auto_merge"] = True
-        try:
-            merge_when_ready(transport, repo=repo, number=number, sha=sha)
-        except GitHubError as exc:
-            result["handoff"] = f"retry: {exc}"
-    return result
+    return {"number": number, "url": url if isinstance(url, str) else ""}
 
 
 #: GitHub's native auto-merge (GraphQL `enablePullRequestAutoMerge`): GitHub merges the pull
@@ -95,10 +90,27 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
 ENABLE_AUTO_MERGE = ("mutation($id: ID!, $head: GitObjectID!) { enablePullRequestAutoMerge("
                      "input: {pullRequestId: $id, expectedHeadOid: $head}) "
                      "{ pullRequest { autoMergeRequest { enabledAt } } } }")
+#: Turns GitHub's auto-merge off: a head that moved past the reviewed commit must not merge.
+DISABLE_AUTO_MERGE = ("mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) "
+                      "{ pullRequest { autoMergeRequest { enabledAt } } } }")
 #: GitHub refuses auto-merge for a pull request whose rules already pass ("clean status"); only a
 #: refusal that says that and nothing else merges now. Any other status (unstable, has_hooks,
 #: blocked) or a second refusal in the same answer is an error, never a merge.
 ALREADY_MERGEABLE = re.compile(r".*\bis in clean status\b.*", re.IGNORECASE)
+
+
+def stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
+    """Turn auto-merge off on a pull request that has it on. GitHub keeps auto-merge on when someone
+    with write access pushes a new head, so a landing whose head moved past its reviewed commit is
+    stopped here before it can merge unreviewed work."""
+    node = pull.get("node_id")
+    if not _is_dict(pull.get("auto_merge")):
+        return
+    if not isinstance(node, str) or not node:
+        raise GitHubError("the pull request was not returned")
+    answer = transport("POST", "/graphql", {"query": DISABLE_AUTO_MERGE, "variables": {"id": node}})
+    if not _is_dict(answer) or answer.get("errors"):
+        raise GitHubError("GitHub did not turn off auto-merge")
 
 
 def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,

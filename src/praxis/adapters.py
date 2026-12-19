@@ -32,6 +32,7 @@ from praxis.github import (
     open_pull_request,
     open_redesign_issue,
     pull_state,
+    stop_auto_merge,
 )
 from praxis.github import Transport as GitHubTransport
 from praxis.issue_spec import RED_LINE_MARK
@@ -1482,9 +1483,9 @@ class GitAdapters:
         return http_transport(token, api=api if isinstance(api, str) and api else API)
 
     def land(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Open the reviewed draft as a pull request and, unless the item is a red line, hand it to
-        the repository's native merge queue. The item waits at `pending_merge`; the runner never
-        pushes to the target branch."""
+        """Open the reviewed draft as a pull request; its receipt records whether it asks to merge
+        (not a red line). The item waits at `pending_merge`, where the state step hands it to
+        GitHub's auto-merge; the runner never pushes to the target branch."""
         route, target = self.route(payload)
         _, tree = self.pinned(payload)
         # Refused before any effect: nothing was opened, so this is a certain outcome, not an
@@ -1498,11 +1499,11 @@ class GitAdapters:
         message = commit_message(payload, route)
         opened = open_pull_request(
             self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,
-            title=message.splitlines()[0], body=message, auto_merge=auto_merge,
-            sha=payload["head"])
+            title=message.splitlines()[0], body=message)
+        # `auto_merge` records whether the landing asks to merge; the state step hands it to GitHub.
         return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],
-                "url": opened["url"], "auto_merge": opened["auto_merge"], "repo": payload["repo"],
-                "target": target, **({"handoff": opened["handoff"]} if "handoff" in opened else {})}
+                "url": opened["url"], "auto_merge": auto_merge, "repo": payload["repo"],
+                "target": target}
 
     def redesign(self, payload: dict[str, Any]) -> dict[str, int]:
         """Open a redesign in the original tracker, which intake may address by its short key."""
@@ -1521,15 +1522,25 @@ class GitAdapters:
             raise ValueError("state requires a repository and pull number")
         adoption = payload.get("adopt")
         head = adoption["head"] if adoption else None
-        transport = self.github_transport()
-        read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
-        state = pull_state(transport, repo=repo, number=pull, expected_head=head, pull=read)
-        # A landing whose receipt asked to merge is handed to GitHub's auto-merge while it is open:
-        # idempotent, and it recovers one opened before land turned auto-merge on. A red line
-        # never asked, so it is never handed over here.
+        # An ordinary landing is pinned to its reviewed head too: a pull request whose head moved
+        # past it is never read as merged (unknown, a refusal) and its auto-merge is turned off.
         reviewed = payload.get("head")
-        if (state == "open" and not adoption and payload.get("auto_merge") is True
-                and isinstance(reviewed, str) and SHA.fullmatch(reviewed)):
+        reviewed = reviewed if isinstance(reviewed, str) and SHA.fullmatch(reviewed) else None
+        transport = self.github_transport()
+        answer = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
+        read: dict[str, Any] = answer if _is_dict(answer) else {}
+        expected = head if adoption else reviewed
+        state = pull_state(transport, repo=repo, number=pull, expected_head=expected, pull=answer)
+        source = read.get("head")
+        moved = (not adoption and reviewed is not None
+                 and (not _is_dict(source) or source.get("sha") != reviewed))
+        if moved and read.get("state") == "open":
+            stop_auto_merge(transport, pull=read)
+        # A landing whose receipt asks to merge is handed to GitHub's auto-merge here, never in
+        # `land`: the ledger already holds its pending-merge receipt, so a failed handoff is a
+        # retry wait on that row, seen by the pending-merge age alarm. Idempotent. A red line
+        # never asks, so it is never handed over.
+        if state == "open" and not adoption and payload.get("auto_merge") is True and reviewed:
             merge_when_ready(transport, repo=repo, number=pull, sha=reviewed, pull=read)
         return {"state": state, **({"head": head} if adoption else {})}
 

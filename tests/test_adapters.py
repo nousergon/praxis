@@ -97,20 +97,28 @@ class FakeGitHub:
     URL = "https://github.example.test/example/project/pull/7"
 
     def __init__(self, state: str = "open", *, mergeable_now: bool = False,
-                 graphql_errors: list[str] | None = None, graphql_raises: bool = False) -> None:
+                 graphql_errors: list[str] | None = None, graphql_raises: bool = False,
+                 head: str = "b" * 40, auto_merge_on: bool = False) -> None:
         self.state = state
+        #: The pull request's current head commit.
+        self.head = head
         #: GitHub's refusal messages for auto-merge, or a transport failure on the call.
         self.graphql_errors = graphql_errors
         self.graphql_raises = graphql_raises
         #: GitHub's answer to auto-merge on a pull request that can already merge.
         self.mergeable_now = mergeable_now
-        self.auto_merge: dict[str, Any] | None = None
+        self.auto_merge: dict[str, Any] | None = (
+            {"enabled_at": "2026-01-01T00:00:00Z"} if auto_merge_on else None)
         self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
 
     def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
         self.calls.append((method, path, body))
         if method == "POST" and path == "/repos/example/project/pulls":
             return {"number": self.PULL, "html_url": self.URL, "state": "open"}
+        disabling = bool(body) and "disablePullRequestAutoMerge" in str((body or {}).get("query"))
+        if method == "POST" and path == "/graphql" and disabling:
+            self.auto_merge = None
+            return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
         if method == "POST" and path == "/graphql":
             if self.graphql_raises:
                 raise GitHubError("HTTP 502", 502)
@@ -131,7 +139,7 @@ class FakeGitHub:
             merged = self.state == "merged"
             return {"state": "closed" if self.state == "closed" else "open", "merged": merged,
                     "merged_at": "2026-01-01T00:02:00Z" if merged else None, "node_id": "PR_node7",
-                    "auto_merge": self.auto_merge}
+                    "auto_merge": self.auto_merge, "head": {"sha": self.head}}
         return {}
 
 
@@ -206,10 +214,8 @@ def test_a_reviewed_draft_opens_a_pull_request_and_hands_it_to_the_merge_queue(
         "POST", "/repos/example/project/pulls",
         {"title": "Implement project-I1", "head": "praxis/test-claim", "base": "stage",
          "body": "Implement project-I1\n\nTracker: project-I1\nDrafted-by: codex"})
-    # GitHub's native auto-merge, pinned to the reviewed head: it merges once the rules pass.
-    assert ("POST", "/graphql", {"query": ENABLE_AUTO_MERGE,
-                                 "variables": {"id": "PR_node7", "head": p["head"]}}) in github.calls
-    assert not [call for call in github.calls if call[0] == "PUT"]
+    # Opening is land's only GitHub effect; the merge handoff belongs to the state step.
+    assert github.calls == [github.calls[0]]
 
 
 def test_a_red_line_item_opens_its_pull_request_without_auto_merge(repository: Repository) -> None:
@@ -3103,12 +3109,13 @@ def test_any_other_auto_merge_refusal_is_an_error_not_a_merge() -> None:
         merge_when_ready(send, repo="example/project", number=7, sha="b" * 40)
 
 
-def test_a_pull_request_whose_auto_merge_handoff_failed_still_gets_a_pending_merge_receipt(
+def test_a_failed_auto_merge_handoff_happens_after_the_pending_merge_receipt_never_in_land(
     repository: Repository,
 ) -> None:
-    """The pull request exists once it is created: a handoff that raises after that still records
-    the landing as asked to merge, so the state step hands it over again and the pending-merge age
-    alarm sees it, instead of an open pull request with no receipt."""
+    """A handoff that failed inside land, after the pull request was created, left it open with no
+    pending-merge receipt (review of 3a3a250: a read timeout). land now only opens the pull
+    request and records the ask; the handoff runs from the state step, where a failure raises to
+    the reconciliation's retry wait on a row that already holds its receipt."""
     adapter, _, _ = repository
     github = FakeGitHub(graphql_raises=True)
     adapter.github = github
@@ -3116,7 +3123,10 @@ def test_a_pull_request_whose_auto_merge_handoff_failed_still_gets_a_pending_mer
     p.update(adapter.invoke("draft", p))
     receipt = adapter.invoke("land", p)
     assert receipt["pending_merge"] is True and receipt["auto_merge"] is True
-    assert receipt["pull"] == FakeGitHub.PULL and receipt["handoff"] == "retry: HTTP 502"
+    assert not [call for call in github.calls if call[1] == "/graphql"]
+    with pytest.raises(GitHubError):
+        adapter.invoke("state", {"repo": "example/project", "pull": receipt["pull"],
+                                 "auto_merge": True, "head": "b" * 40})
 
 
 @pytest.mark.parametrize("messages", [
@@ -3143,3 +3153,53 @@ def test_the_state_step_reads_the_pull_request_once(repository: Repository) -> N
     adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True, "head": "b" * 40})
     assert [call for call in github.calls if call[:2] == ("GET", "/repos/example/project/pulls/7")] == [
         ("GET", "/repos/example/project/pulls/7", None)]
+
+
+@pytest.mark.parametrize("state", ["open", "merged"])
+def test_a_landing_whose_head_moved_past_its_reviewed_head_is_never_read_as_merged(
+    repository: Repository, state: str,
+) -> None:
+    """GitHub keeps auto-merge on when a writer pushes a new head: a pull request whose head is
+    not the reviewed one is unknown (a refusal, never landed), and an open one has its auto-merge
+    turned off so the unreviewed head cannot merge."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state=state, head="c" * 40, auto_merge_on=True)
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
+                                    "head": "b" * 40}) == {"state": "unknown"}
+    graphql = [call[2]["query"] for call in github.calls if call[1] == "/graphql" and call[2]]
+    assert not [query for query in graphql if "enablePullRequestAutoMerge" in query]
+    if state == "open":
+        assert [query for query in graphql if "disablePullRequestAutoMerge" in query]
+        assert github.auto_merge is None
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("read timed out"), ValueError("not JSON")])
+def test_a_github_call_that_fails_after_it_was_sent_is_a_github_error(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception,
+) -> None:
+    """A read timeout after the request was sent (an OSError urlopen does not wrap) or an answer
+    that is not JSON escaped the transport, so a handoff after creating the pull request skipped
+    its receipt handler. Every failure of a call is a GitHubError."""
+    import urllib.request
+
+    from praxis.github import http_transport
+
+    class Response:
+        def __enter__(self) -> "Response":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            if isinstance(failure, ValueError):
+                return b"<html>"
+            raise failure
+
+    def urlopen(request: object, timeout: float) -> Response:
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(GitHubError):
+        http_transport("token")("POST", "/graphql", {"query": "{}"})
