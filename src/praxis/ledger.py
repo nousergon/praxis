@@ -196,6 +196,10 @@ LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT h->>'r
                 + COUNTED_FAILURE + " ORDER BY n DESC LIMIT 1))")
 
 
+#: The mark the runner adds when its own land step failed: the step returned, so what it opened, if
+#: anything, is already on GitHub. Only these landings are resolved by branch; a lease that expired
+#: mid-landing may still be opening one, so it stays parked for a person.
+LANDING_UNCERTAIN = "; landing uncertain; reconcile remote before retry"
 #: The attempt's run record follows its issue to `pending_merge`: every path that moves an issue
 #: there (`pending_merge`, `resolve_landings`) writes both in one statement, after an `advanced`
 #: step that returns the claim token.
@@ -1014,9 +1018,9 @@ class Ledger:
             SELECT repo,issue,receipt,claim_token,reason FROM praxis.issue_ledger
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
               AND receipt ? 'branch' AND NOT receipt ? 'pull' AND receipt->>'run'=claim_token
-              AND history->-1->>'reason_code'='reconcile'
+              AND history->-1->>'reason_code'='reconcile' AND strpos(reason,%s)>0
             ORDER BY (receipt->>'looked_up')::timestamptz NULLS FIRST,updated_at,repo,issue
-            LIMIT %s""", (ENGINE, limit))
+            LIMIT %s""", (ENGINE, LANDING_UNCERTAIN, limit))
         for row in rows:
             intent = row["receipt"]
             try:
@@ -1060,14 +1064,15 @@ class Ledger:
             RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
     def pending(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Each item waiting at `pending_merge`, oldest first: its repo, issue, pull number and the
-        receipt that names the repository the pull request lives in."""
+        """Each item waiting at `pending_merge`, least recently read first: its repo, issue, pull
+        number and the receipt that names the repository the pull request lives in."""
         if not 1 <= limit <= 10000:
             raise ValueError("limit must be between 1 and 10000")
         return self._execute("""
             SELECT repo,issue,pull,receipt,claim_token,specification FROM praxis.issue_ledger
             WHERE engine=%s AND stage='pending_merge' AND holder='' AND lease_until IS NULL
-            ORDER BY updated_at,repo,issue LIMIT %s""", (ENGINE, limit))
+            ORDER BY (receipt->>'inspected')::timestamptz NULLS FIRST,updated_at,repo,issue
+            LIMIT %s""", (ENGINE, limit))
 
     def settle_merges(self, inspect: Callable[[dict[str, Any]], dict[str, Any]],
                       limit: int = 100) -> dict[str, int]:
@@ -1083,6 +1088,7 @@ class Ledger:
         sees it. Returns the count of each state acted on (open included)."""
         counts = {"merged": 0, "closed": 0, "ejected": 0, "unknown": 0, "open": 0}
         for row in self.pending(limit):
+            self._inspected(row)
             receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
             repo = str(receipt.get("repo") or row["repo"])
             url = str(receipt.get("url") or "")
@@ -1141,6 +1147,15 @@ class Ledger:
                 why = f"pull request state unknown: {why or state}"
                 counts["unknown"] += self._settle_merge(row, "needs_fix", why, "unknown")
         return counts
+
+    def _inspected(self, row: dict[str, Any]) -> None:
+        """Stamp a waiting pull request as read this pass, so the next pass reads the least recently
+        read first and a page of long waits (red lines, slow checks) never starves a newer one of
+        its merge handoff. The wait's age (`updated_at`) is left alone."""
+        self._execute("""
+            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('inspected',now())
+            WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
+            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
     def _record_merge_wait(self, row: dict[str, Any], reason: str) -> None:
         """Keep a transient reconciliation problem visible without resetting the wait's age."""

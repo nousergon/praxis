@@ -254,6 +254,19 @@ class CreditAdapters(Adapters):
         return result
 
 
+def test_a_red_line_is_never_handed_to_auto_merge_whatever_the_land_step_answers(
+    ledger: Ledger,
+) -> None:
+    """A command land step that answered `auto_merge: true` for a red line had its pull request
+    merged by the state step (2026-12-19 review): whether to merge is the recorded intent's."""
+    ledger.admit(issue(marks=("red_line",)))
+    adapters = Adapters()
+    adapters.pull_state = "open"
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "pending_merge"
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "pending_merge" and row["receipt"]["auto_merge"] is False
+
+
 def credit_runner(ledger: Ledger, adapters: Adapters) -> Runner:
     return Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["claude-api"])
 

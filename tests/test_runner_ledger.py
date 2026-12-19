@@ -850,6 +850,26 @@ def test_unresolvable_landings_never_starve_a_newer_one_of_its_lookup(ledger: Le
     assert len(set(asked)) == 2
 
 
+def test_a_lease_that_expired_mid_landing_is_never_resolved_by_branch(ledger: Ledger) -> None:
+    """A lease that expired while the land step still ran was looked up before its pull request
+    existed, read as unopened and requeued; the request then opened a pull request no record named
+    (2026-12-19 review). Only a land step's own failure is resolved; an expiry stays parked."""
+    ledger.admit(issue())
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.intend_landing(claim, head=head, intent={
+        "repo": "example/project", "branch": "praxis/branch", "target": "main", "auto_merge": True})
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
+    assert ledger.recover() == 1
+    assert ledger.resolve_landings(lambda _: {"state": "unopened"}) == {
+        "opened": 0, "unopened": 0, "unresolved": 0}
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix" and row["reason"].startswith("lease expired")
+
+
 def test_an_intent_left_by_an_earlier_attempt_is_never_resolved(ledger: Ledger) -> None:
     """A requeued item keeps its old receipt until its next landing; only the attempt that wrote
     an intent may resolve it."""
@@ -881,6 +901,23 @@ def test_a_merged_pull_request_lands_the_item_only_after_github_reports_it(ledge
     assert row["receipt"]["url"] == "https://github.example/pull/7"
     assert ledger.execute("SELECT outcome FROM praxis.runs WHERE run_id=%s",
                           (row["claim_token"],))[0]["outcome"] == "landed"
+
+
+def test_long_waiting_merges_never_starve_a_newer_one_of_its_handoff(ledger: Ledger) -> None:
+    """The merge handoff runs only on the rows a pass reads, oldest wait first, so a full page of
+    long waits kept every newer landing unread (2026-12-19 review): the least recently read go
+    first."""
+    waiting(ledger, 1, pull=1)
+    waiting(ledger, 2, pull=2)
+    read: list[int] = []
+
+    def inspect(receipt: dict[str, Any]) -> dict[str, Any]:
+        read.append(receipt["pull"])
+        return {"state": "open"}
+
+    ledger.settle_merges(inspect, limit=1)
+    ledger.settle_merges(inspect, limit=1)
+    assert sorted(read) == [1, 2]
 
 
 @pytest.mark.reason("merge_closed")

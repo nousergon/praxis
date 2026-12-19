@@ -23,6 +23,7 @@ from praxis.ledger import (
     CHECKS_REFUSED,
     DONE_UNPROVEN,
     FOUND_DONE,
+    LANDING_UNCERTAIN,
     PROPOSAL_REFUSED,
     PROPOSAL_REFUSED_VALID,
     REASONS,
@@ -82,7 +83,7 @@ SETTLED: dict[SettledKind, tuple[str, str]] = {
     "proposal": ("file", "proposal"),
 }
 #: What a failed effectful step leaves uncertain, added to its chain-error reason (`ledger.REASONS`).
-UNCERTAIN = {"land": "; landing uncertain; reconcile remote before retry",
+UNCERTAIN = {"land": LANDING_UNCERTAIN,
              "close": "; closing uncertain; reconcile the issue before retry",
              "file": "; filing uncertain; reconcile the tracker before retry"}
 #: A land step opens pull requests, so the adapter must also answer `state`: without it every item
@@ -802,6 +803,8 @@ class Runner:
                 or not isinstance(receipt.get("url"), str) or not receipt["url"]
                 or not receipt.get("target") or receipt.get("target") != payload["target"]):
             raise ValueError("pull request receipt is missing or inconsistent")
+        # Whether to merge is the intent's, never the adapter's answer: a red line is never handed over.
+        receipt = {**receipt, "auto_merge": asks_merge(claim.specification)}
         self.ledger.pending_merge(claim, head=head, pull=pull, receipt=receipt,
                                   evidence={"check": check, "receipt": receipt})
         return "pending_merge", ""
