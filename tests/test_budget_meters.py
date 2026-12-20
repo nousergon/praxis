@@ -28,7 +28,7 @@ PERIOD = date(2031, 12, 9), date(2032, 1, 9)
 def test_budget_imports_only_public_dependencies() -> None:
     path = Path(budget.__file__)
     module = ast.parse(path.read_text())
-    project = path.parents[2] / "pyproject.toml"
+    project = Path(__file__).resolve().parents[1] / "pyproject.toml"
     dependencies = cast(list[str], tomllib.loads(project.read_text())["project"]["dependencies"])
     declared = {re.split(r"[^\w.-]", requirement, maxsplit=1)[0].replace("_", "-")
                 for requirement in dependencies}
