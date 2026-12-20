@@ -14,22 +14,32 @@ from test_runner_ledger import ledger as ledger
 
 from praxis import github, intake, issue_spec
 from praxis.credit_tools import FILE_CAP_BYTES
-from praxis.ledger import ENGINE, Ledger
-from praxis.records import Issue
+from praxis.ledger import ENGINE, AdmissionReason, Ledger
+from praxis.records import Acceptance, Issue, ProposedIssue, Replacement
 
 TRACKER = "example/tracker"
 TARGET = "example/project"
 READY_LABEL = "ready-for-work"
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
-BODY = "Repo: project\n\n## Files\n- `src/app.py`\n\n## Acceptance\nWorks as described."
+BODY = ("Repo: project\n\n## Files\n- `src/app.py`\n\n## Checks\n- `pytest -q`"
+        "\n\n## Acceptance\nWorks as described.")
 
 
 @pytest.fixture
 def config(tmp_path: Path) -> intake.Config:
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True)
+
+    git("init", "-q")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/app.py").touch()
+    (tmp_path / "src/source.py").touch()
+    git("add", "src")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
     return intake.Config(
         tracker=TRACKER, tracker_key="tracker", checkouts={TARGET: tmp_path},
-        default_checks={TARGET: ["pytest -q"]}, stale_after=timedelta(minutes=5),
+        stale_after=timedelta(minutes=5),
         ready_label=READY_LABEL, urgent_labels=("outage", "security-fix"),
         priority_labels=("critical", "important", "normal", "backlog"),
         classifier_command=(sys.executable, "-c", "print('false')"),
@@ -100,7 +110,7 @@ def test_highest_complexity_wins_and_an_omitted_label_defaults_to_mid(config: in
 
 def test_workflow_files_are_refused_when_the_runner_cannot_push_them(config: intake.Config) -> None:
     config = replace(config, unpushable=(".github/workflows/",))
-    assert row(config, ready(body=BODY.replace("src/app.py", ".github/workflows/ci.yml"))) == (
+    assert row(config, ready(body=BODY.replace("`src/app.py`", "`.github/workflows/ci.yml` (create)"))) == (
         "workflow files: the runner cannot push them"
     )
 
@@ -113,19 +123,9 @@ def test_blank_unpushable_prefix_cannot_block_every_file(config: intake.Config) 
 def test_empty_unpushable_admits_workflow_files(config: intake.Config, ledger: Ledger) -> None:
     workflow = ".github/workflows/ci.yml"
     assert config.unpushable == ()
-    assert run(config, ledger, listing(ready(body=BODY.replace("src/app.py", workflow))))["admitted"] == 1
+    body = BODY.replace("`src/app.py`", f"`{workflow}` (create)")
+    assert run(config, ledger, listing(ready(body=body)))["admitted"] == 1
     assert ledger.get("tracker", 1)["specification"]["files"] == [workflow]
-
-
-def test_path_inference_does_not_guess_a_target_for_empty_scope(config: intake.Config) -> None:
-    root = config.checkouts[TARGET]
-    (root / "src").mkdir()
-    (root / "src/app.py").touch()
-    inferred = row(config, ready(body=BODY.removeprefix("Repo: project\n\n")))
-    assert isinstance(inferred, Issue) and inferred.target_repo == TARGET
-    assert "repo derived from Files" in inferred.defaults
-    no_files = ready(body="## Acceptance\nWorks.", repository_url=f"/repos/{TARGET}")
-    assert row(config, no_files) == "no Repo line"
 
 
 def test_excluded_missing_and_unrouted_targets_have_distinct_refusals(
@@ -133,7 +133,6 @@ def test_excluded_missing_and_unrouted_targets_have_distinct_refusals(
 ) -> None:
     unavailable = "example/unavailable"
     config = replace(config, checkouts={**config.checkouts, unavailable: tmp_path / "absent"},
-                     default_checks={**config.default_checks, unavailable: []},
                      excluded_targets=frozenset({"example/excluded"}))
     issues = [ready(n, BODY.replace("Repo: project", f"Repo: {name}"))
               for n, name in enumerate(("excluded", "unavailable", "unknown"), 1)]
@@ -191,10 +190,9 @@ def test_one_invalid_specification_cannot_starve_later_admissions_or_immediate_r
 ) -> None:
     run(config, ledger, listing(ready(3)))
     fail(ledger, 3, "draft failed")
-    config = replace(config, default_checks={TARGET: []})
-    checked = BODY + "\n\n## Checks\n- `pytest -q`"
-    counts = run(config, ledger, listing(ready(1), ready(2, checked), ready(3, checked)))
-    assert counts["invalid specification"] == counts["admitted"] == counts["requeued"] == 1
+    unchecked = BODY.replace("## Checks\n- `pytest -q`\n\n", "")
+    counts = run(config, ledger, listing(ready(1, unchecked), ready(2), ready(3)))
+    assert counts["issue_checks_missing"] == counts["admitted"] == counts["requeued"] == 1
     assert ledger.get("tracker", 2)["specification"]["checks"] == ["pytest -q"]
     assert ledger.get("tracker", 3)["stage"] == "ready"
 
@@ -225,7 +223,6 @@ def test_command_classifier_receives_text_labels_and_files_and_refreshes_marks(
                f"print(json.dumps(row['labels']=={[READY_LABEL]!r} and row['files']==['src/app.py'] "
                "and row['title']=='Title' and 'Works' in row['body']))")
     root = config.checkouts[TARGET]
-    (root / "src").mkdir()
     with (root / "src/app.py").open("wb") as handle:
         handle.truncate(FILE_CAP_BYTES + 1)
     counts = run(replace(config, classifier_command=command), ledger, listing(ready(title="Title")))
@@ -249,13 +246,14 @@ def test_missing_configured_frozen_path_list_is_unreadable(config: intake.Config
 def test_generated_files_are_removed_and_held_specs_refresh_before_release(
     config: intake.Config, ledger: Ledger,
 ) -> None:
-    run(config, ledger, listing(ready()))
+    body = BODY.replace("- `src/app.py`", "- `src/app.py`\n- `src/source.py`")
+    run(config, ledger, listing(ready(body=body)))
     fail(ledger, 1, "draft failed")
     (config.checkouts[TARGET] / ".gitattributes").write_text("src/app.py linguist-generated=true\n")
-    counts = run(config, ledger, listing(ready()))
+    counts = run(config, ledger, listing(ready(body=body)))
     assert counts["specification refreshed while held"] == counts["requeued"] == 1
     result = ledger.get("tracker", 1)
-    assert result["specification"]["files"] == []
+    assert result["specification"]["files"] == ["src/source.py"]
     assert "is generated" in result["specification"]["acceptance"][-1]
     assert result["stage"] == "ready"
 
@@ -352,7 +350,7 @@ def test_stale_recovery_requires_prior_recovery_and_a_file_absent_from_refreshed
     recovery = intake.StaleRecovery(tmp_path / "stale.json", "Stale file recovery", prior,
                                     re.compile(r"file cap: (?P<path>\S+)"))
     config = replace(config, stale_recovery=recovery)
-    edited = BODY.replace("src/app.py", "src/new.py")
+    edited = BODY.replace("src/app.py", "src/source.py")
     counts = run(config, ledger, listing(ready(1, edited), ready(2), ready(3, edited)))
     assert counts["infra retry: released again after a stale specification"] == 1
     assert ledger.get("tracker", 1)["reason"] == recovery.reason
@@ -364,3 +362,66 @@ def test_stale_recovery_requires_prior_recovery_and_a_file_absent_from_refreshed
     assert intake.infra_retry_stale(ledger, [("tracker", 1)], recovery, now=NOW) == {
         "infra retry: released again after a stale specification": 0,
     }
+
+
+
+def test_conflicting_repo_lines_refuse_before_checkout_selection(config: intake.Config) -> None:
+    with pytest.raises(intake.ContractRefused, match="issue_required_field"):
+        row(config, ready(body="Repo: other\n" + BODY))
+
+@pytest.mark.parametrize(("body", "code"), [
+    pytest.param(BODY.removeprefix("Repo: project\n\n"), "issue_required_field",
+                 marks=pytest.mark.reason("issue_required_field")),
+    pytest.param(BODY.split("\n\n## Acceptance")[0], "issue_required_field"),
+    pytest.param(BODY.replace("- `src/app.py`", ""), "issue_required_field"),
+    pytest.param(BODY.replace("src/app.py", "src/untracked.py"), "issue_file_missing_at_base",
+                 marks=pytest.mark.reason("issue_file_missing_at_base")),
+    pytest.param(BODY.replace("- `pytest -q`", ""), "issue_checks_missing",
+                 marks=pytest.mark.reason("issue_checks_missing")),
+    pytest.param("Size: 11\n" + BODY, "issue_size_exceeded", marks=pytest.mark.reason("issue_size_exceeded")),
+])
+def test_contract_refuses_before_classification_and_counts_each_refusal(
+    config: intake.Config, ledger: Ledger, body: str, code: AdmissionReason, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (config.checkouts[TARGET] / "src/untracked.py").touch()
+
+    def classify(*_args: object) -> list[str]:
+        pytest.fail("a refused issue reached the classifier")
+
+    monkeypatch.setattr(intake, "red_line_marks", classify)
+    for _ in range(2):
+        assert run(config, ledger, listing(ready(body=body)))[code] == 1
+    assert ledger.execute("SELECT issue FROM praxis.issue_ledger") == []
+    day = ledger.calendar.day(NOW)
+    assert ledger.daily(day)["intake_contract_refusals"] == {code: 2}
+    assert ledger.publish_daily(day, old_engine_lines=0, package_lines=0, agent_lanes=())[
+        "intake_contract_refusals"] == {code: 2}
+
+
+def test_tracked_base_survives_a_dirty_checkout_and_creation_counts_toward_the_limit(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    (config.checkouts[TARGET] / "src/app.py").unlink()
+    config = replace(config, max_issue_size=2)
+    two = BODY.replace("- `src/app.py`", "- `src/app.py`\n- `src/new.py` (create)")
+    three = two.replace("- `src/app.py`", "- `src/app.py`\n- `src/source.py`")
+    counts = run(config, ledger, listing(ready(1, two), ready(2, three), ready(3, "Size: 3\n" + two)))
+    assert counts["admitted"] == 1 and counts["issue_size_exceeded"] == 2
+    assert ledger.get("tracker", 1)["specification"]["files"] == ["src/app.py", "src/new.py"]
+    globbed = BODY.replace("src/app.py", "src/*.py")
+    assert run(config, ledger, listing(ready(4, globbed)))["admitted"] == 1
+    assert ledger.get("tracker", 4)["specification"]["files"] == ["src/app.py", "src/source.py"]
+
+
+def test_replacements_use_the_stored_files_and_the_same_admission_bound(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    record = Replacement(repo=TARGET, issue=ProposedIssue(
+        title="Add files", changes={"src/app.py": "Update app", "src/new.py": "Add module"}, inputs=[],
+        acceptance=Acceptance(kind="command", target="pytest -q", expected="passes"),
+    ), created_files=["src/new.py"])
+    (key,) = ledger.record_replacements([record])
+    child = ready(body=issue_spec.refile_marker(9, key))
+    assert run(replace(config, max_issue_size=1), ledger, listing(child))["issue_size_exceeded"] == 1
+    assert run(config, ledger, listing(child))["admitted"] == 1
+    assert ledger.get("tracker", 1)["specification"]["files"] == ["src/app.py", "src/new.py"]
