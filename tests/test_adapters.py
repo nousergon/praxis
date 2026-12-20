@@ -553,13 +553,15 @@ def test_red_gate_is_a_verdict_and_a_broken_gate_is_an_error(repository: Reposit
     result = adapter.invoke("check", p)
     assert result["passed"] is False and result["head"] == p["head"]
     assert result["detail"].startswith("tests red | FAILED tests/test_x.py::test_y")
-    could_not_run = json.dumps({"outcome": "could_not_run", "could_not_run": "tests", "reason": "exit 4"})
+    could_not_run = json.dumps({"outcome": "could_not_run", "could_not_run": "tests", "reason": "exit 4",
+                                "reason_code": "gate_step_failed"})
     adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
         f"import sys; sys.stderr.write('image build failed'); print({could_not_run!r}); sys.exit(2)"]
     with pytest.raises(GateCouldNotRun) as broken:
         adapter.invoke("check", p)
     assert isinstance(broken.value, CommandFailed) and broken.value.returncode == 2
     assert broken.value.detail == "tests could not run: exit 4: image build failed"
+    assert broken.value.reason_code == "gate_step_failed"
 
 
 def gate_says(adapter: GitAdapters, stdout: str, status: int) -> list[str]:
@@ -1305,11 +1307,16 @@ def test_a_host_that_gave_up_queueing_is_a_gate_not_started_not_a_chain_error(
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    adapter.config["routes"]["example/project"]["check"] = gate_script(
-        0.0, 0.0, start=False, code=GATE_NOT_STARTED, said="gate_permit_wait_expired: waited 420s")
+    body = json.dumps({"outcome": "could_not_run", "could_not_run": "gate permit",
+                       "reason": "waited 420s", "reason_code": "gate_permit_wait_expired"})
+    gate_says(adapter, body, GATE_NOT_STARTED)
     result = adapter.invoke("check", p)
     assert result["passed"] is False
-    assert result["detail"] == "the landing gate did not start: gate_permit_wait_expired: waited 420s"
+    assert result["detail"] == "the landing gate did not start: waited 420s: banner"
+    assert result["gate_reason_code"] == "gate_permit_wait_expired"
+    fresh = GitAdapters(adapter.config)
+    draft = fresh.invoke("draft", {**payload(), "claim": "queued-claim"})
+    assert draft["drafted"] is False and draft["gate_reason_code"] == "gate_permit_wait_expired"
 
 
 def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(

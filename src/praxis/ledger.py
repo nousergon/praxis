@@ -19,6 +19,7 @@ from praxis.models import marks, words
 from praxis.records import (
     COMPLEXITIES,
     DONE_REFUSAL,
+    GATE_REASON_CODE,
     GATE_REFUSAL,
     INVALID_VERDICTS,
     KEY,
@@ -911,6 +912,8 @@ class Ledger:
         if evidence and "gate_refusal" in evidence:
             # Typed at the write, so the daily count (`gate_refusals`) reads only a valid code.
             validated(GATE_REFUSAL, evidence["gate_refusal"])
+        if evidence and "gate_reason_code" in evidence:
+            validated(GATE_REASON_CODE, evidence["gate_reason_code"])
         previous = previous_stages(stage)
         terminal = stage in TERMINAL
         rows = self._execute("""
