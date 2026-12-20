@@ -16,7 +16,7 @@ NOW = datetime(2031, 12, 14, 15, tzinfo=UTC)
 PACING = {"pace_cap_percent": 80, "pace_hours": 120, "daily_allowance_points": 7}
 POOL = {"monthly_line_usd": 37.0, "sweep": {"reserve_usd": 0.75}}
 CREDIT = {
-    "route": "api", "tranche": "example-2031-12", "ceiling_microusd": 120,
+    "route": "api", "ceiling_microusd": 120,
     "spent_microusd": 36, "reserved_microusd": 12, "generated_at": NOW.isoformat(),
     "expires_at": "2032-01-09T00:00:00Z",
 }
@@ -82,26 +82,6 @@ def test_unknown_or_held_credit_leaves_no_review_meter(credit: budget.Record, st
 def test_credit_window_requires_an_explicit_aware_start(start: str) -> None:
     with pytest.raises(ValueError):
         budget.meters({}, CREDIT, start, PACING)
-
-
-def test_named_credit_period_rolls_over_the_year() -> None:
-    assert budget.credit_period_start(
-        CREDIT, period_start_day=9, ceiling_microusd=120, period_prefix="example-",
-    ) == "2031-12-09T00:00:00+00:00"
-    january = {**CREDIT, "tranche": "example-2032-01", "expires_at": "2032-02-08T19:00:00-05:00"}
-    assert budget.credit_period_start(
-        january, period_start_day=9, ceiling_microusd=120, period_prefix="example-",
-    ) == "2032-01-09T00:00:00+00:00"
-
-
-@pytest.mark.parametrize("change", [
-    {"tranche": "example-tranche-1"}, {"tranche": "other-2031-12"}, {"tranche": "example-2031-2"},
-    {"ceiling_microusd": 121}, {"expires_at": "2032-01-09T00:00:00"}, {"expires_at": "2032-01-10T00:00:00Z"},
-])
-def test_unmatched_credit_snapshot_has_no_period(change: budget.Record) -> None:
-    assert budget.credit_period_start(
-        {**CREDIT, **change}, period_start_day=9, ceiling_microusd=120, period_prefix="example-",
-    ) is None
 
 
 @pytest.mark.parametrize(("pool", "spent", "observed", "start", "end"), [

@@ -1,4 +1,7 @@
-"""Build budget meters from supplied records and evaluate spend and pacing admission."""
+"""Build budget meters from supplied records and evaluate spend and pacing admission.
+
+The operator supplies the credit window start.
+"""
 import math
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, time
@@ -40,27 +43,9 @@ def meters(codex: Record, credit: Record, credit_start: str | None, pacing: Reco
     return {"draft": draft, "review": review}
 
 
-def _month_bounds(year: int, month: int, day: int = 1) -> tuple[datetime, datetime]:
-    return (datetime(year, month, day, tzinfo=UTC),
-            datetime(year + (month == 12), month % 12 + 1, day, tzinfo=UTC))
-
-
-def credit_period_start(credit: Record, *, period_start_day: int, ceiling_microusd: int,
-                        period_prefix: str) -> str | None:
-    """Return the start of the configured monthly period named by a matching credit snapshot."""
-    identity = credit.get("tranche")
-    if (type(period_start_day) is not int or not 1 <= period_start_day <= 28
-            or type(ceiling_microusd) is not int or ceiling_microusd <= 0
-            or credit.get("ceiling_microusd") != ceiling_microusd
-            or not isinstance(identity, str) or not identity.startswith(period_prefix)):
-        return None
-    try:
-        month = datetime.strptime(identity.removeprefix(period_prefix), "%Y-%m")
-        start, end = _month_bounds(month.year, month.month, period_start_day)
-        expiry = datetime.fromisoformat(str(credit.get("expires_at")).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return start.isoformat() if identity == f"{period_prefix}{start:%Y-%m}" and expiry == end else None
+def _month_bounds(year: int, month: int) -> tuple[datetime, datetime]:
+    return (datetime(year, month, 1, tzinfo=UTC),
+            datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=UTC))
 
 
 def spend_meter(pool: Record, spent_usd: object, observed_at: object, start: datetime, end: datetime,
