@@ -78,3 +78,42 @@ Each cell is unique and names a configured policy lane. `ruled_at` must include 
 time zone; annotation values may be absent or null. Annotations do not change
 pairing or waivers. They are included in the policy digest and archived in
 `praxis.model_policy`, so a changed annotation preserves the previous snapshot.
+
+## Release channel
+
+Hatch derives the package version from the nearest `praxis-version/*` Git anchor.
+If CI has no reachable anchor, it recreates the initial `praxis-version/0.0.1`
+tag locally at its fixed commit in main's history before building the wheel.
+The separate `v<version>` release tags leave version discovery unchanged. Use a
+full clone with tags when building from Git. On an untagged clone, run
+`python src/praxis/release_channel.py ensure-version-anchor` before building.
+
+The reviewing agent captures the full PR head SHA and reviews that commit from
+a different model family than the author. With the development dependencies
+installed, the agent uses its local credential helper to mint a ne-groomer App
+installation token scoped to this repository with **Pull requests: write**.
+Supply it as `GH_TOKEN` when running the posting command from the checkout root.
+The schema-validated policy lists the trusted bot and allowed model families.
+[Release policy](.github/release-policy.json)
+
+```sh
+python -m praxis.release_review OWNER/REPO FULL_SHA post PR_NUMBER verdict.json \
+  --author-family AUTHOR_FAMILY --reviewer-family REVIEWER_FAMILY
+```
+
+The command checks the verdict against the shipped schema, checks the current
+GitHub PR head, and submits a COMMENT review on that commit. If the landed tree
+differs from the reviewed tree, review the exact landed SHA and run the command
+with that SHA on the merged PR. The release workflow verifies GitHub's association
+between the landed commit and the merged PR. After posting a landed-commit
+verdict, rerun the release workflow for that main push.
+
+For one-time owner setup, select **Enable release immutability** in
+**Settings → General → Releases**.
+[GitHub Docs](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)
+
+The release workflow waits for the required `checks` job on the exact main SHA.
+It verifies the tested wheel against CI's manifest, verifies the trusted review,
+attests the wheel, and attaches the wheel and manifest to an immutable GitHub
+Release. If GitHub reports the release as mutable, the workflow deletes it and
+its tag and fails. The release notes link to the exact CI run and review.

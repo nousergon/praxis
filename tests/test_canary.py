@@ -23,7 +23,7 @@ NOW = datetime(2025, 1, 1, tzinfo=UTC)
 
 def test_canary_imports_only_stdlib_praxis_and_declared_dependencies() -> None:
     source = Path(canary.__file__)
-    with (source.parents[2] / "pyproject.toml").open("rb") as project:
+    with (Path(__file__).resolve().parents[1] / "pyproject.toml").open("rb") as project:
         dependencies = tomllib.load(project)["project"]["dependencies"]
     # The distribution and import names differ for the psycopg2 wheel.
     aliases = {"psycopg2-binary": "psycopg2"}
