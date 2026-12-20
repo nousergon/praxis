@@ -79,6 +79,7 @@
   "receipt": {
     "auto_merge": true,
     "head": "<head>",
+    "inspected": "<time>",
     "pending_merge": true,
     "pull": 7,
     "repo": "example/project",

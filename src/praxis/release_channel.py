@@ -14,6 +14,26 @@ from zipfile import ZipFile
 
 MANIFEST = "praxis-wheel.json"
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.post[0-9]+)?")
+FIRST_ANCHOR = "praxis-version/0.0.1"
+FIRST_ANCHOR_COMMIT = "28a27740ce4fc3117d7c9bca57cfe64ef6fb8f3e"
+
+
+def ensure_version_anchor() -> None:
+    """Restore the initial anchor locally when the checkout has no reachable version tag."""
+    describe = subprocess.run(
+        ["git", "describe", "--tags", "--abbrev=0", "--match", "praxis-version/*"],
+        capture_output=True, text=True, timeout=30,
+    )
+    if describe.returncode == 0:
+        anchor = describe.stdout.strip()
+        if not re.fullmatch(r"praxis-version/(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", anchor):
+            raise ValueError("invalid Praxis version anchor")
+        if anchor == "praxis-version/0.0.0":
+            raise ValueError("Praxis version anchor must be greater than 0.0.0")
+        return
+    subprocess.run(["git", "merge-base", "--is-ancestor", FIRST_ANCHOR_COMMIT, "HEAD"],
+                   check=True, timeout=30)
+    subprocess.run(["git", "tag", FIRST_ANCHOR, FIRST_ANCHOR_COMMIT], check=True, timeout=30)
 
 
 def github(path: str) -> Any:  # noqa: ANN401 - GitHub JSON wire result
@@ -78,6 +98,7 @@ def wheel_binding(directory: Path, sha: str) -> dict[str, str]:
         headers = BytesParser().parsebytes(archive.read(metadata), headersonly=True)
     version = headers["Version"]
     if (headers["Name"] != "praxis-sweep" or not version or not VERSION.fullmatch(version)
+            or version.split(".post", 1)[0] == "0.0.0"
             or not re.fullmatch(rf"praxis_sweep-{re.escape(version)}-[A-Za-z0-9_.-]+[.]whl", wheel.name)):
         raise ValueError("invalid Praxis wheel metadata")
     with wheel.open("rb") as data:
@@ -95,6 +116,7 @@ def verify_binding(directory: Path, sha: str) -> dict[str, str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("ensure-version-anchor")
     wait_ci = commands.add_parser("wait-ci")
     wait_ci.add_argument("repo")
     wait_ci.add_argument("sha")
@@ -109,6 +131,9 @@ def main() -> None:
         command.add_argument("directory", type=Path)
         command.add_argument("sha")
     args = parser.parse_args()
+    if args.command == "ensure-version-anchor":
+        ensure_version_anchor()
+        return
     if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
         parser.error("expected the full lowercase source SHA")
     if args.command == "wait-ci":

@@ -14,9 +14,10 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
+from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, TypeGuard, assert_never
+from typing import Any, Literal, TypedDict, TypeGuard, assert_never
 from urllib.error import URLError
 
 from pydantic import ValidationError
@@ -25,9 +26,17 @@ from praxis import github
 from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE
-from praxis.github import API, http_transport, open_pull_request, open_redesign_issue, pull_state
+from praxis.github import (
+    API,
+    find_pull,
+    http_transport,
+    merge_when_ready,
+    open_pull_request,
+    open_redesign_issue,
+    pull_state,
+    stop_auto_merge,
+)
 from praxis.github import Transport as GitHubTransport
-from praxis.issue_spec import RED_LINE_MARK
 from praxis.ledger import SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
@@ -59,6 +68,7 @@ from praxis.records import (
     FileReceipt,
     GateNoVerdict,
     GatePassed,
+    GateReasonCode,
     GateRefusal,
     GateVerdict,
     Location,
@@ -668,6 +678,50 @@ def gate_line(check: list[str], base: str) -> str:
                       for a in (str(a).replace("{base}", base).replace("{head}", "HEAD") for a in check))
 
 
+class LandingPolicy(TypedDict):
+    head: str
+    allowed: bool
+    red_line: str
+
+
+def red_line(root: Path, repo: str, base: object, head: object,
+             classify: Callable[[Path, str, str], str]) -> str:
+    """Return the first finding on the exact base-to-head commits, oldest first."""
+    if any(not isinstance(sha, str) or not SHA.fullmatch(sha) for sha in (base, head)):
+        raise ValueError("exact commit required")
+    commits = subprocess.run(["git", "rev-list", "--reverse", f"{base}..{head}"], cwd=root,
+                             check=True, capture_output=True, text=True, timeout=60).stdout
+    for sha in commits.split():
+        if finding := classify(root, repo.rsplit("/", 1)[-1], sha):
+            return finding
+    return ""
+
+
+def policy(
+    payload: dict[str, Any], *, root: Path, ready_label: str, found_done_gate: object = False,
+    classify: Callable[[Path, str, str], str], declared_hold: Callable[[str, datetime], str | None],
+    read_issue: Callable[[str, int], dict[str, Any]],
+) -> LandingPolicy:
+    """Report classification and authorize an exact head against the current hold and tracker state."""
+    repo, base, head = payload["repo"], payload["base"], payload["head"]
+    finding = red_line(root, repo, base, head, classify)
+    fork = subprocess.run(["git", "merge-base", base, head], cwd=root,
+                          check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+    files = subprocess.run(["git", "diff", "--name-only", "-z", fork, head], cwd=root,
+                           check=True, capture_output=True, timeout=120).stdout
+    raw_found = payload.get("found_done")
+    found = raw_found if _is_dict(raw_found) else {}
+    done_gate = (found_done_gate is True and head == base
+                 and all(isinstance(found.get(key), list) and found[key] for key in ("locations", "excerpts"))
+                 and any(isinstance(found.get(key), list) and found[key] for key in ("commits", "pulls")))
+    held = (not files and not done_gate) or declared_hold(repo.rsplit("/", 1)[-1], datetime.now(UTC))
+    issue = read_issue(payload["tracker_repo"], payload["tracker_issue"])
+    labels = {row["name"] for row in issue["labels"]}
+    allowed = not held and issue["state"].upper() == "OPEN" and ready_label in labels and not any(
+        label.startswith("gate:") for label in labels)
+    return {"head": head, "allowed": allowed, "red_line": finding}
+
+
 class GitAdapters:
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
@@ -681,9 +735,10 @@ class GitAdapters:
         self.step_seconds = int(config.get("step_seconds", self.timeout))
         self.deadline = float("inf")
         #: Each drafted tree's gate run: what is red ("" when green), and its document's refusal code.
-        self.verdicts: dict[str, tuple[str, GateRefusal | None]] = {}
+        self.verdicts: dict[str, tuple[str, GateRefusal | None, GateReasonCode | None]] = {}
         #: The refusal code of the gate run `draft_checks` last returned, if its document proved none.
         self.gate_refusal: GateRefusal | None = None
+        self.gate_reason_code: GateReasonCode | None = None
         #: The GitHub transport, built from the operator's config on first use; a test replaces it.
         self.github: GitHubTransport | None = None
 
@@ -930,7 +985,12 @@ class GitAdapters:
             failed = CommandFailed(Path(argv[0]).name, 0, "")
         except CommandFailed as exc:
             if exc.returncode == GATE_NOT_STARTED:
-                raise GateNotStarted(f"the landing gate did not start: {exc.detail}") from exc
+                unstarted = gate_document(exc.output, exc.returncode)
+                summary = "the landing gate did not start"
+                if isinstance(unstarted, GateNoVerdict):
+                    raise GateNotStarted(led(f"{summary}: {unstarted.reason}", exc.detail),
+                                         unstarted.reason_code) from exc
+                raise GateNotStarted(f"{summary}: {exc.detail}") from exc
             output, failed = exc.output, exc
         document = gate_document(output, failed.returncode)
         if isinstance(document, GatePassed):
@@ -938,14 +998,17 @@ class GitAdapters:
         if isinstance(document, GateVerdict):
             return failed, document  # Exit 1, likewise.
         refused: GateRefusal | None = None
+        reason_code: GateReasonCode | None = None
         if isinstance(document, GateNoVerdict):
+            reason_code = document.reason_code
             lead = f"{document.could_not_run} could not run: {document.reason}"
         elif failed.returncode == 1:
             return failed, document
         else:
             refused, lead = document[0], "{}: {}".format(*document)
         raise GateCouldNotRun(failed.program, failed.returncode, led(lead, failed.detail),
-                              gate_refusal=refused) from (failed if failed.returncode else None)
+                              gate_refusal=refused, reason_code=reason_code) from (
+                                  failed if failed.returncode else None)
 
     def remaining(self) -> float:
         return max(1.0, self.deadline - time.monotonic())
@@ -976,12 +1039,14 @@ class GitAdapters:
                 red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree)
                 self.verdicts[key] = (
                     (f"{red_detail(*red)}\n{masked(red[0].output)[-RED_CHARS:]}\n{red[0].detail}",
-                     None if isinstance(red[1], GateVerdict) else red[1][0]) if red else ("", None))
+                     None if isinstance(red[1], GateVerdict) else red[1][0], None)
+                    if red else ("", None, None))
             except subprocess.TimeoutExpired:
-                self.verdicts[key] = ("the landing gate did not finish before the draft step deadline", None)
+                self.verdicts[key] = (
+                    "the landing gate did not finish before the draft step deadline", None, None)
             except GateNotStarted as exc:
-                self.verdicts[key] = (str(exc), None)
-        red, self.gate_refusal = self.verdicts[key]
+                self.verdicts[key] = (str(exc), None, exc.reason_code)
+        red, self.gate_refusal, self.gate_reason_code = self.verdicts[key]
         return red
 
     def adopt(self, payload: dict[str, Any], adoption: dict[str, Any]) -> dict[str, Any]:
@@ -1120,12 +1185,15 @@ class GitAdapters:
             return {"drafted": False, "pushed": False, "reason": why, "family": family}
         if not why and self.commit_draft(tree, base, payload, route) == base:
             why = "draft produced no commit"
-        refused: dict[str, GateRefusal] = {}
+        refused: dict[str, GateReasonCode] = {}
         if not why and (red := checks()):
             # The runner's own gate run, whatever the drafter: nothing red is ever pushed. A refused
             # red document's code rides as a typed field the needs_fix entry records.
             why = "draft checks red: " + red.splitlines()[0]
-            refused = {"gate_refusal": self.gate_refusal} if self.gate_refusal else {}
+            if self.gate_refusal:
+                refused["gate_refusal"] = self.gate_refusal
+            if self.gate_reason_code:
+                refused["gate_reason_code"] = self.gate_reason_code
         if why:
             # The drafting rules turned the model's output down before any push: a certain non-draft.
             # A CLI drafter's own account (subtype, turns, permission denials) says why it changed
@@ -1412,7 +1480,8 @@ class GitAdapters:
                 red = self.gate(self.route(payload)[0], since, head, tree, report=report)
             except GateNotStarted as exc:
                 return {"head": payload["head"], "passed": False, "reason_code": "gate_could_not_run",
-                        "detail": str(exc), "measures": measures}
+                        "detail": str(exc), "measures": measures,
+                        **({"gate_reason_code": exc.reason_code} if exc.reason_code else {})}
             outcomes = ran(report.read_text()) if report.is_file() else "the gate wrote no report-log"
         self.pinned(payload)
         if why := self.done_base_moved(payload, repo):
@@ -1475,26 +1544,29 @@ class GitAdapters:
         return http_transport(token, api=api if isinstance(api, str) and api else API)
 
     def land(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Open the reviewed draft as a pull request and, unless the item is a red line, hand it to
-        the repository's native merge queue. The item waits at `pending_merge`; the runner never
-        pushes to the target branch."""
+        """Open the reviewed draft as a pull request; its receipt records whether it asks to merge
+        (not a red line). The item waits at `pending_merge`, where the state step hands it to
+        GitHub's auto-merge; the runner never pushes to the target branch."""
         route, target = self.route(payload)
         _, tree = self.pinned(payload)
         # Refused before any effect: nothing was opened, so this is a certain outcome, not an
         # uncertain landing. The runner records needs_fix and intake may requeue it once.
         if why := self.refusal(payload, tree):
             return dict(head=payload["head"], landed=False, pushed=False, target=target, reason=why)
-        marks = payload["specification"].get("marks")
         if payload["specification"].get("adopt"):
             raise Refusal("adoption requires an operator landing adapter for existing pull requests")
-        auto_merge = RED_LINE_MARK not in tuple(marks) if _is_list(marks) else True
+        # The draft's target is the one home for where it lands: the runner recorded it as the
+        # landing's intent. A route changed since the draft is refused before anything is opened.
+        if target != payload.get("target"):
+            return dict(head=payload["head"], landed=False, pushed=False, target=target,
+                        reason="the landing route changed since the draft; draft again")
         message = commit_message(payload, route)
         opened = open_pull_request(
             self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,
-            title=message.splitlines()[0], body=message, auto_merge=auto_merge)
+            title=message.splitlines()[0], body=message)
+        # Whether to merge is the runner's recorded intent; the state step hands it to GitHub.
         return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],
-                "url": opened["url"], "auto_merge": opened["auto_merge"], "repo": payload["repo"],
-                "target": target}
+                "url": opened["url"], "repo": payload["repo"], "target": target}
 
     def redesign(self, payload: dict[str, Any]) -> dict[str, int]:
         """Open a redesign in the original tracker, which intake may address by its short key."""
@@ -1507,14 +1579,38 @@ class GitAdapters:
                                    original=payload["tracker_issue"], epoch=payload["review_epoch"])
 
     def state(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """GitHub's own state for one pending pull request: merged, closed, ejected, open or unknown."""
+        """GitHub's own state for one pending pull request: merged, closed, ejected, open or unknown.
+        Given a landing's intent (`branch` and `target`, no pull number) instead, the pull request
+        that landing opened, found by branch (`github.find_pull`)."""
         repo, pull = payload.get("repo"), payload.get("pull")
+        branch, target = payload.get("branch"), payload.get("target")
+        if pull is None and isinstance(repo, str) and repo and isinstance(branch, str) and branch \
+                and isinstance(target, str) and target:
+            return find_pull(self.github_transport(), repo=repo, branch=branch, base=target)
         if not isinstance(repo, str) or not repo or type(pull) is not int or pull < 1:
             raise ValueError("state requires a repository and pull number")
         adoption = payload.get("adopt")
         head = adoption["head"] if adoption else None
-        return {"state": pull_state(self.github_transport(), repo=repo, number=pull, expected_head=head),
-                **({"head": head} if adoption else {})}
+        # An ordinary landing is pinned to its reviewed head too: `pull_state` reads a pull request
+        # whose head moved past it as unknown, a refusal, never merged.
+        reviewed = payload.get("head")
+        reviewed = reviewed if isinstance(reviewed, str) and SHA.fullmatch(reviewed) else None
+        transport = self.github_transport()
+        answer = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
+        read: dict[str, Any] = answer if _is_dict(answer) else {}
+        expected = head if adoption else reviewed
+        state = pull_state(transport, repo=repo, number=pull, expected_head=expected, pull=answer)
+        # Fail closed: an open pull request whose state is unknown (its head is not the reviewed
+        # one, or GitHub's answer could not be read) never keeps auto-merge on.
+        if state == "unknown" and not adoption and read.get("state") == "open":
+            stop_auto_merge(transport, pull=read)
+        # A landing whose receipt asks to merge is handed to GitHub's auto-merge here, never in
+        # `land`: the ledger already holds its pending-merge receipt, so a failed handoff is a
+        # retry wait on that row, seen by the pending-merge age alarm. Idempotent. A red line
+        # never asks, so it is never handed over.
+        if state == "open" and not adoption and payload.get("auto_merge") is True and reviewed:
+            merge_when_ready(transport, repo=repo, number=pull, sha=reviewed, pull=read)
+        return {"state": state, **({"head": head} if adoption else {})}
 
     def probe(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Prove one model's route before it is listed: resolve it (an agent command must be

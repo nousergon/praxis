@@ -2,7 +2,7 @@
   "$defs": {
     "GateNoVerdict": {
       "additionalProperties": false,
-      "description": "A landing gate's document when it could not judge the draft (any exit other than 0, 1 and\n`process.GATE_NOT_STARTED`): the step that could not run, and why.",
+      "description": "A landing gate's document when it could not judge the draft (any exit other than 0 or 1): the step\nthat could not run, and why.",
       "properties": {
         "could_not_run": {
           "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
@@ -17,6 +17,32 @@
         "reason": {
           "title": "Reason",
           "type": "string"
+        },
+        "reason_code": {
+          "anyOf": [
+            {
+              "enum": [
+                "verdict_missing",
+                "verdict_invalid",
+                "verdict_exit_mismatch",
+                "ci_workflow_unreadable",
+                "gate_execution_failed",
+                "gate_out_of_memory",
+                "gate_permit_wait_expired",
+                "gate_python_version_mismatch",
+                "gate_runtime_download",
+                "gate_step_failed",
+                "gate_typing_permit_wait_expired",
+                "spot_worker_unavailable"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason Code"
         }
       },
       "required": [

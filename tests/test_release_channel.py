@@ -1,5 +1,6 @@
 """Release refusal paths use deterministic GitHub response and artifact fixtures."""
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,8 @@ SHA = "a" * 40
 HEAD = "b" * 40
 OLD = "c" * 40
 REPO = "example/project"
-PUBLISHERS = {"operator"}
+PUBLISHER = "reviewer[bot]"
+PUBLISHERS = {PUBLISHER}
 FAMILIES = {"openai", "anthropic"}
 URL = "https://github.com/example/project/pull/7#pullrequestreview-12"
 
@@ -30,7 +32,7 @@ def record(head: str = HEAD, author: str = "openai", reviewer: str = "anthropic"
             "review_verdict": {"head": head, "verdict": verdict, "reason": "Reviewed", "findings": []}}
 
 
-def submitted(body: str, commit: str = HEAD, login: str = "operator") -> dict[str, Any]:
+def submitted(body: str, commit: str = HEAD, login: str = PUBLISHER) -> dict[str, Any]:
     return {"state": "COMMENTED", "user": {"login": login}, "submitted_at": "2026-01-01T00:00:00Z",
             "html_url": URL, "commit_id": commit, "body": body}
 
@@ -51,6 +53,17 @@ def test_only_trusted_fenced_comment_is_release_evidence():
 def test_missing_verdict_is_refused():
     with pytest.raises(ValueError, match="missing exact-SHA"):
         pass_review()
+
+
+@pytest.mark.parametrize("login", ["repository-owner", "other-app[bot]"])
+def test_unlisted_publisher_verdict_is_ignored(login: str) -> None:
+    policy = release_review.load_policy(release_review.POLICY_PATH)
+    assert policy["review_publishers"] == ["ne-groomer[bot]"]
+    with pytest.raises(ValueError, match="missing exact-SHA"):
+        release_review.pass_review(
+            [submitted(release_review.fenced(record()), login=login)], sha=SHA, head=HEAD, same_tree=True,
+            publishers=policy["review_publishers"], families=policy["families"],
+        )
 
 
 def test_stale_verdict_is_refused():
@@ -129,6 +142,7 @@ def test_committed_release_policy_matches_schema() -> None:
     {"families": ["openai", "openai"]},
     {"families": ["openai", "anthropic\n"]},
     {"review_publishers": []},
+    {"review_publishers": ["operator"]},
     {"review_publishers": ["--operator"]},
     {"review_publishers": ["Operator"]},
     {"unexpected": []},
@@ -200,6 +214,32 @@ def test_green_run_requires_exact_main_commit_and_green_checks_job():
         successful_checks({**run, "head_sha": OLD}, [check], REPO, SHA)
     with pytest.raises(ValueError, match="required checks job"):
         successful_checks(run, [{**check, "conclusion": "skipped"}], REPO, SHA)
+
+
+def test_missing_version_anchor_is_recreated_from_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], text=True, stderr=subprocess.PIPE, timeout=30).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    git("commit", "-qm", "Main ancestor", "--allow-empty")
+    base = git("rev-parse", "HEAD")
+    monkeypatch.setattr(release_channel, "FIRST_ANCHOR_COMMIT", base)
+    git("commit", "-qm", "Landed source", "--allow-empty")
+    git("tag", "v1.0.0")
+    assert git("tag", "--list", "praxis-version/*") == ""
+
+    release_channel.ensure_version_anchor()
+    assert git("rev-parse", release_channel.FIRST_ANCHOR) == base
+    assert git("describe", "--long", "--tags", "--match", "praxis-version/*").startswith(
+        f"{release_channel.FIRST_ANCHOR}-1-"
+    )
+    git("tag", "praxis-version/0.0.2")
+    release_channel.ensure_version_anchor()
+    assert git("describe", "--tags", "--match", "praxis-version/*") == "praxis-version/0.0.2"
 
 
 def test_wheel_version_digest_and_source_sha_are_bound(tmp_path: Path):

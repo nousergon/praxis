@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import praxis
-from praxis.records import GateRefusal, StepFailure
+from praxis.records import GateReasonCode, GateRefusal, StepFailure
 
 TAIL_LINES = 8
 TAIL_CHARS = 600
@@ -142,7 +142,8 @@ def run_step(step: Callable[[], object]) -> int:
         result = step()
     except Exception as exc:  # noqa: BLE001 - the step boundary: every failure becomes its record.
         refused = exc.gate_refusal if isinstance(exc, CommandFailed) else None
-        sys.stdout.write(StepFailure(failure=failure_summary(exc), gate_refusal=refused)
+        reason = exc.reason_code if isinstance(exc, (CommandFailed, GateNotStarted)) else None
+        sys.stdout.write(StepFailure(failure=failure_summary(exc), gate_refusal=refused, reason_code=reason)
                          .model_dump_json(exclude_none=True) + "\n")
         return 1
     sys.stdout.write(json.dumps(result) + "\n")
@@ -159,9 +160,10 @@ class CommandFailed(RuntimeError):
     """
 
     def __init__(self, program: str, returncode: int, detail: str, *,
-                 gate_refusal: GateRefusal | None = None) -> None:
+                 gate_refusal: GateRefusal | None = None, reason_code: GateReasonCode | None = None) -> None:
         self.program, self.returncode, self.detail = program, returncode, detail
         self.gate_refusal: GateRefusal | None = gate_refusal
+        self.reason_code: GateReasonCode | None = reason_code
         #: The child's stdout tail, for a caller that reads a verdict there; never in the message.
         self.output = ""
         super().__init__(f"adapter command failed: {program} exited {returncode}"
@@ -190,6 +192,10 @@ class GateNotStarted(RuntimeError):
     host gave up queueing (GATE_NOT_STARTED). It judged nothing, so it is neither a red verdict,
     a gate that ran out of its own time, nor a gate that could not run."""
 
+    def __init__(self, message: str, reason_code: GateReasonCode | None = None) -> None:
+        super().__init__(message)
+        self.reason_code: GateReasonCode | None = reason_code
+
 
 #: The steps whose native adapter calls the GitHub API (`adapters.GitAdapters.github_transport`),
 #: and so the only steps the runner hands the configured GitHub token: a model step never gets it.
@@ -198,6 +204,7 @@ GITHUB_STEPS = frozenset({"land", "state", "file", "redesign"})
 
 
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
+    """The allow-listed parent environment plus the named extra variables, for a step's child process."""
     names = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP")
     return {name: os.environ[name] for name in (*names, *extra) if name in os.environ}
 

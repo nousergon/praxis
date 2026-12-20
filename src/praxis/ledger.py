@@ -19,6 +19,7 @@ from praxis.models import marks, words
 from praxis.records import (
     COMPLEXITIES,
     DONE_REFUSAL,
+    GATE_REASON_CODE,
     GATE_REFUSAL,
     INVALID_VERDICTS,
     KEY,
@@ -194,6 +195,31 @@ LAST_FAILURE_CODE = ("(SELECT h->>'reason_code' FROM jsonb_array_elements(histor
 LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT h->>'run' FROM "
                 "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE "
                 + COUNTED_FAILURE + " ORDER BY n DESC LIMIT 1))")
+
+
+#: The mark the runner adds when its own land step failed: the step returned, so what it opened, if
+#: anything, is already on GitHub. Only these landings are resolved by branch; a lease that expired
+#: mid-landing may still be opening one, so it stays parked for a person.
+LANDING_UNCERTAIN = "; landing uncertain; reconcile remote before retry"
+#: The attempt's run record follows its issue to `pending_merge`: every path that moves an issue
+#: there (`pending_merge`, `resolve_landings`) writes both in one statement, after an `advanced`
+#: step that returns the claim token.
+RUN_WAITS_FOR_MERGE = """observed AS (
+              UPDATE praxis.runs SET doing='pending_merge',last_seen=now(),updated_at=now(),
+                outcome='pending_merge',ended_at=now(),reason=''
+              WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)"""
+
+
+def retry_spent(history: object) -> bool:
+    """Apply the attempt rule to both current and legacy failure records."""
+    if not isinstance(history, list):
+        return False
+    return sum(
+        1 for row in cast(list[object], history)
+        if _is_dict(row) and row.get("stage") == "needs_fix"
+        and (("reason_code" in row and row["reason_code"] not in UNCOUNTED_CODES)
+             or ("reason_code" not in row and not re.search(NO_RETRY_SPENT, str(row.get("reason") or ""))))
+    ) >= ATTEMPTS
 
 
 def code(reason: str) -> ReasonCode:
@@ -731,6 +757,16 @@ class Ledger:
             WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
             ORDER BY priority,since,repo,issue LIMIT %s""", (ENGINE, limit))
 
+    def canary_candidates(self, tracker_key: str, *, complexities: list[object], visibilities: list[object],
+                          declined: list[str], limit: int) -> list[dict[str, object]]:
+        """List ready, unleased items with files that match the canary lane's filters."""
+        return self._execute(f"""SELECT repo, issue FROM praxis.issue_ledger
+          WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL AND repo=%s
+            AND jsonb_array_length(coalesce(specification->'files','[]'::jsonb))>0
+            AND {lane_takes('%s', '%s', '%s::text[]')}
+          ORDER BY priority,since,repo,issue LIMIT %s""",
+                             (ENGINE, tracker_key, complexities, visibilities, declined, declined, limit))
+
     def publish(self, decide: Callable[[dict[str, Any]], tuple[str, str]], limit: int = 500) -> int:
         """Decide visibility for unleased ready items and agent jobs whose current specification
         has no verdict, recording it with its reason and the digest of the exact specification decided.
@@ -764,6 +800,12 @@ class Ledger:
         if not rows:
             raise KeyError((repo, issue))
         return rows[0]
+
+    def recorded_reason(self, repo: str, issue: int) -> str | None:
+        """Read the item's current reason, if the item exists."""
+        rows = self._execute("SELECT reason FROM praxis.issue_ledger WHERE repo=%s AND issue=%s",
+                             (repo, issue))
+        return str(rows[0]["reason"]) if rows else None
 
     def claim(self, lease_seconds: int, *,
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
@@ -886,6 +928,8 @@ class Ledger:
         if evidence and "gate_refusal" in evidence:
             # Typed at the write, so the daily count (`gate_refusals`) reads only a valid code.
             validated(GATE_REFUSAL, evidence["gate_refusal"])
+        if evidence and "gate_reason_code" in evidence:
+            validated(GATE_REASON_CODE, evidence["gate_reason_code"])
         previous = previous_stages(stage)
         terminal = stage in TERMINAL
         rows = self._execute("""
@@ -955,29 +999,104 @@ class Ledger:
                 'stage','pending_merge','at',now(),'reason','','evidence',%s::jsonb,'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage='reviewed' AND head_sha=%s
-            RETURNING claim_token), observed AS (
-              UPDATE praxis.runs SET doing='pending_merge',last_seen=now(),updated_at=now(),
-                outcome='pending_merge',ended_at=now(),reason=''
-              WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)
+            RETURNING claim_token), """ + RUN_WAITS_FOR_MERGE + """
             SELECT claim_token FROM advanced
             """, (Json(receipt), pull, Json(evidence or {}), claim.repo, claim.issue, ENGINE,
                   claim.token, ENGINE, head))
         if not rows:
             raise LostLease("claim lost, expired, or not a reviewed draft")
 
+    def intend_landing(self, claim: Claim, *, head: str, intent: dict[str, Any]) -> None:
+        """Record, before the landing opens anything, what it is about to open (repository, branch,
+        target, whether it asks to merge) as this attempt's receipt. A landing that then fails or
+        loses its answer is found again by branch (`resolve_landings`), never left open with no
+        receipt."""
+        if not SHA.fullmatch(head):
+            raise ValueError("exact head SHA required")
+        if not all(isinstance(intent.get(key), str) and intent[key] for key in ("repo", "branch", "target")):
+            raise ValueError("a landing intent names its repository, branch and target")
+        rows = self._execute("""
+            UPDATE praxis.issue_ledger SET receipt=%s,updated_at=now()
+            WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
+              AND lease_until>now() AND stage='reviewed' AND head_sha=%s
+            RETURNING issue""", (Json({**intent, "head": head, "run": claim.token}), claim.repo,
+                                 claim.issue, ENGINE, claim.token, ENGINE, head))
+        if not rows:
+            raise LostLease("claim lost, expired, or not a reviewed draft")
+
+    def resolve_landings(self, find: Callable[[dict[str, Any]], dict[str, Any]],
+                         limit: int = 100) -> dict[str, int]:
+        """Settle each landing parked as uncertain (`reconcile`) whose receipt is still its own
+        attempt's intent, from GitHub's answer to `find(intent)`: `opened` moves it to
+        `pending_merge` with that pull request, where the merge handoff and the pending-merge age
+        alarm see it (its wait's age kept from the failed landing). Any other answer leaves it
+        parked for a person, its reconcile alarm still counting it, and it is asked about again on
+        a later pass. An empty lookup is never proof that nothing was opened: GitHub may still be
+        creating a pull request whose answer timed out, or the request may have gone elsewhere
+        (2026-12-19 review), so no landing is requeued from a lookup and none is left open with
+        no record."""
+        counts = {"opened": 0, "unresolved": 0}
+        rows = self._execute("""
+            SELECT repo,issue,receipt,claim_token,reason FROM praxis.issue_ledger
+            WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
+              AND receipt ? 'branch' AND NOT receipt ? 'pull'
+              AND NOT specification ? 'adopt' AND receipt->>'run'=claim_token
+              AND history->-1->>'reason_code'='reconcile' AND strpos(reason,%s)>0
+            ORDER BY (receipt->>'looked_up')::timestamptz NULLS FIRST,updated_at,repo,issue
+            LIMIT %s""", (ENGINE, LANDING_UNCERTAIN, limit))
+        for row in rows:
+            intent = row["receipt"]
+            try:
+                answer = find(dict(intent))
+            except Exception:  # noqa: BLE001 - an unanswered lookup leaves the row parked and alarmed.
+                self._looked_up(row)
+                counts["unresolved"] += 1
+                continue
+            pull, url = answer.get("pull"), answer.get("url")
+            if answer.get("state") == "opened" and type(pull) is int and pull > 0:
+                why = "landing reconciled: its pull request was found by branch"
+                counts["opened"] += len(self._execute("""
+                    WITH advanced AS (UPDATE praxis.issue_ledger SET stage='pending_merge',
+                      reason='',chain_error=false,done_at=NULL,pull=%s,
+                      receipt=receipt || jsonb_build_object(
+                        'pull',%s::int,'url',%s::text,'pending_merge',true),
+                      history=history || jsonb_build_array(jsonb_build_object(
+                        'stage','pending_merge','at',now(),'reason',%s,'pull',%s::int,'run',claim_token))
+                    WHERE repo=%s AND issue=%s AND engine=%s AND stage='needs_fix' AND holder=''
+                      AND claim_token=%s AND reason=%s AND NOT receipt ? 'pull'
+                    RETURNING claim_token), """ + RUN_WAITS_FOR_MERGE + """
+                    SELECT claim_token FROM advanced""", (
+                        pull, pull, url if isinstance(url, str) else "", why, pull, row["repo"],
+                        row["issue"], ENGINE, row["claim_token"], row["reason"])))
+            else:
+                self._looked_up(row)
+                counts["unresolved"] += 1
+        return counts
+
+    def _looked_up(self, row: dict[str, Any]) -> None:
+        """Stamp an unresolved landing lookup, so the next pass asks about the landings asked about
+        least recently first and a page of unresolvable ones never starves a newer one."""
+        self._execute("""
+            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('looked_up',now())
+            WHERE repo=%s AND issue=%s AND engine=%s AND stage='needs_fix' AND holder=''
+              AND claim_token=%s AND NOT receipt ? 'pull'
+            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
+
     def pending(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Each item waiting at `pending_merge`, oldest first: its repo, issue, pull number and the
-        receipt that names the repository the pull request lives in."""
+        """Each item waiting at `pending_merge`, least recently read first: its repo, issue, pull
+        number and the receipt that names the repository the pull request lives in."""
         if not 1 <= limit <= 10000:
             raise ValueError("limit must be between 1 and 10000")
         return self._execute("""
             SELECT repo,issue,pull,receipt,claim_token,specification FROM praxis.issue_ledger
             WHERE engine=%s AND stage='pending_merge' AND holder='' AND lease_until IS NULL
-            ORDER BY updated_at,repo,issue LIMIT %s""", (ENGINE, limit))
+            ORDER BY (receipt->>'inspected')::timestamptz NULLS FIRST,updated_at,repo,issue
+            LIMIT %s""", (ENGINE, limit))
 
-    def settle_merges(self, read: Callable[[str, int], str], limit: int = 100, *,
-                      inspect: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, int]:
-        """Act on each pending pull request from GitHub's own state (`read(repo, pull)`): merged is
+    def settle_merges(self, inspect: Callable[[dict[str, Any]], dict[str, Any]],
+                      limit: int = 100) -> dict[str, int]:
+        """Act on each pending pull request from GitHub's own state (`inspect(receipt)`, given the
+        row's receipt with its repository, pull number and any adoption): merged is
         landed; closed unmerged is needs_fix; a queue ejection is needs_fix; still open waits; an
         answered unknown state or a missing pull number is a refusal with its reason, never landed.
         A read that raised gave no answer, so the item keeps waiting with `RECONCILE_RETRY` and its
@@ -988,6 +1107,7 @@ class Ledger:
         sees it. Returns the count of each state acted on (open included)."""
         counts = {"merged": 0, "closed": 0, "ejected": 0, "unknown": 0, "open": 0}
         for row in self.pending(limit):
+            self._inspected(row)
             receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
             repo = str(receipt.get("repo") or row["repo"])
             url = str(receipt.get("url") or "")
@@ -998,9 +1118,11 @@ class Ledger:
                 adoption = row.get("specification", {}).get("adopt")
                 status: dict[str, Any] = {}
                 try:
-                    status = (inspect({**receipt, "repo": repo, "pull": pull, "adopt": adoption})
-                              if inspect is not None else {"state": read(repo, pull)})
-                    state, why = str(status.get("state", "")), ""
+                    # The row being settled, whole: its receipt and the tracker item it implements,
+                    # so the operator's state step never re-reads the ledger for it.
+                    status = inspect({**receipt, "repo": repo, "pull": pull, "adopt": adoption,
+                                      "item": {"repo": row["repo"], "issue": row["issue"]}})
+                    state, why = str(status.get("state", "")), str(status.get("reason") or "")
                     if adoption and state == "merged" and status.get("head") != adoption["head"]:
                         state, why = "unknown", "merge did not verify the adopted head"
                 except Exception as exc:  # noqa: BLE001 - an unanswered read waits, never landed or parked.
@@ -1023,14 +1145,14 @@ class Ledger:
                     continue
                 if state == "retry" or (adoption and state == "open"):
                     if state == "retry":
-                        detail = why or str(status.get("reason") or "")
+                        detail = why
                         if not re.fullmatch(
                                 r"(?:HTTP [1-5][0-9]{2}|[A-Za-z][A-Za-z0-9_]*|invalid refreshed head)",
                                 detail):
                             detail = "GitHub state check failed"
                         why = RECONCILE_RETRY + detail
                     else:
-                        why = str(status.get("reason") or receipt.get("reason") or WAITING_ON_MERGE)
+                        why = why or str(receipt.get("reason") or WAITING_ON_MERGE)
                     self._record_merge_wait(row, why)
                     state = "open"
             if state == "open":
@@ -1047,6 +1169,15 @@ class Ledger:
                 why = f"pull request state unknown: {why or state}"
                 counts["unknown"] += self._settle_merge(row, "needs_fix", why, "unknown")
         return counts
+
+    def _inspected(self, row: dict[str, Any]) -> None:
+        """Stamp a waiting pull request as read this pass, so the next pass reads the least recently
+        read first and a page of long waits (red lines, slow checks) never starves a newer one of
+        its merge handoff. The wait's age (`updated_at`) is left alone."""
+        self._execute("""
+            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('inspected',now())
+            WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
+            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
     def _record_merge_wait(self, row: dict[str, Any], reason: str) -> None:
         """Keep a transient reconciliation problem visible without resetting the wait's age."""
@@ -1427,6 +1558,28 @@ class Ledger:
         ready = self._requeue_ready(
             [r for r, then, _ in acted if requeue_bucket(then) == "requeue"], reason=reason, before=before)
         return RequeueOutcome(ready=ready, agent_jobs=len(agent_jobs))
+
+    def recover_needs_fix(
+        self, keys: Collection[tuple[str, int]], *, reason: str, eligible: Callable[[dict[str, Any]], bool],
+    ) -> set[tuple[str, int]]:
+        """Release eligible ordinary rows once per audit reason, under the ledger's row locks."""
+        if not reason.strip():
+            raise ValueError("recovery requires an audit reason")
+        if not keys:
+            return set()
+        ordered = sorted(set(keys))
+        with self._cursor() as cur:
+            cur.execute("""
+                SELECT l.* FROM praxis.issue_ledger l
+                JOIN unnest(%s::text[], %s::int[]) AS k(repo, issue) USING (repo, issue)
+                WHERE l.engine=%s AND l.stage='needs_fix' AND l.holder='' AND l.lease_until IS NULL
+                  AND l.replacement IS NULL AND NOT l.specification ? 'adopt'
+                  AND NOT l.history @> jsonb_build_array(jsonb_build_object('reason', %s::text))
+                ORDER BY l.repo,l.issue FOR UPDATE OF l
+                """, ([repo for repo, _ in ordered], [issue for _, issue in ordered], ENGINE, reason))
+            chosen = [dict(row) for row in cur.fetchall() if eligible(dict(row))]
+            self._requeue_ready(chosen, reason=reason, cursor=cur)
+            return {(row["repo"], row["issue"]) for row in chosen}
 
     def _requeue_ready(self, rows: list[dict[str, Any]], *, reason: str,
                        before: datetime | None = None, cursor: RealDictCursor | None = None) -> int:

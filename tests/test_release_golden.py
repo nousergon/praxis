@@ -58,19 +58,20 @@ def test_release_golden(ledger: Ledger, repository: Repository) -> None:
 
     class LocalMergeQueue(FakeGitHub):
         def __init__(self) -> None:
-            super().__init__()
+            super().__init__(mergeable_now=True)
             self.branch = ""
             self.target = ""
 
         def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
-            if method == "POST" and body is not None:
+            if method == "POST" and path == "/repos/example/project/pulls" and body is not None:
                 self.branch, self.target = body["head"], body["base"]
                 assert self.target == "stage"
+                self.head = git(remote, "rev-parse", self.branch)
             if method == "PUT":
                 assert self.branch and git(remote, "rev-parse", self.target) == base
-                draft = git(remote, "rev-parse", self.branch)
-                git(remote, "merge-base", "--is-ancestor", base, draft)
-                git(remote, "update-ref", f"refs/heads/{self.target}", draft, base)
+                assert body == {"merge_action": "default", "sha": self.head}
+                git(remote, "merge-base", "--is-ancestor", base, self.head)
+                git(remote, "update-ref", f"refs/heads/{self.target}", self.head, base)
                 self.state = "merged"
             return super().__call__(method, path, body)
 
@@ -100,13 +101,14 @@ def test_release_golden(ledger: Ledger, repository: Repository) -> None:
     item = replace(issue(), files=["example.txt"], checks=["example content"],
                    acceptance=["File has the new value"])
     assert ledger.admit(item)
-    assert runner.once() == "landed", ledger.get(item.repo, item.issue)["reason"]
+    assert runner.once() == "pending_merge", ledger.get(item.repo, item.issue)["reason"]
+    assert runner.reconcile()["merged"] == 1
     row = ledger.get(item.repo, item.issue)
     head = git(remote, "rev-parse", row["receipt"]["target"])
     assert head == row["reviewed_sha"] == row["receipt"]["head"]
     assert git(remote, "show", f"{head}:example.txt") == "after"
     assert gate_log.read_text().splitlines() == [head, head]
-    assert [method for method, _, _ in queue.calls] == ["POST", "PUT", "GET"]
+    assert [method for method, _, _ in queue.calls] == ["POST", "GET", "GET", "POST", "PUT", "GET"]
 
     # Substitute only the IDs from this run. A wrong reference stays different.
     claim = row["history"][2]["run"]
@@ -117,7 +119,10 @@ def test_release_golden(ledger: Ledger, repository: Repository) -> None:
         if "seconds" in entry.get("evidence", {}):
             assert isinstance(entry["evidence"]["seconds"], (int, float))
             entry["evidence"]["seconds"] = "<duration>"
-    actual = {"stage": row["stage"], "history": history, "receipt": row["receipt"],
+    receipt = row["receipt"]
+    assert datetime.fromisoformat(receipt["inspected"]).tzinfo is not None
+    receipt["inspected"] = "<time>"
+    actual = {"stage": row["stage"], "history": history, "receipt": receipt,
               "reviewed_sha": row["reviewed_sha"]}
     normalized = json.dumps(actual).replace(head, "<head>").replace(base, "<base>")
     normalized = normalized.replace(claim, "<claim>")
