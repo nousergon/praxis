@@ -259,6 +259,24 @@ def test_canary_reads_ordered_lane_candidates_and_recorded_outcome(ledger: Ledge
     assert ledger.recorded_reason(repo, 99) is None
 
 
+def test_qualification_evidence_is_appended_to_praxis_rows_only(ledger: Ledger) -> None:
+    ledger.admit(issue(1))
+    before = len(ledger.get("example/project", 1)["history"])
+    ledger.record_evidence("example/project", 1, {"run_id": "r1", "issues": []})
+    history = ledger.get("example/project", 1)["history"]
+    assert len(history) == before + 1
+    assert history[-1]["event"] == "host_qualification"
+    assert history[-1]["evidence"] == {"run_id": "r1", "issues": []}
+    ledger.record_evidence("example/project", 99, {"run_id": "r1"})  # unknown item: no row, no error
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("""INSERT INTO praxis.issue_ledger
+            (repo,issue,stage,engine,lane,owner,reason,since,updated_at)
+            VALUES ('example/project',2,'ready','other-engine','','sweep','held',now(),now())""")
+    other = ledger.get("example/project", 2)["history"]
+    ledger.record_evidence("example/project", 2, {"run_id": "r1"})
+    assert ledger.get("example/project", 2)["history"] == other
+
+
 def test_reuse_schema_preserves_legacy_rows(ledger: Ledger) -> None:
     with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute("""INSERT INTO praxis.issue_ledger

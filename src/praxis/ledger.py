@@ -807,6 +807,14 @@ class Ledger:
                              (repo, issue))
         return str(rows[0]["reason"]) if rows else None
 
+    def record_evidence(self, repo: str, issue: int, report: Mapping[str, object]) -> None:
+        """Append a host qualification report to the item's history, independent of metric refreshes."""
+        self._execute("""UPDATE praxis.issue_ledger SET history=history||jsonb_build_array(
+            jsonb_build_object('event','host_qualification','at',now(),'reason','host qualification',
+                               'evidence',%s::jsonb))
+            WHERE repo=%s AND issue=%s AND engine=%s""",
+                      (Json(dict(report)), repo, issue, ENGINE))
+
     def claim(self, lease_seconds: int, *,
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
               visibilities: tuple[str, ...] = ("public", "private"), item: str | None = None,
