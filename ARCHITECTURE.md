@@ -29,6 +29,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `process.py` | Child environments, output masking, the child step boundary and its typed failure summary, the shared-checkout lock and `Refusal` |
 | `telemetry.py` | Content-free call receipts: each call's receipt, the spool and its drain to Postgres (the agent heartbeat and log line are `nousergon_lib.agent_heartbeat`) |
 | `sweep_day.py` | The configured sweep calendar day |
+| `qualify.py` | Installation qualification, including spend freshness, route and setup checks, registry validation, authority checks and qualification receipts |
 
 ## How it runs
 
