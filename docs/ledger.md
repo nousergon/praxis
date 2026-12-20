@@ -12,7 +12,9 @@ Only rows with `engine = 'praxis-run'` can be claimed by this implementation.
 
 Stages are ready, claimed, drafted, reviewed, pending_merge, needs_fix, landed, found_done, refiled
 and withdrawn.
-Admission validates nonempty Files, Checks and Acceptance plus known visibility and complexity.
+Tracker intake validates the [issue admission contract](decisions/2026-12-20-issue-admission-contract.md)
+before classification or enqueueing. The sweep-day report counts contract refusals under
+`intake_contract_refusals`.
 The operator must establish that the issue is open, dependency-free and authorized before admission.
 Admission returns what it wrote: `admitted`, `adopted`, `refreshed`, or nothing. It overwrites
 only an unleased ready row: an explicit `adopt_ready=True` call may adopt a legacy row only while
@@ -63,9 +65,10 @@ Native filing uses the GitHub transport and `native.github.tracker_repo`. Each c
 `<!-- praxis-replacement:<original>:<record key> -->`, which identifies the issue on a retry. Once the
 original is closed, the filer returns a `records.FileReceipt` mapping issue numbers to record keys.
 
-Ordinary intake reads the marker, and receipt admission reads the same key from the receipt. Both
-resolve the stored record in the ledger, which writes its specification and keeps the key in
-`issue_ledger.replacement`. Refresh skips keyed rows. A filing exception, invalid receipt, dropped
+The runner verifies all receipt keys against the stored records. Ordinary intake reads the marker
+and validates the immutable record against the issue admission contract and configured base. Only
+then does the ledger write its specification and keep the key in `issue_ledger.replacement`.
+Refresh skips keyed rows. A filing exception, invalid receipt, dropped
 key or missing, invalid or mismatched record stops the reviewed proposal with `filing uncertain`.
 Intake refuses unreadable keys before inserting a child. Both paths count refusals by code in
 `refused_drafts.replacement_refusals`.

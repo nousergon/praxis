@@ -550,6 +550,7 @@ class Replacement(BaseModel):
     repo: Annotated[str, _Pattern(_whole(REPO))]
     issue: ProposedIssue
     policy: ReplacementPolicy | None = None
+    created_files: list[RelativePath] | None = None
 
     def key(self) -> str:
         """The SHA-256 of canonical JSON. Records written before policy keep their original key."""
@@ -571,7 +572,10 @@ class Replacement(BaseModel):
 
     def body(self) -> str:
         """The issue body people read, rendered from this record alone."""
-        files = "\n".join(f"- `{path}`" for path in self.issue.changes)
+        created = set(self.created_files or ())
+        files = "\n".join(
+            f"- `{path}`" + (" (create)" if path in created else "") for path in self.issue.changes
+        )
         target = self.issue.acceptance.target.strip()
         return (f"Repo: {self.repo}\n\n## Files\n{files}\n\n## Checks\n- `{target}`"
                 f"\n\n## Acceptance\n{self.acceptance()}")

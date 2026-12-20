@@ -27,7 +27,6 @@ from praxis.records import (
     REPLACEMENT_REFUSAL,
     SHA,
     VISIBILITIES,
-    FiledIssue,
     Issue,
     Replacement,
     ReplacementRefusal,
@@ -36,7 +35,11 @@ from praxis.records import (
 )
 from praxis.sweep_day import SweepCalendar
 
+AdmissionReason = Literal[
+    "issue_required_field", "issue_file_missing_at_base", "issue_checks_missing", "issue_size_exceeded",
+]
 ReasonCode = Literal[
+    AdmissionReason,
     "adopt_stopped", "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
     "issue_unclear", "found_done_refused", "claimed_done_gate_red", "done_unproven", "spec_blocked",
     "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_rounds_exhausted",
@@ -407,6 +410,7 @@ CREATE TABLE IF NOT EXISTS praxis.sweep_day (
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS budget_metrics jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS intake_replacement_refusals jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS intake_contract_refusals jsonb NOT NULL DEFAULT '{}';
 CREATE TABLE IF NOT EXISTS praxis.replacement (
  key text PRIMARY KEY, record jsonb NOT NULL, recorded_at timestamptz NOT NULL DEFAULT now());
 """
@@ -612,11 +616,24 @@ class Ledger:
             self._count_intake_refusal(refused.reason)
             raise
 
-    def admit_replacements(self, repo: str, issues: list[FiledIssue]) -> None:
-        """Admit a whole receipt through the intake writer, or roll it all back on refusal."""
-        with self._cursor() as cur:
-            for item in sorted(issues, key=lambda item: item.issue):
-                self._admit(cur, Issue.from_refile(repo, item.issue, item.key))
+    def count_contract_refusals(self, counts: Mapping[AdmissionReason, int], *, now: datetime) -> None:
+        """Count refusals in the sweep-day ledger, including issues that never had a ready row."""
+        if not counts:
+            return
+        day = self.calendar.day(now)
+        start, _ = self.calendar.bounds(day)
+        self._execute("""
+            INSERT INTO praxis.sweep_day(day,day_start,status,written_at,intake_contract_refusals)
+            VALUES (%s,%s,'open',now(),%s)
+            ON CONFLICT(day) DO UPDATE SET intake_contract_refusals=(
+                SELECT jsonb_object_agg(reason, total) FROM (
+                    SELECT reason, sum(n::int) AS total FROM (
+                        SELECT * FROM jsonb_each_text(praxis.sweep_day.intake_contract_refusals)
+                        UNION ALL SELECT * FROM jsonb_each_text(EXCLUDED.intake_contract_refusals)
+                    ) AS counts(reason,n) GROUP BY reason
+                ) AS totals
+            )
+            """, (day, start, Json(dict(counts))))
 
     def _admit(self, cur: RealDictCursor, issue: Issue, *, adopt_ready: bool = False) -> str:
         replacement = issue.replacement
@@ -1324,7 +1341,9 @@ class Ledger:
                                         "stage='ready'", (ENGINE,))[0]["n"]
         result["complete_day"] = end <= datetime.now(UTC)
         metrics = self._execute(
-            "SELECT budget_metrics,intake_replacement_refusals FROM praxis.sweep_day WHERE day=%s", (day,))
+            "SELECT budget_metrics,intake_replacement_refusals,intake_contract_refusals "
+            "FROM praxis.sweep_day WHERE day=%s", (day,))
+        result["intake_contract_refusals"] = metrics[0]["intake_contract_refusals"] if metrics else {}
         if metrics:
             counts: Counter[str] = Counter(result["refused_drafts"]["replacement_refusals"])
             counts.update(metrics[0]["intake_replacement_refusals"])

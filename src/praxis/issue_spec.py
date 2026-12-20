@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import re
-from collections.abc import Callable, Iterator, Mapping
-from pathlib import Path, PurePosixPath
-from typing import cast
+from collections.abc import Iterator, Mapping
+from pathlib import PurePosixPath
+from typing import Annotated, cast
 
 from markdown_it import MarkdownIt
+from pydantic import BaseModel, Field, model_validator
 
-from praxis.records import KEY, Complexity, Issue, Visibility
+from praxis.records import (
+    CONTRACT,
+    KEY,
+    Complexity,
+    Issue,
+    Positive,
+    RelativePath,
+    Replacement,
+    Text,
+    Visibility,
+)
 
 SPEC_BODY_CHARS = 20_000
 ISSUE_CONTEXT = "Issue context:\n"
@@ -35,10 +48,102 @@ REPO_LINES = (
     r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?Repo(?:\*\*)?:(?:\*\*)?[ \t]*",
     r"^#{1,6}[ \t]*Repo[ \t]*\n\s*",
 )
+SIZE_LINE = re.compile(r"^[ \t]*Size:[ \t]*(.*)$", re.I | re.M)
+CREATED = re.compile(r"`([^`]+)`[ \t]+\(create\)[ \t]*$", re.I)
 BLOCKED_BY = re.compile(r"^[ \t]*Blocked[- ]by:?[ \t]*(.+)$", re.I | re.M)
 
 # Lanes can decline restricted items, items awaiting classification, or items too large for their tools.
 RED_LINE_MARK = "red_line"
+
+
+class IssueFile(BaseModel):
+    """A repository-relative file declaration."""
+
+    model_config = CONTRACT
+    path: RelativePath
+    create: bool = False
+
+
+class IssueSize(BaseModel):
+    """Scope in files, with an optional estimate for work larger than its listed surface."""
+
+    model_config = CONTRACT
+    file_count: Positive
+    estimate: Positive | None = None
+
+    @property
+    def effective(self) -> int:
+        return max(self.file_count, self.estimate or 0)
+
+
+class IssueContract(BaseModel):
+    """The parsed issue form required for draft admission."""
+
+    model_config = CONTRACT
+    repo: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
+    files: Annotated[list[IssueFile], Field(min_length=1)]
+    checks: Annotated[list[Text], Field(min_length=1)]
+    acceptance: Annotated[list[Text], Field(min_length=1)]
+    size: IssueSize
+
+    @model_validator(mode="after")
+    def consistent_surface(self) -> IssueContract:
+        paths = {file.path for file in self.files}
+        if len(paths) != len(self.files) or self.size.file_count != len(paths):
+            raise ValueError("size.file_count must equal the number of distinct file declarations")
+        return self
+
+    def ledger_item(self, tracker_key: str, number: int, complexity: Complexity, files: list[str]) -> Issue:
+        return Issue(repo=tracker_key, issue=number, target_repo=self.repo, complexity=complexity,
+                     files=files, checks=self.checks, acceptance=self.acceptance, visibility="private")
+
+
+def _checks(prepared: dict[str, str]) -> list[str]:
+    return re.findall(r"`([^`]+)`", _entries(prepared.get("Checks", "")))
+
+
+def _acceptance(prepared: dict[str, str], context: list[str]) -> tuple[str, str]:
+    declared = prepared.get("Acceptance", "")[:SPEC_BODY_CHARS].rstrip()
+    available = SPEC_BODY_CHARS - len(declared) - (len(ISSUE_CONTEXT) if declared else 0)
+    return declared, "".join(context).strip()[:max(0, available)].rstrip()
+
+
+
+def _metadata_text(body: str) -> str:
+    lines = ISSUE_COMMENT.sub("", body).splitlines()
+    for token in MARKDOWN.parse("\n".join(lines)):
+        if token.type in CODE and token.map:
+            for line in range(*token.map):
+                lines[line] = ""
+    return "\n".join(lines)
+
+
+def issue_form(body: str, repo: str) -> dict[str, object]:
+    """Project the existing Markdown sections onto the typed form, without guessing missing fields."""
+    prepared, context = _sections(body)
+    entries = _entries(prepared.get("Files", ""))
+    created = {match[1] for line in entries.splitlines() if (match := CREATED.search(line))}
+    files = [{"path": path, "create": path in created} for path in file_paths(entries)]
+    declared, prose = _acceptance(prepared, context)
+    acceptance = ([declared, ISSUE_CONTEXT + prose] if prose else [declared]) if declared else []
+    sizes = SIZE_LINE.findall(_metadata_text("".join(context)))
+    estimate: object = None
+    if sizes:
+        value = sizes[0].strip()
+        # Keep malformed declarations for Pydantic to refuse, including duplicate Size lines.
+        estimate = int(value) if len(sizes) == 1 and re.fullmatch(r"[0-9]{1,9}", value) else sizes
+    return {"repo": repo, "files": files, "checks": _checks(prepared), "acceptance": acceptance,
+            "size": {"file_count": len(files), "estimate": estimate}}
+
+
+
+def replacement_form(record: Replacement) -> dict[str, object]:
+    """Project the immutable replacement rather than its editable tracker rendering."""
+    spec = record.specification()
+    created = set(record.created_files or ())
+    files = [{"path": path, "create": path in created} for path in spec["files"]]
+    return {"repo": record.repo, "files": files, "checks": spec["checks"],
+            "acceptance": spec["acceptance"], "size": {"file_count": len(files)}}
 
 
 def asks_merge(specification: Mapping[str, object]) -> bool:
@@ -131,12 +236,6 @@ def _sections(body: str, preparer_heading: str | None = None) -> tuple[dict[str,
     return prepared, context
 
 
-def declared_files(body: str) -> list[str]:
-    """The paths a body's Files section declares, read as `specification` reads them, without
-    validating the rest of the issue."""
-    return file_paths(_entries(_sections(body)[0].get("Files", "")))
-
-
 def specification(
     body: str,
     number: int,
@@ -164,9 +263,7 @@ def specification(
         # A damaged or ambiguous marker still identifies a refile and must fail closed at admission.
         return Issue.from_refile(tracker_key, number, marker[1] if marker else "")
     prepared, context = _sections(body, preparer_heading)
-    declared = prepared.get("Acceptance", "")[:SPEC_BODY_CHARS].rstrip()
-    available = SPEC_BODY_CHARS - len(declared) - (len(ISSUE_CONTEXT) if declared else 0)
-    prose = "".join(context).strip()[:max(0, available)].rstrip()
+    declared, prose = _acceptance(prepared, context)
     if declared:
         acceptance = [declared]
         if prose:
@@ -182,7 +279,7 @@ def specification(
     }
     editable = [path for path in files if not generated[path]]
     acceptance += dict.fromkeys(note for notes in generated.values() for note in notes)
-    checks = re.findall(r"`([^`]+)`", _entries(prepared.get("Checks", "")))
+    checks = _checks(prepared)
     defaults: list[str] = []
     if record_defaults:
         if not checks and default_checks:
@@ -208,7 +305,7 @@ def file_paths(text: str) -> list[str]:
     for line in text.splitlines():
         lead = LEADING_PATH.match(line)
         tokens = ([lead[1]] if lead else []) + re.findall(r"`([^`]+)`", line)
-        root_file = re.fullmatch(r"\s*(?:[-*+]\s+)?`([\w-]+)`\s*", line)
+        root_file = re.fullmatch(r"\s*(?:[-*+]\s+)?`([^\s`]+)`(?:[ \t]+\(create\))?\s*", line, re.I)
         found += [root_file[1]] if root_file else [token for token in tokens if PATH_LIKE.fullmatch(token)]
     return list(dict.fromkeys(found))
 
@@ -216,10 +313,11 @@ def file_paths(text: str) -> list[str]:
 def repo_lines(body: str, *, repo_org: str) -> set[str]:
     """Read short repository names from standalone Repo lines and Repo headings."""
     name = r"[`*]*(?:" + re.escape(repo_org) + r"/)?" + REPO_NAME
+    text = _metadata_text(body)
     return {
         repo.lower()
         for prefix in REPO_LINES
-        for repo in re.findall(prefix + name, body, re.I | re.M)
+        for repo in re.findall(prefix + name, text, re.I | re.M)
     }
 
 
@@ -229,47 +327,12 @@ def blockers(body: str, *, tracker_key: str) -> set[int]:
     return {int(number) for line in BLOCKED_BY.findall(body) for number in reference.findall(" " + line)}
 
 
-def located(files: list[str], pool: list[str], exists: Callable[[str, str], bool]) -> list[str]:
-    """Return repositories tied for the most matching files, if any files match."""
-    hits = {name: sum(exists(name, path) for path in files) for name in pool}
-    best = max(hits.values(), default=0)
-    return [name for name, count in hits.items() if best and count == best]
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Export the Praxis issue contract")
+    parser.add_argument("command", choices=["schema"])
+    parser.parse_args()
+    print(json.dumps(IssueContract.model_json_schema(), indent=2))
 
 
-def target_of(
-    body: str,
-    files: list[str],
-    own: str,
-    targets: dict[str, str],
-    exists: Callable[[str, str], bool],
-    *,
-    repo_org: str,
-) -> str:
-    """Return the target's short name or a reason the target could not be resolved.
-
-    One named repository takes precedence. Otherwise match files among the named repositories, or
-    among all routes when none are named. The issue's own repository wins a tie it is part of.
-    """
-    named = sorted(repo_lines(body, repo_org=repo_org))
-    if len(named) == 1:
-        return named[0]
-    found = located(files, named or sorted(targets), exists)
-    if len(found) == 1 or (found and own in found):
-        return found[0] if len(found) == 1 else own
-    if named:
-        return "several Repo lines"
-    if found:
-        return "Repo ambiguous from Files"
-    # Declared files found nowhere may be new files for the issue's own repository.
-    return own if own in targets and files else "no Repo line"
-
-
-def holds(root: Path, path: str) -> bool:
-    """Whether a checkout contains a match for the repository-relative path or glob."""
-    pattern = path.strip("/")
-    if not pattern or ".." in pattern.split("/"):
-        return False
-    try:
-        return any(root.glob(pattern))
-    except (ValueError, NotImplementedError, OSError):
-        return False
+if __name__ == "__main__":
+    main()

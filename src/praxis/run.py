@@ -921,7 +921,7 @@ class Runner:
                                 for issue in found["issues"]]
                 keys = self.ledger.record_replacements(replacements)
                 payload["replacements"] = [record.model_dump(mode="json") for record in replacements]
-                receipt = self.admit_filed(claim, self.call(claim, step, payload), keys)
+                receipt = self.confirm_filed(claim, self.call(claim, step, payload), keys)
             except LostLease:
                 raise
             except Exception as exc:  # noqa: BLE001 - every uncertain filing requires reconciliation.
@@ -940,8 +940,8 @@ class Runner:
         self.ledger.advance(claim, FOUND_DONE, head=base, receipt=receipt, reason=reason, evidence=evidence)
         return FOUND_DONE, reason
 
-    def admit_filed(self, claim: Claim, receipt: object, keys: list[str]) -> dict[str, Any]:
-        """Validate the whole receipt and admit each child through the keyed ledger writer."""
+    def confirm_filed(self, claim: Claim, receipt: object, keys: list[str]) -> dict[str, Any]:
+        """Verify the filed keys. Ordinary intake alone may enqueue the replacements."""
         try:
             filed = FILE_RECEIPT.validate_python(receipt)
         except ValidationError as exc:
@@ -949,7 +949,9 @@ class Runner:
         if sorted(item.key for item in filed.issues) != sorted(keys):
             raise ReplacementRefused("key_dropped")
         self.ledger.assert_owned(claim)
-        self.ledger.admit_replacements(claim.repo, filed.issues)
+        for record in self.ledger.replacements(keys).values():
+            if isinstance(record, str):
+                raise ReplacementRefused(record)
         return filed.model_dump(mode="json")
 
     def reconcile(self, inspect: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, int]:

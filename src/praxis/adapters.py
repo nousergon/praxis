@@ -522,7 +522,8 @@ def proposal_issue(item: ProposedIssue, repo: str, source_exists: Callable[[str]
             raise ValueError(f"acceptance file is absent at the base and missing from changes: {path}")
     if kind == "s3" and re.fullmatch(r"s3://[a-z0-9][a-z0-9.-]*/[^\s<>*#?]+", target) is None:
         raise ValueError("acceptance needs a concrete s3://bucket/key")
-    record = Replacement(repo=repo, issue=item)
+    created = [path for path in changes if not source_exists(path)]
+    record = Replacement(repo=repo, issue=item, created_files=created or None)
     body = record.body()
     if len(body) > BODY_CHARS:
         raise ValueError("replacement body is over its bound")

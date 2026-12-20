@@ -1445,7 +1445,7 @@ def service_and_schema() -> Replacement:
 
 
 @pytest.mark.parametrize("intake_first", [True, False])
-def test_ordinary_intake_and_receipt_admit_the_same_stored_record(ledger: Ledger, intake_first: bool) -> None:
+def test_filing_receipt_leaves_admission_to_intake(ledger: Ledger, intake_first: bool) -> None:
     stop_for_an_agent(ledger)
     record = service_and_schema()
     proposal = {"action": "rewrite", "reason": "one issue", "issues": [
@@ -1471,7 +1471,10 @@ def test_ordinary_intake_and_receipt_admit_the_same_stored_record(ledger: Ledger
     (sent,) = adapters.payloads["file"]["replacements"]
     stored = Replacement.model_validate(sent)
     key = stored.key()
-    assert intake(key) == ""
+    assert ledger.execute("SELECT issue FROM praxis.issue_ledger WHERE issue=7") == (
+        [{"issue": 7}] if intake_first else []
+    )
+    assert intake(key) == ("" if intake_first else "admitted")
     admitted = ledger.execute("SELECT stage,specification,replacement FROM praxis.issue_ledger "
                               "WHERE repo='example/project' AND issue=7")[0]
     assert (admitted["stage"], admitted["replacement"]) == ("ready", key)
@@ -1521,7 +1524,7 @@ def test_filing_exception_invalid_receipt_or_dropped_key_is_counted(
     assert counts == {why: 1}
 
 
-def test_a_missing_record_rolls_back_the_entire_filed_receipt_and_is_counted(ledger: Ledger) -> None:
+def test_a_missing_record_refuses_the_entire_filed_receipt_and_is_counted(ledger: Ledger) -> None:
     stop_for_an_agent(ledger)
 
     def lose_record(issues: list[dict[str, Any]]) -> dict[str, Any]:

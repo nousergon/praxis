@@ -7,15 +7,18 @@ import re
 import subprocess
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from fnmatch import fnmatchcase
+from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import Any, cast
 
+from pydantic import ValidationError
+
 from praxis import github, issue_spec
 from praxis.credit_tools import over_cap
-from praxis.ledger import Ledger
+from praxis.ledger import AdmissionReason, Ledger
 from praxis.ledger import retry_spent as retry_spent
 from praxis.process import locked
 from praxis.records import COMPLEXITIES, KEY, REPO, Complexity, Issue, Mark, ReplacementRefused
@@ -24,6 +27,7 @@ REQUEUE_REASON = "requeued at once after a failed attempt, with its failure note
 STALE_NEEDS_FIX = "stale needs_fix"
 ADOPTED = "adopted from old sweep"
 TRACKER_UNREADABLE = "tracker unreadable"
+DEFAULT_MAX_ISSUE_SIZE = 10
 
 
 @dataclass(frozen=True)
@@ -52,7 +56,6 @@ class Config:
     tracker: str
     tracker_key: str
     checkouts: Mapping[str, Path]
-    default_checks: Mapping[str, list[str]]
     stale_after: timedelta
     ready_label: str
     urgent_labels: tuple[str, ...]
@@ -65,17 +68,22 @@ class Config:
     frozen_adoption_note: str = ""
     infra_recovery: InfraRecovery | None = None
     stale_recovery: StaleRecovery | None = None
+    max_issue_size: int = DEFAULT_MAX_ISSUE_SIZE
+    base_refs: Mapping[str, str] = field(default_factory=dict[str, str])
 
     def __post_init__(self) -> None:
+        if type(self.max_issue_size) is not int or self.max_issue_size < 1:
+            raise ValueError("max_issue_size must be a positive integer")
+        if self.base_refs.keys() - self.checkouts.keys():
+            raise ValueError("base_refs may only name configured checkouts")
         targets = set(self.checkouts) | self.excluded_targets
         if (not REPO.fullmatch(self.tracker) or "/" not in self.tracker
                 or not REPO.fullmatch(self.tracker_key)):
             raise ValueError("intake requires a valid tracker repository and ledger key")
         if (any(not REPO.fullmatch(name) or "/" not in name for name in targets)
                 or len(targets) != len({name.rsplit("/", 1)[-1] for name in targets})
-                or self.checkouts.keys() & self.excluded_targets
-                or self.checkouts.keys() != self.default_checks.keys()):
-            raise ValueError("intake requires unique repository names and one check route per checkout")
+                or self.checkouts.keys() & self.excluded_targets):
+            raise ValueError("intake requires unique repository names")
         paths = cast(tuple[object, ...], self.unpushable)
         if any(not isinstance(path, str) or not path.strip() for path in paths):
             raise ValueError("unpushable entries must be nonempty path prefixes")
@@ -173,9 +181,61 @@ def repo_generated(root: Path, paths: list[str]) -> list[str]:
     return [path for path in paths if path in marked]
 
 
+
+class ContractRefused(ValueError):
+    """An issue could not enter ready under the admission contract."""
+
+    code: AdmissionReason
+
+    def __init__(self, code: AdmissionReason) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def validate_contract(
+    form: dict[str, object], config: Config, base_paths: Callable[[str], frozenset[str]],
+) -> tuple[issue_spec.IssueContract, list[str]]:
+    try:
+        contract = issue_spec.IssueContract.model_validate(form)
+    except ValidationError as error:
+        fields = {entry["loc"][0] for entry in error.errors(include_input=False) if entry["loc"]}
+        code: AdmissionReason = "issue_checks_missing" if fields == {"checks"} else "issue_required_field"
+        raise ContractRefused(code) from None
+    if contract.size.effective > config.max_issue_size:
+        raise ContractRefused("issue_size_exceeded")
+    paths = base_paths(contract.repo)
+    surface: dict[str, None] = {}
+    for file in contract.files:
+        matches: set[str]
+        if "*" in file.path:
+            matches = {path for path in paths if fnmatchcase(path, file.path)}
+        elif file.create and PurePosixPath(file.path).as_posix() == file.path and file.path != ".":
+            matches = {file.path} if "\0" not in file.path else set()
+        else:
+            matches = {file.path} if file.path in paths else set()
+        if not matches:
+            raise ContractRefused("issue_file_missing_at_base")
+        surface.update(dict.fromkeys(sorted(matches)))
+    if len(surface) > config.max_issue_size:
+        raise ContractRefused("issue_size_exceeded")
+    return contract, list(surface)
+
+
+def git_base_paths(config: Config, repo: str) -> frozenset[str]:
+    """Read tracked paths from the configured draft base without trusting the index or checkout."""
+    ref = config.base_refs.get(repo, "refs/remotes/origin/main")
+    result = subprocess.run(
+        ["git", "-C", str(config.checkouts[repo]), "ls-tree", "-rz", "--name-only", "--full-tree",
+         "--", ref],
+        check=True, capture_output=True, timeout=30,
+    )
+    return frozenset(path.decode(errors="surrogateescape") for path in result.stdout.split(b"\0") if path)
+
+
 def intake_row(
     issue: Mapping[str, Any], config: Config, targets: dict[str, Path], open_blockers: Collection[int],
     released: Collection[int], frozen: Mapping[str, frozenset[str]],
+    base_paths: Callable[[str], frozenset[str]] | None = None,
 ) -> Issue | str:
     """Build a candidate specification or return the reason the issue cannot enter ready."""
     labels = _labels(issue)
@@ -201,17 +261,11 @@ def intake_row(
     if issue_spec.REFILE_PREFIX in body:
         return issue_spec.specification(body, number, tracker_key=config.tracker_key, target=config.tracker)
 
-    files = issue_spec.declared_files(body)
-    if config.unpushable and any(path.startswith(config.unpushable) for path in files):
-        return "workflow files: the runner cannot push them"
+    names = issue_spec.repo_lines(body, repo_org=config.repo_org)
+    if len(names) != 1:
+        raise ContractRefused("issue_required_field")
+    name = next(iter(names))
     by_name = {repo.rsplit("/", 1)[-1]: repo for repo in targets}
-    own = str(issue.get("repository_url") or config.tracker).rsplit("/", 1)[-1]
-    name = issue_spec.target_of(
-        body, files, own, by_name, lambda repo, path: repo in by_name and issue_spec.holds(
-            targets[by_name[repo]], path), repo_org=config.repo_org,
-    )
-    if name in ("several Repo lines", "Repo ambiguous from Files", "no Repo line"):
-        return name
     repo = by_name.get(name)
     if repo is None:
         if name in {excluded.rsplit("/", 1)[-1] for excluded in config.excluded_targets}:
@@ -219,21 +273,23 @@ def intake_row(
         if name in {configured.rsplit("/", 1)[-1] for configured in config.checkouts}:
             return f"Repo checkout missing: {name}"
         return f"Repo not targetable: {name}"
-    if any(path.strip("/") in frozen.get(repo, ()) for path in files):
-        return "target file is frozen"
-    candidate = issue_spec.specification(
-        body, number, tracker_key=config.tracker_key, target=repo, complexity=complexity,
-        default_checks=config.default_checks[repo], record_defaults=True,
+    contract, files = validate_contract(
+        issue_spec.issue_form(body, repo), config,
+        base_paths or (lambda target: git_base_paths(config, target)),
     )
+    candidate = contract.ledger_item(config.tracker_key, number, complexity, files)
+    if config.unpushable and any(path.startswith(config.unpushable) for path in candidate.files):
+        return "workflow files: the runner cannot push them"
+    if any(path.strip("/") in frozen.get(repo, ()) for path in candidate.files):
+        return "target file is frozen"
     marked = repo_generated(targets[repo], candidate.files)
     if marked:
+        if len(marked) == len(candidate.files):
+            raise ContractRefused("issue_required_field")
         names = ", ".join(f"`{path}`" for path in marked)
         candidate = replace(candidate, files=[path for path in candidate.files if path not in marked],
                             acceptance=[*candidate.acceptance, f"{names} is generated. Change its source."])
-    defaults = list(candidate.defaults)
-    if len(issue_spec.repo_lines(body, repo_org=config.repo_org)) != 1:
-        matched = any(issue_spec.holds(root, path) for root in targets.values() for path in files)
-        defaults.append("repo derived from Files" if matched else "repo defaulted to the issue's own")
+    defaults: list[str] = []
     if not complexities:
         defaults.append("complexity defaulted to mid")
     if blockers.intersection(released):
@@ -249,6 +305,7 @@ def intake_row(
 def _classify(
     candidate: Issue, issue: Mapping[str, Any], config: Config, ledger: Ledger,
     targets: Mapping[str, Path], frozen: Mapping[str, frozenset[str]],
+    base_paths: Callable[[str], frozenset[str]],
 ) -> Issue | str:
     key = candidate.replacement
     specification = candidate
@@ -258,10 +315,13 @@ def _classify(
         record = ledger.replacements([key])[key]
         if isinstance(record, str):
             return "invalid replacement specification"
-        specification = record.ledger_item(candidate.repo, candidate.issue).validate()
+        specification = record.ledger_item(candidate.repo, candidate.issue)
         issue = {**issue, "title": record.issue.title, "body": record.body()}
         if record.repo not in targets:
             return "replacement target not available"
+        _, files = validate_contract(issue_spec.replacement_form(record), config, base_paths)
+        if files != specification.files:
+            return "invalid replacement specification"
         if (any(path.startswith(config.unpushable) or path.strip("/") in frozen.get(record.repo, ())
                 for path in specification.files)
                 or repo_generated(targets[record.repo], specification.files)):
@@ -315,6 +375,14 @@ def intake(
     open_blockers = {n for n in sorted(named - released)
                      if n in ready or issue_open(transport, config.tracker, n)}
     counts: Counter[str] = Counter()
+    contract_refusals: Counter[AdmissionReason] = Counter()
+    trees: dict[str, frozenset[str]] = {}
+
+    def base_paths(repo: str) -> frozenset[str]:
+        if repo not in trees:
+            trees[repo] = git_base_paths(config, repo)
+        return trees[repo]
+
     keys: list[tuple[str, int]] = []
     fresh: dict[tuple[str, int], dict[str, Any]] = {}
     refused: dict[tuple[str, int], str] = {}
@@ -322,11 +390,14 @@ def intake(
         key = (config.tracker_key, issue["number"])
         written = ""
         try:
-            candidate = intake_row(issue, config, targets, open_blockers, released, frozen)
+            candidate = intake_row(issue, config, targets, open_blockers, released, frozen, base_paths)
             if isinstance(candidate, Issue):
-                candidate = _classify(candidate, issue, config, ledger, targets, frozen)
+                candidate = _classify(candidate, issue, config, ledger, targets, frozen, base_paths)
             if isinstance(candidate, Issue):
                 written = ledger.admit(candidate, adopt_ready=True)
+        except ContractRefused as refusal:
+            candidate = refusal.code
+            contract_refusals[refusal.code] += 1
         except (OSError, subprocess.SubprocessError):
             candidate = "target checkout unreadable"
         except ReplacementRefused:
@@ -362,6 +433,7 @@ def intake(
     counts["agent jobs queued"] = queued.agent_jobs
     if refused and (withdrawn := ledger.withdraw(refused, environment=environment, before=now, now=now)):
         counts["withdrawn"] = withdrawn
+    ledger.count_contract_refusals(contract_refusals, now=now)
     counts[STALE_NEEDS_FIX] = ledger.stale_needs_fix(
         before=now - config.stale_after, environment=environment, now=now,
     )

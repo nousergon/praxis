@@ -1,4 +1,3 @@
-from pathlib import Path
 from typing import cast
 
 import pytest
@@ -172,15 +171,6 @@ def test_files_include_leading_bare_paths_and_exclude_inline_code() -> None:
     ]
 
 
-def test_a_checkout_holds_repository_relative_paths_and_globs(tmp_path: Path) -> None:
-    (tmp_path / "scripts").mkdir()
-    (tmp_path / "scripts" / "a.py").write_text("")
-    for path in ("scripts/a.py", "scripts/", "scripts/*.py"):
-        assert issue_spec.holds(tmp_path, path)
-    for text in ("", "/", "../scripts/a.py", "scripts/b.py", "workflow(app)", "gate:decision"):
-        assert not issue_spec.holds(tmp_path, text)
-
-
 @pytest.mark.parametrize(("body", "expected"), [
     ("**Repo:** `app`\n", {"app"}),
     ("**Repo**: example/app\n", {"app"}),
@@ -198,28 +188,6 @@ def test_repo_lines_read_standalone_spellings_for_the_configured_org(body: str, 
     assert issue_spec.repo_lines(body, repo_org="example") == expected
 
 
-@pytest.mark.parametrize(("body", "files", "own", "expected"), [
-    ("Repo: example/app", ["common.py", "tracker.py"], "tracker", "app"),
-    ("Repo: app\nRepo: tracker", ["common.py", "tracker.py"], "app", "tracker"),
-    ("Repo: app\nRepo: tracker", ["common.py"], "tracker", "tracker"),
-    ("Repo: app\nRepo: tracker", ["new.py"], "tracker", "several Repo lines"),
-    ("", ["tracker.py"], "app", "tracker"),
-    ("", ["common.py"], "other", "Repo ambiguous from Files"),
-    ("", ["new.py"], "tracker", "tracker"),
-    ("", [], "tracker", "no Repo line"),
-])
-def test_target_resolution_prefers_explicit_routes_then_checkout_matches(
-    body: str, files: list[str], own: str, expected: str,
-) -> None:
-    routes = {"app": APP, "tracker": TRACKER}
-    checkout_files = {"app": {"common.py"}, "tracker": {"common.py", "tracker.py"}}
-
-    def exists(repo: str, path: str) -> bool:
-        return path in checkout_files[repo]
-
-    assert issue_spec.target_of(body, files, own, routes, exists, repo_org="example") == expected
-
-
 def test_an_issue_the_earlier_filer_marked_is_read_from_its_body_not_refused_as_a_replacement() -> None:
     """The earlier filer wrote `<!-- praxis-refile:<n>:<64-hex digest> -->` into issues still open.
     The digest names no stored record, so reading it as a replacement key would refuse every one of
@@ -233,3 +201,17 @@ def test_an_issue_the_earlier_filer_marked_is_read_from_its_body_not_refused_as_
     marker = issue_spec.refile_marker(7, "d" * 64)
     keyed = issue_spec.specification(marker, 9, tracker_key=TRACKER, target=APP)
     assert keyed != row and keyed == Issue.from_refile(TRACKER, 9, "d" * 64)
+
+
+def test_exported_contract_refuses_unknown_fields_and_ignored_markdown_metadata() -> None:
+    form = issue_spec.issue_form(
+        "```text\nSize: 99\n```\n\n## Files\n- `src/new.py` (create)\n\n"
+        "## Checks\n- `pytest -q`\n\n## Acceptance\nWorks",
+        APP,
+    )
+    model = issue_spec.IssueContract
+    assert model.model_validate(form).size.effective == 1
+    assert model.model_json_schema()["additionalProperties"] is False
+    with pytest.raises(ValueError, match="extra_forbidden"):
+        model.model_validate({**form, "unknown": True})
+    assert not issue_spec.repo_lines("```text\nRepo: example/worker\n```", repo_org="example")
