@@ -11,13 +11,14 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Any, Protocol, cast, get_args
+from typing import Any, Protocol, cast
 from uuid import uuid4
 
 import yaml
 
 from praxis.process import CommandFailed
-from praxis.records import GateRefusal, Issue, ProbeReport
+from praxis.records import Issue, ProbeReport
+from praxis.run import ReportRefused, refusal_counts
 
 Json = dict[str, Any]
 
@@ -27,14 +28,6 @@ PROBE_FIGURE_POLL_SECONDS = 15
 
 class SafeReason(RuntimeError):
     """A refusal whose reason can be recorded in the qualification log."""
-
-
-class ReportRefused(ValueError):
-    """A probe's report did not prove an outcome."""
-
-    def __init__(self, reason: GateRefusal, detail: str) -> None:
-        super().__init__(f"{reason}: {detail}")
-        self.reason = reason
 
 
 def _failure_fields(exc: BaseException) -> Json:
@@ -49,17 +42,13 @@ def _failure_fields(exc: BaseException) -> Json:
 def probe_envelope(reports: Sequence[Json], ran_at: datetime) -> Json:
     """Summarize each model route's probe, including reports that could not prove an outcome."""
     ok = sum(report.get("ok") is True for report in reports)
-    refusals: dict[str, int] = dict.fromkeys(get_args(GateRefusal), 0)
-    for report in reports:
-        if (reason := report.get("refusal")) in refusals:
-            refusals[reason] += 1
     return {
         "schema_version": 1, "check_id": "praxis_probe",
         "label": "Praxis model routes (probe, no model call)",
         "ran_at": ran_at.isoformat(), "cadence_minutes": None,
         "status": "ok" if reports and ok == len(reports) else "attention",
         "summary": f"{ok} of {len(reports)} models resolve a route and may run now",
-        "refusals": refusals,
+        "refusals": refusal_counts(reports),
         "findings": [
             {"key": str(row.get("model")), "detail": json.dumps(row, sort_keys=True)} for row in reports
         ],

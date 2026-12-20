@@ -16,6 +16,7 @@ from praxis import qualify as q
 from praxis.issue_spec import specification
 from praxis.process import CommandFailed
 from praxis.records import Complexity, Issue, ProbeReport
+from praxis.run import ReportRefused
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 TARGET = "example/repo"
@@ -64,6 +65,16 @@ def test_probe_envelope_counts_only_routes_that_may_run() -> None:
     assert q.probe_envelope([], NOW)["status"] == "attention"
 
 
+def test_probe_routes_counts_run_verdict_missing_refusal() -> None:
+    def probe(_name: str) -> ProbeReport:
+        raise ReportRefused("verdict_missing", "exit 0 with no report")
+
+    envelope = q.probe_routes({"agent": {}}, await_figure=lambda: True, probe=probe, publish=lambda _: None)
+
+    assert findings(envelope)[0]["refusal"] == "verdict_missing"
+    assert envelope["refusals"]["verdict_missing"] == 1
+
+
 def test_probe_routes_records_timeouts_and_missing_reports() -> None:
     calls: list[str] = []
     published: list[q.Json] = []
@@ -77,7 +88,7 @@ def test_probe_routes_records_timeouts_and_missing_reports() -> None:
         if name == "slow":
             raise TimeoutExpired("probe", 1)
         if name == "missing":
-            raise q.ReportRefused("verdict_missing", "exit 0 with no report")
+            raise ReportRefused("verdict_missing", "exit 0 with no report")
         return ProbeReport(kind="probe", model=name, family=None, route="resolved", stop="allowed",
                            sent=False, ok=True)
 
