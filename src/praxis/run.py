@@ -10,14 +10,16 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypeGuard, assert_never
+from typing import Any, Literal, Protocol, TypeGuard, TypeVar, assert_never, get_args
 
 from pydantic import ValidationError
 
+from praxis.github import Transport, close_landed
 from praxis.issue_spec import asks_merge
 from praxis.ledger import (
     CHECKS_REFUSED,
@@ -50,6 +52,7 @@ from praxis.records import (
     CycleReport,
     DoneCheck,
     DoneRefusal,
+    GateRefusal,
     ProbeReport,
     Refused,
     Replacement,
@@ -111,6 +114,28 @@ class Adapters(Protocol):
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]: ...
 
 
+Step = Callable[[dict[str, Any]], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class LandingRoute:
+    """Operator hooks for a route that still needs its own landing and state steps."""
+
+    policy: Callable[[dict[str, Any]], Mapping[str, object]]
+    land: Step
+    state: Step
+
+
+@dataclass(frozen=True)
+class LandingCallbacks:
+    """Credential and route callbacks supplied by the runner's operator."""
+
+    github_token: Callable[[str, dict[str, Any]], str]
+    tracker_repo: str
+    tracker_transport: Transport
+    routes: Mapping[str, LandingRoute] = field(default_factory=dict[str, LandingRoute])
+
+
 class CommandAdapters:
     """JSON stdin/stdout commands supplied by trusted operator configuration.
 
@@ -118,7 +143,7 @@ class CommandAdapters:
     Subprocess groups are killed on timeout so a child cannot continue landing.
     """
     def __init__(self, commands: dict[str, list[str]], timeout_seconds: int, *,
-                 github_token_env: str | None = None) -> None:
+                 github_token_env: str | None = None, landing: LandingCallbacks | None = None) -> None:
         required = {"budget", "draft", "review", "check", "land"}
         optional = {"state", "probe", "release", "close", "file", "redesign"}
         if not required <= set(commands) <= required | optional or not all(map(argv, commands.values())):
@@ -129,8 +154,38 @@ class CommandAdapters:
         self.commands = commands
         self.timeout_seconds = timeout_seconds
         self.github_token_env = github_token_env
+        self.landing = landing
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.landing is not None and step in ("land", "state"):
+            return self.landing_step(self.landing, step, payload)
+        return self.command(step, payload)
+
+    def landing_step(self, callbacks: LandingCallbacks, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        repo = str(payload["repo"])
+        route = callbacks.routes.get(repo)
+        if step == "land" and route is not None:
+            if route.policy(payload)["allowed"] is not True:
+                return {"head": payload["head"], "landed": False, "pushed": False,
+                        "reason": "route policy no longer permits this draft"}
+            return route.land(payload)
+        if step != "state" or "pull" not in payload:
+            return self.command(step, payload)
+        pull = int(payload["pull"])
+        if route is None:
+            answer = self.command(step, payload)
+        elif "reviewed_red_line" not in payload:
+            return {"state": "unknown", "reason": "queue landing recovered without its classification"}
+        else:
+            answer = route.state(payload)
+        item = payload.get("item")
+        if answer.get("state") == "merged" and item and not close_landed(
+                callbacks.tracker_transport, callbacks.tracker_repo,
+                repo=repo, pull=pull, item_tracker=str(item["repo"]), issue=int(item["issue"])):
+            return {"state": "open"}
+        return answer
+
+    def command(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         """The step's result: the child's whole stdout as one JSON object. A child that failed writes
         its `records.StepFailure` there instead (`process.run_step`), which names the failure and
         carries a landing gate's refusal code as `CommandFailed.gate_refusal`; one that wrote no such
@@ -139,10 +194,13 @@ class CommandAdapters:
         # The GitHub token reaches only the steps that call GitHub (process.GITHUB_STEPS), never a
         # model step: every other child gets the bare environment.
         extra = (self.github_token_env,) if step in GITHUB_STEPS and self.github_token_env else ()
+        env = child_environment(extra)
+        if extra and self.landing is not None:
+            env[extra[0]] = self.landing.github_token(step, payload)
         with tempfile.TemporaryFile() as output:
             with subprocess.Popen(self.commands[step], stdin=subprocess.PIPE, stdout=output,
                                   stderr=subprocess.DEVNULL, start_new_session=True,
-                                  env=child_environment(extra)) as proc:
+                                  env=env) as proc:
                 try:
                     proc.communicate(json.dumps(payload).encode(), timeout=self.timeout_seconds)
                 finally:
@@ -159,6 +217,11 @@ class CommandAdapters:
                 failure = StepFailure.model_validate_json(document)
             except ValidationError:
                 failure = StepFailure(failure="unclassified child failure")
+            detail = failure.failure
+            if (step == "draft" and detail.startswith("CommandFailed: git exited ")
+                    and " [remote rejected] " in detail):
+                return {"drafted": False, "pushed": False,
+                        "reason": "draft branch push rejected by GitHub: " + detail}
             raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode, failure.failure,
                                 gate_refusal=failure.gate_refusal)
         result = json.loads(document)
@@ -997,7 +1060,9 @@ def waiver(config: dict[str, Any], models: dict[str, dict[str, Any]],
     return config.get("review_waiver")
 
 
-def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
+def runner(
+    config: dict[str, Any], args: argparse.Namespace, *, landing: LandingCallbacks | None = None,
+) -> Runner:
     """The configured runner. Its orders are fallback lists: the first allowed drafter with an
     allowed opposite-family reviewer runs."""
     from praxis.models import table
@@ -1038,7 +1103,7 @@ def runner(config: dict[str, Any], args: argparse.Namespace) -> Runner:
     drafters, reviewers = roles(config, models, args, draft_order(config, now, models))
     spool = config.get("native", {}).get("trace_spool")
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
-                  CommandAdapters(commands, timeout, github_token_env=token_env),
+                  CommandAdapters(commands, timeout, github_token_env=token_env, landing=landing),
                   lease_seconds=lease, models=models,
                   trace_spool=Path(spool) if spool else None, drafters=drafters, reviewers=reviewers,
                   item=args.item, review_waiver=waiver(config, models, args),
@@ -1059,6 +1124,52 @@ def publisher(native: dict[str, Any]) -> Callable[[dict[str, Any]], tuple[str, s
 
 
 RunReportType = ProbeReport | CanaryReport | CycleReport
+Report = TypeVar("Report", ProbeReport, CanaryReport)
+REPORT_REFUSALS: tuple[GateRefusal, ...] = get_args(GateRefusal)
+
+
+class ReportRefused(ValueError):
+    """A probe or canary child report could not prove an outcome."""
+
+    def __init__(self, reason: GateRefusal, detail: str) -> None:
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+
+
+def refusal_counts(reports: Sequence[Mapping[str, object]]) -> dict[str, int]:
+    """Count report refusals under the same codes the gate uses, including zero counts."""
+    counts: dict[str, int] = dict.fromkeys(REPORT_REFUSALS, 0)
+    for report in reports:
+        reason = report.get("refusal")
+        if reason in counts:
+            counts[str(reason)] += 1
+    return counts
+
+
+def read_report(path: Path, model: type[Report], code: int) -> Report:
+    """Read one typed report and check it against the child's exit status."""
+    try:
+        text = path.read_bytes()
+    except OSError:
+        raise ReportRefused("verdict_missing", f"exit {code} with no report") from None
+    try:
+        report = RUN_REPORT.validate_json(text)
+    except ValidationError as exc:
+        raise ReportRefused("verdict_invalid", f"{exc.error_count()} validation error(s)") from None
+    if not isinstance(report, model):
+        raise ReportRefused("verdict_invalid", f"a {report.kind} report, not a {model.__name__}")
+    if int(not report.ok) != code:
+        raise ReportRefused("verdict_exit_mismatch", f"exit {code} with ok={report.ok}")
+    return report
+
+
+def run_report(command: Sequence[str], model: type[Report], timeout: float) -> Report:
+    """Run a probe or canary command and read its report from a fresh result file."""
+    with tempfile.TemporaryDirectory(prefix="praxis-run-report-") as scratch:
+        document = Path(scratch) / "report.json"
+        ran = subprocess.run([*command, "--result-file", str(document)], capture_output=True, text=True,
+                             timeout=timeout, check=False)
+        return read_report(document, model, ran.returncode)
 
 
 def probe_report(report: dict[str, Any]) -> ProbeReport:
@@ -1080,7 +1191,26 @@ def write_report(path: Path | None, report: RunReportType) -> None:
     partial.replace(path)
 
 
-def main() -> int:
+def run_with_landing(
+    bind: Callable[[dict[str, Any]], LandingCallbacks], argv: Sequence[str] | None = None,
+) -> int:
+    """Run a pass with operator callbacks bound to the loaded configuration."""
+    return main(argv, make_runner=lambda config, args: runner(config, args, landing=bind(config)))
+
+
+def run(config_path: Path, args: Sequence[str], *,
+        bind: Callable[[dict[str, Any]], LandingCallbacks] | None = None) -> int:
+    """Run an explicit operator pass. Claim loops use the long-running entry point."""
+    if not args:
+        raise ValueError("claims run only under the always-on serve step")
+    argv = ["--config", str(config_path), *args]
+    return run_with_landing(bind, argv) if bind is not None else main(argv)
+
+
+def main(
+    argv: Sequence[str] | None = None, *,
+    make_runner: Callable[[dict[str, Any], argparse.Namespace], Runner] | None = None,
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
@@ -1095,14 +1225,14 @@ def main() -> int:
     parser.add_argument("--result-file", type=Path, metavar="PATH",
                         help="write the probe, canary or worker pass report here as one JSON document "
                              "(records.RunReport, run_report.schema.json); stdout stays for people")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.result_file is not None:
         if args.dry_run or args.install_schema or args.admit:
             raise ValueError("--result-file reports a probe, a canary or a worker pass")
         # A file left by an earlier run never reads as this run's report.
         args.result_file.unlink(missing_ok=True)
     config = json.loads(args.config.read_text())
-    run = runner(config, args)
+    run = (make_runner or runner)(config, args)
     ledger = run.ledger
     if (args.probe or args.dry_run or args.canary) and (args.install_schema or args.admit):
         raise ValueError("dry-run and probe cannot install or admit")
