@@ -366,12 +366,14 @@ def read_issue(transport: Transport, tracker: str, number: int) -> dict[str, Any
     return issue
 
 
-def issues_with_label(transport: Transport, tracker: str, label: str) -> list[dict[str, Any]]:
-    """Read a complete, bounded listing of open tracker issues with the given label."""
+def issues_with_label(
+    transport: Transport, tracker: str, label: str, *, state: str = "open",
+) -> list[dict[str, Any]]:
+    """Read a complete, bounded listing of tracker issues with the given label and state filter."""
     issues: list[dict[str, Any]] = []
     seen: set[int] = set()
     for page in range(1, 21):
-        query = urllib.parse.urlencode({"state": "open", "labels": label, "per_page": 100, "page": page})
+        query = urllib.parse.urlencode({"state": state, "labels": label, "per_page": 100, "page": page})
         rows = transport("GET", f"/repos/{tracker}/issues?{query}", None)
         if not _is_list(rows) or len(rows) > 100:
             raise GitHubError("invalid tracker issue listing")
@@ -394,25 +396,13 @@ class IssueTracker:
 
     def __init__(self, transport: Transport, repo: str, label: str) -> None:
         self.transport = transport
+        self.repo = repo
         self.label = label
         self.issues = f"/repos/{repo}/issues"
 
     def marked(self) -> list[dict[str, object]]:
         """Read marked issues in every state, excluding pull requests."""
-        out: list[dict[str, object]] = []
-        page = 1
-        while True:
-            query = urllib.parse.urlencode({
-                "state": "all", "labels": self.label, "per_page": 100, "page": page,
-            })
-            value = self.transport("GET", f"{self.issues}?{query}", None)
-            if not _is_list(value):
-                raise ValueError("tracker issue list response must be an array")
-            rows = cast(list[dict[str, object]], value)
-            out.extend(row for row in rows if "pull_request" not in row)
-            if len(rows) < 100:
-                return out
-            page += 1
+        return issues_with_label(self.transport, self.repo, self.label, state="all")
 
     def create(self, payload: dict[str, object]) -> int:
         number = cast(dict[str, object], self.transport("POST", self.issues, payload)).get("number")

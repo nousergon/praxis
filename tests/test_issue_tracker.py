@@ -3,7 +3,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from praxis.github import IssueTracker
+from praxis.github import GitHubError, IssueTracker
 
 ISSUES = "/repos/example/repo/issues"
 
@@ -29,7 +29,32 @@ def test_marked_follows_full_pages_even_when_pull_requests_are_filtered() -> Non
 
 def test_marked_refuses_a_response_that_is_not_an_array() -> None:
     tracker = IssueTracker(lambda _method, _path, _body: {}, "example/repo", "area:alerts")
-    with pytest.raises(ValueError, match=r"^tracker issue list response must be an array$"):
+    with pytest.raises(GitHubError, match=r"^invalid tracker issue listing$"):
+        tracker.marked()
+
+
+def test_marked_refuses_a_listing_that_requires_a_21st_page() -> None:
+    requested: list[int] = []
+
+    def transport(_method: str, path: str, _body: dict[str, object] | None) -> object:
+        page = int(parse_qs(urlsplit(path).query)["page"][0])
+        requested.append(page)
+        if page == 21:
+            return [{"number": 2001}]
+        first = (page - 1) * 100 + 1
+        return [{"number": number} for number in range(first, first + 100)]
+
+    tracker = IssueTracker(transport, "example/repo", "area:alerts")
+    with pytest.raises(GitHubError, match=r"^tracker issue listing exceeded its page bound$"):
+        tracker.marked()
+    assert requested == list(range(1, 21))
+
+
+def test_marked_refuses_duplicate_issue_numbers_across_pages() -> None:
+    first_page = [{"number": number} for number in range(1, 101)]
+    pages = iter([first_page, [{"number": 100}]])
+    tracker = IssueTracker(lambda _method, _path, _body: next(pages), "example/repo", "area:alerts")
+    with pytest.raises(GitHubError, match=r"^invalid tracker issue number or duplicate listing$"):
         tracker.marked()
 
 
