@@ -129,6 +129,28 @@ def test_red_gate_is_needs_fix_with_its_detail_not_a_chain_error(ledger: Ledger)
     assert "land" not in adapters.effects
 
 
+@pytest.mark.parametrize("refused_step", ["draft", "check"])
+def test_unstarted_gate_code_reaches_the_ledger_from_a_step_result(
+    ledger: Ledger, refused_step: str,
+) -> None:
+    ledger.admit(issue())
+
+    class Unstarted(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == refused_step:
+                result = {"gate_reason_code": "gate_permit_wait_expired"}
+                if step == "draft":
+                    return {**result, "drafted": False, "pushed": False, "reason": "gate never started"}
+                return {**result, "head": HEAD, "passed": False, "reason_code": "gate_could_not_run",
+                        "detail": "gate never started"}
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Unstarted(), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["chain_error"] is False
+    assert row["history"][-1]["evidence"]["gate_reason_code"] == "gate_permit_wait_expired"
+
+
 def test_a_refusal_before_push_is_a_requeueable_needs_fix(ledger: Ledger) -> None:
     ledger.admit(issue())
 

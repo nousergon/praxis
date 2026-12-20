@@ -565,6 +565,51 @@ def test_ci_workflow_unreadable_when_step_output_input_escapes_through_composite
     check_refusal(caught.value, "ci_workflow_unreadable")
 
 
+@pytest.mark.parametrize(
+    "child",
+    [
+        "    - name: ${{ inputs.python }}\n      shell: bash\n      run: ruff check .\n",
+        "    - shell: bash\n      env:\n        OTHER: ${{ inputs.python }}\n      run: ruff check .\n",
+        "    - uses: ${{ inputs.python }}\n",
+        "    - uses: ./.github/actions/nested\n      with:\n        python: ${{ inputs.python }}\n",
+        "    - shell: bash\n      run: echo ${{ inputs.python }}\n",
+    ],
+)
+def test_ci_workflow_unreadable_when_step_output_input_escapes_through_child(child: str) -> None:
+    actions = {
+        ".github/actions/typing/action.yml": SUITE_ACTION + child,
+        ".github/actions/nested/action.yml": SUITE_ACTION,
+    }
+    with pytest.raises(gate.GateCouldNotRun) as caught:
+        gate.ci_step("ci.yml", SUITE_CALLER, "Typing", actions.get)
+    check_refusal(caught.value, "ci_workflow_unreadable")
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        'ruff check "$SUITE_PYTHON"',
+        'basedpyright --pythonpath "$SUITE_PYTHON" "$SUITE_PYTHON"',
+        'basedpyright --pythonpath "$SUITE_PYTHON"/other',
+        "basedpyright --pythonpath '$SUITE_PYTHON'",
+        'basedpyright --verifytypes project # --pythonpath "$SUITE_PYTHON"',
+        'basedpyright --pythonpath "$SUITE_PYTHON" && printenv SUITE_PYTHON',
+    ],
+)
+def test_ci_workflow_unreadable_when_interpreter_is_used_outside_its_argument(script: str) -> None:
+    action = SUITE_ACTION.replace('basedpyright --pythonpath "$SUITE_PYTHON"', script)
+    with pytest.raises(gate.GateCouldNotRun, match="unresolved input can affect another command") as caught:
+        gate.ci_step("ci.yml", SUITE_CALLER, "Typing", lambda _: action)
+    check_refusal(caught.value, "ci_workflow_unreadable")
+
+
+def test_ci_workflow_unreadable_when_opaque_input_has_no_gate_binding() -> None:
+    action = SUITE_ACTION.replace("      env:\n        SUITE_PYTHON: ${{ inputs.python }}\n", "")
+    with pytest.raises(gate.GateCouldNotRun, match="no gate-supplied binding") as caught:
+        gate.ci_step("ci.yml", SUITE_CALLER, "Typing", lambda _: action)
+    check_refusal(caught.value, "ci_workflow_unreadable")
+
+
 def test_suite_python_binding_uses_gate_interpreter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # The quoted phrase and embedded delimiter are data. The parser must reach the end of the call.
     action = (

@@ -429,14 +429,17 @@ COMPOSITE_DEPTH = 4
 
 
 def supplied_interpreter(script: str, key: str) -> bool:
-    """An unresolved interpreter can only supply basedpyright's interpreter argument."""
-    reference = re.compile(rf"\$\{{?{key}\b")
+    """Recognize the literal interpreter argument forms in the supported bash step."""
+    reference = re.compile(rf"\b{key}\b")
+    arguments = r"[ \t\w./=:-]*"
+    interpreter = rf'"\$(?:{key}|\{{{key}(?::\?[^"$`{{}}\\]*)?\}})"'
+    command_line = re.compile(
+        rf"^[ \t]*(?:uv run --frozen )?basedpyright {arguments}"
+        rf"(?<!\S)--pythonpath[ \t]+{interpreter}(?:[ \t]{arguments})?$"
+    )
     lines = [line for line in script.splitlines() if reference.search(line)]
     return bool(lines) and all(
-        TYPING_LINE.match(line)
-        and re.search(rf'\s--pythonpath\s+["\']?\$\{{?{key}\b', line)
-        and len(reference.findall(line)) == 1
-        for line in lines
+        command_line.fullmatch(line) and len(reference.findall(line)) == 1 for line in lines
     )
 
 
