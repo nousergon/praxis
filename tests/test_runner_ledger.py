@@ -239,6 +239,26 @@ def test_order_fit_and_preview_do_not_claim(ledger: Ledger) -> None:
     assert _must_claim(ledger).issue == 1
 
 
+def test_canary_reads_ordered_lane_candidates_and_recorded_outcome(ledger: Ledger) -> None:
+    repo = "example/project"
+    ledger.admit(issue(1, priority=1, marks=("red_line",)))
+    ledger.admit(issue(2, priority=2))
+    ledger.admit(issue(3, priority=3))
+    ledger.admit(replace(issue(4, priority=0), repo="example/other"))
+
+    def candidates() -> list[dict[str, object]]:
+        return ledger.canary_candidates(
+            repo, complexities=["low"], visibilities=["public"], declined=["red_line"], limit=1,
+        )
+
+    assert candidates() == [{"repo": repo, "issue": 2}]
+    claim = _must_claim(ledger, item=f"{repo}#2")
+    assert candidates() == [{"repo": repo, "issue": 3}]
+    ledger.advance(claim, "needs_fix", reason="checks did not pass")
+    assert ledger.recorded_reason(repo, 2) == "checks did not pass"
+    assert ledger.recorded_reason(repo, 99) is None
+
+
 def test_reuse_schema_preserves_legacy_rows(ledger: Ledger) -> None:
     with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute("""INSERT INTO praxis.issue_ledger

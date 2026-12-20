@@ -129,6 +129,28 @@ def test_red_gate_is_needs_fix_with_its_detail_not_a_chain_error(ledger: Ledger)
     assert "land" not in adapters.effects
 
 
+@pytest.mark.parametrize("refused_step", ["draft", "check"])
+def test_unstarted_gate_code_reaches_the_ledger_from_a_step_result(
+    ledger: Ledger, refused_step: str,
+) -> None:
+    ledger.admit(issue())
+
+    class Unstarted(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == refused_step:
+                result = {"gate_reason_code": "gate_permit_wait_expired"}
+                if step == "draft":
+                    return {**result, "drafted": False, "pushed": False, "reason": "gate never started"}
+                return {**result, "head": HEAD, "passed": False, "reason_code": "gate_could_not_run",
+                        "detail": "gate never started"}
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Unstarted(), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["chain_error"] is False
+    assert row["history"][-1]["evidence"]["gate_reason_code"] == "gate_permit_wait_expired"
+
+
 def test_a_refusal_before_push_is_a_requeueable_needs_fix(ledger: Ledger) -> None:
     ledger.admit(issue())
 
@@ -420,7 +442,15 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger: Led
     assert row["receipt"] == {}
 
 
-def test_a_gate_refusal_reaches_the_ledger_as_a_typed_field_from_the_child_record(ledger: Ledger) -> None:
+@pytest.mark.parametrize(("failure", "evidence"), [
+    ("'gate', 0, 'verdict_missing: exit 0 with no document on stdout', gate_refusal='verdict_missing'",
+     {"gate_refusal": "verdict_missing"}),
+    ("'gate', 2, 'workflow text mentions spot_worker_unavailable', reason_code='ci_workflow_unreadable'",
+     {"gate_reason_code": "ci_workflow_unreadable"}),
+])
+def test_a_gate_refusal_reaches_the_ledger_as_a_typed_field_from_the_child_record(
+    ledger: Ledger, failure: str, evidence: dict[str, str],
+) -> None:
     """A check child whose landing gate's document proved no outcome fails with `GateCouldNotRun`;
     its refusal code crosses the step boundary as `StepFailure.gate_refusal` and the chain error's
     needs_fix entry records it as `evidence.gate_refusal`, never parsed back out of the summary.
@@ -433,14 +463,13 @@ def test_a_gate_refusal_reaches_the_ledger_as_a_typed_field_from_the_child_recor
     commands = {step: [sys.executable, "-c", "print(" + repr(json.dumps(Adapters().invoke(step, {}))) + ")"]
                 for step in ("budget", "draft", "review", "check", "land", "state")}
     commands["check"] = [sys.executable, "-c", stepped(
-        "from praxis.process import GateCouldNotRun; raise GateCouldNotRun("
-        "'gate', 0, 'verdict_missing: exit 0 with no document on stdout', gate_refusal='verdict_missing')")]
+        f"from praxis.process import GateCouldNotRun; raise GateCouldNotRun({failure})")]
     ledger.admit(issue())
     assert Runner(ledger, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS).once() == "needs_fix"
     event = ledger.get("example/project", 1)["history"][-1]
     assert event["reason_code"] == "gate_could_not_run"
-    assert event["evidence"] == {"gate_refusal": "verdict_missing"}
-    assert "GateCouldNotRun: gate exited 0: verdict_missing" in event["reason"]
+    assert event["evidence"] == evidence
+    assert "GateCouldNotRun: gate exited " in event["reason"]
 
 
 def test_outer_adapter_scrubs_every_runner_secret_from_every_step(monkeypatch: pytest.MonkeyPatch) -> None:

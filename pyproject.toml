@@ -10,8 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 dependencies = [
-    "psycopg2-binary>=2.9", "nousergon-lib>=0.124.253", "pydantic>=2.11,<3", "markdown-it-py>=4,<5",
-    "PyYAML>=6,<7",
+    "psycopg2-binary>=2.9", "nousergon-lib>=0.124.253", "pydantic>=2.11,<3", "markdown-it-py>=4,<5", "PyYAML>=6,<7",
 ]
 
 [project.scripts]
