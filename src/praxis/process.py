@@ -1,14 +1,17 @@
-"""Minimal child environments; runner credentials never pass through by default."""
+"""Child process boundaries and worker-slot scheduling. Credentials never pass through by default."""
 import fcntl
 import json
 import os
 import re
+import signal
 import sys
 import traceback
 import urllib.error
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator, Mapping, MutableMapping
 from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic
+from typing import Protocol, TypeVar, cast
 
 import praxis
 from praxis.records import GateReasonCode, GateRefusal, StepFailure
@@ -216,3 +219,75 @@ def locked(path: Path) -> Generator[None, None, None]:
     with open(path, "a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
+
+
+class WorkerProcess(Protocol):
+    def poll(self) -> int | None: ...
+
+    def send_signal(self, sig: int, /) -> None: ...
+
+
+Worker = TypeVar("Worker", bound=WorkerProcess)
+
+
+def configured_slots(counts: object, *, max_per_lane: int) -> list[str]:
+    """Expand each configured lane into its worker slots in declaration order."""
+    if not isinstance(counts, dict) or any(
+        type(count) is not int or not 0 <= count <= max_per_lane
+        for count in cast(dict[str, object], counts).values()
+    ):
+        raise ValueError(f"slots must map each lane to a count from 0 to {max_per_lane}")
+    return [lane for lane, count in cast(dict[str, int], counts).items() for _ in range(count)]
+
+
+def seconds_until_tick(now: float, tick_seconds: float) -> float:
+    """Seconds until the next boundary on the shared tick grid."""
+    return tick_seconds - now % tick_seconds
+
+
+def wake_workers(
+    processes: Mapping[int, WorkerProcess], lanes: Mapping[int, str], *,
+    ready: bool, agent_jobs: bool, agent_lanes: Collection[str], drafts: Callable[[str], bool],
+) -> int:
+    """Signal eligible running slots only when intake found work."""
+    if not ready and not agent_jobs:
+        return 0
+    woken = 0
+    for slot, process in processes.items():
+        lane = lanes.get(slot, "")
+        if process.poll() is not None or (not ready and lane not in agent_lanes):
+            continue
+        try:
+            eligible = drafts(lane)
+        except Exception:  # noqa: BLE001 - The worker will resolve its order before claiming.
+            eligible = True
+        if eligible:
+            try:
+                process.send_signal(signal.SIGUSR1)
+            except (OSError, ValueError):
+                continue  # A worker that exited between poll and signal will be restarted.
+            woken += 1
+    return woken
+
+
+def start_workers(
+    lanes: Mapping[int, str], processes: MutableMapping[int, Worker], started: MutableMapping[int, float], *,
+    size_mib: object, room_bytes: int, restart_after_seconds: float, spawn: Callable[[str], Worker],
+    clock: Callable[[], float] = monotonic,
+) -> int:
+    """Start eligible slots within the sampled memory allowance and count those held."""
+    size_bytes = size_mib * 1024 * 1024 if type(size_mib) is int and size_mib > 0 else 0
+    held = 0
+    for slot, lane in lanes.items():
+        process = processes.get(slot)
+        if process is not None and process.poll() is None:
+            continue
+        if slot in started and clock() - started[slot] < restart_after_seconds:
+            continue
+        if not size_bytes or room_bytes < size_bytes:
+            held += 1
+            continue
+        processes[slot] = spawn(lane)
+        started[slot] = clock()
+        room_bytes -= size_bytes
+    return held
