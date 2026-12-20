@@ -102,7 +102,8 @@ CHANGED = "${changed[@]}"
 #: `git diff ... -- <pathspecs>`, or a NUL-separated diff redirected to a file a loop fills from.
 CHANGED_LINES = (
     re.compile(
-        r'git diff --name-only (?:-z )?--diff-filter=AMR (?:FETCH_HEAD|"\$BASE_SHA") HEAD -- '
+        r"git diff --name-only (?:-z )?--diff-filter=AMR "
+        r'(?:FETCH_HEAD|"\$(?:BASE_SHA|PR_BASE|BASE)") HEAD -- '
         r"(.+?)(?:\)|\s>\s*\S+)\s*$",
         re.M,
     ),
@@ -114,6 +115,14 @@ CHANGED_LINES = (
     ),
 )
 RUFF_LINE = re.compile(r"^\s*((?:uv run --frozen )?ruff (?:check|format)\b.*)$", re.M)
+# Supported fetch of the event base before a legacy changed-file list reads FETCH_HEAD.
+FETCH_COMMAND = re.compile(r"\bgit\s+fetch\b")
+FETCH_VARIABLE = r"(?:BASE_REF|BASE_SHA|PR_BASE|BASE)"
+FETCH_BASE = re.compile(
+    r"^\s*(?:if )?git fetch (?:(?:--quiet|--depth=1) )*origin "
+    rf'"\$(?:\{{{FETCH_VARIABLE}\}}|{FETCH_VARIABLE})"(?:\s*;\s*then\b.*)?\s*$',
+    re.M,
+)
 TYPING_LINE = re.compile(r"^\s*(?:uv run --frozen )?basedpyright\b", re.M)
 
 
@@ -269,6 +278,8 @@ def ci_step(workflow: str, text: str, name: str, read: Callable[[str], str | Non
     if len(found) != 1:
         raise unreadable(f"ci step {name!r} is not exactly one scripted step in {workflow} at base")
     job, step = found[0]
+    if any(scope.get("defaults") for scope in (job, document)) or job.get("container"):
+        raise unreadable(f"{where}: job or workflow execution defaults cannot be read exactly")
     scopes = [mapping(scope.get("env", {}), f"{where} job or workflow env") for scope in (job, document)]
     graded = graded_events(document, workflow)
     run = step.get("run")
@@ -276,24 +287,65 @@ def ci_step(workflow: str, text: str, name: str, read: Callable[[str], str | Non
         return composite_script(step, read, {}, where, 0, graded, scopes)
     if not isinstance(run, str):
         raise unreadable(f"{where} is not exactly one scripted step at base")
+    if extra := sorted(set(step) - SCRIPT_STEP_KEYS):
+        raise unreadable(f"{where}: carries {', '.join(extra)}, which the gate cannot read exactly")
+    if step.get("shell", "bash") != "bash":
+        raise unreadable(f"{where}: runs under shell {step['shell']!r}, not bash")
     env = mapping(step.get("env", {}), f"{where} env")
     gate_reads(run, [(scope, {}) for scope in (env, *scopes)], graded, where)
     return run
 
 
+OPTIONAL_BASE_REF = re.compile(r'^if \[ -n "\$\{BASE_REF\}" \]; then[ \t]*$', re.M)
+SHELL_BRANCH = re.compile(r"^[ \t]*(?P<kind>if|elif|else|fi)\b(?P<tail>.*)$", re.M)
+
+
+def optional_fetch(script: str, fetch: re.Match[str], reads: list[int]) -> bool:
+    """Recognize the legacy nonempty-base-ref branch that encloses the fetch and reads."""
+    for guard in OPTIONAL_BASE_REF.finditer(script, 0, fetch.start()):
+        depth = 1
+        for branch in SHELL_BRANCH.finditer(script, guard.end()):
+            kind, tail = branch.group("kind", "tail")
+            if kind == "if" and "; then" in tail and not tail.rstrip().endswith("; fi"):
+                depth += 1
+            elif kind == "fi":
+                depth -= 1
+            if depth == 0 or (depth == 1 and kind in ("elif", "else")):
+                if guard.end() < fetch.start() < reads[0] <= reads[-1] < branch.start():
+                    return True
+                break
+    return False
+
+
 def gate_reads(script: str, scopes: list[tuple[Json, Bindings]], graded: frozenset[str], where: str) -> None:
-    """Pure. Each gate value a script reads (`$BASE_SHA`, `$EVENT_NAME`) must come from the nearest
-    `env` that binds it, innermost first (a step's or composite child's own, then the job's, then the
-    workflow's, as Actions resolves it), and that binding must pass `gate_binding`. A value no scope
-    binds is empty in CI, so it refuses too."""
+    """Resolve the nearest Actions binding for each value the gate substitutes."""
     if EXPRESSION_OPEN in script:
         raise unreadable(f"{where}: script holds an expression the gate does not substitute")
-    for key in GATE_ENV:
-        if re.search(rf"\$\{{?{key}\b", script):
-            unbound: tuple[Json, Bindings] = ({}, {})
-            env, inputs = next(((env, inputs) for env, inputs in scopes if key in env), unbound)
-            label = f"{where} env {key!r}"
-            gate_binding(key, exact_value(env.get(key), inputs, label), graded, label)
+    keys = {key for key in ("BASE_SHA", "EVENT_NAME") if re.search(rf"\$\{{?{key}\b", script)}
+    for key in ("BASE", "PR_BASE"):
+        # These aliases are also used as local shell values. Only bind one from Actions
+        # when the recognized changed-file reader takes it directly.
+        if re.search(rf'(?:git diff --name-only[^\n]*?|scripts/changed_files\.py) ["\']?\${key}\b', script):
+            keys.add(key)
+    optional = False
+    if reads := [match.start() for match in re.finditer(r"\bFETCH_HEAD\b", script)]:
+        fetch = FETCH_BASE.search(script)
+        if fetch is None or fetch.end() > reads[0] or len(FETCH_COMMAND.findall(script)) != 1:
+            raise unreadable(f"{where}: FETCH_HEAD is not fetched from a supported event base")
+        key = next(key for key in GATE_ENV if re.search(rf"\$\{{?{key}\b", fetch[0]))
+        keys.add(key)
+        optional = key == "BASE_REF" and optional_fetch(script, fetch, reads)
+    for key in sorted(keys):
+        unset: tuple[Json, Bindings] = ({}, {})
+        env, inputs = next(((env, inputs) for env, inputs in scopes if key in env), unset)
+        label = f"{where} env {key!r}"
+        gate_binding(
+            key,
+            exact_value(env.get(key), inputs, label),
+            graded,
+            label,
+            optional=optional and key == "BASE_REF",
+        )
 
 
 #: The events on which CI grades a proposed diff, the run the gate stands in for when it grades a
@@ -324,7 +376,9 @@ def graded_events(document: Json, workflow: str) -> frozenset[str]:
     return graded
 
 
-def gate_binding(name: str, contexts: tuple[Context, ...], graded: frozenset[str], where: str) -> None:
+def gate_binding(
+    name: str, contexts: tuple[Context, ...], graded: frozenset[str], where: str, *, optional: bool = False
+) -> None:
     """Require every alternative to mean the supplied value, with coverage on all events."""
     shown = " || ".join(".".join(path) for path in contexts)
     defined: frozenset[str] = frozenset()
@@ -335,6 +389,8 @@ def gate_binding(name: str, contexts: tuple[Context, ...], graded: frozenset[str
                 f"{where}: binds {'.'.join(context)}, which is not what the gate supplies as ${name}"
             )
         defined |= events
+    if optional and graded & defined:
+        return
     if missing := sorted(graded - defined):
         raise unreadable(
             f"{where}: binds {shown}, which Actions leaves empty on {', '.join(missing)}, "
@@ -350,12 +406,18 @@ COMPOSITE_STEP_KEYS = frozenset({"name", "id", "shell", "run", "env", "uses", "w
 #: The keys of the workflow step that calls the action. Its `if` only narrows when CI runs the
 #: step; the gate always runs it, as for a `run` step.
 CALLER_STEP_KEYS = frozenset({"name", "id", "if", "uses", "with"})
+SCRIPT_STEP_KEYS = frozenset({"name", "id", "if", "run", "env", "shell"})
+BASE_EVENT_CONTEXTS = {
+    ("github", "event", "pull_request", "base", "sha"): frozenset({"pull_request", "pull_request_target"}),
+    ("github", "event", "merge_group", "base_sha"): frozenset({"merge_group"}),
+}
 GATE_ENV: dict[str, dict[Context, frozenset[str]]] = {
-    "BASE_SHA": {
-        ("github", "event", "pull_request", "base", "sha"): frozenset(
-            {"pull_request", "pull_request_target"}
-        ),
-        ("github", "event", "merge_group", "base_sha"): frozenset({"merge_group"}),
+    "BASE_SHA": BASE_EVENT_CONTEXTS,
+    "PR_BASE": BASE_EVENT_CONTEXTS,
+    "BASE": BASE_EVENT_CONTEXTS,
+    "BASE_REF": {
+        ("github", "base_ref"): frozenset({"pull_request", "pull_request_target"}),
+        ("github", "event", "merge_group", "base_ref"): frozenset({"merge_group"}),
     },
     "EVENT_NAME": {("github", "event_name"): PROPOSED_DIFF_EVENTS},
 }
@@ -764,7 +826,14 @@ def require_gate_python(python: Path, base: str) -> None:
         text = command(["git", "show", f"{base}:pyproject.toml"])
     except subprocess.CalledProcessError:
         return
-    tool = cast(Json, tomllib.loads(text).get("tool") or {})
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise GateCouldNotRun(
+            "could not read the declared test interpreter", "gate_step_failed", step="tests"
+        ) from exc
+    try:
+        tool = cast(Json, tomllib.loads(text).get("tool") or {})
+    except tomllib.TOMLDecodeError as exc:
+        raise GateCouldNotRun("invalid base Python configuration", "gate_step_failed", step="tests") from exc
     declared = cast(Json, tool.get("basedpyright") or {}).get("pythonVersion")
     if not isinstance(declared, str):
         return
@@ -943,12 +1012,22 @@ class GateRunner:
                     text = command(["git", "show", f"{base}:{check['workflow']}"])
                 except subprocess.CalledProcessError as exc:
                     raise unreadable(f"ci workflow {check['workflow']} is not in the base commit") from exc
+                except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+                    raise unreadable(f"ci workflow {check['workflow']} could not be read at base") from exc
 
                 def at_base(path: str) -> str | None:
-                    found = subprocess.run(
-                        ["git", "show", f"{base}:{path}"], capture_output=True, text=True, check=False
-                    )
-                    return found.stdout if found.returncode == 0 else None
+                    try:
+                        return subprocess.run(
+                            ["git", "show", f"{base}:{path}"],
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                            timeout=60,
+                        ).stdout
+                    except subprocess.CalledProcessError:
+                        return None
+                    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+                        raise unreadable(f"local action {path} could not be read at base") from exc
 
                 script = ci_step(check["workflow"], text, check["step"], at_base)
                 self.refuse_runtime_download(check["step"], script)

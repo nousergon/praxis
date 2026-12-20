@@ -415,8 +415,8 @@ GATE_REASON_CODES: tuple[GateReasonCode, ...] = get_args(GateReasonCode)
 
 
 class GateNoVerdict(BaseModel):
-    """A landing gate's document when it could not judge the draft (any exit other than 0, 1 and
-    `process.GATE_NOT_STARTED`): the step that could not run, and why."""
+    """A landing gate's document when it could not judge the draft (any exit other than 0 or 1): the step
+    that could not run, and why."""
     model_config = CONTRACT
     outcome: Literal["could_not_run"]
     could_not_run: Text
@@ -712,6 +712,7 @@ REPORT_LINE: TypeAdapter[PhaseReport | OtherReport] = TypeAdapter(
 DONE_REFUSAL: TypeAdapter[DoneRefusal] = TypeAdapter(DoneRefusal)
 REPLACEMENT_REFUSAL: TypeAdapter[ReplacementRefusal] = TypeAdapter(ReplacementRefusal)
 FILE_RECEIPT: TypeAdapter[FileReceipt] = TypeAdapter(FileReceipt)
+GATE_REASON_CODE: TypeAdapter[GateReasonCode] = TypeAdapter(GateReasonCode)
 GATE_REFUSAL: TypeAdapter[GateRefusal] = TypeAdapter(GateRefusal)
 WORK_POLICY: TypeAdapter[WorkPolicySpec] = TypeAdapter(WorkPolicy)
 LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)

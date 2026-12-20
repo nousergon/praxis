@@ -943,10 +943,10 @@ class Runner:
                 self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True, evidence=(
                     {"invalid_verdicts": exc.invalid_verdicts, "failed_reviewers": exc.failures}
                     if isinstance(exc, ReviewUnavailable) else
-                    {
+                    ({
                         **({"gate_refusal": exc.gate_refusal} if exc.gate_refusal else {}),
                         **({"gate_reason_code": exc.reason_code} if exc.reason_code else {}),
-                    } if isinstance(exc, CommandFailed) else None))
+                    } or None) if isinstance(exc, CommandFailed) else None))
             except LostLease:
                 self.ledger.recover()
                 outcome = "lease_lost"

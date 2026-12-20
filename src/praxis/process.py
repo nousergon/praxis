@@ -192,7 +192,6 @@ class GateNotStarted(RuntimeError):
     host gave up queueing (GATE_NOT_STARTED). It judged nothing, so it is neither a red verdict,
     a gate that ran out of its own time, nor a gate that could not run."""
 
-
     def __init__(self, message: str, reason_code: GateReasonCode | None = None) -> None:
         super().__init__(message)
         self.reason_code: GateReasonCode | None = reason_code

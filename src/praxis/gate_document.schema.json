@@ -2,7 +2,7 @@
   "$defs": {
     "GateNoVerdict": {
       "additionalProperties": false,
-      "description": "A landing gate's document when it could not judge the draft (any exit other than 0, 1 and\n`process.GATE_NOT_STARTED`): the step that could not run, and why.",
+      "description": "A landing gate's document when it could not judge the draft (any exit other than 0 or 1): the step\nthat could not run, and why.",
       "properties": {
         "could_not_run": {
           "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",

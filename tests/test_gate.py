@@ -296,7 +296,7 @@ def test_ci_step_moved_into_a_local_composite_action_is_read_from_the_action() -
     ) == gate.ci_step("ci.yml", TYPING_GUARD_CALLER, name, files.get)
     for context, match in (
         ("github.event_name", "env 'BASE_SHA': binds github.event_name, which is not what the gate supplies"),
-        ("github.base_ref", "is not a context the gate stands in for"),
+        ("github.base_ref", r"binds github\.base_ref, which is not what the gate supplies"),
     ):
         with pytest.raises(gate.GateCouldNotRun, match=match):
             gate.ci_step("ci.yml", caller(context), name, files.get)
@@ -665,8 +665,11 @@ jobs:
       - name: Lint
         run: uv run --frozen ruff check --select F821 .
       - name: Type check
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
+          git fetch --quiet origin "${BASE_REF}"
           pip install --quiet basedpyright==1.40.2 ruff==0.14.14
           basedpyright --baselinemode=auto --pythonpath "$(command -v python)"
           mapfile -t changed < <(git diff --name-only --diff-filter=AMR FETCH_HEAD HEAD -- '*.py')
@@ -714,8 +717,7 @@ def test_a_clean_base_whose_basedpyright_writes_no_baseline_is_an_empty_baseline
 
     def stand_in(code: int) -> None:
         (tools / "basedpyright").write_text(
-            f"#!{sys.executable}\nimport sys\n"
-            f"sys.exit(0 if '--version' in sys.argv else {code})\n"
+            f"#!{sys.executable}\nimport sys\nsys.exit(0 if '--version' in sys.argv else {code})\n"
         )
         (tools / "basedpyright").chmod(0o755)
 
@@ -762,3 +764,75 @@ def test_gate_python_version_mismatch_uses_the_repository_declaration(
     with pytest.raises(gate.GateCouldNotRun, match=r"expected Python 3\.12.*3\.11") as caught:
         gate.require_gate_python(tmp_path / "bin" / "python", "base")
     check_refusal(caught.value, "gate_python_version_mismatch")
+
+
+@pytest.mark.parametrize("binding", ["github.base_ref", "github.event.merge_group.base_sha"])
+@pytest.mark.parametrize("variable", ["BASE", "PR_BASE"])
+def test_ci_workflow_unreadable_when_changed_files_use_another_base(binding: str, variable: str) -> None:
+    workflow = (
+        "on: pull_request\njobs:\n  ci:\n    steps:\n      - name: Check\n"
+        f"        env:\n          {variable}: ${{{{ {binding} }}}}\n"
+        f'        run: git diff --name-only "${variable}" HEAD\n'
+    )
+    with pytest.raises(gate.GateCouldNotRun) as caught:
+        gate.ci_step("ci.yml", workflow, "Check")
+    check_refusal(caught.value, "ci_workflow_unreadable")
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        "        shell: python\n",
+        "        working-directory: src\n",
+        "        continue-on-error: true\n",
+    ],
+)
+def test_ci_workflow_unreadable_when_plain_step_changes_execution(settings: str) -> None:
+    workflow = "on: pull_request\njobs:\n  ci:\n    steps:\n      - name: Check\n        run: ruff check .\n"
+    with pytest.raises(gate.GateCouldNotRun) as caught:
+        gate.ci_step("ci.yml", workflow + settings, "Check")
+    check_refusal(caught.value, "ci_workflow_unreadable")
+
+
+def test_ci_workflow_unreadable_when_fetch_head_has_no_trusted_fetch() -> None:
+    workflow = CI_WORKFLOW.replace('git fetch --quiet origin "${BASE_REF}"\n', "")
+    with pytest.raises(gate.GateCouldNotRun, match="FETCH_HEAD") as caught:
+        gate.ci_step("ci.yml", workflow, "Type check")
+    check_refusal(caught.value, "ci_workflow_unreadable")
+
+
+def test_partial_event_base_ref_requires_a_guard_around_fetch_and_reads() -> None:
+    workflow = CI_WORKFLOW.replace("on: pull_request", "on: [pull_request, merge_group]")
+    with pytest.raises(gate.GateCouldNotRun, match="empty on merge_group") as caught:
+        gate.ci_step("ci.yml", workflow, "Type check")
+    check_refusal(caught.value, "ci_workflow_unreadable")
+
+    start = workflow.index('          git fetch')
+    end = workflow.index("          if [", start)
+    body = workflow[start:end]
+    guarded = (
+        workflow[:start]
+        + '          if [ -n "${BASE_REF}" ]; then\n'
+        + "".join(f"  {line}" for line in body.splitlines(keepends=True))
+        + "          fi\n"
+        + workflow[end:]
+    )
+    assert gate.ci_step("ci.yml", guarded, "Type check")
+
+
+def test_local_base_fallback_needs_no_actions_binding() -> None:
+    workflow = """\
+on: pull_request
+jobs:
+  ci:
+    steps:
+      - name: Check
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          export BASE_SHA="${PR_BASE:-$BASE_SHA}"
+          mapfile -t changed < <(git diff --name-only --diff-filter=AMR "$BASE_SHA" HEAD -- '*.py')
+          ruff check "${changed[@]}"
+"""
+    script = gate.ci_step("ci.yml", workflow, "Check")
+    assert gate.ci_commands(script, "Check")[1] == ["*.py"]

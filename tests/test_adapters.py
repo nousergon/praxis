@@ -1307,11 +1307,16 @@ def test_a_host_that_gave_up_queueing_is_a_gate_not_started_not_a_chain_error(
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    adapter.config["routes"]["example/project"]["check"] = gate_script(
-        0.0, 0.0, start=False, code=GATE_NOT_STARTED, said="gate_permit_wait_expired: waited 420s")
+    body = json.dumps({"outcome": "could_not_run", "could_not_run": "gate permit",
+                       "reason": "waited 420s", "reason_code": "gate_permit_wait_expired"})
+    gate_says(adapter, body, GATE_NOT_STARTED)
     result = adapter.invoke("check", p)
     assert result["passed"] is False
-    assert result["detail"] == "the landing gate did not start: gate_permit_wait_expired: waited 420s"
+    assert result["detail"] == "the landing gate did not start: banner"
+    assert result["gate_reason_code"] == "gate_permit_wait_expired"
+    fresh = GitAdapters(adapter.config)
+    draft = fresh.invoke("draft", {**payload(), "claim": "queued-claim"})
+    assert draft["drafted"] is False and draft["gate_reason_code"] == "gate_permit_wait_expired"
 
 
 def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(
