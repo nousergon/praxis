@@ -757,6 +757,16 @@ class Ledger:
             WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL
             ORDER BY priority,since,repo,issue LIMIT %s""", (ENGINE, limit))
 
+    def canary_candidates(self, tracker_key: str, *, complexities: list[object], visibilities: list[object],
+                          declined: list[str], limit: int) -> list[dict[str, object]]:
+        """List ready, unleased items with files that match the canary lane's filters."""
+        return self._execute(f"""SELECT repo, issue FROM praxis.issue_ledger
+          WHERE engine=%s AND stage='ready' AND holder='' AND lease_until IS NULL AND repo=%s
+            AND jsonb_array_length(coalesce(specification->'files','[]'::jsonb))>0
+            AND {lane_takes('%s', '%s', '%s::text[]')}
+          ORDER BY priority,since,repo,issue LIMIT %s""",
+                             (ENGINE, tracker_key, complexities, visibilities, declined, declined, limit))
+
     def publish(self, decide: Callable[[dict[str, Any]], tuple[str, str]], limit: int = 500) -> int:
         """Decide visibility for unleased ready items and agent jobs whose current specification
         has no verdict, recording it with its reason and the digest of the exact specification decided.
@@ -790,6 +800,12 @@ class Ledger:
         if not rows:
             raise KeyError((repo, issue))
         return rows[0]
+
+    def recorded_reason(self, repo: str, issue: int) -> str | None:
+        """Read the item's current reason, if the item exists."""
+        rows = self._execute("SELECT reason FROM praxis.issue_ledger WHERE repo=%s AND issue=%s",
+                             (repo, issue))
+        return str(rows[0]["reason"]) if rows else None
 
     def claim(self, lease_seconds: int, *,
               complexities: tuple[str, ...] = ("low", "mid", "high"), lane: str = "codex",
