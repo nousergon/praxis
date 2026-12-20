@@ -1312,7 +1312,7 @@ def test_a_host_that_gave_up_queueing_is_a_gate_not_started_not_a_chain_error(
     gate_says(adapter, body, GATE_NOT_STARTED)
     result = adapter.invoke("check", p)
     assert result["passed"] is False
-    assert result["detail"] == "the landing gate did not start: banner"
+    assert result["detail"] == "the landing gate did not start: waited 420s: banner"
     assert result["gate_reason_code"] == "gate_permit_wait_expired"
     fresh = GitAdapters(adapter.config)
     draft = fresh.invoke("draft", {**payload(), "claim": "queued-claim"})

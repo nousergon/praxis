@@ -986,8 +986,11 @@ class GitAdapters:
         except CommandFailed as exc:
             if exc.returncode == GATE_NOT_STARTED:
                 unstarted = gate_document(exc.output, exc.returncode)
-                code = unstarted.reason_code if isinstance(unstarted, GateNoVerdict) else None
-                raise GateNotStarted(f"the landing gate did not start: {exc.detail}", code) from exc
+                summary = "the landing gate did not start"
+                if isinstance(unstarted, GateNoVerdict):
+                    raise GateNotStarted(led(f"{summary}: {unstarted.reason}", exc.detail),
+                                         unstarted.reason_code) from exc
+                raise GateNotStarted(f"{summary}: {exc.detail}") from exc
             output, failed = exc.output, exc
         document = gate_document(output, failed.returncode)
         if isinstance(document, GatePassed):

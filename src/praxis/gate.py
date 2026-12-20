@@ -120,7 +120,7 @@ FETCH_COMMAND = re.compile(r"\bgit\s+fetch\b")
 FETCH_VARIABLE = r"(?:BASE_REF|BASE_SHA|PR_BASE|BASE)"
 FETCH_BASE = re.compile(
     r"^\s*(?:if )?git fetch (?:(?:--quiet|--depth=1) )*origin "
-    rf'"\$(?:\{{{FETCH_VARIABLE}\}}|{FETCH_VARIABLE})"(?:\s*;\s*then\b.*)?\s*$',
+    rf'"\$(?:\{{(?P<braced>{FETCH_VARIABLE})\}}|(?P<bare>{FETCH_VARIABLE}))"(?:\s*;\s*then\b.*)?\s*$',
     re.M,
 )
 TYPING_LINE = re.compile(r"^\s*(?:uv run --frozen )?basedpyright\b", re.M)
@@ -321,6 +321,9 @@ def gate_reads(script: str, scopes: list[tuple[Json, Bindings]], graded: frozens
     """Resolve the nearest Actions binding for each value the gate substitutes."""
     if EXPRESSION_OPEN in script:
         raise unreadable(f"{where}: script holds an expression the gate does not substitute")
+    for key in GATE_SUPPLIED:
+        if any(key in env for env, _ in scopes) and not supplied_interpreter(script, key):
+            raise unreadable(f"{where} env {key!r}: binding can affect another command")
     keys = {key for key in ("BASE_SHA", "EVENT_NAME") if re.search(rf"\$\{{?{key}\b", script)}
     for key in ("BASE", "PR_BASE"):
         # These aliases are also used as local shell values. Only bind one from Actions
@@ -332,7 +335,7 @@ def gate_reads(script: str, scopes: list[tuple[Json, Bindings]], graded: frozens
         fetch = FETCH_BASE.search(script)
         if fetch is None or fetch.end() > reads[0] or len(FETCH_COMMAND.findall(script)) != 1:
             raise unreadable(f"{where}: FETCH_HEAD is not fetched from a supported event base")
-        key = next(key for key in GATE_ENV if re.search(rf"\$\{{?{key}\b", fetch[0]))
+        key = fetch.group("braced") or fetch.group("bare")
         keys.add(key)
         optional = key == "BASE_REF" and optional_fetch(script, fetch, reads)
     for key in sorted(keys):
@@ -516,11 +519,7 @@ def composite_script(
         for key, value in env.items():
             env_label = f"{label} env {key!r}"
             if key in GATE_SUPPLIED:
-                used = input_reads(value, unresolved, env_label)
-                if used:
-                    if not isinstance(run, str) or not supplied_interpreter(run, key):
-                        raise unreadable(f"{env_label}: unresolved input can affect another command")
-                    supplied.update(used)
+                supplied.update(input_reads(value, unresolved, env_label))
             else:
                 gate_binding(key, exact_value(value, bound, env_label), graded, env_label)
         if isinstance(run, str) and nested is None and "with" not in child:

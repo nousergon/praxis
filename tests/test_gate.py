@@ -598,8 +598,26 @@ def test_ci_workflow_unreadable_when_step_output_input_escapes_through_child(chi
 )
 def test_ci_workflow_unreadable_when_interpreter_is_used_outside_its_argument(script: str) -> None:
     action = SUITE_ACTION.replace('basedpyright --pythonpath "$SUITE_PYTHON"', script)
-    with pytest.raises(gate.GateCouldNotRun, match="unresolved input can affect another command") as caught:
+    with pytest.raises(gate.GateCouldNotRun, match="binding can affect another command") as caught:
         gate.ci_step("ci.yml", SUITE_CALLER, "Typing", lambda _: action)
+    check_refusal(caught.value, "ci_workflow_unreadable")
+
+
+def test_ci_workflow_unreadable_when_a_plain_step_uses_the_interpreter_as_a_launcher() -> None:
+    workflow = """\
+on: pull_request
+jobs:
+  ci:
+    steps:
+      - name: Typing
+        env:
+          SUITE_PYTHON: ${{ steps.setup.outputs.python }}
+        run: |
+          "$SUITE_PYTHON" -m ruff check .
+          basedpyright --pythonpath /toolchain/python
+"""
+    with pytest.raises(gate.GateCouldNotRun, match="binding can affect another command") as caught:
+        gate.ci_step("ci.yml", workflow, "Typing")
     check_refusal(caught.value, "ci_workflow_unreadable")
 
 
@@ -842,6 +860,19 @@ def test_ci_workflow_unreadable_when_plain_step_changes_execution(settings: str)
 def test_ci_workflow_unreadable_when_fetch_head_has_no_trusted_fetch() -> None:
     workflow = CI_WORKFLOW.replace('git fetch --quiet origin "${BASE_REF}"\n', "")
     with pytest.raises(gate.GateCouldNotRun, match="FETCH_HEAD") as caught:
+        gate.ci_step("ci.yml", workflow, "Type check")
+    check_refusal(caught.value, "ci_workflow_unreadable")
+
+
+def test_fetch_head_binding_uses_the_fetch_argument() -> None:
+    workflow = CI_WORKFLOW.replace(
+        "BASE_REF: ${{ github.base_ref }}",
+        "BASE_REF: invalid-ref\n          BASE_SHA: ${{ github.event.pull_request.base.sha }}",
+    ).replace(
+        'git fetch --quiet origin "${BASE_REF}"',
+        'if git fetch --quiet origin "${BASE_REF}"; then echo "$BASE_SHA"; fi',
+    )
+    with pytest.raises(gate.GateCouldNotRun, match="BASE_REF") as caught:
         gate.ci_step("ci.yml", workflow, "Type check")
     check_refusal(caught.value, "ci_workflow_unreadable")
 
