@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import pkgutil
+import sys
 from pathlib import Path
 from types import ModuleType
 from typing import get_args, get_type_hints
@@ -48,7 +49,7 @@ def test_discovery_reaches_the_package_root_and_nested_modules(
     (tmp_path / "pkgfix" / "__init__.py").write_text(source.format("RootLedger"))
     (nested / "__init__.py").write_text("")
     (nested / "deep.py").write_text(source.format("DeepLedger"))
-    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
     found = ledger_protocols(importlib.import_module("pkgfix"))
     assert sorted(p.__name__ for p in found) == ["DeepLedger", "RootLedger"]
 
