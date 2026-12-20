@@ -34,6 +34,7 @@ private copy is deleted in the same change that starts using the package.
   merge, or computes a reported number. A test fails if such a path calls a model.
 - Fail closed: an unknown is a refusal with a recorded reason, never headroom.
 - Run before pushing: `ruff check . && pytest -q && python scripts/check_publication.py`
+- Run before pushing: `python -m nousergon_lib.principles_review --repo . --base "$(git rev-parse origin/main)" --head "$(git rev-parse HEAD)"`
 
 ## Staying small
 
