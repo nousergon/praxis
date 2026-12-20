@@ -9,12 +9,12 @@ from pathlib import Path
 from typing import Protocol, TypeVar, cast, get_args
 
 from praxis.issue_spec import repo_lines
-from praxis.ledger import VISIBILITY, RequeueOutcome
-from praxis.records import CanaryReport, Complexity, GateRefusal
+from praxis.ledger import Ledger, RequeueOutcome
+from praxis.records import CanaryReport, Complexity
+from praxis.run import ReportRefused, refusal_counts
 
 Json = dict[str, object]
 ReceiptPath = Callable[[str], Path]
-Query = Callable[[str, tuple[object, ...]], list[Json]]
 FailureFields = Callable[[Exception], Json]
 
 AUTO_ITEM = "auto"
@@ -23,22 +23,6 @@ PROBE_FAILED = "not run: probe --send failed"
 NO_OUTCOME = (None, "started", "budget_stop", "setup_hold", "idle", PROBE_FAILED)
 NO_CHANGE_REASON = "draft refused before push: draft made no changes: the drafter says done"
 CANARY_CANDIDATE_LIMIT = 20
-CANARY_CANDIDATES = f"""SELECT repo, issue FROM praxis.issue_ledger
-  WHERE engine='praxis-run' AND stage='ready' AND holder='' AND lease_until IS NULL AND repo=%s
-    AND jsonb_array_length(coalesce(specification->'files','[]'::jsonb))>0
-    AND specification->>'complexity'=ANY(%s) AND {VISIBILITY}=ANY(%s)
-    AND (cardinality(%s::text[])=0 OR jsonb_typeof(specification->'marks')='array'
-         AND NOT (specification->'marks') ?| %s::text[])
-  ORDER BY priority,since,repo,issue LIMIT %s"""
-CANARY_REASON = "SELECT reason FROM praxis.issue_ledger WHERE repo=%s AND issue=%s"
-
-
-class ReportRefused(ValueError):
-    """The child report could not prove an outcome."""
-
-    def __init__(self, reason: GateRefusal, detail: str) -> None:
-        super().__init__(f"{reason}: {detail}")
-        self.reason = reason
 
 
 class CanaryChild(Protocol):
@@ -63,15 +47,6 @@ class CanaryRun:
     failure_fields: FailureFields
 
 
-def _refusal_counts(reports: list[Json]) -> dict[str, int]:
-    counts: dict[str, int] = dict.fromkeys(get_args(GateRefusal), 0)
-    for report in reports:
-        reason = report.get("refusal")
-        if reason in counts:
-            counts[str(reason)] += 1
-    return counts
-
-
 def canary_envelope(report: Json) -> Json:
     """One canary's check envelope. A success requires a successful probe and a landed item."""
     ok = report.get("ok") is True and report.get("canary") == "landed"
@@ -79,7 +54,7 @@ def canary_envelope(report: Json) -> Json:
         "schema_version": 1, "check_id": "praxis_canary", "label": "Praxis family switch-on canary",
         "ran_at": report.get("ran_at"), "cadence_minutes": None, "status": "ok" if ok else "attention",
         "summary": f"{report.get('model')} on {report.get('item')}: {report.get('canary', 'no outcome')}",
-        "refusals": _refusal_counts([report]),
+        "refusals": refusal_counts([report]),
         "findings": [{"key": "report", "detail": json.dumps(report, sort_keys=True)}],
     }
 
@@ -94,7 +69,7 @@ def canaries_envelope(reports: list[Json]) -> Json:
         "ran_at": max((str(part["ran_at"] or "") for part in parts), default=None),
         "status": "ok" if all(part["status"] == "ok" for part in parts) else "attention",
         "summary": "; ".join(str(part["summary"]) for part in parts),
-        "refusals": _refusal_counts(reports),
+        "refusals": refusal_counts(reports),
         "findings": [
             {"key": str(report.get("model")), "detail": json.dumps(report, sort_keys=True)}
             for report in reports
@@ -135,14 +110,15 @@ def canary_receipt(path: Path, item: str, version: str = "") -> Json | None:
 
 
 def canary_item(config: Mapping[str, object], model: str, *, tracker_key: str, tracker_org: str,
-                query: Query, read_issue: Callable[[int], Mapping[str, object]]) -> str | None:
+                ledger: Ledger, read_issue: Callable[[int], Mapping[str, object]]) -> str | None:
     """Choose the first claimable candidate whose issue names a repository."""
     row = cast(Json, cast(dict[str, object], config["models"])[model])
     declined = [str(mark) for mark in cast(list[object], row.get("decline") or [])]
-    rows = query(CANARY_CANDIDATES, (
-        tracker_key, list(cast(list[object], row.get("draft") or get_args(Complexity))),
-        list(cast(list[object], row.get("visibility") or [])), declined, declined, CANARY_CANDIDATE_LIMIT,
-    ))
+    rows = ledger.canary_candidates(
+        tracker_key, complexities=list(cast(list[object], row.get("draft") or get_args(Complexity))),
+        visibilities=list(cast(list[object], row.get("visibility") or [])),
+        declined=declined, limit=CANARY_CANDIDATE_LIMIT,
+    )
     for candidate in rows:
         issue = int(cast("str | int", candidate["issue"]))
         if repo_lines(str(read_issue(issue).get("body") or ""), repo_org=tracker_org):
@@ -248,11 +224,10 @@ def canary_requeue(item: str, *, requeue_outcomes: RequeueOutcomes, environment:
         return None
 
 
-def ledger_reason(item: str, *, query: Query, failure_fields: FailureFields) -> str | None:
+def ledger_reason(item: str, *, ledger: Ledger, failure_fields: FailureFields) -> str | None:
     """Read a failed item's recorded reason, returning None if it cannot be read."""
     try:
-        rows = query(CANARY_REASON, _item_key(item))
-        return str(rows[0]["reason"]) if rows else None
+        return ledger.recorded_reason(*_item_key(item))
     except Exception as exc:  # noqa: BLE001 - the receipt records the reason as unknown.
         _log_error("reason", exc, failure_fields)
         return None

@@ -13,8 +13,9 @@ from typing import cast
 import pytest
 
 from praxis import canary
-from praxis.ledger import VISIBILITY, RequeueOutcome
+from praxis.ledger import ENGINE, VISIBILITY, Ledger, RequeueOutcome
 from praxis.records import CanaryReport, GateRefusal, ProbeReport
+from praxis.run import ReportRefused
 
 ITEM = "example/repo#1"
 NOW = datetime(2025, 1, 1, tzinfo=UTC)
@@ -155,11 +156,11 @@ def test_child_timeout_is_recorded_and_the_receipt_is_reused(run: canary.CanaryR
     ("verdict_invalid", "a probe report, not a CanaryReport"),
     ("verdict_exit_mismatch", "exit 1 with ok=True"),
 ])
-def test_refused_child_report_counts_as_no_outcome(
+def test_run_report_refusal_is_recorded_on_canary_receipt(
     run: canary.CanaryRun, reason: GateRefusal, detail: str,
 ) -> None:
     def execute(*_: object) -> CanaryReport:
-        raise canary.ReportRefused(reason, detail)
+        raise ReportRefused(reason, detail)
 
     envelope = canary.run_canary(config(), replace(run, execute=execute), lambda _: None)
     receipt = read(run.receipt_path("a"))
@@ -214,19 +215,24 @@ def test_landed_auto_receipt_is_spent_only_on_its_pin(tmp_path: Path) -> None:
     assert canary.canary_receipt(path, "auto", "pin2+config1") is None
 
 
-def test_auto_canary_chooses_first_ready_candidate_with_repo_line(run: canary.CanaryRun) -> None:
+def test_auto_canary_chooses_first_ready_candidate_with_repo_line(
+    run: canary.CanaryRun, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     model_config = {"models": {"a": {"draft": ["low", "mid"], "visibility": ["private"]}}}
     bodies = {7: "## Files\n`a.py`\n", 9: "Repo: target\n\n## Files\n`a.py`\n"}
     calls: list[list[str]] = []
 
     def query(sql: str, params: tuple[object, ...]) -> list[canary.Json]:
-        assert params[:3] == ("repo", ["low", "mid"], ["private"])
+        assert params[:4] == (ENGINE, "repo", ["low", "mid"], ["private"])
         assert "jsonb_array_length" in sql and "ORDER BY priority,since,repo,issue" in sql
         return [{"repo": "repo", "issue": n} for n in bodies]
 
+    ledger = Ledger("")
+    monkeypatch.setattr(ledger, "_execute", query)
+
     def choose(model: str) -> str | None:
         return canary.canary_item(model_config, model, tracker_key="repo", tracker_org="example",
-                                  query=query, read_issue=lambda number: {"body": bodies[number]})
+                                  ledger=ledger, read_issue=lambda number: {"body": bodies[number]})
 
     def execute(args: list[str], _: float) -> CanaryReport:
         calls.append(args)
@@ -238,18 +244,21 @@ def test_auto_canary_chooses_first_ready_candidate_with_repo_line(run: canary.Ca
     assert canary.run_canary(config("auto"), run, lambda _: None) == first and len(calls) == 1
 
 
-def test_auto_candidate_query_uses_claim_visibility_and_declined_marks() -> None:
+def test_auto_candidate_query_uses_claim_visibility_and_declined_marks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def query(sql: str, params: tuple[object, ...]) -> list[canary.Json]:
         assert f"{VISIBILITY}=ANY(%s)" in sql
         assert "specification->>'visibility'=ANY(%s)" not in sql
         assert "?| %s::text[]" in sql
-        assert params[2:5] == (["public"], ["red_line"], ["red_line"])
-        assert params[-1] == 20
+        assert params == (ENGINE, "repo", ["low"], ["public"], ["red_line"], ["red_line"], 20)
         return []
 
+    ledger = Ledger("")
+    monkeypatch.setattr(ledger, "_execute", query)
     models = {"models": {"a": {"draft": ["low"], "visibility": ["public"], "decline": ["red_line"]}}}
     assert canary.canary_item(models, "a", tracker_key="repo", tracker_org="example",
-                              query=query, read_issue=lambda _: pytest.fail("no candidate")) is None
+                              ledger=ledger, read_issue=lambda _: pytest.fail("no candidate")) is None
 
 
 def test_auto_canary_without_candidate_idles_and_runs_nothing(run: canary.CanaryRun) -> None:
@@ -308,18 +317,24 @@ def test_idle_auto_canary_looks_again_after_retry_delay(run: canary.CanaryRun) -
     assert not canary.canary_due(config("auto"), due, run.receipt_path)
 
 
-def test_found_done_auto_canary_looks_again_on_same_pin(run: canary.CanaryRun) -> None:
+def test_found_done_auto_canary_looks_again_on_same_pin(
+    run: canary.CanaryRun, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     done = canary.NO_CHANGE_REASON + ": report.py already implements it"
     failed = "draft refused before push: draft checks red: tests red"
     reasons = {1: done, 2: failed}
     picks = iter([ITEM, "example/repo#2"])
 
     def query(sql: str, params: tuple[object, ...]) -> list[canary.Json]:
-        assert sql == canary.CANARY_REASON and params[0] == "repo" and isinstance(params[1], int)
+        assert sql == "SELECT reason FROM praxis.issue_ledger WHERE repo=%s AND issue=%s"
+        assert params[0] == "repo" and isinstance(params[1], int)
         return [{"reason": reasons[params[1]]}]
 
+    ledger = Ledger("")
+    monkeypatch.setattr(ledger, "_execute", query)
+
     def reason(item: str) -> str | None:
-        return canary.ledger_reason(item, query=query, failure_fields=failure_fields)
+        return canary.ledger_reason(item, ledger=ledger, failure_fields=failure_fields)
 
     def choose(_: str) -> str:
         return next(picks)
@@ -346,11 +361,15 @@ def test_found_done_auto_canary_looks_again_on_same_pin(run: canary.CanaryRun) -
     assert not canary.canary_due(config(), due, run.receipt_path)
 
 
-def test_failed_reason_lookup_returns_unknown(capsys: pytest.CaptureFixture[str]) -> None:
+def test_failed_reason_lookup_returns_unknown(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def query(*_: object) -> list[canary.Json]:
         raise RuntimeError("detail from backend")
 
-    assert canary.ledger_reason(ITEM, query=query, failure_fields=failure_fields) is None
+    ledger = Ledger("")
+    monkeypatch.setattr(ledger, "_execute", query)
+    assert canary.ledger_reason(ITEM, ledger=ledger, failure_fields=failure_fields) is None
     assert json.loads(capsys.readouterr().out) == {
         "component": "praxis_canary", "step": "reason", "outcome": "error", "error": "RuntimeError",
     }
