@@ -14,9 +14,10 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
+from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, TypeGuard, assert_never
+from typing import Any, Literal, TypedDict, TypeGuard, assert_never
 from urllib.error import URLError
 
 from pydantic import ValidationError
@@ -675,6 +676,50 @@ def gate_line(check: list[str], base: str) -> str:
     the prompt names the command and never where the operator installed it."""
     return shlex.join(Path(a).name if a.startswith("/") else a
                       for a in (str(a).replace("{base}", base).replace("{head}", "HEAD") for a in check))
+
+
+class LandingPolicy(TypedDict):
+    head: str
+    allowed: bool
+    red_line: str
+
+
+def red_line(root: Path, repo: str, base: object, head: object,
+             classify: Callable[[Path, str, str], str]) -> str:
+    """Return the first finding on the exact base-to-head commits, oldest first."""
+    if any(not isinstance(sha, str) or not SHA.fullmatch(sha) for sha in (base, head)):
+        raise ValueError("exact commit required")
+    commits = subprocess.run(["git", "rev-list", "--reverse", f"{base}..{head}"], cwd=root,
+                             check=True, capture_output=True, text=True, timeout=60).stdout
+    for sha in commits.split():
+        if finding := classify(root, repo.rsplit("/", 1)[-1], sha):
+            return finding
+    return ""
+
+
+def policy(
+    payload: dict[str, Any], *, root: Path, ready_label: str, found_done_gate: object = False,
+    classify: Callable[[Path, str, str], str], declared_hold: Callable[[str, datetime], str | None],
+    read_issue: Callable[[str, int], dict[str, Any]],
+) -> LandingPolicy:
+    """Report classification and authorize an exact head against the current hold and tracker state."""
+    repo, base, head = payload["repo"], payload["base"], payload["head"]
+    finding = red_line(root, repo, base, head, classify)
+    fork = subprocess.run(["git", "merge-base", base, head], cwd=root,
+                          check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+    files = subprocess.run(["git", "diff", "--name-only", "-z", fork, head], cwd=root,
+                           check=True, capture_output=True, timeout=120).stdout
+    raw_found = payload.get("found_done")
+    found = raw_found if _is_dict(raw_found) else {}
+    done_gate = (found_done_gate is True and head == base
+                 and all(isinstance(found.get(key), list) and found[key] for key in ("locations", "excerpts"))
+                 and any(isinstance(found.get(key), list) and found[key] for key in ("commits", "pulls")))
+    held = (not files and not done_gate) or declared_hold(repo.rsplit("/", 1)[-1], datetime.now(UTC))
+    issue = read_issue(payload["tracker_repo"], payload["tracker_issue"])
+    labels = {row["name"] for row in issue["labels"]}
+    allowed = not held and issue["state"].upper() == "OPEN" and ready_label in labels and not any(
+        label.startswith("gate:") for label in labels)
+    return {"head": head, "allowed": allowed, "red_line": finding}
 
 
 class GitAdapters:
