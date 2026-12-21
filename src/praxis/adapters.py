@@ -64,6 +64,7 @@ from praxis.records import (
     GATE_OUTCOMES,
     REJECTED_DRAFTS,
     REPORT_LINE,
+    CommitIdentity,
     DoneCheck,
     DoneClaim,
     DropReason,
@@ -1745,18 +1746,14 @@ def native_adapters(config: dict[str, Any]) -> GitAdapters:
                         "step_seconds": config["command_timeout_seconds"]})
 
 
-#: The local Git settings every checkout carries besides its credential helper: the commit identity.
-CHECKOUT_IDENTITY = (("user.name", "Praxis runner"), ("user.email", "praxis@users.noreply.github.com"))
-
-
 def _git(*args: str, cwd: Path, seconds: int = 60) -> str:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
-                          timeout=seconds).stdout.strip()
+                          timeout=seconds).stdout.removesuffix("\n")
 
 
-def verify_checkout(root: Path, url: str) -> None:
-    """The checkout identity contract: `root` is, by git's own answer as this identity, the top of
-    a work tree whose `origin` is exactly `url`. Raises `Refusal` otherwise."""
+def verify_checkout(root: Path, url: str, *, identity: CommitIdentity | None = None) -> None:
+    """Require a work tree rooted at `root` with the given origin and, when supplied, the
+    effective commit identity from the host configuration."""
     try:
         top = _git("rev-parse", "--show-toplevel", cwd=root)
         origin = _git("remote", "get-url", "origin", cwd=root)
@@ -1767,34 +1764,39 @@ def verify_checkout(root: Path, url: str) -> None:
     if origin != url:
         raise Refusal("configured checkout has a different origin")
 
+    if identity is not None:
+        for field in ("name", "email"):
+            try:
+                actual = _git("config", "--get", f"user.{field}", cwd=root)
+            except (OSError, subprocess.SubprocessError):
+                raise Refusal(f"configured checkout user.{field} is missing or unreadable") from None
+            if actual != identity[field]:
+                raise Refusal(f"configured checkout user.{field} differs from commit_identity.{field}")
 
-def checkout(url: str, root: Path, *, base: str, helper: str, timeout: int = 300) -> Path:
+
+def checkout(url: str, root: Path, *, base: str, helper: str, identity: CommitIdentity,
+             timeout: int = 300) -> Path:
     """Clone `url` at `base` into `root`, or verify an existing checkout there; then make `helper`
     (a Git `credential.helper` value) the only one that answers it, set the commit identity and
     fetch `base`. A clone is staged beside `root` and renamed into place, so a killed clone never
     leaves a partial repository. A checkout whose root or origin differs is refused."""
-    def git(*args: str, cwd: Path, seconds: int = 60) -> str:
-        return _git(*args, cwd=cwd, seconds=seconds)
-
-    def verify(path: Path) -> None:
-        verify_checkout(path, url)
-
     root.parent.mkdir(parents=True, exist_ok=True)
     if not root.exists():
         with tempfile.TemporaryDirectory(prefix=f".{root.name}-", dir=root.parent) as staging:
             candidate = Path(staging) / "checkout"
-            git("-c", "credential.helper=", "-c", f"credential.helper={helper}",
-                "-c", "credential.useHttpPath=true", "clone", "--single-branch", "--branch", base, url,
-                str(candidate), cwd=root.parent, seconds=timeout)
-            verify(candidate)
+            _git("-c", "credential.helper=", "-c", f"credential.helper={helper}",
+                 "-c", "credential.useHttpPath=true", "clone", "--single-branch", "--branch", base, url,
+                 str(candidate), cwd=root.parent, seconds=timeout)
+            verify_checkout(candidate, url)
             candidate.rename(root)
-    verify(root)
-    git("config", "--local", "--replace-all", "credential.helper", "", cwd=root)
-    git("config", "--local", "--add", "credential.helper", helper, cwd=root)
-    for key, value in (("credential.useHttpPath", "true"), *CHECKOUT_IDENTITY):
-        git("config", "--local", key, value, cwd=root)
-    git("remote", "set-branches", "origin", base, cwd=root)
-    git("fetch", "--no-tags", "origin", base, cwd=root, seconds=timeout)
+    verify_checkout(root, url)
+    _git("config", "--local", "--replace-all", "credential.helper", "", cwd=root)
+    _git("config", "--local", "--add", "credential.helper", helper, cwd=root)
+    _git("config", "--local", "credential.useHttpPath", "true", cwd=root)
+    for field in ("name", "email"):
+        _git("config", "--local", "--replace-all", f"user.{field}", identity[field], cwd=root)
+    _git("remote", "set-branches", "origin", base, cwd=root)
+    _git("fetch", "--no-tags", "origin", base, cwd=root, seconds=timeout)
     return root
 
 

@@ -27,6 +27,7 @@ from praxis.process import PAUSES, Refusal, memory_room, work
 from praxis.records import (
     PUSH_PERMISSIONS,
     ROUTE_SETTINGS,
+    CommitIdentity,
     Route,
     app_grants,
     declared_conditions,
@@ -43,12 +44,15 @@ RUNNER: dict[str, object] = {
     "sweep_day": {"timezone_name": "UTC", "start_hour": 0},
     "models": {"m": {**ROW, "family": "f", "draft": ["low"]}, "r": {**ROW, "family": "g"}},
     "draft": ["m"], "review": ["r"], "slots": {"m": 1}, "slot_memory_mib": 128}
+COMMIT_IDENTITY = {"name": "Fixture App",
+                   "email": f"{int(FIXTURE, 16)}+fixture[bot]@users.noreply.github.com"}
 CONFIG: dict[str, object] = {
     "state_root": "/srv/praxis",
     "region": "test-region-1",
     "tracker": "example/tracker",
     "dsn_parameter": DSN_PARAMETER,
     "github_app": {"owner": "example", "ssm_prefix": f"/{FIXTURE}/app/"},
+    "commit_identity": COMMIT_IDENTITY,
     "heartbeat_destination": f"s3://{FIXTURE}/heartbeat/",
     "heartbeat_metric": {"namespace": f"{FIXTURE}/Infra", "name": "praxis_heartbeat"},
     "intake": {"ready_label": "ready", "priority_labels": ["P0", "P1"], "stale_after_hours": 48},
@@ -90,6 +94,25 @@ def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
     short = write(tmp_path, {**CONFIG, "runner": {**RUNNER, "lease_seconds": 600}})
     assert host.main(["--config", str(short), "config", "check"]) == 1
     assert "lease must cover all four command timeouts" in capsys.readouterr().err
+
+
+def test_config_check_refuses_a_missing_commit_identity(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    config = CONFIG.copy()
+    del config["commit_identity"]
+    path = write(tmp_path, config)
+    assert host.main(["--config", str(path), "config", "check"]) == 1
+    result = json.loads(capsys.readouterr().err)
+    assert result["valid"] is False and "commit_identity" in result["error"]
+
+
+@pytest.mark.parametrize("email", ["fixture@example.test", "fixture@users.noreply.github.com.example.test"])
+def test_config_check_refuses_a_commit_email_outside_github_noreply(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], email: str) -> None:
+    path = write(tmp_path, {**CONFIG, "commit_identity": {**COMMIT_IDENTITY, "email": email}})
+    assert host.main(["--config", str(path), "config", "check"]) == 1
+    result = json.loads(capsys.readouterr().err)
+    assert "commit_identity.email" in result["error"] and email not in result["error"]
 
 
 def test_a_route_step_kind_is_configurable_exactly_when_it_is_registered_with_its_implementation() -> None:
@@ -448,7 +471,7 @@ def test_slot_room_is_the_tightest_cgroup_limit_and_unknown_is_none(tmp_path: Pa
     assert memory_room(root, proc) == 0
 
 
-def test_checkout_answers_only_through_the_app_helper(tmp_path: Path) -> None:
+def test_checkout_uses_the_app_helper_and_the_host_commit_identity(tmp_path: Path) -> None:
     """A second helper (a global store, a stale token) would answer Git before the App's."""
     origin = tmp_path / "origin.git"
     seed = tmp_path / "seed"
@@ -457,16 +480,24 @@ def test_checkout_answers_only_through_the_app_helper(tmp_path: Path) -> None:
     subprocess.run([*git, "-C", str(seed), "commit", "-q", "--allow-empty", "-m", "seed"], check=True)
     subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(origin)], check=True)
     root = tmp_path / "repos" / "app"
-    assert checkout(str(origin), root, base="main", helper="/bin/helper --mode push") == root
+    identity = host.load(write(tmp_path, CONFIG))["commit_identity"]
+    helper = "/bin/helper --mode push"
+    assert checkout(str(origin), root, base="main", helper=helper, identity=identity) == root
     helpers = subprocess.run(["git", "-C", str(root), "config", "--local", "--get-all", "credential.helper"],
                              capture_output=True, text=True, check=True).stdout.splitlines()
-    assert helpers == ["", "/bin/helper --mode push"]
-    assert checkout(str(origin), root, base="main", helper="/bin/helper --mode push") == root  # idempotent
+    assert helpers == ["", helper]
+    # Reprovisioning an existing checkout replaces its stale identity.
+    updated: CommitIdentity = {**identity, "name": "Updated Fixture App"}
+    assert checkout(str(origin), root, base="main", helper=helper, identity=updated) == root
+    for key in ("name", "email"):
+        actual = subprocess.check_output(
+            ["git", "-C", str(root), "config", "--get", f"user.{key}"], text=True)
+        assert actual == updated[key] + "\n"
     with pytest.raises(Refusal, match="configured checkout has a different origin"):
-        checkout(str(tmp_path / "other.git"), root, base="main", helper="h")
+        checkout(str(tmp_path / "other.git"), root, base="main", helper=helper, identity=identity)
     (root / "nested").mkdir()
     with pytest.raises(Refusal, match="configured checkout is not a repository root"):
-        checkout(str(origin), root / "nested", base="main", helper="h")
+        checkout(str(origin), root / "nested", base="main", helper=helper, identity=identity)
 
 
 def test_a_host_with_no_provisionable_checkout_refuses_to_start(
@@ -758,6 +789,23 @@ def test_a_checkout_qualifies_only_as_the_routes_own_repository_by_gits_answer(t
             adapters.verify_checkout(root, url)
 
 
+@pytest.mark.parametrize(("field", "stale"), [("name", "Stale name"), ("email", "stale@example.test")])
+def test_qualify_refuses_a_checkout_with_a_different_commit_identity(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], field: str, stale: str) -> None:
+    repo = "example/app"
+    root = tmp_path / "state"
+    path = write(tmp_path, {**CONFIG, "state_root": str(root), "routes": {repo: {}}})
+    checkout_root = repository(root / "repos" / "app", host.checkout_url(repo))
+    for key, value in {**COMMIT_IDENTITY, field: stale}.items():
+        subprocess.run(["git", "-C", str(checkout_root), "config", f"user.{key}", value], check=True)
+    assert host.main(["--config", str(path), "qualify"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["qualified"] is False
+    reason = f"checkout {repo}: configured checkout user.{field} differs from commit_identity.{field}"
+    assert reason in result["missing"]
+    assert stale not in json.dumps(result)
+
+
 def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unreadable_landing_data(
         tmp_path: Path) -> None:
     """The box platform another installer owns (an agent CLI, the egress proxy) and the landing
@@ -770,8 +818,11 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
     for name in ("ruff", "basedpyright", "python", "router", "agent"):
         (tools / name).touch(mode=0o755)
     (tools / "unusable").touch(mode=0o644)
-    repository(root / "repos" / "app", host.checkout_url("example/app"))
-    repository(root / "repos" / "ops", host.checkout_url("example/other"))
+    app = repository(root / "repos" / "app", host.checkout_url("example/app"))
+    ops = repository(root / "repos" / "ops", host.checkout_url("example/other"))
+    for checkout_root in (app, ops):
+        for field, value in COMMIT_IDENTITY.items():
+            subprocess.run(["git", "-C", str(checkout_root), "config", f"user.{field}", value], check=True)
     runner = cast(dict[str, Any], CONFIG["runner"])
     agent = {"draft_argv": [str(tools / "agent")], "review_argv": [str(tools / "agent")]}
     models = {"m": {**runner["models"]["m"], **agent, "review_argv": [str(tmp_path / "gone")]},

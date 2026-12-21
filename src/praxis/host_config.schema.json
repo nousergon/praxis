@@ -279,6 +279,28 @@
       "title": "BudgetInputs",
       "type": "object"
     },
+    "CommitIdentity": {
+      "additionalProperties": false,
+      "description": "The display name and GitHub noreply email Git uses for commits on this host.",
+      "properties": {
+        "email": {
+          "pattern": "^(?:[0-9]+\\+[A-Za-z0-9-]+(?:\\[bot\\])?|[A-Za-z0-9-]+)@users\\.noreply\\.github\\.com(?![\\s\\S])",
+          "title": "Email",
+          "type": "string"
+        },
+        "name": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "email"
+      ],
+      "title": "CommitIdentity",
+      "type": "object"
+    },
     "CreditLine": {
       "additionalProperties": false,
       "description": "A recurring prepaid line: the ledger snapshot its proxy publishes, and the line itself. A\nsnapshot counts only when it names one of the line's monthly periods with this ceiling.",
@@ -1144,6 +1166,9 @@
     "adapters": {
       "$ref": "#/$defs/AdapterSettings"
     },
+    "commit_identity": {
+      "$ref": "#/$defs/CommitIdentity"
+    },
     "deploy": {
       "$ref": "#/$defs/Deploy"
     },
@@ -1232,6 +1257,7 @@
     "tracker",
     "dsn_parameter",
     "github_app",
+    "commit_identity",
     "heartbeat_destination",
     "heartbeat_metric",
     "intake",

@@ -1154,6 +1154,16 @@ class AdapterSettings(TypedDict):
 
 
 @with_config(CLOSED)
+class CommitIdentity(TypedDict):
+    """The display name and GitHub noreply email Git uses for commits on this host."""
+    name: Text
+    email: Annotated[str, _Pattern(
+        r"^(?:[0-9]+\+[A-Za-z0-9-]+(?:\[bot\])?|[A-Za-z0-9-]+)@users\.noreply\.github\.com" + END,
+        "must be a GitHub noreply address",
+    )]
+
+
+@with_config(CLOSED)
 class HostConfigSpec(TypedDict):
     """One operator host's configuration (`praxis config check`). It names where every deployment
     fact is kept (an SSM parameter name, an S3 destination, a host path) and never holds a secret.
@@ -1168,6 +1178,7 @@ class HostConfigSpec(TypedDict):
     dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
     #: The GitHub App identity. Its grants are derived (`app_grants`), never written.
     github_app: AppIdentity
+    commit_identity: CommitIdentity
     heartbeat_destination: Annotated[str, _Pattern(rf"^s3://[a-z0-9.-]+/[^{BLANKS}]*{END}")]
     heartbeat_metric: HeartbeatMetric
     intake: IntakeSettings
