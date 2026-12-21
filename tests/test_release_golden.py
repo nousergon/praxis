@@ -98,7 +98,7 @@ def test_release_golden(ledger: Ledger, repository: Repository) -> None:
 
     runner = Runner(ledger, NativeSteps(), lease_seconds=60,
                     models=adapter.models, reviewers=["fixture-reviewer"])
-    item = replace(issue(), files=["example.txt"], checks=["example content"],
+    item = replace(issue(complexity="mid"), files=["example.txt"], checks=["example content"],
                    acceptance=["File has the new value"])
     assert ledger.admit(item)
     assert runner.once() == "pending_merge", ledger.get(item.repo, item.issue)["reason"]
@@ -110,8 +110,9 @@ def test_release_golden(ledger: Ledger, repository: Repository) -> None:
     assert gate_log.read_text().splitlines() == [head, head]
     # Read both GitHub result surfaces before handing the reviewed head to the queue.
     assert [method for method, _, _ in queue.calls] == [
-        "POST", "GET", "GET", "GET", "GET", "GET", "POST", "PUT", "GET"]
-    assert "/check-runs?" in queue.calls[4][1] and "/statuses?" in queue.calls[5][1]
+        "POST", "POST", "GET", "GET", "GET", "GET", "GET", "POST", "PUT", "GET"]
+    assert queue.calls[1][2] == {"labels": ["complexity:mid"]}
+    assert "/check-runs?" in queue.calls[5][1] and "/statuses?" in queue.calls[6][1]
 
     # Substitute only the IDs from this run. A wrong reference stays different.
     claim = row["history"][2]["run"]

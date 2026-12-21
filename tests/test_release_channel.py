@@ -204,6 +204,39 @@ def test_release_review_requires_github_association_and_checks_trees(monkeypatch
         release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES)
 
 
+@pytest.mark.parametrize("labels,waived", [
+    (["complexity:low"], True),
+    ([], False),
+    (["complexity:mid"], False),
+    (["complexity:high"], False),
+    (["complexity:low", "complexity:mid"], False),
+    (["complexity:unknown"], False),
+])
+def test_release_without_a_review_record_verifies_only_for_review_free_complexity(
+    monkeypatch: pytest.MonkeyPatch, labels: list[str], waived: bool,
+) -> None:
+    root = f"repos/{REPO}"
+    responses: dict[str, object] = {
+        f"{root}/commits/{SHA}/pulls?per_page=100": [[{"number": 7, "merge_commit_sha": SHA}]],
+        f"{root}/pulls/7": {"number": 7, "merge_commit_sha": SHA, "merged_at": "2026-01-01T00:00:00Z",
+                            "head": {"sha": SHA}, "base": {"ref": "main", "repo": {"full_name": REPO}},
+                            "labels": [{"name": label} for label in labels]},
+    }
+    if not waived:
+        responses[f"{root}/pulls/7/reviews?per_page=100"] = [[]]
+
+    def github(path: str, *, paginate: bool = False) -> object:
+        assert paginate == ("per_page" in path)
+        return responses[path]
+
+    monkeypatch.setattr(release_review, "gh_api", github)
+    if waived:
+        assert release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES) == "waived: [7]"
+    else:
+        with pytest.raises(ValueError, match="missing exact-SHA cross-family PASS"):
+            release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES)
+
+
 def test_green_run_requires_exact_main_commit_and_green_checks_job():
     result = {"head_sha": SHA, "status": "completed", "conclusion": "success"}
     run = {**result, "head_branch": "main", "event": "push",

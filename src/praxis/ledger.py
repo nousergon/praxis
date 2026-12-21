@@ -843,6 +843,7 @@ class Ledger:
               visibilities: tuple[str, ...] = ("public", "private"), item: str | None = None,
               declined: tuple[str, ...] = (), jobs: tuple[str, ...] = (),
               adopt_reviewers: dict[str, list[str]] | None = None,
+              adopt_review_free: tuple[str, ...] = (),
               author_families: tuple[str, ...] = (),
               alternates: tuple[dict[str, Any], ...] | None = None) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
@@ -904,9 +905,10 @@ class Ledger:
                        AND """ + lane_takes("%s::text[]", "%s::text[]", "%s::text[]") + """
                      OR """ + agent_job("%s::text[]", "%s::text[]", "%s::text[]") + """)
                 AND CASE WHEN %s THEN specification->'adopt'->>'author_family'=ANY(%s)
-                  AND specification->'adopt'->>'author_family' <> ANY(
+                  AND (specification->>'complexity'=ANY(%s)
+                  OR specification->'adopt'->>'author_family' <> ANY(
                   ARRAY(SELECT jsonb_array_elements_text(coalesce(
-                    %s::jsonb->(""" + VISIBILITY + """), '[]'::jsonb))))
+                    %s::jsonb->(""" + VISIBILITY + """), '[]'::jsonb)))))
                   ELSE NOT specification ? 'adopt' END
                 AND (SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine
                      AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()
@@ -927,7 +929,7 @@ class Ledger:
             (ENGINE, token, lease_seconds, ENGINE, adopting, UNCOUNTED_CODES, NO_RETRY_SPENT,
              lane, others, others,
              *own(complexities), *own(jobs), adopting, list(author_families),
-             Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
+             list(adopt_review_free), Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
              UNCOUNTED_CODES, NO_RETRY_SPENT, token, lane, "praxis-" + lane))
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
