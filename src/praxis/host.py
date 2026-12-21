@@ -374,7 +374,8 @@ def merge_group(path: Path, repo: str, base: str, head: str) -> tuple[int, str]:
 def approve(config: HostConfigSpec) -> dict[str, Any]:
     """Hand over the agent App's approved pull requests in each queue route (`policy.approved`)."""
     found = authority(config)
-    return {repo: policy.approved(found, repo_transport(config, repo), repo, config["landing"]["agent_login"])
+    return {repo: policy.approved(found, repo_transport(config, repo), repo, config["landing"]["agent_login"],
+                                  target=config["routes"][repo].get("target", "main"))
             for repo in queue_routes(config)}
 
 
@@ -412,7 +413,7 @@ def drafts(document: dict[str, Any], lane: str) -> bool:
 
 
 def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[int, WorkerProcess],
-         lanes: dict[int, str]) -> dict[str, int]:
+         lanes: dict[int, str]) -> dict[str, Any]:
     """Admit and requeue from the tracker, then wake the slots it left claimable work for."""
     ledger = Ledger(os.environ[DSN_ENV], calendar=SweepCalendar(**document["sweep_day"]))
     counts = intake.intake(intake_config(config), ledger, tracker_transport(config),
@@ -424,10 +425,28 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
     # Reconciliation is part of the tick: a pull request that could not be reconciled may still be
     # armed against revoked authority, so it fails the tick; progress then goes stale and the
     # heartbeat, the one page, stops.
-    rows = [row for found in approve(config).values() for row in found]
-    if unreconciled := [row for row in rows if str(row["reason"]).startswith("not reconciled (")]:
-        raise github.GitHubError(f"{len(unreconciled)} agent pull requests not reconciled")
-    return {**counts, "woken": woken, "approved": sum(1 for row in rows if row["auto_merge"])}
+    queue = reconcile(config)
+    if queue["status"] != "ok":
+        raise github.GitHubError(f"queue reconciliation failed: {queue['unreconciled']} not reconciled")
+    return {**counts, "woken": woken, "queue": queue}
+
+
+def reconcile(config: HostConfigSpec) -> dict[str, Any]:
+    """The tick's queue outcome, logged as one line whatever happens: `status` ok or error, and the
+    agent pull requests `armed` (handed to GitHub at their approved head), `held` (kept or taken
+    back: awaiting approval, held, or authority unreadable) and `unreconciled` (GitHub did not
+    confirm either; `unreconciled` -1 when the pull request list itself could not be read)."""
+    try:
+        rows = [row for found in approve(config).values() for row in found]
+        unreconciled = sum(1 for row in rows if str(row["reason"]).startswith("not reconciled ("))
+        armed = sum(1 for row in rows if row["auto_merge"])
+        outcome = {"status": "error" if unreconciled else "ok", "armed": armed,
+                   "held": len(rows) - armed - unreconciled, "unreconciled": unreconciled}
+    except Exception as exc:  # noqa: BLE001 - logged by class; it fails the tick below.
+        outcome = {"status": "error", "armed": 0, "held": 0, "unreconciled": -1,
+                   "error": failure_summary(exc)}
+    log("praxis-tick", "queue", json.dumps(outcome, sort_keys=True), "praxis-serve")
+    return outcome
 
 
 def serve_record(config: HostConfigSpec) -> Path:
