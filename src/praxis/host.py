@@ -540,6 +540,22 @@ def active(unit: str) -> bool:
     return ran.returncode == 0
 
 
+def work_tree(root: Path) -> bool:
+    """Whether git itself, run as this identity, takes `root` as the top of a work tree with a
+    readable git directory: any `.git` entry is not a repository, and an unowned one is refused by
+    git's own `safe.directory` check, as the worker's every git command would be."""
+    if not root.is_dir():
+        return False
+    try:
+        ran = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-inside-work-tree", "--show-toplevel",
+                              "--git-dir"], check=False, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    lines = ran.stdout.split("\n")
+    return (ran.returncode == 0 and len(lines) >= 3 and lines[0] == "true"
+            and Path(lines[1]).resolve() == root.resolve() and bool(lines[2]))
+
+
 def qualify(config: HostConfigSpec, path: Path, *,
             is_active: Callable[[str], bool] = active) -> dict[str, Any]:
     """Whether this installation can run, without a model call or a database write: the
@@ -565,9 +581,7 @@ def qualify(config: HostConfigSpec, path: Path, *,
                               else need.is_file() and os.access(need, os.X_OK)))
     if not Path(interfaces["gate_toolchain"]).is_dir():
         missing.append("gate_toolchain")
-    checkouts = {repo: checkout_path(config, repo) for repo in config["routes"]}
-    missing += [f"checkout {repo}" for repo, root in checkouts.items()
-                if not (root.is_dir() and (root / ".git").exists())]
+    missing += [f"checkout {repo}" for repo in config["routes"] if not work_tree(checkout_path(config, repo))]
     missing += [f"service {unit}" for unit in interfaces.get("services", []) if not is_active(unit)]
     if not missing:  # the landing inputs are read from the authority repository's checkout
         try:

@@ -469,6 +469,19 @@ def test_qualify_names_each_missing_interface_and_checkout(tmp_path: Path) -> No
     assert {"gate_toolchain", "checkout example/app", "measure_tools.ruff"} <= set(answer["missing"])
 
 
+def test_a_checkout_qualifies_only_when_git_itself_takes_it_as_a_work_tree(tmp_path: Path) -> None:
+    """Any `.git` entry passed an existence check: a malformed file or an empty directory would
+    qualify, and the first git command on the first item would fail."""
+    good, file, empty = tmp_path / "good", tmp_path / "file", tmp_path / "empty"
+    subprocess.run(["git", "init", "-q", str(good)], check=True)
+    file.mkdir()
+    (file / ".git").write_text("not a gitdir pointer\n")
+    (empty / ".git").mkdir(parents=True)
+    (good / "sub").mkdir()
+    assert host.work_tree(good)
+    assert not any(host.work_tree(root) for root in (file, empty, good / "sub", tmp_path / "absent"))
+
+
 def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unreadable_landing_data(
         tmp_path: Path) -> None:
     """The box platform another installer owns (an agent CLI, the egress proxy) and the landing
@@ -482,7 +495,7 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
         (tools / name).touch(mode=0o755)
     (tools / "unusable").touch(mode=0o644)
     for repo in ("app", "ops"):
-        (root / "repos" / repo / ".git").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(root / "repos" / repo)], check=True)
     runner = cast(dict[str, Any], CONFIG["runner"])
     agent = {"draft_argv": [str(tools / "agent")], "review_argv": [str(tools / "agent")]}
     models = {"m": {**runner["models"]["m"], **agent, "review_argv": [str(tmp_path / "gone")]},
