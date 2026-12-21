@@ -356,3 +356,48 @@ def approved(authority: Authority, transport: Transport, repo: str, author: str)
         except GitHubError as exc:  # one unreadable pull request never stops the others
             armed.append({"pull": row.number, "auto_merge": False, "reason": f"not reconciled ({exc})"})
     return armed
+
+
+#: `merge_group`'s exit statuses: the required check's own pass, fail, and fail-closed unknown.
+ALLOW, DENY, UNREADABLE = 0, 1, 2
+#: More entries than a merge queue builds into one group: the walk is broken, not long.
+GROUP_ENTRIES_MAX = 100
+
+
+def merge_group(authority: Authority, transport: Transport, *, root: Path, repo: str, target: str,
+                base: str, head: str) -> tuple[int, str]:
+    """The authority check on the exact revision the merge queue is about to merge, run as a
+    required status check on `merge_group` events, so authority revoked after a pull request was
+    handed over still stops it at landing. The group `base..head` is a first-parent chain of merge
+    commits (the queue's merge method), each merging one queued pull request's head; each must be
+    uncovered by a hold, and each red line approved by the approver at exactly that head. Anything
+    that cannot be read, or a group of another shape, is `UNREADABLE`: the check fails closed."""
+    if not SHA.fullmatch(base) or not SHA.fullmatch(head):
+        return UNREADABLE, "exact commits required"
+    try:
+        git(root, "fetch", "-q", "origin", base, head)
+        if hold := authority.hold(repo, target):
+            return DENY, f"held: {hold}"
+        entries: list[tuple[str, str]] = []
+        at = head
+        while at != base:
+            parents = git(root, "rev-list", "--parents", "-n", "1", at).split()[1:]
+            if len(parents) != 2 or len(entries) >= GROUP_ENTRIES_MAX:
+                return UNREADABLE, "the merge group is not a chain of merge commits from its base"
+            entries.append((parents[0], parents[1]))
+            at = parents[0]
+        for first, tip in reversed(entries):
+            found = [row for row in _PULLS.validate_python(
+                transport("GET", f"/repos/{repo}/commits/{tip}/pulls", None))
+                if row.head.sha == tip and row.state == "open"]
+            if len(found) != 1:
+                return UNREADABLE, f"no single open pull request at {tip[:12]}"
+            number = found[0].number
+            if hold := authority.hold(repo, target, pull=number):
+                return DENY, f"#{number} held: {hold}"
+            if authority.findings(root, repo, first, tip) and not approved_at(
+                    transport, repo=repo, number=number, head=tip, approver=authority.approver):
+                return DENY, f"#{number} {AWAITING_APPROVAL}"
+    except (Unavailable, GitHubError, ValidationError, OSError, subprocess.SubprocessError) as exc:
+        return UNREADABLE, f"authority unreadable ({type(exc).__name__})"
+    return ALLOW, f"{len(entries)} pull requests may land"
