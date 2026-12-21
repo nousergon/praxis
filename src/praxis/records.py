@@ -1035,9 +1035,6 @@ class IntakeSettings(TypedDict):
     priority_labels: list[Text]
     urgent_labels: NotRequired[list[Text]]
     stale_after_hours: Positive
-    #: The red-line classifier: JSON {title, body, labels, files} in, a JSON boolean out. Without
-    #: one every item is marked unclassified.
-    classifier_command: NotRequired[Argv]
     unpushable: NotRequired[list[Text]]
     frozen_list: NotRequired[RelativePath]
     frozen_adoption_note: NotRequired[Text]

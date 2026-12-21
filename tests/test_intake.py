@@ -1,7 +1,6 @@
 import json
 import re
 import subprocess
-import sys
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -42,7 +41,7 @@ def config(tmp_path: Path) -> intake.Config:
         stale_after=timedelta(minutes=5),
         ready_label=READY_LABEL, urgent_labels=("outage", "security-fix"),
         priority_labels=("critical", "important", "normal", "backlog"),
-        classifier_command=(sys.executable, "-c", "print('false')"),
+        classify=lambda repo, files, title, body, labels: [],
     )
 
 
@@ -197,35 +196,19 @@ def test_one_invalid_specification_cannot_starve_later_admissions_or_immediate_r
     assert ledger.get("tracker", 3)["stage"] == "ready"
 
 
-def test_unclassified_work_cannot_enter_ready_and_existing_ready_work_is_withdrawn(
+def test_classifier_receives_target_text_labels_and_files_and_refreshes_marks(
     config: intake.Config, ledger: Ledger,
 ) -> None:
     assert run(config, ledger, listing(ready()))["admitted"] == 1
-    counts = run(replace(config, classifier_command=()), ledger, listing(ready(), ready(2)))
-    assert counts == {"unclassified": 2, "withdrawn": 1, "specification refreshed while held": 0,
-                      "requeued": 0, "agent jobs queued": 0, intake.STALE_NEEDS_FIX: 0}
-    assert ledger.get("tracker", 1)["reason"] == "withdrawn: unclassified"
-    with pytest.raises(KeyError):
-        ledger.get("tracker", 2)
 
-
-@pytest.mark.parametrize("output", ["null", '"true"', "{}", "broken json"])
-def test_a_malformed_classifier_response_never_means_clear(output: str) -> None:
-    command = (sys.executable, "-c", f"print({output!r})")
-    assert intake.red_line_marks(ready(), [], command) == [issue_spec.UNCLASSIFIED_MARK]
-
-
-def test_command_classifier_receives_text_labels_and_files_and_refreshes_marks(
-    config: intake.Config, ledger: Ledger,
-) -> None:
-    assert run(config, ledger, listing(ready()))["admitted"] == 1
-    command = (sys.executable, "-c", "import json, sys; row=json.load(sys.stdin); "
-               f"print(json.dumps(row['labels']=={[READY_LABEL]!r} and row['files']==['src/app.py'] "
-               "and row['title']=='Title' and 'Works' in row['body']))")
+    def classify(repo: str, files: list[str], title: str, body: str, labels: list[str]) -> list[str]:
+        assert (repo, files, title, labels) == (TARGET, ["src/app.py"], "Title", [READY_LABEL])
+        assert "Works" in body
+        return ["red_line"]
     root = config.checkouts[TARGET]
     with (root / "src/app.py").open("wb") as handle:
         handle.truncate(FILE_CAP_BYTES + 1)
-    counts = run(replace(config, classifier_command=command), ledger, listing(ready(title="Title")))
+    counts = run(replace(config, classify=classify), ledger, listing(ready(title="Title")))
     assert counts["refreshed"] == 1
     assert ledger.get("tracker", 1)["specification"]["marks"] == ["red_line", "over_tool_cap"]
 
@@ -381,14 +364,14 @@ def test_conflicting_repo_lines_refuse_before_checkout_selection(config: intake.
     pytest.param("Size: 11\n" + BODY, "issue_size_exceeded", marks=pytest.mark.reason("issue_size_exceeded")),
 ])
 def test_contract_refuses_before_classification_and_counts_each_refusal(
-    config: intake.Config, ledger: Ledger, body: str, code: AdmissionReason, monkeypatch: pytest.MonkeyPatch,
+    config: intake.Config, ledger: Ledger, body: str, code: AdmissionReason,
 ) -> None:
     (config.checkouts[TARGET] / "src/untracked.py").touch()
 
     def classify(*_args: object) -> list[str]:
         pytest.fail("a refused issue reached the classifier")
 
-    monkeypatch.setattr(intake, "red_line_marks", classify)
+    config = replace(config, classify=classify)
     for _ in range(2):
         assert run(config, ledger, listing(ready(body=body)))[code] == 1
     assert ledger.execute("SELECT issue FROM praxis.issue_ledger") == []

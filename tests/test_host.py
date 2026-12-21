@@ -282,6 +282,7 @@ def test_an_item_runs_through_every_registered_tick_step(
     metrics._INSTALLED.clear()  # pyright: ignore[reportPrivateUsage] - this test's ledger is a new schema
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host, "approve", lambda _config: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.policy, "issue_classifier", lambda _authority: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     ticked = {step.key: ITEMS[name](monkeypatch, tmp_path)
               for name, step in host.STEPS.items() if step.scope == "tick"}
     document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
@@ -387,6 +388,8 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     reconciled: dict[str, list[dict[str, Any]]] = {"example/ops": []}
     monkeypatch.setattr(host, "approve", lambda _config: reconciled)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    classifier = host.policy.issue_classifier
+    monkeypatch.setattr(host.policy, "issue_classifier", lambda _authority: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
     counts["admitted"] = 1
@@ -397,6 +400,10 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     reconciled["example/ops"] = [{"pull": 7, "auto_merge": False, "reason": "not reconciled (gone)"}]
     failed = host.tick(config, document, {0: slot}, {0: "m"})
     assert failed["outcome"] == "error" and failed["error"].startswith("GitHubError"), failed
+    # So does a red-line policy intake cannot read: no item is admitted unclassified.
+    monkeypatch.setattr(host.policy, "issue_classifier", classifier)
+    failed = host.tick(config, document, {0: slot}, {0: "m"})
+    assert failed["outcome"] == "error" and failed["alert_intake"]["outcome"] == "ok", failed
 
 
 def test_an_idle_slot_rests_until_woken_and_a_failed_pass_does_not_end_it() -> None:
@@ -674,6 +681,7 @@ def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unrea
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host, "approve", lambda _config: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.policy, "issue_classifier", lambda _authority: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
     report = host.tick(host.load(path), document, {}, {})

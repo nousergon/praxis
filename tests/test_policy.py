@@ -98,6 +98,20 @@ def test_unreadable_landing_data_refuses_the_head_instead_of_landing_it(
     assert refused["allowed"] is False and refused["reason"]
 
 
+def test_intake_marks_red_line_work_from_the_landing_policy_and_an_unreadable_one_fails_the_tick(
+        setup: tuple[policy.Authority, Path, str]) -> None:
+    """Intake reads the same policy file and authority-bearing paths as landing, so an issue is
+    marked by the rules its draft will land under; one it cannot read raises, failing the tick."""
+    authority, origin, _ = setup
+    classify = policy.issue_classifier(authority)
+    assert classify(REPO, ["scripts/merge_holds.py"], "t", "", []) == ["red_line"]
+    assert classify(REPO, ["cost_gate/rule.py"], "t", "", []) == ["red_line"]
+    assert classify(REPO, ["app.py"], "t", "", ["ready"]) == []
+    commit(origin, "governance/restrictions.json", "{not json", "break")
+    with pytest.raises(policy.Unavailable):
+        policy.issue_classifier(authority)
+
+
 WORKFLOW = ("name: ci\non: [pull_request]\njobs:\n  test:\n    name: {name}\n"
             "    runs-on: ubuntu-latest\n{cond}    steps:\n      - run: make docs\n")
 
