@@ -3,6 +3,9 @@ failure restores the previous release (or removes a first install) and holds the
 reports success without observing the worker live."""
 import hashlib
 import json
+import os
+import subprocess
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -11,9 +14,15 @@ import pytest
 import yaml
 from test_host import CONFIG
 
-from praxis import deploy
+from praxis import deploy, host
 from praxis.process import CommandFailed
 from praxis.records import HOST_CONFIG, HostConfigSpec
+
+#: Running processes the fake serve and its worker are, and one that has exited.
+MAIN, OTHER = str(os.getpid()), str(os.getppid())
+_exited = subprocess.Popen(["true"])
+_ = _exited.wait()
+EXITED = _exited.pid
 
 
 class Host:
@@ -29,10 +38,10 @@ class Host:
         self.fail: set[str] = set()
         self.fail_once: set[str] = set()
         self.stopped = False
-        self.unhealthy = False  # `praxis health`: live, but intake or worker progress is stale
-        self.pids = iter(["7"] * 100)
-        self.main = ""  # the unit's MainPID last reported
-        self.stale = 0  # how many next `praxis health` reports name an earlier serve's pid
+        self.unhealthy = False  # the slot's worker is not running
+        self.passed_at: float | None = None  # the slot's last completed pass; None is a fresh host
+        self.pids = iter([MAIN] * 100)
+        self.stale = 0  # how many next serve records an earlier serve wrote
         self.calls: list[str] = []
         self.spec: dict[str, Any] = {
             "user": "worker", "group": "worker", "home": str(tmp_path / "home"), "root": str(self.root),
@@ -58,8 +67,7 @@ class Host:
         if once := {word for word in self.fail_once if word in line}:
             self.fail_once -= once
             raise CommandFailed(Path(argv[0]).name, 1, "refused")
-        if (any(word in line for word in self.fail) or (self.stopped and "is-active" in line)
-                or (self.unhealthy and argv[-1] == "health")):
+        if any(word in line for word in self.fail) or (self.stopped and "is-active" in line):
             raise CommandFailed(Path(argv[0]).name, 1, "refused")
         if argv[:2] == ["git", "init"]:
             (Path(argv[3]) / ".git").mkdir(parents=True)
@@ -76,13 +84,26 @@ class Host:
             for unit in (deploy.WORKER, deploy.TIMER):
                 _ = (out / unit).write_text("")
         elif "MainPID" in argv:
-            self.main = next(self.pids)
-            return self.main
-        elif argv[-1] == "health":
-            self.stale, earlier = max(self.stale - 1, 0), self.stale > 0
-            return json.dumps({"healthy": True, "pid": 6 if earlier else int(self.main), "live": True,
-                               "progress": True, "workers": True, "slots": [{"state": "started"}]})
+            main = next(self.pids)
+            self.serve(OTHER if self.stale else main)
+            self.stale = max(self.stale - 1, 0)
+            return main
+        elif "health" in argv:  # the real readiness judgement, over the records serve wrote
+            state = host.health(self.config, ready="--ready" in argv)
+            if not state["healthy"]:
+                raise CommandFailed("praxis", 1, json.dumps(state))
+            return json.dumps(state)
         return ""
+
+    def serve(self, pid: str) -> None:
+        """The records a serve generation `pid` and its one slot's worker write."""
+        record = {"at": time.time(), "pid": int(pid), "progress_at": time.time(),
+                  "workers": [{"slot": 0, "lane": "m"}]}
+        _ = (self.state / "serve.json").write_text(json.dumps(record))
+        (self.state / "workers").mkdir(exist_ok=True)
+        _ = (self.state / "workers/0.json").write_text(json.dumps(
+            {"slot": 0, "lane": "m", "serve": int(pid), "pid": EXITED if self.unhealthy else int(pid),
+             "passed_at": self.passed_at}))
 
     def deployer(self) -> deploy.Deployer:
         return deploy.Deployer(self.config, run=self.run, units_dir=self.units_dir, sleep=lambda _: None,
@@ -117,11 +138,22 @@ def test_an_unchanged_head_with_a_stopped_or_stalled_worker_reports_failure_not_
         tmp_path: Path) -> None:
     host = Host(tmp_path)
     _ = host.deploy()
-    assert any(line.endswith("/current/config/config.yaml health") for line in host.calls)
+    assert any(line.endswith("/current/config/config.yaml health --ready") for line in host.calls)
     host.stopped = True
     assert host.published() == ["error"]
-    host.stopped, host.unhealthy = False, True  # active and live, but making no progress
+    host.stopped, host.unhealthy = False, True  # active and live, but its slot's worker is gone
     assert host.published() == ["error"]
+
+
+def test_a_fresh_host_with_no_completed_pass_deploys_while_progress_health_still_fails(
+        tmp_path: Path) -> None:
+    """Deploy waits for readiness, not progress: a first install has no completed pass, and gating it
+    on one would roll back every first install; the heartbeat alarm owns progress."""
+    fresh = Host(tmp_path)
+    assert fresh.deploy() == ("ok", "1", fresh.commit)
+    assert host.health(fresh.config, ready=True)["healthy"]
+    progress = host.health(fresh.config)
+    assert (progress["healthy"], progress["passed"]) == (False, False)
 
 
 def test_a_new_lock_builds_its_own_venv_and_prunes_to_current_and_previous(tmp_path: Path) -> None:
@@ -162,7 +194,7 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
     _ = host.deploy()
     host.commit = "b" * 40
     if failure == "restarted":  # a new main PID within the window; the restored one stays put
-        host.pids = iter(["8", "9", *["7"] * 100])
+        host.pids = iter([MAIN, OTHER, *[MAIN] * 100])
     elif failure == "no progress":
         host.fail_once = {" health"}
     elif failure == "earlier generation":  # healthy records, but not written by this activation
@@ -182,7 +214,7 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
     assert (status, (host.root / "current").resolve().name) == ("error", first)
     assert "rollback incomplete" not in summary  # the restored release proved healthy
     assert (host.root / "releases" / host.commit / ".held").exists()
-    host.pids = iter(["7"] * 100)
+    host.pids = iter([MAIN] * 100)
     assert host.deploy() == ("error", "0", first)
 
 
@@ -200,7 +232,7 @@ def test_a_rollback_whose_restore_fails_still_holds_the_commit_and_reports_it(
 
 def test_a_failed_first_install_leaves_no_release_running(tmp_path: Path) -> None:
     host = Host(tmp_path)
-    host.pids = iter(str(pid) for pid in range(100))
+    host.pids = iter([MAIN, OTHER] * 50)
     status, _, current = host.deploy()
     assert (status, current) == ("error", None)
     assert f"systemctl disable --now {deploy.WORKER} {deploy.BEAT_TIMER}" in host.calls

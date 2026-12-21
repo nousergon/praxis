@@ -284,13 +284,14 @@ class Deployer:
 
     def live(self) -> str:
         """The worker's main process, observed now: systemd reports the unit active, and the running
-        release's `praxis health` exits 0 for that process's generation: its `pid` is the unit's
-        MainPID, so the liveness, intake progress and every slot's state (started or progressing)
-        it found healthy were written by this activation's serve and its workers, never by an
-        earlier one. Anything else fails."""
+        release's `praxis health --ready` exits 0 for that process's generation: its `pid` is the
+        unit's MainPID, so the liveness and the started slots it found were written by this
+        activation's serve and its workers, never by an earlier one. Readiness, not progress: a
+        fresh host has no completed pass yet, and progress is the heartbeat alarm's job. Anything
+        else fails."""
         _ = self.run(["systemctl", "is-active", "--quiet", WORKER])
         pid = self.run(["systemctl", "show", WORKER, "-p", "MainPID", "--value"])
-        report = self.run([*self.praxis(Path(self.spec["root"]) / "current"), "health"])
+        report = self.run([*self.praxis(Path(self.spec["root"]) / "current"), "health", "--ready"])
         try:
             generation = str(json.loads(report)["pid"])
         except (ValueError, KeyError, TypeError):
