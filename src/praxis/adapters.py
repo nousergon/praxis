@@ -50,6 +50,7 @@ from praxis.process import (
     GateNotStarted,
     Refusal,
     child_environment,
+    credential_event,
     failure_tail,
     locked,
     masked,
@@ -767,7 +768,8 @@ class GitAdapters:
                 raise
             output, errors = (os.fsdecode(part) if isinstance(part, bytes) else part for part in got)
             if proc.returncode:
-                failed = CommandFailed(Path(argv[0]).name, proc.returncode, failure_tail(errors))
+                failed = CommandFailed(Path(argv[0]).name, proc.returncode, failure_tail(errors),
+                                       credential=credential_event(errors))
                 # Kept whole for the caller only: a gate's stdout is its verdict document.
                 failed.output = output
                 raise failed

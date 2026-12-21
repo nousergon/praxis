@@ -44,7 +44,14 @@ from praxis.ledger import (
     rejected,
 )
 from praxis.models import Meter, argv, uncapped_until
-from praxis.process import GITHUB_STEPS, STDOUT_BYTES, CommandFailed, child_environment, failure_tail
+from praxis.process import (
+    GITHUB_STEPS,
+    STDOUT_BYTES,
+    CommandFailed,
+    child_environment,
+    credential_failure,
+    failure_tail,
+)
 from praxis.records import (
     COMPLEXITIES,
     FILE_RECEIPT,
@@ -226,11 +233,31 @@ class CommandAdapters:
                 return {"drafted": False, "pushed": False,
                         "reason": "draft branch push rejected by GitHub: " + detail}
             raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode, failure.failure,
-                                gate_refusal=failure.gate_refusal, reason_code=failure.reason_code)
+                                gate_refusal=failure.gate_refusal, reason_code=failure.reason_code,
+                                credential=failure.credential)
         result = json.loads(document)
         if not _is_dict(result):
             raise TypeError("adapter must return a JSON object")
         return result
+
+
+def chain_error(step: str, exc: BaseException) -> tuple[str, dict[str, Any] | None]:
+    """Pure. A claim's chain error as its needs_fix reason and typed evidence. A refused or failed
+    credential leads the reason with its code (`ledger.REASONS`) and the helper's reason code, and
+    rides as `credential_failure`; the token never reaches either."""
+    reason = (f"{step}: {exc}" if isinstance(exc, (CommandFailed, ReviewUnavailable))
+              else f"{step}: {type(exc).__name__}")
+    evidence: dict[str, Any] = {}
+    if (credential := credential_failure(exc)) is not None:
+        reason = f"{step}: {credential.code}: {credential.reason}"
+        evidence["credential_failure"] = credential.model_dump()
+    reason += UNCERTAIN.get(step, "")
+    if isinstance(exc, ReviewUnavailable):
+        evidence |= {"invalid_verdicts": exc.invalid_verdicts, "failed_reviewers": exc.failures}
+    elif isinstance(exc, CommandFailed):
+        evidence |= {**({"gate_refusal": exc.gate_refusal} if exc.gate_refusal else {}),
+                     **({"gate_reason_code": exc.reason_code} if exc.reason_code else {})}
+    return reason, evidence or None
 
 
 def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str, Any]:
@@ -1025,17 +1052,9 @@ class Runner:
             self.ledger.recover()
             outcome, reason = "lease_lost", "claim lost; inspect external effects"
         except Exception as exc:  # noqa: BLE001 - claim boundary; records chain_error and releases lease.
-            reason = (f"{self.step}: {exc}" if isinstance(exc, (CommandFailed, ReviewUnavailable))
-                      else f"{self.step}: {type(exc).__name__}")
-            reason += UNCERTAIN.get(self.step, "")
+            reason, evidence = chain_error(self.step, exc)
             try:
-                self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True, evidence=(
-                    {"invalid_verdicts": exc.invalid_verdicts, "failed_reviewers": exc.failures}
-                    if isinstance(exc, ReviewUnavailable) else
-                    ({
-                        **({"gate_refusal": exc.gate_refusal} if exc.gate_refusal else {}),
-                        **({"gate_reason_code": exc.reason_code} if exc.reason_code else {}),
-                    } or None) if isinstance(exc, CommandFailed) else None))
+                self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True, evidence=evidence)
             except LostLease:
                 self.ledger.recover()
                 outcome = "lease_lost"

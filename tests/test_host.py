@@ -17,11 +17,20 @@ from typing import Any, ClassVar, cast
 import pytest
 import yaml
 from nousergon_lib.github_app import CredentialConfig
+from test_runner_ledger import ledger as ledger
 
-from praxis import adapters, gate, host
+from praxis import adapters, gate, host, metrics
 from praxis.adapters import checkout
+from praxis.ledger import Ledger
 from praxis.process import PAUSES, Refusal, memory_room, work
-from praxis.records import PUSH_PERMISSIONS, ROUTE_SETTINGS, Route, app_grants
+from praxis.records import (
+    PUSH_PERMISSIONS,
+    ROUTE_SETTINGS,
+    Route,
+    app_grants,
+    declared_conditions,
+    default_conditions,
+)
 
 #: Deployment-shaped values are generated per run, so no fixture reads as a real parameter or bucket.
 FIXTURE = secrets.token_hex(4)
@@ -162,6 +171,10 @@ SIGNALS = {
     "alerts": {"log": f"s3://{FIXTURE}/alerts/", "registry": f"s3://{FIXTURE}/registry/", "label": "alerts",
                "author": "bot", "ready_labels": ["ready"], "person_label": "triage", "priority_label": "P0",
                "apply": False},
+    "metrics": {"component": "praxis", "page": f"s3://{FIXTURE}/page.json",
+                "link": "https://console.example/m", "source": "producer", "alert_conditions": {
+                    "stalled": {"metric": "stall_minutes", "at_least": 0, "dedup_minutes": 60,
+                                "action": "Look."}}},
 }
 
 
@@ -185,6 +198,9 @@ class Objects:
     def keys(self, prefix: str) -> list[str]:
         self.reads.append(prefix)
         return sorted(key for key in self.objects if key.startswith(prefix))
+
+    def write(self, url: str, body: bytes) -> None:
+        self.objects[url] = body
 
 
 def objects(monkeypatch: pytest.MonkeyPatch) -> Objects:
@@ -211,9 +227,21 @@ def alert_intake_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[
     return store.reads
 
 
+def metrics_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """A declared ruleset for the `metrics` tick step; each page it sends is recorded."""
+    objects(monkeypatch)
+    sent = list[str]()
+
+    def publish(message: str, **_fields: object) -> None:
+        sent.append(message)
+
+    monkeypatch.setattr(host, "alert_transport", lambda: publish)
+    return sent
+
+
 #: One item per registered step kind; a newly registered kind fails the tests below until it has one.
 ITEMS = {"close": close_item, "gate": gate_item, "budget": budget_item, "alert_intake": alert_intake_item,
-         "policy": policy_item, "queue": queue_item}
+         "policy": policy_item, "queue": queue_item, "metrics": metrics_item}
 #: The base commit the runner fills a hook's `{base}` with.
 BASE = "0" * 40
 
@@ -235,10 +263,13 @@ def test_an_item_runs_through_every_registered_step_by_its_rendered_hook(
 
 
 def test_an_item_runs_through_every_registered_tick_step(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        ledger: Ledger) -> None:
     """A registered tick step the serve loop never runs files no alert and pages nothing, silently."""
     path = write(tmp_path, {**CONFIG, "signals": SIGNALS})
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    metrics._INSTALLED.clear()  # pyright: ignore[reportPrivateUsage] - this test's ledger is a new schema
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     ticked = {step.key: ITEMS[name](monkeypatch, tmp_path)
               for name, step in host.STEPS.items() if step.scope == "tick"}
@@ -247,8 +278,55 @@ def test_an_item_runs_through_every_registered_tick_step(
     logged = capsys.readouterr().err
     assert ticked
     for key, calls in ticked.items():
-        assert report[key]["outcome"] == "ok" and "status" in report[key] and calls, key
+        assert report[key]["outcome"] == "ok" and len(report[key]) > 1 and calls, key
         assert f'"step": "{key}"' in logged, key
+
+
+def condition(**row: object) -> dict[str, object]:
+    return {"dedup_minutes": 60, "action": "Act.", **row}
+
+
+@pytest.mark.parametrize(("signals", "declared"), [
+    ("full", {"c": condition(metric="never_emitted", above=0)}),
+    ("full", {"c": condition(metric="stall_minutes")}),
+    ("full", {"c": condition(metric="chain_24h", above=0, match="(")}),
+    ("full", {"c": condition(metric="intake.outcome", above=0)}),
+    ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["never-declared"])}),
+    ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["c"])}),
+    ("full", {"a": condition(metric="stall_minutes", above=0, supersedes=["b"]),
+              "b": condition(metric="stall_minutes", above=9, supersedes=["a"])}),
+    ("no alerts", {"c": condition(metric="alert_intake.legacy_open", above=0)}),
+])
+def test_a_condition_on_a_metric_the_pass_never_emits_is_refused_with_the_host_file(
+        tmp_path: Path, signals: str, declared: dict[str, object]) -> None:
+    """A condition naming a metric the producer never emits, comparing it in a shape it cannot hold,
+    or reading a step that is not configured was skipped at run time, a silent quiet; a supersedes
+    cycle (a self-reference included) silenced every firing condition. The full host schema check
+    refuses each against the metric registry (`records.METRICS`) and the supersession DAG."""
+    metrics_spec = {**cast(dict[str, object], SIGNALS["metrics"]), "alert_conditions": declared}
+    parts = {**SIGNALS, "metrics": metrics_spec}
+    if signals == "no alerts":
+        del parts["alerts"]
+    with pytest.raises(ValueError, match="alert_conditions"):
+        host.load(write(tmp_path, {**CONFIG, "signals": parts}))
+
+
+def test_the_packaged_conditions_are_in_force_unless_the_host_replaces_one_or_omits_its_step(
+        tmp_path: Path) -> None:
+    """A host carried every condition privately, so public ones drifted per host: praxis ships them,
+    a host replaces one by name, and a step the host does not run brings none of its conditions."""
+    own = {"alert-intake-window": condition(metric="alert_intake.window.current", equals=True,
+                                            action="Ours.")}
+    full = host.load(write(tmp_path, {**CONFIG, "signals": {
+        **SIGNALS, "metrics": {**cast(dict[str, object], SIGNALS["metrics"]), "alert_conditions": own}}}))
+    conditions = declared_conditions(full.get("signals", {}))
+    assert set(default_conditions()) <= set(conditions)
+    assert conditions["alert-intake-window"]["action"] == "Ours."
+    bare = {**SIGNALS, "metrics": {k: v for k, v in cast(dict[str, object], SIGNALS["metrics"]).items()
+                                   if k != "alert_conditions"}}
+    del bare["alerts"]
+    kept = declared_conditions(host.load(write(tmp_path, {**CONFIG, "signals": bare})).get("signals", {}))
+    assert kept and not any(c["metric"].startswith("alert_intake.") for c in kept.values())
 
 
 def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:

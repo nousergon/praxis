@@ -14,7 +14,7 @@ dependencies = [
     # nousergon-lib#649 (the GitHub App credential modes and helper) and #650 (nousergon_lib.redline),
     # merged on branch claude/so-praxis-lib-pin until both are released: then this becomes
     # "nousergon-lib[github-app]>=<that release>".
-    "nousergon-lib[github-app] @ git+https://github.com/nousergon/nousergon-lib@228b042ec5ea015a981359f59838df89f2e8cdac",
+    "nousergon-lib[github-app] @ git+https://github.com/nousergon/nousergon-lib@fb652ac6a723a12e9964e3cc57d83a3495155b88",
     "pydantic>=2.11,<3", "markdown-it-py>=4,<5", "PyYAML>=6,<7",
 ]
 
@@ -27,7 +27,7 @@ dev = ["pytest>=8", "ruff>=0.6", "basedpyright>=1.40,<2", "jsonschema>=4.18", "t
 postgres = ["psycopg2-binary>=2.9"]
 # What a host runs beside the worker: the router, the metric client and the measure tools at the
 # fleet's CI pins. CI compiles it, with every transitive pin hashed, into the release's host lock.
-host = ["krepis", "boto3>=1.34,<2", "ruff==0.14.14", "basedpyright==1.40.2"]
+host = ["krepis>=0.59.153", "boto3>=1.34,<2", "ruff==0.14.14", "basedpyright==1.40.2"]
 
 [tool.hatch.version]
 source = "vcs"

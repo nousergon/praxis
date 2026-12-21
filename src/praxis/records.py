@@ -13,9 +13,13 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cache
+from graphlib import CycleError, TopologicalSorter
+from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, cast, get_args
 
+import yaml
 from nousergon_lib.github_app import CredentialConfig
 from pydantic import (
     AfterValidator,
@@ -434,14 +438,29 @@ GateDocument = Annotated[GateVerdict | GatePassed | GateNoVerdict, Field(discrim
 GATE_OUTCOMES: dict[int, str] = {0: "green", 1: "red"}
 
 
+class CredentialFailure(BaseModel):
+    """The GitHub App credential helper's refusal or failed mint (`nousergon_lib.github_app`, whose
+    one sanitized event per request names them): its outcome and stable reason code, never a token."""
+    model_config = CONTRACT
+    outcome: Literal["refused", "mint_failed"]
+    reason: Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")]
+
+    @property
+    def code(self) -> str:
+        """The needs_fix reason code (`ledger.REASONS`) and the fact key's lead."""
+        return f"credential_{self.outcome}"
+
+
 class StepFailure(BaseModel):
     """A child adapter step that failed, as its whole stdout (`process.run_step`): the failure's
     summary from the exception object (`process.failure_summary`), never read from stderr, and the
-    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`)."""
+    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`), and
+    the credential helper's refusal when a Git command's token was refused or not minted."""
     model_config = CONTRACT
     failure: str
     gate_refusal: GateRefusal | None = None
     reason_code: GateReasonCode | None = None
+    credential: CredentialFailure | None = None
 
 
 class DoneClaim(BaseModel):
@@ -895,10 +914,147 @@ def _prefixes(spec: AlertIntakeSpec) -> AlertIntakeSpec:
 
 
 @with_config(CLOSED)
+class MetricsSpec(TypedDict):
+    """The tick's measurement pass (`metrics.tick`): its declared conditions, page record and alert
+    source."""
+    #: The component the page record is the check of (`<component>-metrics`).
+    component: Name
+    #: Conditions added to, or replacing by name, praxis's packaged defaults (`DEFAULT_CONDITIONS`):
+    #: the place for a condition whose action names a private fact. The set in force is
+    #: `declared_conditions`, validated with the host configuration, so a condition that could never
+    #: fire refuses the file before it is deployed.
+    alert_conditions: NotRequired[AlertConditions]
+    #: The console page record the pass rewrites, and the page a message links to.
+    page: S3Url
+    link: Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]
+    #: The alert source every condition publishes under.
+    source: Name
+
+
+@with_config(CLOSED)
+class AlertCondition(TypedDict):
+    """One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the
+    registered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least` or
+    `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default
+    every entry), or pages each one (`each`); `rest` takes the matching entries no other condition
+    on the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,
+    else a generic restore action: missing data is never quiet."""
+    metric: Name
+    above: NotRequired[float]
+    at_least: NotRequired[float]
+    equals: NotRequired[str | bool | int]
+    match: NotRequired[Text]
+    each: NotRequired[bool]
+    rest: NotRequired[bool]
+    #: Conditions this one silences for the same subject while it fires (a higher level).
+    supersedes: NotRequired[list[Name]]
+    unmeasured_action: NotRequired[Text]
+    dedup_minutes: Positive
+    action: Text
+
+
+MetricShape = Literal["number", "numbers", "text", "flag"]
+
+
+@dataclass(frozen=True)
+class Metric:
+    """One fact the measurement pass emits (`metrics.facts`) that a condition may name: its value's
+    shape (a number, a map of subject to number, a text or a flag) and, when another step's report
+    carries it, the `Signals` part that configures that step."""
+    shape: MetricShape
+    step: Literal["alerts"] | None = None
+
+
+#: The measurement pass's metric registry, the one list of names a condition may compare: each is
+#: emitted by `metrics.facts` (None when unmeasured). A condition naming any other metric, or
+#: comparing one against another shape, refuses the host file as it loads.
+METRICS: dict[str, Metric] = {
+    "setup_holds_1h": Metric("numbers"), "budget_used_pct": Metric("numbers"),
+    "chain_24h": Metric("numbers"), "needs_fix_24h": Metric("numbers"),
+    "credential_tick": Metric("numbers"), "lane_unlanded_usd": Metric("numbers"),
+    "claims_past_lease": Metric("number"), "stall_minutes": Metric("number"),
+    "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
+    "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
+    "runner.unclaimable_agent_jobs": Metric("number"),
+    "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
+    "alert_intake.status": Metric("text", "alerts"), "alert_intake.window.current": Metric("flag", "alerts"),
+    "alert_intake.refused": Metric("numbers", "alerts"),
+    "alert_intake.open_per_key_max": Metric("number", "alerts"),
+    "alert_intake.legacy_open": Metric("number", "alerts"),
+}
+#: The comparisons and map selectors each shape admits.
+_SHAPE_KEYS: dict[MetricShape, frozenset[str]] = {
+    "number": frozenset({"above", "at_least"}),
+    "numbers": frozenset({"above", "at_least", "match", "each", "rest"}),
+    "text": frozenset({"equals"}), "flag": frozenset({"equals"})}
+_EQUALS: dict[MetricShape, type] = {"text": str, "flag": bool}
+
+
+def _condition(spec: AlertCondition) -> AlertCondition:
+    if sum(key in spec for key in ("above", "at_least", "equals")) != 1:
+        raise ValueError("a condition compares with exactly one of above, at_least or equals")
+    metric = METRICS.get(spec["metric"])
+    if metric is None:
+        raise ValueError(f"a condition names {spec['metric']}, which the measurement pass never emits")
+    extra = {"above", "at_least", "equals", "match", "each", "rest"} & set(spec) - _SHAPE_KEYS[metric.shape]
+    if extra or ("equals" in spec and type(spec["equals"]) is not _EQUALS[metric.shape]):
+        raise ValueError(f"a condition compares {spec['metric']}, a {metric.shape}, in a way it cannot hold")
+    try:
+        re.compile(spec.get("match", ""))
+    except re.error:
+        raise ValueError("a condition's match does not compile") from None
+    return spec
+
+
+AlertConditions = Annotated[dict[Name, Annotated[AlertCondition, AfterValidator(_condition)]], Field()]
+ALERT_CONDITIONS: TypeAdapter[dict[str, AlertCondition]] = TypeAdapter(AlertConditions)
+
+
+@cache
+def default_conditions() -> dict[str, AlertCondition]:
+    """praxis's packaged alert conditions (`alert_conditions.yaml`): every condition whose name,
+    window, bound and action carry no private fact."""
+    text = files("praxis").joinpath("alert_conditions.yaml").read_text(encoding="utf-8")
+    return validated(ALERT_CONDITIONS, yaml.safe_load(text))
+
+
+def declared_conditions(signals: Signals) -> dict[str, AlertCondition]:
+    """The alert conditions in force: the packaged defaults whose metrics a configured step
+    measures, then the host's own by name. Refused unless every condition's metric is measured
+    here and every `supersedes` names a condition in force, with no cycle (a self-reference
+    included): over a DAG, the conditions no other firing one supersedes always fire."""
+    spec = signals.get("metrics")
+    if spec is None:
+        return {}
+    measured = {name for name, metric in METRICS.items() if metric.step is None or metric.step in signals}
+    own = spec.get("alert_conditions", {})
+    conditions = {**{n: c for n, c in default_conditions().items() if c["metric"] in measured}, **own}
+    for name, condition in sorted(conditions.items()):
+        if condition["metric"] not in measured:
+            raise ValueError(f"alert_conditions: {name} reads {condition['metric']}, whose step is off")
+        if missing := set(condition.get("supersedes", [])) - set(conditions):
+            raise ValueError(f"alert_conditions: {name} supersedes {sorted(missing)}, not in force")
+    if not conditions:
+        raise ValueError("alert_conditions: the measurement pass declares no condition")
+    try:  # a DAG keeps each firing set's maximal conditions, so suppression never silences them all
+        TopologicalSorter({n: c.get("supersedes", []) for n, c in conditions.items()}).prepare()
+    except CycleError as error:
+        raise ValueError(f"alert_conditions: supersedes forms a cycle {error.args[1]}") from None
+    return conditions
+
+
+def _signals(signals: Signals) -> Signals:
+    declared_conditions(signals)
+    return signals
+
+
+@with_config(CLOSED)
 class Signals(TypedDict):
-    """The inputs of the host's budget step and alert intake."""
-    budget: BudgetInputs
-    alerts: Annotated[AlertIntakeSpec, AfterValidator(_prefixes)]
+    """The inputs of the host's budget step, alert intake and measurement pass; each step whose
+    input is absent is not configured (no meter known, no intake, no measurement)."""
+    budget: NotRequired[BudgetInputs]
+    alerts: NotRequired[Annotated[AlertIntakeSpec, AfterValidator(_prefixes)]]
+    metrics: NotRequired[MetricsSpec]
 
 
 #: A systemd directive name (`Slice`, `MemoryMax`) the operator adds to the worker unit.
@@ -1039,8 +1195,8 @@ class HostConfigSpec(TypedDict):
     publication_patterns: NotRequired[dict[Text, Text]]
     runner: RunnerSettings
     adapters: AdapterSettings
-    #: The budget step's evidence and the alert intake (absent: every meter unknown, no intake).
-    signals: NotRequired[Signals]
+    #: Inputs of the budget step, alert intake and measurement pass.
+    signals: NotRequired[Annotated[Signals, AfterValidator(_signals)]]
     deploy: NotRequired[Deploy]
 
 

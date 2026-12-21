@@ -13,8 +13,10 @@ from pathlib import Path
 from time import monotonic
 from typing import Protocol, TypeVar, cast
 
+from nousergon_lib.github_app import CredentialError
+
 import praxis
-from praxis.records import GateReasonCode, GateRefusal, StepFailure
+from praxis.records import CredentialFailure, GateReasonCode, GateRefusal, StepFailure
 
 TAIL_LINES = 8
 TAIL_CHARS = 600
@@ -146,8 +148,9 @@ def run_step(step: Callable[[], object]) -> int:
     except Exception as exc:  # noqa: BLE001 - the step boundary: every failure becomes its record.
         refused = exc.gate_refusal if isinstance(exc, CommandFailed) else None
         reason = exc.reason_code if isinstance(exc, (CommandFailed, GateNotStarted)) else None
-        sys.stdout.write(StepFailure(failure=failure_summary(exc), gate_refusal=refused, reason_code=reason)
-                         .model_dump_json(exclude_none=True) + "\n")
+        sys.stdout.write(StepFailure(failure=failure_summary(exc), gate_refusal=refused, reason_code=reason,
+                                     credential=credential_failure(exc)).model_dump_json(exclude_none=True)
+                         + "\n")
         return 1
     sys.stdout.write(json.dumps(result) + "\n")
     return 0
@@ -163,10 +166,13 @@ class CommandFailed(RuntimeError):
     """
 
     def __init__(self, program: str, returncode: int, detail: str, *,
-                 gate_refusal: GateRefusal | None = None, reason_code: GateReasonCode | None = None) -> None:
+                 gate_refusal: GateRefusal | None = None, reason_code: GateReasonCode | None = None,
+                 credential: CredentialFailure | None = None) -> None:
         self.program, self.returncode, self.detail = program, returncode, detail
         self.gate_refusal: GateRefusal | None = gate_refusal
         self.reason_code: GateReasonCode | None = reason_code
+        #: The credential helper's refusal or failed mint, when a Git command's token was the cause.
+        self.credential: CredentialFailure | None = credential
         #: The child's stdout tail, for a caller that reads a verdict there; never in the message.
         self.output = ""
         super().__init__(f"adapter command failed: {program} exited {returncode}"
@@ -207,9 +213,36 @@ GITHUB_STEPS = frozenset({"land", "state", "file", "redesign"})
 
 
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
-    """The allow-listed parent environment plus the named extra variables, for a step's child process."""
+    """The allow-listed parent environment plus the named extra variables, for a step's child process.
+    Git never prompts: a credential it cannot get fails the command instead of waiting on a terminal."""
     names = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP")
-    return {name: os.environ[name] for name in (*names, *extra) if name in os.environ}
+    return {**{name: os.environ[name] for name in (*names, *extra) if name in os.environ},
+            "GIT_TERMINAL_PROMPT": "0"}
+
+
+#: The GitHub App credential helper's one event per request (`nousergon_lib.github_app`): Git
+#: forwards it on stderr, and a refused or failed mint names a stable reason code, never a token.
+CREDENTIAL_EVENT = re.compile(
+    r"^git-credential-github-app: (?:\S+=\S+ )*?outcome=(refused|mint_failed)"
+    r" reason=([A-Za-z][A-Za-z0-9_]{0,63})\b",
+    re.MULTILINE)
+
+
+def credential_event(stderr: str) -> CredentialFailure | None:
+    """The last credential refusal or failed mint the helper reported in a Git command's stderr."""
+    found = CREDENTIAL_EVENT.findall(stderr)
+    return CredentialFailure(outcome=found[-1][0], reason=found[-1][1]) if found else None
+
+
+def credential_failure(exc: BaseException) -> CredentialFailure | None:
+    """The credential refusal or failed mint behind a step's failure, whether a Git command's helper
+    reported it (`CommandFailed.credential`) or this process minted the token itself
+    (`nousergon_lib.github_app.mode_token`); None for any other failure."""
+    if isinstance(exc, CommandFailed):
+        return exc.credential
+    if isinstance(exc, CredentialError):  # the helper's own sanitized pair; never the message
+        return CredentialFailure(outcome=exc.outcome, reason=exc.reason)
+    return None
 
 
 @contextmanager
