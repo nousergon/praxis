@@ -114,12 +114,7 @@ def load(path: Path) -> HostConfigSpec:
         raise ValueError(f"host configuration {error.problem}") from None
     except yaml.YAMLError as error:
         raise ValueError(f"host configuration is not YAML: {type(error).__name__}") from None
-    config = validated(HOST_CONFIG, value)
-    # Resolved like a compose file's paths: beside this file, in the release that holds it, so a
-    # deploy's swap and rollback of `current` carry the policy with the configuration.
-    landing = config["landing"]
-    landing["redline_policy"] = str(path.resolve().parent / landing["redline_policy"])
-    return config
+    return validated(HOST_CONFIG, value)
 
 
 def hook(path: Path) -> list[str]:
@@ -317,8 +312,17 @@ def repo_transport(config: HostConfigSpec, repo: str) -> github.Transport:
     return github.http_transport(token(config, PUSH_MODE, repo), api=config.get("github_api", github.API))
 
 
-def redline_policy(config: HostConfigSpec) -> Path:
-    return Path(config["landing"]["redline_policy"])
+def redline_policy(config: HostConfigSpec) -> policy.PolicyReader:
+    def read(repo: str, base: str) -> policy.RedLinePolicy:
+        route = config["routes"][repo]
+        try:
+            transport = repo_transport(config, repo)
+        except Exception as exc:  # noqa: BLE001 - unavailable App grants fail closed as policy inputs.
+            reason = f"red-line policy transport unavailable ({type(exc).__name__})"
+            raise policy.Unavailable(reason) from None
+        return policy.target_rules(transport, repo, base, policy_file=route.get("policy_file"),
+                                   authority_inventory=route.get("authority_inventory"))
+    return read
 
 
 def authorize(config: HostConfigSpec, payload: dict[str, Any]) -> dict[str, Any]:

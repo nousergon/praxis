@@ -2,6 +2,8 @@
 replace and close tracker issues."""
 from __future__ import annotations
 
+import base64
+import binascii
 import http.client
 import json
 import re
@@ -67,6 +69,19 @@ def http_transport(token: str, api: str = API) -> Transport:
             raise GitHubError(type(exc).__name__) from None
 
     return send
+
+
+def repository_file(transport: Transport, repo: str, path: str, revision: str) -> str:
+    """Read a regular UTF-8 file from the repository at a specific commit."""
+    query = urllib.parse.urlencode({"ref": revision})
+    row = transport("GET", f"/repos/{repo}/contents/{urllib.parse.quote(path)}?{query}", None)
+    if (not _is_dict(row) or row.get("type") != "file" or row.get("encoding") != "base64"
+            or not isinstance(row.get("content"), str)):
+        raise GitHubError("repository file is unreadable")
+    try:
+        return base64.b64decode("".join(row["content"].split()), validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeError):
+        raise GitHubError("repository file is unreadable") from None
 
 
 def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, title: str,
