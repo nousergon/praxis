@@ -30,7 +30,6 @@ def result(*, complete: bool = True, errors: list[str] | None = None) -> Reconci
         "open_per_key_max": 1,
         "legacy_open": 0,
         "close_capped": 0,
-        "severity_unstated": 1,
         "errors": [] if errors is None else errors,
     }
 
@@ -82,7 +81,6 @@ def test_pass_is_report_only_until_apply_and_emits_the_run_record() -> None:
         "open_per_key_max": 1,
         "legacy_open": 0,
         "close_capped": 0,
-        "severity_unstated": 1,
         "issues": {"filed": [1], "reopened": [3], "closed": [4]},
         "unrouted_keys": ["worker/a", "worker/b"],
         "errors": [],
