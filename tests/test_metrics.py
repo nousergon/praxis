@@ -79,6 +79,21 @@ def test_a_higher_budget_level_silences_the_lower_one_for_the_same_meter_only() 
     assert keys(conditions, found) == ["budget-100:a", "budget-80:b"]
 
 
+@pytest.mark.parametrize(("readings", "expected"), [
+    ({"known": 90}, {"budget-80:known", "budget-100-unmeasured:missing"}),
+    ({}, {"budget-100-unmeasured:known", "budget-100-unmeasured:missing"}),
+])
+def test_missing_configured_budget_meters_page_while_known_meters_still_evaluate(
+        readings: dict[str, int], expected: set[str]) -> None:
+    conditions = declared({
+        "budget-80": {"metric": "budget_used_pct", "each": True, "at_least": 80},
+        "budget-100": {"metric": "budget_used_pct", "each": True, "at_least": 100,
+                       "supersedes": ["budget-80"]}})
+    rows = metrics.evaluate(conditions, {"budget_used_pct": readings}, {}, LINK,
+                            expected_meters={"known", "missing"})
+    assert {row["key"] for row in rows} == expected
+
+
 def test_a_supersession_chain_silences_the_lower_levels_and_its_top_condition_still_fires() -> None:
     """Suppression may never empty a firing set: over the load-checked DAG, the top of a chain that
     all fires is kept, and a lower level fires alone when the higher ones do not."""
