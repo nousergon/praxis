@@ -14,7 +14,8 @@ IDENTITY COMES FROM TYPED FIELDS, NEVER FROM THE MESSAGE. An issue's key is the 
   code (`REFUSALS`) and counted; it is never filed under a guessed component.
 - condition: the record's `alert_class`, else its `source`. A record with neither is refused.
 - severity: the record's `severity`, only when the sender stated one (`severity_raw`). Below
-  `FILE_SEVERITIES` nothing is filed.
+  `FILE_SEVERITIES` nothing is filed; a record of no known severity that is not a clear is refused
+  (`severity:unknown`), so it holds closure like any other refusal.
 
 Each fix-needing condition of the last 24 hours gets one issue whose body is rendered from the
 typed record and its registry row, and whose evidence comment is edited in place. A condition with
@@ -56,7 +57,6 @@ class ReconcileResult(TypedDict):
     open_per_key_max: int
     legacy_open: int
     close_capped: int
-    severity_unstated: int
     errors: list[str]
 
 
@@ -107,7 +107,6 @@ def run_alert_intake(
             open_per_key_max=out["open_per_key_max"],
             legacy_open=out["legacy_open"],
             close_capped=out["close_capped"],
-            severity_unstated=out["severity_unstated"],
             issues={"filed": out["filed"], "reopened": out["reopened"], "closed": out["closed"]},
             unrouted_keys=sorted(set(out["unrouted"])),
             errors=errors[:10],
@@ -336,6 +335,18 @@ class Keyed:
     def fix_needing(self) -> bool:
         return not self.cleared and self.severity in FILE_SEVERITIES
 
+    @property
+    def stage(self) -> str:
+        """The refusal stage that keeps this record from being accounted, or ''. Only affirmative
+        evidence that it needs no fix (a clear, or a stated `info`) bypasses accounting; anything
+        else resolves to a condition with a known severity or is refused."""
+        if self.cleared or self.severity == "info":
+            return ""
+        if self.refusal:
+            kind = "condition" if self.refusal == "no_condition" else "identity"
+            return f"{kind}:{self.refusal}"
+        return "" if self.severity in FILE_SEVERITIES else "severity:unknown"
+
 
 def key_alerts(rows: Iterable[Alert], catalog: Catalog) -> list[Keyed]:
     out: list[Keyed] = []
@@ -427,8 +438,9 @@ def window_completeness(rows: list[Alert], keyed: list[Keyed], now: datetime, *,
     """Pure. The window `[now - hours, now]`'s completeness. Coverage: no stretch longer than
     COVERAGE_MAX_GAP_HOURS between the window's edges and the probe rows; `current` is true when the
     open gap runs up to `now` (the log is not delivering today). Refusals: `dropped` decode
-    refusals, and each fix-needing record that could not be keyed, with each distinct (refusal,
-    runtime, source) once for the action. Info and cleared records never count."""
+    refusals, and each record without affirmative evidence that it needs no fix (`Keyed.stage`)
+    that could not be keyed or states no known severity, with each distinct (stage, runtime,
+    source) once for the action. Only cleared and `info` records never count."""
     start = now - timedelta(hours=hours)
     probes = sorted(a.when for a in rows if a.field("origin") == COVERAGE_ORIGIN and start <= a.when <= now)
     edges = [start, *probes, now]
@@ -437,11 +449,10 @@ def window_completeness(rows: list[Alert], keyed: list[Keyed], now: datetime, *,
     refused: dict[str, int] = {"decode": dropped} if dropped else {}
     senders: dict[str, None] = {}
     for k in keyed:
-        if k.refusal and k.fix_needing and start <= k.alert.when <= now:
-            stage = f"condition:{k.refusal}" if k.refusal == "no_condition" else f"identity:{k.refusal}"
-            refused[stage] = refused.get(stage, 0) + 1
+        if k.stage and start <= k.alert.when <= now:
+            refused[k.stage] = refused.get(k.stage, 0) + 1
             source = k.alert.field("source") or "none"
-            senders[f"{k.refusal}: {runtime_name(k.alert.detail)} source={source}"] = None
+            senders[f"{k.stage}: {runtime_name(k.alert.detail)} source={source}"] = None
     covered: JsonObj = {
         "covered": gap <= COVERAGE_MAX_GAP_HOURS, "probes": len(probes), "max_gap_hours": round(gap, 2),
         "gap_from": _stamp(frm), "gap_to": _stamp(to), "current": tail > COVERAGE_MAX_GAP_HOURS,
@@ -551,11 +562,11 @@ def file_conditions(rows: list[Alert], tracker: Tracker, catalog: Catalog, routa
     - Each open condition issue with no record of its key in `rows` (cleared included) and older
       than QUIET_HOURS is closed as completed, citing the record, only when the window's one
       completeness verdict (`window_completeness`) holds: the probes covered it and no record was
-      refused at decode, identity or condition. An incomplete window closes nothing.
+      refused at decode, identity, condition or severity. An incomplete window closes nothing.
     - A covered pass consolidates open duplicates into the oldest keyed issue and retires issues
       without a key marker.
-    - A fix-needing record that cannot be keyed is refused (`refused`, by stage and reason), never
-      filed.
+    - A record that cannot be keyed, or states no known severity, and is not a clear or `info`, is
+      refused (`refused`, by stage and reason), never filed.
     - An unreadable listing files nothing; one condition's failure never stops the others."""
     log, day = spec["log"], now - timedelta(hours=24)
     keyed = key_alerts(rows, catalog)
@@ -566,7 +577,6 @@ def file_conditions(rows: list[Alert], tracker: Tracker, catalog: Catalog, routa
         "reopened": [], "closed": [], "unrouted": [], "capped": 0, "counted": 0,
         "refused": completeness.refused, "refused_senders": completeness.senders[:20],
         "open_per_key_max": 0, "legacy_open": 0, "close_capped": 0,
-        "severity_unstated": sum(1 for k in keyed if not k.refusal and not k.severity and not k.cleared),
         "errors": []}
     errors = out["errors"]
     exceptions = frozenset((e["component"], e["condition"]) for e in spec["exceptions"])

@@ -192,7 +192,7 @@ def test_info_and_unstated_severity_are_never_filed_as_p0() -> None:
     ]
     t = Tracker()
     out = file(fills, t)
-    assert out["filed"] == [] and t.writes == [] and out["severity_unstated"] == 1 and out["refused"] == {}
+    assert out["filed"] == [] and t.writes == [] and out["refused"] == {"severity:unknown": 1}
     out = file([*fills, row(0.5, "disk 94%", "error")], t)
     assert out["filed"] == [901] and "P0" in cast(list[str], t.issues[901]["labels"])
     assert "severity `error`" in str(t.issues[901]["body"])
@@ -230,7 +230,7 @@ def test_unresolvable_component_is_refused_with_a_reason_never_guessed() -> None
     assert out["filed"] == [] and t.writes == []
     assert out["refused"] == {"identity:no_runtime": 1, "identity:unregistered": 1, "identity:ambiguous": 1,
                               "condition:no_condition": 1}
-    assert "unregistered: systemd_unit=nobody.service source=box-health" in out["refused_senders"]
+    assert "identity:unregistered: systemd_unit=nobody.service source=box-health" in out["refused_senders"]
     assert {stage.split(":")[1] for stage in out["refused"]} == set(ap.REFUSALS)
 
 
@@ -485,12 +485,14 @@ def test_a_rejected_record_between_healthy_probes_closes_nothing_and_reports_the
     ({"systemd_unit": "unknown.service", "hostname": "box"}, {}, "identity:unregistered"),
     ({}, {}, "identity:no_runtime"),
     (None, {"alert_class": None, "source": None}, "condition:no_condition"),
+    (None, {"severity_raw": None}, "severity:unknown"),
 ])
-def test_a_decoded_event_that_cannot_be_keyed_in_a_covered_window_closes_nothing_and_pages(
+def test_an_event_neither_keyed_nor_proven_quiet_in_a_covered_window_closes_nothing_and_pages(
         runtime: dict[str, object] | None, kw: dict[str, object], stage: str) -> None:
     """Coverage once counted only decode refusals: an event that decoded but could not be keyed to
     one component and condition was invisible to it, so a quiet key closed while it may have been
-    that event. Every refusal stage feeds the one completeness verdict and the one refused count."""
+    that event. An event of unknown severity was likewise read as quiet. Only a clear or a stated
+    info bypasses accounting; every other stage feeds the one completeness verdict and refused count."""
     t = Tracker()
     file([row(1, "disk")], t)
     age(t, 901, 60)
