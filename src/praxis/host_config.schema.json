@@ -1,5 +1,63 @@
 {
   "$defs": {
+    "AdapterSettings": {
+      "additionalProperties": false,
+      "description": "The native adapters' settings (`adapters.GitAdapters`), closed like the runner's.",
+      "properties": {
+        "credential_patterns": {
+          "items": {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+            "type": "string"
+          },
+          "title": "Credential Patterns",
+          "type": "array"
+        },
+        "credit": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Credit",
+          "type": "object"
+        },
+        "found_done_gate": {
+          "title": "Found Done Gate",
+          "type": "boolean"
+        },
+        "gate_concurrency": {
+          "minimum": 1,
+          "title": "Gate Concurrency",
+          "type": "integer"
+        },
+        "gate_permit_wait_seconds": {
+          "minimum": 1,
+          "title": "Gate Permit Wait Seconds",
+          "type": "integer"
+        },
+        "router_context": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Router Context",
+          "type": "string"
+        },
+        "step_seconds": {
+          "minimum": 1,
+          "title": "Step Seconds",
+          "type": "integer"
+        },
+        "timeout_seconds": {
+          "minimum": 1,
+          "title": "Timeout Seconds",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "timeout_seconds"
+      ],
+      "title": "AdapterSettings",
+      "type": "object"
+    },
     "AlertIntakeSpec": {
       "additionalProperties": false,
       "description": "The alert intake pass (`alerts.run_alert_intake`): the alert log, the published observability\nregistry it resolves senders against, and how condition issues are labelled on the tracker.",
@@ -148,6 +206,86 @@
       "title": "CiCheck",
       "type": "object"
     },
+    "CredentialConfig": {
+      "additionalProperties": false,
+      "description": "The ``github_app`` section of an operator's config file.",
+      "properties": {
+        "modes": {
+          "minProperties": 1,
+          "patternProperties": {
+            "^[a-z][a-z0-9-]*$": {
+              "$ref": "#/$defs/CredentialMode"
+            }
+          },
+          "title": "Modes",
+          "type": "object"
+        },
+        "owner": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "title": "Owner",
+          "type": "string"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Region"
+        },
+        "ssm_prefix": {
+          "pattern": "^/[A-Za-z0-9_./-]*/$",
+          "title": "Ssm Prefix",
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "ssm_prefix",
+        "modes"
+      ],
+      "title": "CredentialConfig",
+      "type": "object"
+    },
+    "CredentialMode": {
+      "additionalProperties": false,
+      "description": "One token shape: exact permissions, for an explicit repository allow-list.",
+      "properties": {
+        "permissions": {
+          "minProperties": 1,
+          "patternProperties": {
+            "^[a-z_]+$": {
+              "enum": [
+                "read",
+                "write"
+              ],
+              "type": "string"
+            }
+          },
+          "title": "Permissions",
+          "type": "object"
+        },
+        "repositories": {
+          "items": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Repositories",
+          "type": "array"
+        }
+      },
+      "required": [
+        "permissions",
+        "repositories"
+      ],
+      "title": "CredentialMode",
+      "type": "object"
+    },
     "CreditLine": {
       "additionalProperties": false,
       "description": "A recurring prepaid line: the ledger snapshot its proxy publishes, and the line itself. A\nsnapshot counts only when it names one of the line's monthly periods with this ceiling.",
@@ -175,6 +313,99 @@
         "period_start_day"
       ],
       "title": "CreditLine",
+      "type": "object"
+    },
+    "HeartbeatMetric": {
+      "additionalProperties": false,
+      "description": "The service's liveness metric (CloudWatch `PutMetricData`), which an off-host alarm reads.",
+      "properties": {
+        "name": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Name",
+          "type": "string"
+        },
+        "namespace": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Namespace",
+          "type": "string"
+        }
+      },
+      "required": [
+        "namespace",
+        "name"
+      ],
+      "title": "HeartbeatMetric",
+      "type": "object"
+    },
+    "IntakeSettings": {
+      "additionalProperties": false,
+      "description": "Tracker admission policy (`intake.Config`): labels from highest to lowest priority.",
+      "properties": {
+        "classifier_command": {
+          "items": {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Classifier Command",
+          "type": "array"
+        },
+        "frozen_adoption_note": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Frozen Adoption Note",
+          "type": "string"
+        },
+        "frozen_list": {
+          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
+          "title": "Frozen List",
+          "type": "string"
+        },
+        "max_issue_size": {
+          "minimum": 1,
+          "title": "Max Issue Size",
+          "type": "integer"
+        },
+        "priority_labels": {
+          "items": {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+            "type": "string"
+          },
+          "title": "Priority Labels",
+          "type": "array"
+        },
+        "ready_label": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Ready Label",
+          "type": "string"
+        },
+        "stale_after_hours": {
+          "minimum": 1,
+          "title": "Stale After Hours",
+          "type": "integer"
+        },
+        "unpushable": {
+          "items": {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+            "type": "string"
+          },
+          "title": "Unpushable",
+          "type": "array"
+        },
+        "urgent_labels": {
+          "items": {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+            "type": "string"
+          },
+          "title": "Urgent Labels",
+          "type": "array"
+        }
+      },
+      "required": [
+        "ready_label",
+        "priority_labels",
+        "stale_after_hours"
+      ],
+      "title": "IntakeSettings",
       "type": "object"
     },
     "Interfaces": {
@@ -208,6 +439,59 @@
       "type": "object"
     },
     "JsonValue": {},
+    "LaneRule": {
+      "additionalProperties": false,
+      "description": "One work policy lane: its name and scope.",
+      "properties": {
+        "decline": {
+          "items": {
+            "pattern": "^(?:[a-z][a-z0-9_-]{0,31})(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Decline",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "draft": {
+          "items": {
+            "enum": [
+              "low",
+              "mid",
+              "high"
+            ],
+            "type": "string"
+          },
+          "title": "Draft",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "lane": {
+          "minLength": 1,
+          "title": "Lane",
+          "type": "string"
+        },
+        "visibility": {
+          "items": {
+            "enum": [
+              "public",
+              "private"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Visibility",
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "draft",
+        "visibility",
+        "lane"
+      ],
+      "title": "LaneRule",
+      "type": "object"
+    },
     "MeasureTools": {
       "additionalProperties": false,
       "description": "The lint and type tools the measure step runs.",
@@ -264,6 +548,74 @@
         "daily_allowance_points"
       ],
       "title": "Pacing",
+      "type": "object"
+    },
+    "PolicyCell": {
+      "additionalProperties": false,
+      "description": "An annotation on one (model, complexity, visibility) cell; it never changes pairing.",
+      "properties": {
+        "complexity": {
+          "enum": [
+            "low",
+            "mid",
+            "high"
+          ],
+          "title": "Complexity",
+          "type": "string"
+        },
+        "model": {
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "ruled_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ruled At"
+        },
+        "ruling": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ruling"
+        },
+        "validator_flag": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Validator Flag"
+        },
+        "visibility": {
+          "enum": [
+            "public",
+            "private"
+          ],
+          "title": "Visibility",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "complexity",
+        "visibility"
+      ],
+      "title": "PolicyCell",
       "type": "object"
     },
     "Route": {
@@ -347,6 +699,148 @@
       "title": "Route",
       "type": "object"
     },
+    "RunnerSettings": {
+      "additionalProperties": false,
+      "description": "The runner's settings. The key set is closed here; each value's rules stay with its owner\n(`run.runner`, `models.table`, `work_policy.load`, `budget`), which `praxis config check` runs.",
+      "properties": {
+        "agent_lanes": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Agent Lanes",
+          "type": "array"
+        },
+        "canary": {
+          "items": {
+            "additionalProperties": {
+              "$ref": "#/$defs/JsonValue"
+            },
+            "propertyNames": {
+              "minLength": 1
+            },
+            "type": "object"
+          },
+          "title": "Canary",
+          "type": "array"
+        },
+        "command_timeout_seconds": {
+          "minimum": 1,
+          "title": "Command Timeout Seconds",
+          "type": "integer"
+        },
+        "draft": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Draft",
+          "type": "array"
+        },
+        "draft_until": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Draft Until",
+          "type": "object"
+        },
+        "drain_grace_seconds": {
+          "minimum": 1,
+          "title": "Drain Grace Seconds",
+          "type": "integer"
+        },
+        "issue_spec": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Issue Spec",
+          "type": "object"
+        },
+        "lease_seconds": {
+          "minimum": 1,
+          "title": "Lease Seconds",
+          "type": "integer"
+        },
+        "models": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "$ref": "#/$defs/JsonValue"
+            },
+            "propertyNames": {
+              "minLength": 1
+            },
+            "type": "object"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Models",
+          "type": "object"
+        },
+        "review": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Review",
+          "type": "array"
+        },
+        "review_round_limit": {
+          "minimum": 1,
+          "title": "Review Round Limit",
+          "type": "integer"
+        },
+        "review_waiver": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Review Waiver",
+          "type": "object"
+        },
+        "slot_memory_mib": {
+          "minimum": 1,
+          "title": "Slot Memory Mib",
+          "type": "integer"
+        },
+        "slots": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Slots",
+          "type": "object"
+        },
+        "sweep_day": {
+          "$ref": "#/$defs/SweepDaySettings"
+        },
+        "work_policy": {
+          "$ref": "#/$defs/WorkPolicySpec"
+        }
+      },
+      "required": [
+        "command_timeout_seconds",
+        "lease_seconds",
+        "sweep_day",
+        "models",
+        "draft",
+        "review",
+        "slots",
+        "slot_memory_mib"
+      ],
+      "title": "RunnerSettings",
+      "type": "object"
+    },
     "Signals": {
       "additionalProperties": false,
       "description": "The inputs of the host's budget step and alert intake.",
@@ -413,30 +907,83 @@
       ],
       "title": "SpendLine",
       "type": "object"
+    },
+    "SweepDaySettings": {
+      "additionalProperties": false,
+      "description": "The sweep calendar day (`sweep_day.SweepCalendar`).",
+      "properties": {
+        "start_hour": {
+          "title": "Start Hour",
+          "type": "integer"
+        },
+        "timezone_name": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Timezone Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "timezone_name",
+        "start_hour"
+      ],
+      "title": "SweepDaySettings",
+      "type": "object"
+    },
+    "WorkPolicySpec": {
+      "additionalProperties": false,
+      "description": "The operator's work policy: lane scopes and the draft and review orders over them.",
+      "properties": {
+        "draft": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Draft",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "lanes": {
+          "items": {
+            "$ref": "#/$defs/LaneRule"
+          },
+          "minItems": 1,
+          "title": "Lanes",
+          "type": "array"
+        },
+        "metadata": {
+          "items": {
+            "$ref": "#/$defs/PolicyCell"
+          },
+          "title": "Metadata",
+          "type": "array"
+        },
+        "review": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Review",
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "lanes",
+        "draft",
+        "review"
+      ],
+      "title": "WorkPolicySpec",
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "One operator host's configuration (`praxis config check`). It names where every deployment\nfact is kept (an SSM parameter name, an S3 destination, a host path) and never holds a secret.\nEvery path under `state_root` is derived, so each repository's checkout is\n`<state_root>/repos/<name>`. `runner` and `adapters` carry the runner's and the native\nadapters' own settings, which their owners validate (`models.table`, `work_policy.load`).",
+  "description": "One operator host's configuration (`praxis config check`). It names where every deployment\nfact is kept (an SSM parameter name, an S3 destination, a host path) and never holds a secret.\nEvery path under `state_root` is derived, so each repository's checkout is\n`<state_root>/repos/<name>`. `runner` and `adapters` carry the runner's and the native\nadapters' own settings; `praxis config check` builds both exactly as they start.",
   "properties": {
     "adapters": {
-      "additionalProperties": {
-        "$ref": "#/$defs/JsonValue"
-      },
-      "propertyNames": {
-        "minLength": 1
-      },
-      "title": "Adapters",
-      "type": "object"
-    },
-    "credential_helper": {
-      "items": {
-        "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-        "type": "string"
-      },
-      "minItems": 1,
-      "title": "Credential Helper",
-      "type": "array"
+      "$ref": "#/$defs/AdapterSettings"
     },
     "dsn_parameter": {
       "pattern": "^(?:/[A-Za-z0-9_.-]+)+(?![\\s\\S])",
@@ -458,10 +1005,19 @@
       "title": "Github Api",
       "type": "string"
     },
+    "github_app": {
+      "$ref": "#/$defs/CredentialConfig"
+    },
     "heartbeat_destination": {
       "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
       "title": "Heartbeat Destination",
       "type": "string"
+    },
+    "heartbeat_metric": {
+      "$ref": "#/$defs/HeartbeatMetric"
+    },
+    "intake": {
+      "$ref": "#/$defs/IntakeSettings"
     },
     "interfaces": {
       "$ref": "#/$defs/Interfaces"
@@ -475,6 +1031,11 @@
       },
       "title": "Publication Patterns",
       "type": "object"
+    },
+    "push_mode": {
+      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+      "title": "Push Mode",
+      "type": "string"
     },
     "region": {
       "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
@@ -492,14 +1053,7 @@
       "type": "object"
     },
     "runner": {
-      "additionalProperties": {
-        "$ref": "#/$defs/JsonValue"
-      },
-      "propertyNames": {
-        "minLength": 1
-      },
-      "title": "Runner",
-      "type": "object"
+      "$ref": "#/$defs/RunnerSettings"
     },
     "signals": {
       "$ref": "#/$defs/Signals"
@@ -513,6 +1067,11 @@
       "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
       "title": "Tracker",
       "type": "string"
+    },
+    "tracker_mode": {
+      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+      "title": "Tracker Mode",
+      "type": "string"
     }
   },
   "required": [
@@ -520,11 +1079,16 @@
     "region",
     "tracker",
     "dsn_parameter",
-    "credential_helper",
+    "github_app",
+    "push_mode",
+    "tracker_mode",
     "heartbeat_destination",
+    "heartbeat_metric",
+    "intake",
     "interfaces",
     "routes",
-    "runner"
+    "runner",
+    "adapters"
   ],
   "title": "HostConfigSpec",
   "type": "object"
