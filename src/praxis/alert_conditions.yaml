@@ -103,12 +103,6 @@ spot-worker-unavailable:
   above: 0
   dedup_minutes: 360
   action: Use the reported boot or worker phase or EC2 state reason to restore the off-box gate.
-ci-workflow-unreadable:
-  metric: chain_24h
-  match: ^ci_workflow_unreadable$
-  above: 0
-  dedup_minutes: 360
-  action: Open the gate refusal in the ledger and restore a workflow step the gate can read at base.
 gate_python_version_mismatch:
   metric: chain_24h
   match: ^gate_python_version_mismatch$
@@ -127,11 +121,11 @@ gate_out_of_memory:
   match: ^gate_out_of_memory$
   above: 0
   dedup_minutes: 360
-  action: Inspect the Praxis service memory and the gate typing step; keep one basedpyright running at
-    a time under the host typing permit.
+  action: Read the failed gate step in the ledger, check the Praxis service memory, and reduce gate
+    concurrency if simultaneous runs exceed available memory.
 gate-permit-unavailable:
   metric: chain_24h
-  match: ^(gate_permit_wait_expired|gate_typing_permit_wait_expired)$
+  match: ^gate_permit_wait_expired$
   above: 0
   dedup_minutes: 360
   action: Inspect active gate steps and host permit wait times, then restore permit availability.

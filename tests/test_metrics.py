@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import secrets
 import subprocess
 import threading
@@ -11,7 +12,7 @@ from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from nousergon_lib import github_app
@@ -21,12 +22,14 @@ from test_runner_ledger import ledger as ledger
 from praxis import host, metrics, process
 from praxis.adapters import GitAdapters
 from praxis.budget import Meter
-from praxis.ledger import AGENT_JOB_FAILED, Ledger
+from praxis.ledger import AGENT_JOB_FAILED, Ledger, ReasonCode
 from praxis.process import CommandFailed
 from praxis.records import (
     ALERT_CONDITIONS,
+    GATE_REASON_CODES,
     METRICS,
     AlertCondition,
+    HostConfigSpec,
     MetricsSpec,
     StepFailure,
     default_conditions,
@@ -143,6 +146,29 @@ def test_a_parked_agent_job_pages_its_inner_code_when_declared_else_agent_job_fa
 def test_a_condition_that_could_never_fire_or_fires_ambiguously_is_refused(row: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="condition"):
         declared({"c": row})
+
+
+def test_packaged_alert_conditions_cannot_reference_retired_names() -> None:
+    # The package loader validates the condition keys and metrics against the closed schema and registry.
+    reasons: set[str] = set(get_args(ReasonCode))
+    credential_prefix = "credential_"
+    credentials = {code for code in reasons if code.startswith(credential_prefix)}
+    code_names = {
+        "chain_24h": set(GATE_REASON_CODES) | credentials,
+        "needs_fix_24h": reasons | {metrics.PROPOSAL_REVIEW_REFUSED},
+    }
+    chain_patterns = {str(CommandFailed("python", 1, "ValueError"))}
+    if credentials:
+        chain_patterns.add(f"^{credential_prefix}")
+    for name, condition in default_conditions().items():
+        metric, match = condition["metric"], condition.get("match")
+        if match and metric in code_names and (metric != "chain_24h" or match not in chain_patterns):
+            # Inspect every identifier, including alternatives in a regex that can still fire.
+            unknown = set(re.findall(r"[\w-]+", match)) - code_names[metric]
+            assert not unknown, f"{name} references unknown {metric} codes: {sorted(unknown)}"
+        for action in (condition["action"], condition.get("unmeasured_action", "")):
+            unknown = set(re.findall(r"<([^<>]+)>", action)) - HostConfigSpec.__annotations__.keys()
+            assert not unknown, f"{name} references unknown host config keys: {sorted(unknown)}"
 
 
 class Store:
