@@ -647,6 +647,56 @@ def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unrea
     assert '"step": "alert_intake", "outcome": "error"' in capsys.readouterr().err
 
 
+def test_a_checkout_qualifies_only_when_git_itself_takes_it_as_a_work_tree(tmp_path: Path) -> None:
+    """Any `.git` entry passed an existence check: a malformed file or an empty directory would
+    qualify, and the first git command on the first item would fail."""
+    good, file, empty = tmp_path / "good", tmp_path / "file", tmp_path / "empty"
+    subprocess.run(["git", "init", "-q", str(good)], check=True)
+    file.mkdir()
+    (file / ".git").write_text("not a gitdir pointer\n")
+    (empty / ".git").mkdir(parents=True)
+    (good / "sub").mkdir()
+    assert host.work_tree(good)
+    assert not any(host.work_tree(root) for root in (file, empty, good / "sub", tmp_path / "absent"))
+
+
+def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unreadable_landing_data(
+        tmp_path: Path) -> None:
+    """The box platform another installer owns (an agent CLI, the egress proxy) and the landing
+    inputs fail the deploy's qualification instead of the first item that needs them. A program
+    that is present but not executable, or a toolchain that is a file, is as unusable as a missing
+    one: existence alone would qualify an installation whose first item then fails."""
+    root = tmp_path / "state"
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("ruff", "basedpyright", "python", "router", "agent"):
+        (tools / name).touch(mode=0o755)
+    (tools / "unusable").touch(mode=0o644)
+    for repo in ("app", "ops"):
+        subprocess.run(["git", "init", "-q", str(root / "repos" / repo)], check=True)
+    runner = cast(dict[str, Any], CONFIG["runner"])
+    agent = {"draft_argv": [str(tools / "agent")], "review_argv": [str(tools / "agent")]}
+    models = {"m": {**runner["models"]["m"], **agent, "review_argv": [str(tmp_path / "gone")]},
+              "r": {**runner["models"]["r"], **agent, "review_argv": [str(tools / "unusable")]}}
+    interfaces = {"gate_toolchain": str(tools / "ruff"), "router_command": [str(tools / "router")],
+                  "measure_tools": {k: str(tools / k) for k in ("ruff", "basedpyright", "python")},
+                  "services": ["proxy.service"]}
+    config = {**CONFIG, "state_root": str(root), "runner": {**runner, "models": models},
+              "interfaces": interfaces}
+    path = write(tmp_path, config)
+    helper = Path(host.credential_helper(host.load(path)).split(" ")[0])
+    if not (helper.is_file() and os.access(helper, os.X_OK)):
+        pytest.skip("the credential helper is not installed beside this interpreter")
+    answer = host.qualify(host.load(path), path, is_active=lambda unit: False)
+    assert answer["missing"] == ["model m.review_argv", "model r.review_argv", "gate_toolchain",
+                                 "service proxy.service"]
+    for row in models.values():
+        row["review_argv"] = [str(tools / "agent")]
+    interfaces["gate_toolchain"] = str(tools)
+    answer = host.qualify(host.load(write(tmp_path, config)), path, is_active=lambda unit: True)
+    assert answer["qualified"] is False and answer["missing"][0].startswith("landing: ")
+
+
 def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_path: Path) -> None:
     """A second, hand-kept repository list drifts from the routes: a token for an unrouted repository,
     or a routed one that cannot push."""

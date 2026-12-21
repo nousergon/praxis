@@ -641,24 +641,72 @@ def beat(config: HostConfigSpec, cloudwatch: object | None = None,
     return {"outcome": "ok" if state["healthy"] else "unhealthy", **state}
 
 
-def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
+def programs(document: Mapping[str, Any]) -> dict[str, Path]:
+    """Every agent program a listed model runs (the first word of each of its `*_argv`): the CLIs
+    another installer puts on the host, such as a pinned agent CLI."""
+    rows: dict[str, Any] = document.get("models") or {}
+    listed = {*document.get("draft", []), *document.get("review", [])}
+    return {f"model {name}.{key}": Path(str(cast(list[object], argv)[0]))
+            for name, row in sorted(rows.items()) if name in listed
+            for key, argv in sorted(row.items()) if key.endswith("_argv") and isinstance(argv, list) and argv}
+
+
+def active(unit: str) -> bool:
+    ran = subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False, timeout=30)
+    return ran.returncode == 0
+
+
+def work_tree(root: Path) -> bool:
+    """Whether git itself, run as this identity, takes `root` as the top of a work tree with a
+    readable git directory: any `.git` entry is not a repository, and an unowned one is refused by
+    git's own `safe.directory` check, as the worker's every git command would be."""
+    if not root.is_dir():
+        return False
+    try:
+        ran = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-inside-work-tree", "--show-toplevel",
+                              "--git-dir"], check=False, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    lines = ran.stdout.split("\n")
+    return (ran.returncode == 0 and len(lines) >= 3 and lines[0] == "true"
+            and Path(lines[1]).resolve() == root.resolve() and bool(lines[2]))
+
+
+def qualify(config: HostConfigSpec, path: Path, *,
+            is_active: Callable[[str], bool] = active) -> dict[str, Any]:
     """Whether this installation can run, without a model call or a database write: the
-    configuration validates, every interface another installer owns is present, the credential
-    helper is installed beside this interpreter, and every routed checkout exists."""
+    configuration validates and every rendered hook dispatches; every interface another installer
+    owns is usable as what it is (each program an executable regular file, the gate toolchain a
+    directory, each declared service active); every routed checkout is a git work tree; and the
+    landing inputs (red-line policy, authority-bearing paths, holds) read. Programs are checked with
+    access(2) as the identity running this command, so the deploy runs it as the worker."""
     check(path)
     rendered = hooks(config, hook(path))
-    unrunnable = sorted(where for where, argv in rendered.items() if not dispatches(argv[len(hook(path)):]))
+    missing = [f"hook {where}" for where, argv in sorted(rendered.items())
+               if not dispatches(argv[len(hook(path)):])]
     interfaces = config["interfaces"]
     tools = cast(dict[str, str], interfaces["measure_tools"])
-    needed = {"gate_toolchain": Path(interfaces["gate_toolchain"]),
-              "router_command": Path(interfaces["router_command"][0]),
-              "credential_helper": Path(credential_helper(config).split(" ", 1)[0]),
-              **{f"measure_tools.{name}": Path(tool) for name, tool in tools.items()},
-              **{f"checkout {repo}": checkout_path(config, repo) / ".git" for repo in config["routes"]}}
-    # A bare program name is found on PATH; any other path must exist.
-    missing = sorted(name for name, need in needed.items()
-                     if not (shutil.which(str(need)) if len(need.parts) == 1 else need.exists()))
-    missing += [f"hook {where}" for where in unrunnable]
+    executables = {"router_command": Path(interfaces["router_command"][0]),
+                   "credential_helper": Path(credential_helper(config).split(" ", 1)[0]),
+                   **{f"measure_tools.{name}": Path(tool) for name, tool in tools.items()},
+                   **programs(config["runner"])}
+    # A bare program name is found on PATH (which itself requires an executable); any other path
+    # must be a regular file this identity may execute: present but unusable is not installed.
+    missing += sorted(name for name, need in executables.items()
+                      if not (shutil.which(str(need)) if len(need.parts) == 1
+                              else need.is_file() and os.access(need, os.X_OK)))
+    if not Path(interfaces["gate_toolchain"]).is_dir():
+        missing.append("gate_toolchain")
+    missing += [f"checkout {repo}" for repo in config["routes"] if not work_tree(checkout_path(config, repo))]
+    missing += [f"service {unit}" for unit in interfaces.get("services", []) if not is_active(unit)]
+    if not missing:  # the landing inputs are read from the authority repository's checkout
+        try:
+            found = authority(config)
+            found.policy()
+            found.restricted()
+            found.hold(config["landing"]["repository"], "main")
+        except policy.Unavailable as exc:
+            missing.append(f"landing: {exc}")
     return {"qualified": not missing, "missing": missing}
 
 
