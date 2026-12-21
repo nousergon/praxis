@@ -328,7 +328,8 @@ def state(authority: Authority, transport: Transport, payload: dict[str, Any]) -
     return {"state": "open", "reason": armed["reason"]}
 
 
-def approved(authority: Authority, transport: Transport, repo: str, author: str) -> list[dict[str, Any]]:
+def approved(authority: Authority, transport: Transport, repo: str, author: str, *,
+             target: str = "main") -> list[dict[str, Any]]:
     """Reconcile every open pull request `author` (an agent's App login) opened in `repo` from its
     own branches, armed or not, with the exact-head policy (`arm`): handed over once the approver
     approved its current head and no hold covers it, taken back when either stops being true.
@@ -344,7 +345,7 @@ def approved(authority: Authority, transport: Transport, repo: str, author: str)
     for row in pulls:
         source = row.head.repo.full_name if row.head.repo else ""
         if (row.user is None or row.user.login != author or row.draft is not False
-                or source != repo or not SHA.fullmatch(row.head.sha)):
+                or source != repo or row.base.ref != target or not SHA.fullmatch(row.head.sha)):
             continue
         receipt = {"repo": repo, "pull": row.number, "head": row.head.sha, "url": row.html_url}
         try:
