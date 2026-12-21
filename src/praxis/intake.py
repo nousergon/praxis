@@ -28,7 +28,8 @@ STALE_NEEDS_FIX = "stale needs_fix"
 ADOPTED = "adopted from old sweep"
 TRACKER_UNREADABLE = "tracker unreadable"
 #: An issue's red-line marks before it is drafted, from (target repository, declared files, title,
-#: body, labels). It raises when it cannot classify: the tick fails, and the failed-tick alarm pages.
+#: body, labels). It raises when it cannot classify: the tick fails, progress goes stale and the
+#: heartbeat stops.
 Classifier = Callable[[str, list[str], str, str, list[str]], list[Mark]]
 DEFAULT_MAX_ISSUE_SIZE = 10
 
