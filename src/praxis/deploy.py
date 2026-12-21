@@ -210,6 +210,10 @@ def download(url: str) -> bytes:
         return bytes(response.read())
 
 
+class StaleRelease(CommandFailed):
+    """The worker is healthy but runs another release than `current` links."""
+
+
 @dataclass
 class Deployer:
     config: HostConfigSpec
@@ -323,16 +327,22 @@ class Deployer:
         unit's MainPID, so the liveness and the started slots it found were written by this
         activation's serve and its workers, never by an earlier one. Readiness, not progress: a
         fresh host has no completed pass yet, and progress is the heartbeat alarm's job. Anything
-        else fails."""
+        else fails, and a worker started from another release than `current` links (`StaleRelease`:
+        a run interrupted between the swap and the restart) is never success."""
+        current = Path(self.spec["root"]) / "current"
         _ = self.run(["systemctl", "is-active", "--quiet", WORKER])
         pid = self.run(["systemctl", "show", WORKER, "-p", "MainPID", "--value"])
-        report = self.run([*self.praxis(Path(self.spec["root"]) / "current"), "health", "--ready"])
+        report = self.run([*self.praxis(current), "health", "--ready"])
         try:
-            generation = str(json.loads(report)["pid"])
+            state = json.loads(report)
+            generation, running = str(state["pid"]), state["release"]
         except (ValueError, KeyError, TypeError):
-            generation = None
+            generation = running = None
         if generation != pid:
             raise CommandFailed(WORKER, 1, f"health is for generation {generation}, not main PID {pid}")
+        linked = str(current.resolve() / "config" / Path(self.spec["source"]["config"]).name)
+        if running != linked:
+            raise StaleRelease(WORKER, 1, f"the worker runs {running}, not the linked {linked}")
         return pid
 
     def health(self) -> None:
@@ -387,17 +397,31 @@ class Deployer:
             self.log("release", "held", commit=commit)
             return "error", f"{commit[:12]} held after a failed activation"
         if previous == release:
-            _ = self.live()
+            try:
+                _ = self.live()
+            except StaleRelease as stale:  # linked but never restarted: finish that activation
+                self.log("release", "stale", commit=commit, reason=failure_summary(stale))
+                prior = root / "previous"
+                return self.activation(commit, release, prior.resolve() if prior.is_symlink() else None,
+                                       linked=True)
             self.log("release", "unchanged", commit=commit)
             return "ok", f"{commit[:12]} running"
         if not release.exists():
             self.build(release)
         self.qualify(release)
-        try:  # from the swap on, any failure is one rollback
-            swap(current, release)
-            if previous is not None:
-                swap(root / "previous", previous)
-            self.log("swap", "ok", commit=commit, previous=previous.name if previous else None)
+        return self.activation(commit, release, previous, linked=False)
+
+    def activation(self, commit: str, release: Path, previous: Path | None, *,
+                   linked: bool) -> tuple[str, str]:
+        """Link `release` as `current` (unless it already is), restart onto it and prove it healthy;
+        any failure from the swap on is one rollback to `previous`."""
+        root = Path(self.spec["root"])
+        try:
+            if not linked:
+                swap(root / "current", release)
+                if previous is not None:
+                    swap(root / "previous", previous)
+                self.log("swap", "ok", commit=commit, previous=previous.name if previous else None)
             self.activate(release)
             self.health()
         except (CommandFailed, OSError) as failure:

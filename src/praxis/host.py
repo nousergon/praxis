@@ -431,14 +431,16 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
         progress_at = written.get("progress_at")
         configured = list(written.get("workers", []))
     except (OSError, ValueError, KeyError, TypeError):
-        return {"mode": mode, "healthy": False, "pid": None, "live": False, "progress": False,
-                "started": False, "passed": False, "slots": [], "reason": "no readable serve record"}
+        return {"mode": mode, "healthy": False, "pid": None, "release": None, "live": False,
+                "progress": False, "started": False, "passed": False, "slots": [],
+                "reason": "no readable serve record"}
     progress = fresh(progress_at, now, PROGRESS_SECONDS)
     window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
     slots = [slot_view(config, slot, pid, now, window) for slot in configured]
     started, passed = all(slot["started"] for slot in slots), all(slot["passed"] for slot in slots)
     return {"mode": mode, "healthy": live and started if ready else live and progress and passed,
-            "pid": pid, "live": live, "progress": progress, "started": started, "passed": passed,
+            "pid": pid, "release": written.get("release"), "live": live, "progress": progress,
+            "started": started, "passed": passed,
             "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0)}
 
 
@@ -481,9 +483,12 @@ def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
 def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | None = None) -> int:
     """The always-on service: start each configured slot within the memory its cgroup allows,
     restart one that exits, run the tick on its grid and beat each minute. SIGTERM stops every slot
-    after its item in hand, beating while they drain."""
+    after its item in hand, beating while they drain. Its record names the configuration file this
+    process started from, resolved through any link once (`release`), so a deployer can tell an
+    older process still running from the release it linked since."""
     config = load(path)
     os.environ[DSN_ENV] = dsn(config)
+    release = os.path.realpath(path)
 
     def slot(index: int, lane: str) -> subprocess.Popen[bytes]:
         return subprocess.Popen([*hook(path), "work", "--lane", lane, "--slot", str(index)])
@@ -512,16 +517,16 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
         alive = sum(process.poll() is None for process in processes.values())
         workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
         prune(config, lanes)
-        record(config, {"slots": len(lanes), "workers": workers, "alive": alive, "held": held,
-                        "tick": int(last_tick), "tick_outcome": outcome, "progress_at": progress_at,
-                        "failed_ticks": failed_ticks, "draining": False})
+        record(config, {"release": release, "slots": len(lanes), "workers": workers, "alive": alive,
+                        "held": held, "tick": int(last_tick), "tick_outcome": outcome,
+                        "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": False})
         STOP.wait(LOOP_SECONDS)
     for process in processes.values():
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
     # Draining keeps the record fresh, so a long item in hand never reads as a dead service.
     while alive := sum(process.poll() is None for process in processes.values()):
-        record(config, {"workers": workers, "alive": alive, "progress_at": progress_at,
+        record(config, {"release": release, "workers": workers, "alive": alive, "progress_at": progress_at,
                         "failed_ticks": failed_ticks, "draining": True})
         time.sleep(LOOP_SECONDS)
     return 0

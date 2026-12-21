@@ -43,6 +43,7 @@ class Host:
         self.passed_at: float | None = None  # the slot's last completed pass; None is a fresh host
         self.pids = iter([MAIN] * 100)
         self.stale = 0  # how many next serve records an earlier serve wrote
+        self.running: str | None = None  # the configuration file the worker last (re)started from
         self.calls: list[str] = []
         self.spec: dict[str, Any] = {
             "user": "worker", "group": "worker", "home": str(tmp_path / "home"), "root": str(self.root),
@@ -84,6 +85,8 @@ class Host:
             out.mkdir()
             for unit in (deploy.WORKER, deploy.TIMER):
                 _ = (out / unit).write_text("")
+        elif line == f"systemctl restart {deploy.WORKER}":  # serve resolves its file once, at start
+            self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif "MainPID" in argv:
             main = next(self.pids)
             self.serve(OTHER if self.stale else main)
@@ -99,7 +102,7 @@ class Host:
     def serve(self, pid: str) -> None:
         """The records a serve generation `pid` and its one slot's worker write."""
         record = {"at": time.time(), "pid": int(pid), "progress_at": time.time(),
-                  "workers": [{"slot": 0, "lane": "m"}]}
+                  "release": self.running, "workers": [{"slot": 0, "lane": "m"}]}
         _ = (self.state / "serve.json").write_text(json.dumps(record))
         (self.state / "workers").mkdir(exist_ok=True)
         _ = (self.state / "workers/0.json").write_text(json.dumps(
@@ -185,6 +188,27 @@ def test_of_two_concurrent_deploys_exactly_one_activates_and_the_other_exits_bus
     assert sum(line == f"systemctl restart {deploy.WORKER}" for line in fake.calls) == 1
     busy = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"busy"' in line]
     assert [(entry["step"], entry["exit"]) for entry in busy] == [("lock", deploy.BUSY)]
+
+
+def test_a_run_interrupted_between_the_swap_and_the_restart_is_finished_by_the_next(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The next run found `current` unchanged and an older process healthy, and reported success
+    with the new release never started; it now restarts onto it and proves it."""
+    fake = Host(tmp_path)
+    _ = fake.deploy()
+    first, fake.commit = fake.running, "b" * 40
+    activate = deploy.Deployer.activate
+
+    def killed(self: deploy.Deployer, release: Path) -> None:
+        raise SystemExit("killed")  # nothing in the run catches it: no restart, no rollback
+    monkeypatch.setattr(deploy.Deployer, "activate", killed)
+    with pytest.raises(SystemExit):
+        _ = fake.deploy()
+    assert (fake.root / "current").resolve().name == fake.commit and fake.running == first
+    monkeypatch.setattr(deploy.Deployer, "activate", activate)
+    assert fake.deploy() == ("ok", "1", fake.commit)
+    assert fake.running == os.path.realpath(fake.root / "releases" / fake.commit / "config/config.yaml")
+    assert fake.deploy() == ("ok", "0", fake.commit)
 
 
 def test_a_new_lock_builds_its_own_venv_and_prunes_to_current_and_previous(tmp_path: Path) -> None:
