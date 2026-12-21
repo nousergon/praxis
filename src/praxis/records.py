@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, get_args
 
+from nousergon_lib.github_app import CredentialConfig
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -24,6 +25,7 @@ from pydantic import (
     Field,
     GetCoreSchemaHandler,
     GetJsonSchemaHandler,
+    JsonValue,
     TypeAdapter,
     ValidationError,
     ValidationInfo,
@@ -704,6 +706,193 @@ def _legacy_rejected_draft(value: object) -> object:
 RejectedDraftRecord = Annotated[RejectedDraft, BeforeValidator(_legacy_rejected_draft)]
 
 
+#: A full repository name, `owner/name`: the key of a route and of the tracker.
+FULL_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+FullRepo = Annotated[str, _Pattern(_whole(FULL_REPO))]
+#: An absolute path on the operator's host (no `..` segment), never a default this package ships.
+HostPath = Annotated[str, _Pattern(rf"^(?:/{_SEGMENT})+{END}", "paths must be absolute")]
+#: A program and its arguments.
+Argv = Annotated[list[Text], Field(min_length=1)]
+#: The route keys that are settings. Every other key of `Route` configures a route step kind,
+#: and each such kind is registered with its implementation in `host.STEPS`, which renders its
+#: hook, dispatches it and qualifies it (`tests/test_host.py` holds the two sets equal). A route
+#: step is added to `Route` and to `host.STEPS` in one change, so a host can never configure a step
+#: this package cannot run: until then the closed record refuses it.
+ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer"})
+
+
+@with_config(CLOSED)
+class Route(TypedDict):
+    """One target repository's route. Only what differs from the default is written: the base and
+    target branch default to `main`."""
+    base: NotRequired[Text]
+    target: NotRequired[Text]
+    #: A public repository: a public-only model may draft for it when the issue text passes.
+    public: NotRequired[bool]
+    trailer: NotRequired[Text]
+
+
+@with_config(CLOSED)
+class AppIdentity(TypedDict):
+    """Which GitHub App the host acts as and where its credentials are kept (an SSM parameter name
+    prefix, never a value); `nousergon_lib.github_app.CredentialConfig` validates them."""
+    owner: Text
+    ssm_prefix: Text
+    region: NotRequired[Text]
+
+
+@with_config(CLOSED)
+class MeasureTools(TypedDict):
+    """The lint and type tools the measure step runs."""
+    ruff: HostPath
+    basedpyright: HostPath
+    python: HostPath
+
+
+@with_config(CLOSED)
+class Interfaces(TypedDict):
+    """What another installer puts on the host and Praxis only calls: named here, checked by
+    qualification, never installed or imported by Praxis."""
+    gate_toolchain: HostPath
+    measure_tools: MeasureTools
+    router_command: Argv
+
+
+@with_config(CLOSED)
+class IntakeSettings(TypedDict):
+    """Tracker admission policy (`intake.Config`): labels from highest to lowest priority."""
+    ready_label: Text
+    priority_labels: list[Text]
+    urgent_labels: NotRequired[list[Text]]
+    stale_after_hours: Positive
+    #: The red-line classifier: JSON {title, body, labels, files} in, a JSON boolean out. Without
+    #: one every item is marked unclassified.
+    classifier_command: NotRequired[Argv]
+    unpushable: NotRequired[list[Text]]
+    frozen_list: NotRequired[RelativePath]
+    frozen_adoption_note: NotRequired[Text]
+    max_issue_size: NotRequired[Positive]
+
+
+@with_config(CLOSED)
+class HeartbeatMetric(TypedDict):
+    """The service's liveness metric (CloudWatch `PutMetricData`), which an off-host alarm reads."""
+    namespace: Text
+    name: Text
+
+
+@with_config(CLOSED)
+class SweepDaySettings(TypedDict):
+    """The sweep calendar day (`sweep_day.SweepCalendar`)."""
+    timezone_name: Text
+    start_hour: Whole
+
+
+Settings = dict[Name, JsonValue]
+
+
+@with_config(CLOSED)
+class RunnerSettings(TypedDict):
+    """The runner's settings. The key set is closed here; each value's rules stay with its owner
+    (`run.runner`, `models.table`, `work_policy.load`, `budget`), which `praxis config check` runs."""
+    command_timeout_seconds: Positive
+    lease_seconds: Positive
+    sweep_day: SweepDaySettings
+    models: dict[Name, Settings]
+    draft: list[Name]
+    review: list[Name]
+    slots: dict[Name, Whole]
+    slot_memory_mib: Positive
+    drain_grace_seconds: NotRequired[Positive]
+    draft_until: NotRequired[Settings]
+    agent_lanes: NotRequired[list[Name]]
+    canary: NotRequired[list[Settings]]
+    budget: NotRequired[Settings]
+    alert_intake: NotRequired[Settings]
+    review_waiver: NotRequired[Settings]
+    review_round_limit: NotRequired[Positive]
+    issue_spec: NotRequired[Settings]
+    work_policy: NotRequired[WorkPolicy]
+
+
+@with_config(CLOSED)
+class AdapterSettings(TypedDict):
+    """The native adapters' settings (`adapters.GitAdapters`), closed like the runner's."""
+    timeout_seconds: Positive
+    step_seconds: NotRequired[Positive]
+    found_done_gate: NotRequired[bool]
+    gate_concurrency: NotRequired[Positive]
+    gate_permit_wait_seconds: NotRequired[Positive]
+    credential_patterns: NotRequired[list[Text]]
+    router_context: NotRequired[Text]
+    credit: NotRequired[Settings]
+
+
+@with_config(CLOSED)
+class HostConfigSpec(TypedDict):
+    """One operator host's configuration (`praxis config check`). It names where every deployment
+    fact is kept (an SSM parameter name, an S3 destination, a host path) and never holds a secret.
+    Every path under `state_root` is derived, so each repository's checkout is
+    `<state_root>/repos/<name>`. `runner` and `adapters` carry the runner's and the native
+    adapters' own settings; `praxis config check` builds both exactly as they start."""
+    state_root: HostPath
+    region: Text
+    tracker: FullRepo
+    github_api: NotRequired[Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]]
+    #: The SSM parameter that holds the ledger DSN: its name, never its value.
+    dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
+    #: The GitHub App identity. Its grants are derived (`app_grants`), never written.
+    github_app: AppIdentity
+    heartbeat_destination: Annotated[str, _Pattern(rf"^s3://[a-z0-9.-]+/[^{BLANKS}]*{END}")]
+    heartbeat_metric: HeartbeatMetric
+    intake: IntakeSettings
+    interfaces: Interfaces
+    routes: Annotated[dict[FullRepo, Route], Field(min_length=1)]
+    #: Repositories intake never targets, each with the reason.
+    excluded: NotRequired[dict[FullRepo, Text]]
+    #: The operator's private publication patterns, added to the generic ones (`publication.PATTERNS`).
+    publication_patterns: NotRequired[dict[Text, Text]]
+    runner: RunnerSettings
+    adapters: AdapterSettings
+
+
+def _host(config: HostConfigSpec) -> HostConfigSpec:
+    names = [repo.split("/")[1] for repo in config["routes"]]
+    if len(names) != len(set(names)):
+        raise ValueError("two routed repositories share a checkout name")
+    owners = {repo.split("/")[0] for repo in [*config["routes"], config["tracker"]]}
+    if owners != {config["github_app"]["owner"]}:
+        raise ValueError("every routed repository and the tracker must belong to the GitHub App owner")
+    app_grants(config)
+    if config["routes"].keys() & config.get("excluded", {}).keys():
+        raise ValueError("an excluded repository has a route")
+    for name, pattern in config.get("publication_patterns", {}).items():
+        try:
+            re.compile(pattern)
+        except re.error:
+            raise ValueError(f"publication pattern {name} does not compile") from None
+    return config
+
+
+HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
+#: The GitHub App modes a host uses, and the exact permissions each grants.
+PUSH_MODE, TRACKER_MODE = "push", "tracker"
+PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "pull_requests": "write", "checks": "read"}
+TRACKER_PERMISSIONS = {"issues": "write"}
+
+
+def app_grants(config: HostConfigSpec) -> CredentialConfig:
+    """The App credential configuration, derived once from the validated host: the push mode may
+    mint only for the routed repositories, the tracker mode only for the tracker."""
+    app = config["github_app"]
+    return CredentialConfig.model_validate({
+        **app, "modes": {
+            PUSH_MODE: {"permissions": PUSH_PERMISSIONS,
+                        "repositories": [repo.split("/")[1] for repo in config["routes"]]},
+            TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
+                           "repositories": [config["tracker"].split("/")[1]]}}})
+
+
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
 DRAFTER_ANSWER: TypeAdapter[DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
 REJECTED_DRAFT: TypeAdapter[RejectedDraft] = TypeAdapter(RejectedDraftRecord)
@@ -723,6 +912,7 @@ LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
 REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
 GATE_DOCUMENT: TypeAdapter[GateVerdict | GatePassed | GateNoVerdict] = TypeAdapter(GateDocument)
 RUN_REPORT: TypeAdapter[ProbeReport | CanaryReport | CycleReport] = TypeAdapter(RunReport)
+HOST_CONFIG: TypeAdapter[HostConfigSpec] = TypeAdapter(HostConfig)
 
 
 @dataclass(frozen=True)
@@ -741,7 +931,8 @@ SCHEMAS: dict[str, Shipped] = {"work_policy.schema.json": Shipped(WORK_POLICY, a
                                "ledger_item.schema.json": Shipped(ISSUE, answer=False),
                                "review_verdict.schema.json": Shipped(REVIEW_VERDICT, answer=True),
                                "gate_document.schema.json": Shipped(GATE_DOCUMENT, answer=False),
-                               "run_report.schema.json": Shipped(RUN_REPORT, answer=False)}
+                               "run_report.schema.json": Shipped(RUN_REPORT, answer=False),
+                               "host_config.schema.json": Shipped(HOST_CONFIG, answer=False)}
 #: The keywords an answer schema may carry: its shape only (types, required keys, enums, closed
 #: objects, nullable unions), the part every strict structured-output facility reads alike. Codex
 #: CLI's `--output-schema` refused keywords outside a documented list (`default`, `not`) and then

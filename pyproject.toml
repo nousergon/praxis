@@ -10,11 +10,16 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 dependencies = [
-    "psycopg2-binary>=2.9", "nousergon-lib>=0.124.253", "pydantic>=2.11,<3", "markdown-it-py>=4,<5", "PyYAML>=6,<7",
+    "psycopg2-binary>=2.9",
+    # nousergon-lib#649 (the GitHub App credential modes and helper), until it is released: then
+    # this becomes "nousergon-lib[github-app]>=<that release>".
+    "nousergon-lib[github-app] @ git+https://github.com/nousergon/nousergon-lib@5dabdf84071ae6d2e6b49b8a2aa1770e603d1d10",
+    "pydantic>=2.11,<3", "markdown-it-py>=4,<5", "PyYAML>=6,<7",
 ]
 
 [project.scripts]
 praxis-run = "praxis.run:main"
+praxis = "praxis.host:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6", "basedpyright>=1.40,<2", "jsonschema>=4.18", "types-PyYAML>=6,<7"]
@@ -30,6 +35,9 @@ local_scheme = "no-local-version"
 
 [tool.hatch.version.raw-options.scm.git]
 describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match", "praxis-version/*"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/praxis"]
