@@ -188,7 +188,7 @@ def policy_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, 
 
 
 def queue_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
-    """A queue route's landing (a payload with no pull request yet) or its reconciliation."""
+    """A queue route's landing (a payload with no pull request yet) or its state."""
     payload: dict[str, Any] = json.load(sys.stdin)
     route = queue_routes(config)[str(payload["repo"])]
     return route.state(payload) if "pull" in payload else route.land(payload)
@@ -231,7 +231,7 @@ STEPS: dict[str, Step] = {
     "alert_intake": Step("alert_intake", "tick", alert_intake_step),
     "policy": Step("policy_command", "host", policy_step, help="authorize one exact head (stdin)"),
     "queue": Step("landing_command", "route", queue_step,
-                  help="land or reconcile a queue route's pull request (stdin)"),
+                  help="land a queue route's pull request, or read its state (stdin)"),
     "metrics": Step("metrics", "tick", metrics_step),
 }
 
@@ -385,13 +385,8 @@ def repo_transport(config: HostConfigSpec, repo: str) -> github.Transport:
     return github.http_transport(token(config, PUSH_MODE, repo), api=config.get("github_api", github.API))
 
 
-def authority(config: HostConfigSpec) -> policy.Authority:
-    settings = config["landing"]
-
-    def contexts(repo: str) -> list[str]:
-        branch = config["routes"][repo].get("target", "main")
-        return github.required_checks(repo_transport(config, repo), repo=repo, branch=branch)
-    return policy.Authority.from_config(settings, checkout_path(config, settings["repository"]), contexts)
+def redline_policy(config: HostConfigSpec) -> Path:
+    return Path(config["landing"]["redline_policy"])
 
 
 def authorize(config: HostConfigSpec, payload: dict[str, Any]) -> dict[str, Any]:
@@ -402,8 +397,7 @@ def authorize(config: HostConfigSpec, payload: dict[str, Any]) -> dict[str, Any]
         if name not in (tracker, tracker.split("/")[1]):
             raise ValueError("unconfigured tracker")
         return github.read_issue(tracker_transport(config), tracker, number)
-    return policy.policy(authority(config), payload, root=checkout_path(config, repo),
-                         target=config["routes"][repo].get("target", "main"),
+    return policy.policy(redline_policy(config), payload, root=checkout_path(config, repo),
                          ready_label=config["intake"]["ready_label"],
                          found_done_gate=config["adapters"].get("found_done_gate", False),
                          read_issue=read_issue)
@@ -415,36 +409,14 @@ def queue_routes(config: HostConfigSpec) -> dict[str, LandingRoute]:
     def land(payload: dict[str, Any]) -> dict[str, Any]:
         repo = str(payload["repo"])
         message = adapters.commit_message(payload, dict(config["routes"][repo]))
-        return policy.land(authority(config), repo_transport(config, repo), payload,
+        return policy.land(redline_policy(config), repo_transport(config, repo), payload,
                            root=checkout_path(config, repo), message=message)
 
     def state(payload: dict[str, Any]) -> dict[str, Any]:
-        return policy.state(authority(config), repo_transport(config, str(payload["repo"])), payload)
+        return policy.state(repo_transport(config, str(payload["repo"])), payload)
 
     return {repo: LandingRoute(policy=lambda payload: authorize(config, payload), land=land, state=state)
             for repo, route in config["routes"].items() if route.get("queue")}
-
-
-def merge_group(path: Path, repo: str, base: str, head: str) -> tuple[int, str]:
-    """`praxis merge-group`: `policy.merge_group` for a queue route; anything unexpected, including a
-    configuration that does not load, is `UNREADABLE` (fail closed)."""
-    try:
-        config = load(path)
-        if not config["routes"].get(repo, {}).get("queue"):
-            return policy.UNREADABLE, "not a queue route"
-        return policy.merge_group(authority(config), repo_transport(config, repo),
-                                  root=checkout_path(config, repo), repo=repo,
-                                  target=config["routes"][repo].get("target", "main"), base=base, head=head)
-    except Exception as exc:  # noqa: BLE001 - one masked summary; never an allow.
-        return policy.UNREADABLE, failure_summary(exc)
-
-
-def approve(config: HostConfigSpec) -> dict[str, Any]:
-    """Hand over the agent App's approved pull requests in each queue route (`policy.approved`)."""
-    found = authority(config)
-    return {repo: policy.approved(found, repo_transport(config, repo), repo, config["landing"]["agent_login"],
-                                  target=config["routes"][repo].get("target", "main"))
-            for repo in queue_routes(config)}
 
 
 def environment(config: HostConfigSpec) -> str:
@@ -481,7 +453,7 @@ def drafts(document: dict[str, Any], lane: str) -> bool:
 
 
 def failure_report(exc: BaseException) -> dict[str, Any]:
-    """Every tick path's failure fields (each step's and the queue's): the masked summary and, when
+    """Every tick step's failure fields: the masked summary and, when
     a GitHub App token was refused or not minted, the sanitized `credential_<outcome>:<reason>` the
     `credential-tick` condition pages."""
     report: dict[str, Any] = {"error": failure_summary(exc)}
@@ -492,10 +464,9 @@ def failure_report(exc: BaseException) -> dict[str, Any]:
 
 def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[int, WorkerProcess],
          lanes: dict[int, str]) -> dict[str, Any]:
-    """Admit and requeue from the tracker and wake the slots it left claimable work for; reconcile
-    the queue routes' agent pull requests; then each registered tick step (`STEPS`). Each step's
-    failure is its own report and log line, so one failed step never hides the next. The intake's
-    failure and the queue's both fail the tick."""
+    """Admit and requeue from the tracker and wake the slots it left claimable work for; then each
+    registered tick step (`STEPS`). Each step's failure is its own report and log line, so one
+    failed step never hides the next."""
     ledger = Ledger(os.environ[DSN_ENV], calendar=SweepCalendar(**document["sweep_day"]))
     now = datetime.now(UTC)
     run_id = f"praxis-tick:{now:%Y%m%dT%H%M}"
@@ -518,40 +489,11 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
         return {**counts, "woken": woken}
 
     step("intake", admit)
-    # Reconciliation is part of the tick: a pull request that could not be reconciled may still be
-    # armed against revoked authority, so it fails the tick; progress then goes stale and the
-    # heartbeat stops. Its report reaches the measurement pass, which pages it (`queue.*`).
-    reports["queue"] = reconcile(config, run_id)
     for registered in STEPS.values():
         if registered.scope == "tick":
             context = argparse.Namespace(tick=Tick(now, ledger, dict(reports)))
             step(registered.key, lambda run=registered.run, context=context: run(config, context))
-    result = {**reports.pop("intake"), **reports}
-    if reports["queue"]["status"] != "ok":
-        result["outcome"] = "error"
-    return result
-
-
-def reconcile(config: HostConfigSpec, run_id: str) -> dict[str, Any]:
-    """The tick's queue outcome, logged as one line whatever happens: `status` ok, error, or
-    credential (the App token was refused or not minted), and the agent pull requests `armed`
-    (handed to GitHub at their approved head), `held` (kept or taken back: awaiting approval, held,
-    or authority unreadable) and `unreconciled` (GitHub did not confirm either; `unreconciled` -1
-    when the pull request list itself could not be read)."""
-    try:
-        rows = [row for found in approve(config).values() for row in found]
-        unreconciled = sum(1 for row in rows if str(row["reason"]).startswith("not reconciled ("))
-        armed = sum(1 for row in rows if row["auto_merge"])
-        outcome = {"status": "error" if unreconciled else "ok", "armed": armed,
-                   "held": len(rows) - armed - unreconciled, "unreconciled": unreconciled}
-    except Exception as exc:  # noqa: BLE001 - logged by class; it fails the tick (`tick`).
-        failure = failure_report(exc)
-        # One page per failure class: a refused or unminted token pages as `credential-tick:queue`,
-        # so its status is `credential`, never the `error` that `queue-error` pages.
-        outcome = {"status": "credential" if "credential" in failure else "error", "armed": 0, "held": 0,
-                   "unreconciled": -1, **failure}
-    log(run_id, "queue", json.dumps(outcome, sort_keys=True), "praxis-serve")
-    return outcome
+    return {**reports.pop("intake"), **reports}
 
 
 def meters(config: HostConfigSpec, now: datetime | None = None) -> dict[str, Any]:
@@ -825,10 +767,6 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("health", help="whether every slot is progressing (read only)").add_argument(
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
     steps.add_parser("qualify", help="whether this installation can run (exit status)")
-    group = steps.add_parser("merge-group", help="the authority check on one merge-queue revision "
-                             "(exit 0 allow, 1 deny, 2 unreadable)")
-    for flag in ("--repo", "--base", "--head"):
-        group.add_argument(flag, required=True)
     for name, step in STEPS.items():
         if step.scope == "tick":
             continue
@@ -876,10 +814,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print(json.dumps(result, sort_keys=True))
         return 0
-    if args.step == "merge-group":
-        status, reason = merge_group(path, args.repo, args.base, args.head)
-        print(json.dumps({"status": status, "reason": reason}, sort_keys=True))
-        return status
     try:
         result: dict[str, Any]
         if args.step == "checkout":

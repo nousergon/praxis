@@ -11,7 +11,7 @@ from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from nousergon_lib import github_app
@@ -27,7 +27,6 @@ from praxis.records import (
     ALERT_CONDITIONS,
     METRICS,
     AlertCondition,
-    HostConfigSpec,
     MetricsSpec,
     StepFailure,
     default_conditions,
@@ -159,16 +158,14 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
         sent.append({"message": message, **fields})
     line: Meter = {"line_usd": 10.0, "spent_usd": 9.0, "period_start": "2026-01-01T00:00:00+00:00"}
     meters = {"line": line, "draft": {}}
-    queue = {"status": "ok", "armed": 1, "held": 0, "unreconciled": 0}
-    reports = {"intake": {"outcome": "ok", "stale needs_fix": 2}, "gate_runs": {"quarantined": 0},
-               "queue": queue}
+    reports = {"intake": {"outcome": "ok", "stale needs_fix": 2}, "gate_runs": {"quarantined": 0}}
     summary = metrics.tick(SPEC, conditions, ledger, store.write, publish, meters=meters, reports=reports,
                            now=datetime.now(UTC))
     assert summary["alerts"] == ["producer:budget:line", "producer:stalled"]
     assert [s["dedup_key"] for s in sent] == summary["alerts"] and sent[1]["dedup_window_min"] == 360
-    day = ledger.execute("SELECT praxis_claims, praxis_stale_needs_fix, praxis_family, praxis_queue "
-                         "FROM praxis.sweep_day")[0]
-    assert (day["praxis_claims"], day["praxis_stale_needs_fix"], day["praxis_queue"]) == (0, 2, queue)
+    day = ledger.execute(
+        "SELECT praxis_claims, praxis_stale_needs_fix, praxis_family FROM praxis.sweep_day")[0]
+    assert (day["praxis_claims"], day["praxis_stale_needs_fix"]) == (0, 2)
     assert day["praxis_family"]["budget_used_pct"] == {"line": 90.0}
     page = json.loads(store.files[SPEC["page"]])
     assert page["status"] == "error"  # the day's runner record is unmeasured: unknown, never ok
@@ -222,7 +219,7 @@ def _worker_failure(ledger: Ledger, number: int, step: Callable[[], object]) -> 
 def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport_without_the_token(
         ledger: Ledger, tmp_path: Path, git_host: str, monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str]) -> None:
-    """lib#649: a deploy datapoint observes only the deploy mode, so a worker push, tracker or queue token
+    """lib#649: a deploy datapoint observes only the deploy mode, so a worker push or tick-step token
     the App refused or could not mint read as a bare `git exited 128` or tick error and paged
     nothing. Every mode's failure is one class (`nousergon_lib.github_app.CredentialError`, or the
     helper's event for a Git command); its sanitized outcome and reason reach the alert transport
@@ -259,17 +256,14 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
         github_app.mode_token(grants, "issues", "other")
     reports: dict[str, dict[str, object]] = {
         "intake": {"outcome": "error", **host.failure_report(tracker.value)}}
-    # The tick's queue reconciliation, whose push-mode token the provider answers with a body that
-    # is not JSON and echoes the token.
+    # A registered tick step's token, whose provider answers with a body that is not JSON and
+    # echoes the token.
     def not_json(**_: object) -> str:
         raise json.JSONDecodeError(f"Expecting value: {token}", "", 0)
-
-    def approve(_: object) -> dict[str, object]:
-        monkeypatch.setattr(github_app, "installation_token", not_json)
-        return {"tracker": github_app.mode_token(grants, "issues", "tracker")}
-    monkeypatch.setattr(host, "approve", approve)
-    reports["queue"] = host.reconcile(cast(HostConfigSpec, {}), "praxis-tick:test")
-    assert reports["queue"]["status"] == "credential"
+    monkeypatch.setattr(github_app, "installation_token", not_json)
+    with pytest.raises(github_app.CredentialError) as malformed:
+        github_app.mode_token(grants, "issues", "tracker")
+    reports["alert_intake"] = {"outcome": "error", **host.failure_report(malformed.value)}
     assert [ledger.get("example/project", n)["history"][-1]["reason_code"] for n in (1, 2)] == [
         "credential_refused", "credential_mint_failed"]
 
@@ -279,14 +273,14 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
         sent.append({"message": message, **fields})
     metrics.tick(SPEC, default_conditions(), ledger, store.write, publish, meters={}, reports=reports,
                  now=datetime.now(UTC))
-    # One page per failure class: the queue's token failure pages once, never also as queue-error.
-    assert [str(s["dedup_key"]) for s in sent if "queue" in str(s["dedup_key"])] == [
-        "producer:credential-tick:queue:credential_mint_failed:malformed"]
+    # One page per failure class: the step's token failure pages once, as credential-tick.
+    assert [str(s["dedup_key"]) for s in sent if "alert_intake" in str(s["dedup_key"])] == [
+        "producer:credential-tick:alert_intake:credential_mint_failed:malformed"]
     assert sorted(str(s["dedup_key"]) for s in sent if "credential" in str(s["dedup_key"])) == [
         "producer:credential-refused:credential_mint_failed:mint",
         "producer:credential-refused:credential_refused:repo_not_allowed",
-        "producer:credential-tick:intake:credential_refused:repo_not_allowed",
-        "producer:credential-tick:queue:credential_mint_failed:malformed"]
+        "producer:credential-tick:alert_intake:credential_mint_failed:malformed",
+        "producer:credential-tick:intake:credential_refused:repo_not_allowed"]
     journal = capsys.readouterr()
     history = ledger.execute("SELECT history FROM praxis.issue_ledger")
     published = json.dumps([sent, journal.out, journal.err, history,

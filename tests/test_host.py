@@ -21,7 +21,6 @@ from test_runner_ledger import ledger as ledger
 
 from praxis import host, metrics
 from praxis.adapters import checkout
-from praxis.github import GitHubError
 from praxis.ledger import Ledger
 from praxis.process import PAUSES, Refusal, memory_room, work
 from praxis.records import (
@@ -56,9 +55,7 @@ CONFIG: dict[str, object] = {
                    "measure_tools": {"ruff": "/srv/tools/ruff", "basedpyright": "/srv/tools/basedpyright",
                                      "python": "/srv/tools/python"},
                    "router_command": ["python", "-m", "router"]},
-    "landing": {"redline_policy": "redline-policy.yaml", "repository": "example/ops",
-                "holds": "governance/holds.json", "restrictions": "governance/restrictions.json",
-                "approver": "example-approver", "agent_login": "example-app[bot]"},
+    "landing": {"redline_policy": "redline-policy.yaml"},
     "routes": {"example/app": {"public": True}, "example/ops": {"base": "develop", "queue": True}},
     "excluded": {"example/trading": "propose-only"},
     "runner": RUNNER,
@@ -224,10 +221,10 @@ def policy_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 def queue_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """A queue route's pull request for the `queue` step's reconciliation, against a fake GitHub."""
+    """A queue route's pull request for the `queue` step's state read, against a fake GitHub."""
     calls: list[str] = []
 
-    def state(authority: object, transport: object, payload: dict[str, Any]) -> dict[str, Any]:
+    def state(transport: object, payload: dict[str, Any]) -> dict[str, Any]:
         calls.append(str(payload["pull"]))
         return {"state": "open"}
     monkeypatch.setattr(host.policy, "state", state)
@@ -267,7 +264,6 @@ def test_an_item_runs_through_every_registered_tick_step(
     monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     metrics._INSTALLED.clear()  # pyright: ignore[reportPrivateUsage] - this test's ledger is a new schema
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host, "approve", lambda _config: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     ticked = {step.key: ITEMS[name](monkeypatch) for name, step in host.STEPS.items() if step.scope == "tick"}
     document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
     report = host.tick(host.load(path), document, {}, {})
@@ -276,43 +272,6 @@ def test_an_item_runs_through_every_registered_tick_step(
     for key, calls in ticked.items():
         assert report[key]["outcome"] == "ok" and len(report[key]) > 1 and calls, key
         assert f'"step": "{key}"' in logged, key
-
-
-@pytest.mark.parametrize(("listed", "arm", "paged"), [
-    ({"message": "Bad credentials"}, None, "queue-error"),
-    ([{"number": 7, "draft": False, "user": {"login": "example-app[bot]"},
-       "head": {"sha": "a" * 40, "repo": {"full_name": "example/ops"}}, "base": {"ref": "main"}}],
-     GitHubError("auto-merge was not enabled"), "queue-unreconciled"),
-])
-def test_an_enqueue_failure_in_the_tick_pages_its_failure_class(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, listed: object,
-        arm: GitHubError | None, paged: str) -> None:
-    """The approval enqueue's alarm read a measurement nothing produced, so a queue that could not
-    read its pull requests, or whose arm call GitHub refused, paged nobody. A real tick with either
-    failure fails, reports `queue`, and the measurement pass pages that failure class alone."""
-    path = write(tmp_path, {**CONFIG, "signals": SIGNALS})
-    monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
-    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    metrics._INSTALLED.clear()  # pyright: ignore[reportPrivateUsage] - this test's ledger is a new schema
-    monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    alert_intake_item(monkeypatch)
-    sent = metrics_item(monkeypatch)
-
-    class Authority:
-        def hold(self, *_args: object, **_kwargs: object) -> str:
-            return ""
-
-    def refused(*_args: object, **_kwargs: object) -> dict[str, Any]:
-        raise cast(GitHubError, arm)
-    monkeypatch.setattr(host, "authority", lambda _config: Authority())  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host, "repo_transport", lambda _config, _repo: lambda *_a: listed)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host.policy, "arm", refused)
-    document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
-    report = host.tick(host.load(path), document, {}, {})
-    assert report["outcome"] == "error" and report["queue"]["status"] == "error"
-    assert report["metrics"]["outcome"] == "ok"
-    queue_pages = [m for m in sent if m.startswith("Praxis: queue-")]
-    assert len(queue_pages) == 1 and queue_pages[0].startswith(f"Praxis: {paged}:"), sent
 
 
 def condition(**row: object) -> dict[str, object]:
@@ -379,8 +338,6 @@ def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:
     ({"github_app": {"owner": "example", "ssm_prefix": "no-slash"}}, "ssm_prefix"),
     ({"github_app": {"owner": "example", "ssm_prefix": "/p/", "modes": {}}}, "github_app.modes"),
     ({"excluded": {"example/app": "no"}}, "excluded repository has a route"),
-    ({"landing": {**cast(dict[str, object], CONFIG["landing"]), "repository": "example/other"}},
-     "landing authority repository must be routed"),
     ({"tracker": "other/tracker"}, "belong to the GitHub App owner"),
     ({"dsn_parameter": "postgresql://user:secret@host/db"}, "dsn_parameter"),
     ({"state_root": "relative/root"}, "paths must be absolute"),
@@ -442,30 +399,11 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host.intake, "intake", intake)
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    reconciled: dict[str, list[dict[str, Any]]] = {"example/ops": []}
-    monkeypatch.setattr(host, "approve", lambda _config: reconciled)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
     counts["admitted"] = 1
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 1
     assert slot.signals == [signal.SIGUSR1]
-    # A pull request left armed against authority it could not re-check fails the tick, so health
-    # (and the heartbeat) sees it rather than a log line nobody reads.
-    reconciled["example/ops"] = [{"pull": 6, "auto_merge": True, "reason": "auto_merge"},
-                                 {"pull": 7, "auto_merge": False, "reason": "held: freeze"}]
-    assert host.tick(config, document, {0: slot}, {0: "m"})["queue"] == {
-        "status": "ok", "armed": 1, "held": 1, "unreconciled": 0}
-    reconciled["example/ops"].append({"pull": 8, "auto_merge": False, "reason": "not reconciled (gone)"})
-    report = host.tick(config, document, {0: slot}, {0: "m"})
-    assert report["outcome"] == "error" and report["queue"]["unreconciled"] == 1
-
-    def unreadable(_config: object) -> dict[str, Any]:
-        raise GitHubError("the pull request list could not be read")
-    monkeypatch.setattr(host, "approve", unreadable)
-    report = host.tick(config, document, {0: slot}, {0: "m"})
-    assert report["outcome"] == "error"
-    assert report["queue"] == {"status": "error", "armed": 0, "held": 0, "unreconciled": -1,
-                               "error": "GitHubError"}
 
 
 def test_an_idle_slot_rests_until_woken_and_a_failed_pass_does_not_end_it() -> None:
@@ -757,7 +695,6 @@ def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unrea
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host, "approve", lambda _config: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
     report = host.tick(host.load(path), document, {}, {})
     assert report["outcome"] == "ok" and report["alert_intake"]["status"] == "error"
@@ -776,14 +713,3 @@ def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_pat
     host.publish(config, tmp_path / "c.yaml")
     written = CredentialConfig.load(str(host.grants_file(config)))
     assert written == grants and str(host.grants_file(config)) in host.credential_helper(config)
-
-
-def test_the_merge_group_check_exits_unreadable_for_anything_but_a_loaded_queue_route(
-        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """A required check that errors as a deny or an allow would hide a broken configuration: every
-    failure before the authority check is exit 2, the fail-closed status the workflow reports."""
-    path = write(tmp_path, CONFIG)
-    group = ["merge-group", "--base", "a" * 40, "--head", "b" * 40, "--repo"]
-    assert host.main(["--config", str(path), *group, "example/app"]) == 2
-    assert json.loads(capsys.readouterr().out)["reason"] == "not a queue route"
-    assert host.main(["--config", str(tmp_path / "absent.yaml"), *group, "example/ops"]) == 2
