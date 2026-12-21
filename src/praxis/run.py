@@ -1303,7 +1303,6 @@ def main(
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int, default=3)
     parser.add_argument("--lane")
-    parser.add_argument("--install-schema", action="store_true")
     parser.add_argument("--admit", type=Path)
     parser.add_argument("--probe", metavar="MODEL", help="prove one model's stop and route; claims nothing")
     parser.add_argument("--send", action="store_true", help="with --probe: one tiny model round trip")
@@ -1314,15 +1313,15 @@ def main(
                              "(records.RunReport, run_report.schema.json); stdout stays for people")
     args = parser.parse_args(argv)
     if args.result_file is not None:
-        if args.dry_run or args.install_schema or args.admit:
+        if args.dry_run or args.admit:
             raise ValueError("--result-file reports a probe, a canary or a worker pass")
         # A file left by an earlier run never reads as this run's report.
         args.result_file.unlink(missing_ok=True)
     config = json.loads(args.config.read_text())
     run = (make_runner or runner)(config, args)
     ledger = run.ledger
-    if (args.probe or args.dry_run or args.canary) and (args.install_schema or args.admit):
-        raise ValueError("dry-run and probe cannot install or admit")
+    if (args.probe or args.dry_run or args.canary) and args.admit:
+        raise ValueError("dry-run and probe cannot admit")
     if args.probe or args.canary:
         from praxis.models import canary, probe
         report = canary(run, args.canary) if args.canary else probe(run, args.probe, args.send)
@@ -1335,12 +1334,10 @@ def main(
     if args.dry_run:
         print(json.dumps(ledger.preview(args.limit)))
         return 0
-    if args.install_schema:
-        ledger.install()
     admit_rows: list[dict[str, Any]] = json.loads(args.admit.read_text()) if args.admit else []
     for row in admit_rows:
         ledger.admit(Issue(**row))
-    if args.install_schema or args.admit:
+    if args.admit:
         return 0
     if "native" in config and run.trace_spool is None:
         raise ValueError("native execution requires a durable trace_spool")

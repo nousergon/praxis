@@ -16,7 +16,7 @@ from praxis.run import main
 ORDERS: dict[str, object] = {"models": MODELS, "draft": ["codex"], "review": ["claude-api"]}
 
 
-def test_schema_install_never_starts_a_cycle(
+def test_admission_never_starts_a_cycle(
     ledger: Ledger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     marker = tmp_path / "model-called"
@@ -29,7 +29,9 @@ def test_schema_install_never_starts_a_cycle(
         **ORDERS,
     }))
     monkeypatch.setenv("PRAXIS_TEST_DSN", ledger.dsn)
-    monkeypatch.setattr(sys, "argv", ["praxis-run", "--config", str(config), "--install-schema"])
+    admit = tmp_path / "admit.json"
+    admit.write_text("[]")
+    monkeypatch.setattr(sys, "argv", ["praxis-run", "--config", str(config), "--admit", str(admit)])
     assert main() == 0
     assert not marker.exists()
 
