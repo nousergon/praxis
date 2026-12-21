@@ -7,8 +7,8 @@ deployment fact once. The runner and its native adapters read the rendered runti
 
 `serve` is the always-on service: one worker process per configured slot (`work`) and one tick that
 runs tracker intake and wakes idle slots only when intake left them work. Each loop it rewrites its
-serve record; `beat` (run by the operator's scheduler) sends the liveness metric only while that
-record is fresh, so a stuck loop shows as the off-host alarm's gap. The
+serve record; `beat` (run by the operator's scheduler) sends the heartbeat only while `health`
+holds (live loop, recent intake, every slot progressing), so any stop shows as the alarm's gap. The
 tick is the ledger's one rhythm: an idle slot makes no database contact of its own, so a
 scale-to-zero database sleeps between ticks.
 """
@@ -85,12 +85,12 @@ LOOP_SECONDS = 5.0
 #: Liveness: the serve record is rewritten every loop, so one older than this means the process is
 #: stuck or gone (24 loops: a slow config read or slot start never reaches it).
 FRESH_SECONDS = 120.0
-#: Consecutive failed intake ticks that need a person (the declared `failed_ticks` alarm): three in
-#: a row is 90 minutes without admission. One failure is retried by the next tick on its own.
-FAILED_TICKS_ALARM = 3
-#: Progress: the last successful intake tick may be at most this old (the alarm's ticks plus one
-#: loop's slack). Before the first success there is no progress: unknown is never healthy.
-PROGRESS_SECONDS = FAILED_TICKS_ALARM * TICK_SECONDS + FRESH_SECONDS
+#: Failed intake ticks tolerated before the host reads unhealthy: three in a row is 90 minutes
+#: without admission. One failure is retried by the next tick on its own.
+PROGRESS_TICKS = 3
+#: Progress: the last successful intake tick may be at most this old (those ticks plus one loop's
+#: slack). Before the first success there is no progress: unknown is never healthy.
+PROGRESS_SECONDS = PROGRESS_TICKS * TICK_SECONDS + FRESH_SECONDS
 #: A slot that exited is restarted no sooner than this.
 RESTART_SECONDS = 60.0
 MAX_SLOTS_PER_LANE = 8
@@ -408,7 +408,8 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
                          agent_lanes=document.get("agent_lanes") or [],
                          drafts=lambda lane: drafts(document, lane))
     # Reconciliation is part of the tick: a pull request that could not be reconciled may still be
-    # armed against revoked authority, so it fails the tick and feeds the failed-tick alarm.
+    # armed against revoked authority, so it fails the tick; progress then goes stale and the
+    # heartbeat, the one page, stops.
     rows = [row for found in approve(config).values() for row in found]
     if unreconciled := [row for row in rows if str(row["reason"]).startswith("not reconciled (")]:
         raise github.GitHubError(f"{len(unreconciled)} agent pull requests not reconciled")
@@ -429,52 +430,98 @@ def record(config: HostConfigSpec, fields: dict[str, Any]) -> None:
     write(serve_record(config), json.dumps({"at": time.time(), "pid": os.getpid(), **fields}, sort_keys=True))
 
 
-def worker_pass(config: HostConfigSpec, lane: str, outcome: str) -> None:
-    """A slot's progress: the last pass on its lane that did not fail."""
-    if outcome != "error":
-        write(worker_records(config) / f"{lane}.json", json.dumps({"at": time.time(), "outcome": outcome}))
+def worker_record(config: HostConfigSpec, *, lane: str, started: float, outcome: str,
+                  passed_at: float | None) -> None:
+    """A slot's progress record, `workers/<pid>.json`, written when its loop starts (`outcome`
+    "started") and after every pass; `passed_at` is its last pass that did not fail, and `serve`
+    the generation that started it (its parent, the serve process)."""
+    write(worker_records(config) / f"{os.getpid()}.json",
+          json.dumps({"lane": lane, "serve": os.getppid(), "started": started, "outcome": outcome,
+                      "passed_at": passed_at}, sort_keys=True))
+
+
+def running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def slot_state(config: HostConfigSpec, slot: dict[str, Any], serve_pid: int, now: float,
+               window: float) -> str:
+    """One configured slot of this serve run: `progressing` (a good pass inside the window),
+    `started` (its loop started inside the window and the process runs: a first install has
+    passed nothing yet), else `down` (no running process), `missing` (no record of this serve
+    generation) or `stalled`."""
+    pid = slot.get("pid")
+    if not isinstance(pid, int):
+        return "down"
+    try:
+        entry = json.loads((worker_records(config) / f"{pid}.json").read_text())
+    except (OSError, ValueError):
+        return "missing"
+    if entry.get("serve") != serve_pid:
+        return "missing"
+    passed_at, started = entry.get("passed_at"), entry.get("started")
+    if isinstance(passed_at, (int, float)) and 0 <= now - passed_at <= window:
+        return "progressing"
+    if isinstance(started, (int, float)) and 0 <= now - started <= window and running(pid):
+        return "started"
+    return "stalled"
+
+
+def running_pid(process: subprocess.Popen[bytes] | None) -> int | None:
+    return process.pid if process is not None and process.poll() is None else None
+
+
+def prune(config: HostConfigSpec, pids: set[object]) -> None:
+    """Drop the progress records of slots this serve run no longer runs."""
+    for entry in worker_records(config).glob("*.json"):
+        if entry.stem not in {str(pid) for pid in pids}:
+            entry.unlink(missing_ok=True)
 
 
 def health(config: HostConfigSpec, now: float | None = None) -> dict[str, Any]:
     """Whether the service is working, from its records alone: `live` (the serve loop ran within
     FRESH_SECONDS), `progress` (an intake tick succeeded within PROGRESS_SECONDS) and `workers`
-    (with slots configured, a lane's pass finished within a tick plus a lease). Healthy is all
-    three; `alarm` is FAILED_TICKS_ALARM consecutive failed ticks. Unreadable is unknown, and
-    unknown is never healthy."""
+    (every slot this serve run lists for the configured lanes is progressing or just started,
+    within a tick plus a lease; records of retired lanes or earlier runs are not read). All three
+    are judged for one generation, `pid` (the serve process that wrote the record, which must still
+    run; `progress_at` is that run's own). Healthy is all three. Unreadable is unknown, and unknown
+    is never healthy."""
     now = time.time() if now is None else now
     try:
         written = json.loads(serve_record(config).read_text())
-        live = 0 <= now - float(written["at"]) <= FRESH_SECONDS
+        pid = int(written["pid"])
+        live = 0 <= now - float(written["at"]) <= FRESH_SECONDS and running(pid)
         progress_at = written.get("progress_at")
-        failed = int(written.get("failed_ticks", 0))
+        slots = list(written.get("workers", []))
     except (OSError, ValueError, KeyError, TypeError):
-        return {"healthy": False, "live": False, "progress": False, "workers": False, "alarm": False,
-                "reason": "no readable serve record"}
+        return {"healthy": False, "pid": None, "live": False, "progress": False, "workers": False,
+                "slots": [], "reason": "no readable serve record"}
     progress = isinstance(progress_at, (int, float)) and 0 <= now - progress_at <= PROGRESS_SECONDS
-    passes = [float(json.loads(entry.read_text())["at"]) for entry in worker_records(config).glob("*.json")]
     window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
-    workers = not written.get("slots") or any(0 <= now - at <= window for at in passes)
-    return {"healthy": live and progress and workers, "live": live, "progress": progress,
-            "workers": workers, "progress_at": progress_at, "failed_ticks": failed,
-            "alarm": live and failed >= FAILED_TICKS_ALARM}
+    states = [{**slot, "state": slot_state(config, slot, pid, now, window)} for slot in slots]
+    workers = all(slot["state"] in ("progressing", "started") for slot in states)
+    return {"healthy": live and progress and workers, "pid": pid, "live": live, "progress": progress,
+            "workers": workers, "slots": states, "progress_at": progress_at,
+            "failed_ticks": written.get("failed_ticks", 0)}
 
 
 def beat(config: HostConfigSpec, cloudwatch: object | None = None,
          now: float | None = None) -> dict[str, Any]:
-    """Publish the service's two metrics; no database is touched. The heartbeat is sent only while
-    the service is healthy (`health`), so the off-host alarm sees a live process that makes no
-    progress as down. `<name>_failed_ticks`, the consecutive failed intake ticks, is sent while the
-    process is live; its alarm (at FAILED_TICKS_ALARM) says intake needs a person."""
+    """Publish the heartbeat, the one paging signal; no database is touched. It is sent only while
+    the service is healthy (`health`), so its missing-data alarm pages for every way the host stops
+    working: a dead or stuck loop, failing intake, or a stalled slot. `health` names which."""
     state = health(config, now)
-    metric, data = config["heartbeat_metric"], list[dict[str, Any]]()
-    if state["live"]:
-        data.append({"MetricName": f"{metric['name']}_failed_ticks", "Value": state["failed_ticks"],
-                     "Unit": "Count"})
     if state["healthy"]:
-        data.append({"MetricName": metric["name"], "Value": 1, "Unit": "Count"})
-    if data:
+        metric = config["heartbeat_metric"]
         client: Any = aws("cloudwatch", config["region"]) if cloudwatch is None else cloudwatch
-        client.put_metric_data(Namespace=metric["namespace"], MetricData=data)
+        client.put_metric_data(Namespace=metric["namespace"],
+                               MetricData=[{"MetricName": metric["name"], "Value": 1, "Unit": "Count"}])
     return {"outcome": "ok" if state["healthy"] else "unhealthy", **state}
 
 
@@ -530,9 +577,12 @@ def serve(path: Path, *, spawn: Callable[[str], subprocess.Popen[bytes]] | None 
             log(f"praxis-tick:{int(grid)}", "intake", outcome, "praxis-serve")
             last_tick = grid
         alive = sum(process.poll() is None for process in processes.values())
-        record(config, {"slots": len(lanes), "alive": alive, "held": held, "tick": int(last_tick),
-                        "tick_outcome": outcome, "progress_at": progress_at, "failed_ticks": failed_ticks,
-                        "draining": False})
+        workers = [{"slot": index, "lane": lane, "pid": running_pid(processes.get(index))}
+                   for index, lane in lanes.items()]
+        prune(config, {slot["pid"] for slot in workers})
+        record(config, {"slots": len(lanes), "workers": workers, "alive": alive, "held": held,
+                        "tick": int(last_tick), "tick_outcome": outcome, "progress_at": progress_at,
+                        "failed_ticks": failed_ticks, "draining": False})
         STOP.wait(LOOP_SECONDS)
     for process in processes.values():
         if process.poll() is None:
@@ -566,8 +616,14 @@ def work_slot(path: Path, lane: str) -> int:
     os.environ[DSN_ENV] = dsn(config)
     signal.signal(signal.SIGTERM, lambda _signum, _frame: (STOP.set(), WAKE.set()))
     signal.signal(signal.SIGUSR1, lambda _signum, _frame: WAKE.set())
+    started = time.time()
+    last: list[float | None] = [None]
+    worker_record(config, lane=lane, started=started, outcome="started", passed_at=None)
+
     def passed(outcome: str, fields: dict[str, object]) -> None:
-        worker_pass(config, lane, outcome)
+        if outcome != "error":
+            last[0] = time.time()
+        worker_record(config, lane=lane, started=started, outcome=outcome, passed_at=last[0])
         log(f"praxis-work:{lane}:{os.getpid()}", "pass", outcome + (f": {fields['error']}" if fields else ""),
             "praxis-" + lane)
 
