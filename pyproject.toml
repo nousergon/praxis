@@ -15,7 +15,7 @@ dependencies = [
     # its issue classifier (classify_issue), merged on branch claude/so-praxis-lib-pin-issue until all
     # are released: then this becomes
     # "nousergon-lib[github-app]>=<that release>".
-    "nousergon-lib[github-app] @ git+https://github.com/nousergon/nousergon-lib@d9bcf773862e5013cab1f734a6c5b5f2bb0265e9",
+    "nousergon-lib[github-app] @ git+https://github.com/nousergon/nousergon-lib@8291bb536bc5859e413c2bbbf226817dd4c5d541",
     "pydantic>=2.11,<3", "markdown-it-py>=4,<5", "PyYAML>=6,<7",
 ]
 
