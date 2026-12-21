@@ -24,7 +24,14 @@ from praxis.ledger import (
     action,
     code,
 )
-from praxis.records import COMPLEXITIES, Acceptance, ProposedIssue, Replacement, ReplacementRefused
+from praxis.records import (
+    COMPLEXITIES,
+    Acceptance,
+    Complexity,
+    ProposedIssue,
+    Replacement,
+    ReplacementRefused,
+)
 
 if TYPE_CHECKING:
     from praxis.run import Runner
@@ -58,13 +65,14 @@ def issue(
     number: int = 1,
     *,
     priority: int = 99,
+    complexity: Complexity = "low",
     target_repo: str = "",
     defaults: Sequence[str] = (),
     marks: tuple[str, ...] = (),
 ) -> Issue:
     return Issue(repo="example/project", issue=number, files=["src/example.py"],
                  checks=["python -m pytest"], acceptance=["Returns the expected result"],
-                 visibility="public", complexity="low", priority=priority,
+                 visibility="public", complexity=complexity, priority=priority,
                  target_repo=target_repo, defaults=tuple(defaults), marks=marks)
 
 
@@ -92,7 +100,7 @@ def _must_claim(
     return claim
 
 
-def policy_runner(ledger: Ledger, *, policy: bool = True, waived: bool = False) -> Runner:
+def policy_runner(ledger: Ledger, *, policy: bool = True) -> Runner:
     from test_runner import MODELS, Adapters
 
     from praxis.run import Runner
@@ -106,8 +114,7 @@ def policy_runner(ledger: Ledger, *, policy: bool = True, waived: bool = False) 
     }
     config = load({"models": MODELS, "work_policy": work_policy})
     return Runner(ledger, Adapters(), lease_seconds=60, models=config["models"],
-                  reviewers=config["review"], work_policy=work_policy if policy else None,
-                  review_waiver={"active": True, "complexities": ["low"]} if waived else None)
+                  reviewers=config["review"], work_policy=work_policy if policy else None)
 
 
 def test_install_adds_policy_columns_without_replacing_existing_runs(ledger: Ledger) -> None:
@@ -125,8 +132,8 @@ def test_install_adds_policy_columns_without_replacing_existing_runs(ledger: Led
 def test_every_review_records_policy_provenance_and_terminal_updates_preserve_it(
     ledger: Ledger, policy: bool, waived: bool,
 ) -> None:
-    run = policy_runner(ledger, policy=policy, waived=waived)
-    ledger.admit(issue())
+    run = policy_runner(ledger, policy=policy)
+    ledger.admit(issue(complexity="low" if waived else "mid"))
     assert run.once() == "landed"
     row = ledger.execute("SELECT * FROM praxis.runs")[0]
     assert row["policy_sha"] == run.policy_sha
@@ -140,21 +147,22 @@ def test_worker_archives_changed_policy_once_without_rewriting_old_copy(ledger: 
     first = ledger.execute("SELECT * FROM praxis.model_policy ORDER BY model,complexity,visibility")
     assert len(first) == 18
     row = next(r for r in first if (r["model"], r["complexity"], r["visibility"]) ==
-               ("codex", "low", "public"))
+               ("codex", "mid", "public"))
     assert (row["may_draft"], row["review"], row["reviewers"]) == (True, "required", ["claude-api"])
     assert row["ruling"] is None and row["ruled_at"] is None and row["validator_flag"] is None
     assert all(not r["may_draft"] for r in first if r["model"] != "codex")
     assert policy_runner(ledger).once() == "idle"  # a new process reads the same policy
     assert ledger.execute("SELECT * FROM praxis.model_policy ORDER BY model,complexity,visibility") == first
     old_sha = run.policy_sha
-    run.review_waiver = {"active": True, "complexities": ["low"]}
+    run.review_waiver = {"active": True, "drafters": ["codex"], "until": "2999-01-01T00:00:00Z"}
     assert run.once() == "idle"
     assert run.policy_sha != old_sha
     assert ledger.execute("SELECT * FROM praxis.model_policy WHERE policy_sha=%s "
                           "ORDER BY model,complexity,visibility", (old_sha,)) == first
-    assert ledger.execute("SELECT DISTINCT review FROM praxis.model_policy "
-                          "WHERE policy_sha=%s AND complexity='low'", (run.policy_sha,)) == [
-                              {"review": "tests_alone"}]
+    assert ledger.execute("SELECT review FROM praxis.model_policy "
+                          "WHERE policy_sha=%s AND model='codex' AND complexity='mid' "
+                          "AND visibility='public'",
+                          (run.policy_sha,)) == [{"review": "tests_alone"}]
 
 
 def test_no_reviewer_waits_count_each_selection_per_lane_and_sweep_day(ledger: Ledger) -> None:
@@ -480,8 +488,7 @@ def two_drafter_runner(ledger: Ledger, *, gated: bool, decline: tuple[str, ...] 
     models = {**MODELS, "claude-api": {**MODELS["claude-api"], "decline": list(decline)}}
     return Runner(ledger, Gated() if gated else Adapters(), lease_seconds=60, models=models,
                   drafters=["codex", "claude-api"] if gated else ["codex"], reviewers=["claude-api"],
-                  configured=configured or ["codex", "claude-api"],
-                  review_waiver={"active": True, "complexities": ["low"]} if gated else None)
+                  configured=configured or ["codex", "claude-api"])
 
 
 def _fail_once_on_codex(ledger: Ledger, item: Issue) -> None:
@@ -497,7 +504,7 @@ def test_a_drafter_does_not_retry_its_own_failure_while_another_configured_draft
     """The same-drafter retry is for an item no other configured drafter may ever draft; one that is
     only gated or busy now still may, so the item waits for it (praxis#90 review)."""
     _fail_once_on_codex(ledger, issue())  # low: claude-api is configured to draft it
-    assert two_drafter_runner(ledger, gated=gated).pick() == "idle"
+    assert two_drafter_runner(ledger, gated=gated).pick() == ("budget_stop" if gated else "idle")
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
@@ -1571,7 +1578,7 @@ def test_adopt_refreshed_requires_a_new_review_at_the_new_head(ledger: Ledger) -
     from praxis.run import Runner
 
     second = "b" * 40 if HEAD != "b" * 40 else "c" * 40
-    item = replace(issue(), adopt={"pull": 1, "branch": "work/existing",
+    item = replace(issue(complexity="mid"), adopt={"pull": 1, "branch": "work/existing",
                                   "head": HEAD, "author_family": "openai"})
     ledger.admit(item)
 
@@ -1596,8 +1603,7 @@ def test_adopt_refreshed_requires_a_new_review_at_the_new_head(ledger: Ledger) -
             return super().invoke(step, payload)
 
     runner = Runner(ledger, Adopted(), lease_seconds=60, models=MODELS,
-                    drafters=["claude-api"], reviewers=["codex", "claude-api"],
-                    review_waiver={"active": True, "complexities": ["low"]})
+                    drafters=["claude-api"], reviewers=["codex", "claude-api"])
     assert runner.once() == "pending_merge"
     assert runner.reconcile(lambda _: {"state": "adopt_refreshed", "head": second})["adopt_refreshed"] == 1
     row = ledger.get(item.repo, item.issue)
@@ -1612,7 +1618,7 @@ def test_adopt_refreshed_requires_a_new_review_at_the_new_head(ledger: Ledger) -
 
 @pytest.mark.parametrize("family", ["openai", "OpenAI"])
 def test_adopt_waits_without_a_known_opposite_author_family(ledger: Ledger, family: str) -> None:
-    ledger.admit(replace(issue(), adopt={"pull": 1, "branch": "manual/change",
+    ledger.admit(replace(issue(complexity="mid"), adopt={"pull": 1, "branch": "manual/change",
                                          "head": "a" * 40, "author_family": family}))
     assert ledger.claim(60, adopt_reviewers={"public": ["openai"]},
                         author_families=("openai", "anthropic")) is None
@@ -1623,7 +1629,7 @@ def test_adopt_waits_without_a_known_opposite_author_family(ledger: Ledger, fami
 def test_adopt_conflicted_is_parked_and_reconcile_failures_stay_visible(ledger: Ledger) -> None:
     head, new_head = "a" * 40, "b" * 40
     specification = {"pull": 1, "branch": "manual/existing", "head": head, "author_family": "openai"}
-    ledger.admit(replace(issue(), adopt=specification))
+    ledger.admit(replace(issue(complexity="mid"), adopt=specification))
     claim = ledger.claim(60, adopt_reviewers={"public": ["anthropic"]}, author_families=("openai",))
     assert claim
     ledger.advance(claim, "drafted", head=head)
@@ -1654,7 +1660,7 @@ def test_adopt_conflicted_is_parked_and_reconcile_failures_stay_visible(ledger: 
 
 def test_merge_unknown_when_an_adopted_merge_carries_another_head(ledger: Ledger) -> None:
     head = "a" * 40
-    ledger.admit(replace(issue(), adopt={"pull": 1, "branch": "manual/existing", "head": head,
+    ledger.admit(replace(issue(complexity="mid"), adopt={"pull": 1, "branch": "manual/existing", "head": head,
                                          "author_family": "openai"}))
     claim = ledger.claim(60, adopt_reviewers={"public": ["anthropic"]}, author_families=("openai",))
     assert claim
@@ -1719,12 +1725,12 @@ def test_refresh_never_rewrites_a_keyed_row(ledger: Ledger) -> None:
     (key,) = ledger.record_replacements([record])
     assert ledger.admit(Issue.from_refile("example/project", 1, key)) == "admitted"
     specification = ledger.get("example/project", 1)["specification"]
-    assert ledger.admit(issue()) == ""
+    assert ledger.admit(issue(complexity="mid")) == ""
     assert ledger.get("example/project", 1)["specification"] == specification
     claim = ledger.claim(60)
     assert claim is not None
     ledger.advance(claim, "needs_fix", reason="spec_blocked: needs context")
-    updated = issue().specification()
+    updated = issue(complexity="mid").specification()
     updated["acceptance"] = ["Issue context:\nFresh body"]
     assert ledger.refresh_specifications({("example/project", 1): updated},
                                          retry_reasons=("spec_blocked",),
@@ -1772,7 +1778,7 @@ def test_verdict_missing_verdict_invalid_and_verdict_exit_mismatch_are_counted_b
         ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=said)
     assert ledger.daily(ledger.calendar.day(datetime.now(UTC)))["gate_refusals"] == {
         "verdict_missing": 2, "verdict_invalid": 2, "verdict_exit_mismatch": 1}
-    ledger.admit(issue(9))
+    ledger.admit(issue(9, complexity="mid"))
     with pytest.raises(ValueError, match="Input should be 'verdict_missing'"):  # Typed at the write.
         ledger.advance(_must_claim(ledger, item="example/project#9"), "needs_fix",
                        reason=could_not_run + "verdict_unknown", evidence={"gate_refusal": "verdict_unknown"})

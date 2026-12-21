@@ -123,6 +123,9 @@ class FakeGitHub:
         self.calls.append((method, path, body))
         if method == "POST" and path == "/repos/example/project/pulls":
             return {"number": self.PULL, "html_url": self.URL, "state": "open"}
+        if method == "POST" and path == f"/repos/example/project/issues/{self.PULL}/labels":
+            assert body is not None
+            return [{"name": name} for name in body["labels"]]
         disabling = bool(body) and "disablePullRequestAutoMerge" in str((body or {}).get("query"))
         if method == "POST" and path == "/graphql" and disabling:
             self.auto_merge = None
@@ -233,8 +236,10 @@ def test_a_reviewed_draft_opens_a_pull_request_and_hands_it_to_the_merge_queue(
         "POST", "/repos/example/project/pulls",
         {"title": "Implement project-I1", "head": "praxis/test-claim", "base": "stage",
          "body": "Implement project-I1\n\nTracker: project-I1\nDrafted-by: codex"})
-    # Opening is land's only GitHub effect; the merge handoff belongs to the state step.
-    assert github.calls == [github.calls[0]]
+    # Land opens and labels the PR. The merge handoff belongs to the state step.
+    assert github.calls[1:] == [
+        ("POST", "/repos/example/project/issues/7/labels", {"labels": ["complexity:low"]}),
+    ]
 
 
 def test_a_route_changed_since_the_draft_is_refused_before_anything_is_opened(
@@ -473,7 +478,7 @@ def submit_verdict(
         if verdict_transport == "command":
             # Run the actual JSON command step and inspect the runner's invalid-verdict alarm.
             store: Ledger = request.getfixturevalue("ledger")
-            item = issue()
+            item = issue(complexity="mid")
             store.admit(item)
             executed = Adapters()
             replies = {step: executed.invoke(step, {})
@@ -3300,6 +3305,22 @@ def test_the_state_step_finds_a_landings_pull_request_by_branch(
         "/repos/example/project/pulls"
         "?state=all&head=example%3Apraxis%2Fb&base=main&per_page=100"
     ]
+
+
+def test_reconciliation_labels_a_pr_whose_create_response_was_lost(repository: Repository) -> None:
+    adapter, _, _ = repository
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def send(method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        calls.append((method, path, body))
+        if method == "GET":
+            return [{"number": 7, "state": "open", "html_url": "u"}]
+        return [{"name": "complexity:low"}]
+
+    adapter.github = send
+    assert adapter.invoke("state", {"repo": "example/project", "branch": "praxis/b", "target": "main",
+                                    "complexity": "low"}) == {"state": "opened", "pull": 7, "url": "u"}
+    assert calls[1:] == [("POST", "/repos/example/project/issues/7/labels", {"labels": ["complexity:low"]})]
 
 
 @pytest.mark.parametrize("listed", [[None], [{"number": 7, "state": "open"}, "x"], {"number": 7}])

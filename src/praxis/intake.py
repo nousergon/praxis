@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import Any, cast
 
+from nousergon_lib.review_policy import COMPLEXITY_LABEL_PREFIX
 from pydantic import ValidationError
 
 from praxis import github, issue_spec
@@ -236,7 +237,8 @@ def intake_row(
     blockers = issue_spec.blockers(body, tracker_key=config.tracker_key)
     if blockers.intersection(open_blockers):
         return "blocked by an open issue"
-    complexities = {label.removeprefix("complexity:") for label in labels if label.startswith("complexity:")}
+    complexities = {label.removeprefix(COMPLEXITY_LABEL_PREFIX) for label in labels
+                    if label.startswith(COMPLEXITY_LABEL_PREFIX)}
     if complexities.difference(COMPLEXITIES):
         return "complexity not drafted"
     complexity: Complexity = "mid"

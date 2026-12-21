@@ -12,7 +12,9 @@ from typing import Any, cast
 
 from jsonschema import Draft202012Validator
 from markdown_it import MarkdownIt
+from nousergon_lib.review_policy import review_required
 
+from praxis.github import pull_complexity
 from praxis.records import SHA, ReviewVerdict
 
 FENCE = "praxis-review-verdict"
@@ -154,6 +156,8 @@ def release_review(repo: str, sha: str, publishers: Collection[str], families: C
     if len(merged) != 1:
         raise ValueError("expected one GitHub-associated PR merged at this main SHA")
     pull = merged[0]
+    if not review_required(pull_complexity(pull.get("labels"))):
+        return f"waived: [{pull['number']}]"
     head = exact_sha(pull["head"]["sha"])
     same_tree = head == sha or (
         gh_api(f"{root}/git/commits/{head}")["tree"]["sha"]
@@ -174,7 +178,7 @@ def main() -> None:
     post.add_argument("verdict", type=Path)
     post.add_argument("--author-family", required=True)
     post.add_argument("--reviewer-family", required=True)
-    commands.add_parser("verify", help="print the trusted review evidence URL")
+    commands.add_parser("verify", help="print the trusted review URL or waived PR number")
     args = parser.parse_args()
     if not REPOSITORY.fullmatch(args.repo):
         parser.error("expected GitHub OWNER/REPO")

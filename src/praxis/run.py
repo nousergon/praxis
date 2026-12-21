@@ -19,6 +19,7 @@ from typing import Any, Literal, Protocol, TypeGuard, TypeVar, assert_never, get
 
 import psycopg2
 from nousergon_lib.agent_heartbeat import log
+from nousergon_lib.review_policy import review_required
 from pydantic import ValidationError
 
 from praxis import sandbox
@@ -460,39 +461,23 @@ class Runner:
         log(claim.token, "heartbeat", outcome, "praxis-" + self.lane)
 
     def waived(self, now: datetime) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """The operator's review waiver as (complexities, drafters): `{"active": true, "complexities":
-        [...], "drafters": [...], "until": <aware ISO time>}`, either list optional but not both. An
-        item lands on checks alone when its own complexity is listed or its drafter is (`waivable`);
-        a missing or unknown complexity is always reviewed. `complexities` is standing; `drafters` is
-        dated and needs `until`, its hard stop, after which only the complexities stay waived.
-
-        Off or malformed (an empty list, an unknown complexity or model, `drafters` without an aware
-        `until` or `until` without `drafters`) waives nothing: review-first is the default and the
-        fallback.
-        """
-        waiver: dict[str, Any] = self.review_waiver
-        none: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
+        """Return the shared review-free complexities and any active dated drafter waivers."""
+        free = tuple(level for level in COMPLEXITIES if not review_required(level))
+        waiver = self.review_waiver
+        if not _is_dict(waiver) or waiver.get("active") is not True:
+            return free, ()
+        drafters = waiver.get("drafters")
+        until = waiver.get("until")
+        if (not _is_list(drafters) or not drafters or not isinstance(until, str)
+                or not all(isinstance(name, str) and name in self.models for name in drafters)):
+            return free, ()
         try:
-            if (waiver.get("active") is not True or not ({"complexities", "drafters"} & waiver.keys())
-                    or ("drafters" in waiver) != ("until" in waiver)):
-                return none
-            known: dict[str, tuple[str, ...]] = {"complexities": COMPLEXITIES, "drafters": tuple(self.models)}
-            rule: list[tuple[str, ...]] = []
-            for key, allowed in known.items():
-                listed: object = waiver.get(key, [])
-                if (not _is_list(listed) or type(listed) is not list or (key in waiver and not listed)
-                        or not all(isinstance(v, str) and v in allowed for v in listed)):
-                    return none
-                rule.append(tuple(dict.fromkeys(v for v in listed if isinstance(v, str))))
-            if "until" in waiver:
-                stop = datetime.fromisoformat(waiver["until"])
-                if stop.tzinfo is None:
-                    return none
-                if now >= stop:
-                    rule[1] = ()
-            return rule[0], rule[1]
-        except (AttributeError, KeyError, TypeError, ValueError):
-            return none
+            stop = datetime.fromisoformat(until)
+        except ValueError:
+            return free, ()
+        if stop.tzinfo is None or now >= stop:
+            return free, ()
+        return free, tuple(dict.fromkeys(name for name in drafters if isinstance(name, str)))
 
     def refusals(self, budget: dict[str, Any], now: datetime,
                  names: list[str]) -> dict[str, str | None]:
@@ -721,19 +706,21 @@ class Runner:
         eligible = [r for r in self.reviewers if refusals.get(r, "not evaluated") is None]
         families = {v: [self.models[r]["family"] for r in eligible if v in seen[r]]
                     for v in ("public", "private")}
-        if eligible and (adopted := self.ledger.claim(
+        if (eligible or rule[0]) and (adopted := self.ledger.claim(
                 self.lease_seconds, lane=self.lane, item=self.item, adopt_reviewers=families,
+                adopt_review_free=rule[0],
                 author_families=tuple(sorted({model["family"] for model in self.models.values()})))):
             family = adopted.specification["adopt"]["author_family"]
             self.draft_family = family
             reviewers = [r for r in eligible if adopted.visibility in seen[r]
                          and self.models[r]["family"] != family]
+            waived = adopted.specification.get("complexity") in rule[0]
             selection.update(result="claimed", author_family=family, reviewers_for_item=reviewers,
-                             waived=False, item=f"{adopted.repo}#{adopted.issue}")
+                             waived=waived, item=f"{adopted.repo}#{adopted.issue}")
             self.ledger.record_selection(now, selection)
             self.claimed_at = ""
             self.beat(adopted, "claimed", "working")
-            return adopted, reviewers, False
+            return adopted, reviewers, waived
         # A retry goes to a model other than its last drafter; only when no allowed lane can claim
         # anything that way does a lane retry its own failure, and then only an item no other
         # configured drafter may ever draft (2026-12-15: three high items, which one lane alone
@@ -752,9 +739,10 @@ class Runner:
                 selection["same_drafter_retry"] = same_drafter
                 break
         else:
-            selection["result"] = "idle" if pairs else "wait: no allowed drafter with an allowed reviewer"
+            paired = any(reviewers for _, reviewers in pairs)
+            selection["result"] = "idle" if paired else "wait: no allowed drafter with an allowed reviewer"
             self.ledger.record_selection(now, selection)
-            return "idle" if pairs else "budget_stop"
+            return "idle" if paired else "budget_stop"
         reviewers = [r for r in reviewers if claim.visibility in seen[r]]
         waiver = claim.specification.get("complexity") in self.lands_unreviewed(rule, drafter, job=claim.job)
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
@@ -849,7 +837,8 @@ class Runner:
                                    "failures": list(claim.failures), "job": claim.job,
                                    "rejected": list(claim.rejected)}
         payload["review_failures"] = list(claim.review_failures)
-        if not claim.job and len(claim.review_failures) >= self.review_round_limit:
+        if (not claim.job and review_required(claim.specification.get("complexity"))
+                and len(claim.review_failures) >= self.review_round_limit):
             return "needs_fix", self.refuse_review(
                 claim, {}, "redesign required before another review", REVIEW_EXHAUSTED, failed=False)
         started = time.monotonic()
@@ -874,7 +863,7 @@ class Runner:
         head, branch = drafted(draft, self.draft_family)
         payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
-        # Operator waiver for this complexity or drafter: land on checks alone, recorded as
+        # Shared policy or a dated drafter waiver: land on checks alone, recorded as
         # waived, never as a pass; a red line's merge is still held.
         try:
             review = self.waived_review(claim, head) if waiver else self.review(claim, payload, reviewers)
@@ -908,7 +897,8 @@ class Runner:
         if not claim.specification.get("adopt"):
             self.ledger.intend_landing(claim, head=head, intent={
                 "repo": payload["repo"], "branch": branch, "target": payload["target"],
-                "auto_merge": asks_merge(claim.specification)})
+                "auto_merge": asks_merge(claim.specification),
+                "complexity": claim.specification.get("complexity")})
         receipt = self.call(claim, "land", payload)
         if reason := self.refused(claim, "land", receipt):
             return "needs_fix", reason
@@ -1015,7 +1005,8 @@ class Runner:
             return {}
 
         def find(intent: dict[str, Any]) -> dict[str, Any]:
-            return self.adapters.invoke("state", {key: intent[key] for key in ("repo", "branch", "target")})
+            keys = ("repo", "branch", "target", "complexity")
+            return self.adapters.invoke("state", {key: intent[key] for key in keys if key in intent})
 
         def native_state(payload: dict[str, Any]) -> dict[str, Any]:
             return self.adapters.invoke("state", payload)
