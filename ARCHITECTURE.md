@@ -10,7 +10,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `ledger.py` | The durable issue state machine: admission writes, withdrawal, claim (agent jobs first for agent lanes), lease, advance, requeue, the failure reason codes and their actions (`REASONS`), failed review rounds and redesign requests, daily refusal counts, admission from stored replacement records by key, the per-claim spend hold, each ready item's recorded publication verdict, canary candidate queries and recorded item reasons, and the pending-merge wait settled by GitHub's reported pull request state |
 | `run.py` | The bounded loop (claim, draft, review, checks, open the pull request, proven close, reviewed refile or redesign), filing receipt validation and refusal recording, exact-range done evidence checks (`unproven`), model pairing, operator landing and credential callback wiring, the chain error's reason and typed evidence (`chain_error`), and the CLI with typed `--result-file` writing, reading and refusal counts |
 | `adapters.py` | The native step adapters: worktree, draft, review prompt, model probe, agreement between the landing gate's exit status and its tagged document (including unstarted gates and the done check’s Git range, tree diff and pytest report-log), exact-range landing policy with operator-supplied classification and holds, native GitHub landing, state and filing; provisioning a routed repository's checkout with its credential helper and host-configured Git commit identity |
-| `github.py` | The GitHub REST calls through one `Transport`: pull request opening, merge queue and state, the base branch's required checks (rulesets, else classic protection) and their red runs, redesign issues, tracker reads and closure, labeled issue reconciliation through `IssueTracker`, and filing typed replacement issues with retry lookup by their record key |
+| `github.py` | The GitHub REST calls through one `Transport`: pull request opening and labeling, merge queue and state, the base branch's required checks (rulesets, else classic protection) and their red runs, redesign issues, tracker reads and closure, labeled issue reconciliation through `IssueTracker`, and filing typed replacement issues with retry lookup by their record key |
 | `alerts.py` | The alert intake: reading the alert log window and how many stored records it dropped, resolving each sender against the published observability registry, keying conditions by (component, condition) from typed fields, the window's one completeness verdict (coverage plus decode, identity and condition refusals), filing, updating, reopening and closing condition issues, report-only mode and the emitted run record |
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
 | `canary.py` | Canary item selection, scheduling, rearming, requeue decisions, run orchestration and versioned receipts with operator-supplied adapters |
@@ -20,7 +20,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `intake.py` | Tracker admission against the issue contract and Git base, held specification refresh before requeue, operator-authorized infrastructure recovery, and refusal and stale-row counts |
 | `issue_spec.py` | Issue contract and JSON Schema, issue-body sections, repository targeting, intake marks and the refile record marker shared by GitHub retry lookup and ordinary intake |
 | `release_channel.py` | Release eligibility from GitHub CI, tested-wheel identity, the host lock each release publishes, and published release verification |
-| `release_review.py` | Posting and verifying GitHub release review records bound to an exact commit |
+| `release_review.py` | Applying the shared review policy at release and posting or verifying GitHub review records bound to an exact commit |
 | `verdict.py` | Reviewer answers: the forced verdict tool, each transport's typed envelope, and review verdict validation and classification (`verdict_refusal`) |
 | `credit.py` | The credit lane's thin caller of the router's `messages` command; the loopback route check and bounded read the chat client uses |
 | `credit_tools.py` | The credit-lane read, edit and test tool loop for drafting, and its conversation compaction |
@@ -61,8 +61,8 @@ share one repository checkout, so parent-repository Git commands take `process.l
 
 An operator can admit an item keyed by repository and pull request number with
 `adopt: {pull, branch, head, author_family}`. The family must match a configured model family.
-The draft step pins the remote head in a detached worktree. The runner requires review from a
-different family and ignores drafting waivers for adoption. An adopted item is never an agent job:
+The draft step pins the remote head in a detached worktree. The shared review policy
+determines whether that head needs opposite-family review. Dated drafter waivers apply to new drafts. An adopted item is never an agent job:
 a failure that would stop it for an agent parks it for a person (`adopt_stopped`).
 
 The operator owns the existing-PR landing route and supplies a reconciliation callback to the

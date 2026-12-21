@@ -5,10 +5,10 @@ family against a repository's issue backlog: one queue, cross-family review, pla
 pull-request landing, and one usage stop per model.
 
 **Status: early.** The sequential runner claims ready issues from Postgres, drafts an isolated
-branch, obtains independent exact-head review, and lands through each repository's configured route and checks.
+branch, obtains independent exact-head review when required, and lands through the repository's configured route and checks.
 See [the operator contract](docs/ledger.md). Deployment configuration is supplied separately.
 The optional [custodial credit lane](docs/credit-lane.md) adds bounded API drafting
-with opposite-family review and durable usage receipts.
+with durable usage receipts.
 
 ## What it is for
 
@@ -26,15 +26,15 @@ decides, from recorded facts only.
    reviews which. The reviewer is always a different family from the author.
 3. **Reviews before new work.** A model takes no new item while it owes a review.
 4. **Verdict at the exact commit.** A review counts only for the commit it read.
-5. **Plain landing.** The other family's verdict at the head, the repository's
-   own checks green, then a pull request handed to the repository's native merge
-   queue. A red line's pull request is never handed to auto-merge.
+5. **Plain landing.** Green repository checks and review when required by
+   `nousergon_lib.review_policy` precede handoff to the native merge queue. Red-line
+   pull requests wait for owner approval.
 6. **One stop per model.** Each model runs to its own usage line or budget, then
    pauses until the next period.
 7. **Output per unit of usage is the measure.** Landed changes per usage point or
    per dollar, per model, per day. Never drafts started.
-8. **Fail closed, and say why.** A missing meter, record or verdict means "do not
-   act", and the reason is recorded.
+8. **Fail closed, and say why.** When a required meter, record or verdict is missing,
+   Praxis records the reason and stops the affected action.
 9. **Models are plug and play.** One adapter contract: draft, review, usage, cost.
 10. **Deployment facts stay out of the code.** Accounts, hosts, budgets and
     repository lists live in the operator's own configuration.

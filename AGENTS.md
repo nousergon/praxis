@@ -28,8 +28,7 @@ private copy is deleted in the same change that starts using the package.
 ## Conventions
 
 - Branch and pull request; `main` is protected.
-- A change needs a verdict from a different model family than its author at the
-  exact head, and green checks, before it merges.
+- A change needs green checks and any review required by `nousergon_lib.review_policy` before it merges.
 - Deterministic by default: no model call in any path that orders work, gates a
   merge, or computes a reported number. A test fails if such a path calls a model.
 - Fail closed: an unknown is a refusal with a recorded reason, never headroom.

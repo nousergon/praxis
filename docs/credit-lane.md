@@ -3,8 +3,7 @@
 Audience: operators connecting Praxis to a router and a metered credit proxy.
 
 A `credit` or `chat` model drafts through the bounded tool loop below and claims only the
-complexities its row lists. It shares every other model's ledger, lease and landing gates,
-and its drafts need a review of the exact commit by a model of another family.
+complexities its row lists. It shares every other model's ledger, lease and landing gates.
 
 Configure `draft` and `review` explicitly from the model table below; with no table,
 no model runs. `--lane` selects an enabled drafter and cannot enable a disabled one.
@@ -81,8 +80,8 @@ present, must be a positive number. Any missing, stale or malformed meter field 
 recorded in `praxis.sweep_day.budget_metrics.selection`.
 
 `draft` and `review` are ordered lists of table names. Each run takes the first allowed drafter
-that has at least one allowed reviewer of a different family, claims one item that both may see,
-and asks that item's reviewers in order. A reviewer whose call fails (a usage refusal, an outage)
+that can claim an item. When review is required, both models must be allowed to see the item
+and Praxis asks its eligible opposite-family reviewers in order. A reviewer whose call fails (a usage refusal, an outage)
 is replaced by the next one; a verdict is never asked of a second reviewer.
 `praxis.runs.reviewer` records who reviewed each item.
 
