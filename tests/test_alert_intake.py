@@ -228,9 +228,10 @@ def test_unresolvable_component_is_refused_with_a_reason_never_guessed() -> None
     t = Tracker()
     out = file(rows, t)
     assert out["filed"] == [] and t.writes == []
-    assert out["refused"] == {"no_runtime": 1, "unregistered": 1, "ambiguous": 1, "no_condition": 1}
+    assert out["refused"] == {"identity:no_runtime": 1, "identity:unregistered": 1, "identity:ambiguous": 1,
+                              "condition:no_condition": 1}
     assert "unregistered: systemd_unit=nobody.service source=box-health" in out["refused_senders"]
-    assert set(ap.REFUSALS) == set(out["refused"])
+    assert {stage.split(":")[1] for stage in out["refused"]} == set(ap.REFUSALS)
 
 
 def test_runtime_resolves_through_each_scheduler_and_a_child_answers_to_its_parent() -> None:
@@ -472,7 +473,32 @@ def test_a_rejected_record_between_healthy_probes_closes_nothing_and_reports_the
     store.objects[part] = b"\n".join([*lines[:middle], invalid, *lines[middle:]])
     report = ap.intake(SPEC, store=store, tracker=t, routable=ROUTABLE, emit=quiet, now=NOW)
     window = cast(dict[str, object], report["window"])
-    assert report["closed"] == 0 and report["status"] == "incomplete" and window["dropped"] == 1
+    assert report["closed"] == 0 and report["status"] == "incomplete"
+    assert window["refused"] == {"decode": 1}
     assert t.issues[901]["state"] == "open"
     clean = ap.intake(SPEC, store=published(healthy), tracker=t, routable=ROUTABLE, emit=quiet, now=NOW)
     assert clean["closed"] == 1 and t.issues[901]["state"] == "closed"
+
+
+@pytest.mark.parametrize(("runtime", "kw", "stage"), [
+    ({"systemd_unit": "shared.service", "hostname": "box"}, {}, "identity:ambiguous"),
+    ({"systemd_unit": "unknown.service", "hostname": "box"}, {}, "identity:unregistered"),
+    ({}, {}, "identity:no_runtime"),
+    (None, {"alert_class": None, "source": None}, "condition:no_condition"),
+])
+def test_a_decoded_event_that_cannot_be_keyed_in_a_covered_window_closes_nothing_and_pages(
+        runtime: dict[str, object] | None, kw: dict[str, object], stage: str) -> None:
+    """Coverage once counted only decode refusals: an event that decoded but could not be keyed to
+    one component and condition was invisible to it, so a quiet key closed while it may have been
+    that event. Every refusal stage feeds the one completeness verdict and the one refused count."""
+    t = Tracker()
+    file([row(1, "disk")], t)
+    age(t, 901, 60)
+    unkeyable = row(10, "disk", "critical", runtime=runtime, n=0, **kw)
+    report = ap.intake(SPEC, store=published([*probes(), unkeyable]), tracker=t, routable=ROUTABLE,
+                       emit=quiet, now=NOW)
+    window = cast(dict[str, object], report["window"])
+    assert window["covered"] is True and window["complete"] is False
+    assert report["refused"] == {stage: 1} and window["refused"] == {stage: 1}
+    assert report["closed"] == 0 and report["status"] == "incomplete" and t.issues[901]["state"] == "open"
+

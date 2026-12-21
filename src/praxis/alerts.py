@@ -19,7 +19,7 @@ IDENTITY COMES FROM TYPED FIELDS, NEVER FROM THE MESSAGE. An issue's key is the 
 Each fix-needing condition of the last 24 hours gets one issue whose body is rendered from the
 typed record and its registry row, and whose evidence comment is edited in place. A condition with
 no record at all for QUIET_HOURS is closed, but only over a window the log covered throughout
-(`coverage`); one that fires again is reopened unless a person closed it as not planned.
+(`window_completeness`); one that fires again is reopened unless a person closed it as not planned.
 """
 from __future__ import annotations
 
@@ -402,33 +402,51 @@ def conditions(keyed: list[Keyed], exceptions: frozenset[Key] = frozenset()) -> 
     return live
 
 
-def coverage(rows: list[Alert], now: datetime, hours: int = QUIET_HOURS, dropped: int = 0) -> JsonObj:
-    """Pure. Whether the alert log covered the whole window `[now - hours, now]`: every stored record
-    read (`dropped` is 0) and no stretch longer than COVERAGE_MAX_GAP_HOURS between the window's
-    edges and the probe rows. `current` is true when the open gap runs up to `now`: the log is not
-    delivering today."""
+@dataclass(frozen=True)
+class WindowCompleteness:
+    """The one verdict on whether a window is evidence enough to close a quiet condition: the
+    coverage probes span it, and no stored record of it was refused at any stage. A refusal is
+    counted by stage: `decode` (not UTF-8, JSON or a `records.AlertRecord`), `identity:<reason>`
+    (a fix-needing record resolving to no registry row or to several, or with no runtime) and
+    `condition:no_condition` (a fix-needing record naming no condition). Each may be the condition
+    that fired, so any refusal closes nothing, and all page through one count (`refused`)."""
+    coverage: JsonObj
+    refused: dict[str, int]
+    senders: list[str]
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.coverage["covered"]) and not self.refused
+
+    def report(self) -> JsonObj:
+        return {**self.coverage, "complete": self.complete, "refused": dict(self.refused)}
+
+
+def window_completeness(rows: list[Alert], keyed: list[Keyed], now: datetime, *, dropped: int = 0,
+                        hours: int = QUIET_HOURS) -> WindowCompleteness:
+    """Pure. The window `[now - hours, now]`'s completeness. Coverage: no stretch longer than
+    COVERAGE_MAX_GAP_HOURS between the window's edges and the probe rows; `current` is true when the
+    open gap runs up to `now` (the log is not delivering today). Refusals: `dropped` decode
+    refusals, and each fix-needing record that could not be keyed, with each distinct (refusal,
+    runtime, source) once for the action. Info and cleared records never count."""
     start = now - timedelta(hours=hours)
     probes = sorted(a.when for a in rows if a.field("origin") == COVERAGE_ORIGIN and start <= a.when <= now)
     edges = [start, *probes, now]
     gap, frm, to = max(((b - a).total_seconds() / 3600, a, b) for a, b in pairwise(edges))
     tail = (now - edges[-2]).total_seconds() / 3600
-    return {"complete": gap <= COVERAGE_MAX_GAP_HOURS and not dropped, "dropped": dropped,
-            "probes": len(probes), "max_gap_hours": round(gap, 2),
-            "gap_from": _stamp(frm), "gap_to": _stamp(to), "current": tail > COVERAGE_MAX_GAP_HOURS,
-            "from": _stamp(start), "to": _stamp(now)}
-
-
-def refusals(keyed: list[Keyed]) -> tuple[dict[str, int], list[str]]:
-    """Fix-needing records the intake could not key: counts by reason, and each distinct
-    (reason, runtime, source) once, for the action. Info and cleared records never count."""
-    counts: dict[str, int] = {}
-    seen: dict[str, None] = {}
+    refused: dict[str, int] = {"decode": dropped} if dropped else {}
+    senders: dict[str, None] = {}
     for k in keyed:
-        if k.refusal and k.fix_needing:
-            counts[k.refusal] = counts.get(k.refusal, 0) + 1
+        if k.refusal and k.fix_needing and start <= k.alert.when <= now:
+            stage = f"condition:{k.refusal}" if k.refusal == "no_condition" else f"identity:{k.refusal}"
+            refused[stage] = refused.get(stage, 0) + 1
             source = k.alert.field("source") or "none"
-            seen[f"{k.refusal}: {runtime_name(k.alert.detail)} source={source}"] = None
-    return counts, list(seen)
+            senders[f"{k.refusal}: {runtime_name(k.alert.detail)} source={source}"] = None
+    covered: JsonObj = {
+        "covered": gap <= COVERAGE_MAX_GAP_HOURS, "probes": len(probes), "max_gap_hours": round(gap, 2),
+        "gap_from": _stamp(frm), "gap_to": _stamp(to), "current": tail > COVERAGE_MAX_GAP_HOURS,
+        "from": _stamp(start), "to": _stamp(now)}
+    return WindowCompleteness(covered, refused, list(senders))
 
 
 # ── The tracker ────────────────────────────────────────────────────────────────────────────────
@@ -531,21 +549,23 @@ def file_conditions(rows: list[Alert], tracker: Tracker, catalog: Catalog, routa
       is in `routable`, else the person label), its evidence comment updated when it fired again,
       and reopened when it fired after a close that was not "not planned".
     - Each open condition issue with no record of its key in `rows` (cleared included) and older
-      than QUIET_HOURS is closed as completed, citing the record, only when `coverage` proves the
-      log covered the whole window and every stored record was read (`dropped` is 0). An
-      incomplete window closes nothing.
+      than QUIET_HOURS is closed as completed, citing the record, only when the window's one
+      completeness verdict (`window_completeness`) holds: the probes covered it and no record was
+      refused at decode, identity or condition. An incomplete window closes nothing.
     - A covered pass consolidates open duplicates into the oldest keyed issue and retires issues
       without a key marker.
-    - A fix-needing record that cannot be keyed is refused (`refused`, by reason), never filed.
+    - A fix-needing record that cannot be keyed is refused (`refused`, by stage and reason), never
+      filed.
     - An unreadable listing files nothing; one condition's failure never stops the others."""
     log, day = spec["log"], now - timedelta(hours=24)
     keyed = key_alerts(rows, catalog)
-    refused, senders = refusals([k for k in keyed if k.alert.when >= day])
-    window = coverage(rows, now, dropped=dropped)
+    completeness = window_completeness(rows, keyed, now, dropped=dropped)
+    window = completeness.report()
     out: ReconcileResult = {
         "window": window, "window_rows": len(rows), "conditions": 0, "filed": [], "updated": [],
-        "reopened": [], "closed": [], "unrouted": [], "capped": 0, "counted": 0, "refused": refused,
-        "refused_senders": senders[:20], "open_per_key_max": 0, "legacy_open": 0, "close_capped": 0,
+        "reopened": [], "closed": [], "unrouted": [], "capped": 0, "counted": 0,
+        "refused": completeness.refused, "refused_senders": completeness.senders[:20],
+        "open_per_key_max": 0, "legacy_open": 0, "close_capped": 0,
         "severity_unstated": sum(1 for k in keyed if not k.refusal and not k.severity and not k.cleared),
         "errors": []}
     errors = out["errors"]
@@ -651,7 +671,7 @@ def file_conditions(rows: list[Alert], tracker: Tracker, catalog: Catalog, routa
         return True
 
     legacy_open = len(legacy)
-    if window["complete"]:
+    if completeness.complete:
         for issues in opened.values():
             canonical = _number(issues[0])
             for duplicate in issues[1:]:
