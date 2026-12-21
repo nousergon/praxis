@@ -736,9 +736,10 @@ def qualify(config: HostConfigSpec, path: Path, *,
     """Whether this installation can run, without a model call or a database write: the
     configuration validates and every rendered hook dispatches; every interface another installer
     owns is usable as what it is (each program an executable regular file, the gate toolchain a
-    directory, each declared service active); every routed checkout is a git work tree; and the
-    red-line policy for each routed target reads at its base. Programs are checked with
-    access(2) as the identity running this command, so the deploy runs it as the worker."""
+    directory, each declared service active); every routed checkout is a Git work tree with the
+    configured commit identity; and the red-line policy for each routed target reads at its base.
+    Programs are checked with access(2) as the identity running this command, so the deploy runs it
+    as the worker."""
     check(path)
     rendered = hooks(config, hook(path))
     missing = [f"hook {where}" for where, argv in sorted(rendered.items())
@@ -758,7 +759,8 @@ def qualify(config: HostConfigSpec, path: Path, *,
         missing.append("gate_toolchain")
     for repo in config["routes"]:  # the identity `checkout` established, re-read as the worker
         try:
-            adapters.verify_checkout(checkout_path(config, repo), checkout_url(repo))
+            adapters.verify_checkout(checkout_path(config, repo), checkout_url(repo),
+                                     identity=config["commit_identity"])
         except Refusal as exc:
             missing.append(f"checkout {repo}: {exc}")
     missing += [f"service {unit}" for unit in interfaces.get("services", []) if not is_active(unit)]
@@ -879,7 +881,8 @@ def checkout(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     for repo, route in config["routes"].items():
         try:
             done[repo] = str(adapters.checkout(checkout_url(repo), checkout_path(config, repo),
-                                               base=route.get("base", "main"), helper=helper))
+                                               base=route.get("base", "main"), helper=helper,
+                                               identity=config["commit_identity"]))
         except Exception as exc:  # noqa: BLE001 - reported by type; the next run retries.
             failed[repo] = failure_summary(exc)
     if not done:
