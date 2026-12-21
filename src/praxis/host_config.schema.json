@@ -149,6 +149,33 @@
       "title": "AlertKey",
       "type": "object"
     },
+    "AppIdentity": {
+      "additionalProperties": false,
+      "description": "Which GitHub App the host acts as and where its credentials are kept (an SSM parameter name\nprefix, never a value); `nousergon_lib.github_app.CredentialConfig` validates them.",
+      "properties": {
+        "owner": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Owner",
+          "type": "string"
+        },
+        "region": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Region",
+          "type": "string"
+        },
+        "ssm_prefix": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Ssm Prefix",
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "ssm_prefix"
+      ],
+      "title": "AppIdentity",
+      "type": "object"
+    },
     "BudgetInputs": {
       "additionalProperties": false,
       "description": "Where the budget step reads each meter's evidence (`budget.host_meters`).",
@@ -182,108 +209,6 @@
         "lines"
       ],
       "title": "BudgetInputs",
-      "type": "object"
-    },
-    "CiCheck": {
-      "additionalProperties": false,
-      "description": "A trusted-base workflow step the landing gate runs (`gate.GateRunner`).",
-      "properties": {
-        "step": {
-          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-          "title": "Step",
-          "type": "string"
-        },
-        "workflow": {
-          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
-          "title": "Workflow",
-          "type": "string"
-        }
-      },
-      "required": [
-        "workflow",
-        "step"
-      ],
-      "title": "CiCheck",
-      "type": "object"
-    },
-    "CredentialConfig": {
-      "additionalProperties": false,
-      "description": "The ``github_app`` section of an operator's config file.",
-      "properties": {
-        "modes": {
-          "minProperties": 1,
-          "patternProperties": {
-            "^[a-z][a-z0-9-]*$": {
-              "$ref": "#/$defs/CredentialMode"
-            }
-          },
-          "title": "Modes",
-          "type": "object"
-        },
-        "owner": {
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
-          "title": "Owner",
-          "type": "string"
-        },
-        "region": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Region"
-        },
-        "ssm_prefix": {
-          "pattern": "^/[A-Za-z0-9_./-]*/$",
-          "title": "Ssm Prefix",
-          "type": "string"
-        }
-      },
-      "required": [
-        "owner",
-        "ssm_prefix",
-        "modes"
-      ],
-      "title": "CredentialConfig",
-      "type": "object"
-    },
-    "CredentialMode": {
-      "additionalProperties": false,
-      "description": "One token shape: exact permissions, for an explicit repository allow-list.",
-      "properties": {
-        "permissions": {
-          "minProperties": 1,
-          "patternProperties": {
-            "^[a-z_]+$": {
-              "enum": [
-                "read",
-                "write"
-              ],
-              "type": "string"
-            }
-          },
-          "title": "Permissions",
-          "type": "object"
-        },
-        "repositories": {
-          "items": {
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Repositories",
-          "type": "array"
-        }
-      },
-      "required": [
-        "permissions",
-        "repositories"
-      ],
-      "title": "CredentialMode",
       "type": "object"
     },
     "CreditLine": {
@@ -620,58 +545,15 @@
     },
     "Route": {
       "additionalProperties": false,
-      "description": "One target repository's landing route. Only what differs from the shared default is written:\nthe base and target branch default to `main`, the gate runs on this host, and the gate command\nis the host's own `gate` step.",
+      "description": "One target repository's route. Only what differs from the default is written: the base and\ntarget branch default to `main`.",
       "properties": {
         "base": {
           "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
           "title": "Base",
           "type": "string"
         },
-        "box": {
-          "items": {
-            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Box",
-          "type": "array"
-        },
-        "ci_checks": {
-          "items": {
-            "$ref": "#/$defs/CiCheck"
-          },
-          "title": "Ci Checks",
-          "type": "array"
-        },
-        "gate": {
-          "items": {
-            "enum": [
-              "publication",
-              "credentials",
-              "box",
-              "tests"
-            ],
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Gate",
-          "type": "array",
-          "uniqueItems": true
-        },
-        "gate_runner": {
-          "enum": [
-            "box",
-            "spot"
-          ],
-          "title": "Gate Runner",
-          "type": "string"
-        },
         "public": {
           "title": "Public",
-          "type": "boolean"
-        },
-        "queue": {
-          "title": "Queue",
           "type": "boolean"
         },
         "target": {
@@ -679,23 +561,12 @@
           "title": "Target",
           "type": "string"
         },
-        "test_roots": {
-          "items": {
-            "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
-            "type": "string"
-          },
-          "title": "Test Roots",
-          "type": "array"
-        },
         "trailer": {
           "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
           "title": "Trailer",
           "type": "string"
         }
       },
-      "required": [
-        "gate"
-      ],
       "title": "Route",
       "type": "object"
     },
@@ -1006,7 +877,7 @@
       "type": "string"
     },
     "github_app": {
-      "$ref": "#/$defs/CredentialConfig"
+      "$ref": "#/$defs/AppIdentity"
     },
     "heartbeat_destination": {
       "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
@@ -1031,11 +902,6 @@
       },
       "title": "Publication Patterns",
       "type": "object"
-    },
-    "push_mode": {
-      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-      "title": "Push Mode",
-      "type": "string"
     },
     "region": {
       "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
@@ -1067,11 +933,6 @@
       "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
       "title": "Tracker",
       "type": "string"
-    },
-    "tracker_mode": {
-      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-      "title": "Tracker Mode",
-      "type": "string"
     }
   },
   "required": [
@@ -1080,8 +941,6 @@
     "tracker",
     "dsn_parameter",
     "github_app",
-    "push_mode",
-    "tracker_mode",
     "heartbeat_destination",
     "heartbeat_metric",
     "intake",

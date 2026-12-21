@@ -32,7 +32,7 @@ from typing import Protocol, TypedDict, TypeVar, cast
 import yaml
 
 from praxis.process import failure_summary
-from praxis.records import AlertIntakeSpec, json_sequence
+from praxis.records import ALERT_RECORD, AlertIntakeSpec, json_sequence
 from praxis.store import Store
 
 _Window = TypeVar("_Window")
@@ -186,26 +186,18 @@ class Alert:
         return f"`{self.location}` event `{self.event_id or 'unknown'}` ({_stamp(self.when)})"
 
 
-def _when(row: JsonObj) -> datetime | None:
-    detail = cast(JsonObj, row.get("detail")) if isinstance(row.get("detail"), dict) else {}
-    for raw in (detail.get("occurred_at"), row.get("time")):
-        when = _parse_iso(raw)
-        if when is not None and when.tzinfo is not None:
-            return when.astimezone(UTC)
-    return None
-
-
 @dataclass(frozen=True)
 class LogWindow:
-    """The alert records of a window, oldest first, and how many stored records could not be read
-    (`dropped`): a window that dropped any is incomplete evidence, so it closes nothing."""
+    """The alert records of a window, oldest first, and how many stored records were rejected
+    (`dropped`: undecodable, or refused by `records.AlertRecord`): a window that dropped any is
+    incomplete evidence, so it closes nothing."""
     rows: list[Alert]
     dropped: int
 
 
 def read_window(store: Store, log: str, now: datetime, hours: int = 24) -> LogWindow:
     """Every alert record in the log prefix whose own time is within the last `hours`, oldest first,
-    with the count of stored records that did not decode (as UTF-8, or as JSON objects)."""
+    with the count of stored records rejected (not UTF-8, not JSON, or not a `records.AlertRecord`)."""
     cutoff = now - timedelta(hours=hours)
     first, last = cutoff.astimezone(UTC).date(), now.astimezone(UTC).date()
     rows: list[Alert] = []
@@ -213,15 +205,13 @@ def read_window(store: Store, log: str, now: datetime, hours: int = 24) -> LogWi
     for n in range((last - first).days + 1):
         for url in store.keys(f"{log}dt={(first + timedelta(days=n)).isoformat()}/"):
             try:
-                records, lost = json_sequence(store.read(url).decode("utf-8"))
+                records, lost = json_sequence(store.read(url).decode("utf-8"), ALERT_RECORD)
             except UnicodeDecodeError:
                 dropped += 1
                 continue
             dropped += lost
-            for row in records:
-                when, detail = _when(row), row.get("detail")
-                if when is not None and cutoff <= when <= now and isinstance(detail, dict):
-                    rows.append(Alert(when, cast(JsonObj, detail), url, _text(row.get("id"))))
+            rows += [Alert(record.when, record.detail.model_dump(mode="json"), url, record.id)
+                     for record in records if cutoff <= record.when <= now]
     rows.sort(key=lambda a: a.when)
     return LogWindow(rows, dropped)
 
