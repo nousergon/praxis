@@ -19,7 +19,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `records.py` | Typed boundaries for work policy, ledger items, refused drafts and their SARIF-style locations, review and drafter answers, the tagged landing gate document, child step failures, done checks, replacement records and filing receipts, pytest report-log lines, and the stored JSON object log reader (`json_sequence`) with the alert record it validates (`AlertRecord`). Owns validation, typed refusal codes and published JSON Schema generation, including the operator's host configuration and the GitHub App grants derived from its routes |
 | `intake.py` | Tracker admission against the issue contract and Git base, held specification refresh before requeue, operator-authorized infrastructure recovery, and refusal and stale-row counts |
 | `issue_spec.py` | Issue contract and JSON Schema, issue-body sections, repository targeting, intake marks and the refile record marker shared by GitHub retry lookup and ordinary intake |
-| `release_channel.py` | Release eligibility from GitHub CI, tested-wheel identity, and published release verification |
+| `release_channel.py` | Release eligibility from GitHub CI, tested-wheel identity, the host lock each release publishes, and published release verification |
 | `release_review.py` | Posting and verifying GitHub release review records bound to an exact commit |
 | `verdict.py` | Reviewer answers: the forced verdict tool, each transport's typed envelope, and review verdict validation and classification (`verdict_refusal`) |
 | `credit.py` | The credit lane's thin caller of the router's `messages` command; the loopback route check and bounded read the chat client uses |
@@ -34,6 +34,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `sweep_day.py` | The configured sweep calendar day |
 | `qualify.py` | Installation qualification, including spend freshness, route and setup checks, registry validation, authority checks and qualification receipts |
 | `host.py` | The operator's `praxis` command: host configuration loading (`records.HostConfig`), the runtime document with every host path and hook derived from it, the ledger DSN read by SSM parameter name, the one registry of hooked step kinds (`STEPS`) that rendering, dispatch and qualification read, GitHub App tokens by mode, the always-on `serve` (slots, the tick's intake and wake then each registered tick step such as the alert intake, its serve record with liveness and last-successful-tick progress), `budget` (the meters the runner's budget adapter reads), `work` (one record per logical slot, written at start and after every pass; a replacement process inherits the slot's last pass), `health` (progress: this serve generation is live, its intake ticked and every configured slot completed a recent pass; `--ready`, for deploys: live and every slot started), `beat` (the heartbeat, the one paging signal, sent only on progress), `qualify` (installation readiness), `checkout` and `close`; only hooks it dispatches are rendered |
+| `deploy.py` | `praxis deploy`: the host's release lifecycle (fetch the operator's configuration repository, a virtualenv per release host lock verified against its pinned SHA-256, qualification as the worker, atomic `current` swap, rendered worker, beat and deploy units, `praxis health --ready` of the running release's generation on every run, health window, total rollback and hold, pruning) and the signals it publishes (`--contract`) |
 
 ## How it runs
 
@@ -43,7 +44,8 @@ Each slot loops: `run.py --lane <lane>` settles any pull request GitHub has merg
 claims one item, and carries it through draft, review, checks and a pull request opened against
 the repository's native merge queue, then the slot claims the next. When the queue is empty a slot
 waits for an intake or requeue notice, with a slow fallback poll; at a budget stop it idles rather
-than exits. There is no timer: `tests/test_simplicity.py` fails if a timer unit is shipped. Slots
+than exits. No timer drives the sweep: `tests/test_simplicity.py` fails if a timer unit is shipped. The
+timers `praxis deploy` renders run the liveness beat and the release reconciler; neither claims work. Slots
 share one repository checkout, so parent-repository Git commands take `process.locked` in turn.
 
 ## Simplicity guards

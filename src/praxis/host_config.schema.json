@@ -254,6 +254,134 @@
       "title": "CreditLine",
       "type": "object"
     },
+    "Deploy": {
+      "additionalProperties": false,
+      "description": "How `praxis deploy` installs this host: the one definition of the worker's identity, the\nrelease root (`releases/`, `venvs/`, `current`, `previous`) and the units rendered from them.",
+      "properties": {
+        "group": {
+          "minLength": 1,
+          "title": "Group",
+          "type": "string"
+        },
+        "health_seconds": {
+          "minimum": 0,
+          "title": "Health Seconds",
+          "type": "integer"
+        },
+        "home": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Home",
+          "type": "string"
+        },
+        "python": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Python",
+          "type": "string"
+        },
+        "release": {
+          "$ref": "#/$defs/DeployRelease"
+        },
+        "root": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Root",
+          "type": "string"
+        },
+        "service": {
+          "patternProperties": {
+            "^[A-Z][A-Za-z]+$": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Service",
+          "type": "object"
+        },
+        "source": {
+          "$ref": "#/$defs/DeploySource"
+        },
+        "unit": {
+          "patternProperties": {
+            "^[A-Z][A-Za-z]+$": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Unit",
+          "type": "object"
+        },
+        "user": {
+          "minLength": 1,
+          "title": "User",
+          "type": "string"
+        }
+      },
+      "required": [
+        "user",
+        "group",
+        "home",
+        "root",
+        "python",
+        "release",
+        "source"
+      ],
+      "title": "Deploy",
+      "type": "object"
+    },
+    "DeployRelease": {
+      "additionalProperties": false,
+      "description": "The Praxis release a host runs: its version and the SHA-256 of its published host lock\n(`praxis-host.lock`), which pins every transitive package by hash, the wheel's own included.",
+      "properties": {
+        "lock_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Lock Sha256",
+          "type": "string"
+        },
+        "version": {
+          "pattern": "^[0-9]+(?:\\.[0-9]+)*(?:\\.post[0-9]+)?$",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "lock_sha256"
+      ],
+      "title": "DeployRelease",
+      "type": "object"
+    },
+    "DeploySource": {
+      "additionalProperties": false,
+      "description": "The operator's configuration repository: fetched by `praxis deploy`, checked out on the host.",
+      "properties": {
+        "branch": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Branch",
+          "type": "string"
+        },
+        "checkout": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Checkout",
+          "type": "string"
+        },
+        "config": {
+          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
+          "title": "Config",
+          "type": "string"
+        },
+        "repository": {
+          "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
+          "title": "Repository",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repository",
+        "checkout",
+        "config"
+      ],
+      "title": "DeploySource",
+      "type": "object"
+    },
     "HeartbeatMetric": {
       "additionalProperties": false,
       "description": "The service's liveness metric (CloudWatch `PutMetricData`), which an off-host alarm reads.",
@@ -922,6 +1050,9 @@
   "properties": {
     "adapters": {
       "$ref": "#/$defs/AdapterSettings"
+    },
+    "deploy": {
+      "$ref": "#/$defs/Deploy"
     },
     "dsn_parameter": {
       "pattern": "^(?:/[A-Za-z0-9_.-]+)+(?![\\s\\S])",
