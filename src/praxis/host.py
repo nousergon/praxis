@@ -8,9 +8,9 @@ deployment fact once. The runner and its native adapters read the rendered runti
 `serve` is the always-on service: one worker process per configured slot (`work`) and one tick that
 runs tracker intake and wakes idle slots only when intake left them work. Each loop it rewrites its
 serve record; `beat` (run by the operator's scheduler) sends the heartbeat only while `health`
-holds (live loop, recent intake, every slot progressing), so any stop shows as the alarm's gap. The
-tick is the ledger's one rhythm: an idle slot makes no database contact of its own, so a
-scale-to-zero database sleeps between ticks.
+holds (live loop, recent intake, a recent completed pass on every slot), so any stop shows as the
+alarm's gap. The tick is the ledger's one rhythm: an idle slot makes no database contact of its
+own, so a scale-to-zero database sleeps between ticks.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import redirect_stderr, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -452,17 +452,25 @@ def record(config: HostConfigSpec, fields: dict[str, Any]) -> None:
     write(serve_record(config), json.dumps({"at": time.time(), "pid": os.getpid(), **fields}, sort_keys=True))
 
 
-def worker_record(config: HostConfigSpec, *, lane: str, started: float, outcome: str,
-                  passed_at: float | None) -> None:
-    """A slot's progress record, `workers/<pid>.json`, written when its loop starts (`outcome`
-    "started") and after every pass; `passed_at` is its last pass that did not fail, and `serve`
-    the generation that started it (its parent, the serve process)."""
-    write(worker_records(config) / f"{os.getpid()}.json",
-          json.dumps({"lane": lane, "serve": os.getppid(), "started": started, "outcome": outcome,
-                      "passed_at": passed_at}, sort_keys=True))
+def slot_record(config: HostConfigSpec, *, slot: int, lane: str, serve: int, pid: int, passed: bool,
+                now: float) -> None:
+    """Logical slot `slot`'s record, `workers/<slot>.json`, written by its worker process `pid`
+    (child of serve `serve`) when its loop starts and after every pass. `passed_at` is the slot's
+    last completed pass in this serve generation: a replacement process inherits it and never
+    resets it, so restarting a failing worker cannot look like progress."""
+    path = worker_records(config) / f"{slot}.json"
+    prior: dict[str, Any] = {}
+    with suppress(OSError, ValueError):
+        prior = json.loads(path.read_text())
+    same = prior.get("serve") == serve and prior.get("lane") == lane
+    write(path, json.dumps({"slot": slot, "lane": lane, "serve": serve, "pid": pid,
+                            "passed_at": now if passed else prior.get("passed_at") if same else None},
+                           sort_keys=True))
 
 
-def running(pid: int) -> bool:
+def running(pid: object) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -472,72 +480,65 @@ def running(pid: int) -> bool:
     return True
 
 
-def slot_state(config: HostConfigSpec, slot: dict[str, Any], serve_pid: int, now: float,
-               window: float) -> str:
-    """One configured slot of this serve run: `progressing` (a good pass inside the window),
-    `started` (its loop started inside the window and the process runs: a first install has
-    passed nothing yet), else `down` (no running process), `missing` (no record of this serve
-    generation) or `stalled`."""
-    pid = slot.get("pid")
-    if not isinstance(pid, int):
-        return "down"
-    try:
-        entry = json.loads((worker_records(config) / f"{pid}.json").read_text())
-    except (OSError, ValueError):
-        return "missing"
-    if entry.get("serve") != serve_pid:
-        return "missing"
-    passed_at, started = entry.get("passed_at"), entry.get("started")
-    if isinstance(passed_at, (int, float)) and 0 <= now - passed_at <= window:
-        return "progressing"
-    if isinstance(started, (int, float)) and 0 <= now - started <= window and running(pid):
-        return "started"
-    return "stalled"
-
-
-def running_pid(process: subprocess.Popen[bytes] | None) -> int | None:
-    return process.pid if process is not None and process.poll() is None else None
-
-
-def prune(config: HostConfigSpec, pids: set[object]) -> None:
-    """Drop the progress records of slots this serve run no longer runs."""
+def prune(config: HostConfigSpec, slots: Iterable[int]) -> None:
+    """Drop the records of logical slots the configuration no longer has."""
+    keep = {str(slot) for slot in slots}
     for entry in worker_records(config).glob("*.json"):
-        if entry.stem not in {str(pid) for pid in pids}:
+        if entry.stem not in keep:
             entry.unlink(missing_ok=True)
 
 
-def health(config: HostConfigSpec, now: float | None = None) -> dict[str, Any]:
-    """Whether the service is working, from its records alone: `live` (the serve loop ran within
-    FRESH_SECONDS), `progress` (an intake tick succeeded within PROGRESS_SECONDS) and `workers`
-    (every slot this serve run lists for the configured lanes is progressing or just started,
-    within a tick plus a lease; records of retired lanes or earlier runs are not read). All three
-    are judged for one generation, `pid` (the serve process that wrote the record, which must still
-    run; `progress_at` is that run's own). Healthy is all three. Unreadable is unknown, and unknown
-    is never healthy."""
+def slot_view(config: HostConfigSpec, slot: dict[str, Any], serve: int, now: float,
+              window: float) -> dict[str, Any]:
+    """One configured slot judged for serve generation `serve`: `started` (its worker of this
+    generation runs) and `passed` (it completed a pass inside the window). A record of another
+    generation or lane is no record."""
+    entry: dict[str, Any] = {}
+    with suppress(OSError, ValueError):
+        entry = json.loads((worker_records(config) / f"{slot['slot']}.json").read_text())
+    if entry.get("serve") != serve or entry.get("lane") != slot["lane"]:
+        entry = {}
+    passed_at = entry.get("passed_at")
+    return {**slot, "pid": entry.get("pid"), "passed_at": passed_at, "started": running(entry.get("pid")),
+            "passed": isinstance(passed_at, (int, float)) and 0 <= now - passed_at <= window}
+
+
+def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = False) -> dict[str, Any]:
+    """Whether the service works, from its records alone, judged for one serve generation, `pid`
+    (the process that wrote the serve record; it must still run, and `progress_at` is that run's own).
+
+    Progress (default; the paging signal): `live` (the serve loop ran within FRESH_SECONDS),
+    `progress` (an intake tick succeeded within PROGRESS_SECONDS) and `passed` (every configured
+    slot completed a pass within a tick plus a lease). A started worker never counts, so restart
+    churn of a slot, or of serve itself, stops the heartbeat. Readiness (`ready`, deploy only):
+    `live` and `started` (every configured slot has a running worker of this generation), so a
+    fresh install deploys before its first pass. Unreadable is unknown, and unknown is never healthy."""
     now = time.time() if now is None else now
+    mode = "ready" if ready else "progress"
     try:
         written = json.loads(serve_record(config).read_text())
         pid = int(written["pid"])
         live = 0 <= now - float(written["at"]) <= FRESH_SECONDS and running(pid)
         progress_at = written.get("progress_at")
-        slots = list(written.get("workers", []))
+        configured = list(written.get("workers", []))
     except (OSError, ValueError, KeyError, TypeError):
-        return {"healthy": False, "pid": None, "live": False, "progress": False, "workers": False,
-                "slots": [], "reason": "no readable serve record"}
+        return {"mode": mode, "healthy": False, "pid": None, "live": False, "progress": False,
+                "started": False, "passed": False, "slots": [], "reason": "no readable serve record"}
     progress = isinstance(progress_at, (int, float)) and 0 <= now - progress_at <= PROGRESS_SECONDS
     window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
-    states = [{**slot, "state": slot_state(config, slot, pid, now, window)} for slot in slots]
-    workers = all(slot["state"] in ("progressing", "started") for slot in states)
-    return {"healthy": live and progress and workers, "pid": pid, "live": live, "progress": progress,
-            "workers": workers, "slots": states, "progress_at": progress_at,
-            "failed_ticks": written.get("failed_ticks", 0)}
+    slots = [slot_view(config, slot, pid, now, window) for slot in configured]
+    started, passed = all(slot["started"] for slot in slots), all(slot["passed"] for slot in slots)
+    return {"mode": mode, "healthy": live and started if ready else live and progress and passed,
+            "pid": pid, "live": live, "progress": progress, "started": started, "passed": passed,
+            "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0)}
 
 
 def beat(config: HostConfigSpec, cloudwatch: object | None = None,
          now: float | None = None) -> dict[str, Any]:
     """Publish the heartbeat, the one paging signal; no database is touched. It is sent only while
     the service is healthy (`health`), so its missing-data alarm pages for every way the host stops
-    working: a dead or stuck loop, failing intake, or a stalled slot. `health` names which."""
+    working: a dead or stuck loop, failing intake, or a slot with no completed pass, however often
+    its worker or serve restarts. `health` names which."""
     state = health(config, now)
     if state["healthy"]:
         metric = config["heartbeat_metric"]
@@ -568,15 +569,15 @@ def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     return {"qualified": not missing, "missing": missing}
 
 
-def serve(path: Path, *, spawn: Callable[[str], subprocess.Popen[bytes]] | None = None) -> int:
+def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | None = None) -> int:
     """The always-on service: start each configured slot within the memory its cgroup allows,
     restart one that exits, run the tick on its grid and beat each minute. SIGTERM stops every slot
     after its item in hand, beating while they drain."""
     config = load(path)
     os.environ[DSN_ENV] = dsn(config)
 
-    def slot(lane: str) -> subprocess.Popen[bytes]:
-        return subprocess.Popen([*hook(path), "work", "--lane", lane])
+    def slot(index: int, lane: str) -> subprocess.Popen[bytes]:
+        return subprocess.Popen([*hook(path), "work", "--lane", lane, "--slot", str(index)])
 
     start = spawn or slot
     processes: dict[int, subprocess.Popen[bytes]] = {}
@@ -604,9 +605,8 @@ def serve(path: Path, *, spawn: Callable[[str], subprocess.Popen[bytes]] | None 
             log(f"praxis-tick:{int(grid)}", "intake", outcome, "praxis-serve")
             last_tick = grid
         alive = sum(process.poll() is None for process in processes.values())
-        workers = [{"slot": index, "lane": lane, "pid": running_pid(processes.get(index))}
-                   for index, lane in lanes.items()]
-        prune(config, {slot["pid"] for slot in workers})
+        workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]
+        prune(config, lanes)
         record(config, {"slots": len(lanes), "workers": workers, "alive": alive, "held": held,
                         "tick": int(last_tick), "tick_outcome": outcome, "progress_at": progress_at,
                         "failed_ticks": failed_ticks, "draining": False})
@@ -636,21 +636,19 @@ def cycle(path: Path, lane: str) -> str:
     return CycleReport.model_validate_json(report.read_text()).result
 
 
-def work_slot(path: Path, lane: str) -> int:
+def work_slot(path: Path, lane: str, slot: int) -> int:
     """One slot: claim passes until SIGTERM, resting until SIGUSR1 (the tick's wake) or the next
     tick boundary whenever the queue gave it nothing."""
     config = load(path)
     os.environ[DSN_ENV] = dsn(config)
     signal.signal(signal.SIGTERM, lambda _signum, _frame: (STOP.set(), WAKE.set()))
     signal.signal(signal.SIGUSR1, lambda _signum, _frame: WAKE.set())
-    started = time.time()
-    last: list[float | None] = [None]
-    worker_record(config, lane=lane, started=started, outcome="started", passed_at=None)
+    serve_pid, pid = os.getppid(), os.getpid()
+    slot_record(config, slot=slot, lane=lane, serve=serve_pid, pid=pid, passed=False, now=time.time())
 
     def passed(outcome: str, fields: dict[str, object]) -> None:
-        if outcome != "error":
-            last[0] = time.time()
-        worker_record(config, lane=lane, started=started, outcome=outcome, passed_at=last[0])
+        slot_record(config, slot=slot, lane=lane, serve=serve_pid, pid=pid, passed=outcome != "error",
+                    now=time.time())
         log(f"praxis-work:{lane}:{os.getpid()}", "pass", outcome + (f": {fields['error']}" if fields else ""),
             "praxis-" + lane)
 
@@ -686,10 +684,13 @@ def command_parser() -> argparse.ArgumentParser:
     config_step = steps.add_parser("config", help="validate, render or describe the host configuration")
     config_step.add_argument("action", choices=("check", "render", "schema"))
     steps.add_parser("serve", help="the always-on service: worker slots, the intake tick and the beat")
-    steps.add_parser("work", help="one worker slot (started by serve)").add_argument("--lane", required=True)
+    work_step = steps.add_parser("work", help="one worker slot (started by serve)")
+    work_step.add_argument("--lane", required=True)
+    work_step.add_argument("--slot", type=int, required=True)
     steps.add_parser("checkout", help="provision or verify every routed repository's checkout")
-    steps.add_parser("beat", help="publish the heartbeat (while healthy) and the failed-tick count")
-    steps.add_parser("health", help="whether the service is live, progressing and working (read only)")
+    steps.add_parser("beat", help="publish the heartbeat while every slot is progressing")
+    steps.add_parser("health", help="whether every slot is progressing (read only)").add_argument(
+        "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
     steps.add_parser("qualify", help="whether this installation can run (exit status)")
     for name, step in STEPS.items():
         if step.scope == "tick":
@@ -728,7 +729,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
         return serve(path)
     if args.step == "work":
-        return work_slot(path, args.lane)
+        return work_slot(path, args.lane, args.slot)
     if args.step == "config":
         try:
             result = check(path) if args.action == "check" else runtime(load(path), hook(path))
@@ -745,7 +746,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.step == "beat":
             result = beat(load(path))
         elif args.step == "health":
-            result = health(load(path))
+            result = health(load(path), ready=args.ready)
         elif args.step == "qualify":
             result = qualify(load(path), path)
         else:
