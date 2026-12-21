@@ -163,10 +163,10 @@ def budget_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, 
 
 def alert_intake_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
     """File, update and close one tracker issue per alerting condition from the configured log."""
-    signals = config.get("signals")
-    if signals is None:
+    spec = config.get("signals", {}).get("alerts")
+    if spec is None:
         return {"status": "not configured"}
-    spec, moment = signals["alerts"], cast(Tick, args.tick)
+    moment = cast(Tick, args.tick)
     routable = frozenset(repo.split("/")[1] for repo in config["routes"])
 
     def emit(run: str, name: str, outcome: str, /, **_fields: object) -> None:
@@ -192,8 +192,8 @@ def alert_transport() -> metrics.Publish:
 def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
     """Measure what the tick saw, page each declared alert condition that holds, and rewrite the
     console page (`metrics.tick`)."""
-    signals = config.get("signals")
-    if signals is None or (measured := signals.get("metrics")) is None:
+    measured = config.get("signals", {}).get("metrics")
+    if measured is None:
         return {"status": "not configured"}
     moment, store = cast(Tick, args.tick), S3(config["region"])
     return metrics.tick(measured, moment.ledger, store.write, alert_transport(),
@@ -431,11 +431,11 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
 
 def meters(config: HostConfigSpec, now: datetime | None = None) -> dict[str, Any]:
     """The `budget` step: every meter the runner's budget adapter reads (`budget.host_meters`). With
-    no signals configured every meter is unknown, so no dollar-line or paced model is admitted."""
-    signals = config.get("signals")
-    if signals is None:
+    no budget inputs configured every meter is unknown, so no dollar-line or paced model is admitted."""
+    inputs = config.get("signals", {}).get("budget")
+    if inputs is None:
         return {"models": {}}
-    return {"models": host_meters(signals["budget"], S3(config["region"]), now or datetime.now(UTC))}
+    return {"models": host_meters(inputs, S3(config["region"]), now or datetime.now(UTC))}
 
 
 def serve_record(config: HostConfigSpec) -> Path:

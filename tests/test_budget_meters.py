@@ -155,9 +155,10 @@ def test_credit_start_is_the_named_period_only_with_the_lines_ceiling_and_end() 
         assert budget.credit_start({**CREDIT, **change}, CREDIT_LINE) is None
 
 
+BUDGET: BudgetInputs = {"pacing": PACING, "plan_usage": f"s3://{BUCKET}/plan.json", "credit": CREDIT_LINE,
+                        "lines": {"billed": LINE, "rolled": ROLLUP}}
 SIGNALS_SPEC: Signals = {
-    "budget": {"pacing": PACING, "plan_usage": f"s3://{BUCKET}/plan.json", "credit": CREDIT_LINE,
-               "lines": {"billed": LINE, "rolled": ROLLUP}},
+    "budget": BUDGET,
     "alerts": {"log": f"s3://{BUCKET}/alerts/", "registry": f"s3://{BUCKET}/registry/",
                "label": "area:alerts", "author": "example[bot]", "ready_labels": ["ready"],
                "person_label": "triage", "priority_label": "P0", "exceptions": [], "apply": False},
@@ -197,7 +198,7 @@ def test_host_meters_read_each_configured_reading_and_an_unreadable_one_is_unkno
 def test_a_line_whose_reading_cannot_name_its_row_is_refused(line: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         SIGNALS.validate_python({**SIGNALS_SPEC,
-                                 "budget": {**SIGNALS_SPEC["budget"], "lines": {"example": line}}})
+                                 "budget": {**BUDGET, "lines": {"example": line}}})
 
 
 def test_the_signal_inputs_accept_each_line_source() -> None:

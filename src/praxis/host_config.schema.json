@@ -58,6 +58,82 @@
       "title": "AdapterSettings",
       "type": "object"
     },
+    "AlertCondition": {
+      "additionalProperties": false,
+      "description": "One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the\nfact at `metric` compared with exactly one of `above`, `at_least` or `equals`. A map fact sums\nits entries whose name matches `match` (default every entry), or pages each one (`each`); `rest`\ntakes the matching entries no other condition on the same map names. A missing fact pages\nnothing, or `<name>-unmeasured` when `unmeasured_action` is declared.",
+      "properties": {
+        "above": {
+          "title": "Above",
+          "type": "number"
+        },
+        "action": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Action",
+          "type": "string"
+        },
+        "at_least": {
+          "title": "At Least",
+          "type": "number"
+        },
+        "dedup_minutes": {
+          "minimum": 1,
+          "title": "Dedup Minutes",
+          "type": "integer"
+        },
+        "each": {
+          "title": "Each",
+          "type": "boolean"
+        },
+        "equals": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "Equals"
+        },
+        "match": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Match",
+          "type": "string"
+        },
+        "metric": {
+          "minLength": 1,
+          "title": "Metric",
+          "type": "string"
+        },
+        "rest": {
+          "title": "Rest",
+          "type": "boolean"
+        },
+        "supersedes": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Supersedes",
+          "type": "array"
+        },
+        "unmeasured_action": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Unmeasured Action",
+          "type": "string"
+        }
+      },
+      "required": [
+        "metric",
+        "dedup_minutes",
+        "action"
+      ],
+      "title": "AlertCondition",
+      "type": "object"
+    },
     "AlertIntakeSpec": {
       "additionalProperties": false,
       "description": "The alert intake pass (`alerts.run_alert_intake`): the alert log, the published observability\nregistry it resolves senders against, and how condition issues are labelled on the tracker.",
@@ -449,14 +525,20 @@
       "additionalProperties": false,
       "description": "The tick's measurement pass (`metrics.tick`): its declared conditions, page record and alert\nsource.",
       "properties": {
+        "alert_conditions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/AlertCondition"
+          },
+          "minProperties": 1,
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Alert Conditions",
+          "type": "object"
+        },
         "component": {
           "minLength": 1,
           "title": "Component",
-          "type": "string"
-        },
-        "conditions": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Conditions",
           "type": "string"
         },
         "link": {
@@ -477,7 +559,7 @@
       },
       "required": [
         "component",
-        "conditions",
+        "alert_conditions",
         "page",
         "link",
         "source"
@@ -754,7 +836,7 @@
     },
     "Signals": {
       "additionalProperties": false,
-      "description": "The inputs of the host's budget step, alert intake and measurement pass.",
+      "description": "The inputs of the host's budget step, alert intake and measurement pass; each step whose\ninput is absent is not configured (no meter known, no intake, no measurement).",
       "properties": {
         "alerts": {
           "$ref": "#/$defs/AlertIntakeSpec"
@@ -766,10 +848,6 @@
           "$ref": "#/$defs/MetricsSpec"
         }
       },
-      "required": [
-        "budget",
-        "alerts"
-      ],
       "title": "Signals",
       "type": "object"
     },

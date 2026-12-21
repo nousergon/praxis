@@ -7,7 +7,6 @@ import secrets
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -103,8 +102,6 @@ def close_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return calls
 
 
-#: The operator's declared alert conditions file, generated per run like every deployment value.
-CONDITIONS = f"{tempfile.gettempdir()}/praxis-{FIXTURE}-conditions.yaml"
 SIGNALS = {
     "budget": {"pacing": {"pace_cap_percent": 98, "pace_hours": 153, "daily_allowance_points": 5},
                "plan_usage": f"s3://{FIXTURE}/plan.json",
@@ -115,8 +112,10 @@ SIGNALS = {
     "alerts": {"log": f"s3://{FIXTURE}/alerts/", "registry": f"s3://{FIXTURE}/registry/", "label": "alerts",
                "author": "bot", "ready_labels": ["ready"], "person_label": "triage", "priority_label": "P0",
                "apply": False},
-    "metrics": {"component": "praxis", "conditions": CONDITIONS, "page": f"s3://{FIXTURE}/page.json",
-                "link": "https://console.example/m", "source": "producer"},
+    "metrics": {"component": "praxis", "page": f"s3://{FIXTURE}/page.json",
+                "link": "https://console.example/m", "source": "producer", "alert_conditions": {
+                    "stalled": {"metric": "stall_minutes", "at_least": 0, "dedup_minutes": 60,
+                                "action": "Look."}}},
 }
 
 
@@ -173,9 +172,6 @@ def metrics_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """A declared ruleset for the `metrics` tick step; each page it sends is recorded."""
     objects(monkeypatch)
     sent = list[str]()
-    Path(CONDITIONS).write_text(yaml.safe_dump({"alert_conditions": {
-        "stalled": {"metric": "stall_minutes", "at_least": 0, "dedup_minutes": 60, "action": "Look."},
-    }}))
 
     def publish(message: str, **_fields: object) -> None:
         sent.append(message)
@@ -220,8 +216,20 @@ def test_an_item_runs_through_every_registered_tick_step(
     logged = capsys.readouterr().err
     assert ticked
     for key, calls in ticked.items():
-        assert report[key]["outcome"] == "ok" and "status" in report[key] and calls, key
+        assert report[key]["outcome"] == "ok" and len(report[key]) > 1 and calls, key
         assert f'"step": "{key}"' in logged, key
+
+
+@pytest.mark.parametrize("declared", [{}, {"c": {"metric": "x", "dedup_minutes": 60, "action": "Act."}},
+                                      {"c": {"metric": "x", "above": 0, "match": "(", "dedup_minutes": 60,
+                                             "action": "Act."}}])
+def test_a_measurement_pass_whose_conditions_could_page_nothing_is_refused_with_the_host_file(
+        tmp_path: Path, declared: dict[str, object]) -> None:
+    """A ruleset read at run time could be missing or unusable on a live host, a silent quiet: the
+    conditions are part of the host file, refused by `config check` and at load before deploy."""
+    metrics_spec = {**cast(dict[str, object], SIGNALS["metrics"]), "alert_conditions": declared}
+    with pytest.raises(ValueError, match="alert_conditions"):
+        host.load(write(tmp_path, {**CONFIG, "signals": {**SIGNALS, "metrics": metrics_spec}}))
 
 
 def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:

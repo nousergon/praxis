@@ -871,9 +871,9 @@ class MetricsSpec(TypedDict):
     source."""
     #: The component the page record is the check of (`<component>-metrics`).
     component: Name
-    #: The operator's file of declared alert conditions (`alert_conditions:`, `AlertCondition`), read
-    #: each pass so an unusable one is its own page, never a refused host configuration.
-    conditions: HostPath
+    #: The declared alert conditions, at least one: validated with the host configuration, so a
+    #: condition that could never fire refuses the file before it is deployed.
+    alert_conditions: AlertConditions
     #: The console page record the pass rewrites, and the page a message links to.
     page: S3Url
     link: Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]
@@ -912,15 +912,17 @@ def _condition(spec: AlertCondition) -> AlertCondition:
     return spec
 
 
-ALERT_CONDITIONS: TypeAdapter[dict[str, AlertCondition]] = TypeAdapter(
-    dict[Name, Annotated[AlertCondition, AfterValidator(_condition)]])
+AlertConditions = Annotated[dict[Name, Annotated[AlertCondition, AfterValidator(_condition)]],
+                            Field(min_length=1)]
+ALERT_CONDITIONS: TypeAdapter[dict[str, AlertCondition]] = TypeAdapter(AlertConditions)
 
 
 @with_config(CLOSED)
 class Signals(TypedDict):
-    """The inputs of the host's budget step, alert intake and measurement pass."""
-    budget: BudgetInputs
-    alerts: Annotated[AlertIntakeSpec, AfterValidator(_prefixes)]
+    """The inputs of the host's budget step, alert intake and measurement pass; each step whose
+    input is absent is not configured (no meter known, no intake, no measurement)."""
+    budget: NotRequired[BudgetInputs]
+    alerts: NotRequired[Annotated[AlertIntakeSpec, AfterValidator(_prefixes)]]
     metrics: NotRequired[MetricsSpec]
 
 

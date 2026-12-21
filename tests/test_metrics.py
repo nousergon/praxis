@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 from test_runner_ledger import _must_claim, issue  # pyright: ignore[reportPrivateUsage]
 from test_runner_ledger import ledger as ledger
 
@@ -29,8 +28,9 @@ from praxis.run import chain_error
 LINK = "https://console.example/page/metrics"
 #: Deployment-shaped values are generated per run, so no fixture reads as a real bucket.
 STORE = f"s3://{secrets.token_hex(4)}/"
-SPEC: MetricsSpec = {"component": "praxis", "conditions": "/nonexistent/alert-conditions.yaml",
-                     "page": f"{STORE}page.json", "link": LINK, "source": "producer"}
+SPEC: MetricsSpec = {"component": "praxis", "page": f"{STORE}page.json", "link": LINK, "source": "producer",
+                     "alert_conditions": {"c": {"metric": "x", "above": 0, "dedup_minutes": 60,
+                                                "action": "Act."}}}
 MODELS = {"m": {"transport": "cli", "meter": "pace", "visibility": ["public"], "family": "f",
                 "draft_argv": ["m"], "review_argv": ["m"]}}
 
@@ -116,18 +116,14 @@ class Store:
         self.files[url] = body
 
 
-def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(
-        ledger: Ledger, tmp_path: Path) -> None:
+def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(ledger: Ledger) -> None:
     """Work ready for four hours with no landing pages the stall from the ledger alone (no state
     carried between ticks), the sweep day's columns are written, and the page names the alert."""
     assert ledger.admit(issue(1)) == "admitted"
     ledger.execute("UPDATE praxis.issue_ledger SET since=now()-interval '4 hours'")
-    spec: MetricsSpec = {**SPEC, "conditions": str(tmp_path / "alert-conditions.yaml")}
-    row = {"alert_conditions": {
-        "stalled": {"metric": "stall_minutes", "at_least": 180, "dedup_minutes": 360, "action": "Restore."},
-        "budget": {"metric": "budget_used_pct", "each": True, "at_least": 80, "dedup_minutes": 1440,
-                   "action": "Slow down."}}}
-    Path(spec["conditions"]).write_text(yaml.safe_dump(row))
+    spec: MetricsSpec = {**SPEC, "alert_conditions": declared({
+        "stalled": {"metric": "stall_minutes", "at_least": 180},
+        "budget": {"metric": "budget_used_pct", "each": True, "at_least": 80, "dedup_minutes": 1440}})}
     store, sent = Store({}), list[dict[str, object]]()
 
     def publish(message: str, **fields: object) -> None:
@@ -146,28 +142,6 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(
     assert page["status"] == "error"  # the day's runner record is unmeasured: unknown, never ok
     assert {r["table"] for r in page["rows"]} >= {"day", "alert", "family", "policy-status"}
     assert datetime.fromisoformat(page["generated_utc"]) > datetime.now(UTC) - timedelta(minutes=1)
-
-
-@pytest.mark.parametrize("published", [
-    None, "component_id: praxis\n", "alert_conditions: {}\n", "alert_conditions: {c: {metric: x}}\n",
-    "alert_conditions: [unclosed\n"])
-def test_a_missing_or_unusable_ruleset_still_measures_pages_ruleset_unavailable_and_turns_red(
-        ledger: Ledger, tmp_path: Path, published: str | None) -> None:
-    """Without its declared conditions no alarm can fire, so a lost or broken ruleset would be a
-    silent quiet: the pass still writes the day and the page, pages the loss itself, and is red."""
-    spec: MetricsSpec = {**SPEC, "conditions": str(tmp_path / "alert-conditions.yaml")}
-    if published is not None:
-        Path(spec["conditions"]).write_text(published)
-    store, sent = Store({}), list[dict[str, object]]()
-
-    def publish(message: str, **fields: object) -> None:
-        sent.append({"message": message, **fields})
-    summary = metrics.tick(spec, ledger, store.write, publish, meters={}, reports={},
-                           now=datetime.now(UTC))
-    assert summary["status"] == "error" and summary["alerts"] == ["producer:ruleset_unavailable"]
-    assert [s["dedup_key"] for s in sent] == ["producer:ruleset_unavailable"]
-    assert ledger.execute("SELECT praxis_metrics_at FROM praxis.sweep_day")[0]["praxis_metrics_at"]
-    assert json.loads(store.files[SPEC["page"]])["status"] == "error"
 
 
 class Unauthorized(BaseHTTPRequestHandler):
