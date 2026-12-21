@@ -272,7 +272,7 @@ def wake_workers(
 
 def start_workers(
     lanes: Mapping[int, str], processes: MutableMapping[int, Worker], started: MutableMapping[int, float], *,
-    size_mib: object, room_bytes: int, restart_after_seconds: float, spawn: Callable[[str], Worker],
+    size_mib: object, room_bytes: int, restart_after_seconds: float, spawn: Callable[[int, str], Worker],
     clock: Callable[[], float] = monotonic,
 ) -> int:
     """Start eligible slots within the sampled memory allowance and count those held."""
@@ -287,7 +287,7 @@ def start_workers(
         if not size_bytes or room_bytes < size_bytes:
             held += 1
             continue
-        processes[slot] = spawn(lane)
+        processes[slot] = spawn(slot, lane)
         started[slot] = clock()
         room_bytes -= size_bytes
     return held
