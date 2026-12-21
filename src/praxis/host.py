@@ -36,7 +36,7 @@ import yaml
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 
-from praxis import adapters, github, intake
+from praxis import adapters, github, intake, policy
 from praxis.adapters import native_adapters
 from praxis.ledger import Ledger
 from praxis.models import table
@@ -47,13 +47,14 @@ from praxis.process import (
     configured_slots,
     failure_summary,
     memory_room,
+    run_step,
     seconds_until_tick,
     start_workers,
     wake_workers,
     work,
 )
 from praxis.records import HOST_CONFIG, SCHEMAS, CycleReport, HostConfigSpec, schema, validated
-from praxis.run import LandingCallbacks, draft_order, run_with_landing, runner
+from praxis.run import LandingCallbacks, LandingRoute, draft_order, run_with_landing, runner
 from praxis.sweep_day import SweepCalendar
 
 #: The environment variable that carries the ledger DSN to the runner; the host resolves its value
@@ -150,6 +151,7 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "github": {"tracker_repo": config["tracker"], "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API)},
         "close_command": [*steps, "close"],
+        "policy_command": [*steps, "policy"],
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
                            "old_engine_files": [], "native": native}
@@ -228,7 +230,55 @@ def bind(config: HostConfigSpec) -> LandingCallbacks:
         return token(config, config["push_mode"], str(payload["repo"]))
 
     return LandingCallbacks(github_token=step_token, tracker_repo=config["tracker"],
-                            tracker_transport=tracker_transport(config))
+                            tracker_transport=tracker_transport(config), routes=queue_routes(config))
+
+
+def repo_transport(config: HostConfigSpec, repo: str) -> github.Transport:
+    return github.http_transport(token(config, config["push_mode"], repo),
+                                 api=config.get("github_api", github.API))
+
+
+def authority(config: HostConfigSpec) -> policy.Authority:
+    settings = config["landing"]
+    return policy.Authority.from_config(settings, checkout_path(config, settings["repository"]))
+
+
+def authorize(config: HostConfigSpec, payload: dict[str, Any]) -> dict[str, Any]:
+    """The `policy` step: the authority check on one exact head (`policy.policy`)."""
+    repo, tracker = str(payload["repo"]), config["tracker"]
+
+    def read_issue(name: str, number: int) -> dict[str, Any]:
+        if name not in (tracker, tracker.split("/")[1]):
+            raise ValueError("unconfigured tracker")
+        return github.read_issue(tracker_transport(config), tracker, number)
+    return policy.policy(authority(config), payload, root=checkout_path(config, repo),
+                         target=config["routes"][repo].get("target", "main"),
+                         ready_label=config["intake"]["ready_label"],
+                         found_done_gate=config["adapters"].get("found_done_gate", False),
+                         read_issue=read_issue)
+
+
+def queue_routes(config: HostConfigSpec) -> dict[str, LandingRoute]:
+    """The routes that land through the repository's merge queue (`Route.queue`): their policy,
+    landing and state steps run here, over the repository's own push-mode token."""
+    def land(payload: dict[str, Any]) -> dict[str, Any]:
+        repo = str(payload["repo"])
+        message = adapters.commit_message(payload, dict(config["routes"][repo]))
+        return policy.land(authority(config), repo_transport(config, repo), payload,
+                           root=checkout_path(config, repo), message=message)
+
+    def state(payload: dict[str, Any]) -> dict[str, Any]:
+        return policy.state(authority(config), repo_transport(config, str(payload["repo"])), payload)
+
+    return {repo: LandingRoute(policy=lambda payload: authorize(config, payload), land=land, state=state)
+            for repo, route in config["routes"].items() if route.get("queue")}
+
+
+def approve(config: HostConfigSpec) -> dict[str, Any]:
+    """Hand over the agent App's approved pull requests in each queue route (`policy.approved`)."""
+    found = authority(config)
+    return {repo: policy.approved(found, repo_transport(config, repo), repo, config["landing"]["agent_login"])
+            for repo in queue_routes(config)}
 
 
 def environment(config: HostConfigSpec) -> str:
@@ -276,7 +326,12 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
                          agent_jobs=bool(counts.get("agent jobs queued")),
                          agent_lanes=document.get("agent_lanes") or [],
                          drafts=lambda lane: drafts(document, lane))
-    return {**counts, "woken": woken}
+    try:
+        approved = sum(1 for rows in approve(config).values() for row in rows if row["auto_merge"])
+    except Exception as exc:  # noqa: BLE001 - logged by class; the next tick retries.
+        log("praxis-tick", "approve", "error: " + failure_summary(exc), "praxis-serve")
+        approved = -1
+    return {**counts, "woken": woken, "approved": approved}
 
 
 def serve_record(config: HostConfigSpec) -> Path:
@@ -426,6 +481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     steps.add_parser("beat", help="send the liveness metric while the serve record is fresh")
     steps.add_parser("qualify", help="whether this installation can run (exit status)")
     steps.add_parser("close", help="close one tracker issue found done (JSON request on stdin)")
+    steps.add_parser("policy", help="authorize one exact head (JSON payload on stdin)")
     args = parser.parse_args(argv)
     if args.step == "config" and args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
@@ -441,6 +497,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return serve(path)
     if args.step == "work":
         return work_slot(path, args.lane)
+    if args.step == "policy":
+        return run_step(lambda: authorize(load(path), json.load(sys.stdin)))
     if args.step == "config":
         try:
             result = check(path) if args.action == "check" else runtime(load(path), hook(path))

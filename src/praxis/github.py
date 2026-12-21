@@ -185,6 +185,26 @@ def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
     return str(status)
 
 
+def approved_at(transport: Transport, *, repo: str, number: int, head: str, approver: str) -> bool:
+    """Whether `approver`'s latest vote on the pull request approves exactly `head`. GitHub lists
+    reviews oldest first; a comment leaves the latest vote standing, and a vote on another commit
+    approves nothing here."""
+    vote: dict[str, Any] = {}
+    for page in range(1, COMMENT_PAGES_MAX + 1):
+        path = f"/repos/{repo}/pulls/{number}/reviews?per_page={COMMENT_PAGE}&page={page}"
+        rows = transport("GET", path, None)
+        if not _is_list(rows):
+            raise GitHubError("the review list was not returned")
+        for row in rows:
+            user = row.get("user") if _is_dict(row) else None
+            if _is_dict(row) and _is_dict(user) and user.get("login") == approver and row.get("state") in (
+                    "APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                vote = row
+        if len(rows) < COMMENT_PAGE:
+            return vote.get("state") == "APPROVED" and vote.get("commit_id") == head
+    raise GitHubError("the review list did not end")
+
+
 def _marked_issues(transport: Transport, path: str, since: str,
                    markers: Collection[str], *, refile: bool = False) -> dict[str, dict[str, Any]]:
     """Look up receipt markers across GitHub's issue pages, skipping pull requests."""

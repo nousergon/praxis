@@ -32,6 +32,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `telemetry.py` | Content-free call receipts: each call's receipt, the spool and its drain to Postgres (the agent heartbeat and log line are `nousergon_lib.agent_heartbeat`) |
 | `sweep_day.py` | The configured sweep calendar day |
 | `qualify.py` | Installation qualification, including spend freshness, route and setup checks, registry validation, authority checks and qualification receipts |
+| `policy.py` | What may land: the shared red-line classifier (`nousergon_lib.redline`) over the operator's policy file, declared holds and authority-bearing paths read as data from a routed repository, the authority check on an exact head, and a queue route's landing and reconciliation (red lines wait for the approver's review at their head) |
 | `host.py` | The operator's `praxis` command: host configuration loading (`records.HostConfig`), the runtime document with every host path and hook derived from it, the ledger DSN read by SSM parameter name, GitHub App tokens by mode, the always-on `serve` (slots, intake tick and wake, its serve record), `work`, `beat` (liveness while that record is fresh), `qualify` (installation readiness), `checkout` and `close`; only hooks it dispatches are rendered |
 
 ## How it runs

@@ -840,6 +840,25 @@ class AdapterSettings(TypedDict):
 
 
 @with_config(CLOSED)
+class LandingAuthority(TypedDict):
+    """What may land (`policy`): the shared red-line classifier's policy file, and the declared
+    holds and authority-bearing paths, which are data documents read at `ref` of a routed
+    repository's checkout (`git show`), never code Praxis imports."""
+    redline_policy: HostPath
+    repository: FullRepo
+    #: The branch the documents are read at (default `main`).
+    ref: NotRequired[Text]
+    #: The declared merge holds document.
+    holds: RelativePath
+    #: The authority-bearing paths document (`never-merge-sets/1`).
+    restrictions: RelativePath
+    #: The GitHub login whose approving review at a red line's exact head lets it be handed over.
+    approver: Text
+    #: The agent App's login: its open pull requests, approved at their head, are handed over.
+    agent_login: Text
+
+
+@with_config(CLOSED)
 class HostConfigSpec(TypedDict):
     """One operator host's configuration (`praxis config check`). It names where every deployment
     fact is kept (an SSM parameter name, an S3 destination, a host path) and never holds a secret.
@@ -862,6 +881,7 @@ class HostConfigSpec(TypedDict):
     heartbeat_metric: HeartbeatMetric
     intake: IntakeSettings
     interfaces: Interfaces
+    landing: LandingAuthority
     routes: Annotated[dict[FullRepo, Annotated[Route, AfterValidator(_route)]], Field(min_length=1)]
     #: Repositories intake never targets, each with the reason.
     excluded: NotRequired[dict[FullRepo, Text]]
@@ -886,6 +906,8 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
         raise ValueError("the routed repositories must be exactly the push mode's repositories")
     if config["tracker"].split("/")[1] not in tracker.repositories:
         raise ValueError("the tracker must be in the tracker mode's repositories")
+    if config["landing"]["repository"] not in config["routes"]:
+        raise ValueError("the landing authority repository must be routed, so its checkout exists")
     if config["routes"].keys() & config.get("excluded", {}).keys():
         raise ValueError("an excluded repository has a route")
     for name, pattern in config.get("publication_patterns", {}).items():

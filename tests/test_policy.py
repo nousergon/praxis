@@ -1,0 +1,185 @@
+"""What may land: the shared red-line classifier over the authority repository's data (`policy`)."""
+import json
+import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from praxis import policy
+
+REPO = "example/ops"
+STAMP = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+
+def commit(root: Path, path: str, text: str, message: str) -> str:
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text(text)
+    git(root, "add", path)
+    git(root, "commit", "-qm", message)
+    return git(root, "rev-parse", "HEAD")
+
+
+def holds(*rows: dict[str, object]) -> str:
+    return json.dumps({"_doc": "ignored", "holds": list(rows)})
+
+
+@pytest.fixture
+def setup(tmp_path: Path) -> tuple[policy.Authority, Path, str]:
+    """One repository that is both the target and the authority data's home, cloned from an origin."""
+    origin, root = tmp_path / "origin", tmp_path / "root"
+    git(tmp_path, "init", "-q", "-b", "main", str(origin))
+    for key, value in (("user.name", "Example"), ("user.email", "test@example.invalid")):
+        git(origin, "config", key, value)
+    restrictions = {"schema": "never-merge-sets/1", "authority_bearing_repo": "example/config",
+                    "authority_bearing_paths": ["budgets.yaml"],
+                    "repo_authority_bearing_paths": {REPO: ["policies/cost.md", "cost_gate/"]}}
+    commit(origin, "governance/restrictions.json", json.dumps(restrictions), "restrictions")
+    commit(origin, "governance/holds.json", holds(), "no holds")
+    git(tmp_path, "clone", "-q", str(origin), str(root))
+    for key, value in (("user.name", "Example"), ("user.email", "test@example.invalid")):
+        git(root, "config", key, value)
+    (tmp_path / "redline.yaml").write_text("schema_version: 1\nguard_code: [scripts/merge_holds.py]\n")
+    authority = policy.Authority(tmp_path / "redline.yaml", root, "main", "governance/holds.json",
+                                 "governance/restrictions.json", "approver")
+    return authority, origin, git(root, "rev-parse", "HEAD")
+
+
+def verdict(authority: policy.Authority, root: Path, base: str, head: str) -> dict[str, Any]:
+    return policy.policy(authority, {"repo": REPO, "base": base, "head": head, "tracker_repo": "tracker",
+                                     "tracker_issue": 1},
+                         root=root, target="main", ready_label="ready", found_done_gate=False,
+                         read_issue=lambda repo, number: {"state": "open", "labels": [{"name": "ready"}]})
+
+
+def test_a_hold_an_authority_path_and_a_red_line_get_the_ops_landing_verdicts(
+        setup: tuple[policy.Authority, Path, str]) -> None:
+    """The recorded verdicts of the ops `landing.policy` on the same three kinds of head: an
+    ordinary change lands, a red line (a trailer, or an authority-bearing path read from the data)
+    is reported and still drafted, and a hold declared on the authority repository's main refuses."""
+    authority, origin, base = setup
+    root = authority.root
+    plain = commit(root, "app.py", "x = 1\n", "plain")
+    assert verdict(authority, root, base, plain) == {"head": plain, "allowed": True, "red_line": ""}
+    declared = commit(root, "app.py", "x = 2\n", "declared\n\nRed-line: 1")
+    assert verdict(authority, root, plain, declared)["red_line"].startswith("red line 1")
+    bearing = commit(root, "cost_gate/rule.py", "y = 1\n", "cost gate")
+    found = verdict(authority, root, declared, bearing)
+    assert found["allowed"] is True and "authority-bearing (cost_gate/rule.py)" in found["red_line"]
+    guard = commit(root, "scripts/merge_holds.py", "z = 1\n", "guard")
+    assert "red line 3" in verdict(authority, root, bearing, guard)["red_line"]
+    now = datetime.now(UTC)
+    commit(origin, "governance/holds.json", holds(
+        {"id": "freeze", "reason": "weekly", "until": (now + timedelta(hours=1)).strftime(STAMP),
+         "repos": [REPO]},
+        {"id": "past", "reason": "done", "until": (now - timedelta(hours=1)).strftime(STAMP),
+         "repos": ["example/other"]}), "hold")
+    assert verdict(authority, root, base, plain) == {
+        "head": plain, "allowed": False, "red_line": "", "reason": "declared hold freeze"}
+
+
+@pytest.mark.parametrize("broken", ["governance/holds.json", "governance/restrictions.json", "policy"])
+def test_unreadable_landing_data_refuses_the_head_instead_of_landing_it(
+        setup: tuple[policy.Authority, Path, str], broken: str) -> None:
+    authority, origin, base = setup
+    if broken == "policy":
+        authority.redline_policy.write_text("schema_version: 2\n")
+    else:
+        commit(origin, broken, "{not json", "break")
+    head = commit(authority.root, "app.py", "x = 1\n", "plain")
+    refused = verdict(authority, authority.root, base, head)
+    assert refused["allowed"] is False and refused["reason"]
+
+
+class FakeGitHub:
+    """A queue repository's pull request, its approver's reviews, and GitHub's auto-merge answer."""
+
+    def __init__(self, head: str) -> None:
+        self.head = head
+        self.reviews: list[dict[str, object]] = []
+        self.calls: list[tuple[str, str]] = []
+
+    def pull(self) -> dict[str, object]:
+        return {"number": 7, "node_id": "N", "state": "open", "draft": False, "html_url": "https://x/7",
+                "head": {"sha": self.head, "ref": "praxis/c", "repo": {"full_name": REPO}},
+                "base": {"ref": "main"}, "user": {"login": "app[bot]"}, "auto_merge": None}
+
+    def __call__(self, method: str, path: str, body: object) -> Any:
+        self.calls.append((method, path.split("?")[0]))
+        if path.startswith(f"/repos/{REPO}/pulls?state=all"):
+            return []
+        if path.startswith(f"/repos/{REPO}/pulls?state=open"):
+            return [self.pull()]
+        if method == "POST" and path == f"/repos/{REPO}/pulls":
+            return {"number": 7, "html_url": "https://x/7"}
+        if path == f"/repos/{REPO}/pulls/7":
+            return self.pull()
+        if "/reviews" in path:
+            return self.reviews
+        if "/timeline" in path:
+            return []
+        if path == "/graphql":
+            return {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": {}}}}}
+        raise AssertionError(path)
+
+
+def test_a_red_line_is_handed_to_github_only_after_its_approver_approves_its_exact_head(
+        setup: tuple[policy.Authority, Path, str]) -> None:
+    authority, _, base = setup
+    head = commit(authority.root, "app.py", "x = 1\n", "declared\n\nRed-line: 1")
+    gh = FakeGitHub(head)
+    payload: dict[str, Any] = {"repo": REPO, "base": base, "head": head, "target": "main",
+                               "branch": "praxis/c", "specification": {}}
+    receipt = policy.land(authority, gh, payload, root=authority.root, message="Implement x\n\nTracker: t")
+    assert receipt["reviewed_red_line"] is True and receipt["auto_merge"] is False
+    assert ("POST", "/graphql") not in gh.calls
+    gh.reviews = [{"user": {"login": "approver"}, "state": "APPROVED", "commit_id": "f" * 40}]
+    assert "awaiting" in policy.state(authority, gh, {**payload, **receipt})["reason"]
+    gh.reviews.append({"user": {"login": "approver"}, "state": "APPROVED", "commit_id": head})
+    assert policy.state(authority, gh, {**payload, **receipt}) == {"state": "open", "reason": "auto_merge"}
+    assert ("POST", "/graphql") in gh.calls
+    gh.head = "e" * 40
+    assert policy.state(authority, gh, {**payload, **receipt}) == {
+        "state": "ejected", "reason": "pull request no longer matches the recorded head"}
+
+
+def test_an_ordinary_queue_landing_is_handed_over_at_once_and_a_hold_keeps_it(
+        setup: tuple[policy.Authority, Path, str]) -> None:
+    authority, origin, base = setup
+    head = commit(authority.root, "app.py", "x = 1\n", "plain")
+    payload: dict[str, Any] = {"repo": REPO, "base": base, "head": head, "target": "main",
+                               "branch": "praxis/c", "specification": {}}
+    receipt = policy.land(authority, FakeGitHub(head), payload, root=authority.root, message="Implement x")
+    assert receipt["auto_merge"] is True and receipt["reviewed_red_line"] is False
+    until = (datetime.now(UTC) + timedelta(hours=1)).strftime(STAMP)
+    commit(origin, "governance/holds.json",
+           holds({"id": "pr", "reason": "r", "until": until, "prs": [f"{REPO}#7"]}), "hold the pull")
+    gh = FakeGitHub(head)
+    assert policy.state(authority, gh, {**payload, **receipt}) == {"state": "open", "reason": "held: pr"}
+    assert policy.approved(authority, gh, REPO, "app[bot]") == [
+        {"pull": 7, "auto_merge": False, "reason": "held: pr"}]
+
+
+def test_a_refused_handover_keeps_the_opened_pull_request_recorded_and_an_unreadable_one_is_unknown(
+        setup: tuple[policy.Authority, Path, str]) -> None:
+    """GitHub refusing auto-merge after the pull request opened is no lost landing: the receipt
+    still names the pull request, so the state step hands it over again. A pull request GitHub
+    answers unreadably is unknown, never merged."""
+    authority, _, base = setup
+    head = commit(authority.root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    payload: dict[str, Any] = {"repo": REPO, "base": base, "head": head, "target": "main",
+                               "branch": "praxis/c", "specification": {}}
+
+    def refusing(method: str, path: str, body: object) -> Any:
+        return {"errors": [{"message": "no"}]} if path == "/graphql" else gh(method, path, body)
+    receipt = policy.land(authority, refusing, payload, root=authority.root, message="Implement x")
+    assert receipt["pull"] == 7 and receipt["auto_merge"] is False
+    assert receipt["reason"].startswith("handing over could not be verified (")
+    assert policy.state(authority, lambda method, path, body: {"head": None}, {**payload, **receipt}) == {
+        "state": "unknown", "reason": "the pull request could not be read"}

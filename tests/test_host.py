@@ -38,6 +38,9 @@ CONFIG: dict[str, object] = {
                    "measure_tools": {"ruff": "/srv/tools/ruff", "basedpyright": "/srv/tools/basedpyright",
                                      "python": "/srv/tools/python"},
                    "router_command": ["python", "-m", "router"]},
+    "landing": {"redline_policy": "/srv/config/redline-policy.yaml", "repository": "example/ops",
+                "holds": "governance/holds.json", "restrictions": "governance/restrictions.json",
+                "approver": "example-approver", "agent_login": "example-app[bot]"},
     "routes": {"example/app": {"gate": ["publication"], "public": True},
                "example/ops": {"gate": ["credentials", "box"], "queue": True, "box": ["make", "check"]}},
     "excluded": {"example/trading": "propose-only"},
@@ -79,7 +82,11 @@ def test_every_rendered_hook_dispatches_to_a_step_of_this_command(
              if key.endswith("_command") and key != "router_command"}
     hooks |= {f"{repo} {key}": value for repo, route in native["routes"].items()
               for key, value in route.items() if key in ("check", "landing_command")}
-    assert list(hooks) == ["close_command"]
+    assert list(hooks) == ["close_command", "policy_command"]
+    monkeypatch.setattr(host, "authorize", lambda config, payload: {"head": payload["head"], "allowed": True})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"repo": "example/ops", "head": "h"})))
+    assert host.main(hooks["policy_command"][3:]) == 0
+    assert json.loads(capsys.readouterr().out) == {"head": "h", "allowed": True}
     argv = hooks["close_command"]
     assert argv[:3] == [sys.executable, "-m", "praxis.host"]
     calls: list[str] = []
@@ -114,6 +121,8 @@ def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:
     ({"routes": {"example/app": {"gate": ["tests"]}}}, "exactly the push mode's repositories"),
     ({"tracker_mode": "push"}, "tracker mode's repositories"),
     ({"excluded": {"example/app": "no"}}, "excluded repository has a route"),
+    ({"landing": {**cast(dict[str, object], CONFIG["landing"]), "repository": "example/other"}},
+     "landing authority repository must be routed"),
     ({"tracker": "other/tracker"}, "belong to the GitHub App owner"),
     ({"dsn_parameter": "postgresql://user:secret@host/db"}, "dsn_parameter"),
     ({"state_root": "relative/root"}, "paths must be absolute"),
