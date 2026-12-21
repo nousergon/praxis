@@ -159,7 +159,7 @@ def test_no_reviewer_waits_count_each_selection_per_lane_and_sweep_day(ledger: L
     ledger.record_selection(now - timedelta(days=1), {
         "result": "wait: no allowed drafter with an allowed reviewer",
         "drafters": ["codex"], "refusals": {"codex": None}})
-    report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0, agent_lanes=())
+    report = ledger.publish_daily(day, package_lines=0, agent_lanes=())
     assert report["no_reviewer_waits"] == {"codex": 2, "other": 1}
     assert ledger.daily(day - timedelta(days=1))["no_reviewer_waits"] == {"codex": 1}
 
@@ -641,7 +641,7 @@ def test_agent_jobs_no_configured_agent_lane_may_claim_are_counted_in_the_run_me
     assert _must_claim(ledger, lane="codex", visibilities=("public",), declined=("secrets",),
                        jobs=COMPLEXITIES).issue == 1  # the high job is claimable, so not counted
     day = ledger.calendar.day(datetime.now(UTC))
-    report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0, agent_lanes=(public,))
+    report = ledger.publish_daily(day, package_lines=0, agent_lanes=(public,))
     assert (report["unclaimable_agent_jobs"], report["ready"]) == (2, 0)
     with pytest.raises(ValueError, match="agent lanes"):
         ledger.unclaimable_agent_jobs(({"jobs": every, "visibility": ["everyone"], "decline": []},))

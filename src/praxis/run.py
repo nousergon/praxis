@@ -1288,15 +1288,11 @@ def main(
     if "native" in config and run.trace_spool is None:
         raise ValueError("native execution requires a durable trace_spool")
     outcome = run.once()
-    paths = [Path(p) for p in config["old_engine_files"]]
-    if any(not p.parent.is_dir() for p in paths):
-        raise ValueError("old-engine source directory unavailable")
     # Every pass publishes, idle or not: the pass already wrote its selection to the same daily
     # row, so this wakes no database, and a ledger whose only open work no lane may claim (every
     # pass idle) still reports its stranded agent-job count rather than nothing.
     metrics = ledger.publish_daily(
         ledger.calendar.day(datetime.now(UTC)),
-        old_engine_lines=source_lines(paths),
         package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))),
         agent_lanes=run.agent_lanes())
     spool = run.gate_backlog

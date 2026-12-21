@@ -394,7 +394,7 @@ def test_contract_refuses_before_classification_and_counts_each_refusal(
     assert ledger.execute("SELECT issue FROM praxis.issue_ledger") == []
     day = ledger.calendar.day(NOW)
     assert ledger.daily(day)["intake_contract_refusals"] == {code: 2}
-    assert ledger.publish_daily(day, old_engine_lines=0, package_lines=0, agent_lanes=())[
+    assert ledger.publish_daily(day, package_lines=0, agent_lanes=())[
         "intake_contract_refusals"] == {code: 2}
 
 

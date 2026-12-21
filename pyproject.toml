@@ -24,6 +24,7 @@ praxis = "praxis.host:main"
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6", "basedpyright>=1.40,<2", "jsonschema>=4.18", "types-PyYAML>=6,<7"]
 postgres = ["psycopg2-binary>=2.9"]
+host = ["boto3>=1.34,<2"]
 
 [tool.hatch.version]
 source = "vcs"

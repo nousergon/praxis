@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 import yaml
@@ -118,8 +118,67 @@ def gate_item(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
     return calls
 
 
-#: One item per registered step kind; a newly registered kind fails the test below until it has one.
-ITEMS = {"close": close_item, "gate": gate_item}
+SIGNALS = {
+    "budget": {"pacing": {"pace_cap_percent": 98, "pace_hours": 153, "daily_allowance_points": 5},
+               "plan_usage": f"s3://{FIXTURE}/plan.json",
+               "credit": {"snapshot": f"s3://{FIXTURE}/credit.json", "ceiling_microusd": 100,
+                          "period_start_day": 8},
+               "lines": {"m": {"source": "provider_billing", "reading": f"s3://{FIXTURE}/billing.json",
+                               "monthly_line_usd": 10.0, "reserve_usd": 0.0, "max_age_hours": 2}}},
+    "alerts": {"log": f"s3://{FIXTURE}/alerts/", "registry": f"s3://{FIXTURE}/registry/", "label": "alerts",
+               "author": "bot", "ready_labels": ["ready"], "person_label": "triage", "priority_label": "P0",
+               "apply": False},
+}
+
+
+class Objects:
+    """The configured object store, recording each read; a missing object is refused like the
+    host role's AccessDenied."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.reads: list[str] = []
+
+    def __call__(self, _region: str) -> "Objects":
+        return self
+
+    def read(self, url: str) -> bytes:
+        self.reads.append(url)
+        if url not in self.objects:
+            raise OSError("AccessDenied")
+        return self.objects[url]
+
+    def keys(self, prefix: str) -> list[str]:
+        self.reads.append(prefix)
+        return sorted(key for key in self.objects if key.startswith(prefix))
+
+
+def objects(monkeypatch: pytest.MonkeyPatch) -> Objects:
+    """The one fake store every step of a test reads."""
+    if not isinstance(host.S3, Objects):
+        monkeypatch.setattr(host, "S3", Objects())
+    return cast(Objects, host.S3)
+
+
+def budget_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """A budget read for the `budget` step: every configured reading is fetched from the store."""
+    return objects(monkeypatch).reads
+
+
+def alert_intake_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """An alert log and published registry for the `alert_intake` tick step, against a fake tracker."""
+    store = objects(monkeypatch)
+    store.objects[f"s3://{FIXTURE}/alerts/dt=2026-12-21/part-1"] = b""
+
+    def transport(_method: str, _route: str, _body: object = None) -> object:
+        return []
+
+    monkeypatch.setattr(host, "tracker_transport", lambda _config: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    return store.reads
+
+
+#: One item per registered step kind; a newly registered kind fails the tests below until it has one.
+ITEMS = {"close": close_item, "gate": gate_item, "budget": budget_item, "alert_intake": alert_intake_item}
 #: The base commit the runner fills a hook's `{base}` with.
 BASE = "0" * 40
 
@@ -127,7 +186,7 @@ BASE = "0" * 40
 def test_an_item_runs_through_every_registered_step_by_its_rendered_hook(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """A rendered hook this command cannot run fails only when the runner first calls it, mid-item."""
-    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state"), "signals": SIGNALS})
     config, prefix = host.load(path), host.hook(path)
     rendered = host.hooks(config, prefix)
     assert set(ITEMS) == set(host.STEPS) and rendered
@@ -138,6 +197,23 @@ def test_an_item_runs_through_every_registered_step_by_its_rendered_hook(
         assert host.main([a.replace("{base}", BASE) for a in argv[3:]]) == 0 and calls, where
         assert json.loads(capsys.readouterr().out)
     assert not host.dispatches(["gate", "--repo", "example/app"])
+
+
+def test_an_item_runs_through_every_registered_tick_step(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A registered tick step the serve loop never runs files no alert and pages nothing, silently."""
+    path = write(tmp_path, {**CONFIG, "signals": SIGNALS})
+    monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    ticked = {step.key: ITEMS[name](monkeypatch, tmp_path)
+              for name, step in host.STEPS.items() if step.scope == "tick"}
+    document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
+    report = host.tick(host.load(path), document, {}, {})
+    logged = capsys.readouterr().err
+    assert ticked
+    for key, calls in ticked.items():
+        assert report[key]["outcome"] == "ok" and "status" in report[key] and calls, key
+        assert f'"step": "{key}"' in logged, key
 
 
 def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:
@@ -301,7 +377,7 @@ class FakeMetrics:
 
 
 def serve_until(path: Path, monkeypatch: pytest.MonkeyPatch, done: Callable[[dict[str, Any]], bool],
-                tick: Callable[..., dict[str, int]]) -> dict[str, Any]:
+                tick: Callable[..., dict[str, object]]) -> dict[str, Any]:
     """Run the real serve loop in a thread on a fast grid until its record satisfies `done`."""
     monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host, "tick", tick)
@@ -351,20 +427,26 @@ def served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots: int) -> tuple
 
     monkeypatch.setattr(host, "running", running)
     written = serve_until(path, monkeypatch, lambda row: row["progress_at"] is not None,
-                          lambda *_args: {"admitted": 0})
+                          lambda *_args: {"outcome": "ok", "admitted": 0})
     return path, host.load(path), written
 
 
+def raising(*_args: object) -> dict[str, object]:
+    raise Refusal("ledger unreachable")
+
+
+def reporting(*_args: object) -> dict[str, object]:
+    return {"outcome": "error", "error": "Refusal: tracker unreadable"}
+
+
+@pytest.mark.parametrize("failing", [raising, reporting])
 def test_a_live_host_whose_intake_ticks_all_fail_is_unhealthy_and_sends_no_heartbeat(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: Callable[..., dict[str, object]]) -> None:
     """A fresh process is not a working service: a heartbeat sent by liveness alone hid a host whose
-    every intake tick failed. The missing heartbeat is the page."""
+    every intake tick failed, whether the tick raised or its intake step reported the failure. The
+    missing heartbeat is the page."""
     root = str(tmp_path / "state")
     path = write(tmp_path, {**CONFIG, "state_root": root, "runner": {**RUNNER, "slots": {}}})
-
-    def failing(*_args: object) -> dict[str, int]:
-        raise Refusal("tracker unreadable")
-
     written = serve_until(path, monkeypatch, lambda row: row["failed_ticks"] >= host.PROGRESS_TICKS, failing)
     assert written["progress_at"] is None
     config, metrics = host.load(path), FakeMetrics()
@@ -481,6 +563,38 @@ def test_qualify_names_each_missing_interface_and_checkout(tmp_path: Path) -> No
     answer = host.qualify(host.load(path), path)
     assert answer["qualified"] is False
     assert {"gate_toolchain", "checkout example/app", "measure_tools.ruff"} <= set(answer["missing"])
+
+
+class Unreadable:
+    """A store the host's role cannot read: every read and listing is refused."""
+
+    def __init__(self, _region: str) -> None:
+        pass
+
+    def read(self, url: str) -> bytes:
+        raise OSError("AccessDenied")
+
+    def keys(self, prefix: str) -> list[str]:
+        raise OSError("AccessDenied")
+
+
+def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unreadable_store(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The budget meters and the alert intake ran nowhere on the host: the runner read no meter and
+    no alert was ever filed. A store the host cannot read is unknown spend and a red intake report
+    with its log line, never headroom or a quiet log."""
+    path = write(tmp_path, {**CONFIG, "signals": SIGNALS})
+    monkeypatch.setattr(host, "S3", Unreadable)
+    assert host.main(["--config", str(path), "budget"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"models": {"draft": {}, "review": {}, "m": {}}}
+    monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
+    report = host.tick(host.load(path), document, {}, {})
+    assert report["outcome"] == "ok" and report["alert_intake"]["status"] == "error"
+    assert report["alert_intake"]["error"] == "OSError"
+    assert '"step": "alert_intake", "outcome": "error"' in capsys.readouterr().err
 
 
 def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_path: Path) -> None:
