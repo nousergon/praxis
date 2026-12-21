@@ -1080,7 +1080,7 @@ def test_an_authority_refusal_names_the_policy_reason(repository: Repository) ->
 
 
 def test_check_carries_the_report_only_measures_and_a_broken_measure_is_never_a_verdict(
-    repository: Repository,
+    repository: Repository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     adapter, _, _ = repository
     p = payload()
@@ -1092,6 +1092,17 @@ def test_check_carries_the_report_only_measures_and_a_broken_measure_is_never_a_
     adapter.config["measure_command"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
     result = adapter.invoke("check", p)
     assert result["passed"] is True and result["measures"] == {"error": "CommandFailed"}
+    bin_dir = tmp_path / "release-bin"
+    bin_dir.mkdir()
+    ruff = bin_dir / "ruff"
+    ruff.write_text("#!/bin/sh\nprintf '%s\\n' '{\"lint\": 2}'\n")
+    ruff.chmod(0o755)
+    with monkeypatch.context() as staged:
+        staged.setattr(sys, "executable", str(bin_dir / "python"))
+        adapter.config["measure_command"] = ["ruff"]
+        assert adapter.measure(p, tmp_path) == {"lint": 2}
+        ruff.unlink()
+        assert adapter.measure(p, tmp_path) == {"error": "FileNotFoundError"}
 
 
 RED_GATE = [sys.executable, "-c",
@@ -1621,8 +1632,8 @@ def test_drafter_deadline_is_counted_on_every_session(
     p["specification"]["complexity"] = "mid"
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
     adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
-    router = ["test-router"]
-    adapter.config.update(router_command=router, router_context="test", router_registry="test",
+    router = [sys.executable, "-m", "krepis.router"]
+    adapter.config.update(router_context="test", router_registry="test",
                           credit={"max_tokens": 1, "reserve_microusd": 1})
     adapter.timeout = 3600
     tree = Path(adapter.config["worktrees"]) / p["claim"]
@@ -1644,7 +1655,7 @@ def test_drafter_deadline_is_counted_on_every_session(
     def command(argv: list[str], cwd: Path, text: str = "", **kwargs: Any) -> str:
         if argv == SEND_BACK_DRAFTER and (session == "first" or "gate is red on them" in text):
             time_out()
-        if argv[:1] == router:
+        if argv[:len(router)] == router:
             assert 0 < kwargs["timeout"] < adapter.step_seconds
             return json.dumps({**ANSWER, **send([])})
         return original(argv, cwd, text, **kwargs)

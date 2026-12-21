@@ -56,10 +56,7 @@ CONFIG: dict[str, object] = {
     "heartbeat_destination": f"s3://{FIXTURE}/heartbeat/",
     "heartbeat_metric": {"namespace": f"{FIXTURE}/Infra", "name": "praxis_heartbeat"},
     "intake": {"ready_label": "ready", "priority_labels": ["P0", "P1"], "stale_after_hours": 48},
-    "interfaces": {"gate_toolchain": "/srv/toolchain/bin",
-                   "measure_tools": {"ruff": "/srv/tools/ruff", "basedpyright": "/srv/tools/basedpyright",
-                                     "python": "/srv/tools/python"},
-                   "router_command": ["python", "-m", "router"]},
+    "interfaces": {"gate_toolchain": "/srv/toolchain/bin"},
     "routes": {"example/app": {"public": True, "gate": {"steps": ["publication"]}},
                "example/ops": {"base": "develop", "queue": True}},
     "excluded": {"example/trading": "propose-only"},
@@ -104,6 +101,15 @@ def test_config_check_refuses_a_missing_commit_identity(
     assert host.main(["--config", str(path), "config", "check"]) == 1
     result = json.loads(capsys.readouterr().err)
     assert result["valid"] is False and "commit_identity" in result["error"]
+
+
+@pytest.mark.parametrize("key", ["measure_tools", "router_command"])
+def test_config_check_names_the_removed_release_tool_key(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str) -> None:
+    path = write(tmp_path, {**CONFIG, "interfaces": {"gate_toolchain": str(tmp_path), key: "obsolete"}})
+    assert host.main(["--config", str(path), "config", "check"]) == 1
+    result = json.loads(capsys.readouterr().err)
+    assert result["valid"] is False and f"interfaces.{key}: Extra inputs are not permitted" in result["error"]
 
 
 @pytest.mark.parametrize("email", ["fixture@example.test", "fixture@users.noreply.github.com.example.test"])
@@ -754,8 +760,10 @@ def test_one_stalled_slot_among_passing_ones_or_another_lanes_record_makes_the_h
     assert not host.health(config, now=now)["slots"][1]["passed"]
 
 
-def test_qualify_names_each_missing_interface_and_checkout(tmp_path: Path) -> None:
-    """An installation missing what another installer owns fails here, not mid-item."""
+def test_qualify_names_each_missing_interface_and_checkout(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An incomplete installation fails here, not mid-item."""
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "bin" / "python"))
     path = write(tmp_path, CONFIG)
     answer = host.qualify(host.load(path), path)
     assert answer["qualified"] is False
@@ -767,6 +775,66 @@ def repository(root: Path, origin: str) -> Path:
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     subprocess.run(["git", "-C", str(root), "remote", "add", "origin", origin], check=True)
     return root
+
+
+@pytest.fixture
+def release_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    bin_dir = tmp_path / "venvs" / "lock" / "bin"
+    bin_dir.mkdir(parents=True)
+    for name in ("ruff", "basedpyright", "python", "git-credential-github-app"):
+        (bin_dir / name).touch(mode=0o755)
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+    return bin_dir
+
+
+def test_qualify_staged_release_before_first_activation_has_no_current_link(
+        tmp_path: Path, release_bin: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    release = tmp_path / "releases" / "candidate"
+    (release / "config").mkdir(parents=True)
+    (release / "venv").symlink_to(release_bin.parent, target_is_directory=True)
+    (release_bin / "python3").touch(mode=0o755)
+    monkeypatch.setattr(sys, "executable", str(release / "venv" / "bin" / "python3"))
+    (release_bin / "agent").touch(mode=0o755)
+    agent = {"draft_argv": [str(release_bin / "agent")], "review_argv": [str(release_bin / "agent")]}
+    runner = {**RUNNER, "models": {"m": {**ROW, "family": "f", "draft": ["low"], **agent},
+                                  "r": {**ROW, "family": "g", **agent}}}
+    repo = "example/app"
+    checkout_root = repository(tmp_path / "repos" / "app", host.checkout_url(repo))
+    for field, value in COMMIT_IDENTITY.items():
+        subprocess.run(["git", "-C", str(checkout_root), "config", f"user.{field}", value], check=True)
+    path = write(release / "config", {**CONFIG, "state_root": str(tmp_path), "runner": runner,
+                                     "routes": {repo: {}},
+                                     "interfaces": {"gate_toolchain": str(tmp_path)}})
+    def policy_ready(_config: host.HostConfigSpec, _repo: str) -> None:
+        pass
+
+    def protection_ready(_config: host.HostConfigSpec) -> list[str]:
+        return []
+
+    monkeypatch.setattr(host, "branch_policy", policy_ready)
+    monkeypatch.setattr(host, "protection_refusals", protection_ready)
+    current = tmp_path / "current"
+    assert not current.is_symlink()
+    assert host.main(["--config", str(path), "qualify"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"qualified": True, "missing": []}
+
+    old_bin = current / "venv" / "bin"
+    old_bin.mkdir(parents=True)
+    for name in ("ruff", "basedpyright", "python"):
+        (old_bin / name).touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(old_bin), prepend=os.pathsep)
+    (release_bin / "ruff").chmod(0o644)
+    (release_bin / "basedpyright").unlink()
+    (release_bin / "basedpyright").mkdir()
+    (release_bin / "python").unlink()
+    (release_bin / "python3").unlink()
+    assert host.main(["--config", str(path), "qualify"]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "qualified": False,
+        "missing": ["measure_tools.basedpyright", "measure_tools.python",
+                    "measure_tools.ruff", "router_command"],
+    }
 
 
 def test_a_checkout_qualifies_only_as_the_routes_own_repository_by_gits_answer(tmp_path: Path) -> None:
@@ -807,7 +875,7 @@ def test_qualify_refuses_a_checkout_with_a_different_commit_identity(
 
 
 def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unreadable_landing_data(
-        tmp_path: Path) -> None:
+        tmp_path: Path, release_bin: Path) -> None:
     """The box platform another installer owns (an agent CLI, the egress proxy) and the landing
     inputs fail the deploy's qualification instead of the first item that needs them. A program
     that is present but not executable, or a toolchain that is a file, is as unusable as a missing
@@ -815,8 +883,7 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
     root = tmp_path / "state"
     tools = tmp_path / "tools"
     tools.mkdir()
-    for name in ("ruff", "basedpyright", "python", "router", "agent"):
-        (tools / name).touch(mode=0o755)
+    (tools / "agent").touch(mode=0o755)
     (tools / "unusable").touch(mode=0o644)
     app = repository(root / "repos" / "app", host.checkout_url("example/app"))
     ops = repository(root / "repos" / "ops", host.checkout_url("example/other"))
@@ -827,15 +894,11 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
     agent = {"draft_argv": [str(tools / "agent")], "review_argv": [str(tools / "agent")]}
     models = {"m": {**runner["models"]["m"], **agent, "review_argv": [str(tmp_path / "gone")]},
               "r": {**runner["models"]["r"], **agent, "review_argv": [str(tools / "unusable")]}}
-    interfaces = {"gate_toolchain": str(tools / "ruff"), "router_command": [str(tools / "router")],
-                  "measure_tools": {k: str(tools / k) for k in ("ruff", "basedpyright", "python")},
+    interfaces = {"gate_toolchain": str(release_bin / "ruff"),
                   "services": ["proxy.service"]}
     config = {**CONFIG, "state_root": str(root), "runner": {**runner, "models": models},
               "interfaces": interfaces}
     path = write(tmp_path, config)
-    helper = Path(host.credential_helper(host.load(path)).split(" ")[0])
-    if not (helper.is_file() and os.access(helper, os.X_OK)):
-        pytest.skip("the credential helper is not installed beside this interpreter")
     answer = host.qualify(host.load(path), path, is_active=lambda unit: False)
     assert answer["missing"] == ["model m.review_argv", "model r.review_argv", "gate_toolchain",
                                  "checkout example/ops: configured checkout has a different origin",

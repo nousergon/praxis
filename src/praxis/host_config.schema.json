@@ -551,18 +551,6 @@
           "title": "Gate Toolchain",
           "type": "string"
         },
-        "measure_tools": {
-          "$ref": "#/$defs/MeasureTools"
-        },
-        "router_command": {
-          "items": {
-            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Router Command",
-          "type": "array"
-        },
         "services": {
           "items": {
             "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
@@ -573,9 +561,7 @@
         }
       },
       "required": [
-        "gate_toolchain",
-        "measure_tools",
-        "router_command"
+        "gate_toolchain"
       ],
       "title": "Interfaces",
       "type": "object"
@@ -632,34 +618,6 @@
         "lane"
       ],
       "title": "LaneRule",
-      "type": "object"
-    },
-    "MeasureTools": {
-      "additionalProperties": false,
-      "description": "The lint and type tools the measure step runs.",
-      "properties": {
-        "basedpyright": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Basedpyright",
-          "type": "string"
-        },
-        "python": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Python",
-          "type": "string"
-        },
-        "ruff": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Ruff",
-          "type": "string"
-        }
-      },
-      "required": [
-        "ruff",
-        "basedpyright",
-        "python"
-      ],
-      "title": "MeasureTools",
       "type": "object"
     },
     "MetricsSpec": {

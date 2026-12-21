@@ -55,6 +55,7 @@ from praxis.process import (
     failure_tail,
     locked,
     masked,
+    release_tools,
     run_step,
 )
 from praxis.publication import decide, sent
@@ -786,7 +787,8 @@ class GitAdapters:
         spec = self.models[name]
 
         def router(args: list[str], text: str = "") -> str:
-            argv = [*self.config["router_command"], *args, "--exec-context", self.config["router_context"]]
+            _, command = release_tools()
+            argv = [*command, *args, "--exec-context", self.config["router_context"]]
             registry = {"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}
             timeout = min(self.timeout, max(1.0, deadline - time.monotonic()))
             return self.command(argv, Path.cwd(), text, environment=registry, timeout=timeout)
@@ -1453,9 +1455,15 @@ class GitAdapters:
         `{repo}` filled in); never a verdict."""
         argv = [str(a).replace("{base}", payload["base"]).replace("{repo}", payload["repo"])
                 for a in self.config.get("measure_command", [])]
+        if not argv:
+            return {}
+        tools, _ = release_tools()
+        if argv[0] in tools:
+            argv[0] = str(tools[argv[0]])
+        path = os.pathsep.join((str(tools["python"].parent), os.environ.get("PATH", os.defpath)))
         try:
-            return json.loads(self.command(argv, tree)) if argv else {}
-        except (CommandFailed, ValueError) as exc:
+            return json.loads(self.command(argv, tree, environment={"PATH": path}))
+        except (CommandFailed, OSError, ValueError) as exc:
             return {"error": type(exc).__name__}
 
     def done_base_moved(self, payload: dict[str, Any], repo: Path) -> str:
