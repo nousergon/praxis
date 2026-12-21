@@ -116,7 +116,11 @@ def test_no_timer_unit_is_shipped() -> None:
 #: The JSON readers: an `events` CLI's stdout and a gate's pytest report-log are JSON Lines, every
 #: line a whole document, read strictly (`records.json_lines`); a stored object log written back to
 #: back is read by `records.json_sequence`. Any other per-line parse or decoder scan is scavenging.
-JSON_READERS = frozenset({("records.py", "json_lines"), ("records.py", "json_sequence")})
+#: The one reader of a documented stderr event contract: the GitHub App credential helper's single
+#: `key=value` line per request (`nousergon_lib.github_app`, "what a host's log alarm keys on"),
+#: which Git forwards and which carries no other channel (`process.credential_event`).
+JSON_READERS = frozenset({("records.py", "json_lines"), ("records.py", "json_sequence"),
+                          ("process.py", "credential_event")})
 PARSERS = frozenset({"loads", "model_validate_json", "validate_json"})
 OUTPUT = re.compile(r"\b(?:std(?:out|err)|err|errors|output)\b")
 
@@ -154,7 +158,8 @@ def text_scavenging(source: str, module: str = "x.py") -> list[str]:
                 if name in PARSERS and (isinstance(node.args[0], ast.Subscript)
                                         or "splitlines" in argument or "[-1]" in argument):
                     found.append(f"line {node.lineno}: {name} over one line of output")
-                if name in {"search", "match", "fullmatch", "findall", "finditer"} and any(
+                if name in {"search", "match", "fullmatch", "findall", "finditer"} \
+                        and id(node) not in reader and any(
                         OUTPUT.search(ast.unparse(arg)) for arg in node.args):
                     found.append(f"line {node.lineno}: regex over process output")
         if isinstance(node, (ast.For, ast.comprehension)) and id(node) not in reader \

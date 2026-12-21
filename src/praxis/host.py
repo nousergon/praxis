@@ -39,7 +39,7 @@ from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
 
-from praxis import adapters, alerts, deploy, github, intake, policy
+from praxis import adapters, alerts, deploy, github, intake, metrics, policy
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
 from praxis.gate import exit_status, judge
@@ -50,6 +50,7 @@ from praxis.process import (
     Refusal,
     WorkerProcess,
     configured_slots,
+    credential_failure,
     failure_summary,
     memory_room,
     seconds_until_tick,
@@ -71,6 +72,7 @@ from praxis.records import (
     validated,
 )
 from praxis.run import LandingCallbacks, LandingRoute, draft_order, run_with_landing, runner
+from praxis.sandbox import QUARANTINE
 from praxis.store import S3
 from praxis.sweep_day import SweepCalendar
 
@@ -178,10 +180,10 @@ def budget_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, 
 
 def alert_intake_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
     """File, update and close one tracker issue per alerting condition from the configured log."""
-    signals = config.get("signals")
-    if signals is None:
+    spec = config.get("signals", {}).get("alerts")
+    if spec is None:
         return {"status": "not configured"}
-    spec, moment = signals["alerts"], cast(Tick, args.tick)
+    moment = cast(Tick, args.tick)
     routable = frozenset(repo.split("/")[1] for repo in config["routes"])
 
     def emit(run: str, name: str, outcome: str, /, **_fields: object) -> None:
@@ -203,6 +205,31 @@ def queue_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, A
     return route.state(payload) if "pull" in payload else route.land(payload)
 
 
+def quarantined(config: HostConfigSpec) -> int:
+    """How many spooled gate run records wait in quarantine for the operator: the drain moves a file
+    there when it is not a run record, and the operator deletes it after inspecting it."""
+    folder = Path(config["state_root"]) / GATE_RUNS / QUARANTINE
+    return sum(1 for _ in folder.iterdir()) if folder.is_dir() else 0
+
+
+def alert_transport() -> metrics.Publish:
+    """The fleet's alert transport (`krepis.alerts.publish`, the host extra), imported on first use."""
+    return cast(metrics.Publish, importlib.import_module("krepis.alerts").publish)
+
+
+def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
+    """Measure what the tick saw, page each declared alert condition that holds, and rewrite the
+    console page (`metrics.tick`)."""
+    measured = config.get("signals", {}).get("metrics")
+    if measured is None:
+        return {"status": "not configured"}
+    moment, store = cast(Tick, args.tick), S3(config["region"])
+    return metrics.tick(measured, moment.ledger, store.write, alert_transport(),
+                        meters=meters(config, moment.now)["models"],
+                        reports={**moment.reports, "gate_runs": {"quarantined": quarantined(config)}},
+                        now=moment.now)
+
+
 #: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and
 #: qualification read only this, so a hook is rendered exactly when this command runs it; a route
 #: step kind is accepted by the closed `records.Route` only once it is registered here
@@ -217,6 +244,7 @@ STEPS: dict[str, Step] = {
     "policy": Step("policy_command", "host", policy_step, help="authorize one exact head (stdin)"),
     "queue": Step("landing_command", "route", queue_step,
                   help="land or reconcile a queue route's pull request (stdin)"),
+    "metrics": Step("metrics", "tick", metrics_step),
 }
 
 
@@ -497,6 +525,8 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             reports[name] = {"outcome": "ok", **run()}
         except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
             reports[name] = {"outcome": "error", "error": failure_summary(exc)}
+            if (credential := credential_failure(exc)) is not None:
+                reports[name]["credential"] = f"{credential.code}:{credential.reason}"
         log(run_id, name, str(reports[name].get("status", reports[name]["outcome"])), "praxis-serve")
 
     def admit() -> dict[str, Any]:
@@ -524,11 +554,11 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
 
 def meters(config: HostConfigSpec, now: datetime | None = None) -> dict[str, Any]:
     """The `budget` step: every meter the runner's budget adapter reads (`budget.host_meters`). With
-    no signals configured every meter is unknown, so no dollar-line or paced model is admitted."""
-    signals = config.get("signals")
-    if signals is None:
+    no budget inputs configured every meter is unknown, so no dollar-line or paced model is admitted."""
+    inputs = config.get("signals", {}).get("budget")
+    if inputs is None:
         return {"models": {}}
-    return {"models": host_meters(signals["budget"], S3(config["region"]), now or datetime.now(UTC))}
+    return {"models": host_meters(inputs, S3(config["region"]), now or datetime.now(UTC))}
 
 
 def serve_record(config: HostConfigSpec) -> Path:

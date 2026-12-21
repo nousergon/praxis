@@ -45,6 +45,7 @@ ReasonCode = Literal[
     "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_rounds_exhausted",
     "review_findings", "review_unavailable",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
+    "credential_refused", "credential_mint_failed",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -121,6 +122,11 @@ DONE_UNPROVEN = "done_unproven"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
+    #: The GitHub App credential helper refused the token (`run.chain_error`): the grants or the
+    #: route configuration are wrong, so every claim would fail the same way until a person fixes them.
+    "credential_refused": (r"^[a-z_]+: credential_refused: ", PARK),
+    #: The token could not be minted (the provider or the key store failed): nothing about the item.
+    "credential_mint_failed": (r"^[a-z_]+: credential_mint_failed: ", UNCOUNTED),
     "adopt_stopped": ("^" + ADOPT_STOPPED, PARK),
     "adopt_refreshed": (r"^adopt_refreshed$", UNCOUNTED),
     "adopt_conflicted": (r"^adopt_conflicted: ", PARK),

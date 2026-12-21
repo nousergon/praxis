@@ -17,9 +17,11 @@ from typing import Any, ClassVar, cast
 import pytest
 import yaml
 from nousergon_lib.github_app import CredentialConfig
+from test_runner_ledger import ledger as ledger
 
-from praxis import gate, host
+from praxis import gate, host, metrics
 from praxis.adapters import checkout
+from praxis.ledger import Ledger
 from praxis.process import PAUSES, Refusal, memory_room, work
 from praxis.records import PUSH_PERMISSIONS, ROUTE_SETTINGS, Route, app_grants
 
@@ -155,6 +157,10 @@ SIGNALS = {
     "alerts": {"log": f"s3://{FIXTURE}/alerts/", "registry": f"s3://{FIXTURE}/registry/", "label": "alerts",
                "author": "bot", "ready_labels": ["ready"], "person_label": "triage", "priority_label": "P0",
                "apply": False},
+    "metrics": {"component": "praxis", "page": f"s3://{FIXTURE}/page.json",
+                "link": "https://console.example/m", "source": "producer", "alert_conditions": {
+                    "stalled": {"metric": "stall_minutes", "at_least": 0, "dedup_minutes": 60,
+                                "action": "Look."}}},
 }
 
 
@@ -178,6 +184,9 @@ class Objects:
     def keys(self, prefix: str) -> list[str]:
         self.reads.append(prefix)
         return sorted(key for key in self.objects if key.startswith(prefix))
+
+    def write(self, url: str, body: bytes) -> None:
+        self.objects[url] = body
 
 
 def objects(monkeypatch: pytest.MonkeyPatch) -> Objects:
@@ -230,10 +239,21 @@ def queue_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     return calls
 
 
+def metrics_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """A declared ruleset for the `metrics` tick step; each page it sends is recorded."""
+    objects(monkeypatch)
+    sent = list[str]()
+
+    def publish(message: str, **_fields: object) -> None:
+        sent.append(message)
+
+    monkeypatch.setattr(host, "alert_transport", lambda: publish)
+    return sent
+
 
 #: One item per registered step kind; a newly registered kind fails the tests below until it has one.
 ITEMS = {"close": close_item, "gate": gate_item, "budget": budget_item, "alert_intake": alert_intake_item,
-         "policy": policy_item, "queue": queue_item}
+         "policy": policy_item, "queue": queue_item, "metrics": metrics_item}
 
 
 def test_an_item_runs_through_every_registered_step_by_its_rendered_hook(
@@ -253,10 +273,13 @@ def test_an_item_runs_through_every_registered_step_by_its_rendered_hook(
 
 
 def test_an_item_runs_through_every_registered_tick_step(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        ledger: Ledger) -> None:
     """A registered tick step the serve loop never runs files no alert and pages nothing, silently."""
     path = write(tmp_path, {**CONFIG, "signals": SIGNALS})
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    metrics._INSTALLED.clear()  # pyright: ignore[reportPrivateUsage] - this test's ledger is a new schema
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host, "approve", lambda _config: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     ticked = {step.key: ITEMS[name](monkeypatch, tmp_path)
@@ -266,8 +289,20 @@ def test_an_item_runs_through_every_registered_tick_step(
     logged = capsys.readouterr().err
     assert ticked
     for key, calls in ticked.items():
-        assert report[key]["outcome"] == "ok" and "status" in report[key] and calls, key
+        assert report[key]["outcome"] == "ok" and len(report[key]) > 1 and calls, key
         assert f'"step": "{key}"' in logged, key
+
+
+@pytest.mark.parametrize("declared", [{}, {"c": {"metric": "x", "dedup_minutes": 60, "action": "Act."}},
+                                      {"c": {"metric": "x", "above": 0, "match": "(", "dedup_minutes": 60,
+                                             "action": "Act."}}])
+def test_a_measurement_pass_whose_conditions_could_page_nothing_is_refused_with_the_host_file(
+        tmp_path: Path, declared: dict[str, object]) -> None:
+    """A ruleset read at run time could be missing or unusable on a live host, a silent quiet: the
+    conditions are part of the host file, refused by `config check` and at load before deploy."""
+    metrics_spec = {**cast(dict[str, object], SIGNALS["metrics"]), "alert_conditions": declared}
+    with pytest.raises(ValueError, match="alert_conditions"):
+        host.load(write(tmp_path, {**CONFIG, "signals": {**SIGNALS, "metrics": metrics_spec}}))
 
 
 def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:

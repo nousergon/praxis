@@ -27,7 +27,7 @@ dev = ["pytest>=8", "ruff>=0.6", "basedpyright>=1.40,<2", "jsonschema>=4.18", "t
 postgres = ["psycopg2-binary>=2.9"]
 # What a host runs beside the worker: the router, the metric client and the measure tools at the
 # fleet's CI pins. CI compiles it, with every transitive pin hashed, into the release's host lock.
-host = ["krepis", "boto3>=1.34,<2", "ruff==0.14.14", "basedpyright==1.40.2"]
+host = ["krepis>=0.59.153", "boto3>=1.34,<2", "ruff==0.14.14", "basedpyright==1.40.2"]
 
 [tool.hatch.version]
 source = "vcs"

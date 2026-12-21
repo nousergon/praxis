@@ -1,4 +1,4 @@
-"""Operator-named S3 objects (`s3://bucket/key`): reading one object and listing a prefix.
+"""Operator-named S3 objects (`s3://bucket/key`): reading or replacing one object and listing a prefix.
 
 The host's budget step and alert intake read evidence other producers publish; the operator's
 configuration names where (`records.Signals`), so no bucket or key lives in this package. boto3 is
@@ -41,6 +41,11 @@ class S3:
     def read(self, url: str) -> bytes:
         bucket, key = split(url)
         return bytes(self.client.get_object(Bucket=bucket, Key=key)["Body"].read())
+
+    def write(self, url: str, body: bytes) -> None:
+        """Replace the JSON object at `url` (the page record the measurement pass publishes)."""
+        bucket, key = split(url)
+        self.client.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json")
 
     def keys(self, prefix: str) -> list[str]:
         """Every object URL under `prefix`, in key order."""

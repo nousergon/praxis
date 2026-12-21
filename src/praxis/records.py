@@ -434,14 +434,29 @@ GateDocument = Annotated[GateVerdict | GatePassed | GateNoVerdict, Field(discrim
 GATE_OUTCOMES: dict[int, str] = {0: "green", 1: "red"}
 
 
+class CredentialFailure(BaseModel):
+    """The GitHub App credential helper's refusal or failed mint (`nousergon_lib.github_app`, whose
+    one sanitized event per request names them): its outcome and stable reason code, never a token."""
+    model_config = CONTRACT
+    outcome: Literal["refused", "mint_failed"]
+    reason: Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")]
+
+    @property
+    def code(self) -> str:
+        """The needs_fix reason code (`ledger.REASONS`) and the fact key's lead."""
+        return f"credential_{self.outcome}"
+
+
 class StepFailure(BaseModel):
     """A child adapter step that failed, as its whole stdout (`process.run_step`): the failure's
     summary from the exception object (`process.failure_summary`), never read from stderr, and the
-    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`)."""
+    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`), and
+    the credential helper's refusal when a Git command's token was refused or not minted."""
     model_config = CONTRACT
     failure: str
     gate_refusal: GateRefusal | None = None
     reason_code: GateReasonCode | None = None
+    credential: CredentialFailure | None = None
 
 
 class DoneClaim(BaseModel):
@@ -909,10 +924,66 @@ def _prefixes(spec: AlertIntakeSpec) -> AlertIntakeSpec:
 
 
 @with_config(CLOSED)
+class MetricsSpec(TypedDict):
+    """The tick's measurement pass (`metrics.tick`): its declared conditions, page record and alert
+    source."""
+    #: The component the page record is the check of (`<component>-metrics`).
+    component: Name
+    #: The declared alert conditions, at least one: validated with the host configuration, so a
+    #: condition that could never fire refuses the file before it is deployed.
+    alert_conditions: AlertConditions
+    #: The console page record the pass rewrites, and the page a message links to.
+    page: S3Url
+    link: Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]
+    #: The alert source every condition publishes under.
+    source: Name
+
+
+@with_config(CLOSED)
+class AlertCondition(TypedDict):
+    """One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the
+    fact at `metric` compared with exactly one of `above`, `at_least` or `equals`. A map fact sums
+    its entries whose name matches `match` (default every entry), or pages each one (`each`); `rest`
+    takes the matching entries no other condition on the same map names. A missing fact pages
+    nothing, or `<name>-unmeasured` when `unmeasured_action` is declared."""
+    metric: Name
+    above: NotRequired[float]
+    at_least: NotRequired[float]
+    equals: NotRequired[str | bool | int]
+    match: NotRequired[Text]
+    each: NotRequired[bool]
+    rest: NotRequired[bool]
+    #: Conditions this one silences for the same subject while it fires (a higher level).
+    supersedes: NotRequired[list[Name]]
+    unmeasured_action: NotRequired[Text]
+    dedup_minutes: Positive
+    action: Text
+
+
+def _condition(spec: AlertCondition) -> AlertCondition:
+    if sum(key in spec for key in ("above", "at_least", "equals")) != 1:
+        raise ValueError("a condition compares with exactly one of above, at_least or equals")
+    try:
+        re.compile(spec.get("match", ""))
+    except re.error:
+        raise ValueError("a condition's match does not compile") from None
+    return spec
+
+
+AlertConditions = Annotated[dict[Name, Annotated[AlertCondition, AfterValidator(_condition)]],
+                            Field(min_length=1)]
+ALERT_CONDITIONS: TypeAdapter[dict[str, AlertCondition]] = TypeAdapter(AlertConditions)
+
+
+@with_config(CLOSED)
 class Signals(TypedDict):
-    """The inputs of the host's budget step and alert intake."""
-    budget: BudgetInputs
-    alerts: Annotated[AlertIntakeSpec, AfterValidator(_prefixes)]
+    """The inputs of the host's budget step, alert intake and measurement pass; each step whose
+    input is absent is not configured (no meter known, no intake, no measurement)."""
+    budget: NotRequired[BudgetInputs]
+    alerts: NotRequired[Annotated[AlertIntakeSpec, AfterValidator(_prefixes)]]
+    metrics: NotRequired[MetricsSpec]
+
+
 #: A systemd directive name (`Slice`, `MemoryMax`) the operator adds to the worker unit.
 SystemdKey = Annotated[str, _Pattern(r"^[A-Z][A-Za-z]+$")]
 
