@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -11,10 +12,12 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+from nousergon_lib.agent_heartbeat import log
 from psycopg2.extras import Json
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -535,11 +538,15 @@ def spool(record: RunRecord, directory: Path) -> Path:
 
 
 #: The run record's store: the operator's existing `test_gate_runs` table, whose owner keeps its
-#: schema. A row already stored (the same run id) is left as it is, so a re-drained file is harmless.
-INSERT = "INSERT INTO test_gate_runs ({}) VALUES ({}) ON CONFLICT (run_id) DO NOTHING".format(
-    ", ".join(RunRecord.model_fields), ", ".join(["%s"] * len(RunRecord.model_fields)))
-
-
+#: schema. A row already stored (the same run id) is left as it is and counts as no insert.
+_COLUMNS = ", ".join(RunRecord.model_fields)
+_VALUES = ", ".join(["%s"] * len(RunRecord.model_fields))
+INSERT = (f"INSERT INTO test_gate_runs ({_COLUMNS}) VALUES ({_VALUES}) "
+          "ON CONFLICT (run_id) DO NOTHING RETURNING run_id")
+#: The spool's subdirectory a drainer moves a file into before reading it, as
+#: `<pid>-<name>` (maildir's `tmp`/`cur` claim): `rename(2)` is atomic, so exactly one drainer
+#: holds each file, and a peer that loses the race skips it.
+CLAIMED = "claimed"
 #: The spool's subdirectory for files that are not run records. The drain never retries one: it
 #: would fail the same way and hold back every later record.
 QUARANTINE = "quarantine"
@@ -549,27 +556,62 @@ QuarantineReason = Literal["invalid_run_record"]
 
 @dataclass(frozen=True)
 class Stored:
-    """One drain pass: the rows stored, and each quarantined file with its reason."""
+    """One drain pass: the rows this drainer inserted, and each file it quarantined with its reason."""
     rows: int
     quarantined: dict[str, QuarantineReason]
 
 
-def store(ledger: Ledger, directory: Path) -> Stored:
-    """Store every spooled run record, deleting each file only after its row is committed. A file
-    that is not a run record is moved to `QUARANTINE` with its reason and the drain goes on, so it
-    never hides the records after it. A storage failure raises and leaves the file for the next
-    pass."""
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _reclaim(directory: Path) -> None:
+    """Return to the spool every claim whose drainer is gone, and this process's own from a pass
+    that raised: one process drains its spool one pass at a time."""
+    claimed = directory / CLAIMED
+    for path in sorted(claimed.glob("*-*.json")) if claimed.is_dir() else []:
+        owner, _, name = path.name.partition("-")
+        if owner.isdigit() and (int(owner) == os.getpid() or not _alive(int(owner))):
+            with suppress(FileNotFoundError):
+                path.rename(directory / name)
+
+
+def store(ledger: Ledger, directory: Path, *, source: str) -> Stored:
+    """Store every spooled run record, each one at a time: claim it by an atomic rename into
+    `CLAIMED` (a file a peer claimed first is skipped), insert its row, then delete it. A file that
+    is not a run record is moved to `QUARANTINE` and logged with its reason before the next file is
+    touched, so neither it nor a later failure hides another record. A storage failure returns the
+    claimed file to the spool and raises; the next pass retries it."""
+    _reclaim(directory)
     rows, quarantined = 0, dict[str, QuarantineReason]()
     for path in sorted(directory.glob("*.json")) if directory.is_dir() else []:
+        claim = directory / CLAIMED / f"{os.getpid()}-{path.name}"
+        claim.parent.mkdir(exist_ok=True)
         try:
-            record = RunRecord.model_validate_json(path.read_bytes())
-        except ValidationError:
-            (directory / QUARANTINE).mkdir(exist_ok=True)
-            path.replace(directory / QUARANTINE / path.name)
-            quarantined[path.name] = "invalid_run_record"
-            continue
-        values = record.model_dump()
-        ledger.execute(INSERT, tuple(Json(v) if k == "failing" else v for k, v in values.items()))
-        path.unlink()
-        rows += 1
+            path.rename(claim)
+        except FileNotFoundError:
+            continue  # a peer drainer claimed it
+        try:
+            try:
+                record = RunRecord.model_validate_json(claim.read_bytes())
+            except ValidationError:
+                (directory / QUARANTINE).mkdir(exist_ok=True)
+                claim.rename(directory / QUARANTINE / path.name)
+                quarantined[path.name] = "invalid_run_record"
+                log(path.stem, "gate_runs_quarantine", "invalid_run_record", source)
+                continue
+            values = record.model_dump()
+            rows += len(ledger.execute(INSERT, tuple(Json(v) if k == "failing" else v
+                                                     for k, v in values.items())))
+            claim.unlink()
+        except BaseException:
+            with suppress(FileNotFoundError):
+                claim.rename(path)
+            raise
     return Stored(rows, quarantined)

@@ -1,5 +1,6 @@
 """The landing gate on its host: one document, its exit status, the host permits and the run record."""
 import json
+import multiprocessing
 import subprocess
 import sys
 from pathlib import Path
@@ -7,6 +8,7 @@ from typing import Any, cast
 
 import pytest
 from test_host import CONFIG, write
+from test_runner_ledger import DSN
 from test_runner_ledger import ledger as ledger
 from test_spend_hold import MODELS
 
@@ -209,7 +211,7 @@ def test_a_spooled_gate_run_is_stored_once_and_a_store_failure_never_stops_the_r
     runner.store_gate_runs()
     assert not path.exists()
     sandbox.spool(record, tmp_path)
-    assert sandbox.store(ledger, tmp_path).rows == 1  # the same run again is not a second row
+    assert sandbox.store(ledger, tmp_path, source="test").rows == 0  # the same run is not a second row
     rows = ledger.execute("SELECT repo, verdict, failing, seconds FROM test_gate_runs")
     assert rows == [{"repo": "app", "verdict": "red", "failing": ["Lint"], "seconds": 3.0}]
 
@@ -221,7 +223,7 @@ def test_an_invalid_run_record_is_quarantined_and_never_hides_the_records_after_
     ledger.execute("DROP TABLE IF EXISTS test_gate_runs")
     ledger.execute("CREATE TABLE test_gate_runs (run_id text PRIMARY KEY, " + ", ".join(
         f"{c} {'jsonb' if c == 'failing' else 'text'}" for c in COLUMNS[1:]) + ")")
-    spool = tmp_path / "gate-runs"
+    spool = tmp_path / host.GATE_RUNS
     for head in ("1", "3"):
         sandbox.spool(gate.run_record({"outcome": "green", "steps": ["tests"], "properties": {}},
                                       repo="example/app", head=head * 40, base="0" * 40, seconds=1.0,
@@ -238,3 +240,48 @@ def test_an_invalid_run_record_is_quarantined_and_never_hides_the_records_after_
         "2-truncated.json", "2-wrong-shape.json"]
     err = capsys.readouterr().err
     assert err.count('"step": "gate_runs_quarantine", "outcome": "invalid_run_record"') == 2
+
+
+def drain(dsn: str, spool: Path, start: Any, results: Any) -> None:
+    """One drainer process (a worker slot) over the shared spool."""
+    start.wait(timeout=30)
+    stored = sandbox.store(Ledger(dsn), spool, source="test")
+    results.put((stored.rows, sorted(stored.quarantined)))
+
+
+def test_competing_drainers_store_each_record_once_and_record_every_quarantine(
+        ledger: Ledger, tmp_path: Path) -> None:
+    """praxis#136 review: every worker slot drains the one spool. A file a peer removed between
+    listing and reading aborted the scan and lost the quarantines found so far. Each file is now
+    claimed by an atomic rename; a lost race is skipped. A dead drainer's claim is retried."""
+    ledger.execute("DROP TABLE IF EXISTS test_gate_runs")
+    ledger.execute("CREATE TABLE test_gate_runs (run_id text PRIMARY KEY, " + ", ".join(
+        f"{c} {'jsonb' if c == 'failing' else 'text'}" for c in COLUMNS[1:]) + ")")
+    spool = tmp_path / host.GATE_RUNS
+    for index in range(40):
+        sandbox.spool(gate.run_record({"outcome": "green", "steps": ["tests"], "properties": {}},
+                                      repo="example/app", head=f"{index:040x}", base="0" * 40, seconds=1.0,
+                                      queue_seconds=0.0, placement="box"), spool)
+    bad = sorted(f"bad-{index}.json" for index in range(6))
+    for name in bad:
+        (spool / name).write_text('{"run_id": ')
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    orphan = sandbox.spool(gate.run_record({"outcome": "red", "failed_step": "tests", "failing": ["t"],
+                                            "detail": ""}, repo="example/app", head="f" * 40, base="0" * 40,
+                                           seconds=1.0, queue_seconds=0.0, placement="box"), tmp_path)
+    (spool / sandbox.CLAIMED).mkdir()
+    orphan.rename(spool / sandbox.CLAIMED / f"{gone.pid}-{orphan.name}")
+    context = multiprocessing.get_context("fork")
+    start, results = context.Barrier(2), context.Queue()
+    workers = [context.Process(target=drain, args=(DSN, spool, start, results)) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=60)
+    outcomes = [results.get(timeout=5) for _ in workers]
+    assert sum(rows for rows, _ in outcomes) == 41
+    assert sorted(name for _, names in outcomes for name in names) == bad
+    assert ledger.execute("SELECT count(*) AS n FROM test_gate_runs") == [{"n": 41}]
+    assert sorted(p.name for p in (spool / sandbox.QUARANTINE).iterdir()) == bad
+    assert not list(spool.glob("*.json")) and not list((spool / sandbox.CLAIMED).iterdir())
