@@ -1,13 +1,15 @@
 """What may land: the shared red-line classifier over the authority repository's data (`policy`)."""
 import json
 import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from praxis import policy
+from praxis.github import GitHubError, required_checks
 
 REPO = "example/ops"
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -46,7 +48,7 @@ def setup(tmp_path: Path) -> tuple[policy.Authority, Path, str]:
         git(root, "config", key, value)
     (tmp_path / "redline.yaml").write_text("schema_version: 1\nguard_code: [scripts/merge_holds.py]\n")
     authority = policy.Authority(tmp_path / "redline.yaml", root, "main", "governance/holds.json",
-                                 "governance/restrictions.json", "approver")
+                                 "governance/restrictions.json", "approver", lambda _repo: ["required"])
     return authority, origin, git(root, "rev-parse", "HEAD")
 
 
@@ -96,6 +98,48 @@ def test_unreadable_landing_data_refuses_the_head_instead_of_landing_it(
     assert refused["allowed"] is False and refused["reason"]
 
 
+WORKFLOW = ("name: ci\non: [pull_request]\njobs:\n  test:\n    name: {name}\n"
+            "    runs-on: ubuntu-latest\n{cond}    steps:\n      - run: make docs\n")
+
+
+def test_a_skipped_job_is_a_red_line_only_when_the_target_branch_rules_require_its_context(
+        setup: tuple[policy.Authority, Path, str]) -> None:
+    """The required-check names come from GitHub's branch rules at use, never a copied list: a job
+    the rules require is a guard, and one they do not is an ordinary edit."""
+    authority, _origin, _base = setup
+    root = authority.root
+    for name, red in (("required", True), ("optional", False)):
+        before = commit(root, f".github/workflows/{name}.yml", WORKFLOW.format(name=name, cond=""), "job")
+        after = commit(root, f".github/workflows/{name}.yml",
+                       WORKFLOW.format(name=name, cond="    if: github.actor == 'x'\n"), "skip")
+        assert ("red line 3" in verdict(authority, root, before, after)["red_line"]) is red, name
+
+
+def test_unreadable_branch_rules_refuse_the_head(setup: tuple[policy.Authority, Path, str]) -> None:
+    authority, _origin, base = setup
+
+    def unreadable(_repo: str) -> list[str]:
+        raise GitHubError("the branch rules were not returned")
+    head = commit(authority.root, "app.py", "x = 1\n", "plain")
+    refused = verdict(replace(authority, contexts=unreadable), authority.root, base, head)
+    assert refused["allowed"] is False and refused["reason"].startswith("required checks unreadable (")
+
+
+def test_required_checks_are_the_union_of_every_ruleset_on_the_branch() -> None:
+    pages: dict[int, list[dict[str, Any]]] = {1: [{"type": "required_status_checks",
+                  "parameters": {"required_status_checks": [{"context": "ci"}, {"context": "lint"}]}},
+                 {"type": "pull_request", "parameters": {}}] + [{"type": "deletion"}] * 98,
+             2: [{"type": "required_status_checks",
+                  "parameters": {"required_status_checks": [{"context": "ci"}]}}]}
+
+    def transport(method: str, path: str, _body: object) -> object:
+        assert method == "GET" and path.startswith("/repos/example/ops/rules/branches/release%2F1?")
+        return pages[int(path.rsplit("page=", 1)[1])]
+    assert required_checks(transport, repo=REPO, branch="release/1") == ["ci", "lint"]
+    with pytest.raises(GitHubError):
+        required_checks(lambda _method, _path, _body: {"message": "Not Found"}, repo=REPO, branch="main")
+
+
 class FakeGitHub:
     """A queue repository's pull request, its approver's reviews, and GitHub's auto-merge answer."""
 
@@ -103,11 +147,14 @@ class FakeGitHub:
         self.head = head
         self.reviews: list[dict[str, object]] = []
         self.calls: list[tuple[str, str]] = []
+        #: GitHub's own state: auto-merge on, and the pull request's merge queue entry.
+        self.armed, self.queued = False, False
 
     def pull(self) -> dict[str, object]:
         return {"number": 7, "node_id": "N", "state": "open", "draft": False, "html_url": "https://x/7",
                 "head": {"sha": self.head, "ref": "praxis/c", "repo": {"full_name": REPO}},
-                "base": {"ref": "main"}, "user": {"login": "app[bot]"}, "auto_merge": None}
+                "base": {"ref": "main"}, "user": {"login": "app[bot]"},
+                "auto_merge": {"enabled_by": {}} if self.armed else None}
 
     def __call__(self, method: str, path: str, body: object) -> Any:
         self.calls.append((method, path.split("?")[0]))
@@ -124,7 +171,17 @@ class FakeGitHub:
         if "/timeline" in path:
             return []
         if path == "/graphql":
-            return {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": {}}}}}
+            query = str(cast(dict[str, object], body)["query"])
+            if "enablePullRequestAutoMerge" in query:
+                self.armed = True
+                return {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": {}}}}}
+            if "disablePullRequestAutoMerge" in query:
+                self.armed = False
+                return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
+            if "dequeuePullRequest" in query:
+                self.queued = False
+                return {"data": {"dequeuePullRequest": {"mergeQueueEntry": None}}}
+            return {"data": {"node": {"mergeQueueEntry": {"id": "Q"} if self.queued else None}}}
         raise AssertionError(path)
 
 
@@ -137,12 +194,12 @@ def test_a_red_line_is_handed_to_github_only_after_its_approver_approves_its_exa
                                "branch": "praxis/c", "specification": {}}
     receipt = policy.land(authority, gh, payload, root=authority.root, message="Implement x\n\nTracker: t")
     assert receipt["reviewed_red_line"] is True and receipt["auto_merge"] is False
-    assert ("POST", "/graphql") not in gh.calls
+    assert not gh.armed
     gh.reviews = [{"user": {"login": "approver"}, "state": "APPROVED", "commit_id": "f" * 40}]
     assert "awaiting" in policy.state(authority, gh, {**payload, **receipt})["reason"]
     gh.reviews.append({"user": {"login": "approver"}, "state": "APPROVED", "commit_id": head})
     assert policy.state(authority, gh, {**payload, **receipt}) == {"state": "open", "reason": "auto_merge"}
-    assert ("POST", "/graphql") in gh.calls
+    assert gh.armed
     gh.head = "e" * 40
     assert policy.state(authority, gh, {**payload, **receipt}) == {
         "state": "ejected", "reason": "pull request no longer matches the recorded head"}
@@ -183,3 +240,36 @@ def test_a_refused_handover_keeps_the_opened_pull_request_recorded_and_an_unread
     assert receipt["reason"].startswith("handing over could not be verified (")
     assert policy.state(authority, lambda method, path, body: {"head": None}, {**payload, **receipt}) == {
         "state": "unknown", "reason": "the pull request could not be read"}
+
+    def unreadable(method: str, path: str, body: object) -> Any:
+        return None if path == f"/repos/{REPO}/pulls/7" else gh(method, path, body)
+    reconciled = policy.approved(authority, unreadable, REPO, "app[bot]")
+    assert reconciled[0]["reason"].startswith("not reconciled (")
+
+
+@pytest.mark.parametrize("revoke", ["hold", "unreadable holds", "approval moved"])
+def test_an_armed_pull_request_is_taken_back_when_its_authority_is_revoked_or_unreadable(
+        setup: tuple[policy.Authority, Path, str], revoke: str) -> None:
+    """GitHub keeps auto-merge on and a queued pull request queued whatever happens after arming:
+    each reconciliation re-applies the exact-head policy and withdraws one that may no longer land."""
+    authority, origin, base = setup
+    head = commit(authority.root, "app.py", "x = 1\n", "declared\n\nRed-line: 1")
+    gh = FakeGitHub(head)
+    gh.reviews = [{"user": {"login": "approver"}, "state": "APPROVED", "commit_id": head}]
+    payload: dict[str, Any] = {"repo": REPO, "base": base, "head": head, "target": "main",
+                               "branch": "praxis/c", "specification": {}}
+    receipt = policy.land(authority, gh, payload, root=authority.root, message="Implement x")
+    assert receipt["auto_merge"] is True and gh.armed
+    gh.queued = True
+    if revoke == "hold":
+        until = (datetime.now(UTC) + timedelta(hours=1)).strftime(STAMP)
+        commit(origin, "governance/holds.json",
+               holds({"id": "late", "reason": "r", "until": until, "repos": [REPO]}), "hold")
+    elif revoke == "unreadable holds":
+        commit(origin, "governance/holds.json", "{not json", "break")
+    else:
+        gh.reviews.append({"user": {"login": "approver"}, "state": "CHANGES_REQUESTED", "commit_id": head})
+    answer = policy.state(authority, gh, {**payload, **receipt})
+    assert answer["state"] == "open" and not answer["reason"].startswith("auto_merge")
+    assert not gh.armed and not gh.queued
+    assert policy.approved(authority, gh, REPO, "app[bot]")[0]["auto_merge"] is False

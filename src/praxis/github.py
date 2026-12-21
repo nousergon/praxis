@@ -143,6 +143,33 @@ def stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
         raise GitHubError("GitHub did not turn off auto-merge")
 
 
+QUEUE_ENTRY = "query($id: ID!) { node(id: $id) { ... on PullRequest { mergeQueueEntry { id } } } }"
+DEQUEUE = "mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { id } } }"
+
+
+def withdraw(transport: Transport, *, pull: dict[str, Any]) -> None:
+    """Take a pull request back from GitHub: auto-merge off (`stop_auto_merge`) and, when it is
+    already in the merge queue, out of it, each confirmed by GitHub's answer. Idempotent: a pull
+    request with neither is left as it is."""
+    stop_auto_merge(transport, pull=pull)
+    node = pull.get("node_id")
+    if not isinstance(node, str) or not node:
+        raise GitHubError("the pull request was not returned")
+
+    def entry() -> object:
+        answer = transport("POST", "/graphql", {"query": QUEUE_ENTRY, "variables": {"id": node}})
+        data = answer.get("data") if _is_dict(answer) else None
+        row = data.get("node") if _is_dict(data) else None
+        if not _is_dict(answer) or answer.get("errors") or not _is_dict(row) or "mergeQueueEntry" not in row:
+            raise GitHubError("GitHub did not say whether the pull request is queued")
+        return row["mergeQueueEntry"]
+    if entry() is None:
+        return
+    transport("POST", "/graphql", {"query": DEQUEUE, "variables": {"id": node}})
+    if entry() is not None:
+        raise GitHubError("GitHub did not take the pull request out of the merge queue")
+
+
 def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
                      pull: object) -> str:
     """Hand one pull request to GitHub to merge when its rules pass, pinned to `sha`: native
@@ -203,6 +230,26 @@ def approved_at(transport: Transport, *, repo: str, number: int, head: str, appr
         if len(rows) < COMMENT_PAGE:
             return vote.get("state") == "APPROVED" and vote.get("commit_id") == head
     raise GitHubError("the review list did not end")
+
+
+def required_checks(transport: Transport, *, repo: str, branch: str) -> list[str]:
+    """The status-check contexts the rulesets in force on `branch` require: GitHub's own record,
+    read at use, so no copy of the check names can drift from what the merge actually waits for."""
+    contexts: set[str] = set()
+    for page in range(1, COMMENT_PAGES_MAX + 1):
+        path = f"/repos/{repo}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100&page={page}"
+        rows = transport("GET", path, None)
+        if not _is_list(rows):
+            raise GitHubError("the branch rules were not returned")
+        for row in rows:
+            parameters = row.get("parameters") if _is_dict(row) else None
+            if _is_dict(row) and row.get("type") == "required_status_checks" and _is_dict(parameters):
+                checks = parameters.get("required_status_checks")
+                contexts |= {str(check["context"]) for check in (checks if _is_list(checks) else [])
+                             if _is_dict(check) and check.get("context")}
+        if len(rows) < 100:
+            return sorted(contexts)
+    raise GitHubError("the branch rules did not end")
 
 
 def _marked_issues(transport: Transport, path: str, since: str,

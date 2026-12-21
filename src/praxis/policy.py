@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from nousergon_lib.redline import Finding, RedLinePolicy, classify_git, load_policy
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
@@ -34,7 +34,7 @@ from praxis.github import (
     merge_when_ready,
     open_pull_request,
     pull_state,
-    stop_auto_merge,
+    withdraw,
 )
 from praxis.issue_spec import RED_LINE_MARK, UNCLASSIFIED_MARK
 
@@ -108,11 +108,15 @@ class Authority:
     holds: str
     restrictions: str
     approver: str
+    #: The status-check contexts a repository's branch rules require (`github.required_checks`),
+    #: read at use: the classifier's guard-workflow test needs them, and GitHub is their one home.
+    contexts: Callable[[str], list[str]]
 
     @classmethod
-    def from_config(cls, config: Mapping[str, Any], checkout: Path) -> Authority:
+    def from_config(cls, config: Mapping[str, Any], checkout: Path,
+                    contexts: Callable[[str], list[str]]) -> Authority:
         return cls(Path(config["redline_policy"]), checkout, config.get("ref", "main"), config["holds"],
-                   config["restrictions"], config["approver"])
+                   config["restrictions"], config["approver"], contexts)
 
     def document(self, path: str) -> bytes:
         """One data document at the repository's branch head, fetched first so a hold declared
@@ -124,11 +128,19 @@ class Authority:
         except (OSError, subprocess.SubprocessError) as exc:
             raise Unavailable(f"{path} unreadable ({type(exc).__name__})") from None
 
-    def policy(self) -> RedLinePolicy:
+    def policy(self, repo: str | None = None) -> RedLinePolicy:
+        """The red-line policy file, and with `repo` the contexts that repository's rules require."""
         try:
-            return load_policy(self.redline_policy)
+            found = load_policy(self.redline_policy)
         except (OSError, ValueError) as exc:  # yaml.YAMLError and ValidationError are ValueErrors
             raise Unavailable(f"red-line policy unreadable ({type(exc).__name__})") from None
+        if repo is None:
+            return found
+        try:
+            required = self.contexts(repo)
+        except (OSError, GitHubError) as exc:
+            raise Unavailable(f"required checks unreadable ({type(exc).__name__})") from None
+        return found.model_copy(update={"required_contexts": sorted({*found.required_contexts, *required})})
 
     def restricted(self) -> Restrictions:
         try:
@@ -150,7 +162,7 @@ class Authority:
         with its own `Red-line:` trailers (`nousergon_lib.redline.classify_git`)."""
         if not SHA.fullmatch(base) or not SHA.fullmatch(head):
             raise ValueError("exact commit required")
-        policy, bearing = self.policy(), self.restricted().bearing(repo)
+        policy, bearing = self.policy(repo), self.restricted().bearing(repo)
         try:
             return [found for sha in git(root, "rev-list", "--reverse", f"{base}..{head}").split()
                     for found in classify_git(root, repo.rsplit("/", 1)[-1], sha, policy, authority=bearing)]
@@ -220,15 +232,22 @@ def land(authority: Authority, transport: Transport, payload: dict[str, Any], *,
 
 def arm(authority: Authority, transport: Transport, receipt: Mapping[str, Any], *, hold: str,
         red_line: bool) -> dict[str, Any]:
-    """Hand one pull request to GitHub at its recorded head (`github.merge_when_ready`), unless a
-    hold covers it or it is a red line its approver has not approved at that head."""
+    """Reconcile one pull request with the policy at its recorded head, every time it is read:
+    handed to GitHub (`github.merge_when_ready`) when it may land, and taken back
+    (`github.withdraw`: auto-merge off, out of the merge queue) when a hold covers it, its
+    authority could not be read, or it is a red line its approver has not approved at that head."""
     repo, pull, head = str(receipt["repo"]), int(receipt["pull"]), str(receipt["head"])
-    if hold:
-        return {"auto_merge": False, "reason": f"held: {hold}"}
-    if red_line and not approved_at(transport, repo=repo, number=pull, head=head,
-                                    approver=authority.approver):
-        return {"auto_merge": False, "reason": f"{AWAITING_APPROVAL} on {receipt.get('url')}"}
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
+    if not isinstance(read, dict):
+        raise GitHubError("the pull request was not returned")
+    read = cast(dict[str, Any], read)
+    reason = f"held: {hold}" if hold else ""
+    if not reason and red_line and not approved_at(transport, repo=repo, number=pull, head=head,
+                                                   approver=authority.approver):
+        reason = f"{AWAITING_APPROVAL} on {receipt.get('url')}"
+    if reason:
+        withdraw(transport, pull=read)
+        return {"auto_merge": False, "reason": reason}
     status = merge_when_ready(transport, repo=repo, number=pull, sha=head, pull=read)
     return {"auto_merge": True, "reason": status}
 
@@ -279,7 +298,7 @@ def state(authority: Authority, transport: Transport, payload: dict[str, Any]) -
         return {"state": "unknown", "reason": "the pull request could not be read"}
     if row.head.sha != head:
         if row.state == "open":
-            stop_auto_merge(transport, pull=row.model_dump())
+            withdraw(transport, pull=row.model_dump())
         return {"state": "ejected", "reason": "pull request no longer matches the recorded head"}
     answer = pull_state(transport, repo=repo, number=pull, expected_head=head, pull=read)
     if answer != "open":
@@ -293,9 +312,10 @@ def state(authority: Authority, transport: Transport, payload: dict[str, Any]) -
 
 
 def approved(authority: Authority, transport: Transport, repo: str, author: str) -> list[dict[str, Any]]:
-    """Hand over every open pull request `author` (an agent's App login) opened in `repo` from its
-    own branches that the approver approved at its current head, while no hold covers it: agent
-    pull requests opened outside Praxis land through the same exact-head path."""
+    """Reconcile every open pull request `author` (an agent's App login) opened in `repo` from its
+    own branches, armed or not, with the exact-head policy (`arm`): handed over once the approver
+    approved its current head and no hold covers it, taken back when either stops being true.
+    Agent pull requests opened outside Praxis land through the same path."""
     armed: list[dict[str, Any]] = []
     listed = transport("GET", f"/repos/{repo}/pulls?state=open&per_page=100", None)
     try:
@@ -305,7 +325,7 @@ def approved(authority: Authority, transport: Transport, repo: str, author: str)
         raise GitHubError("the pull request list could not be read") from None
     for row in pulls:
         source = row.head.repo.full_name if row.head.repo else ""
-        if (row.user is None or row.user.login != author or row.draft is not False or row.auto_merge
+        if (row.user is None or row.user.login != author or row.draft is not False
                 or source != repo or not SHA.fullmatch(row.head.sha)):
             continue
         receipt = {"repo": repo, "pull": row.number, "head": row.head.sha, "url": row.html_url}
@@ -313,5 +333,8 @@ def approved(authority: Authority, transport: Transport, repo: str, author: str)
             hold = authority.hold(repo, row.base.ref, pull=row.number)
         except Unavailable as exc:
             hold = str(exc)
-        armed.append({"pull": row.number, **arm(authority, transport, receipt, hold=hold, red_line=True)})
+        try:
+            armed.append({"pull": row.number, **arm(authority, transport, receipt, hold=hold, red_line=True)})
+        except GitHubError as exc:  # one unreadable pull request never stops the others
+            armed.append({"pull": row.number, "auto_merge": False, "reason": f"not reconciled ({exc})"})
     return armed

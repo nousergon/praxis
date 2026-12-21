@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib
+import io
 import json
 import os
 import shutil
@@ -27,14 +28,16 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import redirect_stderr, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 import yaml
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
+from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
 
 from praxis import adapters, github, intake, policy
 from praxis.adapters import native_adapters
@@ -47,13 +50,23 @@ from praxis.process import (
     configured_slots,
     failure_summary,
     memory_room,
-    run_step,
     seconds_until_tick,
     start_workers,
     wake_workers,
     work,
 )
-from praxis.records import HOST_CONFIG, SCHEMAS, CycleReport, HostConfigSpec, schema, validated
+from praxis.records import (
+    HOST_CONFIG,
+    PUSH_MODE,
+    ROUTE_SETTINGS,
+    SCHEMAS,
+    TRACKER_MODE,
+    CycleReport,
+    HostConfigSpec,
+    app_grants,
+    schema,
+    validated,
+)
 from praxis.run import LandingCallbacks, LandingRoute, draft_order, run_with_landing, runner
 from praxis.sweep_day import SweepCalendar
 
@@ -84,26 +97,21 @@ STOP = threading.Event()
 WAKE = threading.Event()
 
 
-class UniqueKeyLoader(yaml.SafeLoader):
-    """YAML's safe loader, refusing a mapping that repeats a key at any depth: the plain loader
-    keeps the last value, so a repeated setting would be silently overridden before validation."""
-
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-        keys = [str(cast(object, self.construct_object(key, deep=True)))  # pyright: ignore[reportUnknownMemberType]
-                for key, _ in cast(list[tuple[yaml.Node, yaml.Node]], node.value)]
-        if repeated := sorted({key for key in keys if keys.count(key) > 1}):
-            raise ValueError("host configuration repeats the key " + ", ".join(repeated))
-        return super().construct_mapping(node, deep=deep)
-
-
 def load(path: Path) -> HostConfigSpec:
     """The validated host configuration at `path` (YAML or JSON), or a ValueError naming each
     failed field. A key the record does not declare, or one a mapping repeats, refuses the file."""
     try:
-        value: object = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
+        value = safe_load_unique(path.read_text(encoding="utf-8"))
+    except DuplicateKeyError as error:
+        raise ValueError(f"host configuration {error.problem}") from None
     except yaml.YAMLError as error:
         raise ValueError(f"host configuration is not YAML: {type(error).__name__}") from None
-    return validated(HOST_CONFIG, value)
+    config = validated(HOST_CONFIG, value)
+    # Resolved like a compose file's paths: beside this file, in the release that holds it, so a
+    # deploy's swap and rollback of `current` carry the policy with the configuration.
+    landing = config["landing"]
+    landing["redline_policy"] = str(path.resolve().parent / landing["redline_policy"])
+    return config
 
 
 def hook(path: Path) -> list[str]:
@@ -116,24 +124,81 @@ def checkout_path(config: HostConfigSpec, repo: str) -> Path:
     return Path(config["state_root"]) / "repos" / repo.split("/")[1]
 
 
-def credential_helper(config: HostConfigSpec, path: Path) -> str:
+@dataclass(frozen=True)
+class Step:
+    """A step kind the runner calls through a rendered hook, and its implementation. `key` is where
+    the hook is rendered: in the native settings for a host step, in each route that configures the
+    kind for a route step (`records.Route`; `{repo}` in `arguments` is that route's repository)."""
+    key: str
+    scope: Literal["host", "route"]
+    run: Callable[[HostConfigSpec, argparse.Namespace], dict[str, Any]]
+    arguments: tuple[str, ...] = ()
+    help: str = ""
+
+
+def close_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
+    return github.close_issue(tracker_transport(config), config["tracker"], json.load(sys.stdin))
+
+
+#: The one registry of hooked step kinds. Rendering, dispatch and qualification read only this, so
+#: a hook is rendered exactly when this command runs it; a route step kind is accepted by the
+#: closed `records.Route` only once it is registered here (`records.ROUTE_SETTINGS`).
+def policy_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
+    return authorize(config, json.load(sys.stdin))
+
+
+def queue_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
+    """A queue route's landing (a payload with no pull request yet) or its reconciliation."""
+    payload: dict[str, Any] = json.load(sys.stdin)
+    route = queue_routes(config)[str(payload["repo"])]
+    return route.state(payload) if "pull" in payload else route.land(payload)
+
+
+STEPS: dict[str, Step] = {
+    "close": Step("close_command", "host", close_step, help="close one tracker issue found done (stdin)"),
+    "policy": Step("policy_command", "host", policy_step, help="authorize one exact head (stdin)"),
+    "queue": Step("landing_command", "route", queue_step,
+                  help="land or reconcile a queue route's pull request (stdin)"),
+}
+
+
+def hooks(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, list[str]]:
+    """Pure. Every hook a host renders, by where it is rendered (`<key>` or `<repo> <key>`)."""
+    found: dict[str, list[str]] = {}
+    for name, step in STEPS.items():
+        if step.scope == "host":
+            found[step.key] = [*prefix, name, *step.arguments]
+            continue
+        for repo, route in config["routes"].items():
+            if name in route:
+                arguments = (argument.replace("{repo}", repo) for argument in step.arguments)
+                found[f"{repo} {step.key}"] = [*prefix, name, *arguments]
+    return found
+
+
+def grants_file(config: HostConfigSpec) -> Path:
+    """The derived App grants (`records.app_grants`), written where the credential helper reads them."""
+    return Path(config["state_root"]) / "github-app.yaml"
+
+
+def credential_helper(config: HostConfigSpec) -> str:
     """The Git `credential.helper` value for every checkout: the GitHub App helper installed beside
-    this interpreter, minting push-mode tokens from the grants in this configuration file."""
+    this interpreter, minting push-mode tokens from the derived grants."""
     program = Path(sys.executable).parent / "git-credential-github-app"
-    return f"{program} --config {path.resolve()} --mode {config['push_mode']}"
+    return f"{program} --config {grants_file(config)} --mode {PUSH_MODE}"
 
 
 def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
     """Pure. The runtime document the runner and its native adapters read, with every host path
     and hook derived; `prefix` runs this command (`hook`). The runner and adapter settings are
-    closed records, so none can name a derived key. Only hooks this command dispatches are rendered:
-    a route's gate, landing, budget, policy and measure hooks arrive with their steps."""
-    root, steps = Path(config["state_root"]), list(prefix)
+    closed records, so none can name a derived key. Hooks come only from `STEPS`."""
+    root = Path(config["state_root"])
+    rendered = hooks(config, prefix)
     routes: dict[str, Any] = {}
     for repo, route in config["routes"].items():
-        rendered: dict[str, Any] = {"base": "main", "target": "main", "gate_runner": "box",
-                                    **{k: v for k, v in route.items() if k not in ("public", "queue")}}
-        routes[repo] = rendered
+        routes[repo] = {"base": "main", "target": "main",
+                        **{k: v for k, v in route.items() if k in ROUTE_SETTINGS - {"public"}},
+                        **{STEPS[k].key: rendered[f"{repo} {STEPS[k].key}"] for k in route if k in STEPS}}
     interfaces = config["interfaces"]
     native = {
         "repositories": {repo: str(checkout_path(config, repo)) for repo in config["routes"]},
@@ -150,21 +215,28 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "router_command": interfaces["router_command"],
         "github": {"tracker_repo": config["tracker"], "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API)},
-        "close_command": [*steps, "close"],
-        "policy_command": [*steps, "policy"],
+        **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
                            "old_engine_files": [], "native": native}
     return {**config["runner"], **top, "native": {**config["adapters"], **native}}
 
 
-def publish(config: HostConfigSpec, path: Path) -> Path:
-    """Write the runtime document to `<state_root>/runtime.json`, atomically, and return its path."""
-    target = Path(config["state_root"]) / "runtime.json"
+def write(target: Path, text: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=target.parent, prefix=".runtime-", delete=False) as handle:
-        json.dump(runtime(config, hook(path)), handle, sort_keys=True)
+    with tempfile.NamedTemporaryFile("w", dir=target.parent, prefix=f".{target.name}-",
+                                     delete=False) as handle:
+        handle.write(text)
     os.replace(handle.name, target)
+
+
+def publish(config: HostConfigSpec, path: Path) -> Path:
+    """Write the derived files, atomically: the runtime document (`<state_root>/runtime.json`,
+    returned) and the App grants the credential helper reads."""
+    grants = app_grants(config).model_dump(exclude_none=True)
+    write(grants_file(config), yaml.safe_dump({"github_app": grants}))
+    target = Path(config["state_root"]) / "runtime.json"
+    write(target, json.dumps(runtime(config, hook(path)), sort_keys=True))
     return target
 
 
@@ -213,11 +285,11 @@ def dsn(config: HostConfigSpec, ssm: Parameters | None = None) -> str:
 
 def token(config: HostConfigSpec, mode: str, repo: str) -> str:
     """An installation token for one repository, with exactly the mode's permissions."""
-    return mode_token(config["github_app"], mode, repo.split("/")[1])
+    return mode_token(app_grants(config), mode, repo.split("/")[1])
 
 
 def tracker_transport(config: HostConfigSpec) -> github.Transport:
-    return github.http_transport(token(config, config["tracker_mode"], config["tracker"]),
+    return github.http_transport(token(config, TRACKER_MODE, config["tracker"]),
                                  api=config.get("github_api", github.API))
 
 
@@ -226,21 +298,24 @@ def bind(config: HostConfigSpec) -> LandingCallbacks:
     for the tracker when it files or redesigns there."""
     def step_token(step: str, payload: dict[str, Any]) -> str:
         if step in TRACKER_STEPS:
-            return token(config, config["tracker_mode"], config["tracker"])
-        return token(config, config["push_mode"], str(payload["repo"]))
+            return token(config, TRACKER_MODE, config["tracker"])
+        return token(config, PUSH_MODE, str(payload["repo"]))
 
     return LandingCallbacks(github_token=step_token, tracker_repo=config["tracker"],
                             tracker_transport=tracker_transport(config), routes=queue_routes(config))
 
 
 def repo_transport(config: HostConfigSpec, repo: str) -> github.Transport:
-    return github.http_transport(token(config, config["push_mode"], repo),
-                                 api=config.get("github_api", github.API))
+    return github.http_transport(token(config, PUSH_MODE, repo), api=config.get("github_api", github.API))
 
 
 def authority(config: HostConfigSpec) -> policy.Authority:
     settings = config["landing"]
-    return policy.Authority.from_config(settings, checkout_path(config, settings["repository"]))
+
+    def contexts(repo: str) -> list[str]:
+        branch = config["routes"][repo].get("target", "main")
+        return github.required_checks(repo_transport(config, repo), repo=repo, branch=branch)
+    return policy.Authority.from_config(settings, checkout_path(config, settings["repository"]), contexts)
 
 
 def authorize(config: HostConfigSpec, payload: dict[str, Any]) -> dict[str, Any]:
@@ -282,12 +357,10 @@ def approve(config: HostConfigSpec) -> dict[str, Any]:
 
 
 def environment(config: HostConfigSpec) -> str:
-    """What a landing gate's ability to run depends on, as a digest: every route's gate placement
-    and the installed package's code. An item held because its gate could not run is released when
-    this changes, not only on its backoff clock."""
-    gates = {repo: [route["gate"], route.get("gate_runner", "box")]
-             for repo, route in config["routes"].items()}
-    digest = hashlib.sha256(json.dumps(gates, sort_keys=True).encode())
+    """What a landing gate's ability to run depends on, as a digest: every route and the installed
+    package's code. An item held because its gate could not run is released when this changes, not
+    only on its backoff clock."""
+    digest = hashlib.sha256(json.dumps(config["routes"], sort_keys=True).encode())
     for source in sorted(PACKAGE_DIR.glob("*.py")):
         digest.update(source.name.encode() + b"\0" + source.read_bytes())
     return digest.hexdigest()[:16]
@@ -381,22 +454,31 @@ def active(unit: str) -> bool:
 def qualify(config: HostConfigSpec, path: Path, *,
             is_active: Callable[[str], bool] = active) -> dict[str, Any]:
     """Whether this installation can run, without a model call or a database write: the
-    configuration validates; every interface another installer owns is present (the gate
-    toolchain, the measure tools, the router, each listed model's agent program, and each declared
-    service active); the credential helper is installed beside this interpreter; every routed
-    checkout exists; and the landing inputs (red-line policy, authority-bearing paths, holds) read."""
+    configuration validates and every rendered hook dispatches; every interface another installer
+    owns is usable as what it is (each program an executable regular file, the gate toolchain a
+    directory, each declared service active); every routed checkout is a git work tree; and the
+    landing inputs (red-line policy, authority-bearing paths, holds) read. Programs are checked with
+    access(2) as the identity running this command, so the deploy runs it as the worker."""
     check(path)
+    rendered = hooks(config, hook(path))
+    missing = [f"hook {where}" for where, argv in sorted(rendered.items())
+               if not dispatches(argv[len(hook(path)):])]
     interfaces = config["interfaces"]
     tools = cast(dict[str, str], interfaces["measure_tools"])
-    needed = {"gate_toolchain": Path(interfaces["gate_toolchain"]),
-              "router_command": Path(interfaces["router_command"][0]),
-              "credential_helper": Path(credential_helper(config, path).split(" ", 1)[0]),
-              **{f"measure_tools.{name}": Path(tool) for name, tool in tools.items()},
-              **programs(config["runner"]),
-              **{f"checkout {repo}": checkout_path(config, repo) / ".git" for repo in config["routes"]}}
-    # A bare program name is found on PATH; any other path must exist.
-    missing = sorted(name for name, need in needed.items()
-                     if not (shutil.which(str(need)) if len(need.parts) == 1 else need.exists()))
+    executables = {"router_command": Path(interfaces["router_command"][0]),
+                   "credential_helper": Path(credential_helper(config).split(" ", 1)[0]),
+                   **{f"measure_tools.{name}": Path(tool) for name, tool in tools.items()},
+                   **programs(config["runner"])}
+    # A bare program name is found on PATH (which itself requires an executable); any other path
+    # must be a regular file this identity may execute: present but unusable is not installed.
+    missing += sorted(name for name, need in executables.items()
+                      if not (shutil.which(str(need)) if len(need.parts) == 1
+                              else need.is_file() and os.access(need, os.X_OK)))
+    if not Path(interfaces["gate_toolchain"]).is_dir():
+        missing.append("gate_toolchain")
+    checkouts = {repo: checkout_path(config, repo) for repo in config["routes"]}
+    missing += [f"checkout {repo}" for repo, root in checkouts.items()
+                if not (root.is_dir() and (root / ".git").exists())]
     missing += [f"service {unit}" for unit in interfaces.get("services", []) if not is_active(unit)]
     if not missing:  # the landing inputs are read from the authority repository's checkout
         try:
@@ -482,7 +564,8 @@ def work_slot(path: Path, lane: str) -> int:
 def checkout(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     """Provision or verify every routed repository's checkout. One that fails is reported and
     left untargeted (intake counts its issues as unreadable); only when none succeeds is it refused."""
-    helper = credential_helper(config, path)
+    publish(config, path)
+    helper = credential_helper(config)
     done: dict[str, str] = {}
     failed: dict[str, str] = {}
     for repo, route in config["routes"].items():
@@ -496,7 +579,7 @@ def checkout(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     return {"checkouts": done, "failed": failed}
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def command_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="praxis", description=__doc__)
     parser.add_argument("--config", type=Path, default=os.environ.get(CONFIG_ENV),
                         help=f"host configuration (default: ${CONFIG_ENV})")
@@ -508,8 +591,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     steps.add_parser("checkout", help="provision or verify every routed repository's checkout")
     steps.add_parser("beat", help="send the liveness metric while the serve record is fresh")
     steps.add_parser("qualify", help="whether this installation can run (exit status)")
-    steps.add_parser("close", help="close one tracker issue found done (JSON request on stdin)")
-    steps.add_parser("policy", help="authorize one exact head (JSON payload on stdin)")
+    for name, step in STEPS.items():
+        hooked = steps.add_parser(name, help=step.help)
+        for index, _ in enumerate(step.arguments):
+            hooked.add_argument(f"argument{index}")
+    return parser
+
+
+def dispatches(argv: Sequence[str]) -> bool:
+    """Whether a hook's arguments (after the `--config` prefix) name a registered step this command
+    parses; qualification refuses a rendered hook that does not."""
+    try:
+        with redirect_stderr(io.StringIO()):
+            args = command_parser().parse_args(["--config", "-", *argv])
+    except SystemExit:
+        return False
+    return args.step in STEPS
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = command_parser()
     args = parser.parse_args(argv)
     if args.step == "config" and args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
@@ -525,8 +626,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return serve(path)
     if args.step == "work":
         return work_slot(path, args.lane)
-    if args.step == "policy":
-        return run_step(lambda: authorize(load(path), json.load(sys.stdin)))
     if args.step == "config":
         try:
             result = check(path) if args.action == "check" else runtime(load(path), hook(path))
@@ -545,8 +644,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.step == "qualify":
             result = qualify(load(path), path)
         else:
-            config = load(path)
-            result = github.close_issue(tracker_transport(config), config["tracker"], json.load(sys.stdin))
+            result = STEPS[args.step].run(load(path), args)
     except Exception as exc:  # noqa: BLE001 - one masked summary; credential text never reaches a journal.
         print(json.dumps({"step": args.step, "error": failure_summary(exc)}), file=sys.stderr)
         return 1

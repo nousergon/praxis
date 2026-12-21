@@ -1,6 +1,7 @@
 """The operator's host configuration: one file, every host path and hook derived from it."""
 import io
 import json
+import os
 import secrets
 import signal
 import subprocess
@@ -11,10 +12,12 @@ from typing import Any, cast
 
 import pytest
 import yaml
+from nousergon_lib.github_app import CredentialConfig
 
 from praxis import host
 from praxis.adapters import checkout
 from praxis.process import PAUSES, Refusal, memory_room, work
+from praxis.records import PUSH_PERMISSIONS, ROUTE_SETTINGS, Route, app_grants
 
 #: Deployment-shaped values are generated per run, so no fixture reads as a real parameter or bucket.
 FIXTURE = secrets.token_hex(4)
@@ -26,11 +29,7 @@ CONFIG: dict[str, object] = {
     "region": "test-region-1",
     "tracker": "example/tracker",
     "dsn_parameter": DSN_PARAMETER,
-    "github_app": {"owner": "example", "ssm_prefix": f"/{FIXTURE}/app/",
-                   "modes": {"push": {"permissions": {"contents": "write"}, "repositories": ["app", "ops"]},
-                             "issues": {"permissions": {"issues": "write"}, "repositories": ["tracker"]}}},
-    "push_mode": "push",
-    "tracker_mode": "issues",
+    "github_app": {"owner": "example", "ssm_prefix": f"/{FIXTURE}/app/"},
     "heartbeat_destination": f"s3://{FIXTURE}/heartbeat/",
     "heartbeat_metric": {"namespace": f"{FIXTURE}/Infra", "name": "praxis_heartbeat"},
     "intake": {"ready_label": "ready", "priority_labels": ["P0", "P1"], "stale_after_hours": 48},
@@ -38,11 +37,10 @@ CONFIG: dict[str, object] = {
                    "measure_tools": {"ruff": "/srv/tools/ruff", "basedpyright": "/srv/tools/basedpyright",
                                      "python": "/srv/tools/python"},
                    "router_command": ["python", "-m", "router"]},
-    "landing": {"redline_policy": "/srv/config/redline-policy.yaml", "repository": "example/ops",
+    "landing": {"redline_policy": "redline-policy.yaml", "repository": "example/ops",
                 "holds": "governance/holds.json", "restrictions": "governance/restrictions.json",
                 "approver": "example-approver", "agent_login": "example-app[bot]"},
-    "routes": {"example/app": {"gate": ["publication"], "public": True},
-               "example/ops": {"gate": ["credentials", "box"], "queue": True, "box": ["make", "check"]}},
+    "routes": {"example/app": {"public": True}, "example/ops": {"base": "develop", "queue": True}},
     "excluded": {"example/trading": "propose-only"},
     "runner": {"command_timeout_seconds": 900, "lease_seconds": 3900,
                "sweep_day": {"timezone_name": "UTC", "start_hour": 0},
@@ -56,6 +54,26 @@ def write(tmp_path: Path, config: dict[str, object]) -> Path:
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
+
+
+def test_the_red_line_policy_swaps_and_rolls_back_with_the_release_that_holds_the_config(
+        tmp_path: Path) -> None:
+    """Read from a checkout that advances on fetch, the policy would change under a running release;
+    resolved beside the configuration file, it is the one the release shipped, through each swap
+    of `current` and back."""
+    releases: dict[str, Path] = {}
+    for name in ("old", "new"):
+        directory = tmp_path / "releases" / name / "config"
+        directory.mkdir(parents=True)
+        write(directory, CONFIG)
+        releases[name] = directory / "redline-policy.yaml"
+    current = tmp_path / "current"
+    for name in ("old", "new", "old"):
+        swap = tmp_path / "current.next"
+        swap.symlink_to(tmp_path / "releases" / name)
+        swap.replace(current)
+        config = host.load(current / "config" / "config.yaml")
+        assert config["landing"]["redline_policy"] == str(releases[name].resolve())
 
 
 def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
@@ -73,22 +91,21 @@ def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
     assert "lease must cover all four command timeouts" in capsys.readouterr().err
 
 
-def test_every_rendered_hook_dispatches_to_a_step_of_this_command(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    """A hook the command cannot dispatch fails only when the runner first calls it, mid-item."""
-    path = write(tmp_path, CONFIG)
-    native = host.runtime(host.load(path), host.hook(path))["native"]
-    hooks = {key: value for key, value in native.items()
-             if key.endswith("_command") and key != "router_command"}
-    hooks |= {f"{repo} {key}": value for repo, route in native["routes"].items()
-              for key, value in route.items() if key in ("check", "landing_command")}
-    assert list(hooks) == ["close_command", "policy_command"]
-    monkeypatch.setattr(host, "authorize", lambda config, payload: {"head": payload["head"], "allowed": True})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"repo": "example/ops", "head": "h"})))
-    assert host.main(hooks["policy_command"][3:]) == 0
-    assert json.loads(capsys.readouterr().out) == {"head": "h", "allowed": True}
-    argv = hooks["close_command"]
-    assert argv[:3] == [sys.executable, "-m", "praxis.host"]
+def test_a_route_step_kind_is_configurable_exactly_when_it_is_registered_with_its_implementation() -> None:
+    """A route key that configures a step this command cannot run would qualify a host that fails
+    mid-item; a registered route step the schema refused could never be configured."""
+    route_keys = set(Route.__annotations__)
+    assert route_keys - ROUTE_SETTINGS == {name for name, step in host.STEPS.items() if step.scope == "route"}
+
+
+@pytest.mark.parametrize("step", ["gate", "box", "landing"])
+def test_a_route_configuring_an_unregistered_step_is_refused(tmp_path: Path, step: str) -> None:
+    with pytest.raises(ValueError, match=f"routes.example/app.{step}"):
+        host.load(write(tmp_path, {**CONFIG, "routes": {"example/app": {step: True}, "example/ops": {}}}))
+
+
+def close_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """A found-done tracker item for the `close` step, against a fake tracker."""
     calls: list[str] = []
 
     def transport(method: str, route: str, body: object = None) -> object:
@@ -98,8 +115,53 @@ def test_every_rendered_hook_dispatches_to_a_step_of_this_command(
     monkeypatch.setattr(host, "tracker_transport", lambda _config: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     request = {"repo": "tracker", "issue": 7, "comment": "done"}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
-    assert host.main(argv[3:]) == 0
-    assert json.loads(capsys.readouterr().out)["closed"] is True and calls
+    return calls
+
+
+def policy_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """An exact head for the `policy` step, against a stand-in authority check."""
+    calls: list[str] = []
+
+    def authorize(config: object, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(str(payload["head"]))
+        return {"head": payload["head"], "allowed": True, "red_line": ""}
+    monkeypatch.setattr(host, "authorize", authorize)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"repo": "example/ops", "head": "h"})))
+    return calls
+
+
+def queue_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """A queue route's pull request for the `queue` step's reconciliation, against a fake GitHub."""
+    calls: list[str] = []
+
+    def state(authority: object, transport: object, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(str(payload["pull"]))
+        return {"state": "open"}
+    monkeypatch.setattr(host.policy, "state", state)
+    monkeypatch.setattr(host, "repo_transport", lambda config, repo: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    payload = {"repo": "example/ops", "pull": 7, "head": "h"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    return calls
+
+
+#: One item per registered step kind; a newly registered kind fails the test below until it has one.
+ITEMS = {"close": close_item, "policy": policy_item, "queue": queue_item}
+
+
+def test_an_item_runs_through_every_registered_step_by_its_rendered_hook(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A rendered hook this command cannot run fails only when the runner first calls it, mid-item."""
+    path = write(tmp_path, CONFIG)
+    config, prefix = host.load(path), host.hook(path)
+    rendered = host.hooks(config, prefix)
+    assert set(ITEMS) == set(host.STEPS) and rendered
+    for where, argv in rendered.items():
+        name = argv[len(prefix)]
+        calls = ITEMS[name](monkeypatch)
+        assert argv[:len(prefix)] == prefix and host.dispatches(argv[len(prefix):]), where
+        assert host.main(argv[3:]) == 0 and calls, where
+        assert json.loads(capsys.readouterr().out)
+    assert not host.dispatches(["gate", "--repo", "example/app"])
 
 
 def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:
@@ -107,19 +169,17 @@ def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "config.yaml"
     text = yaml.safe_dump(CONFIG)
     path.write_text(text + "region: other-region\n")
-    with pytest.raises(ValueError, match="host configuration repeats the key region"):
+    with pytest.raises(ValueError, match="host configuration mapping repeats the key region"):
         host.load(path)
     path.write_text(text.replace("  lease_seconds: 3900\n", "  lease_seconds: 3900\n  lease_seconds: 9000\n"))
-    with pytest.raises(ValueError, match="host configuration repeats the key lease_seconds"):
+    with pytest.raises(ValueError, match="host configuration mapping repeats the key lease_seconds"):
         host.load(path)
 
 
 @pytest.mark.parametrize(("change", "reason"), [
-    ({"routes": {"example/app": {"gate": ["tests"], "public": True}}}, "public route must run"),
-    ({"routes": {"example/app": {"gate": ["box"]}, "example/ops": {"gate": ["tests"]}}}, "box gate step"),
-    ({"routes": {"example/app": {"gate": ["tests"]}, "other/app": {"gate": ["tests"]}}}, "share a checkout"),
-    ({"routes": {"example/app": {"gate": ["tests"]}}}, "exactly the push mode's repositories"),
-    ({"tracker_mode": "push"}, "tracker mode's repositories"),
+    ({"routes": {"example/app": {}, "other/app": {}}}, "share a checkout"),
+    ({"github_app": {"owner": "example", "ssm_prefix": "no-slash"}}, "ssm_prefix"),
+    ({"github_app": {"owner": "example", "ssm_prefix": "/p/", "modes": {}}}, "github_app.modes"),
     ({"excluded": {"example/app": "no"}}, "excluded repository has a route"),
     ({"landing": {**cast(dict[str, object], CONFIG["landing"]), "repository": "example/other"}},
      "landing authority repository must be routed"),
@@ -241,7 +301,7 @@ def test_checkout_answers_only_through_the_app_helper(tmp_path: Path) -> None:
 def test_a_host_with_no_provisionable_checkout_refuses_to_start(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """One unreachable repository is reported and left untargeted; none at all is a refusal."""
-    path = write(tmp_path, CONFIG)
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
 
     def fail(url: str, root: Path, **_options: object) -> Path:
         raise Refusal("configured checkout has a different origin")
@@ -279,31 +339,51 @@ def test_qualify_names_each_missing_interface_and_checkout(tmp_path: Path) -> No
     assert {"gate_toolchain", "checkout example/app", "measure_tools.ruff"} <= set(answer["missing"])
 
 
-def test_qualify_refuses_a_missing_agent_cli_a_stopped_service_and_unreadable_landing_data(
+def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unreadable_landing_data(
         tmp_path: Path) -> None:
     """The box platform another installer owns (an agent CLI, the egress proxy) and the landing
-    inputs fail the deploy's qualification instead of the first item that needs them."""
+    inputs fail the deploy's qualification instead of the first item that needs them. A program
+    that is present but not executable, or a toolchain that is a file, is as unusable as a missing
+    one: existence alone would qualify an installation whose first item then fails."""
     root = tmp_path / "state"
     tools = tmp_path / "tools"
     tools.mkdir()
     for name in ("ruff", "basedpyright", "python", "router", "agent"):
-        (tools / name).touch()
+        (tools / name).touch(mode=0o755)
+    (tools / "unusable").touch(mode=0o644)
     for repo in ("app", "ops"):
         (root / "repos" / repo / ".git").mkdir(parents=True)
     runner = cast(dict[str, Any], CONFIG["runner"])
     agent = {"draft_argv": [str(tools / "agent")], "review_argv": [str(tools / "agent")]}
     models = {"m": {**runner["models"]["m"], **agent, "review_argv": [str(tmp_path / "gone")]},
-              "r": {**runner["models"]["r"], **agent}}
+              "r": {**runner["models"]["r"], **agent, "review_argv": [str(tools / "unusable")]}}
+    interfaces = {"gate_toolchain": str(tools / "ruff"), "router_command": [str(tools / "router")],
+                  "measure_tools": {k: str(tools / k) for k in ("ruff", "basedpyright", "python")},
+                  "services": ["proxy.service"]}
     config = {**CONFIG, "state_root": str(root), "runner": {**runner, "models": models},
-              "interfaces": {"gate_toolchain": str(tools), "router_command": [str(tools / "router")],
-                             "measure_tools": {k: str(tools / k) for k in ("ruff", "basedpyright", "python")},
-                             "services": ["proxy.service"]}}
+              "interfaces": interfaces}
     path = write(tmp_path, config)
-    helper = Path(host.credential_helper(host.load(path), path).split(" ")[0])
-    if not helper.exists():
+    helper = Path(host.credential_helper(host.load(path)).split(" ")[0])
+    if not (helper.is_file() and os.access(helper, os.X_OK)):
         pytest.skip("the credential helper is not installed beside this interpreter")
     answer = host.qualify(host.load(path), path, is_active=lambda unit: False)
-    assert answer["missing"] == ["model m.review_argv", "service proxy.service"]
-    models["m"]["review_argv"] = [str(tools / "agent")]
+    assert answer["missing"] == ["model m.review_argv", "model r.review_argv", "gate_toolchain",
+                                 "service proxy.service"]
+    for row in models.values():
+        row["review_argv"] = [str(tools / "agent")]
+    interfaces["gate_toolchain"] = str(tools)
     answer = host.qualify(host.load(write(tmp_path, config)), path, is_active=lambda unit: True)
     assert answer["qualified"] is False and answer["missing"][0].startswith("landing: ")
+
+
+def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_path: Path) -> None:
+    """A second, hand-kept repository list drifts from the routes: a token for an unrouted repository,
+    or a routed one that cannot push."""
+    config = host.load(write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")}))
+    grants = app_grants(config)
+    assert grants.modes["push"].repositories == ["app", "ops"]
+    assert dict(grants.modes["push"].permissions) == PUSH_PERMISSIONS
+    assert grants.modes["tracker"].repositories == ["tracker"]
+    host.publish(config, tmp_path / "c.yaml")
+    written = CredentialConfig.load(str(host.grants_file(config)))
+    assert written == grants and str(host.grants_file(config)) in host.credential_helper(config)
