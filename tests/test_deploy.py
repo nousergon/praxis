@@ -24,7 +24,7 @@ class Host:
         self.fail_once: set[str] = set()
         self.pids = iter(["7"] * 100)
         self.calls: list[str] = []
-        spec: dict[str, Any] = {
+        self.spec: dict[str, Any] = {
             "user": "worker", "group": "worker", "home": str(tmp_path / "home"), "root": str(self.root),
             "python": "/usr/bin/python3", "health_seconds": 0,
             "source": {"repository": "example/host-config", "checkout": str(self.checkout),
@@ -32,7 +32,7 @@ class Host:
                        "credential_mode": "deploy"},
             "service": {"Slice": "batch.slice", "TimeoutStopSec": "70min"},
         }
-        self.config: HostConfigSpec = HOST_CONFIG.validate_python({**CONFIG, "deploy": spec})
+        self.config: HostConfigSpec = HOST_CONFIG.validate_python({**CONFIG, "deploy": self.spec})
 
     def run(self, argv: Sequence[str]) -> str:
         line = " ".join(argv)
@@ -136,9 +136,8 @@ def test_the_worker_unit_takes_its_identity_from_config_and_keeps_its_sandbox(tm
     worker = deploy.units(host.config)[deploy.WORKER]
     assert "User=worker\nGroup=worker\n" in worker and "Slice=batch.slice\n" in worker
     assert "ProtectSystem=strict\n" in worker and "NoNewPrivileges=yes\n" in worker
-    spec = host.config.get("deploy")
-    assert spec is not None
-    weakened: Any = {**host.config, "deploy": {**spec, "service": {"ProtectSystem": "no"}}}
+    weaker = {**host.spec, "service": {"ProtectSystem": "no"}}
+    weakened = HOST_CONFIG.validate_python({**CONFIG, "deploy": weaker})
     with pytest.raises(ValueError, match="ProtectSystem"):
         _ = deploy.units(weakened)
 

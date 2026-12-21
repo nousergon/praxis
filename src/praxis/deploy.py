@@ -11,6 +11,7 @@ one JSON line; each run publishes one check envelope (`nousergon_lib.fleet_check
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import shlex
 import shutil
@@ -20,6 +21,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from praxis.process import CommandFailed, failure_tail
 from praxis.records import Deploy, HostConfigSpec
@@ -33,9 +35,11 @@ TIMERS = (TIMER, BEAT_TIMER)
 #: The envelope's declared cadence: a restart waits for the worker to drain, so a healthy deploy can
 #: run past the timer's five minutes; the console marks the envelope stale only past this.
 CADENCE_MINUTES = 90
+#: The liveness metric of a run that ends with the configuration repository's head running.
+METRIC = "praxis_deploy_ok"
 #: Directives the rendered worker unit sets itself, so an operator's `unit`/`service` cannot
-#: replace its identity, command or sandbox.
-SET = frozenset({"Description", "After", "Wants", "Type", "User", "Group", "WorkingDirectory", "Environment",
+#: replace its identity, command or sandbox. Ordering and dependencies (`After`, `Requires`) add.
+SET = frozenset({"Description", "Type", "User", "Group", "WorkingDirectory", "Environment",
                  "ExecStart", "Restart", "RestartSec", "KillMode", "LimitCORE", "NoNewPrivileges",
                  "PrivateTmp", "ProtectSystem", "ProtectHome", "ReadWritePaths", "ProtectKernelModules",
                  "LockPersonality", "RestrictRealtime"})
@@ -52,10 +56,20 @@ def run_command(argv: Sequence[str]) -> str:
     return done.stdout.strip()
 
 
-def publish_envelope(status: str, summary: str) -> None:
-    from nousergon_lib.fleet_check_result import emit_result  # pyright: ignore[reportUnknownVariableType]
-    _ = emit_result(check_id="praxis_deploy", label="Praxis deploy", status=status, summary=summary,
-                    cadence_minutes=CADENCE_MINUTES)
+def publisher(config: HostConfigSpec) -> Publish:
+    """The run's two signals: the check envelope the console renders, and, for a run that ends with
+    main running, one `METRIC` datapoint in the heartbeat namespace. An off-host alarm on that
+    metric's absence pages for a deploy that fails or stops running, even with the host down."""
+    def publish(status: str, summary: str) -> None:
+        from nousergon_lib.fleet_check_result import emit_result  # pyright: ignore[reportUnknownVariableType]
+        _ = emit_result(check_id="praxis_deploy", label="Praxis deploy", status=status, summary=summary,
+                        cadence_minutes=CADENCE_MINUTES)
+        if status == "ok":
+            boto3: Any = importlib.import_module("boto3")
+            boto3.client("cloudwatch", region_name=config["region"]).put_metric_data(
+                Namespace=config["heartbeat_metric"]["namespace"],
+                MetricData=[{"MetricName": METRIC, "Value": 1, "Unit": "Count"}])
+    return publish
 
 
 def section(config: HostConfigSpec) -> Deploy:
@@ -255,7 +269,7 @@ class Deployer:
         return "ok", f"{commit[:12]} deployed"
 
 
-def main(config: HostConfigSpec, *, render: Path | None, publish: Publish = publish_envelope,
+def main(config: HostConfigSpec, *, render: Path | None, publish: Publish | None = None,
          deployer: Deployer | None = None) -> int:
     """`praxis deploy`: reconcile once, or with `--render DIR` write this release's units there."""
     _ = section(config)
@@ -272,5 +286,5 @@ def main(config: HostConfigSpec, *, render: Path | None, publish: Publish = publ
         deployer.log("deploy", "failed", reason=str(failure))
         summary = f"deploy failed: {type(failure).__name__}"
     finally:
-        publish(status, summary)
+        (publish or publisher(config))(status, summary)
     return 0 if status == "ok" else 1
