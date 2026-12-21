@@ -249,7 +249,7 @@ def test_checkout_answers_only_through_the_app_helper(tmp_path: Path) -> None:
 def test_a_host_with_no_provisionable_checkout_refuses_to_start(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """One unreachable repository is reported and left untargeted; none at all is a refusal."""
-    path = write(tmp_path, CONFIG)
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
 
     def fail(url: str, root: Path, **_options: object) -> Path:
         raise Refusal("configured checkout has a different origin")
