@@ -1,4 +1,5 @@
 """The operator's host configuration: one file, every host path and hook derived from it."""
+import base64
 import io
 import itertools
 import json
@@ -46,7 +47,6 @@ CONFIG: dict[str, object] = {
                    "measure_tools": {"ruff": "/srv/tools/ruff", "basedpyright": "/srv/tools/basedpyright",
                                      "python": "/srv/tools/python"},
                    "router_command": ["python", "-m", "router"]},
-    "landing": {"redline_policy": "redline-policy.yaml"},
     "routes": {"example/app": {"public": True}, "example/ops": {"base": "develop", "queue": True}},
     "excluded": {"example/trading": "propose-only"},
     "runner": RUNNER,
@@ -60,24 +60,12 @@ def write(tmp_path: Path, config: dict[str, object]) -> Path:
     return path
 
 
-def test_the_red_line_policy_swaps_and_rolls_back_with_the_release_that_holds_the_config(
-        tmp_path: Path) -> None:
-    """Read from a checkout that advances on fetch, the policy would change under a running release;
-    resolved beside the configuration file, it is the one the release shipped, through each swap
-    of `current` and back."""
-    releases: dict[str, Path] = {}
-    for name in ("old", "new"):
-        directory = tmp_path / "releases" / name / "config"
-        directory.mkdir(parents=True)
-        write(directory, CONFIG)
-        releases[name] = directory / "redline-policy.yaml"
-    current = tmp_path / "current"
-    for name in ("old", "new", "old"):
-        swap = tmp_path / "current.next"
-        swap.symlink_to(tmp_path / "releases" / name)
-        swap.replace(current)
-        config = host.load(current / "config" / "config.yaml")
-        assert config["landing"]["redline_policy"] == str(releases[name].resolve())
+def test_red_line_policy_paths_are_route_local(tmp_path: Path) -> None:
+    config = {**CONFIG, "routes": {"example/app": {"policy_file": "gate/policy.yaml",
+                                                  "authority_inventory": "gate/authority.json"}}}
+    route = host.load(write(tmp_path, config))["routes"]["example/app"]
+    assert route.get("policy_file") == "gate/policy.yaml"
+    assert route.get("authority_inventory") == "gate/authority.json"
 
 
 def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
@@ -406,7 +394,30 @@ def test_an_unreadable_red_line_policy_fails_every_intake_tick_and_the_host_goes
     cannot read: progress never advances, health is unhealthy and the heartbeat (the page) stops."""
     root = str(tmp_path / "state")
     path = write(tmp_path, {**CONFIG, "state_root": root, "runner": {**RUNNER, "slots": {}}})
-    (tmp_path / "redline-policy.yaml").write_text("schema_version: 2\n")
+    base = "a" * 40
+
+    def send(method: str, path: str, body: dict[str, Any] | None) -> object:
+        assert method == "GET"
+        if path == "/repos/example/app/branches/main":
+            return {"commit": {"sha": base}}
+        assert path == f"/repos/example/app/contents/redline-policy.yaml?ref={base}"
+        content = base64.b64encode(b"schema_version: 2\n").decode()
+        return {"type": "file", "encoding": "base64", "content": content}
+
+    def repo_transport(config: host.HostConfigSpec, repo: str) -> host.github.Transport:
+        return send
+
+    def tracker_transport(config: host.HostConfigSpec) -> host.github.Transport:
+        return send
+
+    def intake(config: host.intake.Config, *args: object, **kwargs: object) -> dict[str, int]:
+        config.classify("example/app", ["app.py"], "t", "", [])
+        pytest.fail("unreadable policy must refuse before work enters ready")
+
+    monkeypatch.setattr(host, "repo_transport", repo_transport)
+    monkeypatch.setattr(host, "tracker_transport", tracker_transport)
+    monkeypatch.setattr(host.intake, "intake", intake)
+
     def stale(row: dict[str, Any]) -> bool:
         return row["failed_ticks"] >= host.PROGRESS_TICKS
 
@@ -530,3 +541,29 @@ def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_pat
     host.publish(config, tmp_path / "c.yaml")
     written = CredentialConfig.load(str(host.grants_file(config)))
     assert written == grants and str(host.grants_file(config)) in host.credential_helper(config)
+
+
+
+def test_unavailable_repository_policy_transport_refuses_classification(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(config: host.HostConfigSpec, repo: str) -> host.github.Transport:
+        raise host.github.GitHubError("HTTP 403", 403)
+
+    monkeypatch.setattr(host, "repo_transport", denied)
+    config = host.load(write(tmp_path, CONFIG))
+    with pytest.raises(host.policy.Unavailable) as refusal:
+        host.redline_policy(config)("example/app", "a" * 40)
+    assert str(refusal.value) == "red-line policy transport unavailable (GitHubError)"
+
+
+
+def test_an_unreadable_target_branch_refuses_the_pre_draft_policy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(config: host.HostConfigSpec, repo: str) -> host.github.Transport:
+        raise host.github.GitHubError("HTTP 403", 403)
+
+    monkeypatch.setattr(host, "repo_transport", denied)
+    config = host.load(write(tmp_path, CONFIG))
+    with pytest.raises(host.policy.Unavailable) as refusal:
+        host.branch_policy(config, "example/app")
+    assert str(refusal.value) == "red-line target base unavailable (GitHubError)"

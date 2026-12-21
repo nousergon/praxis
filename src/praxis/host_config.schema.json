@@ -200,22 +200,6 @@
       "type": "object"
     },
     "JsonValue": {},
-    "LandingAuthority": {
-      "additionalProperties": false,
-      "description": "What may land (`policy`): the shared red-line classifier's policy file.",
-      "properties": {
-        "redline_policy": {
-          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
-          "title": "Redline Policy",
-          "type": "string"
-        }
-      },
-      "required": [
-        "redline_policy"
-      ],
-      "title": "LandingAuthority",
-      "type": "object"
-    },
     "LaneRule": {
       "additionalProperties": false,
       "description": "One work policy lane: its name and scope.",
@@ -369,9 +353,19 @@
       "additionalProperties": false,
       "description": "One target repository's route. Only what differs from the default is written: the base and\ntarget branch default to `main`.",
       "properties": {
+        "authority_inventory": {
+          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
+          "title": "Authority Inventory",
+          "type": "string"
+        },
         "base": {
           "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
           "title": "Base",
+          "type": "string"
+        },
+        "policy_file": {
+          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
+          "title": "Policy File",
           "type": "string"
         },
         "public": {
@@ -672,9 +666,6 @@
     "interfaces": {
       "$ref": "#/$defs/Interfaces"
     },
-    "landing": {
-      "$ref": "#/$defs/LandingAuthority"
-    },
     "publication_patterns": {
       "patternProperties": {
         "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]": {
@@ -724,7 +715,6 @@
     "heartbeat_metric",
     "intake",
     "interfaces",
-    "landing",
     "routes",
     "runner",
     "adapters"
