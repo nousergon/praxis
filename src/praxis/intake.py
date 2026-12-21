@@ -27,6 +27,9 @@ REQUEUE_REASON = "requeued at once after a failed attempt, with its failure note
 STALE_NEEDS_FIX = "stale needs_fix"
 ADOPTED = "adopted from old sweep"
 TRACKER_UNREADABLE = "tracker unreadable"
+#: An issue's red-line marks before it is drafted, from (target repository, declared files, title,
+#: body, labels). It raises when it cannot classify: the tick fails, and the failed-tick alarm pages.
+Classifier = Callable[[str, list[str], str, str, list[str]], list[Mark]]
 DEFAULT_MAX_ISSUE_SIZE = 10
 
 
@@ -61,7 +64,6 @@ class Config:
     urgent_labels: tuple[str, ...]
     priority_labels: tuple[str, ...]
     unpushable: tuple[str, ...] = ()
-    classifier_command: tuple[str, ...] = ()
     excluded_targets: frozenset[str] = frozenset()
     first_issues: frozenset[int] = frozenset()
     frozen_list: Path | None = None
@@ -70,6 +72,8 @@ class Config:
     stale_recovery: StaleRecovery | None = None
     max_issue_size: int = DEFAULT_MAX_ISSUE_SIZE
     base_refs: Mapping[str, str] = field(default_factory=dict[str, str])
+    #: The red-line reading of an issue before it is drafted (`policy.issue_classifier`).
+    classify: Classifier = field(kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.max_issue_size) is not int or self.max_issue_size < 1:
@@ -116,23 +120,6 @@ def _labels(issue: Mapping[str, Any]) -> list[str]:
             raise github.GitHubError("invalid tracker label name")
         names.append(name)
     return names
-
-
-def red_line_marks(issue: Mapping[str, Any], files: list[str], command: tuple[str, ...]) -> list[Mark]:
-    """Run the operator classifier with JSON {title, body, labels, files}. Read a JSON boolean."""
-    if not command:
-        return [issue_spec.UNCLASSIFIED_MARK]
-    try:
-        payload = {"title": issue.get("title") or "", "body": issue.get("body") or "",
-                   "labels": _labels(issue), "files": files}
-        result = subprocess.run(command, input=json.dumps(payload), capture_output=True, text=True,
-                                check=True, timeout=30)
-        decision: object = json.loads(result.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return [issue_spec.UNCLASSIFIED_MARK]
-    if not isinstance(decision, bool):
-        return [issue_spec.UNCLASSIFIED_MARK]
-    return [issue_spec.RED_LINE_MARK] if decision else []
 
 
 def ready_issues(transport: github.Transport, tracker: str, ready_label: str) -> list[dict[str, Any]]:
@@ -328,9 +315,8 @@ def _classify(
             return "replacement specification declares a protected file"
 
     target = specification.target_repo or specification.repo
-    marks = red_line_marks(issue, specification.files, config.classifier_command)
-    if issue_spec.UNCLASSIFIED_MARK in marks:
-        return issue_spec.UNCLASSIFIED_MARK
+    marks = config.classify(target, specification.files, str(issue.get("title") or ""),
+                            str(issue.get("body") or ""), _labels(issue))
     if over_cap(targets[target], specification.files):
         marks.append(issue_spec.OVER_TOOL_CAP_MARK)
     if key is not None:

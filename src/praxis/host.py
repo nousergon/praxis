@@ -374,7 +374,7 @@ def environment(config: HostConfigSpec) -> str:
     return digest.hexdigest()[:16]
 
 
-def intake_config(config: HostConfigSpec) -> intake.Config:
+def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake.Config:
     settings = config["intake"]
     frozen = settings.get("frozen_list")
     return intake.Config(
@@ -383,13 +383,12 @@ def intake_config(config: HostConfigSpec) -> intake.Config:
         stale_after=timedelta(hours=settings["stale_after_hours"]),
         ready_label=settings["ready_label"], urgent_labels=tuple(settings.get("urgent_labels", ())),
         priority_labels=tuple(settings["priority_labels"]), unpushable=tuple(settings.get("unpushable", ())),
-        classifier_command=tuple(settings.get("classifier_command", ())),
         excluded_targets=frozenset(config.get("excluded", {})),
         frozen_list=Path(frozen) if frozen else None,
         frozen_adoption_note=settings.get("frozen_adoption_note", ""),
         max_issue_size=settings.get("max_issue_size", intake.DEFAULT_MAX_ISSUE_SIZE),
         base_refs={repo: f"refs/remotes/origin/{route.get('base', 'main')}"
-                   for repo, route in config["routes"].items()})
+                   for repo, route in config["routes"].items()}, classify=classify)
 
 
 def drafts(document: dict[str, Any], lane: str) -> bool:
@@ -401,7 +400,9 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
          lanes: dict[int, str]) -> dict[str, int]:
     """Admit and requeue from the tracker, then wake the slots it left claimable work for."""
     ledger = Ledger(os.environ[DSN_ENV], calendar=SweepCalendar(**document["sweep_day"]))
-    counts = intake.intake(intake_config(config), ledger, tracker_transport(config),
+    # The landing policy classifies intake too; an unreadable one fails the tick (`policy.Unavailable`).
+    classify = policy.issue_classifier(authority(config))
+    counts = intake.intake(intake_config(config, classify), ledger, tracker_transport(config),
                            environment=environment(config))
     woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
                          agent_jobs=bool(counts.get("agent jobs queued")),

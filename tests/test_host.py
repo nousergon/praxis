@@ -246,6 +246,8 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     reconciled: dict[str, list[dict[str, Any]]] = {"example/ops": []}
     monkeypatch.setattr(host, "approve", lambda _config: reconciled)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    classifier = host.policy.issue_classifier
+    monkeypatch.setattr(host.policy, "issue_classifier", lambda _authority: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
     counts["admitted"] = 1
@@ -255,6 +257,10 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     # failed-tick alarm sees it rather than a log line nobody reads.
     reconciled["example/ops"] = [{"pull": 7, "auto_merge": False, "reason": "not reconciled (gone)"}]
     with pytest.raises(GitHubError, match="1 agent pull requests not reconciled"):
+        host.tick(config, document, {0: slot}, {0: "m"})
+    # So does a red-line policy intake cannot read: no item is admitted unclassified.
+    monkeypatch.setattr(host.policy, "issue_classifier", classifier)
+    with pytest.raises(host.policy.Unavailable, match="red-line policy unreadable"):
         host.tick(config, document, {0: slot}, {0: "m"})
 
 

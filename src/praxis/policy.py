@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from nousergon_lib.redline import Finding, RedLinePolicy, classify_git, load_policy
+from nousergon_lib.redline import Finding, RedLinePolicy, classify_git, classify_issue, load_policy
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from praxis.adapters import SHA
@@ -37,6 +37,7 @@ from praxis.github import (
     withdraw,
 )
 from praxis.issue_spec import RED_LINE_MARK, UNCLASSIFIED_MARK
+from praxis.records import Mark
 
 
 class Unavailable(RuntimeError):
@@ -168,6 +169,19 @@ class Authority:
                     for found in classify_git(root, repo.rsplit("/", 1)[-1], sha, policy, authority=bearing)]
         except (OSError, subprocess.SubprocessError) as exc:
             raise Unavailable(f"the range could not be classified ({type(exc).__name__})") from None
+
+
+def issue_classifier(authority: Authority) -> Callable[[str, list[str], str, str, list[str]], list[Mark]]:
+    """Intake's red-line reading of an issue before it is drafted (`intake.Classifier`): the same
+    policy file and authority-bearing paths as landing, over the issue's declared files, labels and
+    text (`nousergon_lib.redline.classify_issue`). Raises `Unavailable` when either cannot be read."""
+    found, restricted = authority.policy(), authority.restricted()
+
+    def marks(repo: str, files: list[str], title: str, body: str, labels: list[str]) -> list[Mark]:
+        findings = classify_issue(repo.rsplit("/", 1)[-1], files, found, title=title, body=body,
+                                  labels=labels, authority=restricted.bearing(repo))
+        return [RED_LINE_MARK] if findings else []
+    return marks
 
 
 def lines(findings: list[Finding]) -> list[int]:

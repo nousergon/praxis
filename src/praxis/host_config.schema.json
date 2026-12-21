@@ -111,15 +111,6 @@
       "additionalProperties": false,
       "description": "Tracker admission policy (`intake.Config`): labels from highest to lowest priority.",
       "properties": {
-        "classifier_command": {
-          "items": {
-            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Classifier Command",
-          "type": "array"
-        },
         "frozen_adoption_note": {
           "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
           "title": "Frozen Adoption Note",
