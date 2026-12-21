@@ -38,7 +38,7 @@ class Host:
             "python": "/usr/bin/python3", "health_seconds": 0,
             "release": {"version": "1.0", "lock_sha256": ""},
             "source": {"repository": "example/host-config", "checkout": str(self.checkout),
-                       "config": "praxis/config.yaml", "credential_mode": "deploy"},
+                       "config": "praxis/config.yaml"},
             "service": {"Slice": "batch.slice", "TimeoutStopSec": "70min"},
         }
 
@@ -201,3 +201,14 @@ def test_the_worker_unit_takes_its_identity_from_config_and_keeps_its_sandbox(tm
     host.spec["service"] = {"ProtectSystem": "no"}
     with pytest.raises(ValueError, match="ProtectSystem"):
         _ = deploy.units(host.config)
+
+
+def test_the_deploy_credential_can_only_read_its_source_repository(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    grants = yaml.safe_load((host.root / "github-app.yaml").read_text())["github_app"]["modes"]
+    assert grants["deploy"] == {"permissions": {"contents": "read"}, "repositories": ["host-config"]}
+    assert any("--mode deploy" in line for line in host.calls)
+    host.spec["source"]["repository"] = "elsewhere/host-config"
+    with pytest.raises(ValueError, match="deploy source"):
+        _ = host.config

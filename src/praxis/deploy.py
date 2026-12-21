@@ -26,8 +26,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, TypedDict
 
+import yaml
+
 from praxis.process import CommandFailed, failure_summary, failure_tail
-from praxis.records import Deploy, HostConfigSpec
+from praxis.records import DEPLOY_MODE, Deploy, HostConfigSpec, app_grants
 from praxis.records import DeployRelease as Release
 from praxis.release_channel import HOST_LOCK as LOCK
 from praxis.release_channel import RELEASES
@@ -183,10 +185,14 @@ class Deployer:
 
     def fetch(self) -> str:
         """Check out the source branch's head; the checkout is created on first use."""
+        from praxis import host
         source = self.spec["source"]
         repo = source["checkout"]
-        helper = shlex.join([str(self.bin / "git-credential-github-app"), "--config",
-                             str(Path(repo) / source["config"]), "--mode", source["credential_mode"]])
+        grants = Path(self.spec["root"]) / "github-app.yaml"  # the derived grants, deploy mode included
+        derived = app_grants(self.config).model_dump(exclude_none=True)
+        host.write(grants, yaml.safe_dump({"github_app": derived}))
+        helper = shlex.join([str(self.bin / "git-credential-github-app"), "--config", str(grants),
+                             "--mode", DEPLOY_MODE])
         if not Path(repo, ".git").exists():
             _ = self.run(["git", "init", "--quiet", repo])
         _ = self.run(["git", "-C", repo, "-c", "credential.helper=", "-c", f"credential.helper=!{helper}",
