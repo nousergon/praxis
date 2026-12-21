@@ -252,7 +252,6 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     reconciled: dict[str, list[dict[str, Any]]] = {"example/ops": []}
     monkeypatch.setattr(host, "approve", lambda _config: reconciled)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    classifier = host.policy.issue_classifier
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _authority: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
@@ -263,10 +262,6 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     # (and the heartbeat) sees it rather than a log line nobody reads.
     reconciled["example/ops"] = [{"pull": 7, "auto_merge": False, "reason": "not reconciled (gone)"}]
     with pytest.raises(GitHubError, match="1 agent pull requests not reconciled"):
-        host.tick(config, document, {0: slot}, {0: "m"})
-    # So does a red-line policy intake cannot read: no item is admitted unclassified.
-    monkeypatch.setattr(host.policy, "issue_classifier", classifier)
-    with pytest.raises(host.policy.Unavailable, match="red-line policy unreadable"):
         host.tick(config, document, {0: slot}, {0: "m"})
 
 
@@ -414,6 +409,28 @@ def test_a_live_host_whose_intake_ticks_all_fail_is_unhealthy_and_sends_no_heart
     state = host.beat(config, metrics, now=written["at"])
     assert state["live"] and not state["progress"] and not state["healthy"] and not metrics.sent
     assert state["outcome"] == "unhealthy" and host.main(["--config", str(path), "health"]) == 1
+
+
+def test_an_unreadable_red_line_policy_fails_every_intake_tick_and_the_host_goes_unhealthy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a classifier intake once marked every item unclassified and the tick still succeeded,
+    so no signal fired while the restricted lanes starved. The real tick now raises on a policy it
+    cannot read: progress never advances, health is unhealthy and the heartbeat (the page) stops."""
+    root = str(tmp_path / "state")
+    path = write(tmp_path, {**CONFIG, "state_root": root, "runner": {**RUNNER, "slots": {}}})
+    (tmp_path / "redline-policy.yaml").write_text("schema_version: 2\n")
+    def stale(row: dict[str, Any]) -> bool:
+        return row["failed_ticks"] >= host.PROGRESS_TICKS
+
+    written = serve_until(path, monkeypatch, stale, host.tick)
+    # The tick report names the reason through the one failure-summary path, whether the tick raises
+    # or reports its intake step as an error.
+    assert written["progress_at"] is None
+    assert "Unavailable: red-line policy unreadable (ValidationError)" in written["tick_outcome"]
+    metrics = FakeMetrics()
+    state = host.beat(host.load(path), metrics, now=written["at"])
+    assert state["live"] and not state["progress"] and not state["healthy"] and not metrics.sent
+    assert host.main(["--config", str(path), "health"]) == 1
 
 
 def test_the_heartbeat_needs_a_live_loop_and_a_recent_intake(
