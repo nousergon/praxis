@@ -16,7 +16,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `canary.py` | Canary item selection, scheduling, rearming, requeue decisions, run orchestration and versioned receipts with operator-supplied adapters |
 | `work_policy.py` | Resolving a validated work policy's lane scopes and orders over configured execution settings, shared by the runner and native adapters |
 | `gate.py` | Landing gate binding policy, trusted-base Actions workflow reading, lint and test execution, typing scope and memory-kill classification |
-| `records.py` | Typed boundaries for work policy, ledger items, refused drafts and their SARIF-style locations, review and drafter answers, the tagged landing gate document, child step failures, done checks, replacement records and filing receipts, and pytest report-log lines. Owns validation, typed refusal codes and published JSON Schema generation, including the operator's host configuration |
+| `records.py` | Typed boundaries for work policy, ledger items, refused drafts and their SARIF-style locations, review and drafter answers, the tagged landing gate document, child step failures, done checks, replacement records and filing receipts, and pytest report-log lines. Owns validation, typed refusal codes and published JSON Schema generation, including the operator's host configuration and the GitHub App grants derived from its routes |
 | `intake.py` | Tracker admission against the issue contract and Git base, held specification refresh before requeue, operator-authorized infrastructure recovery, and refusal and stale-row counts |
 | `issue_spec.py` | Issue contract and JSON Schema, issue-body sections, repository targeting, intake marks and the refile record marker shared by GitHub retry lookup and ordinary intake |
 | `release_channel.py` | Release eligibility from GitHub CI, tested-wheel identity, and published release verification |
@@ -32,7 +32,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `telemetry.py` | Content-free call receipts: each call's receipt, the spool and its drain to Postgres (the agent heartbeat and log line are `nousergon_lib.agent_heartbeat`) |
 | `sweep_day.py` | The configured sweep calendar day |
 | `qualify.py` | Installation qualification, including spend freshness, route and setup checks, registry validation, authority checks and qualification receipts |
-| `host.py` | The operator's `praxis` command: host configuration loading (`records.HostConfig`), the runtime document with every host path and hook derived from it, the ledger DSN read by SSM parameter name, GitHub App tokens by mode, the always-on `serve` (slots, intake tick and wake, its serve record), `work`, `beat` (liveness while that record is fresh), `qualify` (installation readiness), `checkout` and `close`; only hooks it dispatches are rendered |
+| `host.py` | The operator's `praxis` command: host configuration loading (`records.HostConfig`), the runtime document with every host path and hook derived from it, the ledger DSN read by SSM parameter name, the one registry of hooked step kinds (`STEPS`) that rendering, dispatch and qualification read, GitHub App tokens by mode, the always-on `serve` (slots, intake tick and wake, its serve record), `work`, `beat` (liveness while that record is fresh), `qualify` (installation readiness), `checkout` and `close`; only hooks it dispatches are rendered |
 
 ## How it runs
 
