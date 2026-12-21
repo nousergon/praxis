@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 import pytest
 import yaml
@@ -20,7 +20,6 @@ from nousergon_lib.github_app import CredentialConfig
 
 from praxis import host
 from praxis.adapters import checkout
-from praxis.github import GitHubError
 from praxis.process import PAUSES, Refusal, memory_room, work
 from praxis.records import PUSH_PERMISSIONS, ROUTE_SETTINGS, Route, app_grants
 
@@ -47,9 +46,7 @@ CONFIG: dict[str, object] = {
                    "measure_tools": {"ruff": "/srv/tools/ruff", "basedpyright": "/srv/tools/basedpyright",
                                      "python": "/srv/tools/python"},
                    "router_command": ["python", "-m", "router"]},
-    "landing": {"redline_policy": "redline-policy.yaml", "repository": "example/ops",
-                "holds": "governance/holds.json", "restrictions": "governance/restrictions.json",
-                "approver": "example-approver", "agent_login": "example-app[bot]"},
+    "landing": {"redline_policy": "redline-policy.yaml"},
     "routes": {"example/app": {"public": True}, "example/ops": {"base": "develop", "queue": True}},
     "excluded": {"example/trading": "propose-only"},
     "runner": RUNNER,
@@ -137,10 +134,10 @@ def policy_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 def queue_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """A queue route's pull request for the `queue` step's reconciliation, against a fake GitHub."""
+    """A queue route's pull request for the `queue` step's state read, against a fake GitHub."""
     calls: list[str] = []
 
-    def state(authority: object, transport: object, payload: dict[str, Any]) -> dict[str, Any]:
+    def state(transport: object, payload: dict[str, Any]) -> dict[str, Any]:
         calls.append(str(payload["pull"]))
         return {"state": "open"}
     monkeypatch.setattr(host.policy, "state", state)
@@ -187,8 +184,6 @@ def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:
     ({"github_app": {"owner": "example", "ssm_prefix": "no-slash"}}, "ssm_prefix"),
     ({"github_app": {"owner": "example", "ssm_prefix": "/p/", "modes": {}}}, "github_app.modes"),
     ({"excluded": {"example/app": "no"}}, "excluded repository has a route"),
-    ({"landing": {**cast(dict[str, object], CONFIG["landing"]), "repository": "example/other"}},
-     "landing authority repository must be routed"),
     ({"tracker": "other/tracker"}, "belong to the GitHub App owner"),
     ({"dsn_parameter": "postgresql://user:secret@host/db"}, "dsn_parameter"),
     ({"state_root": "relative/root"}, "paths must be absolute"),
@@ -250,30 +245,12 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host.intake, "intake", intake)
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    reconciled: dict[str, list[dict[str, Any]]] = {"example/ops": []}
-    monkeypatch.setattr(host, "approve", lambda _config: reconciled)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host.policy, "issue_classifier", lambda _authority: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
     counts["admitted"] = 1
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 1
     assert slot.signals == [signal.SIGUSR1]
-    # A pull request left armed against authority it could not re-check fails the tick, so health
-    # (and the heartbeat) sees it rather than a log line nobody reads.
-    reconciled["example/ops"] = [{"pull": 6, "auto_merge": True, "reason": "auto_merge"},
-                                 {"pull": 7, "auto_merge": False, "reason": "held: freeze"}]
-    assert host.tick(config, document, {0: slot}, {0: "m"})["queue"] == {
-        "status": "ok", "armed": 1, "held": 1, "unreconciled": 0}
-    reconciled["example/ops"].append({"pull": 8, "auto_merge": False, "reason": "not reconciled (gone)"})
-    with pytest.raises(GitHubError, match="queue reconciliation failed: 1 not reconciled"):
-        host.tick(config, document, {0: slot}, {0: "m"})
-
-    def unreadable(_config: object) -> dict[str, Any]:
-        raise GitHubError("the pull request list could not be read")
-    monkeypatch.setattr(host, "approve", unreadable)
-    assert host.reconcile(config)["unreconciled"] == -1
-    with pytest.raises(GitHubError, match="queue reconciliation failed: -1 not reconciled"):
-        host.tick(config, document, {0: slot}, {0: "m"})
 
 
 def test_an_idle_slot_rests_until_woken_and_a_failed_pass_does_not_end_it() -> None:
@@ -553,14 +530,3 @@ def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_pat
     host.publish(config, tmp_path / "c.yaml")
     written = CredentialConfig.load(str(host.grants_file(config)))
     assert written == grants and str(host.grants_file(config)) in host.credential_helper(config)
-
-
-def test_the_merge_group_check_exits_unreadable_for_anything_but_a_loaded_queue_route(
-        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """A required check that errors as a deny or an allow would hide a broken configuration: every
-    failure before the authority check is exit 2, the fail-closed status the workflow reports."""
-    path = write(tmp_path, CONFIG)
-    group = ["merge-group", "--base", "a" * 40, "--head", "b" * 40, "--repo"]
-    assert host.main(["--config", str(path), *group, "example/app"]) == 2
-    assert json.loads(capsys.readouterr().out)["reason"] == "not a queue route"
-    assert host.main(["--config", str(tmp_path / "absent.yaml"), *group, "example/ops"]) == 2
