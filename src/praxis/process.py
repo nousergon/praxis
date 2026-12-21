@@ -213,6 +213,17 @@ class GateNotStarted(RuntimeError):
 GITHUB_STEPS = frozenset({"land", "state", "file", "redesign"})
 
 
+def release_tools() -> tuple[dict[str, Path], list[str]]:
+    """The release's measure executables and router argv, from the running interpreter's venv.
+
+    Keep the interpreter path as invoked: resolving its symlink can leave the venv.
+    """
+    bin_dir = Path(sys.executable).parent
+    return {name: bin_dir / name for name in ("ruff", "basedpyright", "python")}, [
+        sys.executable, "-m", "krepis.router",
+    ]
+
+
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
     """The allow-listed parent environment plus the named extra variables, for a step's child process.
     Git never prompts: a credential it cannot get fails the command instead of waiting on a terminal."""

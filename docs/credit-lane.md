@@ -9,11 +9,11 @@ and its drafts need a review of the exact commit by a model of another family.
 Configure `draft` and `review` explicitly from the model table below; with no table,
 no model runs. `--lane` selects an enabled drafter and cannot enable a disabled one.
 
-The native adapter requires these operator-owned settings:
+Praxis runs the Krepis router from its release environment. The native adapter requires these
+operator-owned settings:
 
 | Setting | Contract |
 | --- | --- |
-| `router_command` | Executable argv for Krepis router, version 0.59.134 or newer (`messages`, `messages --check`) |
 | `router_context` | Resolver execution context |
 | `router_registry` | Local registry path passed only to the resolver |
 | `trace_spool` | Durable writable directory shared by adapters and runner |

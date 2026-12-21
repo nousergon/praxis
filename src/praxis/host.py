@@ -55,6 +55,7 @@ from praxis.process import (
     credential_failure,
     failure_summary,
     memory_room,
+    release_tools,
     seconds_until_tick,
     start_workers,
     wake_workers,
@@ -303,8 +304,6 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "gate_runs_spool": str(root / GATE_RUNS),
         "router_registry": str(root / "model-registry.yaml"),
         "gate_toolchain": interfaces["gate_toolchain"],
-        "measure_tools": dict(interfaces["measure_tools"]),
-        "router_command": interfaces["router_command"],
         "github": {"tracker_repo": config["tracker"], "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API)},
         **{key: argv for key, argv in rendered.items() if " " not in key},
@@ -734,8 +733,8 @@ def active(unit: str) -> bool:
 def qualify(config: HostConfigSpec, path: Path, *,
             is_active: Callable[[str], bool] = active) -> dict[str, Any]:
     """Whether this installation can run, without a model call or a database write: the
-    configuration validates and every rendered hook dispatches; every interface another installer
-    owns is usable as what it is (each program an executable regular file, the gate toolchain a
+    configuration validates and every rendered hook dispatches; the running release's tools and
+    the host interfaces are usable (each program an executable regular file, the gate toolchain a
     directory, each declared service active); every routed checkout is a Git work tree with the
     configured commit identity; and the red-line policy for each routed target reads at its base.
     Programs are checked with access(2) as the identity running this command, so the deploy runs it
@@ -745,10 +744,10 @@ def qualify(config: HostConfigSpec, path: Path, *,
     missing = [f"hook {where}" for where, argv in sorted(rendered.items())
                if not dispatches(argv[len(hook(path)):])]
     interfaces = config["interfaces"]
-    tools = cast(dict[str, str], interfaces["measure_tools"])
-    executables = {"router_command": Path(interfaces["router_command"][0]),
+    tools, router = release_tools()
+    executables = {"router_command": Path(router[0]),
                    "credential_helper": Path(credential_helper(config).split(" ", 1)[0]),
-                   **{f"measure_tools.{name}": Path(tool) for name, tool in tools.items()},
+                   **{f"measure_tools.{name}": tool for name, tool in tools.items()},
                    **programs(config["runner"])}
     # A bare program name is found on PATH (which itself requires an executable); any other path
     # must be a regular file this identity may execute: present but unusable is not installed.

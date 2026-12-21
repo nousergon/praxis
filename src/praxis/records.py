@@ -791,20 +791,10 @@ class AppIdentity(TypedDict):
 
 
 @with_config(CLOSED)
-class MeasureTools(TypedDict):
-    """The lint and type tools the measure step runs."""
-    ruff: HostPath
-    basedpyright: HostPath
-    python: HostPath
-
-
-@with_config(CLOSED)
 class Interfaces(TypedDict):
     """What another installer puts on the host and Praxis only calls: named here, checked by
     qualification, never installed or imported by Praxis."""
     gate_toolchain: HostPath
-    measure_tools: MeasureTools
-    router_command: Argv
     #: systemd units another installer runs that the worker needs active (e.g. the egress proxy).
     services: NotRequired[list[Text]]
 
