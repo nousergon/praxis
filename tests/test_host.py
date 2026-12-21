@@ -19,7 +19,7 @@ import yaml
 from nousergon_lib.github_app import CredentialConfig
 from test_runner_ledger import ledger as ledger
 
-from praxis import gate, host, metrics
+from praxis import adapters, gate, host, metrics
 from praxis.adapters import checkout
 from praxis.ledger import Ledger
 from praxis.process import PAUSES, Refusal, memory_room, work
@@ -667,7 +667,8 @@ def test_qualify_names_each_missing_interface_and_checkout(tmp_path: Path) -> No
     path = write(tmp_path, CONFIG)
     answer = host.qualify(host.load(path), path)
     assert answer["qualified"] is False
-    assert {"gate_toolchain", "checkout example/app", "measure_tools.ruff"} <= set(answer["missing"])
+    assert {"gate_toolchain", "measure_tools.ruff"} <= set(answer["missing"])
+    assert "checkout example/app: configured checkout is not a readable repository" in answer["missing"]
 
 
 class Unreadable:
@@ -704,17 +705,30 @@ def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unrea
     assert '"step": "alert_intake", "outcome": "error"' in capsys.readouterr().err
 
 
-def test_a_checkout_qualifies_only_when_git_itself_takes_it_as_a_work_tree(tmp_path: Path) -> None:
-    """Any `.git` entry passed an existence check: a malformed file or an empty directory would
-    qualify, and the first git command on the first item would fail."""
-    good, file, empty = tmp_path / "good", tmp_path / "file", tmp_path / "empty"
-    subprocess.run(["git", "init", "-q", str(good)], check=True)
+def repository(root: Path, origin: str) -> Path:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "remote", "add", "origin", origin], check=True)
+    return root
+
+
+def test_a_checkout_qualifies_only_as_the_routes_own_repository_by_gits_answer(tmp_path: Path) -> None:
+    """Any `.git` entry, or any valid work tree, passed before: a malformed file, an empty
+    directory, a subdirectory, or another repository's checkout would qualify, and the first item
+    would fail or land in the wrong repository. Qualify re-reads the identity `checkout` set."""
+    url = host.checkout_url("example/app")
+    good = repository(tmp_path / "good", url)
+    other = repository(tmp_path / "other", host.checkout_url("example/other"))
+    file, empty = tmp_path / "file", tmp_path / "empty"
     file.mkdir()
     (file / ".git").write_text("not a gitdir pointer\n")
     (empty / ".git").mkdir(parents=True)
     (good / "sub").mkdir()
-    assert host.work_tree(good)
-    assert not any(host.work_tree(root) for root in (file, empty, good / "sub", tmp_path / "absent"))
+    adapters.verify_checkout(good, url)
+    for root, reason in ((file, "not a readable repository"), (empty, "not a readable repository"),
+                         (tmp_path / "absent", "not a readable repository"),
+                         (good / "sub", "not a repository root"), (other, "has a different origin")):
+        with pytest.raises(Refusal, match=reason):
+            adapters.verify_checkout(root, url)
 
 
 def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unreadable_landing_data(
@@ -729,8 +743,8 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
     for name in ("ruff", "basedpyright", "python", "router", "agent"):
         (tools / name).touch(mode=0o755)
     (tools / "unusable").touch(mode=0o644)
-    for repo in ("app", "ops"):
-        subprocess.run(["git", "init", "-q", str(root / "repos" / repo)], check=True)
+    repository(root / "repos" / "app", host.checkout_url("example/app"))
+    repository(root / "repos" / "ops", host.checkout_url("example/other"))
     runner = cast(dict[str, Any], CONFIG["runner"])
     agent = {"draft_argv": [str(tools / "agent")], "review_argv": [str(tools / "agent")]}
     models = {"m": {**runner["models"]["m"], **agent, "review_argv": [str(tmp_path / "gone")]},
@@ -746,7 +760,10 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
         pytest.skip("the credential helper is not installed beside this interpreter")
     answer = host.qualify(host.load(path), path, is_active=lambda unit: False)
     assert answer["missing"] == ["model m.review_argv", "model r.review_argv", "gate_toolchain",
+                                 "checkout example/ops: configured checkout has a different origin",
                                  "service proxy.service"]
+    subprocess.run(["git", "-C", str(root / "repos" / "ops"), "remote", "set-url", "origin",
+                    host.checkout_url("example/ops")], check=True)
     for row in models.values():
         row["review_argv"] = [str(tools / "agent")]
     interfaces["gate_toolchain"] = str(tools)

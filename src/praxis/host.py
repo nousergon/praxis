@@ -135,6 +135,11 @@ def hook(path: Path) -> list[str]:
     return [sys.executable, "-m", "praxis.host", "--config", str(path.resolve())]
 
 
+def checkout_url(repo: str) -> str:
+    """The one origin a routed repository's checkout has."""
+    return f"https://{GIT_HOST}/{repo}.git"
+
+
 def checkout_path(config: HostConfigSpec, repo: str) -> Path:
     """The one place a routed repository's checkout lives."""
     return Path(config["state_root"]) / "repos" / repo.split("/")[1]
@@ -703,22 +708,6 @@ def active(unit: str) -> bool:
     return ran.returncode == 0
 
 
-def work_tree(root: Path) -> bool:
-    """Whether git itself, run as this identity, takes `root` as the top of a work tree with a
-    readable git directory: any `.git` entry is not a repository, and an unowned one is refused by
-    git's own `safe.directory` check, as the worker's every git command would be."""
-    if not root.is_dir():
-        return False
-    try:
-        ran = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-inside-work-tree", "--show-toplevel",
-                              "--git-dir"], check=False, capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    lines = ran.stdout.split("\n")
-    return (ran.returncode == 0 and len(lines) >= 3 and lines[0] == "true"
-            and Path(lines[1]).resolve() == root.resolve() and bool(lines[2]))
-
-
 def qualify(config: HostConfigSpec, path: Path, *,
             is_active: Callable[[str], bool] = active) -> dict[str, Any]:
     """Whether this installation can run, without a model call or a database write: the
@@ -744,7 +733,11 @@ def qualify(config: HostConfigSpec, path: Path, *,
                               else need.is_file() and os.access(need, os.X_OK)))
     if not Path(interfaces["gate_toolchain"]).is_dir():
         missing.append("gate_toolchain")
-    missing += [f"checkout {repo}" for repo in config["routes"] if not work_tree(checkout_path(config, repo))]
+    for repo in config["routes"]:  # the identity `checkout` established, re-read as the worker
+        try:
+            adapters.verify_checkout(checkout_path(config, repo), checkout_url(repo))
+        except Refusal as exc:
+            missing.append(f"checkout {repo}: {exc}")
     missing += [f"service {unit}" for unit in interfaces.get("services", []) if not is_active(unit)]
     if not missing:  # the landing inputs are read from the authority repository's checkout
         try:
@@ -856,7 +849,7 @@ def checkout(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     failed: dict[str, str] = {}
     for repo, route in config["routes"].items():
         try:
-            done[repo] = str(adapters.checkout(f"https://{GIT_HOST}/{repo}.git", checkout_path(config, repo),
+            done[repo] = str(adapters.checkout(checkout_url(repo), checkout_path(config, repo),
                                                base=route.get("base", "main"), helper=helper))
         except Exception as exc:  # noqa: BLE001 - reported by type; the next run retries.
             failed[repo] = failure_summary(exc)
