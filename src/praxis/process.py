@@ -13,7 +13,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Protocol, TypeVar, cast
 
-from nousergon_lib.github_app import CredentialRefused, GitHubAppTokenError
+from nousergon_lib.github_app import CredentialError
 
 import praxis
 from praxis.records import CredentialFailure, GateReasonCode, GateRefusal, StepFailure
@@ -240,10 +240,8 @@ def credential_failure(exc: BaseException) -> CredentialFailure | None:
     (`nousergon_lib.github_app.mode_token`); None for any other failure."""
     if isinstance(exc, CommandFailed):
         return exc.credential
-    if isinstance(exc, CredentialRefused):
-        return CredentialFailure(outcome="refused", reason=str(exc))  # a stable code, never a token
-    if isinstance(exc, GitHubAppTokenError):
-        return CredentialFailure(outcome="mint_failed", reason="mint")  # status only, as the helper logs
+    if isinstance(exc, CredentialError):  # the helper's own sanitized pair; never the message
+        return CredentialFailure(outcome=exc.outcome, reason=exc.reason)
     return None
 
 

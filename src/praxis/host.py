@@ -480,6 +480,15 @@ def drafts(document: dict[str, Any], lane: str) -> bool:
     return lane in draft_order(document, datetime.now(UTC), table(document.get("models")))
 
 
+def failed_step(exc: BaseException) -> dict[str, Any]:
+    """A tick step's failure report: its masked summary and, when a GitHub App token was refused or
+    not minted, the sanitized `credential_<outcome>:<reason>` the `credential-tick` condition pages."""
+    report: dict[str, Any] = {"outcome": "error", "error": failure_summary(exc)}
+    if (credential := credential_failure(exc)) is not None:
+        report["credential"] = f"{credential.code}:{credential.reason}"
+    return report
+
+
 def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[int, WorkerProcess],
          lanes: dict[int, str]) -> dict[str, Any]:
     """Admit and requeue from the tracker and wake the slots it left claimable work for; reconcile
@@ -495,9 +504,7 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
         try:
             reports[name] = {"outcome": "ok", **run()}
         except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
-            reports[name] = {"outcome": "error", "error": failure_summary(exc)}
-            if (credential := credential_failure(exc)) is not None:
-                reports[name]["credential"] = f"{credential.code}:{credential.reason}"
+            reports[name] = failed_step(exc)
         log(run_id, name, str(reports[name].get("status", reports[name]["outcome"])), "praxis-serve")
 
     def admit() -> dict[str, Any]:

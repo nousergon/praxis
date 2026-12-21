@@ -6,7 +6,7 @@ import json
 import secrets
 import subprocess
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,15 +14,24 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from nousergon_lib import github_app
 from test_runner_ledger import _must_claim, issue  # pyright: ignore[reportPrivateUsage]
 from test_runner_ledger import ledger as ledger
 
-from praxis import metrics, process
+from praxis import host, metrics, process
 from praxis.adapters import GitAdapters
 from praxis.budget import Meter
 from praxis.ledger import AGENT_JOB_FAILED, Ledger
 from praxis.process import CommandFailed
-from praxis.records import ALERT_CONDITIONS, METRICS, AlertCondition, MetricsSpec, StepFailure, validated
+from praxis.records import (
+    ALERT_CONDITIONS,
+    METRICS,
+    AlertCondition,
+    MetricsSpec,
+    StepFailure,
+    default_conditions,
+    validated,
+)
 from praxis.run import chain_error
 
 LINK = "https://console.example/page/metrics"
@@ -193,21 +202,33 @@ def git_host() -> Iterator[str]:
     server.shutdown()
 
 
-@pytest.mark.parametrize(("outcome", "reason", "code"), [
-    pytest.param("refused", "repo_not_allowed", "credential_refused",
-                 marks=pytest.mark.reason("credential_refused")),
-    pytest.param("mint_failed", "mint", "credential_mint_failed",
-                 marks=pytest.mark.reason("credential_mint_failed")),
-])
-def test_a_worker_push_whose_credential_was_refused_records_its_code_and_pages_it_without_the_token(
-        ledger: Ledger, tmp_path: Path, git_host: str, outcome: str, reason: str, code: str) -> None:
-    """lib#649: a push whose GitHub App token the helper refused or could not mint read as a bare
-    `git exited 128`, a draft failure that spent the item's retry and paged nothing. The helper's
-    sanitized event is typed through the step boundary into the item's reason code and evidence,
-    and the declared condition pages it with the helper's reason code, never any token text."""
+def _worker_failure(ledger: Ledger, number: int, step: Callable[[], object]) -> None:
+    """One worker step failing in its child (`process.run_step`), read back by the parent as
+    `run.CommandAdapters` does, and recorded on item `number` as the runner records a chain error."""
+    child = io.StringIO()
+    with redirect_stdout(child):
+        assert process.run_step(step) == 1
+    failure = StepFailure.model_validate_json(child.getvalue())
+    parent = CommandFailed("python", 1, failure.failure, credential=failure.credential)
+    why, evidence = chain_error("draft", parent)
+    ledger.admit(issue(number))
+    ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=why,
+                   chain_error=True, evidence=evidence)
+
+
+@pytest.mark.reason("credential_refused")
+@pytest.mark.reason("credential_mint_failed")
+def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport_without_the_token(
+        ledger: Ledger, tmp_path: Path, git_host: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """lib#649: a deploy datapoint observes only the deploy mode, so a worker push or tracker token
+    the App refused or could not mint read as a bare `git exited 128` or tick error and paged
+    nothing. Every mode's failure is one class (`nousergon_lib.github_app.CredentialError`, or the
+    helper's event for a Git command); its sanitized outcome and reason reach the alert transport
+    through the packaged conditions, and no token or provider text does."""
     token = "ghs_" + secrets.token_hex(18)
+    # A worker push: Git's helper refuses the repository (its one event on stderr).
     helper = tmp_path / "git-credential-github-app"
-    event = f"git-credential-github-app: op=get mode=push repo=app outcome={outcome} reason={reason}"
+    event = "git-credential-github-app: op=get mode=push repo=app outcome=refused reason=repo_not_allowed"
     helper.write_text(f"#!/bin/sh\n# {token}\ncat >/dev/null\necho '{event}' >&2\nexit 1\n")
     helper.chmod(0o755)
     tree = tmp_path / "tree"
@@ -219,24 +240,35 @@ def test_a_worker_push_whose_credential_was_refused_records_its_code_and_pages_i
             tree, "-c", "credential.helper=", "-c", f"credential.helper={helper}", "push", git_host,
             "HEAD:refs/heads/b")
 
-    def draft() -> object:
+    def push() -> object:
         raise pushed.value
+    _worker_failure(ledger, 1, push)
+    # A worker's in-process token: the real mint fails, and GitHub's error body echoes the token.
+    grants = github_app.CredentialConfig.model_validate({
+        "owner": "example", "ssm_prefix": f"/{secrets.token_hex(4)}/",
+        "modes": {"issues": {"permissions": {"issues": "write"}, "repositories": ["tracker"]}}})
 
-    child = io.StringIO()
-    with redirect_stdout(child):
-        assert process.run_step(draft) == 1
-    failure = StepFailure.model_validate_json(child.getvalue())  # the parent's read (`run.CommandAdapters`)
-    parent = CommandFailed("python", 1, failure.failure, credential=failure.credential)
-    why, evidence = chain_error("draft", parent)
-    ledger.admit(issue())
-    ledger.advance(_must_claim(ledger), "needs_fix", reason=why, chain_error=True, evidence=evidence)
-    assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == code
-    ledger.execute(metrics.SCHEMA)
-    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
-    rule = declared({"credential": {"metric": "chain_24h", "match": "^credential_", "each": True,
-                                    "above": 0}})
-    fired = metrics.evaluate(rule, found, detail, LINK)
-    assert [row["key"] for row in fired] == [f"credential:{code}:{reason}"]
-    recorded = json.dumps([why, evidence, fired, ledger.get("example/project", 1)["history"]], default=str)
-    assert token not in recorded and "password" not in recorded
+    def provider_error(**_: object) -> str:
+        raise github_app.GitHubAppTokenError(f"HTTP 401: {token} rejected", status=401)
+    monkeypatch.setattr(github_app, "installation_token", provider_error)
+    _worker_failure(ledger, 2, lambda: github_app.mode_token(grants, "issues", "tracker"))
+    # The tick's tracker token, refused before any mint.
+    with pytest.raises(github_app.CredentialError) as tracker:
+        github_app.mode_token(grants, "issues", "other")
+    reports = {"intake": host.failed_step(tracker.value)}
+    assert [ledger.get("example/project", n)["history"][-1]["reason_code"] for n in (1, 2)] == [
+        "credential_refused", "credential_mint_failed"]
 
+    store, sent = Store({}), list[dict[str, object]]()
+
+    def publish(message: str, **fields: object) -> None:
+        sent.append({"message": message, **fields})
+    metrics.tick(SPEC, default_conditions(), ledger, store.write, publish, meters={}, reports=reports,
+                 now=datetime.now(UTC))
+    assert sorted(str(s["dedup_key"]) for s in sent if "credential" in str(s["dedup_key"])) == [
+        "producer:credential-refused:credential_mint_failed:mint",
+        "producer:credential-refused:credential_refused:repo_not_allowed",
+        "producer:credential-tick:intake:credential_refused:repo_not_allowed"]
+    published = json.dumps([sent, ledger.execute("SELECT history FROM praxis.issue_ledger"),
+                            {k: v.decode() for k, v in store.files.items()}], default=str)
+    assert token not in published and "rejected" not in published and "password" not in published
