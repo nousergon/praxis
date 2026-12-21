@@ -39,7 +39,7 @@ from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
 
-from praxis import adapters, alerts, github, intake, sandbox
+from praxis import adapters, alerts, deploy, github, intake, sandbox
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
 from praxis.gate import exit_status, judge
@@ -533,8 +533,8 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
         progress_at = written.get("progress_at")
         configured = list(written.get("workers", []))
     except (OSError, ValueError, KeyError, TypeError):
-        return {"mode": mode, "healthy": False, "pid": None, "live": False, "progress": False,
-                "started": False, "passed": False, "drained": False, "slots": [],
+        return {"mode": mode, "healthy": False, "pid": None, "release": None, "live": False,
+                "progress": False, "started": False, "passed": False, "drained": False, "slots": [],
                 "reason": "no readable serve record"}
     progress = fresh(progress_at, now, PROGRESS_SECONDS)
     window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
@@ -545,7 +545,8 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     backlog = sandbox.backlog(Path(config["state_root"]) / GATE_RUNS, now)
     drained = backlog.oldest_seconds is None or backlog.oldest_seconds <= window
     return {"mode": mode, "healthy": live and started if ready else live and progress and passed and drained,
-            "pid": pid, "live": live, "progress": progress, "started": started, "passed": passed,
+            "pid": pid, "release": written.get("release"), "live": live, "progress": progress,
+            "started": started, "passed": passed,
             "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0),
             "drained": drained, "spool_files": backlog.files,
             "oldest_spool_age_seconds": backlog.oldest_seconds}
@@ -591,9 +592,12 @@ def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
 def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | None = None) -> int:
     """The always-on service: start each configured slot within the memory its cgroup allows,
     restart one that exits, run the tick on its grid and beat each minute. SIGTERM stops every slot
-    after its item in hand, beating while they drain."""
+    after its item in hand, beating while they drain. Its record names the configuration file this
+    process started from, resolved through any link once (`release`), so a deployer can tell an
+    older process still running from the release it linked since."""
     config = load(path)
     os.environ[DSN_ENV] = dsn(config)
+    release = os.path.realpath(path)
 
     def slot(index: int, lane: str) -> subprocess.Popen[bytes]:
         return subprocess.Popen([*hook(path), "work", "--lane", lane, "--slot", str(index)])
@@ -627,16 +631,16 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
         alive = sum(process.poll() is None for process in processes.values())
         workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
         prune(config, lanes)
-        record(config, {"slots": len(lanes), "workers": workers, "alive": alive, "held": held,
-                        "tick": int(last_tick), "tick_outcome": outcome, "progress_at": progress_at,
-                        "failed_ticks": failed_ticks, "draining": False})
+        record(config, {"release": release, "slots": len(lanes), "workers": workers, "alive": alive,
+                        "held": held, "tick": int(last_tick), "tick_outcome": outcome,
+                        "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": False})
         STOP.wait(LOOP_SECONDS)
     for process in processes.values():
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
     # Draining keeps the record fresh, so a long item in hand never reads as a dead service.
     while alive := sum(process.poll() is None for process in processes.values()):
-        record(config, {"workers": workers, "alive": alive, "progress_at": progress_at,
+        record(config, {"release": release, "workers": workers, "alive": alive, "progress_at": progress_at,
                         "failed_ticks": failed_ticks, "draining": True})
         time.sleep(LOOP_SECONDS)
     return 0
@@ -712,6 +716,13 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("health", help="whether every slot is progressing (read only)").add_argument(
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
     steps.add_parser("qualify", help="whether this installation can run (exit status)")
+    deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
+    deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
+    deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
+    deploy_step.add_argument("--alarm", type=Path,
+                             help="with --contract: check this CloudWatch alarm definition (JSON) against it")
+    deploy_step.add_argument("--namespace",
+                             help="with --contract and no --config: the heartbeat_metric namespace")
     for name, step in STEPS.items():
         if step.scope == "tick":
             continue
@@ -741,6 +752,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.step == "config" and args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
         return 0
+    if args.step == "deploy" and (args.alarm or args.namespace) and not args.contract:
+        parser.error("--alarm and --namespace apply only to deploy --contract")
+    if args.step == "deploy" and args.namespace:
+        if args.config is not None:  # one home: with a configuration, its heartbeat namespace
+            parser.error("--namespace replaces --config; give one")
+        return deploy.describe(args.namespace, args.alarm)
     if args.config is None:
         parser.error(f"--config or ${CONFIG_ENV} is required")
     path = Path(args.config)
@@ -748,6 +765,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         # One home for the region: every AWS client here and in each child reads it from this.
         region = load(path)["region"]
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = region
+    if args.step == "deploy" and args.contract:
+        return deploy.describe(load(path)["heartbeat_metric"]["namespace"], args.alarm)
+    if args.step == "deploy":
+        return deploy.main(load(path), render=args.render)
     if args.step == "serve":
         signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
         return serve(path)

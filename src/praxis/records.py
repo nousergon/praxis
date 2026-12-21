@@ -893,6 +893,51 @@ class Signals(TypedDict):
     alerts: Annotated[AlertIntakeSpec, AfterValidator(_prefixes)]
 
 
+#: A systemd directive name (`Slice`, `MemoryMax`) the operator adds to the worker unit.
+SystemdKey = Annotated[str, _Pattern(r"^[A-Z][A-Za-z]+$")]
+
+
+@with_config(CLOSED)
+class DeploySource(TypedDict):
+    """The operator's configuration repository: fetched by `praxis deploy`, checked out on the host."""
+    repository: FullRepo
+    branch: NotRequired[Text]
+    checkout: HostPath
+    #: This host configuration file, inside the checkout. The App reads the repository in the
+    #: derived `deploy` mode (`app_grants`).
+    config: RelativePath
+
+
+@with_config(CLOSED)
+class DeployRelease(TypedDict):
+    """The Praxis release a host runs: its version and the SHA-256 of its published host lock
+    (`praxis-host.lock`), which pins every transitive package by hash, the wheel's own included."""
+    version: Annotated[str, _Pattern(r"^[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$")]
+    lock_sha256: Annotated[str, _Pattern(r"^[0-9a-f]{64}$")]
+
+
+@with_config(CLOSED)
+class Deploy(TypedDict):
+    """How `praxis deploy` installs this host: the one definition of the worker's identity, the
+    release root (`releases/`, `venvs/`, `current`, `previous`, `activation.json`)
+    and the units rendered from them."""
+    user: Name
+    group: Name
+    #: The worker's home and working directory.
+    home: HostPath
+    root: HostPath
+    #: The interpreter each release's virtualenv is built with.
+    python: HostPath
+    release: DeployRelease
+    source: DeploySource
+    #: How long the restarted worker must stay up, on one main process, before a release counts.
+    health_seconds: NotRequired[Annotated[int, Field(ge=0)]]
+    #: Directives added to the worker unit's [Unit] and [Service] sections (dependencies, slice,
+    #: memory and stop bounds). A directive Praxis sets itself is refused (`deploy.SET`).
+    unit: NotRequired[dict[SystemdKey, Text]]
+    service: NotRequired[dict[SystemdKey, Text]]
+
+
 @with_config(CLOSED)
 class IntakeSettings(TypedDict):
     """Tracker admission policy (`intake.Config`): labels from highest to lowest priority."""
@@ -988,15 +1033,18 @@ class HostConfigSpec(TypedDict):
     adapters: AdapterSettings
     #: The budget step's evidence and the alert intake (absent: every meter unknown, no intake).
     signals: NotRequired[Signals]
+    deploy: NotRequired[Deploy]
 
 
 def _host(config: HostConfigSpec) -> HostConfigSpec:
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")
-    owners = {repo.split("/")[0] for repo in [*config["routes"], config["tracker"]]}
+    source = [config["deploy"]["source"]["repository"]] if "deploy" in config else []
+    owners = {repo.split("/")[0] for repo in [*config["routes"], config["tracker"], *source]}
     if owners != {config["github_app"]["owner"]}:
-        raise ValueError("every routed repository and the tracker must belong to the GitHub App owner")
+        raise ValueError("every routed repository, the tracker and the deploy source must belong to "
+                         "the GitHub App owner")
     app_grants(config)
     if config["routes"].keys() & config.get("excluded", {}).keys():
         raise ValueError("an excluded repository has a route")
@@ -1010,21 +1058,25 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
 
 HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
 #: The GitHub App modes a host uses, and the exact permissions each grants.
-PUSH_MODE, TRACKER_MODE = "push", "tracker"
+PUSH_MODE, TRACKER_MODE, DEPLOY_MODE = "push", "tracker", "deploy"
 PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "pull_requests": "write", "checks": "read"}
 TRACKER_PERMISSIONS = {"issues": "write"}
+DEPLOY_PERMISSIONS = {"contents": "read"}
 
 
 def app_grants(config: HostConfigSpec) -> CredentialConfig:
     """The App credential configuration, derived once from the validated host: the push mode may
-    mint only for the routed repositories, the tracker mode only for the tracker."""
+    mint only for the routed repositories, the tracker mode only for the tracker, and the deploy
+    mode only to read the deploy source."""
     app = config["github_app"]
-    return CredentialConfig.model_validate({
-        **app, "modes": {
-            PUSH_MODE: {"permissions": PUSH_PERMISSIONS,
-                        "repositories": [repo.split("/")[1] for repo in config["routes"]]},
-            TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
-                           "repositories": [config["tracker"].split("/")[1]]}}})
+    modes = {PUSH_MODE: {"permissions": PUSH_PERMISSIONS,
+                         "repositories": [repo.split("/")[1] for repo in config["routes"]]},
+             TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
+                            "repositories": [config["tracker"].split("/")[1]]}}
+    if "deploy" in config:
+        source = config["deploy"]["source"]["repository"]
+        modes[DEPLOY_MODE] = {"permissions": DEPLOY_PERMISSIONS, "repositories": [source.split("/")[1]]}
+    return CredentialConfig.model_validate({**app, "modes": modes})
 
 
 class GateHost(BaseModel):

@@ -491,6 +491,8 @@ def test_ready_passes_on_a_fresh_start_while_progress_health_fails_until_the_fir
     run_slot(config, 0, passed=False, now=now)
     ready = host.health(config, now=now, ready=True)
     assert ready["healthy"] and ready["mode"] == "ready" and ready["pid"] == os.getpid()
+    # The file serve started from, resolved: a deployer tells it from a release linked since.
+    assert ready["release"] == os.path.realpath(path)
     assert not host.health(config, now=now)["healthy"]
     assert host.main(["--config", str(path), "health", "--ready"]) == 0
     assert host.main(["--config", str(path), "health"]) == 1
