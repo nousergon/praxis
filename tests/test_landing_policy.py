@@ -52,7 +52,8 @@ def test_a_red_line_change_is_authorised_and_reported(
     def check(head: str) -> dict[str, object]:
         return dict(policy({"repo": "example/project", "base": base, "head": head,
                             "tracker_repo": "example/tracker", "tracker_issue": 1},
-                           root=root, ready_label="ready:work", classify=classify,
+                           root=root, ready_label="ready:work",
+                           finding=red_line(root, "example/project", base, head, classify),
                            declared_hold=declared_hold, read_issue=read_issue))
 
     assert check(head) == {"head": head, "allowed": True, "red_line": "review required"}
@@ -87,7 +88,7 @@ def test_found_done_gate_green_allows_only_the_evidenced_current_base_policy_che
         {"repo": "example/project", "base": base, "head": head, "tracker_repo": "example/tracker",
          "tracker_issue": 1, "found_done": change.get("found", found)},
         root=root, ready_label="ready:work", found_done_gate=change.get("enabled", True),
-        classify=lambda root, repo, sha: "",
+        finding="",
         declared_hold=lambda repo, now: str(change["held"]) if "held" in change else None,
         read_issue=lambda repo, issue: {"state": change.get("state", "OPEN"),
                                         "labels": change.get("labels", [{"name": "ready:work"}])},

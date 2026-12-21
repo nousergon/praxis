@@ -718,7 +718,7 @@ Argv = Annotated[list[Text], Field(min_length=1)]
 #: hook, dispatches it and qualifies it (`tests/test_host.py` holds the two sets equal). A route
 #: step is added to `Route` and to `host.STEPS` in one change, so a host can never configure a step
 #: this package cannot run: until then the closed record refuses it.
-ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer"})
+ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer", "policy_file", "authority_inventory"})
 
 
 @with_config(CLOSED)
@@ -732,14 +732,10 @@ class Route(TypedDict):
     trailer: NotRequired[Text]
     #: Lands under `policy`: opened with its red-line trailer and auto-merge on (`host.STEPS["queue"]`).
     queue: NotRequired[bool]
-
-
-@with_config(CLOSED)
-class LandingAuthority(TypedDict):
-    """What may land (`policy`): the shared red-line classifier's policy file."""
-    #: Relative to this configuration file's directory, so it ships, swaps and rolls back with the
-    #: release that holds the configuration.
-    redline_policy: RelativePath
+    #: Set when the target expects a policy file. A missing declared file is a refusal.
+    policy_file: NotRequired[RelativePath]
+    #: Optional authority export kept alongside the target's own code and read at its base.
+    authority_inventory: NotRequired[RelativePath]
 
 
 @with_config(CLOSED)
@@ -859,7 +855,6 @@ class HostConfigSpec(TypedDict):
     heartbeat_metric: HeartbeatMetric
     intake: IntakeSettings
     interfaces: Interfaces
-    landing: LandingAuthority
     routes: Annotated[dict[FullRepo, Route], Field(min_length=1)]
     #: Repositories intake never targets, each with the reason.
     excluded: NotRequired[dict[FullRepo, Text]]
