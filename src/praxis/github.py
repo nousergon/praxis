@@ -8,8 +8,8 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Collection, Mapping
-from typing import Any, Literal, TypeGuard, cast
+from collections.abc import Callable, Collection, Iterable, Mapping
+from typing import Any, Literal, NamedTuple, TypeGuard, cast
 
 from praxis import issue_spec
 from praxis.records import REPO, SHA, FiledIssue, FileReceipt, Replacement
@@ -189,45 +189,113 @@ def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
 PASSING = frozenset({"success", "neutral", "skipped"})
 
 
-def required_checks(transport: Transport, *, repo: str, branch: str) -> list[str]:
-    """The status-check contexts GitHub requires before a pull request merges into `branch`: every
-    ruleset in force on it, or, when no ruleset requires one, its classic protection. GitHub's own
-    record, read at use, so no copy of the check names can drift from what the merge waits for. An
-    empty answer is returned empty, for the caller to refuse."""
-    path = f"branches/{urllib.parse.quote(branch, safe='')}"
-    contexts: set[str] = set()
-    for page in range(1, COMMENT_PAGES_MAX + 1):
-        rows = transport("GET", f"/repos/{repo}/rules/{path}?per_page={COMMENT_PAGE}&page={page}", None)
+class RequiredCheck(NamedTuple):
+    context: str
+    app_id: int | None
+
+
+def _required(rows: object, app_key: str) -> set[RequiredCheck]:
+    if not _is_list(rows):
+        raise GitHubError("the required status checks were not returned")
+    checks: set[RequiredCheck] = set()
+    for row in rows:
+        if not _is_dict(row) or not isinstance(row.get("context"), str) or not row["context"]:
+            raise GitHubError("a required status check has no context")
+        source = row.get(app_key)
+        if source is not None and type(source) is not int:
+            raise GitHubError("a required status check has an unreadable source")
+        checks.add(RequiredCheck(row["context"], source if source and source > 0 else None))
+    return checks
+
+
+def _pages(transport: Transport, path: str, *, key: str | None = None) -> Iterable[object]:
+    separator = "&" if "?" in path else "?"
+    page = 1
+    while True:
+        answer = transport("GET", f"{path}{separator}per_page=100&page={page}", None)
+        rows = answer.get(key) if key is not None and _is_dict(answer) else answer
         if not _is_list(rows):
-            raise GitHubError("the branch rules were not returned")
-        for row in rows:
-            parameters = row.get("parameters") if _is_dict(row) else None
-            if _is_dict(row) and row.get("type") == "required_status_checks" and _is_dict(parameters):
-                checks = parameters.get("required_status_checks")
-                contexts |= {str(check["context"]) for check in (checks if _is_list(checks) else [])
-                             if _is_dict(check) and check.get("context")}
-        if len(rows) < COMMENT_PAGE:
-            break
-    else:
-        raise GitHubError("the branch rules did not end")
-    if not contexts:
-        answer = transport("GET", f"/repos/{repo}/{path}", None)
-        protection = answer.get("protection") if _is_dict(answer) else None
-        classic = protection.get("required_status_checks") if _is_dict(protection) else None
-        listed = classic.get("contexts") if _is_dict(classic) else None
-        contexts = {str(name) for name in (listed if _is_list(listed) else []) if name}
-    return sorted(contexts)
+            raise GitHubError("GitHub did not return a page of branch rules or check results")
+        yield from rows
+        if len(rows) < 100:
+            return
+        page += 1
 
 
-def red_checks(transport: Transport, *, repo: str, sha: str, required: Collection[str]) -> list[str]:
-    """The required checks whose latest run on `sha` completed with a conclusion GitHub does not
-    accept. A required check not yet run or still running is not red: GitHub waits for it."""
-    answer = transport("GET", f"/repos/{repo}/commits/{sha}/check-runs?filter=latest&per_page=100", None)
-    runs = answer.get("check_runs") if _is_dict(answer) else None
-    if not _is_list(runs) or not _is_dict(answer) or answer.get("total_count") != len(runs):
-        raise GitHubError("the check runs were not returned")
-    return sorted({str(run.get("name")) for run in runs if _is_dict(run) and run.get("name") in required
-                   and run.get("status") == "completed" and run.get("conclusion") not in PASSING})
+def required_checks(transport: Transport, *, repo: str, branch: str) -> set[RequiredCheck]:
+    """Required contexts and producers from the effective branch rules or classic protection."""
+    path = f"branches/{urllib.parse.quote(branch, safe='')}"
+    contexts: set[RequiredCheck] = set()
+    for row in _pages(transport, f"/repos/{repo}/rules/{path}"):
+        if _is_dict(row) and row.get("type") == "required_status_checks":
+            parameters = row.get("parameters")
+            checks = parameters.get("required_status_checks") if _is_dict(parameters) else None
+            contexts |= _required(checks, "integration_id")
+    if contexts:
+        return contexts
+    answer = transport("GET", f"/repos/{repo}/{path}", None)
+    protection = answer.get("protection") if _is_dict(answer) else None
+    if not _is_dict(protection):
+        raise GitHubError("classic branch protection is unreadable")
+    classic = protection.get("required_status_checks")
+    if not _is_dict(classic):
+        raise GitHubError("classic required status checks are unreadable")
+    if "checks" in classic:
+        return _required(classic["checks"], "app_id")
+    listed = classic.get("contexts")
+    if not _is_list(listed):
+        raise GitHubError("classic required status checks are unreadable")
+    return _required([{"context": name} for name in listed], "app_id")
+
+
+def red_checks(transport: Transport, *, repo: str, sha: str,
+               required: Collection[RequiredCheck]) -> list[str]:
+    """Terminal failures from the required producer on either GitHub result surface."""
+    by_context: dict[str, set[int | None]] = {}
+    for context, app_id in required:
+        by_context.setdefault(context, set()).add(app_id)
+    red: set[str] = set()
+    path = f"/repos/{repo}/commits/{sha}"
+    for run in _pages(transport, f"{path}/check-runs?filter=latest", key="check_runs"):
+        if not _is_dict(run) or not isinstance(run.get("name"), str):
+            raise GitHubError("a check run is unreadable")
+        name = run["name"]
+        sources = by_context.get(name, set())
+        app = run.get("app")
+        app_id = app.get("id") if _is_dict(app) else None
+        if (None in sources or app_id in sources) and run.get("status") == "completed" \
+                and run.get("conclusion") not in PASSING:
+            red.add(name)
+    seen: set[tuple[str, str]] = set()
+    app_ids: dict[str, int] = {}
+    # The statuses endpoint is newest first. Check Runs carry App IDs directly. An App's
+    # commit status instead identifies its creator by the App bot account.
+    for status in _pages(transport, f"{path}/statuses"):
+        if not _is_dict(status) or not isinstance(status.get("context"), str):
+            raise GitHubError("a commit status is unreadable")
+        name = status["context"]
+        sources = by_context.get(name, set())
+        creator = status.get("creator")
+        login = str(creator.get("login") or "") if _is_dict(creator) else ""
+        if not sources or (name, login) in seen:
+            continue
+        seen.add((name, login))
+        if status.get("state") not in ("error", "failure"):
+            continue
+        if None not in sources:
+            if not (_is_dict(creator) and creator.get("type") == "Bot" and login.endswith("[bot]")):
+                continue
+            if login not in app_ids:
+                slug = urllib.parse.quote(login.removesuffix("[bot]"), safe="")
+                app = transport("GET", f"/apps/{slug}", None)
+                app_id = app.get("id") if _is_dict(app) else None
+                if type(app_id) is not int:
+                    raise GitHubError("a required commit status producer is unreadable")
+                app_ids[login] = app_id
+            if app_ids[login] not in sources:
+                continue
+        red.add(name)
+    return sorted(red)
 
 
 def _marked_issues(transport: Transport, path: str, since: str,

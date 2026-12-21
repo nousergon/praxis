@@ -28,6 +28,7 @@ from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE
 from praxis.github import (
     API,
+    GitHubError,
     find_pull,
     http_transport,
     merge_when_ready,
@@ -1611,11 +1612,14 @@ class GitAdapters:
         if state == "open" and not adoption and reviewed:
             base = read.get("base")
             branch = base.get("ref") if _is_dict(base) else None
-            if not isinstance(branch, str) or not (
-                    required := required_checks(transport, repo=repo, branch=branch)):
-                state, why = "unknown", f"its base branch requires no status check: {branch}"
-            elif red := red_checks(transport, repo=repo, sha=reviewed, required=required):
-                state, why = "checks_red", "required checks red: " + ", ".join(red)
+            try:
+                if not isinstance(branch, str) or not (
+                        required := required_checks(transport, repo=repo, branch=branch)):
+                    state, why = "unknown", f"its base branch requires no status check: {branch}"
+                elif red := red_checks(transport, repo=repo, sha=reviewed, required=required):
+                    state, why = "checks_red", "required checks red: " + ", ".join(red)
+            except GitHubError as exc:
+                state, why = "unknown", f"required checks unreadable: {exc}"
         # Fail closed: an open pull request whose state is unknown (its head is not the reviewed
         # one, GitHub's answer could not be read, or nothing is required) or red never keeps
         # auto-merge on.

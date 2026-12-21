@@ -307,6 +307,10 @@ def serve_until(path: Path, monkeypatch: pytest.MonkeyPatch, done: Callable[[dic
     monkeypatch.setattr(host, "tick", tick)
     monkeypatch.setattr(host, "TICK_SECONDS", 0.02)
     monkeypatch.setattr(host, "LOOP_SECONDS", 0.01)
+    def readable_protection(config: host.HostConfigSpec) -> list[str]:
+        return []
+
+    monkeypatch.setattr(host, "protection_refusals", readable_protection)
     config = host.load(path)
     def spawn(_slot: int, _lane: str) -> FakeSlot:
         return FakeSlot()
@@ -494,3 +498,27 @@ def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_pat
     host.publish(config, tmp_path / "c.yaml")
     written = CredentialConfig.load(str(host.grants_file(config)))
     assert written == grants and str(host.grants_file(config)) in host.credential_helper(config)
+
+
+
+def test_startup_refuses_a_route_whose_classic_protection_the_app_cannot_read(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = write(tmp_path, CONFIG)
+    def token(config: host.HostConfigSpec, mode: str, repo: str) -> str:
+        return "test-token"
+
+    monkeypatch.setattr(host, "token", token)
+
+    def read(method: str, path: str, body: object) -> object:
+        if "/rules/" in path:
+            return []
+        raise host.github.GitHubError("HTTP 403", 403)
+
+    def transport(token: str, api: str) -> host.github.Transport:
+        return read
+
+    monkeypatch.setattr(host.github, "http_transport", transport)
+    assert any("protection example/app/main" in reason and "403" in reason
+               for reason in host.protection_refusals(host.load(path)))
+    with pytest.raises(host.Refusal, match="protection example/app/main"):
+        host.serve(path)

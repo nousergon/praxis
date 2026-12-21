@@ -899,7 +899,9 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
 HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
 #: The GitHub App modes a host uses, and the exact permissions each grants.
 PUSH_MODE, TRACKER_MODE = "push", "tracker"
-PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "pull_requests": "write", "checks": "read"}
+PUSH_PERMISSIONS = {
+    "contents": "write", "workflows": "write", "pull_requests": "write", "checks": "read", "statuses": "read",
+}
 TRACKER_PERMISSIONS = {"issues": "write"}
 
 

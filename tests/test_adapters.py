@@ -148,6 +148,8 @@ class FakeGitHub:
                 {"context": name} for name in self.rules]}}] if self.rules else []
         if method == "GET" and path == "/repos/example/project/branches/main":
             return {"protection": {"required_status_checks": {"contexts": list(self.classic)}}}
+        if method == "GET" and "/statuses?" in path:
+            return []
         if method == "GET" and "/check-runs" in path:
             return {"total_count": len(self.runs), "check_runs": [
                 {"name": name, "status": "completed", "conclusion": result} for name, result in self.runs]}
@@ -3321,3 +3323,27 @@ def test_a_null_pull_request_answer_is_read_once_and_unknown(repository: Reposit
     assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
                                     "head": "b" * 40}) == {"state": "unknown"}
     assert len([call for call in github.calls if call[:2] == ("GET", "/repos/example/project/pulls/7")]) == 1
+
+
+
+def test_required_status_and_check_run_pages_keep_the_expected_producer() -> None:
+    from praxis.github import RequiredCheck, red_checks
+
+    def send(method: str, path: str, body: object) -> object:
+        assert method == "GET"
+        if "/check-runs?" in path:
+            def run(name: str, app: int, conclusion: str) -> dict[str, object]:
+                return {"name": name, "app": {"id": app}, "status": "completed", "conclusion": conclusion}
+            if path.endswith("per_page=100&page=1"):
+                return {"check_runs": [run("trusted", 8, "failure")] * 100}
+            assert path.endswith("per_page=100&page=2")
+            return {"check_runs": [run("trusted", 7, "success"), run("late-check", 7, "failure")]}
+        assert "/statuses?" in path
+        if path.endswith("per_page=100&page=1"):
+            return [{"context": "other", "state": "success"}] * 100
+        assert path.endswith("per_page=100&page=2")
+        return [{"context": "legacy", "state": "failure"}, {"context": "legacy", "state": "success"}]
+
+    assert red_checks(send, repo="example/project", sha="b" * 40,
+                      required={RequiredCheck("trusted", 7), RequiredCheck("late-check", 7),
+                                RequiredCheck("legacy", None)}) == ["late-check", "legacy"]

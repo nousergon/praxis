@@ -497,6 +497,21 @@ def beat(config: HostConfigSpec, cloudwatch: object | None = None,
     return {"outcome": "ok" if state["healthy"] else "unhealthy", **state}
 
 
+def protection_refusals(config: HostConfigSpec) -> list[str]:
+    """Probe each route using the same repository App grant as the landing step."""
+    refused: list[str] = []
+    for repo, route in sorted(config["routes"].items()):
+        branch = route.get("target", "main")
+        try:
+            transport = github.http_transport(token(config, PUSH_MODE, repo),
+                                              api=config.get("github_api", github.API))
+            if not github.required_checks(transport, repo=repo, branch=branch):
+                refused.append(f"protection {repo}/{branch}: no required status checks")
+        except Exception as exc:  # noqa: BLE001 - credential and API failures both refuse startup.
+            refused.append(f"protection {repo}/{branch}: {failure_summary(exc)}")
+    return refused
+
+
 def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     """Whether this installation can run, without a model call or a database write: the
     configuration validates, every interface another installer owns is present, the credential
@@ -515,6 +530,8 @@ def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     missing = sorted(name for name, need in needed.items()
                      if not (shutil.which(str(need)) if len(need.parts) == 1 else need.exists()))
     missing += [f"hook {where}" for where in unrunnable]
+    if not missing:
+        missing.extend(protection_refusals(config))
     return {"qualified": not missing, "missing": missing}
 
 
@@ -523,6 +540,9 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     restart one that exits, run the tick on its grid and beat each minute. SIGTERM stops every slot
     after its item in hand, beating while they drain."""
     config = load(path)
+    if refused := protection_refusals(config):
+        log("praxis-startup", "protection", json.dumps(refused), "praxis-serve")
+        raise Refusal("; ".join(refused))
     os.environ[DSN_ENV] = dsn(config)
 
     def slot(index: int, lane: str) -> subprocess.Popen[bytes]:
