@@ -1,6 +1,7 @@
 """Policy rules and legacy config feed the same deterministic pairing path."""
 import io
 import json
+import subprocess
 import sys
 from argparse import Namespace
 from copy import deepcopy
@@ -11,10 +12,11 @@ from typing import Any
 import pytest
 
 from praxis import records
+from praxis.adapters import main as adapter_main
 from praxis.models import table
-from praxis.records import COMPLEXITIES, VISIBILITIES
-from praxis.run import runner, select
-from praxis.work_policy import adapter_main, load
+from praxis.records import COMPLEXITIES, VISIBILITIES, StepFailure
+from praxis.run import CommandAdapters, runner, select
+from praxis.work_policy import load
 
 
 @pytest.fixture
@@ -167,11 +169,37 @@ def test_native_adapter_receives_policy_table(
             return {}
 
     monkeypatch.setattr("praxis.adapters.GitAdapters", Adapter)
-    monkeypatch.setattr(sys, "argv", ["adapter", str(path), "budget"])
+    monkeypatch.setattr(sys, "argv", ["adapter", "--config", str(path), "budget"])
     monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
-    adapter_main()
+    assert adapter_main() == 0
     assert received == [table(config["models"])]
     assert json.loads(capsys.readouterr().out) == {}
+
+
+@pytest.mark.parametrize(("refuse_policy", "expected"), [
+    (False, "KeyError: 'lane'"),
+    (True, "ValueError: malformed work policy: work policy order names an unknown lane"),
+])
+def test_work_policy_child_exception_is_a_step_failure(
+    config: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    refuse_policy: bool, expected: str,
+) -> None:
+    supplied = policy_config(config)
+    supplied.update(native={"timeout_seconds": 10}, command_timeout_seconds=10, lease_seconds=100,
+                    dsn_env="TEST_DSN",
+                    sweep_day={"timezone_name": "UTC", "start_hour": 0})
+    monkeypatch.setenv("TEST_DSN", "postgres://unused-lazy")
+    path = tmp_path / "config.json"
+    run = runner(supplied, Namespace(config=path, lane=None, canary=None, item=None))
+    assert isinstance(run.adapters, CommandAdapters)
+    if refuse_policy:
+        # The child reads its own config. A refusal there must cross the same boundary as invoke().
+        supplied["work_policy"]["review"].append("missing")
+    path.write_text(json.dumps(supplied))
+
+    child = subprocess.run(run.adapters.commands["budget"], input="{}", capture_output=True, text=True)
+    assert child.returncode == 1
+    assert StepFailure.model_validate_json(child.stdout) == StepFailure(failure=expected)
 
 
 def test_select_equivalence_for_all_refusals_complexities_and_visibilities(config: dict[str, Any]) -> None:
@@ -260,9 +288,9 @@ def test_each_lane_scope_check_runs_once_on_each_entry_point(
         def _invoke(_self: object, _step: str, _data: object) -> dict[str, Any]:
             return {}
         monkeypatch.setattr("praxis.adapters.GitAdapters.invoke", _invoke)
-        monkeypatch.setattr(sys, "argv", ["adapter", str(path), "budget"])
+        monkeypatch.setattr(sys, "argv", ["adapter", "--config", str(path), "budget"])
         monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
-        adapter_main()
+        assert adapter_main() == 0
         assert json.loads(capsys.readouterr().out) == {}
     lanes = supplied["work_policy"]["lanes"]
     # Each lane's draft, visibility and any decline, and the two orders: once each.

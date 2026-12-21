@@ -1,9 +1,6 @@
 """Load structural work rules over operator-owned execution settings, without model calls."""
 from __future__ import annotations
 
-import json
-import sys
-from pathlib import Path
 from typing import Any, TypeGuard
 
 from praxis.models import table
@@ -52,13 +49,3 @@ def load(config: dict[str, Any]) -> dict[str, Any]:
     # A policy supersedes the old orders, including a dated drafting override.
     return {**config, "models": table(rows, scopes), "draft": policy["draft"], "review": policy["review"],
             "draft_until": None, "agent_lanes": agent_lanes}
-
-
-def adapter_main() -> None:
-    """Native subprocess entry: apply the same policy before any adapter sees a model row."""
-    from praxis.adapters import GitAdapters
-
-    config = load(json.loads(Path(sys.argv[1]).read_text()))
-    adapters = GitAdapters({**config["native"], "models": config["models"],
-                            "step_seconds": config["command_timeout_seconds"]})
-    print(json.dumps(adapters.invoke(sys.argv[2], json.load(sys.stdin))))

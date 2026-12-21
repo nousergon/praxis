@@ -1,6 +1,7 @@
 """The runner is exercised through real Postgres; only external adapters are substituted."""
 import dataclasses
 import json
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -375,14 +376,13 @@ def stepped(body: str) -> str:
      "'private-response-content', {}, None)", "HTTPError status=403"),
     ("from praxis.github import GitHubError; raise GitHubError('HTTP 503', 503)", "GitHubError status=503"),
     ("raise ValueError('private-response-content')", "ValueError"),
-    ("import sys; print('private-response-content', file=sys.stderr); sys.exit(3)",
-     "unclassified child failure"),
+    ("raise LookupError('private-response-content')", "unclassified child failure"),
 ])
 def test_real_child_failure_keeps_structure_without_response_text(failure: str, expected: str) -> None:
     import sys
 
-    from praxis.process import CommandFailed
-    from praxis.run import CommandAdapters
+    from praxis.process import UNCLASSIFIED_CHILD_FAILURE, CommandFailed
+    from praxis.run import CommandAdapters, chain_error
 
     noise = "import sys; sys.stderr.buffer.write(b'x' * 100000 + b'\\xff\\n'); "
     noise += "print('opaque-private-prompt', file=sys.stderr); "
@@ -392,13 +392,54 @@ def test_real_child_failure_keeps_structure_without_response_text(failure: str, 
         adapter.invoke("review", {})
     assert failed.value.returncode != 0
     assert failed.value.detail == expected
-    assert "private" not in str(failed.value)
+    assert adapter.unclassified_child_failures == int(expected == UNCLASSIFIED_CHILD_FAILURE)
+    assert failed.value.stderr_tail == ""
+    reason, evidence = chain_error("review", failed.value)
+    assert reason.endswith(expected)
+    assert "private" not in json.dumps([str(failed.value), reason, evidence])
+
+
+@pytest.mark.parametrize("stdout_kind", ["empty", "invalid", "oversized"])
+def test_unclassified_child_failure_keeps_masked_stderr_tail(
+        stdout_kind: str, caplog: pytest.LogCaptureFixture) -> None:
+    import sys
+
+    from praxis.process import STDOUT_BYTES, TAIL_CHARS, UNCLASSIFIED_CHILD_FAILURE, CommandFailed
+    from praxis.run import CommandAdapters
+
+    token = "example-token-for-test"
+    stdout = {"empty": "", "invalid": "print('{}')",
+              "oversized": f"print('x' * {STDOUT_BYTES})"}[stdout_kind]
+    child = [sys.executable, "-c", f"""
+import sys
+{stdout}
+print('discarded prefix ' + 'x' * {STDOUT_BYTES}, file=sys.stderr)
+print('x' * {TAIL_CHARS}, file=sys.stderr)
+print('token=' + {token!r}, file=sys.stderr)
+raise RuntimeError('synthetic traceback')
+"""]
+    adapter = CommandAdapters({s: child for s in ("budget", "draft", "review", "check", "land")}, 5)
+    with pytest.raises(CommandFailed) as failed:
+        adapter.invoke("review", {})
+    assert failed.value.returncode == 1
+    assert failed.value.detail == UNCLASSIFIED_CHILD_FAILURE
+    tail = failed.value.stderr_tail
+    assert tail.startswith("...") and len(tail) == TAIL_CHARS
+    assert "token=[REDACTED]" in tail and token not in tail
+    assert "Traceback" in tail and tail.endswith("RuntimeError: synthetic traceback")
+    assert "discarded prefix" not in tail
+    assert caplog.text.count(tail) == 1
+    # A child that failed without a record is an error, not a warning.
+    [record] = [r for r in caplog.records if tail in r.getMessage()]
+    assert record.levelno == logging.ERROR
+    assert token not in caplog.text and tail not in str(failed.value)
+    assert adapter.unclassified_child_failures == 1
 
 
 def test_the_adapter_command_reports_its_failure_as_a_typed_record(tmp_path: Path) -> None:
     """`python -m praxis.adapters` fails through its step boundary: its whole stdout is one
     `StepFailure` the runner reads (`CommandAdapters`), with the summary taken from the exception
-    object; its stderr is never read."""
+    object."""
     import sys
 
     from praxis.process import CommandFailed
@@ -418,28 +459,49 @@ def test_the_adapter_command_reports_its_failure_as_a_typed_record(tmp_path: Pat
     assert StepFailure.model_validate_json(out) == StepFailure(failure=failed.value.detail)
 
 
-def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger: Ledger) -> None:
-    import json
+@pytest.mark.parametrize("typed", [True, False])
+def test_real_review_child_failure_reaches_ledger_without_raw_output(
+        ledger: Ledger, typed: bool, tmp_path: Path) -> None:
+    import argparse
     import sys
 
-    from praxis.run import CommandAdapters
+    from praxis.ledger import ENGINE
+    from praxis.metrics import QUERIES
+    from praxis.process import UNCLASSIFIED_CHILD_FAILURE
+    from praxis.run import CommandAdapters, main
 
     commands = {step: [sys.executable, "-c", "print(" + repr(json.dumps(Adapters().invoke(step, {}))) + ")"]
                 for step in ("budget", "draft", "review", "check", "land", "state")}
-    commands["review"] = [sys.executable, "-c", stepped("import json,sys; "
-                                                        "print('opaque-private-prompt', file=sys.stderr); "
-                                                        "json.loads('private-response-content')")]
+    failure = ("import json,sys; print('opaque-private-prompt', file=sys.stderr); "
+               "json.loads('private-response-content')")
+    commands["review"] = [sys.executable, "-c", stepped(failure) if typed else failure]
     ledger.admit(issue(complexity="mid"))
-    assert Runner(ledger, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    runner = Runner(ledger, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS)
+    def make_runner(_config: dict[str, Any], _args: argparse.Namespace) -> Runner:
+        return runner
+
+    config, result = tmp_path / "config.json", tmp_path / "result.json"
+    config.write_text("{}")
+    assert main(["--config", str(config), "--result-file", str(result)], make_runner=make_runner) == 1
     row = ledger.get("example/project", 1)
     event = row["history"][-1]
     assert event["reason_code"] == "review_unavailable"
     detail = event["evidence"]["review_failure"]["failed_reviewers"][0]
     assert detail.startswith("claude-api: adapter command failed:")
-    assert "JSONDecodeError line=1 column=1" in detail
+    assert detail.endswith("JSONDecodeError line=1 column=1" if typed else UNCLASSIFIED_CHILD_FAILURE)
     assert "private" not in detail
     assert row["reviewed_sha"] == ""
     assert row["receipt"] == {}
+    report = json.loads(result.read_text())
+    assert report["result"] == "needs_fix"
+    runs = ledger.execute("SELECT reason FROM praxis.runs")
+    now = datetime.now(UTC)
+    chains = ledger.execute(QUERIES["chain"], (ENGINE, now - timedelta(hours=24), now))
+    assert [chain["code"] or chain["reason"] for chain in chains] == ["review could not produce a verdict"]
+    for record in (row["reason"], row["history"], report, runs):
+        rendered = json.dumps(record)
+        assert "opaque-private-prompt" not in rendered
+        assert "private-response-content" not in rendered
 
 
 @pytest.mark.parametrize(("failure", "evidence"), [

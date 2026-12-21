@@ -1,6 +1,7 @@
 """Child process boundaries and worker-slot scheduling. Credentials never pass through by default."""
 import fcntl
 import json
+import logging
 import os
 import re
 import signal
@@ -88,6 +89,7 @@ _KNOWN = frozenset({"JSONDecodeError", "HTTPError", "URLError", "GitHubError", "
                     "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError", "Unavailable"})
 #: Praxis's own classes among them: a class of the same name from another module is not one.
 _OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailable"})
+UNCLASSIFIED_CHILD_FAILURE = "unclassified child failure"
 
 
 def _raised_in_praxis(exc: BaseException) -> bool:
@@ -118,7 +120,7 @@ def failure_summary(exc: BaseException) -> str:
         message = failure_tail(str(exc))[:REFUSAL_CHARS]
         return f"Refusal: {message}" if message else kind
     if kind not in _KNOWN or (kind in _OWN and not type(exc).__module__.startswith("praxis.")):
-        return "unclassified child failure"
+        return UNCLASSIFIED_CHILD_FAILURE
     if isinstance(exc, json.JSONDecodeError):
         return f"{kind} line={exc.lineno} column={exc.colno}"
     if isinstance(exc, CommandFailed) and _PROGRAM.fullmatch(exc.program):
@@ -143,7 +145,8 @@ def failure_summary(exc: BaseException) -> str:
 def run_step(step: Callable[[], object]) -> int:
     """A child adapter's boundary: the step's result as one JSON document on stdout (exit 0), or its
     failure as one `records.StepFailure` document (exit 1). The parent reads either whole
-    (`run.CommandAdapters`); nothing is read from stderr, which stays the child's own log."""
+    (`run.CommandAdapters`). When no valid failure record arrives, the parent retains a bounded,
+    credential-masked stderr tail as diagnostic evidence."""
     try:
         result = step()
     except Exception as exc:  # noqa: BLE001 - the step boundary: every failure becomes its record.
@@ -160,15 +163,15 @@ def run_step(step: Callable[[], object]) -> int:
 class CommandFailed(RuntimeError):
     """A child command exited non-zero; the message says which program, its status and why.
 
-    The detail is the child's stderr tail with credentials masked (`failure_tail`), so a
-    journal line built from it names the cause instead of a bare exception type. `gate_refusal` is
+    The detail is the failure summary. Unclassified adapter stderr rides separately as
+    `stderr_tail` for logging. `gate_refusal` is
     the landing gate's refusal code (`records.GateRefusal`) when its document proved no outcome: a
     typed field the needs_fix entry records, never read back out of the message.
     """
 
     def __init__(self, program: str, returncode: int, detail: str, *,
                  gate_refusal: GateRefusal | None = None, reason_code: GateReasonCode | None = None,
-                 credential: CredentialFailure | None = None) -> None:
+                 credential: CredentialFailure | None = None, stderr_tail: str = "") -> None:
         self.program, self.returncode, self.detail = program, returncode, detail
         self.gate_refusal: GateRefusal | None = gate_refusal
         self.reason_code: GateReasonCode | None = reason_code
@@ -176,6 +179,7 @@ class CommandFailed(RuntimeError):
         self.credential: CredentialFailure | None = credential
         #: The child's stdout tail, for a caller that reads a verdict there; never in the message.
         self.output = ""
+        self.stderr_tail = stderr_tail
         super().__init__(f"adapter command failed: {program} exited {returncode}"
                          + (f": {detail}" if detail else ""))
 
@@ -369,17 +373,22 @@ PAUSES: dict[str, float | None] = {"idle": None, "disabled": None, "budget_stop"
                                    "setup_hold": 900.0, "error": 60.0}
 
 
-def work(cycle: Callable[[], str], *, stop: Callable[[], bool], wait: Callable[[float | None], object],
-         clear: Callable[[], None], log: Callable[[str, dict[str, object]], None]) -> None:
+def work(cycle: Callable[[], str], *, lane: str, stop: Callable[[], bool],
+         wait: Callable[[float | None], object], clear: Callable[[], None],
+         log: Callable[[str, dict[str, object]], None]) -> None:
     """One worker slot: run a claim pass, then the next at once when it carried work, or rest per
     `PAUSES`. `clear` runs before each pass, so a wake sent during a pass ends the rest after it.
-    A failed pass is logged by its type and summary, never its text."""
+    A failed pass records a summary and logs a masked traceback."""
     while not stop():
         clear()
         fields: dict[str, object] = {}
         try:
             outcome = cycle()
-        except Exception as exc:  # noqa: BLE001 - a slot outlives one failed pass; the summary is masked.
+        except Exception as exc:
+            trace = masked("".join(traceback.format_exception(exc)))
+            logging.getLogger(__name__).exception(
+                "Claim pass failed in lane %s\n%s", lane, trace, exc_info=False,
+            )
             outcome, fields["error"] = "error", failure_summary(exc)
         log(outcome, fields)
         if outcome in PAUSES:

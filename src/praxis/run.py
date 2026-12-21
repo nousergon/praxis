@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -15,6 +16,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from select import select as select_fds
 from typing import Any, Literal, Protocol, TypeGuard, TypeVar, assert_never, get_args
 
 import psycopg2
@@ -48,6 +50,7 @@ from praxis.models import Meter, argv, uncapped_until
 from praxis.process import (
     GITHUB_STEPS,
     STDOUT_BYTES,
+    UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
     child_environment,
     credential_failure,
@@ -147,6 +150,33 @@ class LandingCallbacks:
     routes: Mapping[str, LandingRoute] = field(default_factory=dict[str, LandingRoute])
 
 
+def capture_stderr(proc: subprocess.Popen[bytes], timeout: int) -> bytes:
+    """Drain the stderr pipe while retaining only the last MiB."""
+    assert proc.stderr is not None
+    deadline = time.monotonic() + timeout
+    captured = bytearray()
+    clipped = False
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not select_fds([proc.stderr], [], [], min(remaining, 0.1))[0]:
+            if proc.poll() is not None:
+                break
+            continue
+        chunk = os.read(proc.stderr.fileno(), 64 * 1024)
+        if not chunk:
+            break
+        captured.extend(chunk)
+        if len(captured) > STDOUT_BYTES:
+            del captured[:-STDOUT_BYTES]
+            clipped = True
+    else:
+        raise subprocess.TimeoutExpired(proc.args, timeout)
+    _ = proc.wait(timeout=max(0, deadline - time.monotonic()))
+    if clipped:
+        # Drop the leading partial line before masking, so it cannot expose a split credential.
+        return bytes(captured.partition(b"\n")[2])
+    return bytes(captured)
+
+
 class CommandAdapters:
     """JSON stdin/stdout commands supplied by trusted operator configuration.
 
@@ -166,6 +196,7 @@ class CommandAdapters:
         self.timeout_seconds = timeout_seconds
         self.github_token_env = github_token_env
         self.landing = landing
+        self.unclassified_child_failures = 0
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         if self.landing is not None and step in ("land", "state"):
@@ -200,42 +231,53 @@ class CommandAdapters:
         """The step's result: the child's whole stdout as one JSON object. A child that failed writes
         its `records.StepFailure` there instead (`process.run_step`), which names the failure and
         carries a landing gate's refusal code as `CommandFailed.gate_refusal`; one that wrote no such
-        record is an unclassified child failure. Stderr is never read."""
-        # A temporary file bounds Python memory; stdout over STDOUT_BYTES is refused by its size.
+        record is an unclassified child failure. Stderr is kept only as a bounded, credential-masked
+        tail in that case, for logging. Classification uses stdout alone."""
+        # Temporary files bound Python memory; an oversized stdout document is refused whole.
         # The GitHub token reaches only the steps that call GitHub (process.GITHUB_STEPS), never a
         # model step: every other child gets the bare environment.
         extra = (self.github_token_env,) if step in GITHUB_STEPS and self.github_token_env else ()
         env = child_environment(extra)
         if extra and self.landing is not None:
             env[extra[0]] = self.landing.github_token(step, payload)
-        with tempfile.TemporaryFile() as output:
-            with subprocess.Popen(self.commands[step], stdin=subprocess.PIPE, stdout=output,
-                                  stderr=subprocess.DEVNULL, start_new_session=True,
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as request:
+            _ = request.write(json.dumps(payload).encode())
+            _ = request.seek(0)
+            with subprocess.Popen(self.commands[step], stdin=request, stdout=output,
+                                  stderr=subprocess.PIPE, start_new_session=True,
                                   env=env) as proc:
                 try:
-                    proc.communicate(json.dumps(payload).encode(), timeout=self.timeout_seconds)
+                    captured = capture_stderr(proc, self.timeout_seconds)
                 finally:
                     # Kill the group on a timeout, and reap any descendant left after a clean exit.
                     with suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
             size = output.tell()
-            if size > STDOUT_BYTES:
+            if size > STDOUT_BYTES and not proc.returncode:
                 raise ValueError(f"stdout over limit: {size} bytes")
             output.seek(0)
-            document = output.read()
-        if proc.returncode:
-            try:
-                failure = StepFailure.model_validate_json(document)
-            except ValidationError:
-                failure = StepFailure(failure="unclassified child failure")
-            detail = failure.failure
-            if (step == "draft" and detail.startswith("CommandFailed: git exited ")
-                    and " [remote rejected] " in detail):
-                return {"drafted": False, "pushed": False,
-                        "reason": "draft branch push rejected by GitHub: " + detail}
-            raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode, failure.failure,
-                                gate_refusal=failure.gate_refusal, reason_code=failure.reason_code,
-                                credential=failure.credential)
+            document = output.read(STDOUT_BYTES) if size <= STDOUT_BYTES else b""
+            if proc.returncode:
+                tail = ""
+                try:
+                    failure = StepFailure.model_validate_json(document)
+                except ValidationError:
+                    failure = StepFailure(failure=UNCLASSIFIED_CHILD_FAILURE)
+                    tail = failure_tail(captured.decode("utf-8", errors="replace"))
+                # A valid record can itself report an exception that run_step could not classify.
+                detail = failure.failure
+                if detail == UNCLASSIFIED_CHILD_FAILURE:
+                    self.unclassified_child_failures += 1
+                if (step == "draft" and detail.startswith("CommandFailed: git exited ")
+                        and " [remote rejected] " in detail):
+                    return {"drafted": False, "pushed": False,
+                            "reason": "draft branch push rejected by GitHub: " + detail}
+                failed = CommandFailed(Path(self.commands[step][0]).name, proc.returncode, detail,
+                                       gate_refusal=failure.gate_refusal, reason_code=failure.reason_code,
+                                       credential=failure.credential, stderr_tail=tail)
+                if failed.stderr_tail:
+                    logging.getLogger(__name__).error("%s: %s: %s", step, failed, failed.stderr_tail)
+                raise failed
         result = json.loads(document)
         if not _is_dict(result):
             raise TypeError("adapter must return a JSON object")
@@ -1118,10 +1160,6 @@ def runner(
         if _is_dict(github) and isinstance(github.get("token_env"), str):
             token_env = github["token_env"]
         module = [sys.executable, "-m", "praxis.adapters", "--config", str(args.config.resolve())]
-        if "work_policy" in config:
-            module = [sys.executable, "-c",
-                      "from praxis.work_policy import adapter_main; adapter_main()",
-                      str(args.config.resolve())]
         from praxis.adapters import ADAPTER_STEPS
         commands = {step: [*module, step] for step in ADAPTER_STEPS}
     else:
@@ -1247,6 +1285,15 @@ def run(config_path: Path, args: Sequence[str], *,
     return run_with_landing(bind, argv) if bind is not None else main(argv)
 
 
+def _cycle_report(run: Runner, outcome: str, reason: str) -> CycleReport:
+    adapters, spool = run.adapters, run.gate_backlog
+    return CycleReport(kind="cycle", lane=run.lane, result=outcome, reason=reason,
+                       unclassified_child_failures=(adapters.unclassified_child_failures
+                                                    if isinstance(adapters, CommandAdapters) else 0),
+                       spool_files=None if spool is None else spool.files,
+                       oldest_spool_age_seconds=None if spool is None else spool.oldest_seconds)
+
+
 def main(
     argv: Sequence[str] | None = None, *,
     make_runner: Callable[[dict[str, Any], argparse.Namespace], Runner] | None = None,
@@ -1256,7 +1303,6 @@ def main(
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int, default=3)
     parser.add_argument("--lane")
-    parser.add_argument("--install-schema", action="store_true")
     parser.add_argument("--admit", type=Path)
     parser.add_argument("--probe", metavar="MODEL", help="prove one model's stop and route; claims nothing")
     parser.add_argument("--send", action="store_true", help="with --probe: one tiny model round trip")
@@ -1267,15 +1313,15 @@ def main(
                              "(records.RunReport, run_report.schema.json); stdout stays for people")
     args = parser.parse_args(argv)
     if args.result_file is not None:
-        if args.dry_run or args.install_schema or args.admit:
+        if args.dry_run or args.admit:
             raise ValueError("--result-file reports a probe, a canary or a worker pass")
         # A file left by an earlier run never reads as this run's report.
         args.result_file.unlink(missing_ok=True)
     config = json.loads(args.config.read_text())
     run = (make_runner or runner)(config, args)
     ledger = run.ledger
-    if (args.probe or args.dry_run or args.canary) and (args.install_schema or args.admit):
-        raise ValueError("dry-run and probe cannot install or admit")
+    if (args.probe or args.dry_run or args.canary) and args.admit:
+        raise ValueError("dry-run and probe cannot admit")
     if args.probe or args.canary:
         from praxis.models import canary, probe
         report = canary(run, args.canary) if args.canary else probe(run, args.probe, args.send)
@@ -1288,16 +1334,20 @@ def main(
     if args.dry_run:
         print(json.dumps(ledger.preview(args.limit)))
         return 0
-    if args.install_schema:
-        ledger.install()
     admit_rows: list[dict[str, Any]] = json.loads(args.admit.read_text()) if args.admit else []
     for row in admit_rows:
         ledger.admit(Issue(**row))
-    if args.install_schema or args.admit:
+    if args.admit:
         return 0
     if "native" in config and run.trace_spool is None:
         raise ValueError("native execution requires a durable trace_spool")
-    outcome = run.once()
+    try:
+        outcome = run.once()
+    except CommandFailed as exc:
+        # A failure before claiming work (e.g. budget) still has an outcome and a failure count.
+        if args.result_file is not None:
+            write_report(args.result_file, _cycle_report(run, "error", str(exc)))
+        raise
     # Every pass publishes, idle or not: the pass already wrote its selection to the same daily
     # row, so this wakes no database, and a ledger whose only open work no lane may claim (every
     # pass idle) still reports its stranded agent-job count rather than nothing.
@@ -1308,10 +1358,8 @@ def main(
     spool = run.gate_backlog
     if spool is not None:
         metrics = {**metrics, "spool_files": spool.files, "oldest_spool_age_seconds": spool.oldest_seconds}
-    write_report(args.result_file,
-                 CycleReport(kind="cycle", lane=run.lane, result=outcome, reason=run.reason,
-                             spool_files=None if spool is None else spool.files,
-                             oldest_spool_age_seconds=None if spool is None else spool.oldest_seconds))
+    if args.result_file is not None:
+        write_report(args.result_file, _cycle_report(run, outcome, run.reason))
     print(json.dumps({"result": outcome, "results": {run.lane: outcome}, "reason": run.reason,
                       "metrics": metrics}))
     return int(outcome in ("needs_fix", "lease_lost"))

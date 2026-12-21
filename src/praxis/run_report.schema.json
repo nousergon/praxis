@@ -74,6 +74,12 @@
           ],
           "default": null,
           "title": "Spool Files"
+        },
+        "unclassified_child_failures": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Unclassified Child Failures",
+          "type": "integer"
         }
       },
       "required": [
