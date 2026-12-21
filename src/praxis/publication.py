@@ -31,6 +31,9 @@ PATTERNS: dict[str, str] = {
     "private key block": r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     "instance id": r"\bi-[0-9a-f]{17}\b",
 }
+#: The generic patterns that find a credential rather than a deployment fact: the whole of a
+#: private repository's `credentials` landing-gate step, where a deployment fact belongs.
+CREDENTIALS: tuple[str, ...] = ("access key id", "private key block")
 
 
 def findings(text: str, patterns: dict[str, str]) -> list[str]:
