@@ -9,7 +9,7 @@ from typing import Any, cast
 import pytest
 
 from praxis import policy
-from praxis.github import GitHubError, required_checks
+from praxis.github import GitHubError, required_checks, withdraw
 
 REPO = "example/ops"
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -276,3 +276,102 @@ def test_an_armed_pull_request_is_taken_back_when_its_authority_is_revoked_or_un
     assert answer["state"] == "open" and not answer["reason"].startswith("auto_merge")
     assert not gh.armed and not gh.queued
     assert policy.approved(authority, gh, REPO, "app[bot]")[0]["auto_merge"] is False
+
+
+@pytest.mark.parametrize("failing", [("auto-merge",), ("merge queue",), ("auto-merge", "merge queue")])
+def test_a_withdrawal_attempts_both_controls_and_names_each_that_failed(failing: tuple[str, ...]) -> None:
+    """Auto-merge left on and a queue entry left in are separate ways to merge: one failing must not
+    leave the other unattempted, and the failure says which still stands."""
+    gh = FakeGitHub("a" * 40)
+    gh.armed, gh.queued = True, True
+
+    def transport(method: str, path: str, body: object) -> Any:
+        query = str(cast(dict[str, object], body)["query"]) if path == "/graphql" else ""
+        if "auto-merge" in failing and "disablePullRequestAutoMerge" in query:
+            return {"errors": [{"message": "no"}]}
+        if "merge queue" in failing and "dequeuePullRequest" in query:
+            return {"errors": [{"message": "no"}]}
+        return gh(method, path, body)
+    with pytest.raises(GitHubError, match="withdrawal incomplete") as raised:
+        withdraw(transport, pull=gh.pull())
+    for control in ("auto-merge", "merge queue"):
+        assert (f"{control}: " in str(raised.value)) is (control in failing)
+    assert gh.armed is ("auto-merge" in failing) and gh.queued is ("merge queue" in failing)
+
+
+def merge_queue(root: Path, origin: Path, base: str) -> tuple[str, dict[str, str]]:
+    """A merge group built as the queue builds it (merge method): `base`, then one merge commit per
+    queued pull request, the second a red line. Pushed so the authority check fetches it by commit."""
+    tips: dict[str, str] = {}
+    for name, path, message in (("plain", "a.py", "plain"), ("red", "b.py", "red\n\nRed-line: 1")):
+        git(root, "checkout", "-q", "-b", name, base)
+        tips[name] = commit(root, path, "x = 1\n", message)
+    git(root, "checkout", "-q", "-b", "group", base)
+    for name in tips:
+        git(root, "merge", "-q", "--no-ff", "-m", f"Merge {name}", name)
+    git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+    git(root, "push", "-q", "origin", "plain", "red", "group")
+    return git(root, "rev-parse", "HEAD"), tips
+
+
+def queue_github(tips: dict[str, str], reviews: list[dict[str, object]]) -> Any:
+    numbers = {tip: number for number, tip in enumerate(tips.values(), start=8)}
+
+    def transport(method: str, path: str, _body: object) -> Any:
+        assert method == "GET"
+        if "/reviews" in path:
+            return reviews
+        tip = path.split("/commits/")[1].split("/")[0]
+        return [{"number": numbers[tip], "state": "open", "head": {"sha": tip, "ref": "b"},
+                 "base": {"ref": "main"}}]
+    return transport
+
+
+def test_the_merge_group_check_denies_a_revocation_made_after_the_pull_request_was_handed_over(
+        setup: tuple[policy.Authority, Path, str]) -> None:
+    """Reconciliation runs on a timer, so the queue could merge between a revocation and the next
+    scan; the required check on the exact merge-group revision closes that window."""
+    authority, origin, base = setup
+    head, tips = merge_queue(authority.root, origin, base)
+    reviews: list[dict[str, object]] = [{"user": {"login": "approver"}, "state": "APPROVED",
+                                         "commit_id": tips["red"]}]
+    gh = queue_github(tips, reviews)
+
+    def check(transport: Any = gh, group_base: str = base, group_head: str = head) -> tuple[int, str]:
+        return policy.merge_group(authority, transport, root=authority.root, repo=REPO, target="main",
+                                  base=group_base, head=group_head)
+    assert check() == (policy.ALLOW, "2 pull requests may land")
+    reviews.append({"user": {"login": "approver"}, "state": "CHANGES_REQUESTED", "commit_id": tips["red"]})
+    assert check() == (policy.DENY, f"#9 {policy.AWAITING_APPROVAL}")
+    reviews.pop()
+    until = (datetime.now(UTC) + timedelta(hours=1)).strftime(STAMP)
+    commit(origin, "governance/holds.json",
+           holds({"id": "late", "reason": "r", "until": until, "prs": [f"{REPO}#8"]}), "hold")
+    assert check() == (policy.DENY, "#8 held: late")
+    commit(origin, "governance/holds.json", holds({"id": "all", "reason": "r", "until": until,
+                                                   "repos": [REPO]}), "hold all")
+    assert check() == (policy.DENY, "held: all")
+
+
+def test_the_merge_group_check_fails_closed_on_anything_it_cannot_read(
+        setup: tuple[policy.Authority, Path, str]) -> None:
+    authority, origin, base = setup
+    head, tips = merge_queue(authority.root, origin, base)
+    gh = queue_github(tips, [])
+
+    def check(transport: Any = gh, group_head: str = head) -> tuple[int, str]:
+        return policy.merge_group(authority, transport, root=authority.root, repo=REPO, target="main",
+                                  base=base, head=group_head)
+    assert check(group_head="main") == (policy.UNREADABLE, "exact commits required")
+    assert check(group_head=tips["red"]) == (
+        policy.UNREADABLE, "the merge group is not a chain of merge commits from its base")
+    def answering(value: object) -> Any:
+        def transport(_method: str, _path: str, _body: object) -> object:
+            return value
+        return transport
+    assert check(answering({"message": "Not Found"})) == (
+        policy.UNREADABLE, "authority unreadable (ValidationError)")
+    assert check(answering([])) == (
+        policy.UNREADABLE, f"no single open pull request at {tips['plain'][:12]}")
+    commit(origin, "governance/holds.json", "{not json", "break")
+    assert check()[0] == policy.UNREADABLE and check()[1].startswith("authority unreadable (")
