@@ -494,20 +494,22 @@ def serve_until(path: Path, monkeypatch: pytest.MonkeyPatch, done: Callable[[dic
 
     runner_thread = threading.Thread(target=host.serve, args=(path,), kwargs={"spawn": spawn})
     runner_thread.start()
+    reached = False
     try:
         deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
+        while not reached and time.monotonic() < deadline:
             with suppress(OSError, ValueError):
-                written = json.loads(host.serve_record(config).read_text())
-                if done(written):
-                    return written
+                reached = done(json.loads(host.serve_record(config).read_text()))
             time.sleep(0.01)
-        raise AssertionError("the serve record never reached the expected state")
     finally:
         host.STOP.set()
         runner_thread.join(10)
         host.STOP.clear()
         assert not runner_thread.is_alive()
+    # Read only after serve has stopped: a record taken while it runs is overtaken by the next loop.
+    written = json.loads(host.serve_record(config).read_text())
+    assert reached and done(written), "the serve record never reached the expected state"
+    return written
 
 
 def run_slot(config: Any, slot: int, *, passed: bool, now: float, serve: int | None = None) -> int:
@@ -570,6 +572,18 @@ def test_the_heartbeat_needs_a_live_loop_and_a_recent_intake(
     assert metrics.sent == [{"metric": f"{FIXTURE}/Infra/praxis_heartbeat", "value": 1}]
     assert host.health(config, now=written["at"] + host.FRESH_SECONDS + 1)["live"] is False
     assert host.health(config, now=written["progress_at"] + host.PROGRESS_SECONDS + 1)["progress"] is False
+
+
+def test_a_timestamp_slightly_ahead_of_the_reading_clock_is_fresh_and_one_far_ahead_is_not(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A record written a moment after the reading clock (a later write, or a small clock step)
+    read as stale and failed a working host; one far in the future is unknown, never fresh."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    run_slot(config, 0, passed=True, now=written["at"])
+    early = min(written["at"], written["progress_at"]) - host.FRESH_SECONDS / 2
+    assert host.health(config, now=early)["healthy"]
+    state = host.health(config, now=written["at"] - host.FRESH_SECONDS - 1)
+    assert not state["live"] and not state["slots"][0]["passed"]
 
 
 def test_ready_passes_on_a_fresh_start_while_progress_health_fails_until_the_first_pass(
