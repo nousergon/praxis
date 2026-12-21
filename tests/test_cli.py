@@ -49,6 +49,7 @@ def test_a_claimless_pass_publishes_the_daily_record(
         lane = "codex"
         reason = ""
         trace_spool = None
+        gate_backlog = None
         ledger = Ledger("postgres://unused-lazy")
         def once(self) -> str:
             return "idle"
@@ -138,6 +139,7 @@ def test_a_worker_pass_writes_its_report_as_one_typed_document(
         lane = "codex"
         reason = "review did not pass"
         trace_spool = None
+        gate_backlog = None
         ledger = Ledger("postgres://unused-lazy")
         def once(self) -> str:
             return "needs_fix"

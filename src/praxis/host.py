@@ -39,7 +39,7 @@ from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
 
-from praxis import adapters, alerts, deploy, github, intake, metrics, policy
+from praxis import adapters, alerts, deploy, github, intake, metrics, policy, sandbox
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
 from praxis.gate import exit_status, judge
@@ -72,7 +72,6 @@ from praxis.records import (
     validated,
 )
 from praxis.run import LandingCallbacks, LandingRoute, draft_order, run_with_landing, runner
-from praxis.sandbox import QUARANTINE
 from praxis.store import S3
 from praxis.sweep_day import SweepCalendar
 
@@ -208,7 +207,7 @@ def queue_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, A
 def quarantined(config: HostConfigSpec) -> int:
     """How many spooled gate run records wait in quarantine for the operator: the drain moves a file
     there when it is not a run record, and the operator deletes it after inspecting it."""
-    folder = Path(config["state_root"]) / GATE_RUNS / QUARANTINE
+    folder = Path(config["state_root"]) / GATE_RUNS / sandbox.QUARANTINE
     return sum(1 for _ in folder.iterdir()) if folder.is_dir() else 0
 
 
@@ -641,7 +640,8 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
 
     Progress (default; the paging signal): `live` (the serve loop ran within FRESH_SECONDS),
     `progress` (an intake tick succeeded within PROGRESS_SECONDS) and `passed` (every configured
-    slot completed a pass within a tick plus a lease). A started worker never counts, so restart
+    slot completed a pass within a tick plus a lease) and `drained` (no gate run record has waited in
+    the spool longer than that window). A started worker never counts, so restart
     churn of a slot, or of serve itself, stops the heartbeat. Readiness (`ready`, deploy only):
     `live` and `started` (every configured slot has a running worker of this generation), so a
     fresh install deploys before its first pass. Unreadable is unknown, and unknown is never healthy."""
@@ -655,21 +655,29 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
         configured = list(written.get("workers", []))
     except (OSError, ValueError, KeyError, TypeError):
         return {"mode": mode, "healthy": False, "pid": None, "live": False, "progress": False,
-                "started": False, "passed": False, "slots": [], "reason": "no readable serve record"}
+                "started": False, "passed": False, "drained": False, "slots": [],
+                "reason": "no readable serve record"}
     progress = fresh(progress_at, now, PROGRESS_SECONDS)
     window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
     slots = [slot_view(config, slot, pid, now, window) for slot in configured]
     started, passed = all(slot["started"] for slot in slots), all(slot["passed"] for slot in slots)
-    return {"mode": mode, "healthy": live and started if ready else live and progress and passed,
+    # Stranded telemetry: every pass that ran the gate, and every claim, drains the spool, and a
+    # passing slot passes within `window`, so a file older than it is one no drain stored.
+    backlog = sandbox.backlog(Path(config["state_root"]) / GATE_RUNS, now)
+    drained = backlog.oldest_seconds is None or backlog.oldest_seconds <= window
+    return {"mode": mode, "healthy": live and started if ready else live and progress and passed and drained,
             "pid": pid, "live": live, "progress": progress, "started": started, "passed": passed,
-            "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0)}
+            "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0),
+            "drained": drained, "spool_files": backlog.files,
+            "oldest_spool_age_seconds": backlog.oldest_seconds}
 
 
 def beat(config: HostConfigSpec, cloudwatch: object | None = None,
          now: float | None = None) -> dict[str, Any]:
     """Publish the heartbeat, the one paging signal; no database is touched. It is sent only while
     the service is healthy (`health`), so its missing-data alarm pages for every way the host stops
-    working: a dead or stuck loop, failing intake, or a slot with no completed pass, however often
+    working: a dead or stuck loop, failing intake, gate run records stranded in the spool, or a slot
+    with no completed pass, however often
     its worker or serve restarts. `health` names which."""
     state = health(config, now)
     if state["healthy"]:

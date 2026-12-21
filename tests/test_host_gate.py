@@ -1,13 +1,14 @@
 """The landing gate on its host: one document, its exit status, the host permits and the run record."""
 import json
 import multiprocessing
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from test_host import CONFIG, write
+from test_host import CONFIG, FakeMetrics, run_slot, served, write
 from test_runner_ledger import DSN
 from test_runner_ledger import ledger as ledger
 from test_spend_hold import MODELS
@@ -252,8 +253,8 @@ def drain(dsn: str, spool: Path, start: Any, results: Any) -> None:
 def test_competing_drainers_store_each_record_once_and_record_every_quarantine(
         ledger: Ledger, tmp_path: Path) -> None:
     """praxis#136 review: every worker slot drains the one spool. A file a peer removed between
-    listing and reading aborted the scan and lost the quarantines found so far. Each file is now
-    claimed by an atomic rename; a lost race is skipped. A dead drainer's claim is retried."""
+    listing and reading aborted the scan and lost the quarantines found so far, and a claim keyed on
+    a pid could be stranded by pid reuse. The drain now runs under one flock on the spool."""
     ledger.execute("DROP TABLE IF EXISTS test_gate_runs")
     ledger.execute("CREATE TABLE test_gate_runs (run_id text PRIMARY KEY, " + ", ".join(
         f"{c} {'jsonb' if c == 'failing' else 'text'}" for c in COLUMNS[1:]) + ")")
@@ -265,13 +266,6 @@ def test_competing_drainers_store_each_record_once_and_record_every_quarantine(
     bad = sorted(f"bad-{index}.json" for index in range(6))
     for name in bad:
         (spool / name).write_text('{"run_id": ')
-    gone = subprocess.Popen([sys.executable, "-c", "pass"])
-    gone.wait()
-    orphan = sandbox.spool(gate.run_record({"outcome": "red", "failed_step": "tests", "failing": ["t"],
-                                            "detail": ""}, repo="example/app", head="f" * 40, base="0" * 40,
-                                           seconds=1.0, queue_seconds=0.0, placement="box"), tmp_path)
-    (spool / sandbox.CLAIMED).mkdir()
-    orphan.rename(spool / sandbox.CLAIMED / f"{gone.pid}-{orphan.name}")
     context = multiprocessing.get_context("fork")
     start, results = context.Barrier(2), context.Queue()
     workers = [context.Process(target=drain, args=(DSN, spool, start, results)) for _ in range(2)]
@@ -280,8 +274,31 @@ def test_competing_drainers_store_each_record_once_and_record_every_quarantine(
     for worker in workers:
         worker.join(timeout=60)
     outcomes = [results.get(timeout=5) for _ in workers]
-    assert sum(rows for rows, _ in outcomes) == 41
+    assert sum(rows for rows, _ in outcomes) == 40
     assert sorted(name for _, names in outcomes for name in names) == bad
-    assert ledger.execute("SELECT count(*) AS n FROM test_gate_runs") == [{"n": 41}]
+    assert ledger.execute("SELECT count(*) AS n FROM test_gate_runs") == [{"n": 40}]
     assert sorted(p.name for p in (spool / sandbox.QUARANTINE).iterdir()) == bad
-    assert not list(spool.glob("*.json")) and not list((spool / sandbox.CLAIMED).iterdir())
+    assert not list(spool.glob("*.json"))
+
+
+def test_a_stranded_spool_file_makes_the_host_unhealthy_and_stops_the_heartbeat(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """praxis#136 review: telemetry no drain stores (a lock never released, a storage error on every
+    pass) was silent. Every passing slot drains within the pass window, so a spool file older than
+    it fails health, and the missing heartbeat pages."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    now = written["at"]
+    run_slot(config, 0, passed=True, now=now)
+    assert host.health(config, now=now)["healthy"]
+    window = host.TICK_SECONDS + config["runner"]["lease_seconds"] + host.FRESH_SECONDS
+    path = sandbox.spool(gate.run_record({"outcome": "green", "steps": ["tests"], "properties": {}},
+                                         repo="example/app", head="1" * 40, base="0" * 40, seconds=1.0,
+                                         queue_seconds=0.0, placement="box"),
+                         Path(config["state_root"]) / host.GATE_RUNS)
+    os.utime(path, (now - window + 1, now - window + 1))
+    assert host.health(config, now=now)["drained"]  # inside the window, a pass may still drain it
+    os.utime(path, (now - window - 1, now - window - 1))
+    metrics = FakeMetrics()
+    state = host.beat(config, metrics, now=now)
+    assert not state["healthy"] and not state["drained"] and not metrics.sent
+    assert state["spool_files"] == 1 and state["oldest_spool_age_seconds"] > window
