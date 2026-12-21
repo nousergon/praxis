@@ -259,8 +259,19 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     assert slot.signals == [signal.SIGUSR1]
     # A pull request left armed against authority it could not re-check fails the tick, so health
     # (and the heartbeat) sees it rather than a log line nobody reads.
-    reconciled["example/ops"] = [{"pull": 7, "auto_merge": False, "reason": "not reconciled (gone)"}]
-    with pytest.raises(GitHubError, match="1 agent pull requests not reconciled"):
+    reconciled["example/ops"] = [{"pull": 6, "auto_merge": True, "reason": "auto_merge"},
+                                 {"pull": 7, "auto_merge": False, "reason": "held: freeze"}]
+    assert host.tick(config, document, {0: slot}, {0: "m"})["queue"] == {
+        "status": "ok", "armed": 1, "held": 1, "unreconciled": 0}
+    reconciled["example/ops"].append({"pull": 8, "auto_merge": False, "reason": "not reconciled (gone)"})
+    with pytest.raises(GitHubError, match="queue reconciliation failed: 1 not reconciled"):
+        host.tick(config, document, {0: slot}, {0: "m"})
+
+    def unreadable(_config: object) -> dict[str, Any]:
+        raise GitHubError("the pull request list could not be read")
+    monkeypatch.setattr(host, "approve", unreadable)
+    assert host.reconcile(config)["unreconciled"] == -1
+    with pytest.raises(GitHubError, match="queue reconciliation failed: -1 not reconciled"):
         host.tick(config, document, {0: slot}, {0: "m"})
 
 
