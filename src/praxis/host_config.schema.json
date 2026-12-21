@@ -256,43 +256,15 @@
       "description": "One token shape: exact permissions, for an explicit repository allow-list.",
       "properties": {
         "permissions": {
-          "additionalProperties": {
-            "enum": [
-              "read",
-              "write"
-            ],
-            "type": "string"
-          },
           "minProperties": 1,
-          "propertyNames": {
-            "enum": [
-              "actions",
-              "administration",
-              "attestations",
-              "checks",
-              "codespaces",
-              "contents",
-              "dependabot_secrets",
-              "deployments",
-              "discussions",
-              "environments",
-              "issues",
-              "merge_queues",
-              "metadata",
-              "packages",
-              "pages",
-              "pull_requests",
-              "repository_custom_properties",
-              "repository_hooks",
-              "repository_projects",
-              "secret_scanning_alerts",
-              "secrets",
-              "security_events",
-              "single_file",
-              "statuses",
-              "vulnerability_alerts",
-              "workflows"
-            ]
+          "patternProperties": {
+            "^[a-z_]+$": {
+              "enum": [
+                "read",
+                "write"
+              ],
+              "type": "string"
+            }
           },
           "title": "Permissions",
           "type": "object"
