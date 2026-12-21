@@ -363,7 +363,7 @@ def serve_until(path: Path, monkeypatch: pytest.MonkeyPatch, done: Callable[[dic
     monkeypatch.setattr(host, "TICK_SECONDS", 0.02)
     monkeypatch.setattr(host, "LOOP_SECONDS", 0.01)
     config = host.load(path)
-    def spawn(_lane: str) -> FakeSlot:
+    def spawn(_slot: int, _lane: str) -> FakeSlot:
         return FakeSlot()
 
     runner_thread = threading.Thread(target=host.serve, args=(path,), kwargs={"spawn": spawn})
@@ -384,30 +384,28 @@ def serve_until(path: Path, monkeypatch: pytest.MonkeyPatch, done: Callable[[dic
         assert not runner_thread.is_alive()
 
 
-def lane_record(config: Any, pid: int, *, started: float, passed_at: float | None,
-                serve: int | None = None) -> None:
-    """What `work` writes as process `pid` of serve generation `serve` (this process by default:
-    serve runs in a thread here)."""
-    serve = os.getpid() if serve is None else serve
-    host.worker_records(config).mkdir(parents=True, exist_ok=True)
-    (host.worker_records(config) / f"{pid}.json").write_text(json.dumps(
-        {"lane": "m", "serve": serve, "started": started, "passed_at": passed_at,
-         "outcome": "started" if passed_at is None else "idle"}))
+def run_slot(config: Any, slot: int, *, passed: bool, now: float, serve: int | None = None) -> int:
+    """What `work` writes as a new worker process of `serve` (this process by default: serve runs
+    in a thread here) for lane m; the process counts as running."""
+    pid = next(FakeSlot.pids)
+    FakeSlot.live.add(pid)
+    host.slot_record(config, slot=slot, lane="m", serve=os.getpid() if serve is None else serve, pid=pid,
+                     passed=passed, now=now)
+    return pid
 
 
-def healthy_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots: int) -> tuple[Any, dict[str, Any]]:
-    """A served host with `slots` running slots on lane m and a successful tick."""
+def served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots: int) -> tuple[Path, Any, dict[str, Any]]:
+    """A served host with `slots` configured slots on lane m and a successful tick."""
     path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state"),
                             "runner": {**RUNNER, "slots": {"m": slots}}})
-    def running(pid: int) -> bool:
+
+    def running(pid: object) -> bool:
         return pid in FakeSlot.live or pid == os.getpid()  # serve runs in this process
 
     monkeypatch.setattr(host, "running", running)
-    written = serve_until(path, monkeypatch, lambda row: row["progress_at"] is not None
-                          and len([slot for slot in row.get("workers", []) if slot["pid"]]) == slots,
+    written = serve_until(path, monkeypatch, lambda row: row["progress_at"] is not None,
                           lambda *_args: {"outcome": "ok", "admitted": 0})
-    FakeSlot.live.update(slot["pid"] for slot in written["workers"])
-    return host.load(path), written
+    return path, host.load(path), written
 
 
 def raising(*_args: object) -> dict[str, object]:
@@ -440,47 +438,88 @@ def test_the_heartbeat_needs_a_live_loop_and_a_recent_intake(
     path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
     metrics = FakeMetrics()
     assert host.beat(host.load(path), metrics)["reason"] == "no readable serve record" and not metrics.sent
-    config, written = healthy_host(tmp_path, monkeypatch, 1)
-    lane_record(config, written["workers"][0]["pid"], started=written["at"], passed_at=written["at"])
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    run_slot(config, 0, passed=True, now=written["at"])
     assert host.beat(config, metrics, now=written["at"])["healthy"]
     assert metrics.sent == [{"metric": f"{FIXTURE}/Infra/praxis_heartbeat", "value": 1}]
     assert host.health(config, now=written["at"] + host.FRESH_SECONDS + 1)["live"] is False
     assert host.health(config, now=written["progress_at"] + host.PROGRESS_SECONDS + 1)["progress"] is False
 
 
-def test_a_just_started_host_is_healthy_before_its_first_pass_and_unhealthy_if_it_never_passes(
+def test_ready_passes_on_a_fresh_start_while_progress_health_fails_until_the_first_pass(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A deploy gated on health rolled a first install back because no slot had finished a pass
-    yet; a started slot counts until a tick plus a lease, then a slot that never passes fails."""
-    config, written = healthy_host(tmp_path, monkeypatch, 1)
-    pid, now = written["workers"][0]["pid"], written["at"]
-    assert host.health(config, now=now)["slots"][0]["state"] == "missing"
-    lane_record(config, pid, started=now, passed_at=None)
+    """A deploy gated on progress rolled a first install back before any slot could pass; readiness
+    is the deploy's gate, and a started worker never counts as progress."""
+    path, config, written = served(tmp_path, monkeypatch, 1)
+    now = written["at"]
+    assert not host.health(config, now=now, ready=True)["healthy"]  # no worker of this serve yet
+    run_slot(config, 0, passed=False, now=now)
+    ready = host.health(config, now=now, ready=True)
+    assert ready["healthy"] and ready["mode"] == "ready" and ready["pid"] == os.getpid()
+    assert not host.health(config, now=now)["healthy"]
+    assert host.main(["--config", str(path), "health", "--ready"]) == 0
+    assert host.main(["--config", str(path), "health"]) == 1
+    run_slot(config, 0, passed=True, now=now)
     assert host.health(config, now=now)["healthy"]
-    window = host.TICK_SECONDS + config["runner"]["lease_seconds"] + host.FRESH_SECONDS
-    assert host.health(config, now=now + window + 1)["slots"][0]["state"] == "stalled"
-    FakeSlot.live.discard(pid)
-    assert host.health(config, now=now)["slots"][0]["state"] == "stalled"  # started, then died
 
 
-def test_one_stalled_slot_or_another_generations_record_makes_the_host_unhealthy(
+def test_restart_churn_of_a_slot_with_no_completed_pass_suppresses_the_heartbeat_after_one_progress_window(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Health once passed on any fresh lane file, so one healthy slot hid a stalled one, and a deploy
-    could read a record left by the previous serve; only this generation's slots count."""
-    config, written = healthy_host(tmp_path, monkeypatch, 2)
+    """Each replacement worker once opened a fresh grace window, so a slot restarting forever kept
+    the heartbeat fresh; a replacement inherits the slot's last pass and never resets it."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    now, metrics = written["at"], FakeMetrics()
+    window = host.TICK_SECONDS + config["runner"]["lease_seconds"] + host.FRESH_SECONDS
+    run_slot(config, 0, passed=True, now=now - window + 60)
+    for offset in (0, 20, 40):
+        run_slot(config, 0, passed=False, now=now + offset)
+    assert host.health(config, now=now)["healthy"]
+    later = now + 61
+    write_serve(config, at=later, progress_at=later)
+    assert host.health(config, now=later, ready=True)["healthy"]  # still started, so deployable
+    assert not host.beat(config, metrics, now=later)["healthy"] and not metrics.sent
+
+
+def write_serve(config: Any, *, at: float, progress_at: float, pid: int | None = None) -> None:
+    """The serve record as a (re)started serve process writes it."""
+    record = json.loads(host.serve_record(config).read_text())
+    host.serve_record(config).write_text(json.dumps(
+        {**record, "at": at, "progress_at": progress_at, "pid": os.getpid() if pid is None else pid}))
+
+
+def test_serve_restart_churn_suppresses_the_heartbeat(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A serve restarting in a loop under its supervisor ticks at once each time; its slots' passes
+    belong to the generation that made them, so a new serve has no progress until its own pass."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    now, metrics = written["at"], FakeMetrics()
+    run_slot(config, 0, passed=True, now=now)
+    assert host.health(config, now=now)["healthy"]
+    restarted = next(FakeSlot.pids)
+    FakeSlot.live.add(restarted)
+    write_serve(config, at=now, progress_at=now, pid=restarted)
+    run_slot(config, 0, passed=False, now=now, serve=restarted)
+    state = host.beat(config, metrics, now=now)
+    assert state["pid"] == restarted and state["started"] and not state["passed"] and not metrics.sent
+
+
+def test_one_stalled_slot_among_passing_ones_or_another_lanes_record_makes_the_host_unhealthy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Health once passed on any fresh lane file, so one healthy slot hid a stalled one; each
+    configured slot is judged by its own record of this lane and generation."""
+    _path, config, written = served(tmp_path, monkeypatch, 2)
     now = written["at"]
     stale = now - host.TICK_SECONDS - config["runner"]["lease_seconds"] - host.FRESH_SECONDS - 1
-    first, second = (slot["pid"] for slot in written["workers"])
-    lane_record(config, first, started=stale, passed_at=now)
-    lane_record(config, second, started=stale, passed_at=stale)
-    lane_record(config, 1, started=now, passed_at=now)  # not a slot of this run
+    run_slot(config, 0, passed=True, now=now)
+    run_slot(config, 1, passed=True, now=stale)
+    run_slot(config, 7, passed=True, now=now)  # not a configured slot
     state = host.health(config, now=now)
-    assert not state["healthy"] and [slot["state"] for slot in state["slots"]] == ["progressing", "stalled"]
-    lane_record(config, second, started=stale, passed_at=now)
-    state = host.health(config, now=now)
-    assert state["healthy"] and state["pid"] == os.getpid()
-    lane_record(config, second, started=now, passed_at=now, serve=os.getpid() + 1)  # an earlier serve's
-    assert host.health(config, now=now)["slots"][1]["state"] == "missing"
+    assert not state["healthy"] and [slot["passed"] for slot in state["slots"]] == [True, False]
+    run_slot(config, 1, passed=True, now=now)
+    assert host.health(config, now=now)["healthy"]
+    host.slot_record(config, slot=1, lane="r", serve=os.getpid(), pid=next(FakeSlot.pids), passed=True,
+                     now=now)
+    assert not host.health(config, now=now)["slots"][1]["passed"]
 
 
 def test_qualify_names_each_missing_interface_and_checkout(tmp_path: Path) -> None:
