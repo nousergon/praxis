@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
+from graphlib import CycleError, TopologicalSorter
 from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, cast, get_args
@@ -976,7 +977,8 @@ def default_conditions() -> dict[str, AlertCondition]:
 def declared_conditions(signals: Signals) -> dict[str, AlertCondition]:
     """The alert conditions in force: the packaged defaults whose metrics a configured step
     measures, then the host's own by name. Refused unless every condition's metric is measured
-    here and every `supersedes` names a condition in force."""
+    here and every `supersedes` names a condition in force, with no cycle (a self-reference
+    included): over a DAG, the conditions no other firing one supersedes always fire."""
     spec = signals.get("metrics")
     if spec is None:
         return {}
@@ -990,6 +992,10 @@ def declared_conditions(signals: Signals) -> dict[str, AlertCondition]:
             raise ValueError(f"alert_conditions: {name} supersedes {sorted(missing)}, not in force")
     if not conditions:
         raise ValueError("alert_conditions: the measurement pass declares no condition")
+    try:  # a DAG keeps each firing set's maximal conditions, so suppression never silences them all
+        TopologicalSorter({n: c.get("supersedes", []) for n, c in conditions.items()}).prepare()
+    except CycleError as error:
+        raise ValueError(f"alert_conditions: supersedes forms a cycle {error.args[1]}") from None
     return conditions
 
 

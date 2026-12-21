@@ -70,6 +70,18 @@ def test_a_higher_budget_level_silences_the_lower_one_for_the_same_meter_only() 
     assert keys(conditions, found) == ["budget-100:a", "budget-80:b"]
 
 
+def test_a_supersession_chain_silences_the_lower_levels_and_its_top_condition_still_fires() -> None:
+    """Suppression may never empty a firing set: over the load-checked DAG, the top of a chain that
+    all fires is kept, and a lower level fires alone when the higher ones do not."""
+    conditions = declared({
+        "stall-1h": {"metric": "stall_minutes", "at_least": 60},
+        "stall-3h": {"metric": "stall_minutes", "at_least": 180, "supersedes": ["stall-1h"]},
+        "stall-1d": {"metric": "stall_minutes", "at_least": 1440, "supersedes": ["stall-3h"]}})
+    assert keys(conditions, {"stall_minutes": 2000}) == ["stall-1d"]
+    assert keys(conditions, {"stall_minutes": 200}) == ["stall-3h"]
+    assert keys(conditions, {"stall_minutes": 61}) == ["stall-1h"]
+
+
 def test_an_unmeasured_or_misshapen_fact_pages_its_condition_unmeasured_never_quiet() -> None:
     """A condition whose fact was absent paged nothing unless it declared `unmeasured_action`, so a
     metric the producer never emitted read as healthy. Every condition now pages `-unmeasured`,
