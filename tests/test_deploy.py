@@ -127,7 +127,7 @@ def test_a_failed_first_install_leaves_no_release_running(tmp_path: Path) -> Non
     host.pids = iter(str(pid) for pid in range(100))
     status, _, current = host.deploy()
     assert (status, current) == ("error", None)
-    assert f"systemctl disable --now {deploy.WORKER}" in host.calls
+    assert f"systemctl disable --now {deploy.WORKER} {deploy.BEAT_TIMER}" in host.calls
     assert not (host.units_dir / deploy.WORKER).exists()
 
 

@@ -9,7 +9,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `__init__.py` | The package version |
 | `ledger.py` | The durable issue state machine: admission writes, withdrawal, claim (agent jobs first for agent lanes), lease, advance, requeue, the failure reason codes and their actions (`REASONS`), failed review rounds and redesign requests, daily refusal counts, admission from stored replacement records by key, the per-claim spend hold, each ready item's recorded publication verdict, canary candidate queries and recorded item reasons, and the pending-merge wait settled by GitHub's reported pull request state |
 | `run.py` | The bounded loop (claim, draft, review, checks, open the pull request, proven close, reviewed refile or redesign), filing receipt validation and refusal recording, exact-range done evidence checks (`unproven`), model pairing, operator landing and credential callback wiring, and the CLI with typed `--result-file` writing, reading and refusal counts |
-| `adapters.py` | The native step adapters: worktree, draft, review prompt, model probe, agreement between the landing gate's exit status and its tagged document (including unstarted gates and the done check’s Git range, tree diff and pytest report-log), exact-range landing policy with operator-supplied classification and holds, native GitHub landing, state and filing |
+| `adapters.py` | The native step adapters: worktree, draft, review prompt, model probe, agreement between the landing gate's exit status and its tagged document (including unstarted gates and the done check’s Git range, tree diff and pytest report-log), exact-range landing policy with operator-supplied classification and holds, native GitHub landing, state and filing; provisioning a routed repository's checkout with its one credential helper |
 | `github.py` | The GitHub REST calls through one `Transport`: pull request opening, merge queue and state, redesign issues, tracker reads and closure, labeled issue reconciliation through `IssueTracker`, and filing typed replacement issues with retry lookup by their record key |
 | `alerts.py` | One alert intake pass over operator-supplied readers and condition policy, including report-only mode, coverage and failure status, and the emitted run record |
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
@@ -28,12 +28,12 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `publication.py` | Which items a public-only model may read: the target repository's visibility and the publication check on the exact issue text, and the generic deployment-fact patterns |
 | `budget.py` | Usage and spend meter construction, credit windows, and pacing and spend admission |
 | `sandbox.py` | The offline test container contract for operators: ordered image input digests and OCI tags, Podman and Docker argv and worker flag policy, request and result handling, and the spooled run record |
-| `process.py` | Child environments, output masking, the child step boundary and its typed failure summary, the shared-checkout lock and `Refusal` |
+| `process.py` | Child environments, output masking, the child step boundary and its typed failure summary, the shared-checkout lock and `Refusal`; the worker-slot pass loop and the slot memory room read from the service's cgroup v2 limits |
 | `telemetry.py` | Content-free call receipts: each call's receipt, the spool and its drain to Postgres (the agent heartbeat and log line are `nousergon_lib.agent_heartbeat`) |
 | `sweep_day.py` | The configured sweep calendar day |
 | `qualify.py` | Installation qualification, including spend freshness, route and setup checks, registry validation, authority checks and qualification receipts |
-| `host.py` | The operator's `praxis` command: host configuration loading (`records.HostConfig`), the runtime document with every host path and hook derived from it, and step dispatch |
-| `deploy.py` | `praxis deploy`: the host's release lifecycle (fetch the operator's configuration repository, a virtualenv per hash-pinned lock, qualification as the worker, atomic `current` swap, rendered worker and deploy units, health window, rollback and hold, pruning) and its run envelope |
+| `host.py` | The operator's `praxis` command: host configuration loading (`records.HostConfig`), the runtime document with every host path and hook derived from it, the ledger DSN read by SSM parameter name, GitHub App tokens by mode, the always-on `serve` (slots, intake tick and wake, its serve record), `work`, `beat` (liveness while that record is fresh), `qualify` (installation readiness), `checkout` and `close`; only hooks it dispatches are rendered |
+| `deploy.py` | `praxis deploy`: the host's release lifecycle (fetch the operator's configuration repository, a virtualenv per hash-pinned lock, qualification as the worker, atomic `current` swap, rendered worker, beat and deploy units, health window, rollback and hold, pruning) and its run envelope |
 
 ## How it runs
 
@@ -43,8 +43,8 @@ Each slot loops: `run.py --lane <lane>` settles any pull request GitHub has merg
 claims one item, and carries it through draft, review, checks and a pull request opened against
 the repository's native merge queue, then the slot claims the next. When the queue is empty a slot
 waits for an intake or requeue notice, with a slow fallback poll; at a budget stop it idles rather
-than exits. No timer drives the sweep: `tests/test_simplicity.py` fails if a timer unit is shipped. The only
-timer `praxis deploy` renders is its own reconciler, which installs releases and claims no work. Slots
+than exits. No timer drives the sweep: `tests/test_simplicity.py` fails if a timer unit is shipped. The
+timers `praxis deploy` renders run the liveness beat and the release reconciler; neither claims work. Slots
 share one repository checkout, so parent-repository Git commands take `process.locked` in turn.
 
 ## Simplicity guards

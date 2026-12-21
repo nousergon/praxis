@@ -27,6 +27,9 @@ from praxis.records import Deploy, HostConfigSpec
 WORKER = "praxis.service"
 DEPLOY = "praxis-deploy.service"
 TIMER = "praxis-deploy.timer"
+BEAT = "praxis-beat.service"
+BEAT_TIMER = "praxis-beat.timer"
+TIMERS = (TIMER, BEAT_TIMER)
 #: The envelope's declared cadence: a restart waits for the worker to drain, so a healthy deploy can
 #: run past the timer's five minutes; the console marks the envelope stale only past this.
 CADENCE_MINUTES = 90
@@ -90,6 +93,13 @@ def units(config: HostConfigSpec) -> dict[str, str]:
             "CacheDirectory=praxis-deploy\nEnvironment=HOME=/var/cache/praxis-deploy\n"
             f"{sandbox}ReadWritePaths={root} {spec['source']['checkout']} /etc/systemd/system {home} "
             f"{config['state_root']}\n"),
+        BEAT: (
+            "[Unit]\nDescription=Praxis liveness: the heartbeat metric while serve's record is fresh\n\n"
+            f"[Service]\nType=oneshot\nUser={spec['user']}\nGroup={spec['group']}\nWorkingDirectory={home}\n"
+            f"Environment=HOME={home}\nExecStart={praxis} beat\nTimeoutStartSec=50\n{sandbox}"),
+        BEAT_TIMER: ("[Unit]\nDescription=Praxis liveness every minute\n\n"
+                     "[Timer]\nOnActiveSec=60\nOnUnitActiveSec=60\nAccuracySec=5\n\n"
+                     "[Install]\nWantedBy=timers.target\n"),
         TIMER: ("[Unit]\nDescription=Reconcile Praxis every five minutes\n\n"
                 "[Timer]\nOnBootSec=2min\nOnUnitInactiveSec=5min\nRandomizedDelaySec=30\n\n"
                 "[Install]\nWantedBy=timers.target\n"),
@@ -176,9 +186,9 @@ class Deployer:
         for unit in sorted(p.name for p in (release / "systemd").iterdir()):
             swap(self.units_dir / unit, current / "systemd" / unit)
         _ = self.run(["systemctl", "daemon-reload"])
-        _ = self.run(["systemctl", "enable", WORKER, TIMER])
+        _ = self.run(["systemctl", "enable", WORKER, *TIMERS])
         _ = self.run(["systemctl", "restart", WORKER])
-        _ = self.run(["systemctl", "start", TIMER])
+        _ = self.run(["systemctl", "start", *TIMERS])
 
     def health(self) -> None:
         """The worker is active and kept one main process through the health window, or a failure."""
@@ -196,8 +206,8 @@ class Deployer:
             self.activate(previous)
             self.log("rollback", "ok", commit=previous.name)
             return
-        _ = self.run(["systemctl", "disable", "--now", WORKER])
-        for unit in (self.units_dir / name for name in (WORKER, DEPLOY, TIMER)):
+        _ = self.run(["systemctl", "disable", "--now", WORKER, BEAT_TIMER])
+        for unit in (self.units_dir / name for name in (WORKER, DEPLOY, TIMER, BEAT, BEAT_TIMER)):
             unit.unlink(missing_ok=True)
         current.unlink(missing_ok=True)
         _ = self.run(["systemctl", "daemon-reload"])
