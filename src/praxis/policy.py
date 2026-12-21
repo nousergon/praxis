@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from nousergon_lib.redline import Finding, RedLinePolicy, classify_git, load_policy
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from praxis.adapters import SHA
 from praxis.adapters import policy as authorize
@@ -286,6 +286,9 @@ class Pull(BaseModel):
     auto_merge: dict[str, Any] | None = None
 
 
+_PULLS = TypeAdapter(list[Pull])
+
+
 def state(authority: Authority, transport: Transport, payload: dict[str, Any]) -> dict[str, Any]:
     """GitHub's state for a queue route's pull request at its recorded head. An open one is handed
     over again (idempotent), so a red line arms once approved and a lifted hold releases it. A head
@@ -319,10 +322,11 @@ def approved(authority: Authority, transport: Transport, repo: str, author: str)
     armed: list[dict[str, Any]] = []
     listed = transport("GET", f"/repos/{repo}/pulls?state=open&per_page=100", None)
     try:
-        rows: list[object] = listed if isinstance(listed, list) else []  # pyright: ignore[reportUnknownVariableType]
-        pulls = [Pull.model_validate(row) for row in rows]
+        pulls = _PULLS.validate_python(listed)
     except ValidationError:
         raise GitHubError("the pull request list could not be read") from None
+    if len(pulls) >= 100:  # one page is all it reads: more would leave some unreconciled
+        raise GitHubError("the pull request list could not be read")
     for row in pulls:
         source = row.head.repo.full_name if row.head.repo else ""
         if (row.user is None or row.user.login != author or row.draft is not False

@@ -245,6 +245,9 @@ def test_a_refused_handover_keeps_the_opened_pull_request_recorded_and_an_unread
         return None if path == f"/repos/{REPO}/pulls/7" else gh(method, path, body)
     reconciled = policy.approved(authority, unreadable, REPO, "app[bot]")
     assert reconciled[0]["reason"].startswith("not reconciled (")
+    for listed in ({"message": "Bad credentials"}, [gh.pull()] * 100):
+        with pytest.raises(GitHubError, match="the pull request list could not be read"):
+            policy.approved(authority, lambda method, path, body, listed=listed: listed, REPO, "app[bot]")
 
 
 @pytest.mark.parametrize("revoke", ["hold", "unreadable holds", "approval moved"])
