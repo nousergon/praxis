@@ -22,6 +22,120 @@
       "title": "CiCheck",
       "type": "object"
     },
+    "Deploy": {
+      "additionalProperties": false,
+      "description": "How `praxis deploy` installs this host: the one definition of the worker's identity, the\nrelease root (`releases/`, `venvs/`, `current`, `previous`) and the units rendered from them.",
+      "properties": {
+        "group": {
+          "minLength": 1,
+          "title": "Group",
+          "type": "string"
+        },
+        "health_seconds": {
+          "minimum": 0,
+          "title": "Health Seconds",
+          "type": "integer"
+        },
+        "home": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Home",
+          "type": "string"
+        },
+        "python": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Python",
+          "type": "string"
+        },
+        "root": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Root",
+          "type": "string"
+        },
+        "service": {
+          "patternProperties": {
+            "^[A-Z][A-Za-z]+$": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Service",
+          "type": "object"
+        },
+        "source": {
+          "$ref": "#/$defs/DeploySource"
+        },
+        "unit": {
+          "patternProperties": {
+            "^[A-Z][A-Za-z]+$": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Unit",
+          "type": "object"
+        },
+        "user": {
+          "minLength": 1,
+          "title": "User",
+          "type": "string"
+        }
+      },
+      "required": [
+        "user",
+        "group",
+        "home",
+        "root",
+        "python",
+        "source"
+      ],
+      "title": "Deploy",
+      "type": "object"
+    },
+    "DeploySource": {
+      "additionalProperties": false,
+      "description": "The operator's configuration repository: fetched by `praxis deploy`, checked out on the host.",
+      "properties": {
+        "branch": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Branch",
+          "type": "string"
+        },
+        "checkout": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Checkout",
+          "type": "string"
+        },
+        "config": {
+          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
+          "title": "Config",
+          "type": "string"
+        },
+        "credential_mode": {
+          "minLength": 1,
+          "title": "Credential Mode",
+          "type": "string"
+        },
+        "lock": {
+          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
+          "title": "Lock",
+          "type": "string"
+        },
+        "repository": {
+          "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
+          "title": "Repository",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repository",
+        "checkout",
+        "config",
+        "lock",
+        "credential_mode"
+      ],
+      "title": "DeploySource",
+      "type": "object"
+    },
     "Interfaces": {
       "additionalProperties": false,
       "description": "What another installer puts on the host and Praxis only calls: named here, checked by\nqualification, never installed or imported by Praxis.",
@@ -185,6 +299,9 @@
       "minItems": 1,
       "title": "Credential Helper",
       "type": "array"
+    },
+    "deploy": {
+      "$ref": "#/$defs/Deploy"
     },
     "dsn_parameter": {
       "pattern": "^(?:/[A-Za-z0-9_.-]+)+(?![\\s\\S])",

@@ -33,6 +33,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `sweep_day.py` | The configured sweep calendar day |
 | `qualify.py` | Installation qualification, including spend freshness, route and setup checks, registry validation, authority checks and qualification receipts |
 | `host.py` | The operator's `praxis` command: host configuration loading (`records.HostConfig`), the runtime document with every host path and hook derived from it, and step dispatch |
+| `deploy.py` | `praxis deploy`: the host's release lifecycle (fetch the operator's configuration repository, a virtualenv per hash-pinned lock, qualification as the worker, atomic `current` swap, rendered worker and deploy units, health window, rollback and hold, pruning) and its run envelope |
 
 ## How it runs
 
@@ -42,7 +43,8 @@ Each slot loops: `run.py --lane <lane>` settles any pull request GitHub has merg
 claims one item, and carries it through draft, review, checks and a pull request opened against
 the repository's native merge queue, then the slot claims the next. When the queue is empty a slot
 waits for an intake or requeue notice, with a slow fallback poll; at a budget stop it idles rather
-than exits. There is no timer: `tests/test_simplicity.py` fails if a timer unit is shipped. Slots
+than exits. No timer drives the sweep: `tests/test_simplicity.py` fails if a timer unit is shipped. The only
+timer `praxis deploy` renders is its own reconciler, which installs releases and claims no work. Slots
 share one repository checkout, so parent-repository Git commands take `process.locked` in turn.
 
 ## Simplicity guards

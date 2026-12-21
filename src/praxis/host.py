@@ -17,6 +17,7 @@ from typing import Any
 
 import yaml
 
+from praxis import deploy
 from praxis.github import API
 from praxis.models import table
 from praxis.records import HOST_CONFIG, SCHEMAS, HostConfigSpec, schema, validated
@@ -107,7 +108,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     steps = parser.add_subparsers(dest="step", required=True)
     config_step = steps.add_parser("config", help="validate, render or describe the host configuration")
     config_step.add_argument("action", choices=("check", "render", "schema"))
+    deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
+    deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
     args = parser.parse_args(argv)
+    if args.step == "deploy":
+        if args.config is None:
+            parser.error(f"--config or ${CONFIG_ENV} is required")
+        return deploy.main(load(Path(args.config)), render=args.render)
     if args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
         return 0

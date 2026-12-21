@@ -768,6 +768,43 @@ class Interfaces(TypedDict):
     router_command: Argv
 
 
+#: A systemd directive name (`Slice`, `MemoryMax`) the operator adds to the worker unit.
+SystemdKey = Annotated[str, _Pattern(r"^[A-Z][A-Za-z]+$")]
+
+
+@with_config(CLOSED)
+class DeploySource(TypedDict):
+    """The operator's configuration repository: fetched by `praxis deploy`, checked out on the host."""
+    repository: FullRepo
+    branch: NotRequired[Text]
+    checkout: HostPath
+    #: This host configuration file and the hash-pinned requirements, inside the checkout.
+    config: RelativePath
+    lock: RelativePath
+    #: The `github_app` mode that may read the repository (`git-credential-github-app --mode`).
+    credential_mode: Name
+
+
+@with_config(CLOSED)
+class Deploy(TypedDict):
+    """How `praxis deploy` installs this host: the one definition of the worker's identity, the
+    release root (`releases/`, `venvs/`, `current`, `previous`) and the units rendered from them."""
+    user: Name
+    group: Name
+    #: The worker's home and working directory.
+    home: HostPath
+    root: HostPath
+    #: The interpreter each release's virtualenv is built with.
+    python: HostPath
+    source: DeploySource
+    #: How long the restarted worker must stay up, on one main process, before a release counts.
+    health_seconds: NotRequired[Annotated[int, Field(ge=0)]]
+    #: Directives added to the worker unit's [Unit] and [Service] sections (dependencies, slice,
+    #: memory and stop bounds). A directive Praxis sets itself is refused (`deploy.SET`).
+    unit: NotRequired[dict[SystemdKey, Text]]
+    service: NotRequired[dict[SystemdKey, Text]]
+
+
 @with_config(CLOSED)
 class HostConfigSpec(TypedDict):
     """One operator host's configuration (`praxis config check`). It names where every deployment
@@ -792,6 +829,7 @@ class HostConfigSpec(TypedDict):
     publication_patterns: NotRequired[dict[Text, Text]]
     runner: dict[Name, JsonValue]
     adapters: NotRequired[dict[Name, JsonValue]]
+    deploy: NotRequired[Deploy]
 
 
 def _host(config: HostConfigSpec) -> HostConfigSpec:
