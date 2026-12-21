@@ -36,8 +36,9 @@ import yaml
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 
-from praxis import adapters, github, intake
+from praxis import adapters, alerts, github, intake
 from praxis.adapters import native_adapters
+from praxis.budget import host_meters
 from praxis.ledger import Ledger
 from praxis.models import table
 from praxis.process import (
@@ -54,6 +55,7 @@ from praxis.process import (
 )
 from praxis.records import HOST_CONFIG, SCHEMAS, CycleReport, HostConfigSpec, schema, validated
 from praxis.run import LandingCallbacks, draft_order, run_with_landing, runner
+from praxis.store import S3
 from praxis.sweep_day import SweepCalendar
 
 #: The environment variable that carries the ledger DSN to the runner; the host resolves its value
@@ -126,7 +128,7 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
     """Pure. The runtime document the runner and its native adapters read, with every host path
     and hook derived; `prefix` runs this command (`hook`). The runner and adapter settings are
     closed records, so none can name a derived key. Only hooks this command dispatches are rendered:
-    a route's gate, landing, budget, policy and measure hooks arrive with their steps."""
+    a route's gate, landing, policy and measure hooks arrive with their steps."""
     root, steps = Path(config["state_root"]), list(prefix)
     routes: dict[str, Any] = {}
     for repo, route in config["routes"].items():
@@ -150,6 +152,7 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "github": {"tracker_repo": config["tracker"], "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API)},
         "close_command": [*steps, "close"],
+        "budget_command": [*steps, "budget"],
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
                            "native": native}
@@ -267,16 +270,55 @@ def drafts(document: dict[str, Any], lane: str) -> bool:
 
 
 def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[int, WorkerProcess],
-         lanes: dict[int, str]) -> dict[str, int]:
-    """Admit and requeue from the tracker, then wake the slots it left claimable work for."""
+         lanes: dict[int, str]) -> dict[str, Any]:
+    """Admit and requeue from the tracker and wake the slots it left claimable work for; then, with
+    the host's signals configured, the alert intake. Each step's failure is its own report and log
+    line, so one failed step never hides the next."""
     ledger = Ledger(os.environ[DSN_ENV], calendar=SweepCalendar(**document["sweep_day"]))
-    counts = intake.intake(intake_config(config), ledger, tracker_transport(config),
-                           environment=environment(config))
-    woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
-                         agent_jobs=bool(counts.get("agent jobs queued")),
-                         agent_lanes=document.get("agent_lanes") or [],
-                         drafts=lambda lane: drafts(document, lane))
-    return {**counts, "woken": woken}
+    now = datetime.now(UTC)
+    run_id = f"praxis-tick:{now:%Y%m%dT%H%M}"
+    reports: dict[str, dict[str, Any]] = {}
+
+    def step(name: str, run: Callable[[], dict[str, Any]]) -> None:
+        try:
+            reports[name] = {"outcome": "ok", **run()}
+        except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
+            reports[name] = {"outcome": "error", "error": failure_summary(exc)}
+        log(run_id, name, str(reports[name].get("status", reports[name]["outcome"])), "praxis-serve")
+
+    def admit() -> dict[str, Any]:
+        counts = intake.intake(intake_config(config), ledger, tracker_transport(config),
+                               environment=environment(config))
+        woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
+                             agent_jobs=bool(counts.get("agent jobs queued")),
+                             agent_lanes=document.get("agent_lanes") or [],
+                             drafts=lambda lane: drafts(document, lane))
+        return {**counts, "woken": woken}
+
+    step("intake", admit)
+    if (signals := config.get("signals")) is not None:
+        spec = signals["alerts"]
+        routable = frozenset(repo.split("/")[1] for repo in config["routes"])
+
+        def emit(run: str, name: str, outcome: str, /, **_fields: object) -> None:
+            log(run, name, outcome, "praxis-serve")
+
+        def intake_alerts() -> dict[str, Any]:
+            tracker = github.IssueTracker(tracker_transport(config), config["tracker"], spec["label"])
+            return alerts.intake(spec, store=S3(config["region"]), tracker=tracker, routable=routable,
+                                 emit=emit, now=now)
+
+        step("alert_intake", intake_alerts)
+    return {**reports.pop("intake"), **reports}
+
+
+def meters(config: HostConfigSpec, now: datetime | None = None) -> dict[str, Any]:
+    """The `budget` step: every meter the runner's budget adapter reads (`budget.host_meters`). With
+    no signals configured every meter is unknown, so no dollar-line or paced model is admitted."""
+    signals = config.get("signals")
+    if signals is None:
+        return {"models": {}}
+    return {"models": host_meters(signals["budget"], S3(config["region"]), now or datetime.now(UTC))}
 
 
 def serve_record(config: HostConfigSpec) -> Path:
@@ -426,6 +468,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     steps.add_parser("beat", help="send the liveness metric while the serve record is fresh")
     steps.add_parser("qualify", help="whether this installation can run (exit status)")
     steps.add_parser("close", help="close one tracker issue found done (JSON request on stdin)")
+    steps.add_parser("budget", help="every budget meter the runner reads (the budget adapter's hook)")
     args = parser.parse_args(argv)
     if args.step == "config" and args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
@@ -458,6 +501,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = beat(load(path))
         elif args.step == "qualify":
             result = qualify(load(path), path)
+        elif args.step == "budget":
+            result = meters(load(path))
         else:
             config = load(path)
             result = github.close_issue(tracker_transport(config), config["tracker"], json.load(sys.stdin))

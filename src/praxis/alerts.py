@@ -195,19 +195,35 @@ def _when(row: JsonObj) -> datetime | None:
     return None
 
 
-def read_window(store: Store, log: str, now: datetime, hours: int = 24) -> list[Alert]:
-    """Every alert record in the log prefix whose own time is within the last `hours`, oldest first."""
+@dataclass(frozen=True)
+class LogWindow:
+    """The alert records of a window, oldest first, and how many stored records could not be read
+    (`dropped`): a window that dropped any is incomplete evidence, so it closes nothing."""
+    rows: list[Alert]
+    dropped: int
+
+
+def read_window(store: Store, log: str, now: datetime, hours: int = 24) -> LogWindow:
+    """Every alert record in the log prefix whose own time is within the last `hours`, oldest first,
+    with the count of stored records that did not decode (as UTF-8, or as JSON objects)."""
     cutoff = now - timedelta(hours=hours)
     first, last = cutoff.astimezone(UTC).date(), now.astimezone(UTC).date()
     rows: list[Alert] = []
+    dropped = 0
     for n in range((last - first).days + 1):
         for url in store.keys(f"{log}dt={(first + timedelta(days=n)).isoformat()}/"):
-            for row in json_sequence(store.read(url).decode("utf-8", "replace")):
+            try:
+                records, lost = json_sequence(store.read(url).decode("utf-8"))
+            except UnicodeDecodeError:
+                dropped += 1
+                continue
+            dropped += lost
+            for row in records:
                 when, detail = _when(row), row.get("detail")
                 if when is not None and cutoff <= when <= now and isinstance(detail, dict):
                     rows.append(Alert(when, cast(JsonObj, detail), url, _text(row.get("id"))))
     rows.sort(key=lambda a: a.when)
-    return rows
+    return LogWindow(rows, dropped)
 
 
 # ── The service catalog: runtime resource -> registry component ────────────────────────────────
@@ -396,16 +412,18 @@ def conditions(keyed: list[Keyed], exceptions: frozenset[Key] = frozenset()) -> 
     return live
 
 
-def coverage(rows: list[Alert], now: datetime, hours: int = QUIET_HOURS) -> JsonObj:
-    """Pure. Whether the alert log covered the whole window `[now - hours, now]`: no stretch longer
-    than COVERAGE_MAX_GAP_HOURS between the window's edges and the probe rows. `current` is true
-    when the open gap runs up to `now`: the log is not delivering today."""
+def coverage(rows: list[Alert], now: datetime, hours: int = QUIET_HOURS, dropped: int = 0) -> JsonObj:
+    """Pure. Whether the alert log covered the whole window `[now - hours, now]`: every stored record
+    read (`dropped` is 0) and no stretch longer than COVERAGE_MAX_GAP_HOURS between the window's
+    edges and the probe rows. `current` is true when the open gap runs up to `now`: the log is not
+    delivering today."""
     start = now - timedelta(hours=hours)
     probes = sorted(a.when for a in rows if a.field("origin") == COVERAGE_ORIGIN and start <= a.when <= now)
     edges = [start, *probes, now]
     gap, frm, to = max(((b - a).total_seconds() / 3600, a, b) for a, b in pairwise(edges))
     tail = (now - edges[-2]).total_seconds() / 3600
-    return {"complete": gap <= COVERAGE_MAX_GAP_HOURS, "probes": len(probes), "max_gap_hours": round(gap, 2),
+    return {"complete": gap <= COVERAGE_MAX_GAP_HOURS and not dropped, "dropped": dropped,
+            "probes": len(probes), "max_gap_hours": round(gap, 2),
             "gap_from": _stamp(frm), "gap_to": _stamp(to), "current": tail > COVERAGE_MAX_GAP_HOURS,
             "from": _stamp(start), "to": _stamp(now)}
 
@@ -514,7 +532,8 @@ def render_evidence(g: Condition, old: str, log: str) -> tuple[str, int]:
 
 
 def file_conditions(rows: list[Alert], tracker: Tracker, catalog: Catalog, routable: frozenset[str],
-                    spec: AlertIntakeSpec, *, now: datetime, apply: bool) -> ReconcileResult:
+                    spec: AlertIntakeSpec, *, now: datetime, apply: bool,
+                    dropped: int = 0) -> ReconcileResult:
     """One pass over the last QUIET_HOURS of the alert log (`rows`, oldest first).
 
     - Each fix-needing condition seen in the last 24 hours gets its issue: filed when it has none
@@ -523,7 +542,8 @@ def file_conditions(rows: list[Alert], tracker: Tracker, catalog: Catalog, routa
       and reopened when it fired after a close that was not "not planned".
     - Each open condition issue with no record of its key in `rows` (cleared included) and older
       than QUIET_HOURS is closed as completed, citing the record, only when `coverage` proves the
-      log covered the whole window. An incomplete window closes nothing.
+      log covered the whole window and every stored record was read (`dropped` is 0). An
+      incomplete window closes nothing.
     - A covered pass consolidates open duplicates into the oldest keyed issue and retires issues
       without a key marker.
     - A fix-needing record that cannot be keyed is refused (`refused`, by reason), never filed.
@@ -531,7 +551,7 @@ def file_conditions(rows: list[Alert], tracker: Tracker, catalog: Catalog, routa
     log, day = spec["log"], now - timedelta(hours=24)
     keyed = key_alerts(rows, catalog)
     refused, senders = refusals([k for k in keyed if k.alert.when >= day])
-    window = coverage(rows, now)
+    window = coverage(rows, now, dropped=dropped)
     out: ReconcileResult = {
         "window": window, "window_rows": len(rows), "conditions": 0, "filed": [], "updated": [],
         "reopened": [], "closed": [], "unrouted": [], "capped": 0, "counted": 0, "refused": refused,
@@ -674,9 +694,9 @@ def file_conditions(rows: list[Alert], tracker: Tracker, catalog: Catalog, routa
 def intake(spec: AlertIntakeSpec, *, store: Store, tracker: Tracker, routable: frozenset[str],
            emit: Emit, now: datetime | None = None) -> dict[str, object]:
     """The host's alert intake pass over the configured log and published registry."""
-    def reconcile(rows: list[Alert], at: datetime, apply: bool) -> ReconcileResult:
-        return file_conditions(rows, tracker, published_catalog(store, spec["registry"]), routable, spec,
-                               now=at, apply=apply)
+    def reconcile(window: LogWindow, at: datetime, apply: bool) -> ReconcileResult:
+        return file_conditions(window.rows, tracker, published_catalog(store, spec["registry"]), routable,
+                               spec, now=at, apply=apply, dropped=window.dropped)
 
     return run_alert_intake(
         read_window=lambda at: read_window(store, spec["log"], at, QUIET_HOURS), reconcile=reconcile,

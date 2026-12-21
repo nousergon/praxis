@@ -2,6 +2,7 @@
 import ast
 import json
 import re
+import secrets
 import sys
 import tomllib
 from datetime import UTC, datetime
@@ -15,13 +16,16 @@ from pydantic import ValidationError
 from praxis import budget
 from praxis.records import SIGNALS, BudgetInputs, CreditLine, Pacing, Signals, SpendLine
 
+#: Deployment-shaped values are generated per run, so no fixture reads as a real bucket.
+BUCKET = secrets.token_hex(4)
+
 NOW = datetime(2031, 12, 14, 15, tzinfo=UTC)
 PACING: Pacing = {"pace_cap_percent": 80, "pace_hours": 120, "daily_allowance_points": 7}
-LINE: SpendLine = {"source": "provider_billing", "reading": "s3://example-bucket/billing.json",
+LINE: SpendLine = {"source": "provider_billing", "reading": f"s3://{BUCKET}/billing.json",
                    "monthly_line_usd": 37.0, "reserve_usd": 0.75, "max_age_hours": 2}
-ROLLUP: SpendLine = {**LINE, "source": "expense_rollup", "reading": "s3://example-bucket/rollup/",
+ROLLUP: SpendLine = {**LINE, "source": "expense_rollup", "reading": f"s3://{BUCKET}/rollup/",
                      "provider": "example", "max_age_hours": 2.5}
-CREDIT_LINE: CreditLine = {"snapshot": "s3://example-bucket/credit.json", "ceiling_microusd": 120,
+CREDIT_LINE: CreditLine = {"snapshot": f"s3://{BUCKET}/credit.json", "ceiling_microusd": 120,
                            "period_start_day": 9}
 CREDIT = {
     "route": "api", "ceiling_microusd": 120,
@@ -152,9 +156,9 @@ def test_credit_start_is_the_named_period_only_with_the_lines_ceiling_and_end() 
 
 
 SIGNALS_SPEC: Signals = {
-    "budget": {"pacing": PACING, "plan_usage": "s3://example-bucket/plan.json", "credit": CREDIT_LINE,
+    "budget": {"pacing": PACING, "plan_usage": f"s3://{BUCKET}/plan.json", "credit": CREDIT_LINE,
                "lines": {"billed": LINE, "rolled": ROLLUP}},
-    "alerts": {"log": "s3://example-bucket/alerts/", "registry": "s3://example-bucket/registry/",
+    "alerts": {"log": f"s3://{BUCKET}/alerts/", "registry": f"s3://{BUCKET}/registry/",
                "label": "area:alerts", "author": "example[bot]", "ready_labels": ["ready"],
                "person_label": "triage", "priority_label": "P0", "exceptions": [], "apply": False},
 }
@@ -172,23 +176,23 @@ class Store:
 
 
 def test_host_meters_read_each_configured_reading_and_an_unreadable_one_is_unknown() -> None:
-    inputs: BudgetInputs = {"pacing": PACING, "plan_usage": "s3://example-bucket/plan.json",
+    inputs: BudgetInputs = {"pacing": PACING, "plan_usage": f"s3://{BUCKET}/plan.json",
                             "credit": CREDIT_LINE, "lines": {"billed": LINE, "rolled": ROLLUP}}
-    store = Store({"s3://example-bucket/credit.json": CREDIT,
-                   "s3://example-bucket/billing.json": {"period": "2031.12", "total_cents": 100,
+    store = Store({f"s3://{BUCKET}/credit.json": CREDIT,
+                   f"s3://{BUCKET}/billing.json": {"period": "2031.12", "total_cents": 100,
                                                         "fetched_at": NOW.isoformat()},
-                   "s3://example-bucket/rollup/2031-12.json": rollup()})
+                   f"s3://{BUCKET}/rollup/2031-12.json": rollup()})
     got = budget.host_meters(inputs, store, NOW)
     assert got["draft"] == {} and got["review"]["window_start"] == "2031-12-09T00:00:00+00:00"
     assert got["billed"]["spent_usd"] == 1.0 and got["rolled"]["spent_usd"] == 2.4
-    del store.objects["s3://example-bucket/rollup/2031-12.json"]
+    del store.objects[f"s3://{BUCKET}/rollup/2031-12.json"]
     assert budget.host_meters(inputs, store, NOW)["rolled"] == {}
 
 
 @pytest.mark.parametrize("line", [
     {**LINE, "provider": "example"},
     {k: v for k, v in ROLLUP.items() if k != "provider"},
-    {**ROLLUP, "reading": "s3://example-bucket/rollup.json"},
+    {**ROLLUP, "reading": f"s3://{BUCKET}/rollup.json"},
 ])
 def test_a_line_whose_reading_cannot_name_its_row_is_refused(line: dict[str, object]) -> None:
     with pytest.raises(ValidationError):

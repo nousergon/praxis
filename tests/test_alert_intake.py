@@ -5,6 +5,7 @@ prose-keyed intake had is a test named for it."""
 from __future__ import annotations
 
 import json
+import secrets
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
@@ -15,8 +16,10 @@ from praxis import issue_spec
 from praxis.records import AlertIntakeSpec, json_sequence
 
 NOW = datetime(2026, 12, 15, 3, 0, tzinfo=UTC)
-LOG = "s3://example-bucket/alerts/"
-REGISTRY = "s3://example-bucket/registry/"
+#: Deployment-shaped values are generated per run, so no fixture reads as a real bucket.
+BUCKET = secrets.token_hex(4)
+LOG = f"s3://{BUCKET}/alerts/"
+REGISTRY = f"s3://{BUCKET}/registry/"
 SPEC: AlertIntakeSpec = {
     "log": LOG,
     "registry": REGISTRY,
@@ -443,4 +446,16 @@ def test_an_unreadable_log_is_a_red_run_record_never_a_quiet_one() -> None:
 
 def test_a_damaged_log_record_never_hides_the_records_after_it() -> None:
     text = '{"id": "a"}{"id": "b"}\n{"id": broken\n{"id": "c"}\n[1]'
-    assert [r["id"] for r in json_sequence(text)] == ["a", "b", "c"]
+    records, dropped = json_sequence(text)
+    assert [r["id"] for r in records] == ["a", "b", "c"] and dropped == 2
+
+
+def test_a_window_that_dropped_a_record_closes_nothing_and_reports_the_loss() -> None:
+    """A quiet window is evidence only when every stored record was read: a record that did not
+    decode may be the condition firing, so its issue stays open and the report names the loss."""
+    t = Tracker()
+    file([row(1, "disk")], t)
+    age(t, 901, 60)
+    out = ap.file_conditions(probes(), t, CATALOG, ROUTABLE, SPEC, now=NOW, apply=True, dropped=1)
+    assert out["closed"] == [] and out["window"]["complete"] is False and out["window"]["dropped"] == 1
+    assert file(probes(), t)["closed"] == [901]

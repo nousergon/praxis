@@ -79,7 +79,9 @@ def test_every_rendered_hook_dispatches_to_a_step_of_this_command(
              if key.endswith("_command") and key != "router_command"}
     hooks |= {f"{repo} {key}": value for repo, route in native["routes"].items()
               for key, value in route.items() if key in ("check", "landing_command")}
-    assert list(hooks) == ["close_command"]
+    assert list(hooks) == ["close_command", "budget_command"]
+    assert host.main(hooks["budget_command"][3:]) == 0
+    assert json.loads(capsys.readouterr().out) == {"models": {}}  # no signals: every meter unknown
     argv = hooks["close_command"]
     assert argv[:3] == [sys.executable, "-m", "praxis.host"]
     calls: list[str] = []
@@ -268,3 +270,48 @@ def test_qualify_names_each_missing_interface_and_checkout(tmp_path: Path) -> No
     answer = host.qualify(host.load(path), path)
     assert answer["qualified"] is False
     assert {"gate_toolchain", "checkout example/app", "measure_tools.ruff"} <= set(answer["missing"])
+
+
+SIGNALS = {
+    "budget": {"pacing": {"pace_cap_percent": 98, "pace_hours": 153, "daily_allowance_points": 5},
+               "plan_usage": f"s3://{FIXTURE}/plan.json",
+               "credit": {"snapshot": f"s3://{FIXTURE}/credit.json", "ceiling_microusd": 100,
+                          "period_start_day": 8},
+               "lines": {"m": {"source": "provider_billing", "reading": f"s3://{FIXTURE}/billing.json",
+                               "monthly_line_usd": 10.0, "reserve_usd": 0.0, "max_age_hours": 2}}},
+    "alerts": {"log": f"s3://{FIXTURE}/alerts/", "registry": f"s3://{FIXTURE}/registry/", "label": "alerts",
+               "author": "bot", "ready_labels": ["ready"], "person_label": "triage", "priority_label": "P0",
+               "apply": False},
+}
+
+
+class Unreadable:
+    """A store the host's role cannot read: every read and listing is refused."""
+
+    def __init__(self, _region: str) -> None:
+        pass
+
+    def read(self, url: str) -> bytes:
+        raise OSError("AccessDenied")
+
+    def keys(self, prefix: str) -> list[str]:
+        raise OSError("AccessDenied")
+
+
+def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unreadable_store(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The budget meters and the alert intake ran nowhere on the host: the runner read no meter and
+    no alert was ever filed. A store the host cannot read is unknown spend and a red intake report
+    with its log line, never headroom or a quiet log."""
+    path = write(tmp_path, {**CONFIG, "signals": SIGNALS})
+    monkeypatch.setattr(host, "S3", Unreadable)
+    assert host.main(["--config", str(path), "budget"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"models": {"draft": {}, "review": {}, "m": {}}}
+    monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
+    report = host.tick(host.load(path), document, {}, {})
+    assert report["outcome"] == "ok" and report["alert_intake"]["status"] == "error"
+    assert report["alert_intake"]["error"] == "OSError"
+    assert '"step": "alert_intake", "outcome": "error"' in capsys.readouterr().err

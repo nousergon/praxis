@@ -1128,14 +1128,15 @@ def json_lines(adapter: TypeAdapter[T], text: str) -> list[T]:
     return [adapter.validate_json(line) for line in text.splitlines()]
 
 
-def json_sequence(text: str) -> list[dict[str, object]]:
+def json_sequence(text: str) -> tuple[list[dict[str, object]], int]:
     """The one reader of a durable JSON object log written back to back (a Firehose delivery to object
-    storage: whole objects concatenated, not always newline-separated), each object in order. It is
-    a stored record stream, never a process's output. A span that does not decode is skipped to the
-    next line, so one damaged record never hides the rest; nothing inside it is guessed at."""
+    storage: whole objects concatenated, not always newline-separated): each object in order, and
+    how many spans were dropped. It is a stored record stream, never a process's output. A span that
+    does not decode is skipped to the next line, so one damaged record never hides the rest; nothing
+    inside it is guessed at, and the count lets a caller treat the stream as incomplete."""
     decoder = json.JSONDecoder()
     out: list[dict[str, object]] = []
-    i = 0
+    dropped = i = 0
     while i < len(text):
         if text[i].isspace():
             i += 1
@@ -1143,6 +1144,7 @@ def json_sequence(text: str) -> list[dict[str, object]]:
         try:
             value, i = decoder.raw_decode(text, i)
         except ValueError:
+            dropped += 1
             nxt = text.find("\n", i)
             if nxt < 0:
                 break
@@ -1150,7 +1152,9 @@ def json_sequence(text: str) -> list[dict[str, object]]:
             continue
         if isinstance(value, dict):
             out.append(cast(dict[str, object], value))
-    return out
+        else:
+            dropped += 1
+    return out, dropped
 
 
 def refusal(error: ValidationError) -> str:
