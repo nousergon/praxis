@@ -34,7 +34,7 @@ SPECIFICATION_FAILURES = ("spec_blocked", "issue_unclear")
 PROPOSAL_REVIEW_REFUSED = "proposal-review-refused"
 
 #: The sweep day's columns this pass owns (`praxis_<name>`); `record` alone writes them. The page
-#: shows each but the last three (the family map and the two step reports).
+#: shows each but the last three (the family map and the queue and alert intake step reports).
 BIG, FLOAT, JSONB = "bigint", "double precision", "jsonb"
 COLUMNS = {
     "claims": BIG, "landed": BIG, "needs_fix": BIG, "chain_errors": BIG, "turns_total": BIG,
@@ -43,7 +43,7 @@ COLUMNS = {
     "credit_formerly_refused": BIG, "credit_former_refusals": JSONB, "red_line_drafts": BIG,
     "red_line_outcomes": JSONB, "lint_violations": BIG, "typing_violations": BIG, "cost_gate_findings": BIG,
     "intake_defaults": JSONB, "claim_to_landing_p50_s": FLOAT, "output_limit_hits": JSONB,
-    "stale_needs_fix": BIG, "family": JSONB, "approval_enqueue": JSONB, "alert_intake": JSONB,
+    "stale_needs_fix": BIG, "family": JSONB, "queue": JSONB, "alert_intake": JSONB,
 }
 #: Stamped by `record`, or copied from the engine's daily record (`runner_metrics`).
 DERIVED = {"metrics_at": "timestamptz", "package_lines": BIG}
@@ -385,7 +385,7 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
         "output_limit_hits": found["output_limit_hits"], "intake_defaults": found["intake_defaults"],
         "stale_needs_fix": stale if type(stale) is int else None,
         "family": {"families": found["families"], "budget_used_pct": found["budget_used_pct"]},
-        "approval_enqueue": found.get("approval_enqueue"), "alert_intake": found.get("alert_intake")}
+        "queue": found.get("queue"), "alert_intake": found.get("alert_intake")}
     columns = [f"praxis_{name}" for name in COLUMNS]
     ledger.execute(
         f"""INSERT INTO praxis.sweep_day (day,day_start,status,written_at,praxis_metrics_at,

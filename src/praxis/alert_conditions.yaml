@@ -271,3 +271,20 @@ gate-runs-stale:
     drain (log step store) and that the runner is drafting.
   unmeasured_action: The newest praxis test_gate_runs row could not be read; restore the table read or
     the first gate run's record.
+queue-error:
+  metric: queue.status
+  equals: error
+  dedup_minutes: 60
+  action: The tick could not read a queue route's agent pull requests (log step queue, its error class);
+    restore the App token's pull-request read on the routed repository. Until then no approval is armed
+    and none is taken back.
+  unmeasured_action: The tick reported no queue reconciliation; restore the serve tick.
+queue-unreconciled:
+  metric: queue.unreconciled
+  above: 0
+  supersedes:
+  - queue-error
+  dedup_minutes: 60
+  action: GitHub did not confirm arming or disarming an agent pull request (log step queue), so one may
+    still be armed against revoked authority; check each agent pull request's auto-merge state on the
+    routed repository and disable it where authority no longer holds.

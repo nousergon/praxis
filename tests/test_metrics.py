@@ -149,14 +149,16 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
         sent.append({"message": message, **fields})
     line: Meter = {"line_usd": 10.0, "spent_usd": 9.0, "period_start": "2026-01-01T00:00:00+00:00"}
     meters = {"line": line, "draft": {}}
-    reports = {"intake": {"outcome": "ok", "stale needs_fix": 2}, "gate_runs": {"quarantined": 0}}
+    queue = {"status": "ok", "armed": 1, "held": 0, "unreconciled": 0}
+    reports = {"intake": {"outcome": "ok", "stale needs_fix": 2}, "gate_runs": {"quarantined": 0},
+               "queue": queue}
     summary = metrics.tick(SPEC, conditions, ledger, store.write, publish, meters=meters, reports=reports,
                            now=datetime.now(UTC))
     assert summary["alerts"] == ["producer:budget:line", "producer:stalled"]
     assert [s["dedup_key"] for s in sent] == summary["alerts"] and sent[1]["dedup_window_min"] == 360
-    day = ledger.execute("SELECT praxis_claims, praxis_stale_needs_fix, praxis_family "
+    day = ledger.execute("SELECT praxis_claims, praxis_stale_needs_fix, praxis_family, praxis_queue "
                          "FROM praxis.sweep_day")[0]
-    assert (day["praxis_claims"], day["praxis_stale_needs_fix"]) == (0, 2)
+    assert (day["praxis_claims"], day["praxis_stale_needs_fix"], day["praxis_queue"]) == (0, 2, queue)
     assert day["praxis_family"]["budget_used_pct"] == {"line": 90.0}
     page = json.loads(store.files[SPEC["page"]])
     assert page["status"] == "error"  # the day's runner record is unmeasured: unknown, never ok
