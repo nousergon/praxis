@@ -560,7 +560,7 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert ledger.requeue_outcomes([("example/project", 1)], reason="retry", now=datetime.now(UTC),
                                    environment="", before=later()).agent_jobs == 1
     job = ledger.claim(60, complexities=(), lane="claude-api", visibilities=("public", "private"),
-                       jobs=("low",))
+                       jobs=("mid",))
     assert job is not None and job.job and job.rejected == (record,)
 
 
@@ -589,7 +589,7 @@ def test_an_answer_that_is_no_verdict_is_counted_once_on_its_day(ledger: Ledger,
     today = datetime.now(UTC).date()
     assert ledger.daily(today)["refused_drafts"]["invalid_verdicts"] == {code: 1}
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
-    ledger.claim(60, complexities=("low",), lane="claude-api", visibilities=("public", "private"))
+    ledger.claim(60, complexities=("mid",), lane="claude-api", visibilities=("public", "private"))
     assert ledger.daily(today)["refused_drafts"]["invalid_verdicts"] == {code: 1}
     assert ledger.daily(today - timedelta(days=1))["refused_drafts"]["invalid_verdicts"] == {}
 
