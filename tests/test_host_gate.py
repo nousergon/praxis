@@ -49,8 +49,9 @@ def fixture_repo(tmp_path: Path, base: dict[str, str], head: dict[str, str]) -> 
 def settings(tmp_path: Path, route: dict[str, Any], **adapters: object) -> GateHost:
     """The gate's settings as the host derives them from a validated host configuration."""
     config = json.loads(json.dumps(CONFIG))
-    config.update(state_root=str(tmp_path / "state"), routes={"example/app": route},
-                  publication_patterns={"bucket name": "private-bucket"}, adapters=adapters)
+    config.update(state_root=str(tmp_path / "state"), publication_patterns={"bucket name": "private-bucket"})
+    config["routes"]["example/app"] = route
+    config["adapters"].update(adapters)
     config["interfaces"]["gate_toolchain"] = str(tmp_path / "tools")
     return host.gate_host(HOST_CONFIG.validate_python(config), "example/app")
 
@@ -101,8 +102,8 @@ def test_permit_wait_expired_gate_never_starts_and_spools_no_run(
     so the runner never charges the queue to the gate's own limit."""
     repo, base = fixture_repo(tmp_path, {"a.txt": "a\n"}, {"a.txt": "b\n"})
     monkeypatch.chdir(repo)
-    gated = settings(tmp_path, {"gate": ["publication"]}, gate_concurrency=1, gate_permit_wait_seconds=0)
-    with gate.permit(Path(gated.permits), 1, 0):
+    gated = settings(tmp_path, {"gate": ["publication"]}, gate_concurrency=1, gate_permit_wait_seconds=1)
+    with gate.permit(Path(gated.permits), 1, 1):
         assert gate.host(gated, base) == GATE_NOT_STARTED
     captured = capsys.readouterr()
     assert GATE_STARTED not in captured.err
@@ -181,12 +182,14 @@ def test_a_held_gate_is_released_when_the_installed_gate_code_or_a_route_changes
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """2026-12-14: a gate-code fix changed no digest input, so the items it was for stayed held."""
     (tmp_path / "gate.py").write_text("old")
-    monkeypatch.setattr(gate, "__file__", str(tmp_path / "gate.py"))
-    routes: dict[str, object] = {"example/app": {"gate": ["tests"]}}
-    first = gate.environment(routes)
+    monkeypatch.setattr(host, "PACKAGE_DIR", tmp_path)
+    config = HOST_CONFIG.validate_python(json.loads(json.dumps(CONFIG)))
+    first = host.environment(config)
     (tmp_path / "gate.py").write_text("new")
-    assert gate.environment(routes) != first
-    assert gate.environment({"example/app": {"gate": ["publication"]}}) != gate.environment(routes)
+    assert host.environment(config) != first
+    config["routes"]["example/app"]["gate"] = ["publication", "tests"]
+    second = host.environment(config)
+    assert second != first and second != host.environment(HOST_CONFIG.validate_python(CONFIG))
 
 
 def test_a_spooled_gate_run_is_stored_once_and_a_store_failure_never_stops_the_runner(

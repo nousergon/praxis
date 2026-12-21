@@ -291,3 +291,49 @@ def start_workers(
         started[slot] = clock()
         room_bytes -= size_bytes
     return held
+
+
+def memory_room(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc")) -> int:
+    """Bytes a new slot may use: the least headroom of this process's cgroup v2 and each ancestor
+    that sets `memory.max` (systemd's `MemoryMax=` on the service or its `Slice=`), bounded by the
+    kernel's `MemAvailable`. Unknown is no room."""
+    try:
+        rows = (proc / "self" / "cgroup").read_text().splitlines()
+        line = next(row for row in rows if row.startswith("0::"))
+        group = cgroup_root / line.removeprefix("0::").strip("/")
+        found = re.search(r"(?m)^MemAvailable:[ \t]+([0-9]+) kB$", (proc / "meminfo").read_text())
+        if found is None:
+            return 0
+        room = int(found[1]) * 1024
+        while group.is_relative_to(cgroup_root) and group != cgroup_root:
+            limit = (group / "memory.max").read_text().strip() if (group / "memory.max").exists() else "max"
+            if limit != "max":
+                room = min(room, int(limit) - int((group / "memory.current").read_text()))
+            group = group.parent
+        return max(0, room)
+    except (OSError, ValueError, StopIteration):
+        return 0
+
+
+#: How long a slot rests after each pass outcome: None waits for a wake, at the latest the next
+#: tick boundary, so an idle slot never contacts the ledger on a rhythm of its own; a number is a
+#: fixed pause (a setup hold, or a cooldown after an error).
+PAUSES: dict[str, float | None] = {"idle": None, "disabled": None, "budget_stop": None,
+                                   "setup_hold": 900.0, "error": 60.0}
+
+
+def work(cycle: Callable[[], str], *, stop: Callable[[], bool], wait: Callable[[float | None], object],
+         clear: Callable[[], None], log: Callable[[str, dict[str, object]], None]) -> None:
+    """One worker slot: run a claim pass, then the next at once when it carried work, or rest per
+    `PAUSES`. `clear` runs before each pass, so a wake sent during a pass ends the rest after it.
+    A failed pass is logged by its type and summary, never its text."""
+    while not stop():
+        clear()
+        fields: dict[str, object] = {}
+        try:
+            outcome = cycle()
+        except Exception as exc:  # noqa: BLE001 - a slot outlives one failed pass; the summary is masked.
+            outcome, fields["error"] = "error", failure_summary(exc)
+        log(outcome, fields)
+        if outcome in PAUSES:
+            wait(PAUSES[outcome])

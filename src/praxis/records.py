@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, get_args
 
+from nousergon_lib.github_app import CredentialConfig
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -769,35 +770,121 @@ class Interfaces(TypedDict):
 
 
 @with_config(CLOSED)
+class IntakeSettings(TypedDict):
+    """Tracker admission policy (`intake.Config`): labels from highest to lowest priority."""
+    ready_label: Text
+    priority_labels: list[Text]
+    urgent_labels: NotRequired[list[Text]]
+    stale_after_hours: Positive
+    #: The red-line classifier: JSON {title, body, labels, files} in, a JSON boolean out. Without
+    #: one every item is marked unclassified.
+    classifier_command: NotRequired[Argv]
+    unpushable: NotRequired[list[Text]]
+    frozen_list: NotRequired[RelativePath]
+    frozen_adoption_note: NotRequired[Text]
+    max_issue_size: NotRequired[Positive]
+
+
+@with_config(CLOSED)
+class HeartbeatMetric(TypedDict):
+    """The service's liveness metric (CloudWatch `PutMetricData`), which an off-host alarm reads."""
+    namespace: Text
+    name: Text
+
+
+@with_config(CLOSED)
+class SweepDaySettings(TypedDict):
+    """The sweep calendar day (`sweep_day.SweepCalendar`)."""
+    timezone_name: Text
+    start_hour: Whole
+
+
+Settings = dict[Name, JsonValue]
+
+
+@with_config(CLOSED)
+class RunnerSettings(TypedDict):
+    """The runner's settings. The key set is closed here; each value's rules stay with its owner
+    (`run.runner`, `models.table`, `work_policy.load`, `budget`), which `praxis config check` runs."""
+    command_timeout_seconds: Positive
+    lease_seconds: Positive
+    sweep_day: SweepDaySettings
+    models: dict[Name, Settings]
+    draft: list[Name]
+    review: list[Name]
+    slots: dict[Name, Whole]
+    slot_memory_mib: Positive
+    drain_grace_seconds: NotRequired[Positive]
+    draft_until: NotRequired[Settings]
+    agent_lanes: NotRequired[list[Name]]
+    canary: NotRequired[list[Settings]]
+    budget: NotRequired[Settings]
+    alert_intake: NotRequired[Settings]
+    review_waiver: NotRequired[Settings]
+    review_round_limit: NotRequired[Positive]
+    issue_spec: NotRequired[Settings]
+    work_policy: NotRequired[WorkPolicy]
+
+
+@with_config(CLOSED)
+class AdapterSettings(TypedDict):
+    """The native adapters' settings (`adapters.GitAdapters`), closed like the runner's."""
+    timeout_seconds: Positive
+    step_seconds: NotRequired[Positive]
+    found_done_gate: NotRequired[bool]
+    gate_concurrency: NotRequired[Positive]
+    gate_permit_wait_seconds: NotRequired[Positive]
+    router_context: NotRequired[Text]
+    credit: NotRequired[Settings]
+
+
+@with_config(CLOSED)
 class HostConfigSpec(TypedDict):
     """One operator host's configuration (`praxis config check`). It names where every deployment
     fact is kept (an SSM parameter name, an S3 destination, a host path) and never holds a secret.
     Every path under `state_root` is derived, so each repository's checkout is
     `<state_root>/repos/<name>`. `runner` and `adapters` carry the runner's and the native
-    adapters' own settings, which their owners validate (`models.table`, `work_policy.load`)."""
+    adapters' own settings; `praxis config check` builds both exactly as they start."""
     state_root: HostPath
     region: Text
     tracker: FullRepo
     github_api: NotRequired[Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]]
     #: The SSM parameter that holds the ledger DSN: its name, never its value.
     dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
-    #: The Git credential helper every checkout and the tracker transport use (Git's helper protocol).
-    credential_helper: Argv
+    #: The GitHub App grants (`nousergon_lib.github_app.CredentialConfig`, its one declaration): each
+    #: mode's permissions and repository allow-list. The routed repositories are exactly the
+    #: `push_mode` allow-list; the tracker is in the `tracker_mode` one.
+    github_app: CredentialConfig
+    push_mode: Text
+    tracker_mode: Text
     heartbeat_destination: Annotated[str, _Pattern(rf"^s3://[a-z0-9.-]+/[^{BLANKS}]*{END}")]
+    heartbeat_metric: HeartbeatMetric
+    intake: IntakeSettings
     interfaces: Interfaces
     routes: Annotated[dict[FullRepo, Annotated[Route, AfterValidator(_route)]], Field(min_length=1)]
     #: Repositories intake never targets, each with the reason.
     excluded: NotRequired[dict[FullRepo, Text]]
     #: The operator's private publication patterns, added to the generic ones (`publication.PATTERNS`).
     publication_patterns: NotRequired[dict[Text, Text]]
-    runner: dict[Name, JsonValue]
-    adapters: NotRequired[dict[Name, JsonValue]]
+    runner: RunnerSettings
+    adapters: AdapterSettings
 
 
 def _host(config: HostConfigSpec) -> HostConfigSpec:
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")
+    app = config["github_app"]
+    owners = {repo.split("/")[0] for repo in [*config["routes"], config["tracker"]]}
+    if owners != {app.owner}:
+        raise ValueError("every routed repository and the tracker must belong to the GitHub App owner")
+    push, tracker = app.modes.get(config["push_mode"]), app.modes.get(config["tracker_mode"])
+    if push is None or tracker is None:
+        raise ValueError("push_mode and tracker_mode must name github_app modes")
+    if set(names) != set(push.repositories):
+        raise ValueError("the routed repositories must be exactly the push mode's repositories")
+    if config["tracker"].split("/")[1] not in tracker.repositories:
+        raise ValueError("the tracker must be in the tracker mode's repositories")
     if config["routes"].keys() & config.get("excluded", {}).keys():
         raise ValueError("an excluded repository has a route")
     for name, pattern in config.get("publication_patterns", {}).items():

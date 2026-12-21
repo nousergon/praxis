@@ -1402,11 +1402,3 @@ def steps(settings: GateHost, base: str) -> Json:
     return runner.run(base, wanted=wanted, roots=tuple(route.get("test_roots", [])), patterns=patterns,
                       checks=route.get("ci_checks", []), box=route.get("box"))
 
-
-def environment(routes: dict[str, object]) -> str:
-    """What a landing gate's ability to run depends on, as a digest: this installed package's code
-    and every route's settings. A held gate_could_not_run item is released when it changes, not
-    only on its backoff clock (2026-12-14: a gate-code fix left the items it was for held)."""
-    package = Path(__file__).parent
-    code = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(package.glob("*.py"))}
-    return hashlib.sha256(json.dumps([code, routes], sort_keys=True).encode()).hexdigest()[:16]
