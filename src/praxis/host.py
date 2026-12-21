@@ -82,9 +82,17 @@ CONFIG_ENV = "PRAXIS_CONFIG"
 #: The tick: intake, and the wake of idle slots it leaves work for. Longer than the ledger
 #: database's idle suspend, so between ticks nothing keeps it awake.
 TICK_SECONDS = 1800
-#: The longest a serve record may be old for `beat` to vouch for it. The serve loop rewrites the
-#: record every few seconds, so an older one means the loop is stuck or gone, and no beat is sent.
+#: How often the serve loop runs: it starts slots and rewrites the serve record each time.
+LOOP_SECONDS = 5.0
+#: Liveness: the serve record is rewritten every loop, so one older than this means the process is
+#: stuck or gone (24 loops: a slow config read or slot start never reaches it).
 FRESH_SECONDS = 120.0
+#: Consecutive failed intake ticks that need a person (the declared `failed_ticks` alarm): three in
+#: a row is 90 minutes without admission. One failure is retried by the next tick on its own.
+FAILED_TICKS_ALARM = 3
+#: Progress: the last successful intake tick may be at most this old (the alarm's ticks plus one
+#: loop's slack). Before the first success there is no progress: unknown is never healthy.
+PROGRESS_SECONDS = FAILED_TICKS_ALARM * TICK_SECONDS + FRESH_SECONDS
 #: A slot that exited is restarted no sooner than this.
 RESTART_SECONDS = 60.0
 MAX_SLOTS_PER_LANE = 8
@@ -405,29 +413,63 @@ def serve_record(config: HostConfigSpec) -> Path:
     return Path(config["state_root"]) / "serve.json"
 
 
+def worker_records(config: HostConfigSpec) -> Path:
+    return Path(config["state_root"]) / "workers"
+
+
 def record(config: HostConfigSpec, fields: dict[str, Any]) -> None:
-    """Rewrite the serve record atomically: when the loop last ran and what it saw."""
-    target = serve_record(config)
-    with tempfile.NamedTemporaryFile("w", dir=target.parent, prefix=".serve-", delete=False) as handle:
-        json.dump({"at": time.time(), "pid": os.getpid(), **fields}, handle, sort_keys=True)
-    os.replace(handle.name, target)
+    """Rewrite the serve record atomically. `at` is liveness (the loop ran); `progress_at` is the
+    last successful intake tick and `failed_ticks` the failures since it."""
+    write(serve_record(config), json.dumps({"at": time.time(), "pid": os.getpid(), **fields}, sort_keys=True))
+
+
+def worker_pass(config: HostConfigSpec, lane: str, outcome: str) -> None:
+    """A slot's progress: the last pass on its lane that did not fail."""
+    if outcome != "error":
+        write(worker_records(config) / f"{lane}.json", json.dumps({"at": time.time(), "outcome": outcome}))
+
+
+def health(config: HostConfigSpec, now: float | None = None) -> dict[str, Any]:
+    """Whether the service is working, from its records alone: `live` (the serve loop ran within
+    FRESH_SECONDS), `progress` (an intake tick succeeded within PROGRESS_SECONDS) and `workers`
+    (with slots configured, a lane's pass finished within a tick plus a lease). Healthy is all
+    three; `alarm` is FAILED_TICKS_ALARM consecutive failed ticks. Unreadable is unknown, and
+    unknown is never healthy."""
+    now = time.time() if now is None else now
+    try:
+        written = json.loads(serve_record(config).read_text())
+        live = 0 <= now - float(written["at"]) <= FRESH_SECONDS
+        progress_at = written.get("progress_at")
+        failed = int(written.get("failed_ticks", 0))
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"healthy": False, "live": False, "progress": False, "workers": False, "alarm": False,
+                "reason": "no readable serve record"}
+    progress = isinstance(progress_at, (int, float)) and 0 <= now - progress_at <= PROGRESS_SECONDS
+    passes = [float(json.loads(entry.read_text())["at"]) for entry in worker_records(config).glob("*.json")]
+    window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
+    workers = not written.get("slots") or any(0 <= now - at <= window for at in passes)
+    return {"healthy": live and progress and workers, "live": live, "progress": progress,
+            "workers": workers, "progress_at": progress_at, "failed_ticks": failed,
+            "alarm": live and failed >= FAILED_TICKS_ALARM}
 
 
 def beat(config: HostConfigSpec, cloudwatch: object | None = None,
          now: float | None = None) -> dict[str, Any]:
-    """Send the liveness metric only while the serve record is fresh; no database is touched."""
-    try:
-        written = json.loads(serve_record(config).read_text())
-        age = (time.time() if now is None else now) - float(written["at"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return {"outcome": "stale", "reason": "no readable serve record"}
-    if not 0 <= age <= FRESH_SECONDS:
-        return {"outcome": "stale", "age_seconds": round(age)}
-    metric = config["heartbeat_metric"]
-    client: Any = aws("cloudwatch", config["region"]) if cloudwatch is None else cloudwatch
-    client.put_metric_data(Namespace=metric["namespace"], MetricData=[
-        {"MetricName": metric["name"], "Value": 1, "Unit": "Count"}])
-    return {"outcome": "ok", "age_seconds": round(age), "alive": written.get("alive")}
+    """Publish the service's two metrics; no database is touched. The heartbeat is sent only while
+    the service is healthy (`health`), so the off-host alarm sees a live process that makes no
+    progress as down. `<name>_failed_ticks`, the consecutive failed intake ticks, is sent while the
+    process is live; its alarm (at FAILED_TICKS_ALARM) says intake needs a person."""
+    state = health(config, now)
+    metric, data = config["heartbeat_metric"], list[dict[str, Any]]()
+    if state["live"]:
+        data.append({"MetricName": f"{metric['name']}_failed_ticks", "Value": state["failed_ticks"],
+                     "Unit": "Count"})
+    if state["healthy"]:
+        data.append({"MetricName": metric["name"], "Value": 1, "Unit": "Count"})
+    if data:
+        client: Any = aws("cloudwatch", config["region"]) if cloudwatch is None else cloudwatch
+        client.put_metric_data(Namespace=metric["namespace"], MetricData=data)
+    return {"outcome": "ok" if state["healthy"] else "unhealthy", **state}
 
 
 def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
@@ -457,7 +499,7 @@ def serve(path: Path, *, spawn: Callable[[str], subprocess.Popen[bytes]] | None 
     after its item in hand, beating while they drain."""
     config = load(path)
     os.environ[DSN_ENV] = dsn(config)
-    signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
+
     def slot(lane: str) -> subprocess.Popen[bytes]:
         return subprocess.Popen([*hook(path), "work", "--lane", lane])
 
@@ -465,6 +507,8 @@ def serve(path: Path, *, spawn: Callable[[str], subprocess.Popen[bytes]] | None 
     processes: dict[int, subprocess.Popen[bytes]] = {}
     started: dict[int, float] = {}
     last_tick, outcome = -1.0, "not run"
+    progress_at: float | None = None
+    failed_ticks = 0
     while not STOP.is_set():
         config = load(path)
         document = json.loads(publish(config, path).read_text())
@@ -473,22 +517,30 @@ def serve(path: Path, *, spawn: Callable[[str], subprocess.Popen[bytes]] | None 
                              room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS, spawn=start)
         if (grid := time.time() // TICK_SECONDS) > last_tick:
             try:
-                outcome = "ok: " + json.dumps(tick(config, document, processes, lanes), sort_keys=True)
+                # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
+                report = tick(config, document, processes, lanes)
+                outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
             except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
-                outcome = "error: " + failure_summary(exc)
+                report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
+            if report["outcome"] == "ok":
+                progress_at, failed_ticks = time.time(), 0
+            else:
+                failed_ticks += 1
             log(f"praxis-tick:{int(grid)}", "intake", outcome, "praxis-serve")
             last_tick = grid
         alive = sum(process.poll() is None for process in processes.values())
         record(config, {"slots": len(lanes), "alive": alive, "held": held, "tick": int(last_tick),
-                        "tick_outcome": outcome, "draining": False})
-        STOP.wait(5)
+                        "tick_outcome": outcome, "progress_at": progress_at, "failed_ticks": failed_ticks,
+                        "draining": False})
+        STOP.wait(LOOP_SECONDS)
     for process in processes.values():
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
     # Draining keeps the record fresh, so a long item in hand never reads as a dead service.
     while alive := sum(process.poll() is None for process in processes.values()):
-        record(config, {"alive": alive, "draining": True})
-        time.sleep(5)
+        record(config, {"alive": alive, "progress_at": progress_at, "failed_ticks": failed_ticks,
+                        "draining": True})
+        time.sleep(LOOP_SECONDS)
     return 0
 
 
@@ -509,15 +561,18 @@ def cycle(path: Path, lane: str) -> str:
 def work_slot(path: Path, lane: str) -> int:
     """One slot: claim passes until SIGTERM, resting until SIGUSR1 (the tick's wake) or the next
     tick boundary whenever the queue gave it nothing."""
-    os.environ[DSN_ENV] = dsn(load(path))
+    config = load(path)
+    os.environ[DSN_ENV] = dsn(config)
     signal.signal(signal.SIGTERM, lambda _signum, _frame: (STOP.set(), WAKE.set()))
     signal.signal(signal.SIGUSR1, lambda _signum, _frame: WAKE.set())
-    work(lambda: cycle(path, lane), stop=STOP.is_set, clear=WAKE.clear,
+    def passed(outcome: str, fields: dict[str, object]) -> None:
+        worker_pass(config, lane, outcome)
+        log(f"praxis-work:{lane}:{os.getpid()}", "pass", outcome + (f": {fields['error']}" if fields else ""),
+            "praxis-" + lane)
+
+    work(lambda: cycle(path, lane), stop=STOP.is_set, clear=WAKE.clear, log=passed,
          wait=lambda seconds: WAKE.wait(seconds_until_tick(time.time(), TICK_SECONDS) if seconds is None
-                                        else seconds),
-         log=lambda outcome, fields: log(f"praxis-work:{lane}:{os.getpid()}", "pass",
-                                         outcome + (f": {fields['error']}" if fields else ""),
-                                         "praxis-" + lane))
+                                        else seconds))
     return 0
 
 
@@ -549,7 +604,8 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("serve", help="the always-on service: worker slots, the intake tick and the beat")
     steps.add_parser("work", help="one worker slot (started by serve)").add_argument("--lane", required=True)
     steps.add_parser("checkout", help="provision or verify every routed repository's checkout")
-    steps.add_parser("beat", help="send the liveness metric while the serve record is fresh")
+    steps.add_parser("beat", help="publish the heartbeat (while healthy) and the failed-tick count")
+    steps.add_parser("health", help="whether the service is live, progressing and working (read only)")
     steps.add_parser("qualify", help="whether this installation can run (exit status)")
     for name, step in STEPS.items():
         if step.scope == "tick":
@@ -585,6 +641,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         region = load(path)["region"]
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = region
     if args.step == "serve":
+        signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
         return serve(path)
     if args.step == "work":
         return work_slot(path, args.lane)
@@ -603,6 +660,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = checkout(load(path), path)
         elif args.step == "beat":
             result = beat(load(path))
+        elif args.step == "health":
+            result = health(load(path))
         elif args.step == "qualify":
             result = qualify(load(path), path)
         else:
@@ -611,7 +670,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"step": args.step, "error": failure_summary(exc)}), file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))
-    return int(result.get("outcome") == "stale" or result.get("qualified") is False)
+    return int(result.get("healthy") is False or result.get("qualified") is False)
 
 
 if __name__ == "__main__":
