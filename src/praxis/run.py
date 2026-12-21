@@ -17,8 +17,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeGuard, TypeVar, assert_never, get_args
 
+import psycopg2
+from nousergon_lib.agent_heartbeat import log
 from pydantic import ValidationError
 
+from praxis import sandbox
 from praxis.github import Transport, close_landed
 from praxis.issue_spec import asks_merge
 from praxis.ledger import (
@@ -357,6 +360,7 @@ def select(drafters: list[str], reviewers: list[str], refusals: dict[str, str | 
 class Runner:
     def __init__(self, ledger: Ledger, adapters: Adapters, *, lease_seconds: int,
                  models: dict[str, dict[str, Any]], trace_spool: Path | None = None,
+                 gate_runs: Path | None = None,
                  drafters: list[str] | None = None, reviewers: list[str] | None = None,
                  review_waiver: dict[str, Any] | None = None, item: str | None = None,
                  heartbeat: str | None = None,
@@ -378,6 +382,10 @@ class Runner:
         self.reviewers = validate_order(reviewers or list(models), "review", models)
         self.review_waiver = review_waiver or {}
         self.ledger, self.adapters, self.trace_spool = ledger, adapters, trace_spool
+        #: The landing gate's run spool (`sandbox.store`): the gate has no database credential.
+        self.gate_runs = gate_runs
+        #: The gate spool's backlog after the last drain (`sandbox.Backlog`), reported every pass.
+        self.gate_backlog: sandbox.Backlog | None = None
         commands = getattr(adapters, "commands", {})
         if isinstance(commands, dict) and "land" in commands and "state" not in commands:
             raise ValueError(NO_STATE_STEP)
@@ -541,6 +549,8 @@ class Runner:
                 drain(self.ledger, self.trace_spool, payload.get("run_id"))
             if held:  # Settled: the drained receipts now carry the step's actual cost. Released on failure.
                 self.ledger.release(payload["claim"])
+            if step == "check":  # The landing gate spooled its run record: store it now.
+                self.store_gate_runs()
             log(payload.get("run_id", "admission"), step, outcome, "praxis-" + self.lane)
 
     def waived_review(self, claim: Claim, head: str) -> dict[str, Any]:
@@ -643,6 +653,19 @@ class Runner:
             return PROPOSAL_REFUSED_VALID + reason[len(PROPOSAL_REFUSED):].lstrip(": ")
         return reason
 
+    def store_gate_runs(self) -> None:
+        """Store the landing gate's spooled run records (`sandbox.store`, which logs each file it
+        quarantines) and keep the spool's backlog for the pass's report. Telemetry: a storage
+        failure is logged and the file stays for the next drain; it never stops the claim."""
+        if self.gate_runs is None:
+            return
+        try:
+            stored = sandbox.store(self.ledger, self.gate_runs, source="praxis-" + self.lane)
+            self.gate_backlog = stored.backlog
+        except (psycopg2.Error, OSError) as exc:
+            log("gate-runs", "store", type(exc).__name__, "praxis-" + self.lane)
+            self.gate_backlog = sandbox.backlog(self.gate_runs, time.time())
+
     def pick(self) -> tuple[Claim, list[str], bool] | str:
         """Claim the first ready item for the first allowed drafter with an allowed reviewer (or, under
         a review waiver, an item it may land unreviewed), and record that pairing with every refusal and
@@ -650,6 +673,7 @@ class Runner:
         if self.trace_spool is not None:
             from praxis.telemetry import drain
             drain(self.ledger, self.trace_spool)
+        self.store_gate_runs()
         self.ledger.recover()
         rule = self.waived(datetime.now(UTC))
         self.record_policy(rule)
@@ -1106,10 +1130,12 @@ def runner(
     now = datetime.now(UTC)
     drafters, reviewers = roles(config, models, args, draft_order(config, now, models))
     spool = config.get("native", {}).get("trace_spool")
+    gate_runs = config.get("native", {}).get("gate_runs_spool")
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
                   CommandAdapters(commands, timeout, github_token_env=token_env, landing=landing),
                   lease_seconds=lease, models=models,
-                  trace_spool=Path(spool) if spool else None, drafters=drafters, reviewers=reviewers,
+                  trace_spool=Path(spool) if spool else None,
+                  gate_runs=Path(gate_runs) if gate_runs else None, drafters=drafters, reviewers=reviewers,
                   item=args.item, review_waiver=waiver(config, models, args),
                   heartbeat=config.get("heartbeat", {}).get("destination"),
                   publish=publisher(config.get("native", {})), agents=agents,
@@ -1273,8 +1299,13 @@ def main(
         old_engine_lines=source_lines(paths),
         package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))),
         agent_lanes=run.agent_lanes())
+    spool = run.gate_backlog
+    if spool is not None:
+        metrics = {**metrics, "spool_files": spool.files, "oldest_spool_age_seconds": spool.oldest_seconds}
     write_report(args.result_file,
-                 CycleReport(kind="cycle", lane=run.lane, result=outcome, reason=run.reason))
+                 CycleReport(kind="cycle", lane=run.lane, result=outcome, reason=run.reason,
+                             spool_files=None if spool is None else spool.files,
+                             oldest_spool_age_seconds=None if spool is None else spool.oldest_seconds))
     print(json.dumps({"result": outcome, "results": {run.lane: outcome}, "reason": run.reason,
                       "metrics": metrics}))
     return int(outcome in ("needs_fix", "lease_lost"))

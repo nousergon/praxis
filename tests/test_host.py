@@ -18,7 +18,7 @@ import pytest
 import yaml
 from nousergon_lib.github_app import CredentialConfig
 
-from praxis import host
+from praxis import gate, host
 from praxis.adapters import checkout
 from praxis.process import PAUSES, Refusal, memory_room, work
 from praxis.records import PUSH_PERMISSIONS, ROUTE_SETTINGS, Route, app_grants
@@ -46,7 +46,8 @@ CONFIG: dict[str, object] = {
                    "measure_tools": {"ruff": "/srv/tools/ruff", "basedpyright": "/srv/tools/basedpyright",
                                      "python": "/srv/tools/python"},
                    "router_command": ["python", "-m", "router"]},
-    "routes": {"example/app": {"public": True}, "example/ops": {"base": "develop"}},
+    "routes": {"example/app": {"public": True, "gate": {"steps": ["publication"]}},
+               "example/ops": {"base": "develop"}},
     "excluded": {"example/trading": "propose-only"},
     "runner": RUNNER,
     "adapters": {"timeout_seconds": 840},
@@ -86,7 +87,7 @@ def test_a_route_configuring_an_unregistered_step_is_refused(tmp_path: Path, ste
         host.load(write(tmp_path, {**CONFIG, "routes": {"example/app": {step: True}, "example/ops": {}}}))
 
 
-def close_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def close_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     """A found-done tracker item for the `close` step, against a fake tracker."""
     calls: list[str] = []
 
@@ -100,22 +101,41 @@ def close_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return calls
 
 
+def gate_item(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
+    """A draft in its worktree for the `gate` step, whose route steps are recorded, not run."""
+    calls: list[str] = []
+    worktree = tmp_path / "worktree"
+    subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(worktree),
+                    "commit", "-q", "--allow-empty", "-m", "draft"], check=True)
+    monkeypatch.chdir(worktree)
+
+    def steps(_settings: object, base: str) -> dict[str, object]:
+        calls.append(base)
+        return gate.passed(["publication"])
+
+    monkeypatch.setattr(gate, "steps", steps)
+    return calls
+
+
 #: One item per registered step kind; a newly registered kind fails the test below until it has one.
-ITEMS = {"close": close_item}
+ITEMS = {"close": close_item, "gate": gate_item}
+#: The base commit the runner fills a hook's `{base}` with.
+BASE = "0" * 40
 
 
 def test_an_item_runs_through_every_registered_step_by_its_rendered_hook(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """A rendered hook this command cannot run fails only when the runner first calls it, mid-item."""
-    path = write(tmp_path, CONFIG)
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
     config, prefix = host.load(path), host.hook(path)
     rendered = host.hooks(config, prefix)
     assert set(ITEMS) == set(host.STEPS) and rendered
     for where, argv in rendered.items():
         name = argv[len(prefix)]
-        calls = ITEMS[name](monkeypatch)
+        calls = ITEMS[name](monkeypatch, tmp_path)
         assert argv[:len(prefix)] == prefix and host.dispatches(argv[len(prefix):]), where
-        assert host.main(argv[3:]) == 0 and calls, where
+        assert host.main([a.replace("{base}", BASE) for a in argv[3:]]) == 0 and calls, where
         assert json.loads(capsys.readouterr().out)
     assert not host.dispatches(["gate", "--repo", "example/app"])
 

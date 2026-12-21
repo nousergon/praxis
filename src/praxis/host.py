@@ -39,8 +39,9 @@ from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
 
-from praxis import adapters, github, intake
+from praxis import adapters, github, intake, sandbox
 from praxis.adapters import native_adapters
+from praxis.gate import exit_status, judge
 from praxis.ledger import Ledger
 from praxis.models import table
 from praxis.process import (
@@ -62,6 +63,7 @@ from praxis.records import (
     SCHEMAS,
     TRACKER_MODE,
     CycleReport,
+    GateHost,
     HostConfigSpec,
     app_grants,
     schema,
@@ -77,6 +79,9 @@ DSN_ENV = "PRAXIS_DSN"
 TOKEN_ENV = "PRAXIS_GITHUB_TOKEN"
 #: The environment variable naming the host configuration when `--config` is not given.
 CONFIG_ENV = "PRAXIS_CONFIG"
+#: Directories under `state_root` the landing gate shares with the runner: its run spool (the
+#: runner stores it), its base cache and its host permits.
+GATE_RUNS, CI_CACHE, GATE_PERMITS = "gate-runs", "ci-cache", "gate-permits"
 #: The tick: intake, and the wake of idle slots it leaves work for. Longer than the ledger
 #: database's idle suspend, so between ticks nothing keeps it awake.
 TICK_SECONDS = 1800
@@ -137,6 +142,12 @@ class Step:
     run: Callable[[HostConfigSpec, argparse.Namespace], dict[str, Any]]
     arguments: tuple[str, ...] = ()
     help: str = ""
+    #: The command's exit status for the step's printed result (the gate's verdict is its status).
+    status: Callable[[dict[str, Any]], int] = lambda _result: 0
+
+
+def gate_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
+    return judge(gate_host(config, args.repo), args.base)
 
 
 def close_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
@@ -148,6 +159,8 @@ def close_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, A
 #: closed `records.Route` only once it is registered here (`records.ROUTE_SETTINGS`).
 STEPS: dict[str, Step] = {
     "close": Step("close_command", "host", close_step, help="close one tracker issue found done (stdin)"),
+    "gate": Step("check", "route", gate_step, ("--repo", "{repo}", "--base", "{base}"),
+                 help="the route's landing gate on the draft worktree (cwd)", status=exit_status),
 }
 
 
@@ -196,8 +209,8 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "publication_patterns": config.get("publication_patterns", {}),
         "worktrees": str(root / "worktrees"),
         "trace_spool": str(root / "trace-spool"),
-        "gate_runs_spool": str(root / "gate-runs"),
-        "ci_cache": str(root / "ci-cache"),
+        "gate_runs_spool": str(root / GATE_RUNS),
+        "ci_cache": str(root / CI_CACHE),
         "router_registry": str(root / "model-registry.yaml"),
         "gate_toolchain": interfaces["gate_toolchain"],
         "measure_tools": dict(interfaces["measure_tools"]),
@@ -227,6 +240,25 @@ def publish(config: HostConfigSpec, path: Path) -> Path:
     target = Path(config["state_root"]) / "runtime.json"
     write(target, json.dumps(runtime(config, hook(path)), sort_keys=True))
     return target
+
+
+def gate_host(config: HostConfigSpec, repo: str) -> GateHost:
+    """What the routed repository `repo`'s landing gate reads on this host (`gate.host`): the
+    permit count and wait are the adapters' typed `gate_concurrency` and `gate_permit_wait_seconds`
+    when configured, else `GateHost`'s defaults. A repository whose route has no gate refuses."""
+    gate = config["routes"].get(repo, {}).get("gate")
+    if gate is None:
+        raise ValueError(f"{repo} has no gated route")
+    root, adapters = Path(config["state_root"]), config["adapters"]
+    settings: dict[str, int] = {}
+    if "gate_concurrency" in adapters:
+        settings["concurrency"] = adapters["gate_concurrency"]
+    if "gate_permit_wait_seconds" in adapters:
+        settings["permit_wait_seconds"] = adapters["gate_permit_wait_seconds"]
+    return GateHost.model_validate({
+        "repo": repo, "gate": gate, "toolchain": config["interfaces"]["gate_toolchain"],
+        "cache": str(root / CI_CACHE), "permits": str(root / GATE_PERMITS), "spool": str(root / GATE_RUNS),
+        "patterns": config.get("publication_patterns", {}), **settings})
 
 
 def check(path: Path) -> dict[str, Any]:
@@ -418,7 +450,8 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
 
     Progress (default; the paging signal): `live` (the serve loop ran within FRESH_SECONDS),
     `progress` (an intake tick succeeded within PROGRESS_SECONDS) and `passed` (every configured
-    slot completed a pass within a tick plus a lease). A started worker never counts, so restart
+    slot completed a pass within a tick plus a lease) and `drained` (no gate run record has waited in
+    the spool longer than that window). A started worker never counts, so restart
     churn of a slot, or of serve itself, stops the heartbeat. Readiness (`ready`, deploy only):
     `live` and `started` (every configured slot has a running worker of this generation), so a
     fresh install deploys before its first pass. Unreadable is unknown, and unknown is never healthy."""
@@ -432,21 +465,29 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
         configured = list(written.get("workers", []))
     except (OSError, ValueError, KeyError, TypeError):
         return {"mode": mode, "healthy": False, "pid": None, "live": False, "progress": False,
-                "started": False, "passed": False, "slots": [], "reason": "no readable serve record"}
+                "started": False, "passed": False, "drained": False, "slots": [],
+                "reason": "no readable serve record"}
     progress = fresh(progress_at, now, PROGRESS_SECONDS)
     window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
     slots = [slot_view(config, slot, pid, now, window) for slot in configured]
     started, passed = all(slot["started"] for slot in slots), all(slot["passed"] for slot in slots)
-    return {"mode": mode, "healthy": live and started if ready else live and progress and passed,
+    # Stranded telemetry: every pass that ran the gate, and every claim, drains the spool, and a
+    # passing slot passes within `window`, so a file older than it is one no drain stored.
+    backlog = sandbox.backlog(Path(config["state_root"]) / GATE_RUNS, now)
+    drained = backlog.oldest_seconds is None or backlog.oldest_seconds <= window
+    return {"mode": mode, "healthy": live and started if ready else live and progress and passed and drained,
             "pid": pid, "live": live, "progress": progress, "started": started, "passed": passed,
-            "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0)}
+            "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0),
+            "drained": drained, "spool_files": backlog.files,
+            "oldest_spool_age_seconds": backlog.oldest_seconds}
 
 
 def beat(config: HostConfigSpec, cloudwatch: object | None = None,
          now: float | None = None) -> dict[str, Any]:
     """Publish the heartbeat, the one paging signal; no database is touched. It is sent only while
     the service is healthy (`health`), so its missing-data alarm pages for every way the host stops
-    working: a dead or stuck loop, failing intake, or a slot with no completed pass, however often
+    working: a dead or stuck loop, failing intake, gate run records stranded in the spool, or a slot
+    with no completed pass, however often
     its worker or serve restarts. `health` names which."""
     state = health(config, now)
     if state["healthy"]:
@@ -599,8 +640,11 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("qualify", help="whether this installation can run (exit status)")
     for name, step in STEPS.items():
         hooked = steps.add_parser(name, help=step.help)
-        for index, _ in enumerate(step.arguments):
-            hooked.add_argument(f"argument{index}")
+        for index, argument in enumerate(step.arguments):
+            if argument.startswith("--"):
+                hooked.add_argument(argument, required=True)
+            elif index == 0 or not step.arguments[index - 1].startswith("--"):
+                hooked.add_argument(f"argument{index}")
     return parser
 
 
@@ -654,6 +698,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = qualify(load(path), path)
         else:
             result = STEPS[args.step].run(load(path), args)
+            print(json.dumps(result, sort_keys=True))
+            return STEPS[args.step].status(result)
     except Exception as exc:  # noqa: BLE001 - one masked summary; credential text never reaches a journal.
         print(json.dumps({"step": args.step, "error": failure_summary(exc)}), file=sys.stderr)
         return 1

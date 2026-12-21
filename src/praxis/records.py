@@ -669,6 +669,9 @@ class CycleReport(BaseModel):
     lane: str
     result: str
     reason: str
+    #: The landing gate run spool after the pass's last drain: its files and the oldest one's age.
+    spool_files: int | None = None
+    oldest_spool_age_seconds: float | None = None
 
 
 #: What `praxis-run --result-file PATH` writes: one document, told apart by `kind`.
@@ -721,6 +724,37 @@ Argv = Annotated[list[Text], Field(min_length=1)]
 ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer"})
 
 
+#: The steps a route's landing gate may run (`gate.GateRunner`).
+GateStep = Literal["publication", "credentials", "box", "tests"]
+#: A directory prefix in the repository: it ends in `/`, since `tests` would also select `tests_old/`.
+RootPath = Annotated[str, _Pattern(rf"^(?=[\s\S]*/{END})" + RELATIVE_PATH[1:],
+                                   "test roots must be repository-relative directories ending in /")]
+
+
+@with_config(CLOSED)
+class CiCheck(TypedDict):
+    """A trusted-base workflow step the landing gate runs (`gate.GateRunner.ci_red`)."""
+    workflow: RelativePath
+    step: Text
+
+
+@with_config(CLOSED)
+class RouteGate(TypedDict):
+    """A route's landing gate (`gate.host`), run on this host: its steps in gate order, the box
+    precheck's argv (exactly when `box` is a step), the test roots CI collects and the CI lint and
+    typing steps read from the repository's trusted base."""
+    steps: Annotated[list[GateStep], UNIQUE, Field(min_length=1)]
+    box: NotRequired[Argv]
+    test_roots: NotRequired[list[RootPath]]
+    ci_checks: NotRequired[list[CiCheck]]
+
+
+def _route_gate(gate: RouteGate) -> RouteGate:
+    if ("box" in gate["steps"]) != ("box" in gate):
+        raise ValueError("a gate runs the box step exactly when it declares its box argv")
+    return gate
+
+
 @with_config(CLOSED)
 class Route(TypedDict):
     """One target repository's route. Only what differs from the default is written: the base and
@@ -730,6 +764,8 @@ class Route(TypedDict):
     #: A public repository: a public-only model may draft for it when the issue text passes.
     public: NotRequired[bool]
     trailer: NotRequired[Text]
+    #: The landing gate step (`host.STEPS["gate"]`).
+    gate: NotRequired[Annotated[RouteGate, AfterValidator(_route_gate)]]
 
 
 @with_config(CLOSED)
@@ -823,7 +859,6 @@ class AdapterSettings(TypedDict):
     found_done_gate: NotRequired[bool]
     gate_concurrency: NotRequired[Positive]
     gate_permit_wait_seconds: NotRequired[Positive]
-    credential_patterns: NotRequired[list[Text]]
     router_context: NotRequired[Text]
     credit: NotRequired[Settings]
 
@@ -891,6 +926,24 @@ def app_grants(config: HostConfigSpec) -> CredentialConfig:
                         "repositories": [repo.split("/")[1] for repo in config["routes"]]},
             TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
                            "repositories": [config["tracker"].split("/")[1]]}}})
+
+
+class GateHost(BaseModel):
+    """What one routed repository's landing gate reads on its host (`gate.host`), derived from the
+    host configuration (`host.gate_host`): the route's gate, the shared toolchain and cache, the host-wide
+    permits, the run spool and the operator's publication patterns. The permit count and wait are
+    backstops: two concurrent gates and seven minutes held every normal run on the shared host
+    (2026-12-11, 60 run records); past them a gate refuses as never started."""
+    model_config = CLOSED
+    repo: FullRepo
+    gate: Annotated[RouteGate, AfterValidator(_route_gate)]
+    toolchain: HostPath
+    cache: HostPath
+    permits: HostPath
+    spool: HostPath
+    patterns: dict[Text, Text] = Field(default_factory=dict[str, str])
+    concurrency: int = Field(default=2, ge=1)
+    permit_wait_seconds: float = Field(default=420, ge=0)
 
 
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
