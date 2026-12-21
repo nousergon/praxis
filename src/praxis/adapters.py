@@ -1727,6 +1727,50 @@ class GitAdapters:
                 assert_never(step)
 
 
+def native_adapters(config: dict[str, Any]) -> GitAdapters:
+    """The native adapters a runtime document configures, as every adapter step builds them."""
+    return GitAdapters({**config["native"], "models": config["models"],
+                        "step_seconds": config["command_timeout_seconds"]})
+
+
+#: The local Git settings every checkout carries besides its credential helper: the commit identity.
+CHECKOUT_IDENTITY = (("user.name", "Praxis runner"), ("user.email", "praxis@users.noreply.github.com"))
+
+
+def checkout(url: str, root: Path, *, base: str, helper: str, timeout: int = 300) -> Path:
+    """Clone `url` at `base` into `root`, or verify an existing checkout there; then make `helper`
+    (a Git `credential.helper` value) the only one that answers it, set the commit identity and
+    fetch `base`. A clone is staged beside `root` and renamed into place, so a killed clone never
+    leaves a partial repository. A checkout whose root or origin differs is refused."""
+    def git(*args: str, cwd: Path, seconds: int = 60) -> str:
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                              timeout=seconds).stdout.strip()
+
+    def verify(path: Path) -> None:
+        if Path(git("rev-parse", "--show-toplevel", cwd=path)) != path.resolve():
+            raise Refusal("configured checkout is not a repository root")
+        if git("remote", "get-url", "origin", cwd=path) != url:
+            raise Refusal("configured checkout has a different origin")
+
+    root.parent.mkdir(parents=True, exist_ok=True)
+    if not root.exists():
+        with tempfile.TemporaryDirectory(prefix=f".{root.name}-", dir=root.parent) as staging:
+            candidate = Path(staging) / "checkout"
+            git("-c", "credential.helper=", "-c", f"credential.helper={helper}",
+                "-c", "credential.useHttpPath=true", "clone", "--single-branch", "--branch", base, url,
+                str(candidate), cwd=root.parent, seconds=timeout)
+            verify(candidate)
+            candidate.rename(root)
+    verify(root)
+    git("config", "--local", "--replace-all", "credential.helper", "", cwd=root)
+    git("config", "--local", "--add", "credential.helper", helper, cwd=root)
+    for key, value in (("credential.useHttpPath", "true"), *CHECKOUT_IDENTITY):
+        git("config", "--local", key, value, cwd=root)
+    git("remote", "set-branches", "origin", base, cwd=root)
+    git("fetch", "--no-tags", "origin", base, cwd=root, seconds=timeout)
+    return root
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -1735,9 +1779,7 @@ def main() -> int:
 
     def step() -> dict[str, Any]:
         config, data = json.loads(args.config.read_text()), json.load(sys.stdin)
-        adapters = GitAdapters({**config["native"], "models": config["models"],
-                                "step_seconds": config["command_timeout_seconds"]})
-        return adapters.invoke(args.step, data)
+        return native_adapters(config).invoke(args.step, data)
 
     return run_step(step)
 
