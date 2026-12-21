@@ -480,3 +480,14 @@ def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_pat
     host.publish(config, tmp_path / "c.yaml")
     written = CredentialConfig.load(str(host.grants_file(config)))
     assert written == grants and str(host.grants_file(config)) in host.credential_helper(config)
+
+
+def test_the_merge_group_check_exits_unreadable_for_anything_but_a_loaded_queue_route(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A required check that errors as a deny or an allow would hide a broken configuration: every
+    failure before the authority check is exit 2, the fail-closed status the workflow reports."""
+    path = write(tmp_path, CONFIG)
+    group = ["merge-group", "--base", "a" * 40, "--head", "b" * 40, "--repo"]
+    assert host.main(["--config", str(path), *group, "example/app"]) == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "not a queue route"
+    assert host.main(["--config", str(tmp_path / "absent.yaml"), *group, "example/ops"]) == 2

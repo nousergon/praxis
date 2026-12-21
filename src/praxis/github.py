@@ -147,11 +147,8 @@ QUEUE_ENTRY = "query($id: ID!) { node(id: $id) { ... on PullRequest { mergeQueue
 DEQUEUE = "mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { id } } }"
 
 
-def withdraw(transport: Transport, *, pull: dict[str, Any]) -> None:
-    """Take a pull request back from GitHub: auto-merge off (`stop_auto_merge`) and, when it is
-    already in the merge queue, out of it, each confirmed by GitHub's answer. Idempotent: a pull
-    request with neither is left as it is."""
-    stop_auto_merge(transport, pull=pull)
+def dequeue(transport: Transport, *, pull: dict[str, Any]) -> None:
+    """Take a pull request out of the merge queue if it is in it, confirmed by GitHub's answer."""
     node = pull.get("node_id")
     if not isinstance(node, str) or not node:
         raise GitHubError("the pull request was not returned")
@@ -168,6 +165,20 @@ def withdraw(transport: Transport, *, pull: dict[str, Any]) -> None:
     transport("POST", "/graphql", {"query": DEQUEUE, "variables": {"id": node}})
     if entry() is not None:
         raise GitHubError("GitHub did not take the pull request out of the merge queue")
+
+
+def withdraw(transport: Transport, *, pull: dict[str, Any]) -> None:
+    """Take a pull request back from GitHub: auto-merge off (`stop_auto_merge`) and out of the merge
+    queue (`dequeue`). Both are attempted whatever the other's outcome, each confirmed by GitHub's
+    answer, and each failure named. Idempotent: a pull request with neither is left as it is."""
+    failures: list[str] = []
+    for control, step in (("auto-merge", stop_auto_merge), ("merge queue", dequeue)):
+        try:
+            step(transport, pull=pull)
+        except GitHubError as exc:
+            failures.append(f"{control}: {exc}")
+    if failures:
+        raise GitHubError("withdrawal incomplete: " + "; ".join(failures))
 
 
 def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,

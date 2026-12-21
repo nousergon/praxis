@@ -357,6 +357,20 @@ def queue_routes(config: HostConfigSpec) -> dict[str, LandingRoute]:
             for repo, route in config["routes"].items() if route.get("queue")}
 
 
+def merge_group(path: Path, repo: str, base: str, head: str) -> tuple[int, str]:
+    """`praxis merge-group`: `policy.merge_group` for a queue route; anything unexpected, including a
+    configuration that does not load, is `UNREADABLE` (fail closed)."""
+    try:
+        config = load(path)
+        if not config["routes"].get(repo, {}).get("queue"):
+            return policy.UNREADABLE, "not a queue route"
+        return policy.merge_group(authority(config), repo_transport(config, repo),
+                                  root=checkout_path(config, repo), repo=repo,
+                                  target=config["routes"][repo].get("target", "main"), base=base, head=head)
+    except Exception as exc:  # noqa: BLE001 - one masked summary; never an allow.
+        return policy.UNREADABLE, failure_summary(exc)
+
+
 def approve(config: HostConfigSpec) -> dict[str, Any]:
     """Hand over the agent App's approved pull requests in each queue route (`policy.approved`)."""
     found = authority(config)
@@ -664,6 +678,10 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("beat", help="publish the heartbeat (while healthy) and the failed-tick count")
     steps.add_parser("health", help="whether the service is live, progressing and working (read only)")
     steps.add_parser("qualify", help="whether this installation can run (exit status)")
+    group = steps.add_parser("merge-group", help="the authority check on one merge-queue revision "
+                             "(exit 0 allow, 1 deny, 2 unreadable)")
+    for flag in ("--repo", "--base", "--head"):
+        group.add_argument(flag, required=True)
     for name, step in STEPS.items():
         hooked = steps.add_parser(name, help=step.help)
         for index, _ in enumerate(step.arguments):
@@ -709,6 +727,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print(json.dumps(result, sort_keys=True))
         return 0
+    if args.step == "merge-group":
+        status, reason = merge_group(path, args.repo, args.base, args.head)
+        print(json.dumps({"status": status, "reason": reason}, sort_keys=True))
+        return status
     try:
         result: dict[str, Any]
         if args.step == "checkout":
