@@ -8,12 +8,13 @@ import sys
 import traceback
 import urllib.error
 from collections.abc import Callable, Collection, Generator, Mapping, MutableMapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from time import monotonic
 from typing import Protocol, TypeVar, cast
 
 from nousergon_lib.github_app import CredentialError
+from pydantic import ValidationError
 
 import praxis
 from praxis.records import CredentialFailure, GateReasonCode, GateRefusal, StepFailure
@@ -220,18 +221,20 @@ def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
             "GIT_TERMINAL_PROMPT": "0"}
 
 
-#: The GitHub App credential helper's one event per request (`nousergon_lib.github_app`): Git
-#: forwards it on stderr, and a refused or failed mint names a stable reason code, never a token.
-CREDENTIAL_EVENT = re.compile(
-    r"^git-credential-github-app: (?:\S+=\S+ )*?outcome=(refused|mint_failed)"
-    r" reason=([A-Za-z][A-Za-z0-9_]{0,63})\b",
-    re.MULTILINE)
-
-
 def credential_event(stderr: str) -> CredentialFailure | None:
-    """The last credential refusal or failed mint the helper reported in a Git command's stderr."""
-    found = CREDENTIAL_EVENT.findall(stderr)
-    return CredentialFailure(outcome=found[-1][0], reason=found[-1][1]) if found else None
+    """Read the last valid failure from the credential helper's structured stderr events."""
+    for line in reversed(stderr.splitlines()):
+        prefix, separator, body = line.partition(": ")
+        if not separator or prefix != "git-credential-github-app":
+            continue
+        parts = body.split()
+        fields = dict(part.split("=", 1) for part in parts if "=" in part)
+        if len(fields) != len(parts):
+            continue
+        with suppress(ValidationError):
+            return CredentialFailure.model_validate(
+                {"outcome": fields.get("outcome"), "reason": fields.get("reason")})
+    return None
 
 
 def credential_failure(exc: BaseException) -> CredentialFailure | None:

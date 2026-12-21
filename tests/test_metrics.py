@@ -229,6 +229,19 @@ def _worker_failure(ledger: Ledger, number: int, step: Callable[[], object]) -> 
                    chain_error=True, evidence=evidence)
 
 
+def test_credential_event_reads_fields_and_keeps_the_last_valid_failure() -> None:
+    stderr = (
+        "git-credential-github-app: op=get mode=push repo=app outcome=refused reason=repo_not_allowed\n"
+        "git-credential-github-app: op=token mode=tracker outcome=mint_failed reason=mint status=403\n"
+        "git-credential-github-app: op=get mode=push repo=app outcome=issued\n"
+        "git-credential-github-app: op=get mode=push outcome=refused reason=not-valid!\n"
+    )
+    found = process.credential_event(stderr)
+    assert found is not None
+    assert (found.outcome, found.reason) == ("mint_failed", "mint")
+    assert process.credential_event("unrelated: outcome=refused reason=mint") is None
+
+
 @pytest.mark.reason("credential_refused")
 @pytest.mark.reason("credential_mint_failed")
 def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport_without_the_token(
