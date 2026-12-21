@@ -390,6 +390,13 @@ def prune(config: HostConfigSpec, slots: Iterable[int]) -> None:
             entry.unlink(missing_ok=True)
 
 
+def fresh(at: object, now: float, limit: float) -> bool:
+    """A record time is fresh when it is at most `limit` old. One up to FRESH_SECONDS ahead of the
+    reading clock is fresh too (written after the reader took `now`, or across a small clock step);
+    one further ahead is unknown, and unknown is never fresh."""
+    return isinstance(at, (int, float)) and -FRESH_SECONDS <= now - at <= limit
+
+
 def slot_view(config: HostConfigSpec, slot: dict[str, Any], serve: int, now: float,
               window: float) -> dict[str, Any]:
     """One configured slot judged for serve generation `serve`: `started` (its worker of this
@@ -402,7 +409,7 @@ def slot_view(config: HostConfigSpec, slot: dict[str, Any], serve: int, now: flo
         entry = {}
     passed_at = entry.get("passed_at")
     return {**slot, "pid": entry.get("pid"), "passed_at": passed_at, "started": running(entry.get("pid")),
-            "passed": isinstance(passed_at, (int, float)) and 0 <= now - passed_at <= window}
+            "passed": fresh(passed_at, now, window)}
 
 
 def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = False) -> dict[str, Any]:
@@ -420,13 +427,13 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     try:
         written = json.loads(serve_record(config).read_text())
         pid = int(written["pid"])
-        live = 0 <= now - float(written["at"]) <= FRESH_SECONDS and running(pid)
+        live = fresh(float(written["at"]), now, FRESH_SECONDS) and running(pid)
         progress_at = written.get("progress_at")
         configured = list(written.get("workers", []))
     except (OSError, ValueError, KeyError, TypeError):
         return {"mode": mode, "healthy": False, "pid": None, "live": False, "progress": False,
                 "started": False, "passed": False, "slots": [], "reason": "no readable serve record"}
-    progress = isinstance(progress_at, (int, float)) and 0 <= now - progress_at <= PROGRESS_SECONDS
+    progress = fresh(progress_at, now, PROGRESS_SECONDS)
     window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
     slots = [slot_view(config, slot, pid, now, window) for slot in configured]
     started, passed = all(slot["started"] for slot in slots), all(slot["passed"] for slot in slots)
@@ -487,6 +494,7 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     last_tick, outcome = -1.0, "not run"
     progress_at: float | None = None
     failed_ticks = 0
+    workers: list[dict[str, Any]] = []
     while not STOP.is_set():
         config = load(path)
         document = json.loads(publish(config, path).read_text())
@@ -502,7 +510,7 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
             log(f"praxis-tick:{int(grid)}", "intake", outcome, "praxis-serve")
             last_tick = grid
         alive = sum(process.poll() is None for process in processes.values())
-        workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]
+        workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
         prune(config, lanes)
         record(config, {"slots": len(lanes), "workers": workers, "alive": alive, "held": held,
                         "tick": int(last_tick), "tick_outcome": outcome, "progress_at": progress_at,
@@ -513,8 +521,8 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
             process.send_signal(signal.SIGTERM)
     # Draining keeps the record fresh, so a long item in hand never reads as a dead service.
     while alive := sum(process.poll() is None for process in processes.values()):
-        record(config, {"alive": alive, "progress_at": progress_at, "failed_ticks": failed_ticks,
-                        "draining": True})
+        record(config, {"workers": workers, "alive": alive, "progress_at": progress_at,
+                        "failed_ticks": failed_ticks, "draining": True})
         time.sleep(LOOP_SECONDS)
     return 0
 
