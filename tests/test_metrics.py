@@ -273,9 +273,19 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
         "intake": {"outcome": "error", **host.failure_report(tracker.value)}}
     # A registered tick step's token, whose provider answers with a body that is not JSON and
     # echoes the token.
-    def not_json(**_: object) -> str:
-        raise json.JSONDecodeError(f"Expecting value: {token}", "", 0)
-    monkeypatch.setattr(github_app, "installation_token", not_json)
+    def malformed_response(*_: object, **_kwargs: object) -> io.BytesIO:
+        return io.BytesIO(f"Expecting value: {token}".encode())
+
+    def provider_response(**_: object) -> str:
+        return github_app.mint_installation_token(
+            app_id="test", installation_id="test", private_key_pem="fixture").token
+
+    def jwt_fixture(*_: object) -> str:
+        return "fixture"
+
+    monkeypatch.setattr(github_app, "build_app_jwt", jwt_fixture)
+    monkeypatch.setattr(github_app, "_safe_urlopen", malformed_response)
+    monkeypatch.setattr(github_app, "installation_token", provider_response)
     with pytest.raises(github_app.CredentialError) as malformed:
         github_app.mode_token(grants, "issues", "tracker")
     reports["alert_intake"] = {"outcome": "error", **host.failure_report(malformed.value)}
