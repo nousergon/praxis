@@ -9,10 +9,12 @@ atomically before either pointer moves): it names the release being left (`from`
 started (`to`) and the `previous` link it replaces. Then `previous` and `current` are swapped
 (each a rename over a link), the units reloaded, the worker restarted and proven healthy, and the
 record closed last. While a record is open it is the only home of the predecessor: any run that
-finds one finishes that activation from it, or, once `to` is held, rolls back to `from` (or
-removes a first install), attempting every restore step even when one fails; nothing is pruned
-until it is closed. Success is only ever reported for a worker observed live. Each step writes one
-JSON line; each run publishes the signals `contract` names.
+finds one first settles it, finishing that activation from it or, once `to` is held, rolling back
+to `from` (or removing a first install), attempting every restore step even when one fails; nothing
+is pruned until it is closed. Settling only restores a consistent host and never ends the run: the
+run then reconciles to the head it fetched, and reports success in one place only, for a worker
+observed live on exactly that head's release. Each step writes one JSON line; each run publishes
+the signals `contract` names.
 """
 from __future__ import annotations
 
@@ -398,14 +400,14 @@ class Deployer:
         _ = self.run(["systemctl", "restart", WORKER])
         _ = self.run(["systemctl", "start", *TIMERS])
 
-    def live(self) -> str:
-        """The worker's main process, observed now: systemd reports the unit active, and the running
-        release's `praxis health --ready` exits 0 for that process's generation: its `pid` is the
-        unit's MainPID, so the liveness and the started slots it found were written by this
-        activation's serve and its workers, never by an earlier one. Readiness, not progress: a
+    def live(self, release: Path) -> str:
+        """The worker's main process, observed now on `release`: systemd reports the unit active,
+        and the running release's `praxis health --ready` exits 0 for that process's generation: its
+        `pid` is the unit's MainPID, so the liveness and the started slots it found were written by
+        this activation's serve and its workers, never by an earlier one. Readiness, not progress: a
         fresh host has no completed pass yet, and progress is the heartbeat alarm's job. Anything
-        else fails, and a worker started from another release than `current` links (`StaleRelease`)
-        is never success."""
+        else fails, and a worker started from another release than `release` (`StaleRelease`) is
+        never success."""
         current = Path(self.spec["root"]) / "current"
         _ = self.run(["systemctl", "is-active", "--quiet", WORKER])
         pid = self.run(["systemctl", "show", WORKER, "-p", "MainPID", "--value"])
@@ -417,18 +419,19 @@ class Deployer:
             generation = running = None
         if generation != pid:
             raise CommandFailed(WORKER, 1, f"health is for generation {generation}, not main PID {pid}")
-        expected = str(current.resolve() / "config" / Path(self.spec["source"]["config"]).name)
+        expected = str(release.resolve() / "config" / Path(self.spec["source"]["config"]).name)
         if running != expected:
-            raise StaleRelease(WORKER, 1, f"the worker runs {running}, not the linked {expected}")
+            raise StaleRelease(WORKER, 1, f"the worker runs {running}, not {expected}")
         return pid
 
-    def health(self) -> None:
-        """The restarted worker is live, and still on the same main process after the window."""
+    def health(self, release: Path) -> None:
+        """The restarted worker is live on `release`, and still on the same main process after the
+        window."""
         window = self.spec.get("health_seconds", 120)
         self.sleep(window)
-        first = self.live()
+        first = self.live(release)
         self.sleep(window)
-        if self.live() != first:
+        if self.live(release) != first:
             raise CommandFailed(WORKER, 1, "the worker restarted during the health window")
 
     def restore(self, record: Activation) -> list[str]:
@@ -441,7 +444,8 @@ class Deployer:
         steps: list[Callable[[], object]] = [(record.target / ".held").touch,
                                              lambda: point(root / "previous", record.prior)]
         if origin is not None:  # restored only when the same health proof holds for it
-            steps += [lambda: swap(current, origin), lambda: self.activate(origin), self.health]
+            steps += [lambda: swap(current, origin), lambda: self.activate(origin),
+                      lambda: self.health(origin)]
         else:
             steps.append(lambda: self.run(["systemctl", "disable", "--now", WORKER, BEAT_TIMER]))
             units = (self.units_dir / name for name in (WORKER, DEPLOY, TIMER, BEAT, BEAT_TIMER))
@@ -471,36 +475,45 @@ class Deployer:
                 shutil.rmtree(old)
 
     def deploy(self) -> tuple[str, str]:
-        """One reconciliation: the envelope status and summary. An open activation record is
-        resolved first; a new one is begun only with none open."""
+        """One reconciliation to the fetched head: the envelope status and summary. An open
+        activation record is settled first; it never ends the run, which then reconciles to the
+        head. The one `ok` is returned only for the worker observed live on the head's release."""
         commit = self.fetch()
         root = Path(self.spec["root"])
-        if (record := Activation.read(root)) is not None:
-            self.log("activation", "recover", commit=record.target.name, started_at=record.started_at,
-                     origin=record.origin.name if record.origin else None)
-            return self.activation(record)
-        release, current = root / "releases" / commit, linked(root / "current")
+        if (open_record := Activation.read(root)) is not None:
+            self.log("activation", "recover", commit=open_record.target.name,
+                     started_at=open_record.started_at,
+                     origin=open_record.origin.name if open_record.origin else None)
+            _ = self.settle(open_record)
+            if Activation.read(root) is not None:
+                return "error", (f"activation of {open_record.target.name[:12]} still open: "
+                                 f"rollback incomplete")
+        release = root / "releases" / commit
         if (release / ".held").exists():
             self.log("release", "held", commit=commit)
             return "error", f"{commit[:12]} held after a failed activation"
-        if current == release:
-            _ = self.live()  # a worker on another release than `current` (`StaleRelease`) fails
-            self.log("release", "unchanged", commit=commit)
-            return "ok", f"{commit[:12]} running"
-        if not release.exists():
-            self.build(release)
-        self.qualify(release)
-        record = Activation(release, current, linked(root / "previous"),
-                            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-        record.write(root)
-        self.log("activation", "begin", commit=commit, origin=current.name if current else None)
-        return self.activation(record)
+        if (current := linked(root / "current")) != release:
+            if not release.exists():
+                self.build(release)
+            self.qualify(release)
+            record = Activation(release, current, linked(root / "previous"),
+                                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            record.write(root)
+            self.log("activation", "begin", commit=commit, origin=current.name if current else None)
+            if not self.settle(record):
+                return "error", f"{commit[:12]} failed activation and is held" + (
+                    "; rollback incomplete" if Activation.read(root) is not None else "")
+        _ = self.live(release)  # the head's release, its worker live: the only success
+        self.prune()
+        self.log("release", "running", commit=commit)
+        return "ok", f"{commit[:12]} running"
 
-    def activation(self, record: Activation) -> tuple[str, str]:
-        """Carry an open record to its end: link `previous` to its origin and `current` to its
-        target, restart onto it and prove it healthy, then close it and prune. A failure, or a
-        target already held, is one rollback; the record closes only once that rollback is
-        complete, so an incomplete one is retried by the next run."""
+    def settle(self, record: Activation) -> bool:
+        """Carry an open record to a consistent host and report whether its target is active: link
+        `previous` to its origin and `current` to its target, restart onto it and prove it healthy,
+        then close it. A failure, or a target already held, is one rollback; the record closes only
+        once that rollback is complete, so an incomplete one is retried by the next run. Never the
+        run's result: that is `deploy`'s, against the head it fetched."""
         root, release = Path(self.spec["root"]), record.target
         commit = release.name
         if not (release / ".held").exists():
@@ -509,19 +522,16 @@ class Deployer:
                 point(root / "current", release)
                 self.log("swap", "ok", commit=commit, previous=record.origin.name if record.origin else None)
                 self.activate(release)
-                self.health()
+                self.health(release)
             except (CommandFailed, OSError) as failure:
                 self.log("activate", "failed", commit=commit, reason=failure_summary(failure))
             else:
                 Activation.close(root)
                 self.log("activate", "ok", commit=commit)
-                self.prune()
-                return "ok", f"{commit[:12]} deployed"
-        errors = self.restore(record)
-        if not errors:
+                return True
+        if not self.restore(record):
             Activation.close(root)
-        return "error", f"{commit[:12]} failed activation and is held" + (
-            f"; rollback incomplete ({len(errors)} steps failed)" if errors else "")
+        return False
 
 
 def main(config: HostConfigSpec, *, render: Path | None, publish: Publish | None = None,

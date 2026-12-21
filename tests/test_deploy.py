@@ -248,6 +248,42 @@ def test_an_activation_stopped_at_any_write_never_loses_its_predecessor(
     assert fake.deploy() == ("ok", "0", fake.commit)
 
 
+@pytest.mark.parametrize("healthy", [True, False], ids=["newer head healthy", "newer head unhealthy"])
+def test_a_run_that_recovers_an_open_activation_still_deploys_the_newer_desired_head(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, healthy: bool) -> None:
+    """The review finding: a run that found an open record for release A after the source moved to
+    B reported A's recovery as the run's success. Recovery only settles A; the run then activates B
+    and reports success only for B live, or an error with A restored when B fails its health."""
+    fake = Host(tmp_path)
+    first = fake.commit
+
+    def run(argv: Sequence[str]) -> str:
+        out = Host.run(fake, argv)
+        if " ".join(argv) == f"systemctl restart {deploy.WORKER}":
+            raise SystemExit("stopped with the activation record open")
+        return out
+    monkeypatch.setattr(fake, "run", run)
+    with pytest.raises(SystemExit):
+        _ = fake.deploy()
+    monkeypatch.undo()
+    assert deploy.Activation.read(fake.root) is not None
+    fake.commit = "b" * 40
+    if not healthy:  # A's recovery and its restore prove healthy; B restarts inside its window
+        fake.pids = iter([MAIN, MAIN, MAIN, OTHER, *[MAIN] * 100])
+    status, summary = fake.deployer().deploy()
+    current = (fake.root / "current").resolve().name
+    assert not deploy.Activation.path(fake.root).exists()
+    if healthy:
+        assert (status, current, summary) == ("ok", fake.commit, f"{fake.commit[:12]} running")
+        assert fake.running == os.path.realpath(fake.root / "releases" / fake.commit / "config/config.yaml")
+        assert (fake.root / "previous").resolve().name == first
+    else:
+        assert (status, current) == ("error", first) and first[:12] not in summary
+        assert (fake.root / "releases" / fake.commit / ".held").exists()
+        fake.pids = iter([MAIN] * 100)
+        assert fake.published() == ["error"]
+
+
 def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The record stays open through a rollback, so a stop inside it restores the true origin and
