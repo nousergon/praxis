@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -15,6 +16,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from select import select as select_fds
 from typing import Any, Literal, Protocol, TypeGuard, TypeVar, assert_never, get_args
 
 import psycopg2
@@ -147,6 +149,33 @@ class LandingCallbacks:
     routes: Mapping[str, LandingRoute] = field(default_factory=dict[str, LandingRoute])
 
 
+def capture_stderr(proc: subprocess.Popen[bytes], timeout: int) -> bytes:
+    """Drain the stderr pipe while retaining only the last MiB."""
+    assert proc.stderr is not None
+    deadline = time.monotonic() + timeout
+    captured = bytearray()
+    clipped = False
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not select_fds([proc.stderr], [], [], min(remaining, 0.1))[0]:
+            if proc.poll() is not None:
+                break
+            continue
+        chunk = os.read(proc.stderr.fileno(), 64 * 1024)
+        if not chunk:
+            break
+        captured.extend(chunk)
+        if len(captured) > STDOUT_BYTES:
+            del captured[:-STDOUT_BYTES]
+            clipped = True
+    else:
+        raise subprocess.TimeoutExpired(proc.args, timeout)
+    _ = proc.wait(timeout=max(0, deadline - time.monotonic()))
+    if clipped:
+        # Drop the leading partial line before masking, so it cannot expose a split credential.
+        return bytes(captured.partition(b"\n")[2])
+    return bytes(captured)
+
+
 class CommandAdapters:
     """JSON stdin/stdout commands supplied by trusted operator configuration.
 
@@ -202,7 +231,7 @@ class CommandAdapters:
         its `records.StepFailure` there instead (`process.run_step`), which names the failure and
         carries a landing gate's refusal code as `CommandFailed.gate_refusal`; one that wrote no such
         record is an unclassified child failure. Stderr is kept only as a bounded, credential-masked
-        tail in that case, for evidence. Classification uses stdout alone."""
+        tail in that case, for logging. Classification uses stdout alone."""
         # Temporary files bound Python memory; an oversized stdout document is refused whole.
         # The GitHub token reaches only the steps that call GitHub (process.GITHUB_STEPS), never a
         # model step: every other child gets the bare environment.
@@ -210,12 +239,14 @@ class CommandAdapters:
         env = child_environment(extra)
         if extra and self.landing is not None:
             env[extra[0]] = self.landing.github_token(step, payload)
-        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-            with subprocess.Popen(self.commands[step], stdin=subprocess.PIPE, stdout=output,
-                                  stderr=errors, start_new_session=True,
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as request:
+            _ = request.write(json.dumps(payload).encode())
+            _ = request.seek(0)
+            with subprocess.Popen(self.commands[step], stdin=request, stdout=output,
+                                  stderr=subprocess.PIPE, start_new_session=True,
                                   env=env) as proc:
                 try:
-                    proc.communicate(json.dumps(payload).encode(), timeout=self.timeout_seconds)
+                    captured = capture_stderr(proc, self.timeout_seconds)
                 finally:
                     # Kill the group on a timeout, and reap any descendant left after a clean exit.
                     with suppress(ProcessLookupError):
@@ -231,12 +262,6 @@ class CommandAdapters:
                     failure = StepFailure.model_validate_json(document)
                 except ValidationError:
                     failure = StepFailure(failure=UNCLASSIFIED_CHILD_FAILURE)
-                    start = max(0, errors.tell() - STDOUT_BYTES)
-                    errors.seek(start)
-                    captured = errors.read(STDOUT_BYTES)
-                    if start:
-                        # Discard the leading partial line so masking never sees a split credential.
-                        captured = captured.partition(b"\n")[2]
                     tail = failure_tail(captured.decode("utf-8", errors="replace"))
                 # A valid record can itself report an exception that run_step could not classify.
                 detail = failure.failure
@@ -246,10 +271,12 @@ class CommandAdapters:
                         and " [remote rejected] " in detail):
                     return {"drafted": False, "pushed": False,
                             "reason": "draft branch push rejected by GitHub: " + detail}
-                raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode,
-                                    detail + (f": {tail}" if tail else ""),
-                                    gate_refusal=failure.gate_refusal, reason_code=failure.reason_code,
-                                    credential=failure.credential)
+                failed = CommandFailed(Path(self.commands[step][0]).name, proc.returncode, detail,
+                                       gate_refusal=failure.gate_refusal, reason_code=failure.reason_code,
+                                       credential=failure.credential, stderr_tail=tail)
+                if failed.stderr_tail:
+                    logging.getLogger(__name__).warning("%s: %s: %s", step, failed, failed.stderr_tail)
+                raise failed
         result = json.loads(document)
         if not _is_dict(result):
             raise TypeError("adapter must return a JSON object")

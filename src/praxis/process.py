@@ -163,15 +163,15 @@ def run_step(step: Callable[[], object]) -> int:
 class CommandFailed(RuntimeError):
     """A child command exited non-zero; the message says which program, its status and why.
 
-    The detail is the child's stderr tail with credentials masked (`failure_tail`), so a
-    journal line built from it names the cause instead of a bare exception type. `gate_refusal` is
+    The detail is the failure summary. Unclassified adapter stderr rides separately as
+    `stderr_tail` for logging. `gate_refusal` is
     the landing gate's refusal code (`records.GateRefusal`) when its document proved no outcome: a
     typed field the needs_fix entry records, never read back out of the message.
     """
 
     def __init__(self, program: str, returncode: int, detail: str, *,
                  gate_refusal: GateRefusal | None = None, reason_code: GateReasonCode | None = None,
-                 credential: CredentialFailure | None = None) -> None:
+                 credential: CredentialFailure | None = None, stderr_tail: str = "") -> None:
         self.program, self.returncode, self.detail = program, returncode, detail
         self.gate_refusal: GateRefusal | None = gate_refusal
         self.reason_code: GateReasonCode | None = reason_code
@@ -179,6 +179,7 @@ class CommandFailed(RuntimeError):
         self.credential: CredentialFailure | None = credential
         #: The child's stdout tail, for a caller that reads a verdict there; never in the message.
         self.output = ""
+        self.stderr_tail = stderr_tail
         super().__init__(f"adapter command failed: {program} exited {returncode}"
                          + (f": {detail}" if detail else ""))
 

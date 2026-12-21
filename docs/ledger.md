@@ -208,8 +208,9 @@ Current-day observations are provisional; do not treat them as permission to add
 Install `praxis-sweep` from a reviewed, immutable commit. Set the environment variable named by
 `dsn_env` to the database connection string; do not put a credential in command arguments.
 
-`praxis-run --config PRIVATE.json --install-schema --admit ISSUES.json` validates and inserts
-explicitly supplied issues. Run schema installation only after checking the target database.
+Praxis deploy installs the ledger and telemetry schemas with the worker’s database connection
+before activating each release.
+`praxis-run --config PRIVATE.json --admit ISSUES.json` validates and inserts explicitly supplied issues.
 `praxis-run --config PRIVATE.json --dry-run --limit 3` reads ready rows without calling an
 adapter, claiming work or changing the schema.
 `praxis-run --config PRIVATE.json` processes at most one issue and writes daily metrics.

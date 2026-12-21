@@ -384,7 +384,7 @@ class Deployer:
                 str(release / "config" / Path(self.spec["source"]["config"]).name)]
 
     def qualify(self, release: Path) -> None:
-        """Qualify the release as the worker, who will run it."""
+        """Check the candidate and install its ledger schema as the worker before activation."""
         worker = ["setpriv", f"--reuid={self.spec['user']}", f"--regid={self.spec['group']}", "--init-groups",
                   "env", f"HOME={self.spec['home']}"]
         _ = self.run([*worker, *self.praxis(release), "config", "check"])

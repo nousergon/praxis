@@ -339,6 +339,57 @@ def test_a_release_that_fails_qualification_never_replaces_the_running_one(tmp_p
     assert not any("restart" in line for line in host.calls)
 
 
+def test_deploy_installs_ledger_schema_before_swap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    machine = Host(tmp_path)
+    current = machine.root / "current"
+    installs: list[str | None] = []
+    fail = False
+    dsn = "test-worker-dsn"
+
+    def install(ledger: host.Ledger) -> None:
+        assert ledger.dsn == dsn
+        installs.append(current.resolve().name if current.exists() else None)
+        if fail:
+            raise RuntimeError("schema install failed")
+
+    def qualify(_config: HostConfigSpec, _path: Path) -> dict[str, Any]:
+        return {"qualified": True, "missing": []}
+
+    def worker_dsn(config: HostConfigSpec) -> str:
+        assert config == machine.config
+        return dsn
+
+    monkeypatch.setattr(host, "qualify", qualify)
+    monkeypatch.setattr(host, "dsn", worker_dsn)
+    monkeypatch.setattr(host.Ledger, "install", install)
+
+    def run(argv: Sequence[str]) -> str:
+        result = machine.run(argv)
+        if argv[-1] == "qualify":
+            assert argv[:4] == ["setpriv", "--reuid=worker", "--regid=worker", "--init-groups"]
+            status = host.main(argv[-3:])
+            if status:
+                raise CommandFailed("praxis", status, "qualification failed")
+        return result
+
+    deployer = machine.deployer()
+    deployer.run = run
+    statuses: list[str] = []
+    assert deploy.main(machine.config, render=None, publish=lambda status, _: statuses.append(status),
+                       deployer=deployer) == 0
+    first = machine.commit
+    assert installs == [None] and current.resolve().name == first
+
+    machine.commit, fail = "b" * 40, True
+    machine.calls.clear()
+    assert deploy.main(machine.config, render=None, publish=lambda status, _: statuses.append(status),
+                       deployer=deployer) == 1
+    assert installs == [None, first]
+    assert statuses == ["ok", "error"]
+    assert current.resolve().name == first
+    assert not any("systemctl restart" in command for command in machine.calls)
+
+
 @pytest.mark.parametrize("failure", ["restarted", "no progress", "earlier generation", "unit link",
                                      "systemctl restart", "is-active", "daemon-reload"])
 def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_commit(

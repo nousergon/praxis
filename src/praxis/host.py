@@ -911,7 +911,7 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("beat", help="publish the heartbeat while every slot is progressing")
     steps.add_parser("health", help="whether every slot is progressing (read only)").add_argument(
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
-    steps.add_parser("qualify", help="whether this installation can run (exit status)")
+    steps.add_parser("qualify", help="check this release and install its ledger schema")
     deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
     deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
     deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
@@ -988,7 +988,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.step == "health":
             result = health(load(path), ready=args.ready)
         elif args.step == "qualify":
-            result = qualify(load(path), path)
+            config = load(path)
+            result = qualify(config, path)
+            if result["qualified"]:
+                Ledger(dsn(config)).install()
         else:
             result = STEPS[args.step].run(load(path), args)
             print(json.dumps(result, sort_keys=True))

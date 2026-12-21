@@ -833,6 +833,14 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
 
     monkeypatch.setattr(host, "branch_policy", policy_ready)
     monkeypatch.setattr(host, "protection_refusals", protection_ready)
+    def dsn(_config: host.HostConfigSpec) -> str:
+        return "unused"
+
+    def install(_ledger: host.Ledger) -> None:
+        pass
+
+    monkeypatch.setattr(host, "dsn", dsn)
+    monkeypatch.setattr(host.Ledger, "install", install)
     current = tmp_path / "current"
     assert not current.is_symlink()
     assert host.main(["--config", str(path), "qualify"]) == 0
