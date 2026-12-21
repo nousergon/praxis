@@ -7,7 +7,6 @@ import secrets
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -88,7 +87,7 @@ def test_a_route_configuring_an_unregistered_step_is_refused(tmp_path: Path, ste
         host.load(write(tmp_path, {**CONFIG, "routes": {"example/app": {step: True}, "example/ops": {}}}))
 
 
-def close_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def close_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     """A found-done tracker item for the `close` step, against a fake tracker."""
     calls: list[str] = []
 
@@ -102,10 +101,10 @@ def close_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return calls
 
 
-def gate_item(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def gate_item(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
     """A draft in its worktree for the `gate` step, whose route steps are recorded, not run."""
     calls: list[str] = []
-    worktree = Path(tempfile.mkdtemp())
+    worktree = tmp_path / "worktree"
     subprocess.run(["git", "init", "-q", str(worktree)], check=True)
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(worktree),
                     "commit", "-q", "--allow-empty", "-m", "draft"], check=True)
@@ -134,7 +133,7 @@ def test_an_item_runs_through_every_registered_step_by_its_rendered_hook(
     assert set(ITEMS) == set(host.STEPS) and rendered
     for where, argv in rendered.items():
         name = argv[len(prefix)]
-        calls = ITEMS[name](monkeypatch)
+        calls = ITEMS[name](monkeypatch, tmp_path)
         assert argv[:len(prefix)] == prefix and host.dispatches(argv[len(prefix):]), where
         assert host.main([a.replace("{base}", BASE) for a in argv[3:]]) == 0 and calls, where
         assert json.loads(capsys.readouterr().out)
