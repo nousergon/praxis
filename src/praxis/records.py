@@ -767,6 +767,8 @@ class Interfaces(TypedDict):
     gate_toolchain: HostPath
     measure_tools: MeasureTools
     router_command: Argv
+    #: systemd units another installer runs that the worker needs active (e.g. the egress proxy).
+    services: NotRequired[list[Text]]
 
 
 @with_config(CLOSED)

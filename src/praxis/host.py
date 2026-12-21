@@ -363,10 +363,28 @@ def beat(config: HostConfigSpec, cloudwatch: object | None = None,
     return {"outcome": "ok", "age_seconds": round(age), "alive": written.get("alive")}
 
 
-def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
+def programs(document: Mapping[str, Any]) -> dict[str, Path]:
+    """Every agent program a listed model runs (the first word of each of its `*_argv`): the CLIs
+    another installer puts on the host, such as a pinned agent CLI."""
+    rows: dict[str, Any] = document.get("models") or {}
+    listed = {*document.get("draft", []), *document.get("review", [])}
+    return {f"model {name}.{key}": Path(str(cast(list[object], argv)[0]))
+            for name, row in sorted(rows.items()) if name in listed
+            for key, argv in sorted(row.items()) if key.endswith("_argv") and isinstance(argv, list) and argv}
+
+
+def active(unit: str) -> bool:
+    ran = subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False, timeout=30)
+    return ran.returncode == 0
+
+
+def qualify(config: HostConfigSpec, path: Path, *,
+            is_active: Callable[[str], bool] = active) -> dict[str, Any]:
     """Whether this installation can run, without a model call or a database write: the
-    configuration validates, every interface another installer owns is present, the credential
-    helper is installed beside this interpreter, and every routed checkout exists."""
+    configuration validates; every interface another installer owns is present (the gate
+    toolchain, the measure tools, the router, each listed model's agent program, and each declared
+    service active); the credential helper is installed beside this interpreter; every routed
+    checkout exists; and the landing inputs (red-line policy, authority-bearing paths, holds) read."""
     check(path)
     interfaces = config["interfaces"]
     tools = cast(dict[str, str], interfaces["measure_tools"])
@@ -374,10 +392,20 @@ def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
               "router_command": Path(interfaces["router_command"][0]),
               "credential_helper": Path(credential_helper(config, path).split(" ", 1)[0]),
               **{f"measure_tools.{name}": Path(tool) for name, tool in tools.items()},
+              **programs(config["runner"]),
               **{f"checkout {repo}": checkout_path(config, repo) / ".git" for repo in config["routes"]}}
     # A bare program name is found on PATH; any other path must exist.
     missing = sorted(name for name, need in needed.items()
                      if not (shutil.which(str(need)) if len(need.parts) == 1 else need.exists()))
+    missing += [f"service {unit}" for unit in interfaces.get("services", []) if not is_active(unit)]
+    if not missing:  # the landing inputs are read from the authority repository's checkout
+        try:
+            found = authority(config)
+            found.policy()
+            found.restricted()
+            found.hold(config["landing"]["repository"], "main")
+        except policy.Unavailable as exc:
+            missing.append(f"landing: {exc}")
     return {"qualified": not missing, "missing": missing}
 
 

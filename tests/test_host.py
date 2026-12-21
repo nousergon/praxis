@@ -277,3 +277,33 @@ def test_qualify_names_each_missing_interface_and_checkout(tmp_path: Path) -> No
     answer = host.qualify(host.load(path), path)
     assert answer["qualified"] is False
     assert {"gate_toolchain", "checkout example/app", "measure_tools.ruff"} <= set(answer["missing"])
+
+
+def test_qualify_refuses_a_missing_agent_cli_a_stopped_service_and_unreadable_landing_data(
+        tmp_path: Path) -> None:
+    """The box platform another installer owns (an agent CLI, the egress proxy) and the landing
+    inputs fail the deploy's qualification instead of the first item that needs them."""
+    root = tmp_path / "state"
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("ruff", "basedpyright", "python", "router", "agent"):
+        (tools / name).touch()
+    for repo in ("app", "ops"):
+        (root / "repos" / repo / ".git").mkdir(parents=True)
+    runner = cast(dict[str, Any], CONFIG["runner"])
+    agent = {"draft_argv": [str(tools / "agent")], "review_argv": [str(tools / "agent")]}
+    models = {"m": {**runner["models"]["m"], **agent, "review_argv": [str(tmp_path / "gone")]},
+              "r": {**runner["models"]["r"], **agent}}
+    config = {**CONFIG, "state_root": str(root), "runner": {**runner, "models": models},
+              "interfaces": {"gate_toolchain": str(tools), "router_command": [str(tools / "router")],
+                             "measure_tools": {k: str(tools / k) for k in ("ruff", "basedpyright", "python")},
+                             "services": ["proxy.service"]}}
+    path = write(tmp_path, config)
+    helper = Path(host.credential_helper(host.load(path), path).split(" ")[0])
+    if not helper.exists():
+        pytest.skip("the credential helper is not installed beside this interpreter")
+    answer = host.qualify(host.load(path), path, is_active=lambda unit: False)
+    assert answer["missing"] == ["model m.review_argv", "service proxy.service"]
+    models["m"]["review_argv"] = [str(tools / "agent")]
+    answer = host.qualify(host.load(write(tmp_path, config)), path, is_active=lambda unit: True)
+    assert answer["qualified"] is False and answer["missing"][0].startswith("landing: ")
