@@ -139,24 +139,6 @@ def test_a_private_routes_credentials_gate_checks_only_credentials_and_never_ech
     assert emitted(capsys)["failing"] == ["README.md: access key id"]
 
 
-def test_a_box_precheck_exit_1_without_its_whole_verdict_could_not_run_never_red(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    """2026-12-11: a precheck's harness failure (`SystemExit("...")`, exit 1) read as a red draft.
-    Red needs the precheck's whole stdout to be its verdict with no harness reason."""
-    repo, base = fixture_repo(tmp_path, {"a.txt": "a\n"}, {"a.txt": "b\n"})
-    monkeypatch.chdir(repo)
-    script = tmp_path / "precheck.py"
-    route = {"steps": ["box"], "box": [sys.executable, str(script), "{base}"]}
-    script.write_text("import json, sys\nprint(json.dumps({'ok': False, 'base': sys.argv[1]}))\n"
-                      "sys.exit(1)\n")
-    assert run_gate(tmp_path, "example/ops", route, base) == 1
-    assert base in emitted(capsys)["detail"]
-    for stdout in ("'progress\\n{\"ok\": false}'", "'{\"ok\": false, \"harness\": \"no engine\"}'"):
-        script.write_text(f"import sys; print({stdout}); sys.exit(1)\n")
-        assert run_gate(tmp_path, "example/ops", route, base) == 2
-        assert emitted(capsys)["could_not_run"] == "box"
-
-
 def test_changed_paths_are_the_three_dot_set_not_what_the_base_changed_since_the_fork(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """ops#3093: a two-dot diff graded six files the base had deleted after the head forked."""

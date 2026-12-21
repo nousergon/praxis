@@ -25,14 +25,12 @@
                 "verdict_missing",
                 "verdict_invalid",
                 "verdict_exit_mismatch",
-                "ci_workflow_unreadable",
                 "gate_execution_failed",
                 "gate_out_of_memory",
                 "gate_permit_wait_expired",
                 "gate_python_version_mismatch",
                 "gate_runtime_download",
                 "gate_step_failed",
-                "gate_typing_permit_wait_expired",
                 "spot_worker_unavailable"
               ],
               "type": "string"

@@ -86,8 +86,8 @@ TOKEN_ENV = "PRAXIS_GITHUB_TOKEN"
 #: The environment variable naming the host configuration when `--config` is not given.
 CONFIG_ENV = "PRAXIS_CONFIG"
 #: Directories under `state_root` the landing gate shares with the runner: its run spool (the
-#: runner stores it), its base cache and its host permits.
-GATE_RUNS, CI_CACHE, GATE_PERMITS = "gate-runs", "ci-cache", "gate-permits"
+#: runner stores it) and its host permits.
+GATE_RUNS, GATE_PERMITS = "gate-runs", "gate-permits"
 #: The tick: intake, and the wake of idle slots it leaves work for. Longer than the ledger
 #: database's idle suspend, so between ticks nothing keeps it awake.
 TICK_SECONDS = 1800
@@ -301,7 +301,6 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "worktrees": str(root / "worktrees"),
         "trace_spool": str(root / "trace-spool"),
         "gate_runs_spool": str(root / GATE_RUNS),
-        "ci_cache": str(root / CI_CACHE),
         "router_registry": str(root / "model-registry.yaml"),
         "gate_toolchain": interfaces["gate_toolchain"],
         "measure_tools": dict(interfaces["measure_tools"]),
@@ -348,7 +347,7 @@ def gate_host(config: HostConfigSpec, repo: str) -> GateHost:
         settings["permit_wait_seconds"] = adapters["gate_permit_wait_seconds"]
     return GateHost.model_validate({
         "repo": repo, "gate": gate, "toolchain": config["interfaces"]["gate_toolchain"],
-        "cache": str(root / CI_CACHE), "permits": str(root / GATE_PERMITS), "spool": str(root / GATE_RUNS),
+        "permits": str(root / GATE_PERMITS), "spool": str(root / GATE_RUNS),
         "patterns": config.get("publication_patterns", {}), **settings})
 
 
@@ -702,6 +701,21 @@ def beat(config: HostConfigSpec, cloudwatch: object | None = None,
     return {"outcome": "ok" if state["healthy"] else "unhealthy", **state}
 
 
+def protection_refusals(config: HostConfigSpec) -> list[str]:
+    """Probe each route using the same repository App grant as the landing step."""
+    refused: list[str] = []
+    for repo, route in sorted(config["routes"].items()):
+        branch = route.get("target", "main")
+        try:
+            transport = github.http_transport(token(config, PUSH_MODE, repo),
+                                              api=config.get("github_api", github.API))
+            if not github.required_checks(transport, repo=repo, branch=branch):
+                refused.append(f"protection {repo}/{branch}: no required status checks")
+        except Exception as exc:  # noqa: BLE001 - credential and API failures both refuse startup.
+            refused.append(f"protection {repo}/{branch}: {failure_summary(exc)}")
+    return refused
+
+
 def programs(document: Mapping[str, Any]) -> dict[str, Path]:
     """Every agent program a listed model runs (the first word of each of its `*_argv`): the CLIs
     another installer puts on the host, such as a pinned agent CLI."""
@@ -754,6 +768,8 @@ def qualify(config: HostConfigSpec, path: Path, *,
                 branch_policy(config, repo)
             except policy.Unavailable as exc:
                 missing.append(f"landing: {repo}: {exc}")
+    if not missing:
+        missing.extend(protection_refusals(config))
     return {"qualified": not missing, "missing": missing}
 
 
@@ -764,6 +780,9 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     process started from, resolved through any link once (`release`), so a deployer can tell an
     older process still running from the release it linked since."""
     config = load(path)
+    if refused := protection_refusals(config):
+        log("praxis-startup", "protection", json.dumps(refused), "praxis-serve")
+        raise Refusal("; ".join(refused))
     os.environ[DSN_ENV] = dsn(config)
     release = os.path.realpath(path)
 

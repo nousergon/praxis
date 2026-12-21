@@ -408,14 +408,12 @@ GateRefusal = Literal["verdict_missing", "verdict_invalid", "verdict_exit_mismat
 
 GateReasonCode = Literal[
     GateRefusal,
-    "ci_workflow_unreadable",
     "gate_execution_failed",
     "gate_out_of_memory",
     "gate_permit_wait_expired",
     "gate_python_version_mismatch",
     "gate_runtime_download",
     "gate_step_failed",
-    "gate_typing_permit_wait_expired",
     "spot_worker_unavailable",
 ]
 GATE_REASON_CODES: tuple[GateReasonCode, ...] = get_args(GateReasonCode)
@@ -744,35 +742,24 @@ Argv = Annotated[list[Text], Field(min_length=1)]
 ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer", "policy_file", "authority_inventory"})
 
 
-#: The steps a route's landing gate may run (`gate.GateRunner`).
-GateStep = Literal["publication", "credentials", "box", "tests"]
+#: The steps a route's landing gate runs on this host (`gate.GateRunner`), each one that no CI run can
+#: stand in for: `publication` and `credentials` scan the draft before it is pushed, since a pushed
+#: fact or secret is already public or exposed when CI sees it, and `tests` runs the touched tests
+#: before a push (the drafter's own loop) and a done claim's cited tests, which open no pull request
+#: for CI to run on. What CI runs is graded by the target branch's own required checks
+#: (`github.required_checks`), never a list here.
+GateStep = Literal["publication", "credentials", "tests"]
 #: A directory prefix in the repository: it ends in `/`, since `tests` would also select `tests_old/`.
 RootPath = Annotated[str, _Pattern(rf"^(?=[\s\S]*/{END})" + RELATIVE_PATH[1:],
                                    "test roots must be repository-relative directories ending in /")]
 
 
 @with_config(CLOSED)
-class CiCheck(TypedDict):
-    """A trusted-base workflow step the landing gate runs (`gate.GateRunner.ci_red`)."""
-    workflow: RelativePath
-    step: Text
-
-
-@with_config(CLOSED)
 class RouteGate(TypedDict):
-    """A route's landing gate (`gate.host`), run on this host: its steps in gate order, the box
-    precheck's argv (exactly when `box` is a step), the test roots CI collects and the CI lint and
-    typing steps read from the repository's trusted base."""
+    """A route's landing gate (`gate.host`), run on this host: its steps in gate order and the test
+    roots CI collects."""
     steps: Annotated[list[GateStep], UNIQUE, Field(min_length=1)]
-    box: NotRequired[Argv]
     test_roots: NotRequired[list[RootPath]]
-    ci_checks: NotRequired[list[CiCheck]]
-
-
-def _route_gate(gate: RouteGate) -> RouteGate:
-    if ("box" in gate["steps"]) != ("box" in gate):
-        raise ValueError("a gate runs the box step exactly when it declares its box argv")
-    return gate
 
 
 @with_config(CLOSED)
@@ -785,7 +772,7 @@ class Route(TypedDict):
     public: NotRequired[bool]
     trailer: NotRequired[Text]
     #: The landing gate step (`host.STEPS["gate"]`).
-    gate: NotRequired[Annotated[RouteGate, AfterValidator(_route_gate)]]
+    gate: NotRequired[RouteGate]
     #: Lands under `policy`: opened with its red-line trailer and auto-merge on (`host.STEPS["queue"]`).
     queue: NotRequired[bool]
     #: Set when the target expects a policy file. A missing declared file is a refusal.
@@ -1220,7 +1207,9 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
 HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
 #: The GitHub App modes a host uses, and the exact permissions each grants.
 PUSH_MODE, TRACKER_MODE, DEPLOY_MODE = "push", "tracker", "deploy"
-PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "pull_requests": "write", "checks": "read"}
+PUSH_PERMISSIONS = {
+    "contents": "write", "workflows": "write", "pull_requests": "write", "checks": "read", "statuses": "read",
+}
 TRACKER_PERMISSIONS = {"issues": "write"}
 DEPLOY_PERMISSIONS = {"contents": "read"}
 
@@ -1242,15 +1231,14 @@ def app_grants(config: HostConfigSpec) -> CredentialConfig:
 
 class GateHost(BaseModel):
     """What one routed repository's landing gate reads on its host (`gate.host`), derived from the
-    host configuration (`host.gate_host`): the route's gate, the shared toolchain and cache, the host-wide
+    host configuration (`host.gate_host`): the route's gate, the shared toolchain, the host-wide
     permits, the run spool and the operator's publication patterns. The permit count and wait are
     backstops: two concurrent gates and seven minutes held every normal run on the shared host
     (2026-12-11, 60 run records); past them a gate refuses as never started."""
     model_config = CLOSED
     repo: FullRepo
-    gate: Annotated[RouteGate, AfterValidator(_route_gate)]
+    gate: RouteGate
     toolchain: HostPath
-    cache: HostPath
     permits: HostPath
     spool: HostPath
     patterns: dict[Text, Text] = Field(default_factory=dict[str, str])

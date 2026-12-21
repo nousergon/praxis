@@ -1128,15 +1128,15 @@ class Ledger:
                       limit: int = 100) -> dict[str, int]:
         """Act on each pending pull request from GitHub's own state (`inspect(receipt)`, given the
         row's receipt with its repository, pull number and any adoption): merged is
-        landed; closed unmerged is needs_fix; a queue ejection is needs_fix; still open waits; an
-        answered unknown state or a missing pull number is a refusal with its reason, never landed.
-        A read that raised gave no answer, so the item keeps waiting with `RECONCILE_RETRY` and its
+        landed; closed unmerged, a queue ejection or a required check red is needs_fix; still open
+        waits; an answered unknown state or a missing pull number is a refusal with its reason, never
+        landed. A read that raised gave no answer, so the item keeps waiting with `RECONCILE_RETRY` and its
         error class, and the next pass reads GitHub again: an outcome is only ever read, never
         inferred from a failed read (2026-12-15: a merged pull request was parked `merge_unknown`
         because the operator's tracker close raised after GitHub reported it merged). A read that
         never answers keeps the row at `pending_merge`, where the operator's stuck-merge alarm
         sees it. Returns the count of each state acted on (open included)."""
-        counts = {"merged": 0, "closed": 0, "ejected": 0, "unknown": 0, "open": 0}
+        counts = {"merged": 0, "closed": 0, "ejected": 0, "checks_red": 0, "unknown": 0, "open": 0}
         for row in self.pending(limit):
             self._inspected(row)
             receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
@@ -1196,6 +1196,9 @@ class Ledger:
             elif state == "ejected":
                 why = f"merge queue ejected the pull request: {url}"
                 counts["ejected"] += self._settle_merge(row, "needs_fix", why, "ejected")
+            elif state == "checks_red":
+                why = f"{CHECKS_REFUSED}: {why}: {url}"
+                counts["checks_red"] += self._settle_merge(row, "needs_fix", why, "checks_red")
             else:
                 why = f"pull request state unknown: {why or state}"
                 counts["unknown"] += self._settle_merge(row, "needs_fix", why, "unknown")

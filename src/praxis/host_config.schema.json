@@ -279,28 +279,6 @@
       "title": "BudgetInputs",
       "type": "object"
     },
-    "CiCheck": {
-      "additionalProperties": false,
-      "description": "A trusted-base workflow step the landing gate runs (`gate.GateRunner.ci_red`).",
-      "properties": {
-        "step": {
-          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-          "title": "Step",
-          "type": "string"
-        },
-        "workflow": {
-          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
-          "title": "Workflow",
-          "type": "string"
-        }
-      },
-      "required": [
-        "workflow",
-        "step"
-      ],
-      "title": "CiCheck",
-      "type": "object"
-    },
     "CreditLine": {
       "additionalProperties": false,
       "description": "A recurring prepaid line: the ledger snapshot its proxy publishes, and the line itself. A\nsnapshot counts only when it names one of the line's monthly periods with this ceiling.",
@@ -850,30 +828,13 @@
     },
     "RouteGate": {
       "additionalProperties": false,
-      "description": "A route's landing gate (`gate.host`), run on this host: its steps in gate order, the box\nprecheck's argv (exactly when `box` is a step), the test roots CI collects and the CI lint and\ntyping steps read from the repository's trusted base.",
+      "description": "A route's landing gate (`gate.host`), run on this host: its steps in gate order and the test\nroots CI collects.",
       "properties": {
-        "box": {
-          "items": {
-            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Box",
-          "type": "array"
-        },
-        "ci_checks": {
-          "items": {
-            "$ref": "#/$defs/CiCheck"
-          },
-          "title": "Ci Checks",
-          "type": "array"
-        },
         "steps": {
           "items": {
             "enum": [
               "publication",
               "credentials",
-              "box",
               "tests"
             ],
             "type": "string"

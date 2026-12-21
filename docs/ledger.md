@@ -229,7 +229,8 @@ The outer command deadline kills the process group. The fixed lease must cover a
 effectful command deadlines plus at least 60 seconds. Worktrees remain available for diagnosis.
 The optional `state` step receives `{"repo", "pull"}` and answers `{"state"}` from GitHub; the
 runner runs it before claiming, so a merged pull request becomes the day's landing and a closed,
-ejected or unknown one becomes its recorded reason, and a read that raised waits for the next pass.
+ejected, checks-red or unknown one becomes its recorded reason, and a read that raised waits for the
+next pass.
 
 Only draft and review may call a model. Budget, policy, checks, landing and state must be deterministic.
 Budget returns a `models` object keyed by `draft` and `review`, each containing usage_percent,
@@ -265,9 +266,12 @@ policy and checks, then opens a pull request from that branch to the route's tar
 GitHub to merge it through the repository's configured merge action. A red-line item opens the
 same pull request but is never handed to auto-merge: a person merges it. Praxis never pushes to
 the target branch. The item records the pull request and waits at `pending_merge`; a later loop
-reads GitHub's state. Merged is `landed`; closed unmerged or ejected from the merge queue is
-`needs_fix` with its reason; an answered unknown state is a refusal with its reason and is never
-recorded as landed. A read that raised answered nothing: the item keeps waiting with
+reads GitHub's state. Merged is `landed`; closed unmerged, ejected from the merge queue, or with
+a required check red is `needs_fix` with its reason; an answered unknown state is a refusal with its
+reason and is never recorded as landed. The required checks are the target branch's own: its
+rulesets' `required_status_checks`, else its classic protection (`github.required_checks`), never a
+list in Praxis's configuration. A branch that requires none is refused as unknown before it is
+handed to auto-merge, since GitHub would merge it unchecked. A read that raised answered nothing: the item keeps waiting with
 `reconcile retry: <error class>` as its reason and the next pass reads GitHub again, so an
 outcome is always read, never inferred from a failed read.
 Configure the draft command with workspace sandboxing and without network/production credentials.
