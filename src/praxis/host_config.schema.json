@@ -87,7 +87,7 @@
     },
     "Deploy": {
       "additionalProperties": false,
-      "description": "How `praxis deploy` installs this host: the one definition of the worker's identity, the\nrelease root (`releases/`, `venvs/`, `current`, `previous`) and the units rendered from them.",
+      "description": "How `praxis deploy` installs this host: the one definition of the worker's identity, the\nrelease root (`releases/`, `venvs/`, `current`, `previous`, `activation.json`)\nand the units rendered from them.",
       "properties": {
         "group": {
           "minLength": 1,
