@@ -256,15 +256,43 @@
       "description": "One token shape: exact permissions, for an explicit repository allow-list.",
       "properties": {
         "permissions": {
+          "additionalProperties": {
+            "enum": [
+              "read",
+              "write"
+            ],
+            "type": "string"
+          },
           "minProperties": 1,
-          "patternProperties": {
-            "^[a-z_]+$": {
-              "enum": [
-                "read",
-                "write"
-              ],
-              "type": "string"
-            }
+          "propertyNames": {
+            "enum": [
+              "actions",
+              "administration",
+              "attestations",
+              "checks",
+              "codespaces",
+              "contents",
+              "dependabot_secrets",
+              "deployments",
+              "discussions",
+              "environments",
+              "issues",
+              "merge_queues",
+              "metadata",
+              "packages",
+              "pages",
+              "pull_requests",
+              "repository_custom_properties",
+              "repository_hooks",
+              "repository_projects",
+              "secret_scanning_alerts",
+              "secrets",
+              "security_events",
+              "single_file",
+              "statuses",
+              "vulnerability_alerts",
+              "workflows"
+            ]
           },
           "title": "Permissions",
           "type": "object"
@@ -518,6 +546,40 @@
         "python"
       ],
       "title": "MeasureTools",
+      "type": "object"
+    },
+    "MetricsSpec": {
+      "additionalProperties": false,
+      "description": "The tick's measurement pass (`metrics.tick`): its registry row, page record and alert source.",
+      "properties": {
+        "component": {
+          "minLength": 1,
+          "title": "Component",
+          "type": "string"
+        },
+        "link": {
+          "pattern": "^https://[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]+(?![\\s\\S])",
+          "title": "Link",
+          "type": "string"
+        },
+        "page": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "Page",
+          "type": "string"
+        },
+        "source": {
+          "minLength": 1,
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "component",
+        "page",
+        "link",
+        "source"
+      ],
+      "title": "MetricsSpec",
       "type": "object"
     },
     "Pacing": {
@@ -843,13 +905,16 @@
     },
     "Signals": {
       "additionalProperties": false,
-      "description": "The inputs of the host's budget step and alert intake.",
+      "description": "The inputs of the host's budget step, alert intake and measurement pass.",
       "properties": {
         "alerts": {
           "$ref": "#/$defs/AlertIntakeSpec"
         },
         "budget": {
           "$ref": "#/$defs/BudgetInputs"
+        },
+        "metrics": {
+          "$ref": "#/$defs/MetricsSpec"
         }
       },
       "required": [

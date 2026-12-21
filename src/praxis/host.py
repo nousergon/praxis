@@ -36,7 +36,7 @@ import yaml
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 
-from praxis import adapters, alerts, github, intake
+from praxis import adapters, alerts, github, intake, metrics
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
 from praxis.ledger import Ledger
@@ -272,8 +272,8 @@ def drafts(document: dict[str, Any], lane: str) -> bool:
 def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[int, WorkerProcess],
          lanes: dict[int, str]) -> dict[str, Any]:
     """Admit and requeue from the tracker and wake the slots it left claimable work for; then, with
-    the host's signals configured, the alert intake. Each step's failure is its own report and log
-    line, so one failed step never hides the next."""
+    the host's signals configured, the alert intake and the measurement pass over what the tick saw.
+    Each step's failure is its own report and log line, so one failed step never hides the next."""
     ledger = Ledger(os.environ[DSN_ENV], calendar=SweepCalendar(**document["sweep_day"]))
     now = datetime.now(UTC)
     run_id = f"praxis-tick:{now:%Y%m%dT%H%M}"
@@ -297,6 +297,7 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
 
     step("intake", admit)
     if (signals := config.get("signals")) is not None:
+        store = S3(config["region"])
         spec = signals["alerts"]
         routable = frozenset(repo.split("/")[1] for repo in config["routes"])
 
@@ -305,10 +306,14 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
 
         def intake_alerts() -> dict[str, Any]:
             tracker = github.IssueTracker(tracker_transport(config), config["tracker"], spec["label"])
-            return alerts.intake(spec, store=S3(config["region"]), tracker=tracker, routable=routable,
-                                 emit=emit, now=now)
+            return alerts.intake(spec, store=store, tracker=tracker, routable=routable, emit=emit, now=now)
 
         step("alert_intake", intake_alerts)
+        if (measured := signals.get("metrics")) is not None:
+            publish = cast(metrics.Publish, importlib.import_module("krepis.alerts").publish)
+            step("metrics", lambda: metrics.tick(
+                measured, ledger, store, store.write, publish, registry=spec["registry"],
+                meters=meters(config, now)["models"], reports=dict(reports), now=now))
     return {**reports.pop("intake"), **reports}
 
 

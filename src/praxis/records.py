@@ -861,10 +861,58 @@ def _prefixes(spec: AlertIntakeSpec) -> AlertIntakeSpec:
 
 
 @with_config(CLOSED)
+class MetricsSpec(TypedDict):
+    """The tick's measurement pass (`metrics.tick`): its registry row, page record and alert source."""
+    #: The component whose published registry row declares the pass's alert conditions.
+    component: Name
+    #: The console page record the pass rewrites, and the page a message links to.
+    page: S3Url
+    link: Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]
+    #: The alert source every condition publishes under.
+    source: Name
+
+
+@with_config(CLOSED)
+class AlertCondition(TypedDict):
+    """One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the
+    fact at `metric` compared with exactly one of `above`, `at_least` or `equals`. A map fact sums
+    its entries whose name matches `match` (default every entry), or pages each one (`each`); `rest`
+    takes the matching entries no other condition on the same map names. A missing fact pages
+    nothing, or `<name>-unmeasured` when `unmeasured_action` is declared."""
+    metric: Name
+    above: NotRequired[float]
+    at_least: NotRequired[float]
+    equals: NotRequired[str | bool | int]
+    match: NotRequired[Text]
+    each: NotRequired[bool]
+    rest: NotRequired[bool]
+    #: Conditions this one silences for the same subject while it fires (a higher level).
+    supersedes: NotRequired[list[Name]]
+    unmeasured_action: NotRequired[Text]
+    dedup_minutes: Positive
+    action: Text
+
+
+def _condition(spec: AlertCondition) -> AlertCondition:
+    if sum(key in spec for key in ("above", "at_least", "equals")) != 1:
+        raise ValueError("a condition compares with exactly one of above, at_least or equals")
+    try:
+        re.compile(spec.get("match", ""))
+    except re.error:
+        raise ValueError("a condition's match does not compile") from None
+    return spec
+
+
+ALERT_CONDITIONS: TypeAdapter[dict[str, AlertCondition]] = TypeAdapter(
+    dict[Name, Annotated[AlertCondition, AfterValidator(_condition)]])
+
+
+@with_config(CLOSED)
 class Signals(TypedDict):
-    """The inputs of the host's budget step and alert intake."""
+    """The inputs of the host's budget step, alert intake and measurement pass."""
     budget: BudgetInputs
     alerts: Annotated[AlertIntakeSpec, AfterValidator(_prefixes)]
+    metrics: NotRequired[MetricsSpec]
 
 
 @with_config(CLOSED)
