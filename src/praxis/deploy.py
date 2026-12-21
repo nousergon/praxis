@@ -12,6 +12,7 @@ writes one JSON line; each run publishes the signals `contract` names.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import importlib
 import json
@@ -21,7 +22,8 @@ import subprocess
 import sys
 import time
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, TypedDict
@@ -71,12 +73,19 @@ def contract(namespace: str) -> Contract:
 
 def alarm_mismatches(alarm: dict[str, Any], declared: Contract) -> list[str]:
     """Each way a CloudWatch alarm definition (`describe-alarms` / `put-metric-alarm` JSON) fails to
-    page on the contract's metric going missing, one line each; empty when it watches it. A key the
-    definition lacks is a mismatch, never a pass."""
+    page on the contract's metric going missing, one line each; empty when it does. It must watch
+    the metric, treat missing data as breaching, span more than one run interval, and have actions
+    enabled with a target. The contract declares no recovery notice, so `OKActions` is free. A key
+    the definition lacks is a mismatch, never a pass."""
     expected = {"MetricName": declared["metric"]["name"], "Namespace": declared["metric"]["namespace"],
                 "TreatMissingData": "breaching"}
     problems = [f"{key}: alarm {alarm.get(key)!r}, contract {value!r}"
                 for key, value in expected.items() if alarm.get(key) != value]
+    if alarm.get("ActionsEnabled") is not True:  # a disabled alarm changes state and pages nobody
+        problems.append(f"ActionsEnabled: alarm {alarm.get('ActionsEnabled')!r}, required True")
+    actions = alarm.get("AlarmActions")
+    if not (isinstance(actions, list) and actions):
+        problems.append(f"AlarmActions: alarm {actions!r}, required at least one target")
     period, periods = alarm.get("Period"), alarm.get("EvaluationPeriods")
     if not (isinstance(period, int) and isinstance(periods, int)):
         problems.append(f"Period x EvaluationPeriods: alarm {period!r} x {periods!r} is not a window")
@@ -104,6 +113,12 @@ SET = frozenset({"Description", "Type", "User", "Group", "WorkingDirectory", "En
                  "ExecStart", "Restart", "RestartSec", "KillMode", "LimitCORE", "NoNewPrivileges",
                  "PrivateTmp", "ProtectSystem", "ProtectHome", "ReadWritePaths", "ProtectKernelModules",
                  "LockPersonality", "RestrictRealtime"})
+
+#: One reconciliation at a time per host: a run holds `<root>/.deploy.lock` from the fetch through
+#: rollback and pruning. Another run waits this long (a healthy deploy can drain the worker for most
+#: of an hour), then exits `BUSY` (sysexits EX_TEMPFAIL) without publishing: the holder publishes.
+LOCK_WAIT_SECONDS: Final = 3600.0
+BUSY: Final = 75
 
 Run = Callable[[Sequence[str]], str]
 Publish = Callable[[str, str], None]
@@ -209,6 +224,26 @@ class Deployer:
     @property
     def spec(self) -> Deploy:
         return section(self.config)
+
+    @contextmanager
+    def locked(self, wait: float = LOCK_WAIT_SECONDS) -> Generator[bool]:
+        """Hold the host's deploy lock (`flock`, released when the process ends however it ends);
+        yields False when another run kept it for `wait` seconds."""
+        root = Path(self.spec["root"])
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / ".deploy.lock").open("a") as handle:
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if time.monotonic() < deadline:
+                        time.sleep(1)
+                        continue
+                    yield False
+                    return
+                yield True
+                return
 
     def log(self, step: str, outcome: str, **fields: object) -> None:
         print(json.dumps({"component": "praxis_deploy", "run_id": self.run_id, "step": step,
@@ -375,9 +410,10 @@ class Deployer:
         return "ok", f"{commit[:12]} deployed"
 
 
-def main(config: HostConfigSpec, *, render: Path | None,
-         publish: Publish | None = None, deployer: Deployer | None = None) -> int:
-    """`praxis deploy`: reconcile once; `--render DIR` writes this release's units."""
+def main(config: HostConfigSpec, *, render: Path | None, publish: Publish | None = None,
+         deployer: Deployer | None = None, lock_wait: float = LOCK_WAIT_SECONDS) -> int:
+    """`praxis deploy`: reconcile once under the host's deploy lock; `--render DIR` writes this
+    release's units."""
     _ = section(config)
     if render is not None:
         render.mkdir(parents=True, exist_ok=True)
@@ -385,12 +421,16 @@ def main(config: HostConfigSpec, *, render: Path | None,
             _ = (render / unit).write_text(text)
         return 0
     deployer = deployer or Deployer(config)
-    status, summary = "error", "deploy failed"
-    try:
-        status, summary = deployer.deploy()
-    except (CommandFailed, OSError, ValueError) as failure:
-        deployer.log("deploy", "failed", reason=failure_summary(failure))
-        summary = f"deploy failed: {type(failure).__name__}"
-    finally:
-        (publish or publisher(config))(status, summary)
+    with deployer.locked(lock_wait) as held:
+        if not held:
+            deployer.log("lock", "busy", waited_seconds=lock_wait, exit=BUSY)
+            return BUSY
+        status, summary = "error", "deploy failed"
+        try:
+            status, summary = deployer.deploy()
+        except (CommandFailed, OSError, ValueError) as failure:
+            deployer.log("deploy", "failed", reason=failure_summary(failure))
+            summary = f"deploy failed: {type(failure).__name__}"
+        finally:
+            (publish or publisher(config))(status, summary)
     return 0 if status == "ok" else 1

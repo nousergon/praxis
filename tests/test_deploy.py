@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import subprocess
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -156,6 +157,36 @@ def test_a_fresh_host_with_no_completed_pass_deploys_while_progress_health_still
     assert (progress["healthy"], progress["passed"]) == (False, False)
 
 
+def test_of_two_concurrent_deploys_exactly_one_activates_and_the_other_exits_busy(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Two runs that both swapped `current` and restarted the worker could each roll back the
+    other's release; the host lock lets one through and turns the other away with `BUSY`."""
+    fake = Host(tmp_path)
+    inside, release = threading.Event(), threading.Event()
+    first = fake.deployer()
+
+    def window(_: float) -> None:  # the first run waits in its health window, holding the lock
+        inside.set()
+        _ = release.wait(10)
+    first.sleep = window
+    published: list[str] = []
+    results: list[int] = []
+    runner = threading.Thread(target=lambda: results.append(deploy.main(
+        fake.config, render=None, publish=lambda status, _: published.append(status), deployer=first)))
+    runner.start()
+    assert inside.wait(10)
+    calls = len(fake.calls)
+    second = deploy.main(fake.config, render=None, publish=lambda status, _: published.append(status),
+                         deployer=fake.deployer(), lock_wait=0)
+    assert len(fake.calls) == calls  # the second run touched nothing
+    release.set()
+    runner.join(10)
+    assert (second, results, published) == (deploy.BUSY, [0], ["ok"])
+    assert sum(line == f"systemctl restart {deploy.WORKER}" for line in fake.calls) == 1
+    busy = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"busy"' in line]
+    assert [(entry["step"], entry["exit"]) for entry in busy] == [("lock", deploy.BUSY)]
+
+
 def test_a_new_lock_builds_its_own_venv_and_prunes_to_current_and_previous(tmp_path: Path) -> None:
     host = Host(tmp_path)
     first = host.commit
@@ -296,7 +327,8 @@ def test_the_contract_names_exactly_what_a_run_publishes(
 
 #: A missing-data alarm on the deploy metric, as an operator's alarm definition states it.
 ALARM = {"MetricName": deploy.METRIC, "Namespace": "Example/Infra", "Period": 3600, "EvaluationPeriods": 2,
-         "TreatMissingData": "breaching", "Statistic": "Sum", "Threshold": 1}
+         "TreatMissingData": "breaching", "Statistic": "Sum", "Threshold": 1, "ActionsEnabled": True,
+         "AlarmActions": ["example-alerts-topic"], "OKActions": []}
 
 
 @pytest.mark.parametrize(("change", "mismatch"), [
@@ -305,6 +337,8 @@ ALARM = {"MetricName": deploy.METRIC, "Namespace": "Example/Infra", "Period": 36
     ({"TreatMissingData": "notBreaching"}, "TreatMissingData"),
     ({"Period": 60, "EvaluationPeriods": 1}, "window"),
     ({"Period": None}, "Period x EvaluationPeriods"),
+    ({"ActionsEnabled": False}, "ActionsEnabled"),
+    ({"AlarmActions": []}, "AlarmActions"),
 ])
 def test_an_alarm_that_does_not_page_on_the_contract_metric_going_missing_is_refused(
         tmp_path: Path, capsys: pytest.CaptureFixture[str], change: dict[str, Any],
