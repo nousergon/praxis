@@ -784,7 +784,8 @@ class DeployRelease(TypedDict):
 @with_config(CLOSED)
 class Deploy(TypedDict):
     """How `praxis deploy` installs this host: the one definition of the worker's identity, the
-    release root (`releases/`, `venvs/`, `current`, `previous`) and the units rendered from them."""
+    release root (`releases/`, `venvs/`, `current`, `previous`, `activation.json`)
+    and the units rendered from them."""
     user: Name
     group: Name
     #: The worker's home and working directory.

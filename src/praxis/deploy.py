@@ -4,11 +4,15 @@ A release is `<root>/releases/<commit>`: the configuration directory from that c
 units that commit's Praxis renders, and `venv`, a link to the virtualenv built once per Praxis host
 lock. The lock is a Praxis release asset (`LOCK`: every transitive pin with its hash, the wheel's
 own included); the configuration pins only its version and SHA-256. A new release is qualified as
-the worker, then `current` is swapped atomically (a rename over a link). Everything from the swap
-on (links, reloads, restarts, the health window) is one activation: any failure in it holds the
-commit and restores the previous release, or removes a first install, attempting every restore
-step even when one fails. Success is only ever reported for a worker observed live. Each step
-writes one JSON line; each run publishes the signals `contract` names.
+the worker, then activated under a write-ahead activation record (`<root>/activation.json`, written
+atomically before either pointer moves): it names the release being left (`from`), the one being
+started (`to`) and the `previous` link it replaces. Then `previous` and `current` are swapped
+(each a rename over a link), the units reloaded, the worker restarted and proven healthy, and the
+record closed last. While a record is open it is the only home of the predecessor: any run that
+finds one finishes that activation from it, or, once `to` is held, rolls back to `from` (or
+removes a first install), attempting every restore step even when one fails; nothing is pruned
+until it is closed. Success is only ever reported for a worker observed live. Each step writes one
+JSON line; each run publishes the signals `contract` names.
 """
 from __future__ import annotations
 
@@ -16,6 +20,7 @@ import fcntl
 import hashlib
 import importlib
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -198,11 +203,83 @@ def units(config: HostConfigSpec) -> dict[str, str]:
 
 
 def swap(link: Path, target: Path) -> None:
-    """Point `link` at `target` atomically: a rename over the old link."""
+    """Point `link` at `target` atomically and durably: a rename over the old link, then the
+    directory synced so the rename survives a power loss."""
     staged = link.with_name(link.name + ".new")
     staged.unlink(missing_ok=True)
     staged.symlink_to(target)
     _ = staged.replace(link)
+    sync(link.parent)
+
+
+def point(link: Path, target: Path | None) -> None:
+    """`swap`, or remove `link` when there is no target."""
+    if target is None:
+        link.unlink(missing_ok=True)
+        sync(link.parent)
+    else:
+        swap(link, target)
+
+
+def sync(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@dataclass(frozen=True)
+class Activation:
+    """The write-ahead record of one activation: the release `current` named before it (`origin`,
+    None for a first install), the `previous` link it replaces (`prior`) and the release it starts
+    (`target`). It is the undo and redo image together: a run that finds it open finishes the
+    activation forward or restores both links from it, never from what the links say now."""
+    target: Path
+    origin: Path | None
+    prior: Path | None
+    started_at: str
+
+    @staticmethod
+    def path(root: Path) -> Path:
+        return root / "activation.json"
+
+    @classmethod
+    def read(cls, root: Path) -> Activation | None:
+        """The open record, or None. An unreadable record raises: never guessed around."""
+        try:
+            data = json.loads(cls.path(root).read_text())
+        except FileNotFoundError:
+            return None
+
+        def release(key: str) -> Path | None:
+            return None if data[key] is None else Path(data[key])
+        try:
+            return cls(Path(data["to"]), release("from"), release("previous"), str(data["started_at"]))
+        except (KeyError, TypeError) as malformed:
+            raise ValueError(f"{cls.path(root)} is not an activation record: {malformed!r}") from malformed
+
+    def write(self, root: Path) -> None:
+        """Persist the record atomically: a synced temporary file renamed over the record."""
+        path = self.path(root)
+        staged = path.with_name(path.name + ".new")
+        body = {"from": self.origin and str(self.origin), "to": str(self.target),
+                "previous": self.prior and str(self.prior), "started_at": self.started_at}
+        with staged.open("w") as handle:
+            _ = handle.write(json.dumps(body, sort_keys=True))
+            handle.flush()
+            os.fsync(handle.fileno())
+        _ = staged.replace(path)
+        sync(root)
+
+    @classmethod
+    def close(cls, root: Path) -> None:
+        cls.path(root).unlink()
+        sync(root)
+
+
+def linked(link: Path) -> Path | None:
+    return link.resolve() if link.is_symlink() else None
 
 
 def download(url: str) -> bytes:
@@ -327,8 +404,8 @@ class Deployer:
         unit's MainPID, so the liveness and the started slots it found were written by this
         activation's serve and its workers, never by an earlier one. Readiness, not progress: a
         fresh host has no completed pass yet, and progress is the heartbeat alarm's job. Anything
-        else fails, and a worker started from another release than `current` links (`StaleRelease`:
-        a run interrupted between the swap and the restart) is never success."""
+        else fails, and a worker started from another release than `current` links (`StaleRelease`)
+        is never success."""
         current = Path(self.spec["root"]) / "current"
         _ = self.run(["systemctl", "is-active", "--quiet", WORKER])
         pid = self.run(["systemctl", "show", WORKER, "-p", "MainPID", "--value"])
@@ -340,9 +417,9 @@ class Deployer:
             generation = running = None
         if generation != pid:
             raise CommandFailed(WORKER, 1, f"health is for generation {generation}, not main PID {pid}")
-        linked = str(current.resolve() / "config" / Path(self.spec["source"]["config"]).name)
-        if running != linked:
-            raise StaleRelease(WORKER, 1, f"the worker runs {running}, not the linked {linked}")
+        expected = str(current.resolve() / "config" / Path(self.spec["source"]["config"]).name)
+        if running != expected:
+            raise StaleRelease(WORKER, 1, f"the worker runs {running}, not the linked {expected}")
         return pid
 
     def health(self) -> None:
@@ -354,19 +431,22 @@ class Deployer:
         if self.live() != first:
             raise CommandFailed(WORKER, 1, "the worker restarted during the health window")
 
-    def restore(self, release: Path, previous: Path | None) -> list[str]:
-        """Hold `release`, then put the previous release back, proven healthy as an activation is, or
-        remove a first install. Every step is attempted even when an earlier one fails; the failures
-        are returned, and any failure is an incomplete rollback."""
-        current = Path(self.spec["root"]) / "current"
-        steps: list[Callable[[], object]] = [(release / ".held").touch]
-        if previous is not None:  # restored only when the same health proof holds for it
-            steps += [lambda: swap(current, previous), lambda: self.activate(previous), self.health]
+    def restore(self, record: Activation) -> list[str]:
+        """Hold `record.target`, then put both links back as the record found them, the restored
+        release proven healthy as an activation is, or remove a first install. Every step is
+        attempted even when an earlier one fails; the failures are returned, and any failure is an
+        incomplete rollback."""
+        root = Path(self.spec["root"])
+        current, origin = root / "current", record.origin
+        steps: list[Callable[[], object]] = [(record.target / ".held").touch,
+                                             lambda: point(root / "previous", record.prior)]
+        if origin is not None:  # restored only when the same health proof holds for it
+            steps += [lambda: swap(current, origin), lambda: self.activate(origin), self.health]
         else:
             steps.append(lambda: self.run(["systemctl", "disable", "--now", WORKER, BEAT_TIMER]))
-            linked = (self.units_dir / name for name in (WORKER, DEPLOY, TIMER, BEAT, BEAT_TIMER))
-            steps += [unit.unlink for unit in linked if unit.is_symlink()]
-            steps += [current.unlink, lambda: self.run(["systemctl", "daemon-reload"])]
+            units = (self.units_dir / name for name in (WORKER, DEPLOY, TIMER, BEAT, BEAT_TIMER))
+            steps += [unit.unlink for unit in units if unit.is_symlink()]
+            steps += [lambda: point(current, None), lambda: self.run(["systemctl", "daemon-reload"])]
         errors: list[str] = []
         for step in steps:
             try:
@@ -374,11 +454,14 @@ class Deployer:
             except (CommandFailed, OSError) as failure:
                 errors.append(failure_summary(failure))
         self.log("rollback", "incomplete" if errors else "ok",
-                 restored=previous.name if previous else None, errors=errors)
+                 restored=origin.name if origin else None, errors=errors)
         return errors
 
-    def prune(self, keep: set[Path]) -> None:
+    def prune(self) -> None:
+        """Remove every release and virtualenv the links no longer name; called only with no
+        activation record open, so neither side of an activation is ever removed."""
         root = Path(self.spec["root"])
+        keep = {release for release in (linked(root / "current"), linked(root / "previous")) if release}
         for old in (root / "releases").iterdir():
             if old not in keep:
                 shutil.rmtree(old)
@@ -388,50 +471,57 @@ class Deployer:
                 shutil.rmtree(old)
 
     def deploy(self) -> tuple[str, str]:
-        """One reconciliation: the envelope status and summary."""
+        """One reconciliation: the envelope status and summary. An open activation record is
+        resolved first; a new one is begun only with none open."""
         commit = self.fetch()
         root = Path(self.spec["root"])
-        release, current = root / "releases" / commit, root / "current"
-        previous = current.resolve() if current.is_symlink() else None
+        if (record := Activation.read(root)) is not None:
+            self.log("activation", "recover", commit=record.target.name, started_at=record.started_at,
+                     origin=record.origin.name if record.origin else None)
+            return self.activation(record)
+        release, current = root / "releases" / commit, linked(root / "current")
         if (release / ".held").exists():
             self.log("release", "held", commit=commit)
             return "error", f"{commit[:12]} held after a failed activation"
-        if previous == release:
-            try:
-                _ = self.live()
-            except StaleRelease as stale:  # linked but never restarted: finish that activation
-                self.log("release", "stale", commit=commit, reason=failure_summary(stale))
-                prior = root / "previous"
-                return self.activation(commit, release, prior.resolve() if prior.is_symlink() else None,
-                                       linked=True)
+        if current == release:
+            _ = self.live()  # a worker on another release than `current` (`StaleRelease`) fails
             self.log("release", "unchanged", commit=commit)
             return "ok", f"{commit[:12]} running"
         if not release.exists():
             self.build(release)
         self.qualify(release)
-        return self.activation(commit, release, previous, linked=False)
+        record = Activation(release, current, linked(root / "previous"),
+                            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        record.write(root)
+        self.log("activation", "begin", commit=commit, origin=current.name if current else None)
+        return self.activation(record)
 
-    def activation(self, commit: str, release: Path, previous: Path | None, *,
-                   linked: bool) -> tuple[str, str]:
-        """Link `release` as `current` (unless it already is), restart onto it and prove it healthy;
-        any failure from the swap on is one rollback to `previous`."""
-        root = Path(self.spec["root"])
-        try:
-            if not linked:
-                swap(root / "current", release)
-                if previous is not None:
-                    swap(root / "previous", previous)
-                self.log("swap", "ok", commit=commit, previous=previous.name if previous else None)
-            self.activate(release)
-            self.health()
-        except (CommandFailed, OSError) as failure:
-            self.log("activate", "failed", commit=commit, reason=failure_summary(failure))
-            errors = self.restore(release, previous)
-            return "error", f"{commit[:12]} failed activation and is held" + (
-                f"; rollback incomplete ({len(errors)} steps failed)" if errors else "")
-        self.log("activate", "ok", commit=commit)
-        self.prune({release} | ({previous} if previous else set()))
-        return "ok", f"{commit[:12]} deployed"
+    def activation(self, record: Activation) -> tuple[str, str]:
+        """Carry an open record to its end: link `previous` to its origin and `current` to its
+        target, restart onto it and prove it healthy, then close it and prune. A failure, or a
+        target already held, is one rollback; the record closes only once that rollback is
+        complete, so an incomplete one is retried by the next run."""
+        root, release = Path(self.spec["root"]), record.target
+        commit = release.name
+        if not (release / ".held").exists():
+            try:
+                point(root / "previous", record.origin)
+                point(root / "current", release)
+                self.log("swap", "ok", commit=commit, previous=record.origin.name if record.origin else None)
+                self.activate(release)
+                self.health()
+            except (CommandFailed, OSError) as failure:
+                self.log("activate", "failed", commit=commit, reason=failure_summary(failure))
+            else:
+                Activation.close(root)
+                self.log("activate", "ok", commit=commit)
+                self.prune()
+                return "ok", f"{commit[:12]} deployed"
+        errors = self.restore(record)
+        if not errors:
+            Activation.close(root)
+        return "error", f"{commit[:12]} failed activation and is held" + (
+            f"; rollback incomplete ({len(errors)} steps failed)" if errors else "")
 
 
 def main(config: HostConfigSpec, *, render: Path | None, publish: Publish | None = None,

@@ -190,25 +190,88 @@ def test_of_two_concurrent_deploys_exactly_one_activates_and_the_other_exits_bus
     assert [(entry["step"], entry["exit"]) for entry in busy] == [("lock", deploy.BUSY)]
 
 
-def test_a_run_interrupted_between_the_swap_and_the_restart_is_finished_by_the_next(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The next run found `current` unchanged and an older process healthy, and reported success
-    with the new release never started; it now restarts onto it and proves it."""
-    fake = Host(tmp_path)
-    _ = fake.deploy()
-    first, fake.commit = fake.running, "b" * 40
-    activate = deploy.Deployer.activate
+#: Every durable write of an activation, in order; a stop just after each must not lose the
+#: predecessor (the review finding: `current` moved before `previous` recorded the release it left).
+BOUNDARIES = ("record written", "previous swapped", "current swapped", "restart", "record cleared")
 
-    def killed(self: deploy.Deployer, release: Path) -> None:
-        raise SystemExit("killed")  # nothing in the run catches it: no restart, no rollback
-    monkeypatch.setattr(deploy.Deployer, "activate", killed)
+
+@pytest.mark.parametrize("first_install", [False, True], ids=["upgrade", "first install"])
+@pytest.mark.parametrize("boundary", BOUNDARIES)
+def test_an_activation_stopped_at_any_write_never_loses_its_predecessor(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str, first_install: bool) -> None:
+    """A stop after any write (nothing in the run catches `SystemExit`: no restart, no rollback)
+    is resolved by the next run from the activation record: `current` the new release, running
+    and proven, `previous` the release it replaced, and that release never pruned; a third run
+    changes nothing."""
+    fake = Host(tmp_path)
+    origin = None if first_install else fake.commit
+    if not first_install:
+        _ = fake.deploy()
+        fake.commit = "b" * 40
+    record, close, point = deploy.Activation.write, deploy.Activation.close, deploy.point
+
+    def stop(hit: bool) -> None:
+        if hit:
+            raise SystemExit(boundary)
+
+    def write(self: deploy.Activation, root: Path) -> None:
+        record(self, root)
+        stop(boundary == "record written")
+
+    def closed(root: Path) -> None:
+        close(root)
+        stop(boundary == "record cleared")
+
+    def link(path: Path, target: Path | None) -> None:
+        point(path, target)
+        stop(f"{path.name} swapped" == boundary)
+
+    def run(argv: Sequence[str]) -> str:
+        out = Host.run(fake, argv)
+        stop(boundary == "restart" and " ".join(argv) == f"systemctl restart {deploy.WORKER}")
+        return out
+    monkeypatch.setattr(deploy.Activation, "write", write)
+    monkeypatch.setattr(deploy.Activation, "close", staticmethod(closed))
+    monkeypatch.setattr(deploy, "point", link)
+    monkeypatch.setattr(fake, "run", run)
     with pytest.raises(SystemExit):
         _ = fake.deploy()
-    assert (fake.root / "current").resolve().name == fake.commit and fake.running == first
-    monkeypatch.setattr(deploy.Deployer, "activate", activate)
-    assert fake.deploy() == ("ok", "1", fake.commit)
+    monkeypatch.undo()
+    status, _, current = fake.deploy()
+    assert (status, current) == ("ok", fake.commit)
     assert fake.running == os.path.realpath(fake.root / "releases" / fake.commit / "config/config.yaml")
+    previous = fake.root / "previous"
+    assert (previous.resolve().name if previous.is_symlink() else None) == origin
+    if origin:
+        assert (fake.root / "releases" / origin / "systemd").is_dir()
+    assert not deploy.Activation.path(fake.root).exists()
     assert fake.deploy() == ("ok", "0", fake.commit)
+
+
+def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The record stays open through a rollback, so a stop inside it restores the true origin and
+    its `previous`, not whatever the half-restored links name."""
+    fake = Host(tmp_path)
+    for commit in ("a" * 40, "b" * 40):
+        fake.commit = commit
+        _ = fake.deploy()
+    fake.commit, fake.fail_once = "c" * 40, {" health"}
+    swap = deploy.swap
+
+    def link(path: Path, target: Path) -> None:
+        swap(path, target)
+        if path.name == "current" and target.name == "b" * 40:
+            raise SystemExit("stopped in the rollback")
+    monkeypatch.setattr(deploy, "swap", link)
+    with pytest.raises(SystemExit):
+        _ = fake.deploy()
+    monkeypatch.undo()
+    assert fake.deploy() == ("error", "1", "b" * 40)
+    assert (fake.root / "previous").resolve().name == "a" * 40
+    assert (fake.root / "releases" / ("c" * 40) / ".held").exists()
+    assert not deploy.Activation.path(fake.root).exists()
+    assert fake.deploy() == ("error", "0", "b" * 40)
 
 
 def test_a_new_lock_builds_its_own_venv_and_prunes_to_current_and_previous(tmp_path: Path) -> None:
