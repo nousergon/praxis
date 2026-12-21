@@ -13,6 +13,11 @@ from typing import Any
 from zipfile import ZipFile
 
 MANIFEST = "praxis-wheel.json"
+#: Where releases are served, and the host lock each one publishes beside its wheel: every transitive
+#: pin of the `host` extra with its hashes (CI compiles them into `HOST_DEPS`), then the wheel itself.
+RELEASES = "https://github.com/nousergon/praxis/releases/download"
+HOST_LOCK = "praxis-host.lock"
+HOST_DEPS = "host-deps.txt"
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.post[0-9]+)?")
 FIRST_ANCHOR = "praxis-version/0.0.1"
 FIRST_ANCHOR_COMMIT = "28a27740ce4fc3117d7c9bca57cfe64ef6fb8f3e"
@@ -113,6 +118,15 @@ def verify_binding(directory: Path, sha: str) -> dict[str, str]:
     return actual
 
 
+def host_lock(directory: Path, sha: str) -> None:
+    """Write `HOST_LOCK`: the compiled dependencies, then the tested wheel at its release URL."""
+    wheel = verify_binding(directory, sha)
+    deps = (directory / HOST_DEPS).read_text(encoding="utf-8")
+    line = (f"praxis-sweep @ {RELEASES}/v{wheel['version']}/{wheel['wheel']} \\\n"
+            f"    --hash=sha256:{wheel['sha256']}\n")
+    _ = (directory / HOST_LOCK).write_text(deps.rstrip("\n") + "\n" + line, encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -126,7 +140,7 @@ def main() -> None:
     verify.add_argument("tag")
     verify.add_argument("wheel")
     verify.add_argument("digest")
-    for operation in ("record-wheel", "verify-wheel"):
+    for operation in ("record-wheel", "verify-wheel", "host-lock"):
         command = commands.add_parser(operation)
         command.add_argument("directory", type=Path)
         command.add_argument("sha")
@@ -147,6 +161,8 @@ def main() -> None:
     elif args.command == "record-wheel":
         manifest = wheel_binding(args.directory, args.sha)
         (args.directory / MANIFEST).write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
+    elif args.command == "host-lock":
+        host_lock(args.directory, args.sha)
     else:
         print(json.dumps(verify_binding(args.directory, args.sha), sort_keys=True))
 

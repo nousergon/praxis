@@ -12,13 +12,18 @@ import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+from functools import cache
+from graphlib import CycleError, TopologicalSorter
+from importlib.resources import files
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, get_args
+from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, cast, get_args
 
+import yaml
 from nousergon_lib.github_app import CredentialConfig
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -403,14 +408,12 @@ GateRefusal = Literal["verdict_missing", "verdict_invalid", "verdict_exit_mismat
 
 GateReasonCode = Literal[
     GateRefusal,
-    "ci_workflow_unreadable",
     "gate_execution_failed",
     "gate_out_of_memory",
     "gate_permit_wait_expired",
     "gate_python_version_mismatch",
     "gate_runtime_download",
     "gate_step_failed",
-    "gate_typing_permit_wait_expired",
     "spot_worker_unavailable",
 ]
 GATE_REASON_CODES: tuple[GateReasonCode, ...] = get_args(GateReasonCode)
@@ -433,14 +436,29 @@ GateDocument = Annotated[GateVerdict | GatePassed | GateNoVerdict, Field(discrim
 GATE_OUTCOMES: dict[int, str] = {0: "green", 1: "red"}
 
 
+class CredentialFailure(BaseModel):
+    """The GitHub App credential helper's refusal or failed mint (`nousergon_lib.github_app`, whose
+    one sanitized event per request names them): its outcome and stable reason code, never a token."""
+    model_config = CONTRACT
+    outcome: Literal["refused", "mint_failed"]
+    reason: Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")]
+
+    @property
+    def code(self) -> str:
+        """The needs_fix reason code (`ledger.REASONS`) and the fact key's lead."""
+        return f"credential_{self.outcome}"
+
+
 class StepFailure(BaseModel):
     """A child adapter step that failed, as its whole stdout (`process.run_step`): the failure's
     summary from the exception object (`process.failure_summary`), never read from stderr, and the
-    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`)."""
+    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`), and
+    the credential helper's refusal when a Git command's token was refused or not minted."""
     model_config = CONTRACT
     failure: str
     gate_refusal: GateRefusal | None = None
     reason_code: GateReasonCode | None = None
+    credential: CredentialFailure | None = None
 
 
 class DoneClaim(BaseModel):
@@ -721,38 +739,27 @@ Argv = Annotated[list[Text], Field(min_length=1)]
 #: hook, dispatches it and qualifies it (`tests/test_host.py` holds the two sets equal). A route
 #: step is added to `Route` and to `host.STEPS` in one change, so a host can never configure a step
 #: this package cannot run: until then the closed record refuses it.
-ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer"})
+ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer", "policy_file", "authority_inventory"})
 
 
-#: The steps a route's landing gate may run (`gate.GateRunner`).
-GateStep = Literal["publication", "credentials", "box", "tests"]
+#: The steps a route's landing gate runs on this host (`gate.GateRunner`), each one that no CI run can
+#: stand in for: `publication` and `credentials` scan the draft before it is pushed, since a pushed
+#: fact or secret is already public or exposed when CI sees it, and `tests` runs the touched tests
+#: before a push (the drafter's own loop) and a done claim's cited tests, which open no pull request
+#: for CI to run on. What CI runs is graded by the target branch's own required checks
+#: (`github.required_checks`), never a list here.
+GateStep = Literal["publication", "credentials", "tests"]
 #: A directory prefix in the repository: it ends in `/`, since `tests` would also select `tests_old/`.
 RootPath = Annotated[str, _Pattern(rf"^(?=[\s\S]*/{END})" + RELATIVE_PATH[1:],
                                    "test roots must be repository-relative directories ending in /")]
 
 
 @with_config(CLOSED)
-class CiCheck(TypedDict):
-    """A trusted-base workflow step the landing gate runs (`gate.GateRunner.ci_red`)."""
-    workflow: RelativePath
-    step: Text
-
-
-@with_config(CLOSED)
 class RouteGate(TypedDict):
-    """A route's landing gate (`gate.host`), run on this host: its steps in gate order, the box
-    precheck's argv (exactly when `box` is a step), the test roots CI collects and the CI lint and
-    typing steps read from the repository's trusted base."""
+    """A route's landing gate (`gate.host`), run on this host: its steps in gate order and the test
+    roots CI collects."""
     steps: Annotated[list[GateStep], UNIQUE, Field(min_length=1)]
-    box: NotRequired[Argv]
     test_roots: NotRequired[list[RootPath]]
-    ci_checks: NotRequired[list[CiCheck]]
-
-
-def _route_gate(gate: RouteGate) -> RouteGate:
-    if ("box" in gate["steps"]) != ("box" in gate):
-        raise ValueError("a gate runs the box step exactly when it declares its box argv")
-    return gate
 
 
 @with_config(CLOSED)
@@ -765,7 +772,13 @@ class Route(TypedDict):
     public: NotRequired[bool]
     trailer: NotRequired[Text]
     #: The landing gate step (`host.STEPS["gate"]`).
-    gate: NotRequired[Annotated[RouteGate, AfterValidator(_route_gate)]]
+    gate: NotRequired[RouteGate]
+    #: Lands under `policy`: opened with its red-line trailer and auto-merge on (`host.STEPS["queue"]`).
+    queue: NotRequired[bool]
+    #: Set when the target expects a policy file. A missing declared file is a refusal.
+    policy_file: NotRequired[RelativePath]
+    #: Optional authority export kept alongside the target's own code and read at its base.
+    authority_inventory: NotRequired[RelativePath]
 
 
 @with_config(CLOSED)
@@ -792,6 +805,288 @@ class Interfaces(TypedDict):
     gate_toolchain: HostPath
     measure_tools: MeasureTools
     router_command: Argv
+    #: systemd units another installer runs that the worker needs active (e.g. the egress proxy).
+    services: NotRequired[list[Text]]
+
+
+#: An S3 object, or a prefix when it ends in `/`, written `s3://bucket/key`.
+S3Url = Annotated[str, _Pattern(rf"^s3://[a-z0-9.-]+/[^{BLANKS}]*{END}")]
+#: A dollar amount: finite and never negative.
+Usd = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+@with_config(CLOSED)
+class Pacing(TypedDict):
+    """The pace a plan window or credit line is spent at (`budget.evaluate`)."""
+    pace_cap_percent: Annotated[float, Field(ge=0, le=100)]
+    pace_hours: Annotated[float, Field(gt=0)]
+    daily_allowance_points: Annotated[float, Field(ge=0, le=100)]
+
+
+@with_config(CLOSED)
+class CreditLine(TypedDict):
+    """A recurring prepaid line: the ledger snapshot its proxy publishes, and the line itself. A
+    snapshot counts only when it names one of the line's monthly periods with this ceiling."""
+    snapshot: S3Url
+    ceiling_microusd: Annotated[int, Field(gt=0)]
+    #: Each period starts at 00:00Z on this day of a month (1-28, present in every month).
+    period_start_day: Annotated[int, Field(ge=1, le=28)]
+
+
+@with_config(CLOSED)
+class SpendLine(TypedDict):
+    """One model row's monthly dollar line (UTC calendar month) and where its reading is published.
+    `provider_billing` reads one object of the provider's billed cents for the month;
+    `expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line."""
+    source: Literal["provider_billing", "expense_rollup"]
+    reading: S3Url
+    provider: NotRequired[Name]
+    monthly_line_usd: Usd
+    reserve_usd: Usd
+    #: A reading older than this is unknown spend, never headroom.
+    max_age_hours: Annotated[float, Field(gt=0, le=48)]
+
+
+def _spend_line(line: SpendLine) -> SpendLine:
+    if (line["source"] == "expense_rollup") != ("provider" in line):
+        raise ValueError("an expense rollup line names its provider row, and only it does")
+    if line["source"] == "expense_rollup" and not line["reading"].endswith("/"):
+        raise ValueError("an expense rollup reading is a prefix ending in /")
+    return line
+
+
+@with_config(CLOSED)
+class BudgetInputs(TypedDict):
+    """Where the budget step reads each meter's evidence (`budget.host_meters`)."""
+    pacing: Pacing
+    #: The plan's weekly usage window reading (the `draft` pace meter).
+    plan_usage: S3Url
+    #: The review line's credit ledger (the `review` pace meter).
+    credit: CreditLine
+    #: Dollar lines by the model row whose meter they are.
+    lines: dict[Name, Annotated[SpendLine, AfterValidator(_spend_line)]]
+
+
+@with_config(CLOSED)
+class AlertKey(TypedDict):
+    """One (component, condition) the alert intake does not act on: the operator's exception."""
+    component: Name
+    condition: Name
+
+
+@with_config(CLOSED)
+class AlertIntakeSpec(TypedDict):
+    """The alert intake pass (`alerts.run_alert_intake`): the alert log, the published observability
+    registry it resolves senders against, and how condition issues are labelled on the tracker."""
+    #: The durable alert log prefix (`dt=YYYY-MM-DD/` partitions of `nousergon.alert.v1` records).
+    log: S3Url
+    #: The published registry prefix: one YAML row per component.
+    registry: S3Url
+    #: The label the intake lists its issues by; the author it owns them as.
+    label: Name
+    author: Name
+    #: Labels of a condition whose owning repository Praxis serves, and of one a person routes.
+    ready_labels: Annotated[list[Name], UNIQUE, Field(min_length=1)]
+    person_label: Name
+    priority_label: Name
+    exceptions: Annotated[list[AlertKey], Field(default_factory=list[AlertKey])]
+    #: False reports what the pass would file, reopen and close, and writes nothing.
+    apply: bool
+
+
+def _prefixes(spec: AlertIntakeSpec) -> AlertIntakeSpec:
+    if not (spec["log"].endswith("/") and spec["registry"].endswith("/")):
+        raise ValueError("the alert log and the registry are prefixes ending in /")
+    return spec
+
+
+@with_config(CLOSED)
+class MetricsSpec(TypedDict):
+    """The tick's measurement pass (`metrics.tick`): its declared conditions, page record and alert
+    source."""
+    #: The component the page record is the check of (`<component>-metrics`).
+    component: Name
+    #: Conditions added to, or replacing by name, praxis's packaged defaults (`DEFAULT_CONDITIONS`):
+    #: the place for a condition whose action names a private fact. The set in force is
+    #: `declared_conditions`, validated with the host configuration, so a condition that could never
+    #: fire refuses the file before it is deployed.
+    alert_conditions: NotRequired[AlertConditions]
+    #: The console page record the pass rewrites, and the page a message links to.
+    page: S3Url
+    link: Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]
+    #: The alert source every condition publishes under.
+    source: Name
+
+
+@with_config(CLOSED)
+class AlertCondition(TypedDict):
+    """One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the
+    registered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least` or
+    `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default
+    every entry), or pages each one (`each`); `rest` takes the matching entries no other condition
+    on the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,
+    else a generic restore action: missing data is never quiet."""
+    metric: Name
+    above: NotRequired[float]
+    at_least: NotRequired[float]
+    equals: NotRequired[str | bool | int]
+    match: NotRequired[Text]
+    each: NotRequired[bool]
+    rest: NotRequired[bool]
+    #: Conditions this one silences for the same subject while it fires (a higher level).
+    supersedes: NotRequired[list[Name]]
+    unmeasured_action: NotRequired[Text]
+    dedup_minutes: Positive
+    action: Text
+
+
+MetricShape = Literal["number", "numbers", "text", "flag"]
+
+
+@dataclass(frozen=True)
+class Metric:
+    """One fact the measurement pass emits (`metrics.facts`) that a condition may name: its value's
+    shape (a number, a map of subject to number, a text or a flag) and, when another step's report
+    carries it, the `Signals` part that configures that step."""
+    shape: MetricShape
+    step: Literal["alerts"] | None = None
+
+
+#: The measurement pass's metric registry, the one list of names a condition may compare: each is
+#: emitted by `metrics.facts` (None when unmeasured). A condition naming any other metric, or
+#: comparing one against another shape, refuses the host file as it loads.
+METRICS: dict[str, Metric] = {
+    "setup_holds_1h": Metric("numbers"), "budget_used_pct": Metric("numbers"),
+    "chain_24h": Metric("numbers"), "needs_fix_24h": Metric("numbers"),
+    "credential_tick": Metric("numbers"), "lane_unlanded_usd": Metric("numbers"),
+    "claims_past_lease": Metric("number"), "stall_minutes": Metric("number"),
+    "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
+    "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
+    "runner.unclaimable_agent_jobs": Metric("number"),
+    "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
+    "alert_intake.status": Metric("text", "alerts"), "alert_intake.window.current": Metric("flag", "alerts"),
+    "alert_intake.refused": Metric("numbers", "alerts"),
+    "alert_intake.open_per_key_max": Metric("number", "alerts"),
+    "alert_intake.legacy_open": Metric("number", "alerts"),
+}
+#: The comparisons and map selectors each shape admits.
+_SHAPE_KEYS: dict[MetricShape, frozenset[str]] = {
+    "number": frozenset({"above", "at_least"}),
+    "numbers": frozenset({"above", "at_least", "match", "each", "rest"}),
+    "text": frozenset({"equals"}), "flag": frozenset({"equals"})}
+_EQUALS: dict[MetricShape, type] = {"text": str, "flag": bool}
+
+
+def _condition(spec: AlertCondition) -> AlertCondition:
+    if sum(key in spec for key in ("above", "at_least", "equals")) != 1:
+        raise ValueError("a condition compares with exactly one of above, at_least or equals")
+    metric = METRICS.get(spec["metric"])
+    if metric is None:
+        raise ValueError(f"a condition names {spec['metric']}, which the measurement pass never emits")
+    extra = {"above", "at_least", "equals", "match", "each", "rest"} & set(spec) - _SHAPE_KEYS[metric.shape]
+    if extra or ("equals" in spec and type(spec["equals"]) is not _EQUALS[metric.shape]):
+        raise ValueError(f"a condition compares {spec['metric']}, a {metric.shape}, in a way it cannot hold")
+    try:
+        re.compile(spec.get("match", ""))
+    except re.error:
+        raise ValueError("a condition's match does not compile") from None
+    return spec
+
+
+AlertConditions = Annotated[dict[Name, Annotated[AlertCondition, AfterValidator(_condition)]], Field()]
+ALERT_CONDITIONS: TypeAdapter[dict[str, AlertCondition]] = TypeAdapter(AlertConditions)
+
+
+@cache
+def default_conditions() -> dict[str, AlertCondition]:
+    """praxis's packaged alert conditions (`alert_conditions.yaml`): every condition whose name,
+    window, bound and action carry no private fact."""
+    text = files("praxis").joinpath("alert_conditions.yaml").read_text(encoding="utf-8")
+    return validated(ALERT_CONDITIONS, yaml.safe_load(text))
+
+
+def declared_conditions(signals: Signals) -> dict[str, AlertCondition]:
+    """The alert conditions in force: the packaged defaults whose metrics a configured step
+    measures, then the host's own by name. Refused unless every condition's metric is measured
+    here and every `supersedes` names a condition in force, with no cycle (a self-reference
+    included): over a DAG, the conditions no other firing one supersedes always fire."""
+    spec = signals.get("metrics")
+    if spec is None:
+        return {}
+    measured = {name for name, metric in METRICS.items() if metric.step is None or metric.step in signals}
+    own = spec.get("alert_conditions", {})
+    conditions = {**{n: c for n, c in default_conditions().items() if c["metric"] in measured}, **own}
+    for name, condition in sorted(conditions.items()):
+        if condition["metric"] not in measured:
+            raise ValueError(f"alert_conditions: {name} reads {condition['metric']}, whose step is off")
+        if missing := set(condition.get("supersedes", [])) - set(conditions):
+            raise ValueError(f"alert_conditions: {name} supersedes {sorted(missing)}, not in force")
+    if not conditions:
+        raise ValueError("alert_conditions: the measurement pass declares no condition")
+    try:  # a DAG keeps each firing set's maximal conditions, so suppression never silences them all
+        TopologicalSorter({n: c.get("supersedes", []) for n, c in conditions.items()}).prepare()
+    except CycleError as error:
+        raise ValueError(f"alert_conditions: supersedes forms a cycle {error.args[1]}") from None
+    return conditions
+
+
+def _signals(signals: Signals) -> Signals:
+    declared_conditions(signals)
+    return signals
+
+
+@with_config(CLOSED)
+class Signals(TypedDict):
+    """The inputs of the host's budget step, alert intake and measurement pass; each step whose
+    input is absent is not configured (no meter known, no intake, no measurement)."""
+    budget: NotRequired[BudgetInputs]
+    alerts: NotRequired[Annotated[AlertIntakeSpec, AfterValidator(_prefixes)]]
+    metrics: NotRequired[MetricsSpec]
+
+
+#: A systemd directive name (`Slice`, `MemoryMax`) the operator adds to the worker unit.
+SystemdKey = Annotated[str, _Pattern(r"^[A-Z][A-Za-z]+$")]
+
+
+@with_config(CLOSED)
+class DeploySource(TypedDict):
+    """The operator's configuration repository: fetched by `praxis deploy`, checked out on the host."""
+    repository: FullRepo
+    branch: NotRequired[Text]
+    checkout: HostPath
+    #: This host configuration file, inside the checkout. The App reads the repository in the
+    #: derived `deploy` mode (`app_grants`).
+    config: RelativePath
+
+
+@with_config(CLOSED)
+class DeployRelease(TypedDict):
+    """The Praxis release a host runs: its version and the SHA-256 of its published host lock
+    (`praxis-host.lock`), which pins every transitive package by hash, the wheel's own included."""
+    version: Annotated[str, _Pattern(r"^[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$")]
+    lock_sha256: Annotated[str, _Pattern(r"^[0-9a-f]{64}$")]
+
+
+@with_config(CLOSED)
+class Deploy(TypedDict):
+    """How `praxis deploy` installs this host: the one definition of the worker's identity, the
+    release root (`releases/`, `venvs/`, `current`, `previous`, `activation.json`)
+    and the units rendered from them."""
+    user: Name
+    group: Name
+    #: The worker's home and working directory.
+    home: HostPath
+    root: HostPath
+    #: The interpreter each release's virtualenv is built with.
+    python: HostPath
+    release: DeployRelease
+    source: DeploySource
+    #: How long the restarted worker must stay up, on one main process, before a release counts.
+    health_seconds: NotRequired[Annotated[int, Field(ge=0)]]
+    #: Directives added to the worker unit's [Unit] and [Service] sections (dependencies, slice,
+    #: memory and stop bounds). A directive Praxis sets itself is refused (`deploy.SET`).
+    unit: NotRequired[dict[SystemdKey, Text]]
+    service: NotRequired[dict[SystemdKey, Text]]
 
 
 @with_config(CLOSED)
@@ -801,9 +1096,6 @@ class IntakeSettings(TypedDict):
     priority_labels: list[Text]
     urgent_labels: NotRequired[list[Text]]
     stale_after_hours: Positive
-    #: The red-line classifier: JSON {title, body, labels, files} in, a JSON boolean out. Without
-    #: one every item is marked unclassified.
-    classifier_command: NotRequired[Argv]
     unpushable: NotRequired[list[Text]]
     frozen_list: NotRequired[RelativePath]
     frozen_adoption_note: NotRequired[Text]
@@ -843,8 +1135,6 @@ class RunnerSettings(TypedDict):
     draft_until: NotRequired[Settings]
     agent_lanes: NotRequired[list[Name]]
     canary: NotRequired[list[Settings]]
-    budget: NotRequired[Settings]
-    alert_intake: NotRequired[Settings]
     review_waiver: NotRequired[Settings]
     review_round_limit: NotRequired[Positive]
     issue_spec: NotRequired[Settings]
@@ -889,15 +1179,20 @@ class HostConfigSpec(TypedDict):
     publication_patterns: NotRequired[dict[Text, Text]]
     runner: RunnerSettings
     adapters: AdapterSettings
+    #: Inputs of the budget step, alert intake and measurement pass.
+    signals: NotRequired[Annotated[Signals, AfterValidator(_signals)]]
+    deploy: NotRequired[Deploy]
 
 
 def _host(config: HostConfigSpec) -> HostConfigSpec:
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")
-    owners = {repo.split("/")[0] for repo in [*config["routes"], config["tracker"]]}
+    source = [config["deploy"]["source"]["repository"]] if "deploy" in config else []
+    owners = {repo.split("/")[0] for repo in [*config["routes"], config["tracker"], *source]}
     if owners != {config["github_app"]["owner"]}:
-        raise ValueError("every routed repository and the tracker must belong to the GitHub App owner")
+        raise ValueError("every routed repository, the tracker and the deploy source must belong to "
+                         "the GitHub App owner")
     app_grants(config)
     if config["routes"].keys() & config.get("excluded", {}).keys():
         raise ValueError("an excluded repository has a route")
@@ -911,34 +1206,39 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
 
 HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
 #: The GitHub App modes a host uses, and the exact permissions each grants.
-PUSH_MODE, TRACKER_MODE = "push", "tracker"
-PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "pull_requests": "write", "checks": "read"}
+PUSH_MODE, TRACKER_MODE, DEPLOY_MODE = "push", "tracker", "deploy"
+PUSH_PERMISSIONS = {
+    "contents": "write", "workflows": "write", "pull_requests": "write", "checks": "read", "statuses": "read",
+}
 TRACKER_PERMISSIONS = {"issues": "write"}
+DEPLOY_PERMISSIONS = {"contents": "read"}
 
 
 def app_grants(config: HostConfigSpec) -> CredentialConfig:
     """The App credential configuration, derived once from the validated host: the push mode may
-    mint only for the routed repositories, the tracker mode only for the tracker."""
+    mint only for the routed repositories, the tracker mode only for the tracker, and the deploy
+    mode only to read the deploy source."""
     app = config["github_app"]
-    return CredentialConfig.model_validate({
-        **app, "modes": {
-            PUSH_MODE: {"permissions": PUSH_PERMISSIONS,
-                        "repositories": [repo.split("/")[1] for repo in config["routes"]]},
-            TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
-                           "repositories": [config["tracker"].split("/")[1]]}}})
+    modes = {PUSH_MODE: {"permissions": PUSH_PERMISSIONS,
+                         "repositories": [repo.split("/")[1] for repo in config["routes"]]},
+             TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
+                            "repositories": [config["tracker"].split("/")[1]]}}
+    if "deploy" in config:
+        source = config["deploy"]["source"]["repository"]
+        modes[DEPLOY_MODE] = {"permissions": DEPLOY_PERMISSIONS, "repositories": [source.split("/")[1]]}
+    return CredentialConfig.model_validate({**app, "modes": modes})
 
 
 class GateHost(BaseModel):
     """What one routed repository's landing gate reads on its host (`gate.host`), derived from the
-    host configuration (`host.gate_host`): the route's gate, the shared toolchain and cache, the host-wide
+    host configuration (`host.gate_host`): the route's gate, the shared toolchain, the host-wide
     permits, the run spool and the operator's publication patterns. The permit count and wait are
     backstops: two concurrent gates and seven minutes held every normal run on the shared host
     (2026-12-11, 60 run records); past them a gate refuses as never started."""
     model_config = CLOSED
     repo: FullRepo
-    gate: Annotated[RouteGate, AfterValidator(_route_gate)]
+    gate: RouteGate
     toolchain: HostPath
-    cache: HostPath
     permits: HostPath
     spool: HostPath
     patterns: dict[Text, Text] = Field(default_factory=dict[str, str])
@@ -966,6 +1266,7 @@ REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
 GATE_DOCUMENT: TypeAdapter[GateVerdict | GatePassed | GateNoVerdict] = TypeAdapter(GateDocument)
 RUN_REPORT: TypeAdapter[ProbeReport | CanaryReport | CycleReport] = TypeAdapter(RunReport)
 HOST_CONFIG: TypeAdapter[HostConfigSpec] = TypeAdapter(HostConfig)
+SIGNALS: TypeAdapter[Signals] = TypeAdapter(Signals)
 
 
 @dataclass(frozen=True)
@@ -1074,6 +1375,68 @@ def json_lines(adapter: TypeAdapter[T], text: str) -> list[T]:
     line is a whole document of `adapter`'s record, read only by `validate_json`. Nothing is searched
     for: a line that is not one, a blank line included, is a ValidationError for the whole text."""
     return [adapter.validate_json(line) for line in text.splitlines()]
+
+
+Record = TypeVar("Record")
+
+
+def json_sequence(text: str, record: TypeAdapter[Record]) -> tuple[list[Record], int]:
+    """The one reader of a durable JSON object log written back to back (a Firehose delivery to object
+    storage: whole objects concatenated, not always newline-separated): each object that `record`
+    accepts, in order, and how many were rejected. It is a stored record stream, never a process's
+    output. A span that does not decode is skipped to the next line, so one damaged record never
+    hides the rest; nothing inside it is guessed at. A span that decodes but that `record` refuses
+    counts the same, so a caller treats the stream as incomplete either way."""
+    decoder = json.JSONDecoder()
+    out: list[Record] = []
+    rejected = i = 0
+    while i < len(text):
+        if text[i].isspace():
+            i += 1
+            continue
+        try:
+            value, i = decoder.raw_decode(text, i)
+        except ValueError:
+            rejected += 1
+            nxt = text.find("\n", i)
+            if nxt < 0:
+                break
+            i = nxt + 1
+            continue
+        try:
+            out.append(record.validate_python(value))
+        except ValidationError:
+            rejected += 1
+    return out, rejected
+
+
+class AlertDetail(BaseModel):
+    """An alert record's detail: open, but its own time, when present, is a zoned instant."""
+    model_config = ConfigDict(extra="allow", frozen=True)
+    occurred_at: AwareDatetime | None = None
+
+
+class AlertRecord(BaseModel):
+    """One stored alert record (`alerts.read_window`): a detail object and a zoned time, its own
+    `detail.occurred_at` or else the record's `time`. A record without both is refused, never kept
+    as evidence without a time or dropped silently."""
+    model_config = ConfigDict(extra="allow", frozen=True)
+    id: str = ""
+    time: AwareDatetime | None = None
+    detail: AlertDetail
+
+    @model_validator(mode="after")
+    def _timed(self) -> AlertRecord:
+        if self.detail.occurred_at is None and self.time is None:
+            raise ValueError("alert record has no zoned time")
+        return self
+
+    @property
+    def when(self) -> datetime:
+        return cast(datetime, self.detail.occurred_at or self.time).astimezone(UTC)
+
+
+ALERT_RECORD = TypeAdapter(AlertRecord)
 
 
 def refusal(error: ValidationError) -> str:

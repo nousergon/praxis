@@ -1,4 +1,5 @@
 """The operator's host configuration: one file, every host path and hook derived from it."""
+import base64
 import io
 import itertools
 import json
@@ -12,16 +13,25 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 import yaml
 from nousergon_lib.github_app import CredentialConfig
+from test_runner_ledger import ledger as ledger
 
-from praxis import gate, host
+from praxis import adapters, gate, host, metrics
 from praxis.adapters import checkout
+from praxis.ledger import Ledger
 from praxis.process import PAUSES, Refusal, memory_room, work
-from praxis.records import PUSH_PERMISSIONS, ROUTE_SETTINGS, Route, app_grants
+from praxis.records import (
+    PUSH_PERMISSIONS,
+    ROUTE_SETTINGS,
+    Route,
+    app_grants,
+    declared_conditions,
+    default_conditions,
+)
 
 #: Deployment-shaped values are generated per run, so no fixture reads as a real parameter or bucket.
 FIXTURE = secrets.token_hex(4)
@@ -47,7 +57,7 @@ CONFIG: dict[str, object] = {
                                      "python": "/srv/tools/python"},
                    "router_command": ["python", "-m", "router"]},
     "routes": {"example/app": {"public": True, "gate": {"steps": ["publication"]}},
-               "example/ops": {"base": "develop"}},
+               "example/ops": {"base": "develop", "queue": True}},
     "excluded": {"example/trading": "propose-only"},
     "runner": RUNNER,
     "adapters": {"timeout_seconds": 840},
@@ -58,6 +68,14 @@ def write(tmp_path: Path, config: dict[str, object]) -> Path:
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
+
+
+def test_red_line_policy_paths_are_route_local(tmp_path: Path) -> None:
+    config = {**CONFIG, "routes": {"example/app": {"policy_file": "gate/policy.yaml",
+                                                  "authority_inventory": "gate/authority.json"}}}
+    route = host.load(write(tmp_path, config))["routes"]["example/app"]
+    assert route.get("policy_file") == "gate/policy.yaml"
+    assert route.get("authority_inventory") == "gate/authority.json"
 
 
 def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
@@ -81,7 +99,7 @@ def test_a_route_step_kind_is_configurable_exactly_when_it_is_registered_with_it
     assert route_keys - ROUTE_SETTINGS == {name for name, step in host.STEPS.items() if step.scope == "route"}
 
 
-@pytest.mark.parametrize("step", ["gate", "queue", "box", "landing"])
+@pytest.mark.parametrize("step", ["gate", "box", "landing"])
 def test_a_route_configuring_an_unregistered_step_is_refused(tmp_path: Path, step: str) -> None:
     with pytest.raises(ValueError, match=f"routes.example/app.{step}"):
         host.load(write(tmp_path, {**CONFIG, "routes": {"example/app": {step: True}, "example/ops": {}}}))
@@ -98,6 +116,32 @@ def close_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     monkeypatch.setattr(host, "tracker_transport", lambda _config: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     request = {"repo": "tracker", "issue": 7, "comment": "done"}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
+    return calls
+
+
+def policy_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """An exact head for the `policy` step, against a stand-in authority check."""
+    calls: list[str] = []
+
+    def authorize(config: object, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(str(payload["head"]))
+        return {"head": payload["head"], "allowed": True, "red_line": ""}
+    monkeypatch.setattr(host, "authorize", authorize)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"repo": "example/ops", "head": "h"})))
+    return calls
+
+
+def queue_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """A queue route's pull request for the `queue` step's state read, against a fake GitHub."""
+    calls: list[str] = []
+
+    def state(transport: object, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(str(payload["pull"]))
+        return {"state": "open"}
+    monkeypatch.setattr(host.policy, "state", state)
+    monkeypatch.setattr(host, "repo_transport", lambda config, repo: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    payload = {"repo": "example/ops", "pull": 7, "head": "h"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
     return calls
 
 
@@ -118,8 +162,87 @@ def gate_item(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
     return calls
 
 
-#: One item per registered step kind; a newly registered kind fails the test below until it has one.
-ITEMS = {"close": close_item, "gate": gate_item}
+SIGNALS = {
+    "budget": {"pacing": {"pace_cap_percent": 98, "pace_hours": 153, "daily_allowance_points": 5},
+               "plan_usage": f"s3://{FIXTURE}/plan.json",
+               "credit": {"snapshot": f"s3://{FIXTURE}/credit.json", "ceiling_microusd": 100,
+                          "period_start_day": 8},
+               "lines": {"m": {"source": "provider_billing", "reading": f"s3://{FIXTURE}/billing.json",
+                               "monthly_line_usd": 10.0, "reserve_usd": 0.0, "max_age_hours": 2}}},
+    "alerts": {"log": f"s3://{FIXTURE}/alerts/", "registry": f"s3://{FIXTURE}/registry/", "label": "alerts",
+               "author": "bot", "ready_labels": ["ready"], "person_label": "triage", "priority_label": "P0",
+               "apply": False},
+    "metrics": {"component": "praxis", "page": f"s3://{FIXTURE}/page.json",
+                "link": "https://console.example/m", "source": "producer", "alert_conditions": {
+                    "stalled": {"metric": "stall_minutes", "at_least": 0, "dedup_minutes": 60,
+                                "action": "Look."}}},
+}
+
+
+class Objects:
+    """The configured object store, recording each read; a missing object is refused like the
+    host role's AccessDenied."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.reads: list[str] = []
+
+    def __call__(self, _region: str) -> "Objects":
+        return self
+
+    def read(self, url: str) -> bytes:
+        self.reads.append(url)
+        if url not in self.objects:
+            raise OSError("AccessDenied")
+        return self.objects[url]
+
+    def keys(self, prefix: str) -> list[str]:
+        self.reads.append(prefix)
+        return sorted(key for key in self.objects if key.startswith(prefix))
+
+    def write(self, url: str, body: bytes) -> None:
+        self.objects[url] = body
+
+
+def objects(monkeypatch: pytest.MonkeyPatch) -> Objects:
+    """The one fake store every step of a test reads."""
+    if not isinstance(host.S3, Objects):
+        monkeypatch.setattr(host, "S3", Objects())
+    return cast(Objects, host.S3)
+
+
+def budget_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """A budget read for the `budget` step: every configured reading is fetched from the store."""
+    return objects(monkeypatch).reads
+
+
+def alert_intake_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """An alert log and published registry for the `alert_intake` tick step, against a fake tracker."""
+    store = objects(monkeypatch)
+    store.objects[f"s3://{FIXTURE}/alerts/dt=2026-12-21/part-1"] = b""
+
+    def transport(_method: str, _route: str, _body: object = None) -> object:
+        return []
+
+    monkeypatch.setattr(host, "tracker_transport", lambda _config: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    return store.reads
+
+
+def metrics_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """A declared ruleset for the `metrics` tick step; each page it sends is recorded."""
+    objects(monkeypatch)
+    sent = list[str]()
+
+    def publish(message: str, **_fields: object) -> None:
+        sent.append(message)
+
+    monkeypatch.setattr(host, "alert_transport", lambda: publish)
+    return sent
+
+
+#: One item per registered step kind; a newly registered kind fails the tests below until it has one.
+ITEMS = {"close": close_item, "gate": gate_item, "budget": budget_item, "alert_intake": alert_intake_item,
+         "policy": policy_item, "queue": queue_item, "metrics": metrics_item}
 #: The base commit the runner fills a hook's `{base}` with.
 BASE = "0" * 40
 
@@ -127,7 +250,7 @@ BASE = "0" * 40
 def test_an_item_runs_through_every_registered_step_by_its_rendered_hook(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """A rendered hook this command cannot run fails only when the runner first calls it, mid-item."""
-    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state"), "signals": SIGNALS})
     config, prefix = host.load(path), host.hook(path)
     rendered = host.hooks(config, prefix)
     assert set(ITEMS) == set(host.STEPS) and rendered
@@ -138,6 +261,73 @@ def test_an_item_runs_through_every_registered_step_by_its_rendered_hook(
         assert host.main([a.replace("{base}", BASE) for a in argv[3:]]) == 0 and calls, where
         assert json.loads(capsys.readouterr().out)
     assert not host.dispatches(["gate", "--repo", "example/app"])
+
+
+def test_an_item_runs_through_every_registered_tick_step(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        ledger: Ledger) -> None:
+    """A registered tick step the serve loop never runs files no alert and pages nothing, silently."""
+    path = write(tmp_path, {**CONFIG, "signals": SIGNALS})
+    monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    metrics._INSTALLED.clear()  # pyright: ignore[reportPrivateUsage] - this test's ledger is a new schema
+    monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    ticked = {step.key: ITEMS[name](monkeypatch, tmp_path)
+              for name, step in host.STEPS.items() if step.scope == "tick"}
+    document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
+    report = host.tick(host.load(path), document, {}, {})
+    logged = capsys.readouterr().err
+    assert ticked
+    for key, calls in ticked.items():
+        assert report[key]["outcome"] == "ok" and len(report[key]) > 1 and calls, key
+        assert f'"step": "{key}"' in logged, key
+
+
+def condition(**row: object) -> dict[str, object]:
+    return {"dedup_minutes": 60, "action": "Act.", **row}
+
+
+@pytest.mark.parametrize(("signals", "declared"), [
+    ("full", {"c": condition(metric="never_emitted", above=0)}),
+    ("full", {"c": condition(metric="stall_minutes")}),
+    ("full", {"c": condition(metric="chain_24h", above=0, match="(")}),
+    ("full", {"c": condition(metric="intake.outcome", above=0)}),
+    ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["never-declared"])}),
+    ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["c"])}),
+    ("full", {"a": condition(metric="stall_minutes", above=0, supersedes=["b"]),
+              "b": condition(metric="stall_minutes", above=9, supersedes=["a"])}),
+    ("no alerts", {"c": condition(metric="alert_intake.legacy_open", above=0)}),
+])
+def test_a_condition_on_a_metric_the_pass_never_emits_is_refused_with_the_host_file(
+        tmp_path: Path, signals: str, declared: dict[str, object]) -> None:
+    """A condition naming a metric the producer never emits, comparing it in a shape it cannot hold,
+    or reading a step that is not configured was skipped at run time, a silent quiet; a supersedes
+    cycle (a self-reference included) silenced every firing condition. The full host schema check
+    refuses each against the metric registry (`records.METRICS`) and the supersession DAG."""
+    metrics_spec = {**cast(dict[str, object], SIGNALS["metrics"]), "alert_conditions": declared}
+    parts = {**SIGNALS, "metrics": metrics_spec}
+    if signals == "no alerts":
+        del parts["alerts"]
+    with pytest.raises(ValueError, match="alert_conditions"):
+        host.load(write(tmp_path, {**CONFIG, "signals": parts}))
+
+
+def test_the_packaged_conditions_are_in_force_unless_the_host_replaces_one_or_omits_its_step(
+        tmp_path: Path) -> None:
+    """A host carried every condition privately, so public ones drifted per host: praxis ships them,
+    a host replaces one by name, and a step the host does not run brings none of its conditions."""
+    own = {"alert-intake-window": condition(metric="alert_intake.window.current", equals=True,
+                                            action="Ours.")}
+    full = host.load(write(tmp_path, {**CONFIG, "signals": {
+        **SIGNALS, "metrics": {**cast(dict[str, object], SIGNALS["metrics"]), "alert_conditions": own}}}))
+    conditions = declared_conditions(full.get("signals", {}))
+    assert set(default_conditions()) <= set(conditions)
+    assert conditions["alert-intake-window"]["action"] == "Ours."
+    bare = {**SIGNALS, "metrics": {k: v for k, v in cast(dict[str, object], SIGNALS["metrics"]).items()
+                                   if k != "alert_conditions"}}
+    del bare["alerts"]
+    kept = declared_conditions(host.load(write(tmp_path, {**CONFIG, "signals": bare})).get("signals", {}))
+    assert kept and not any(c["metric"].startswith("alert_intake.") for c in kept.values())
 
 
 def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:
@@ -218,6 +408,7 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host.intake, "intake", intake)
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
     counts["admitted"] = 1
@@ -301,12 +492,16 @@ class FakeMetrics:
 
 
 def serve_until(path: Path, monkeypatch: pytest.MonkeyPatch, done: Callable[[dict[str, Any]], bool],
-                tick: Callable[..., dict[str, int]]) -> dict[str, Any]:
+                tick: Callable[..., dict[str, object]]) -> dict[str, Any]:
     """Run the real serve loop in a thread on a fast grid until its record satisfies `done`."""
     monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host, "tick", tick)
     monkeypatch.setattr(host, "TICK_SECONDS", 0.02)
     monkeypatch.setattr(host, "LOOP_SECONDS", 0.01)
+    def readable_protection(config: host.HostConfigSpec) -> list[str]:
+        return []
+
+    monkeypatch.setattr(host, "protection_refusals", readable_protection)
     config = host.load(path)
     def spawn(_slot: int, _lane: str) -> FakeSlot:
         return FakeSlot()
@@ -351,26 +546,77 @@ def served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots: int) -> tuple
 
     monkeypatch.setattr(host, "running", running)
     written = serve_until(path, monkeypatch, lambda row: row["progress_at"] is not None,
-                          lambda *_args: {"admitted": 0})
+                          lambda *_args: {"outcome": "ok", "admitted": 0})
     return path, host.load(path), written
 
 
+def raising(*_args: object) -> dict[str, object]:
+    raise Refusal("ledger unreachable")
+
+
+def reporting(*_args: object) -> dict[str, object]:
+    return {"outcome": "error", "error": "Refusal: tracker unreadable"}
+
+
+@pytest.mark.parametrize("failing", [raising, reporting])
 def test_a_live_host_whose_intake_ticks_all_fail_is_unhealthy_and_sends_no_heartbeat(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: Callable[..., dict[str, object]]) -> None:
     """A fresh process is not a working service: a heartbeat sent by liveness alone hid a host whose
-    every intake tick failed. The missing heartbeat is the page."""
+    every intake tick failed, whether the tick raised or its intake step reported the failure. The
+    missing heartbeat is the page."""
     root = str(tmp_path / "state")
     path = write(tmp_path, {**CONFIG, "state_root": root, "runner": {**RUNNER, "slots": {}}})
-
-    def failing(*_args: object) -> dict[str, int]:
-        raise Refusal("tracker unreadable")
-
     written = serve_until(path, monkeypatch, lambda row: row["failed_ticks"] >= host.PROGRESS_TICKS, failing)
     assert written["progress_at"] is None
     config, metrics = host.load(path), FakeMetrics()
     state = host.beat(config, metrics, now=written["at"])
     assert state["live"] and not state["progress"] and not state["healthy"] and not metrics.sent
     assert state["outcome"] == "unhealthy" and host.main(["--config", str(path), "health"]) == 1
+
+
+def test_an_unreadable_red_line_policy_fails_every_intake_tick_and_the_host_goes_unhealthy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a classifier intake once marked every item unclassified and the tick still succeeded,
+    so no signal fired while the restricted lanes starved. The real tick now raises on a policy it
+    cannot read: progress never advances, health is unhealthy and the heartbeat (the page) stops."""
+    root = str(tmp_path / "state")
+    path = write(tmp_path, {**CONFIG, "state_root": root, "runner": {**RUNNER, "slots": {}}})
+    base = "a" * 40
+
+    def send(method: str, path: str, body: dict[str, Any] | None) -> object:
+        assert method == "GET"
+        if path == "/repos/example/app/branches/main":
+            return {"commit": {"sha": base}}
+        assert path == f"/repos/example/app/contents/redline-policy.yaml?ref={base}"
+        content = base64.b64encode(b"schema_version: 2\n").decode()
+        return {"type": "file", "encoding": "base64", "content": content}
+
+    def repo_transport(config: host.HostConfigSpec, repo: str) -> host.github.Transport:
+        return send
+
+    def tracker_transport(config: host.HostConfigSpec) -> host.github.Transport:
+        return send
+
+    def intake(config: host.intake.Config, *args: object, **kwargs: object) -> dict[str, int]:
+        config.classify("example/app", ["app.py"], "t", "", [])
+        pytest.fail("unreadable policy must refuse before work enters ready")
+
+    monkeypatch.setattr(host, "repo_transport", repo_transport)
+    monkeypatch.setattr(host, "tracker_transport", tracker_transport)
+    monkeypatch.setattr(host.intake, "intake", intake)
+
+    def stale(row: dict[str, Any]) -> bool:
+        return row["failed_ticks"] >= host.PROGRESS_TICKS
+
+    written = serve_until(path, monkeypatch, stale, host.tick)
+    # The tick report names the reason through the one failure-summary path, whether the tick raises
+    # or reports its intake step as an error.
+    assert written["progress_at"] is None
+    assert "Unavailable: red-line policy unreadable (ValidationError)" in written["tick_outcome"]
+    metrics = FakeMetrics()
+    state = host.beat(host.load(path), metrics, now=written["at"])
+    assert state["live"] and not state["progress"] and not state["healthy"] and not metrics.sent
+    assert host.main(["--config", str(path), "health"]) == 1
 
 
 def test_the_heartbeat_needs_a_live_loop_and_a_recent_intake(
@@ -409,6 +655,8 @@ def test_ready_passes_on_a_fresh_start_while_progress_health_fails_until_the_fir
     run_slot(config, 0, passed=False, now=now)
     ready = host.health(config, now=now, ready=True)
     assert ready["healthy"] and ready["mode"] == "ready" and ready["pid"] == os.getpid()
+    # The file serve started from, resolved: a deployer tells it from a release linked since.
+    assert ready["release"] == os.path.realpath(path)
     assert not host.health(config, now=now)["healthy"]
     assert host.main(["--config", str(path), "health", "--ready"]) == 0
     assert host.main(["--config", str(path), "health"]) == 1
@@ -480,7 +728,106 @@ def test_qualify_names_each_missing_interface_and_checkout(tmp_path: Path) -> No
     path = write(tmp_path, CONFIG)
     answer = host.qualify(host.load(path), path)
     assert answer["qualified"] is False
-    assert {"gate_toolchain", "checkout example/app", "measure_tools.ruff"} <= set(answer["missing"])
+    assert {"gate_toolchain", "measure_tools.ruff"} <= set(answer["missing"])
+    assert "checkout example/app: configured checkout is not a readable repository" in answer["missing"]
+
+
+def repository(root: Path, origin: str) -> Path:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "remote", "add", "origin", origin], check=True)
+    return root
+
+
+def test_a_checkout_qualifies_only_as_the_routes_own_repository_by_gits_answer(tmp_path: Path) -> None:
+    """Any `.git` entry, or any valid work tree, passed before: a malformed file, an empty
+    directory, a subdirectory, or another repository's checkout would qualify, and the first item
+    would fail or land in the wrong repository. Qualify re-reads the identity `checkout` set."""
+    url = host.checkout_url("example/app")
+    good = repository(tmp_path / "good", url)
+    other = repository(tmp_path / "other", host.checkout_url("example/other"))
+    file, empty = tmp_path / "file", tmp_path / "empty"
+    file.mkdir()
+    (file / ".git").write_text("not a gitdir pointer\n")
+    (empty / ".git").mkdir(parents=True)
+    (good / "sub").mkdir()
+    adapters.verify_checkout(good, url)
+    for root, reason in ((file, "not a readable repository"), (empty, "not a readable repository"),
+                         (tmp_path / "absent", "not a readable repository"),
+                         (good / "sub", "not a repository root"), (other, "has a different origin")):
+        with pytest.raises(Refusal, match=reason):
+            adapters.verify_checkout(root, url)
+
+
+def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unreadable_landing_data(
+        tmp_path: Path) -> None:
+    """The box platform another installer owns (an agent CLI, the egress proxy) and the landing
+    inputs fail the deploy's qualification instead of the first item that needs them. A program
+    that is present but not executable, or a toolchain that is a file, is as unusable as a missing
+    one: existence alone would qualify an installation whose first item then fails."""
+    root = tmp_path / "state"
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("ruff", "basedpyright", "python", "router", "agent"):
+        (tools / name).touch(mode=0o755)
+    (tools / "unusable").touch(mode=0o644)
+    repository(root / "repos" / "app", host.checkout_url("example/app"))
+    repository(root / "repos" / "ops", host.checkout_url("example/other"))
+    runner = cast(dict[str, Any], CONFIG["runner"])
+    agent = {"draft_argv": [str(tools / "agent")], "review_argv": [str(tools / "agent")]}
+    models = {"m": {**runner["models"]["m"], **agent, "review_argv": [str(tmp_path / "gone")]},
+              "r": {**runner["models"]["r"], **agent, "review_argv": [str(tools / "unusable")]}}
+    interfaces = {"gate_toolchain": str(tools / "ruff"), "router_command": [str(tools / "router")],
+                  "measure_tools": {k: str(tools / k) for k in ("ruff", "basedpyright", "python")},
+                  "services": ["proxy.service"]}
+    config = {**CONFIG, "state_root": str(root), "runner": {**runner, "models": models},
+              "interfaces": interfaces}
+    path = write(tmp_path, config)
+    helper = Path(host.credential_helper(host.load(path)).split(" ")[0])
+    if not (helper.is_file() and os.access(helper, os.X_OK)):
+        pytest.skip("the credential helper is not installed beside this interpreter")
+    answer = host.qualify(host.load(path), path, is_active=lambda unit: False)
+    assert answer["missing"] == ["model m.review_argv", "model r.review_argv", "gate_toolchain",
+                                 "checkout example/ops: configured checkout has a different origin",
+                                 "service proxy.service"]
+    subprocess.run(["git", "-C", str(root / "repos" / "ops"), "remote", "set-url", "origin",
+                    host.checkout_url("example/ops")], check=True)
+    for row in models.values():
+        row["review_argv"] = [str(tools / "agent")]
+    interfaces["gate_toolchain"] = str(tools)
+    answer = host.qualify(host.load(write(tmp_path, config)), path, is_active=lambda unit: True)
+    assert answer["qualified"] is False and answer["missing"][0].startswith("landing: ")
+
+
+class Unreadable:
+    """A store the host's role cannot read: every read and listing is refused."""
+
+    def __init__(self, _region: str) -> None:
+        pass
+
+    def read(self, url: str) -> bytes:
+        raise OSError("AccessDenied")
+
+    def keys(self, prefix: str) -> list[str]:
+        raise OSError("AccessDenied")
+
+
+def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unreadable_store(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The budget meters and the alert intake ran nowhere on the host: the runner read no meter and
+    no alert was ever filed. A store the host cannot read is unknown spend and a red intake report
+    with its log line, never headroom or a quiet log."""
+    path = write(tmp_path, {**CONFIG, "signals": SIGNALS})
+    monkeypatch.setattr(host, "S3", Unreadable)
+    assert host.main(["--config", str(path), "budget"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"models": {"draft": {}, "review": {}, "m": {}}}
+    monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
+    report = host.tick(host.load(path), document, {}, {})
+    assert report["outcome"] == "ok" and report["alert_intake"]["status"] == "error"
+    assert report["alert_intake"]["error"] == "OSError"
+    assert '"step": "alert_intake", "outcome": "error"' in capsys.readouterr().err
 
 
 def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_path: Path) -> None:
@@ -494,3 +841,52 @@ def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_pat
     host.publish(config, tmp_path / "c.yaml")
     written = CredentialConfig.load(str(host.grants_file(config)))
     assert written == grants and str(host.grants_file(config)) in host.credential_helper(config)
+
+
+
+def test_unavailable_repository_policy_transport_refuses_classification(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(config: host.HostConfigSpec, repo: str) -> host.github.Transport:
+        raise host.github.GitHubError("HTTP 403", 403)
+
+    monkeypatch.setattr(host, "repo_transport", denied)
+    config = host.load(write(tmp_path, CONFIG))
+    with pytest.raises(host.policy.Unavailable) as refusal:
+        host.redline_policy(config)("example/app", "a" * 40)
+    assert str(refusal.value) == "red-line policy transport unavailable (GitHubError)"
+
+
+
+def test_an_unreadable_target_branch_refuses_the_pre_draft_policy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(config: host.HostConfigSpec, repo: str) -> host.github.Transport:
+        raise host.github.GitHubError("HTTP 403", 403)
+
+    monkeypatch.setattr(host, "repo_transport", denied)
+    config = host.load(write(tmp_path, CONFIG))
+    with pytest.raises(host.policy.Unavailable) as refusal:
+        host.branch_policy(config, "example/app")
+    assert str(refusal.value) == "red-line target base unavailable (GitHubError)"
+
+
+def test_startup_refuses_a_route_whose_classic_protection_the_app_cannot_read(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = write(tmp_path, CONFIG)
+    def token(config: host.HostConfigSpec, mode: str, repo: str) -> str:
+        return "test-token"
+
+    monkeypatch.setattr(host, "token", token)
+
+    def read(method: str, path: str, body: object) -> object:
+        if "/rules/" in path:
+            return []
+        raise host.github.GitHubError("HTTP 403", 403)
+
+    def transport(token: str, api: str) -> host.github.Transport:
+        return read
+
+    monkeypatch.setattr(host.github, "http_transport", transport)
+    assert any("protection example/app/main" in reason and "403" in reason
+               for reason in host.protection_refusals(host.load(path)))
+    with pytest.raises(host.Refusal, match="protection example/app/main"):
+        host.serve(path)

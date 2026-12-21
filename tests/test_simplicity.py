@@ -113,10 +113,14 @@ def test_no_timer_unit_is_shipped() -> None:
     assert timers == []
 
 
-#: The one JSON Lines reader: an `events` CLI's stdout and a gate's pytest report-log are JSON Lines,
-#: every line a whole document, read strictly (`records.json_lines`); any other per-line parse of
-#: output is scavenging.
-JSON_LINES_READER = ("records.py", "json_lines")
+#: The JSON readers: an `events` CLI's stdout and a gate's pytest report-log are JSON Lines, every
+#: line a whole document, read strictly (`records.json_lines`); a stored object log written back to
+#: back is read by `records.json_sequence`. Any other per-line parse or decoder scan is scavenging.
+#: The one reader of a documented stderr event contract: the GitHub App credential helper's single
+#: `key=value` line per request (`nousergon_lib.github_app`, "what a host's log alarm keys on"),
+#: which Git forwards and which carries no other channel (`process.credential_event`).
+JSON_READERS = frozenset({("records.py", "json_lines"), ("records.py", "json_sequence"),
+                          ("process.py", "credential_event")})
 PARSERS = frozenset({"loads", "model_validate_json", "validate_json"})
 OUTPUT = re.compile(r"\b(?:std(?:out|err)|err|errors|output)\b")
 
@@ -135,7 +139,7 @@ def text_scavenging(source: str, module: str = "x.py") -> list[str]:
                    and "splitlines(" in ast.unparse(node.value)
                    for target in node.targets if isinstance(target, ast.Name)}
     reader = {id(node) for function in ast.walk(tree) if isinstance(function, ast.FunctionDef)
-              and (module, function.name) == JSON_LINES_READER for node in ast.walk(function)}
+              and (module, function.name) in JSON_READERS for node in ast.walk(function)}
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             name = node.func.attr
@@ -143,7 +147,7 @@ def text_scavenging(source: str, module: str = "x.py") -> list[str]:
             if name in {"find", "rfind", "index", "rindex"} and isinstance(first, ast.Constant) \
                     and first.value in ("{", "["):
                 found.append(f"line {node.lineno}: {name}({first.value!r})")
-            if name == "raw_decode":
+            if name == "raw_decode" and id(node) not in reader:
                 found.append(f"line {node.lineno}: raw_decode")
             if name in {"compile", "search", "match", "fullmatch", "findall"} \
                     and isinstance(first, ast.Constant) and isinstance(first.value, str) \
@@ -154,7 +158,8 @@ def text_scavenging(source: str, module: str = "x.py") -> list[str]:
                 if name in PARSERS and (isinstance(node.args[0], ast.Subscript)
                                         or "splitlines" in argument or "[-1]" in argument):
                     found.append(f"line {node.lineno}: {name} over one line of output")
-                if name in {"search", "match", "fullmatch", "findall", "finditer"} and any(
+                if name in {"search", "match", "fullmatch", "findall", "finditer"} \
+                        and id(node) not in reader and any(
                         OUTPUT.search(ast.unparse(arg)) for arg in node.args):
                     found.append(f"line {node.lineno}: regex over process output")
         if isinstance(node, (ast.For, ast.comprehension)) and id(node) not in reader \
@@ -191,6 +196,8 @@ def test_the_text_scavenging_guard_catches_each_pattern_the_reviews_found() -> N
                            'name, _, d = (lines[-1] if lines else "").partition(":")\n')
     assert text_scavenging("GATE_STEP.search(stderr)\n")
     assert text_scavenging("PATTERN.search(proc.stdout)\n")
+    sequence = "import json\ndef json_sequence(text):\n    return json.JSONDecoder().raw_decode(text)\n"
+    assert text_scavenging(sequence) and not text_scavenging(sequence, "records.py")
     reader = "def json_lines(a, out):\n    return [a.validate_json(line) for line in out.splitlines()]\n"
     assert text_scavenging(reader) and not text_scavenging(reader, "records.py")
     assert text_scavenging(reader.replace("json_lines", "cli_rows"), "verdict.py")

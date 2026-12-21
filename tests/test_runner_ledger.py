@@ -38,9 +38,20 @@ def ledger() -> Ledger:
     with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute("DROP SCHEMA IF EXISTS praxis CASCADE")
         cur.execute("DROP SCHEMA IF EXISTS nousergon CASCADE")
+        cur.execute("DROP TABLE IF EXISTS test_gate_runs")
     store = Ledger(DSN)
     store.install()
     return store
+
+
+def test_gate_run_table_does_not_leak_across_ledger_fixtures(request: pytest.FixtureRequest) -> None:
+    assert DSN
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("CREATE TABLE IF NOT EXISTS test_gate_runs (run_id text PRIMARY KEY)")
+        cur.execute("INSERT INTO test_gate_runs (run_id) VALUES ('previous-fixture') ON CONFLICT DO NOTHING")
+
+    store = cast(Ledger, request.getfixturevalue("ledger"))
+    assert store.execute("SELECT to_regclass('test_gate_runs') AS table_name") == [{"table_name": None}]
 
 
 def issue(
@@ -159,7 +170,7 @@ def test_no_reviewer_waits_count_each_selection_per_lane_and_sweep_day(ledger: L
     ledger.record_selection(now - timedelta(days=1), {
         "result": "wait: no allowed drafter with an allowed reviewer",
         "drafters": ["codex"], "refusals": {"codex": None}})
-    report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0, agent_lanes=())
+    report = ledger.publish_daily(day, package_lines=0, agent_lanes=())
     assert report["no_reviewer_waits"] == {"codex": 2, "other": 1}
     assert ledger.daily(day - timedelta(days=1))["no_reviewer_waits"] == {"codex": 1}
 
@@ -641,7 +652,7 @@ def test_agent_jobs_no_configured_agent_lane_may_claim_are_counted_in_the_run_me
     assert _must_claim(ledger, lane="codex", visibilities=("public",), declined=("secrets",),
                        jobs=COMPLEXITIES).issue == 1  # the high job is claimable, so not counted
     day = ledger.calendar.day(datetime.now(UTC))
-    report = ledger.publish_daily(day, old_engine_lines=0, package_lines=0, agent_lanes=(public,))
+    report = ledger.publish_daily(day, package_lines=0, agent_lanes=(public,))
     assert (report["unclaimable_agent_jobs"], report["ready"]) == (2, 0)
     with pytest.raises(ValueError, match="agent lanes"):
         ledger.unclaimable_agent_jobs(({"jobs": every, "visibility": ["everyone"], "decline": []},))
@@ -1031,6 +1042,20 @@ def test_merge_ejected_a_merge_queue_ejection_is_needs_fix_and_retried(ledger: L
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
 
 
+@pytest.mark.reason("checks_red")
+def test_checks_red_a_required_check_failed_on_the_open_pull_request_is_needs_fix_and_retried(
+        ledger: Ledger) -> None:
+    """A pull request whose base branch's required check failed never merges: it settles now with
+    the failed checks named, instead of waiting for the stuck-merge alarm."""
+    waiting(ledger)
+    answer = {"state": "checks_red", "reason": "required checks red: checks"}
+    assert ledger.settle_merges(lambda _receipt: answer)["checks_red"] == 1
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix" and "required checks red: checks" in row["reason"]
+    assert row["history"][-1]["reason_code"] == "checks_red"
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+
+
 @pytest.mark.reason("found_done_refused")
 def test_found_done_refused_a_recorded_row_stops_for_an_agent_to_close(ledger: Ledger) -> None:
     """No runner path records this code since found-done closes on a green current-base gate
@@ -1087,7 +1112,8 @@ def test_merge_unknown_never_recorded_for_a_state_read_that_raised(ledger: Ledge
     def failing(_receipt: dict[str, Any]) -> dict[str, Any]:
         raise raised
 
-    assert ledger.settle_merges(failing) == {"merged": 0, "closed": 0, "ejected": 0, "unknown": 0, "open": 1}
+    assert ledger.settle_merges(failing) == {"merged": 0, "closed": 0, "ejected": 0, "checks_red": 0,
+                                             "unknown": 0, "open": 1}
     row = ledger.get("example/project", 1)
     assert row["stage"] == "pending_merge" and row["done_at"] is None
     assert row["reason"] == "reconcile retry: " + ("HTTP 502" if error == "GitHubError" else error)

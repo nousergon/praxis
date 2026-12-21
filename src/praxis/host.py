@@ -31,16 +31,19 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import redirect_stderr, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
+from urllib.parse import quote
 
 import yaml
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
 
-from praxis import adapters, github, intake, sandbox
+from praxis import adapters, alerts, deploy, github, intake, metrics, policy, records, sandbox
 from praxis.adapters import native_adapters
+from praxis.budget import host_meters
 from praxis.gate import exit_status, judge
 from praxis.ledger import Ledger
 from praxis.models import table
@@ -49,6 +52,7 @@ from praxis.process import (
     Refusal,
     WorkerProcess,
     configured_slots,
+    credential_failure,
     failure_summary,
     memory_room,
     seconds_until_tick,
@@ -66,10 +70,12 @@ from praxis.records import (
     GateHost,
     HostConfigSpec,
     app_grants,
+    declared_conditions,
     schema,
     validated,
 )
-from praxis.run import LandingCallbacks, draft_order, run_with_landing, runner
+from praxis.run import LandingCallbacks, LandingRoute, draft_order, run_with_landing, runner
+from praxis.store import S3
 from praxis.sweep_day import SweepCalendar
 
 #: The environment variable that carries the ledger DSN to the runner; the host resolves its value
@@ -80,8 +86,8 @@ TOKEN_ENV = "PRAXIS_GITHUB_TOKEN"
 #: The environment variable naming the host configuration when `--config` is not given.
 CONFIG_ENV = "PRAXIS_CONFIG"
 #: Directories under `state_root` the landing gate shares with the runner: its run spool (the
-#: runner stores it), its base cache and its host permits.
-GATE_RUNS, CI_CACHE, GATE_PERMITS = "gate-runs", "ci-cache", "gate-permits"
+#: runner stores it) and its host permits.
+GATE_RUNS, GATE_PERMITS = "gate-runs", "gate-permits"
 #: The tick: intake, and the wake of idle slots it leaves work for. Longer than the ledger
 #: database's idle suspend, so between ticks nothing keeps it awake.
 TICK_SECONDS = 1800
@@ -127,6 +133,11 @@ def hook(path: Path) -> list[str]:
     return [sys.executable, "-m", "praxis.host", "--config", str(path.resolve())]
 
 
+def checkout_url(repo: str) -> str:
+    """The one origin a routed repository's checkout has."""
+    return f"https://{GIT_HOST}/{repo}.git"
+
+
 def checkout_path(config: HostConfigSpec, repo: str) -> Path:
     """The one place a routed repository's checkout lives."""
     return Path(config["state_root"]) / "repos" / repo.split("/")[1]
@@ -134,11 +145,14 @@ def checkout_path(config: HostConfigSpec, repo: str) -> Path:
 
 @dataclass(frozen=True)
 class Step:
-    """A step kind the runner calls through a rendered hook, and its implementation. `key` is where
-    the hook is rendered: in the native settings for a host step, in each route that configures the
-    kind for a route step (`records.Route`; `{repo}` in `arguments` is that route's repository)."""
+    """A registered step kind and its implementation. A host or route step is called by the runner
+    through a rendered hook, and `key` is where that hook is rendered: in the native settings for a
+    host step, in each route that configures the kind for a route step (`records.Route`; `{repo}`
+    in `arguments` is that route's repository). A tick step is run by the serve loop's tick after
+    intake, in registry order, and `key` names its report; it is given the tick (`Tick`) as
+    `args.tick` and renders no hook."""
     key: str
-    scope: Literal["host", "route"]
+    scope: Literal["host", "route", "tick"]
     run: Callable[[HostConfigSpec, argparse.Namespace], dict[str, Any]]
     arguments: tuple[str, ...] = ()
     help: str = ""
@@ -150,17 +164,92 @@ def gate_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any
     return judge(gate_host(config, args.repo), args.base)
 
 
+@dataclass(frozen=True)
+class Tick:
+    """What a tick step is given: the tick's time, the ledger, and the reports of the steps before it."""
+    now: datetime
+    ledger: Ledger
+    reports: Mapping[str, Mapping[str, Any]]
+
+
 def close_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
     return github.close_issue(tracker_transport(config), config["tracker"], json.load(sys.stdin))
 
 
-#: The one registry of hooked step kinds. Rendering, dispatch and qualification read only this, so
-#: a hook is rendered exactly when this command runs it; a route step kind is accepted by the
-#: closed `records.Route` only once it is registered here (`records.ROUTE_SETTINGS`).
+def budget_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
+    return meters(config)
+
+
+def alert_intake_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
+    """File, update and close one tracker issue per alerting condition from the configured log."""
+    spec = config.get("signals", {}).get("alerts")
+    if spec is None:
+        return {"status": "not configured"}
+    moment = cast(Tick, args.tick)
+    routable = frozenset(repo.split("/")[1] for repo in config["routes"])
+
+    def emit(run: str, name: str, outcome: str, /, **_fields: object) -> None:
+        log(run, name, outcome, "praxis-serve")
+
+    tracker = github.IssueTracker(tracker_transport(config), config["tracker"], spec["label"])
+    return alerts.intake(spec, store=S3(config["region"]), tracker=tracker, routable=routable,
+                         emit=emit, now=moment.now)
+
+
+def policy_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
+    return authorize(config, json.load(sys.stdin))
+
+
+def queue_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
+    """A queue route's landing (a payload with no pull request yet) or its state."""
+    payload: dict[str, Any] = json.load(sys.stdin)
+    route = queue_routes(config)[str(payload["repo"])]
+    return route.state(payload) if "pull" in payload else route.land(payload)
+
+
+def quarantined(config: HostConfigSpec) -> int:
+    """How many spooled gate run records wait in quarantine for the operator: the drain moves a file
+    there when it is not a run record, and the operator deletes it after inspecting it."""
+    folder = Path(config["state_root"]) / GATE_RUNS / sandbox.QUARANTINE
+    return sum(1 for _ in folder.iterdir()) if folder.is_dir() else 0
+
+
+def alert_transport() -> metrics.Publish:
+    """The fleet's alert transport (`krepis.alerts.publish`, the host extra), imported on first use."""
+    return cast(metrics.Publish, importlib.import_module("krepis.alerts").publish)
+
+
+def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
+    """Measure what the tick saw, page each declared alert condition that holds, and rewrite the
+    console page (`metrics.tick`)."""
+    measured = config.get("signals", {}).get("metrics")
+    if measured is None:
+        return {"status": "not configured"}
+    moment, store = cast(Tick, args.tick), S3(config["region"])
+    conditions = declared_conditions(config.get("signals", {}))
+    budget = config.get("signals", {}).get("budget")
+    expected_meters: set[str] = {"draft", "review", *budget["lines"]} if budget is not None else set()
+    return metrics.tick(measured, conditions, moment.ledger, store.write, alert_transport(),
+                        meters=meters(config, moment.now)["models"], expected_meters=expected_meters,
+                        reports={**moment.reports, "gate_runs": {"quarantined": quarantined(config)}},
+                        now=moment.now)
+
+
+#: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and
+#: qualification read only this, so a hook is rendered exactly when this command runs it; a route
+#: step kind is accepted by the closed `records.Route` only once it is registered here
+#: (`records.ROUTE_SETTINGS`).
 STEPS: dict[str, Step] = {
     "close": Step("close_command", "host", close_step, help="close one tracker issue found done (stdin)"),
     "gate": Step("check", "route", gate_step, ("--repo", "{repo}", "--base", "{base}"),
                  help="the route's landing gate on the draft worktree (cwd)", status=exit_status),
+    "budget": Step("budget_command", "host", budget_step,
+                   help="every budget meter the runner reads (the budget adapter's hook)"),
+    "alert_intake": Step("alert_intake", "tick", alert_intake_step),
+    "policy": Step("policy_command", "host", policy_step, help="authorize one exact head (stdin)"),
+    "queue": Step("landing_command", "route", queue_step,
+                  help="land a queue route's pull request, or read its state (stdin)"),
+    "metrics": Step("metrics", "tick", metrics_step),
 }
 
 
@@ -168,6 +257,8 @@ def hooks(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, list[str]]
     """Pure. Every hook a host renders, by where it is rendered (`<key>` or `<repo> <key>`)."""
     found: dict[str, list[str]] = {}
     for name, step in STEPS.items():
+        if step.scope == "tick":
+            continue
         if step.scope == "host":
             found[step.key] = [*prefix, name, *step.arguments]
             continue
@@ -210,7 +301,6 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "worktrees": str(root / "worktrees"),
         "trace_spool": str(root / "trace-spool"),
         "gate_runs_spool": str(root / GATE_RUNS),
-        "ci_cache": str(root / CI_CACHE),
         "router_registry": str(root / "model-registry.yaml"),
         "gate_toolchain": interfaces["gate_toolchain"],
         "measure_tools": dict(interfaces["measure_tools"]),
@@ -220,7 +310,7 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
-                           "old_engine_files": [], "native": native}
+                           "native": native}
     return {**config["runner"], **top, "native": {**config["adapters"], **native}}
 
 
@@ -257,7 +347,7 @@ def gate_host(config: HostConfigSpec, repo: str) -> GateHost:
         settings["permit_wait_seconds"] = adapters["gate_permit_wait_seconds"]
     return GateHost.model_validate({
         "repo": repo, "gate": gate, "toolchain": config["interfaces"]["gate_toolchain"],
-        "cache": str(root / CI_CACHE), "permits": str(root / GATE_PERMITS), "spool": str(root / GATE_RUNS),
+        "permits": str(root / GATE_PERMITS), "spool": str(root / GATE_RUNS),
         "patterns": config.get("publication_patterns", {}), **settings})
 
 
@@ -323,7 +413,72 @@ def bind(config: HostConfigSpec) -> LandingCallbacks:
         return token(config, PUSH_MODE, str(payload["repo"]))
 
     return LandingCallbacks(github_token=step_token, tracker_repo=config["tracker"],
-                            tracker_transport=tracker_transport(config))
+                            tracker_transport=tracker_transport(config), routes=queue_routes(config))
+
+
+def repo_transport(config: HostConfigSpec, repo: str) -> github.Transport:
+    return github.http_transport(token(config, PUSH_MODE, repo), api=config.get("github_api", github.API))
+
+
+def redline_policy(config: HostConfigSpec) -> policy.PolicyReader:
+    def read(repo: str, base: str) -> policy.RedLinePolicy:
+        route = config["routes"][repo]
+        try:
+            transport = repo_transport(config, repo)
+        except Exception as exc:  # noqa: BLE001 - unavailable App grants fail closed as policy inputs.
+            reason = f"red-line policy transport unavailable ({type(exc).__name__})"
+            raise policy.Unavailable(reason) from None
+        return policy.target_rules(transport, repo, base, policy_file=route.get("policy_file"),
+                                   authority_inventory=route.get("authority_inventory"))
+    return read
+
+
+def branch_policy(config: HostConfigSpec, repo: str) -> policy.RedLinePolicy:
+    """Resolve a route's current base once for work that has no pull request yet."""
+    branch = config["routes"][repo].get("base", "main")
+    try:
+        transport = repo_transport(config, repo)
+        answer = transport("GET", f"/repos/{repo}/branches/{quote(branch, safe='')}", None)
+    except Exception as exc:  # noqa: BLE001 - an unreadable branch must refuse before drafting.
+        reason = f"red-line target base unavailable ({type(exc).__name__})"
+        raise policy.Unavailable(reason) from None
+    row: dict[str, object] = cast(dict[str, object], answer) if isinstance(answer, dict) else {}
+    commit = row.get("commit")
+    base = cast(dict[str, object], commit).get("sha") if isinstance(commit, dict) else None
+    if not isinstance(base, str) or not records.SHA.fullmatch(base):
+        problem = "invalid revision"
+        raise policy.Unavailable(f"red-line target base unavailable ({problem})")
+    return redline_policy(config)(repo, base)
+
+
+def authorize(config: HostConfigSpec, payload: dict[str, Any]) -> dict[str, Any]:
+    """The `policy` step: the authority check on one exact head (`policy.policy`)."""
+    repo, tracker = str(payload["repo"]), config["tracker"]
+
+    def read_issue(name: str, number: int) -> dict[str, Any]:
+        if name not in (tracker, tracker.split("/")[1]):
+            raise ValueError("unconfigured tracker")
+        return github.read_issue(tracker_transport(config), tracker, number)
+    return policy.policy(redline_policy(config), payload, root=checkout_path(config, repo),
+                         ready_label=config["intake"]["ready_label"],
+                         found_done_gate=config["adapters"].get("found_done_gate", False),
+                         read_issue=read_issue)
+
+
+def queue_routes(config: HostConfigSpec) -> dict[str, LandingRoute]:
+    """The routes that land through the repository's merge queue (`Route.queue`): their policy,
+    landing and state steps run here, over the repository's own push-mode token."""
+    def land(payload: dict[str, Any]) -> dict[str, Any]:
+        repo = str(payload["repo"])
+        message = adapters.commit_message(payload, dict(config["routes"][repo]))
+        return policy.land(redline_policy(config), repo_transport(config, repo), payload,
+                           root=checkout_path(config, repo), message=message)
+
+    def state(payload: dict[str, Any]) -> dict[str, Any]:
+        return policy.state(repo_transport(config, str(payload["repo"])), payload)
+
+    return {repo: LandingRoute(policy=lambda payload: authorize(config, payload), land=land, state=state)
+            for repo, route in config["routes"].items() if route.get("queue")}
 
 
 def environment(config: HostConfigSpec) -> str:
@@ -336,7 +491,7 @@ def environment(config: HostConfigSpec) -> str:
     return digest.hexdigest()[:16]
 
 
-def intake_config(config: HostConfigSpec) -> intake.Config:
+def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake.Config:
     settings = config["intake"]
     frozen = settings.get("frozen_list")
     return intake.Config(
@@ -345,13 +500,12 @@ def intake_config(config: HostConfigSpec) -> intake.Config:
         stale_after=timedelta(hours=settings["stale_after_hours"]),
         ready_label=settings["ready_label"], urgent_labels=tuple(settings.get("urgent_labels", ())),
         priority_labels=tuple(settings["priority_labels"]), unpushable=tuple(settings.get("unpushable", ())),
-        classifier_command=tuple(settings.get("classifier_command", ())),
         excluded_targets=frozenset(config.get("excluded", {})),
         frozen_list=Path(frozen) if frozen else None,
         frozen_adoption_note=settings.get("frozen_adoption_note", ""),
         max_issue_size=settings.get("max_issue_size", intake.DEFAULT_MAX_ISSUE_SIZE),
         base_refs={repo: f"refs/remotes/origin/{route.get('base', 'main')}"
-                   for repo, route in config["routes"].items()})
+                   for repo, route in config["routes"].items()}, classify=classify)
 
 
 def drafts(document: dict[str, Any], lane: str) -> bool:
@@ -359,17 +513,65 @@ def drafts(document: dict[str, Any], lane: str) -> bool:
     return lane in draft_order(document, datetime.now(UTC), table(document.get("models")))
 
 
+def failure_report(exc: BaseException) -> dict[str, Any]:
+    """Every tick step's failure fields: the masked summary and, when
+    a GitHub App token was refused or not minted, the sanitized `credential_<outcome>:<reason>` the
+    `credential-tick` condition pages."""
+    report: dict[str, Any] = {"error": failure_summary(exc)}
+    if (credential := credential_failure(exc)) is not None:
+        report["credential"] = f"{credential.code}:{credential.reason}"
+    return report
+
+
 def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[int, WorkerProcess],
-         lanes: dict[int, str]) -> dict[str, int]:
-    """Admit and requeue from the tracker, then wake the slots it left claimable work for."""
+         lanes: dict[int, str]) -> dict[str, Any]:
+    """Admit and requeue from the tracker and wake the slots it left claimable work for; then each
+    registered tick step (`STEPS`). Each step's failure is its own report and log line, so one
+    failed step never hides the next."""
     ledger = Ledger(os.environ[DSN_ENV], calendar=SweepCalendar(**document["sweep_day"]))
-    counts = intake.intake(intake_config(config), ledger, tracker_transport(config),
-                           environment=environment(config))
-    woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
-                         agent_jobs=bool(counts.get("agent jobs queued")),
-                         agent_lanes=document.get("agent_lanes") or [],
-                         drafts=lambda lane: drafts(document, lane))
-    return {**counts, "woken": woken}
+    now = datetime.now(UTC)
+    run_id = f"praxis-tick:{now:%Y%m%dT%H%M}"
+    reports: dict[str, dict[str, Any]] = {}
+
+    def step(name: str, run: Callable[[], dict[str, Any]]) -> None:
+        try:
+            reports[name] = {"outcome": "ok", **run()}
+        except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
+            reports[name] = {"outcome": "error", **failure_report(exc)}
+        log(run_id, name, str(reports[name].get("status", reports[name]["outcome"])), "praxis-serve")
+
+    # The landing policy classifies intake too; an unreadable one fails the tick (`policy.Unavailable`)
+    # rather than admitting work unclassified.
+    @cache
+    def current_policy(repo: str) -> policy.RedLinePolicy:
+        return branch_policy(config, repo)
+
+    classify = policy.issue_classifier(current_policy)
+
+    def admit() -> dict[str, Any]:
+        counts = intake.intake(intake_config(config, classify), ledger, tracker_transport(config),
+                               environment=environment(config))
+        woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
+                             agent_jobs=bool(counts.get("agent jobs queued")),
+                             agent_lanes=document.get("agent_lanes") or [],
+                             drafts=lambda lane: drafts(document, lane))
+        return {**counts, "woken": woken}
+
+    step("intake", admit)
+    for registered in STEPS.values():
+        if registered.scope == "tick":
+            context = argparse.Namespace(tick=Tick(now, ledger, dict(reports)))
+            step(registered.key, lambda run=registered.run, context=context: run(config, context))
+    return {**reports.pop("intake"), **reports}
+
+
+def meters(config: HostConfigSpec, now: datetime | None = None) -> dict[str, Any]:
+    """The `budget` step: every meter the runner's budget adapter reads (`budget.host_meters`). With
+    no budget inputs configured every meter is unknown, so no dollar-line or paced model is admitted."""
+    inputs = config.get("signals", {}).get("budget")
+    if inputs is None:
+        return {"models": {}}
+    return {"models": host_meters(inputs, S3(config["region"]), now or datetime.now(UTC))}
 
 
 def serve_record(config: HostConfigSpec) -> Path:
@@ -464,8 +666,8 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
         progress_at = written.get("progress_at")
         configured = list(written.get("workers", []))
     except (OSError, ValueError, KeyError, TypeError):
-        return {"mode": mode, "healthy": False, "pid": None, "live": False, "progress": False,
-                "started": False, "passed": False, "drained": False, "slots": [],
+        return {"mode": mode, "healthy": False, "pid": None, "release": None, "live": False,
+                "progress": False, "started": False, "passed": False, "drained": False, "slots": [],
                 "reason": "no readable serve record"}
     progress = fresh(progress_at, now, PROGRESS_SECONDS)
     window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
@@ -476,7 +678,8 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     backlog = sandbox.backlog(Path(config["state_root"]) / GATE_RUNS, now)
     drained = backlog.oldest_seconds is None or backlog.oldest_seconds <= window
     return {"mode": mode, "healthy": live and started if ready else live and progress and passed and drained,
-            "pid": pid, "live": live, "progress": progress, "started": started, "passed": passed,
+            "pid": pid, "release": written.get("release"), "live": live, "progress": progress,
+            "started": started, "passed": passed,
             "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0),
             "drained": drained, "spool_files": backlog.files,
             "oldest_spool_age_seconds": backlog.oldest_seconds}
@@ -498,33 +701,90 @@ def beat(config: HostConfigSpec, cloudwatch: object | None = None,
     return {"outcome": "ok" if state["healthy"] else "unhealthy", **state}
 
 
-def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
+def protection_refusals(config: HostConfigSpec) -> list[str]:
+    """Probe each route using the same repository App grant as the landing step."""
+    refused: list[str] = []
+    for repo, route in sorted(config["routes"].items()):
+        branch = route.get("target", "main")
+        try:
+            transport = github.http_transport(token(config, PUSH_MODE, repo),
+                                              api=config.get("github_api", github.API))
+            if not github.required_checks(transport, repo=repo, branch=branch):
+                refused.append(f"protection {repo}/{branch}: no required status checks")
+        except Exception as exc:  # noqa: BLE001 - credential and API failures both refuse startup.
+            refused.append(f"protection {repo}/{branch}: {failure_summary(exc)}")
+    return refused
+
+
+def programs(document: Mapping[str, Any]) -> dict[str, Path]:
+    """Every agent program a listed model runs (the first word of each of its `*_argv`): the CLIs
+    another installer puts on the host, such as a pinned agent CLI."""
+    rows: dict[str, Any] = document.get("models") or {}
+    listed = {*document.get("draft", []), *document.get("review", [])}
+    return {f"model {name}.{key}": Path(str(cast(list[object], argv)[0]))
+            for name, row in sorted(rows.items()) if name in listed
+            for key, argv in sorted(row.items()) if key.endswith("_argv") and isinstance(argv, list) and argv}
+
+
+def active(unit: str) -> bool:
+    ran = subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False, timeout=30)
+    return ran.returncode == 0
+
+
+def qualify(config: HostConfigSpec, path: Path, *,
+            is_active: Callable[[str], bool] = active) -> dict[str, Any]:
     """Whether this installation can run, without a model call or a database write: the
-    configuration validates, every interface another installer owns is present, the credential
-    helper is installed beside this interpreter, and every routed checkout exists."""
+    configuration validates and every rendered hook dispatches; every interface another installer
+    owns is usable as what it is (each program an executable regular file, the gate toolchain a
+    directory, each declared service active); every routed checkout is a git work tree; and the
+    red-line policy for each routed target reads at its base. Programs are checked with
+    access(2) as the identity running this command, so the deploy runs it as the worker."""
     check(path)
     rendered = hooks(config, hook(path))
-    unrunnable = sorted(where for where, argv in rendered.items() if not dispatches(argv[len(hook(path)):]))
+    missing = [f"hook {where}" for where, argv in sorted(rendered.items())
+               if not dispatches(argv[len(hook(path)):])]
     interfaces = config["interfaces"]
     tools = cast(dict[str, str], interfaces["measure_tools"])
-    needed = {"gate_toolchain": Path(interfaces["gate_toolchain"]),
-              "router_command": Path(interfaces["router_command"][0]),
-              "credential_helper": Path(credential_helper(config).split(" ", 1)[0]),
-              **{f"measure_tools.{name}": Path(tool) for name, tool in tools.items()},
-              **{f"checkout {repo}": checkout_path(config, repo) / ".git" for repo in config["routes"]}}
-    # A bare program name is found on PATH; any other path must exist.
-    missing = sorted(name for name, need in needed.items()
-                     if not (shutil.which(str(need)) if len(need.parts) == 1 else need.exists()))
-    missing += [f"hook {where}" for where in unrunnable]
+    executables = {"router_command": Path(interfaces["router_command"][0]),
+                   "credential_helper": Path(credential_helper(config).split(" ", 1)[0]),
+                   **{f"measure_tools.{name}": Path(tool) for name, tool in tools.items()},
+                   **programs(config["runner"])}
+    # A bare program name is found on PATH (which itself requires an executable); any other path
+    # must be a regular file this identity may execute: present but unusable is not installed.
+    missing += sorted(name for name, need in executables.items()
+                      if not (shutil.which(str(need)) if len(need.parts) == 1
+                              else need.is_file() and os.access(need, os.X_OK)))
+    if not Path(interfaces["gate_toolchain"]).is_dir():
+        missing.append("gate_toolchain")
+    for repo in config["routes"]:  # the identity `checkout` established, re-read as the worker
+        try:
+            adapters.verify_checkout(checkout_path(config, repo), checkout_url(repo))
+        except Refusal as exc:
+            missing.append(f"checkout {repo}: {exc}")
+    missing += [f"service {unit}" for unit in interfaces.get("services", []) if not is_active(unit)]
+    if not missing:
+        for repo in config["routes"]:
+            try:
+                branch_policy(config, repo)
+            except policy.Unavailable as exc:
+                missing.append(f"landing: {repo}: {exc}")
+    if not missing:
+        missing.extend(protection_refusals(config))
     return {"qualified": not missing, "missing": missing}
 
 
 def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | None = None) -> int:
     """The always-on service: start each configured slot within the memory its cgroup allows,
     restart one that exits, run the tick on its grid and beat each minute. SIGTERM stops every slot
-    after its item in hand, beating while they drain."""
+    after its item in hand, beating while they drain. Its record names the configuration file this
+    process started from, resolved through any link once (`release`), so a deployer can tell an
+    older process still running from the release it linked since."""
     config = load(path)
+    if refused := protection_refusals(config):
+        log("praxis-startup", "protection", json.dumps(refused), "praxis-serve")
+        raise Refusal("; ".join(refused))
     os.environ[DSN_ENV] = dsn(config)
+    release = os.path.realpath(path)
 
     def slot(index: int, lane: str) -> subprocess.Popen[bytes]:
         return subprocess.Popen([*hook(path), "work", "--lane", lane, "--slot", str(index)])
@@ -544,25 +804,30 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                              room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS, spawn=start)
         if (grid := time.time() // TICK_SECONDS) > last_tick:
             try:
-                outcome = "ok: " + json.dumps(tick(config, document, processes, lanes), sort_keys=True)
-                progress_at, failed_ticks = time.time(), 0
+                # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
+                report = tick(config, document, processes, lanes)
+                outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
             except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
-                outcome, failed_ticks = "error: " + failure_summary(exc), failed_ticks + 1
+                report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
+            if report["outcome"] == "ok":
+                progress_at, failed_ticks = time.time(), 0
+            else:
+                failed_ticks += 1
             log(f"praxis-tick:{int(grid)}", "intake", outcome, "praxis-serve")
             last_tick = grid
         alive = sum(process.poll() is None for process in processes.values())
         workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
         prune(config, lanes)
-        record(config, {"slots": len(lanes), "workers": workers, "alive": alive, "held": held,
-                        "tick": int(last_tick), "tick_outcome": outcome, "progress_at": progress_at,
-                        "failed_ticks": failed_ticks, "draining": False})
+        record(config, {"release": release, "slots": len(lanes), "workers": workers, "alive": alive,
+                        "held": held, "tick": int(last_tick), "tick_outcome": outcome,
+                        "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": False})
         STOP.wait(LOOP_SECONDS)
     for process in processes.values():
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
     # Draining keeps the record fresh, so a long item in hand never reads as a dead service.
     while alive := sum(process.poll() is None for process in processes.values()):
-        record(config, {"workers": workers, "alive": alive, "progress_at": progress_at,
+        record(config, {"release": release, "workers": workers, "alive": alive, "progress_at": progress_at,
                         "failed_ticks": failed_ticks, "draining": True})
         time.sleep(LOOP_SECONDS)
     return 0
@@ -613,7 +878,7 @@ def checkout(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     failed: dict[str, str] = {}
     for repo, route in config["routes"].items():
         try:
-            done[repo] = str(adapters.checkout(f"https://{GIT_HOST}/{repo}.git", checkout_path(config, repo),
+            done[repo] = str(adapters.checkout(checkout_url(repo), checkout_path(config, repo),
                                                base=route.get("base", "main"), helper=helper))
         except Exception as exc:  # noqa: BLE001 - reported by type; the next run retries.
             failed[repo] = failure_summary(exc)
@@ -638,7 +903,16 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("health", help="whether every slot is progressing (read only)").add_argument(
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
     steps.add_parser("qualify", help="whether this installation can run (exit status)")
+    deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
+    deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
+    deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
+    deploy_step.add_argument("--alarm", type=Path,
+                             help="with --contract: check this CloudWatch alarm definition (JSON) against it")
+    deploy_step.add_argument("--namespace",
+                             help="with --contract and no --config: the heartbeat_metric namespace")
     for name, step in STEPS.items():
+        if step.scope == "tick":
+            continue
         hooked = steps.add_parser(name, help=step.help)
         for index, argument in enumerate(step.arguments):
             if argument.startswith("--"):
@@ -665,6 +939,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.step == "config" and args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
         return 0
+    if args.step == "deploy" and (args.alarm or args.namespace) and not args.contract:
+        parser.error("--alarm and --namespace apply only to deploy --contract")
+    if args.step == "deploy" and args.namespace:
+        if args.config is not None:  # one home: with a configuration, its heartbeat namespace
+            parser.error("--namespace replaces --config; give one")
+        return deploy.describe(args.namespace, args.alarm)
     if args.config is None:
         parser.error(f"--config or ${CONFIG_ENV} is required")
     path = Path(args.config)
@@ -672,6 +952,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         # One home for the region: every AWS client here and in each child reads it from this.
         region = load(path)["region"]
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = region
+    if args.step == "deploy" and args.contract:
+        return deploy.describe(load(path)["heartbeat_metric"]["namespace"], args.alarm)
+    if args.step == "deploy":
+        return deploy.main(load(path), render=args.render)
     if args.step == "serve":
         signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
         return serve(path)

@@ -1,0 +1,352 @@
+"""The measurement pass: the declared conditions' one evaluator, and one tick over a real ledger."""
+from __future__ import annotations
+
+import io
+import json
+import re
+import secrets
+import subprocess
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import redirect_stdout
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, get_args
+
+import pytest
+from nousergon_lib import github_app
+from test_runner_ledger import _must_claim, issue  # pyright: ignore[reportPrivateUsage]
+from test_runner_ledger import ledger as ledger
+
+from praxis import host, metrics, process
+from praxis.adapters import GitAdapters
+from praxis.budget import Meter
+from praxis.ledger import AGENT_JOB_FAILED, Ledger, ReasonCode
+from praxis.process import CommandFailed
+from praxis.records import (
+    ALERT_CONDITIONS,
+    GATE_REASON_CODES,
+    METRICS,
+    AlertCondition,
+    HostConfigSpec,
+    MetricsSpec,
+    StepFailure,
+    default_conditions,
+    validated,
+)
+from praxis.run import chain_error
+
+LINK = "https://console.example/page/metrics"
+#: Deployment-shaped values are generated per run, so no fixture reads as a real bucket.
+STORE = f"s3://{secrets.token_hex(4)}/"
+SPEC: MetricsSpec = {"component": "praxis", "page": f"{STORE}page.json", "link": LINK, "source": "producer"}
+MODELS = {"m": {"transport": "cli", "meter": "pace", "visibility": ["public"], "family": "f",
+                "draft_argv": ["m"], "review_argv": ["m"]}}
+
+
+@pytest.fixture(autouse=True)
+def fresh_schema() -> None:
+    """Each test's ledger is a new schema, so the once-per-process column install runs again."""
+    metrics._INSTALLED.clear()  # pyright: ignore[reportPrivateUsage]
+
+
+def declared(rows: dict[str, dict[str, Any]]) -> dict[str, AlertCondition]:
+    return validated(ALERT_CONDITIONS, {name: {"dedup_minutes": 360, "action": "Act.", **row}
+                                        for name, row in rows.items()})
+
+
+def keys(conditions: dict[str, AlertCondition], found: dict[str, object]) -> list[str]:
+    return [row["key"] for row in metrics.evaluate(conditions, found, {}, LINK)]
+
+
+def test_a_chain_error_no_gate_rule_names_pages_the_rest_condition_and_a_named_one_does_not() -> None:
+    """Every chain failure pages exactly once: by its gate rule when one names its code, else by the
+    catch-all. Without `rest`, an unclassified failure pages nothing or pages twice."""
+    conditions = declared({
+        "gate-permit": {"metric": "chain_24h", "match": "^gate_permit_wait_expired$", "above": 0},
+        "adapter-value-error": {"metric": "chain_24h", "match": "python exited 1: ValueError", "above": 0},
+        "chain-errors": {"metric": "chain_24h", "rest": True, "above": 0}})
+    assert keys(conditions, {"chain_24h": {"gate_permit_wait_expired": 2}}) == ["gate-permit"]
+    assert keys(conditions, {"chain_24h": {"lease expired": 1}}) == ["chain-errors"]
+    assert keys(conditions, {"chain_24h": {"adapter command failed: python exited 1: ValueError x": 1}}) == [
+        "adapter-value-error"]
+
+
+def test_a_higher_budget_level_silences_the_lower_one_for_the_same_meter_only() -> None:
+    conditions = declared({
+        "budget-80": {"metric": "budget_used_pct", "each": True, "at_least": 80},
+        "budget-100": {"metric": "budget_used_pct", "each": True, "at_least": 100,
+                       "supersedes": ["budget-80"]}})
+    found: dict[str, object] = {"budget_used_pct": {"a": 100.0, "b": 85.0, "c": 10}}
+    assert keys(conditions, found) == ["budget-100:a", "budget-80:b"]
+
+
+@pytest.mark.parametrize(("readings", "expected"), [
+    ({"known": 90}, {"budget-80:known", "budget-100-unmeasured:missing"}),
+    ({}, {"budget-100-unmeasured:known", "budget-100-unmeasured:missing"}),
+])
+def test_missing_configured_budget_meters_page_while_known_meters_still_evaluate(
+        readings: dict[str, int], expected: set[str]) -> None:
+    conditions = declared({
+        "budget-80": {"metric": "budget_used_pct", "each": True, "at_least": 80},
+        "budget-100": {"metric": "budget_used_pct", "each": True, "at_least": 100,
+                       "supersedes": ["budget-80"]}})
+    rows = metrics.evaluate(conditions, {"budget_used_pct": readings}, {}, LINK,
+                            expected_meters={"known", "missing"})
+    assert {row["key"] for row in rows} == expected
+
+
+def test_a_supersession_chain_silences_the_lower_levels_and_its_top_condition_still_fires() -> None:
+    """Suppression may never empty a firing set: over the load-checked DAG, the top of a chain that
+    all fires is kept, and a lower level fires alone when the higher ones do not."""
+    conditions = declared({
+        "stall-1h": {"metric": "stall_minutes", "at_least": 60},
+        "stall-3h": {"metric": "stall_minutes", "at_least": 180, "supersedes": ["stall-1h"]},
+        "stall-1d": {"metric": "stall_minutes", "at_least": 1440, "supersedes": ["stall-3h"]}})
+    assert keys(conditions, {"stall_minutes": 2000}) == ["stall-1d"]
+    assert keys(conditions, {"stall_minutes": 200}) == ["stall-3h"]
+    assert keys(conditions, {"stall_minutes": 61}) == ["stall-1h"]
+
+
+def test_an_unmeasured_or_misshapen_fact_pages_its_condition_unmeasured_never_quiet() -> None:
+    """A condition whose fact was absent paged nothing unless it declared `unmeasured_action`, so a
+    metric the producer never emitted read as healthy. Every condition now pages `-unmeasured`,
+    with its own action or the generic one, and never as zero."""
+    conditions = declared({
+        "stranded": {"metric": "runner.unclaimable_agent_jobs", "above": 0, "unmeasured_action": "Check."},
+        "intake-failed": {"metric": "alert_intake.status", "equals": "error"}})
+    assert keys(conditions, {}) == ["intake-failed-unmeasured", "stranded-unmeasured"]
+    assert keys(conditions, {"runner.unclaimable_agent_jobs": "3", "alert_intake.status": 1}) == [
+        "intake-failed-unmeasured", "stranded-unmeasured"]
+    rows = metrics.evaluate(conditions, {"runner.unclaimable_agent_jobs": 0}, {}, LINK)
+    assert "Restore what measures alert_intake.status." in str(rows[0]["message"])
+    assert keys(conditions, {"runner.unclaimable_agent_jobs": 0, "alert_intake.status": "ok"}) == []
+    assert keys(conditions, {"runner.unclaimable_agent_jobs": 1, "alert_intake.status": "error"}) == [
+        "intake-failed", "stranded"]
+
+
+def test_a_parked_agent_job_pages_its_inner_code_when_declared_else_agent_job_failed() -> None:
+    conditions = declared({
+        "spec_blocked": {"metric": "needs_fix_24h", "match": "^(agent_job_failed:)?spec_blocked$",
+                         "above": 0},
+        "agent_job_failed": {"metric": "needs_fix_24h", "match": "^agent_job_failed", "rest": True,
+                             "above": 0}})
+    blocked = metrics.needs_fix_key(AGENT_JOB_FAILED + "spec_blocked: the producer contract is missing")
+    other = metrics.needs_fix_key(AGENT_JOB_FAILED + "unrecognised failure")
+    assert keys(conditions, {"needs_fix_24h": {blocked: 1}}) == ["spec_blocked"]
+    assert keys(conditions, {"needs_fix_24h": {other: 1}}) == ["agent_job_failed"]
+
+
+@pytest.mark.parametrize("row", [{"metric": "chain_24h", "above": 1, "equals": "y"}, {"metric": "chain_24h"},
+                                 {"metric": "chain_24h", "above": 1, "match": "("},
+                                 {"metric": "never_emitted", "above": 0},
+                                 {"metric": "stall_minutes", "above": 0, "each": True},
+                                 {"metric": "intake.outcome", "equals": True}])
+def test_a_condition_that_could_never_fire_or_fires_ambiguously_is_refused(row: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="condition"):
+        declared({"c": row})
+
+
+def test_packaged_alert_conditions_cannot_reference_retired_names() -> None:
+    # The package loader validates the condition keys and metrics against the closed schema and registry.
+    reasons: set[str] = set(get_args(ReasonCode))
+    credential_prefix = "credential_"
+    credentials = {code for code in reasons if code.startswith(credential_prefix)}
+    code_names = {
+        "chain_24h": set(GATE_REASON_CODES) | credentials,
+        "needs_fix_24h": reasons | {metrics.PROPOSAL_REVIEW_REFUSED},
+    }
+    chain_patterns = {str(CommandFailed("python", 1, "ValueError"))}
+    if credentials:
+        chain_patterns.add(f"^{credential_prefix}")
+    for name, condition in default_conditions().items():
+        metric, match = condition["metric"], condition.get("match")
+        if match and metric in code_names and (metric != "chain_24h" or match not in chain_patterns):
+            # Inspect every identifier, including alternatives in a regex that can still fire.
+            unknown = set(re.findall(r"[\w-]+", match)) - code_names[metric]
+            assert not unknown, f"{name} references unknown {metric} codes: {sorted(unknown)}"
+        for action in (condition["action"], condition.get("unmeasured_action", "")):
+            unknown = set(re.findall(r"<([^<>]+)>", action)) - HostConfigSpec.__annotations__.keys()
+            assert not unknown, f"{name} references unknown host config keys: {sorted(unknown)}"
+
+
+class Store:
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.files = files
+
+    def read(self, url: str) -> bytes:
+        return self.files[url]
+
+    def keys(self, prefix: str) -> list[str]:
+        return sorted(url for url in self.files if url.startswith(prefix))
+
+    def write(self, url: str, body: bytes) -> None:
+        self.files[url] = body
+
+
+def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(ledger: Ledger) -> None:
+    """Work ready for four hours with no landing pages the stall from the ledger alone (no state
+    carried between ticks), the sweep day's columns are written, and the page names the alert."""
+    assert ledger.admit(issue(1)) == "admitted"
+    ledger.execute("UPDATE praxis.issue_ledger SET since=now()-interval '4 hours'")
+    conditions = declared({
+        "stalled": {"metric": "stall_minutes", "at_least": 180},
+        "budget": {"metric": "budget_used_pct", "each": True, "at_least": 80, "dedup_minutes": 1440}})
+    store, sent = Store({}), list[dict[str, object]]()
+
+    def publish(message: str, **fields: object) -> None:
+        sent.append({"message": message, **fields})
+    line: Meter = {"line_usd": 10.0, "spent_usd": 9.0, "period_start": "2026-01-01T00:00:00+00:00"}
+    meters = {"line": line, "draft": {}}
+    reports = {"intake": {"outcome": "ok", "stale needs_fix": 2}, "gate_runs": {"quarantined": 0}}
+    summary = metrics.tick(SPEC, conditions, ledger, store.write, publish, meters=meters, reports=reports,
+                           now=datetime.now(UTC))
+    assert summary["alerts"] == ["producer:budget:line", "producer:stalled"]
+    assert [s["dedup_key"] for s in sent] == summary["alerts"] and sent[1]["dedup_window_min"] == 360
+    day = ledger.execute(
+        "SELECT praxis_claims, praxis_stale_needs_fix, praxis_family FROM praxis.sweep_day")[0]
+    assert (day["praxis_claims"], day["praxis_stale_needs_fix"]) == (0, 2)
+    assert day["praxis_family"]["budget_used_pct"] == {"line": 90.0}
+    page = json.loads(store.files[SPEC["page"]])
+    assert page["status"] == "error"  # the day's runner record is unmeasured: unknown, never ok
+    assert {r["table"] for r in page["rows"]} >= {"day", "alert", "family", "policy-status"}
+    assert datetime.fromisoformat(page["generated_utc"]) > datetime.now(UTC) - timedelta(minutes=1)
+    # The registry is the producer's: on a fresh ledger every registered fact of the pass's own is
+    # measured in its shape except the two whose source holds no record yet.
+    found, _ = metrics.facts(ledger, datetime.now(UTC), meters, reports)
+    unmeasured = {m for m, kind in METRICS.items()
+                  if kind.step is None and not metrics.measured(m, found.get(m))}
+    assert unmeasured == {"runner.unclaimable_agent_jobs", "gate_runs_age_minutes"}
+
+
+class Unauthorized(BaseHTTPRequestHandler):
+    """A Git host that answers every request with a credential challenge."""
+
+    def do_GET(self) -> None:
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="git"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def git_host() -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Unauthorized)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/example/app.git"
+    server.shutdown()
+
+
+def _worker_failure(ledger: Ledger, number: int, step: Callable[[], object]) -> None:
+    """One worker step failing in its child (`process.run_step`), read back by the parent as
+    `run.CommandAdapters` does, and recorded on item `number` as the runner records a chain error."""
+    child = io.StringIO()
+    with redirect_stdout(child):
+        assert process.run_step(step) == 1
+    failure = StepFailure.model_validate_json(child.getvalue())
+    parent = CommandFailed("python", 1, failure.failure, credential=failure.credential)
+    why, evidence = chain_error("draft", parent)
+    ledger.admit(issue(number))
+    ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=why,
+                   chain_error=True, evidence=evidence)
+
+
+def test_credential_event_reads_fields_and_keeps_the_last_valid_failure() -> None:
+    stderr = (
+        "git-credential-github-app: op=get mode=push repo=app outcome=refused reason=repo_not_allowed\n"
+        "git-credential-github-app: op=token mode=tracker outcome=mint_failed reason=mint status=403\n"
+        "git-credential-github-app: op=get mode=push repo=app outcome=issued\n"
+        "git-credential-github-app: op=get mode=push outcome=refused reason=not-valid!\n"
+    )
+    found = process.credential_event(stderr)
+    assert found is not None
+    assert (found.outcome, found.reason) == ("mint_failed", "mint")
+    assert process.credential_event("unrelated: outcome=refused reason=mint") is None
+
+
+@pytest.mark.reason("credential_refused")
+@pytest.mark.reason("credential_mint_failed")
+def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport_without_the_token(
+        ledger: Ledger, tmp_path: Path, git_host: str, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """lib#649: a deploy datapoint observes only the deploy mode, so a worker push or tick-step token
+    the App refused or could not mint read as a bare `git exited 128` or tick error and paged
+    nothing. Every mode's failure is one class (`nousergon_lib.github_app.CredentialError`, or the
+    helper's event for a Git command); its sanitized outcome and reason reach the alert transport
+    through the packaged conditions, and no token or provider text does."""
+    token = "ghs_" + secrets.token_hex(18)
+    # A worker push: Git's helper refuses the repository (its one event on stderr).
+    helper = tmp_path / "git-credential-github-app"
+    event = "git-credential-github-app: op=get mode=push repo=app outcome=refused reason=repo_not_allowed"
+    helper.write_text(f"#!/bin/sh\n# {token}\ncat >/dev/null\necho '{event}' >&2\nexit 1\n")
+    helper.chmod(0o755)
+    tree = tmp_path / "tree"
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run(["git", "init", "-q", str(tree)], check=True)
+    subprocess.run(["git", *identity, "commit", "-q", "--allow-empty", "-m", "x"], cwd=tree, check=True)
+    with pytest.raises(CommandFailed) as pushed:
+        GitAdapters({"timeout_seconds": 30, "models": MODELS}).git(
+            tree, "-c", "credential.helper=", "-c", f"credential.helper={helper}", "push", git_host,
+            "HEAD:refs/heads/b")
+
+    def push() -> object:
+        raise pushed.value
+    _worker_failure(ledger, 1, push)
+    # A worker's in-process token: the real mint fails, and GitHub's error body echoes the token.
+    grants = github_app.CredentialConfig.model_validate({
+        "owner": "example", "ssm_prefix": f"/{secrets.token_hex(4)}/",
+        "modes": {"issues": {"permissions": {"issues": "write"}, "repositories": ["tracker"]}}})
+
+    def provider_error(**_: object) -> str:
+        raise github_app.GitHubAppTokenError(f"HTTP 401: {token} rejected", status=401)
+    monkeypatch.setattr(github_app, "installation_token", provider_error)
+    _worker_failure(ledger, 2, lambda: github_app.mode_token(grants, "issues", "tracker"))
+    # The tick's tracker token, refused before any mint.
+    with pytest.raises(github_app.CredentialError) as tracker:
+        github_app.mode_token(grants, "issues", "other")
+    reports: dict[str, dict[str, object]] = {
+        "intake": {"outcome": "error", **host.failure_report(tracker.value)}}
+    # A registered tick step's token, whose provider answers with a body that is not JSON and
+    # echoes the token.
+    def malformed_response(*_: object, **_kwargs: object) -> io.BytesIO:
+        return io.BytesIO(f"Expecting value: {token}".encode())
+
+    def provider_response(**_: object) -> str:
+        return github_app.mint_installation_token(
+            app_id="test", installation_id="test", private_key_pem="fixture").token
+
+    def jwt_fixture(*_: object) -> str:
+        return "fixture"
+
+    monkeypatch.setattr(github_app, "build_app_jwt", jwt_fixture)
+    monkeypatch.setattr(github_app, "_safe_urlopen", malformed_response)
+    monkeypatch.setattr(github_app, "installation_token", provider_response)
+    with pytest.raises(github_app.CredentialError) as malformed:
+        github_app.mode_token(grants, "issues", "tracker")
+    reports["alert_intake"] = {"outcome": "error", **host.failure_report(malformed.value)}
+    assert [ledger.get("example/project", n)["history"][-1]["reason_code"] for n in (1, 2)] == [
+        "credential_refused", "credential_mint_failed"]
+
+    store, sent = Store({}), list[dict[str, object]]()
+
+    def publish(message: str, **fields: object) -> None:
+        sent.append({"message": message, **fields})
+    metrics.tick(SPEC, default_conditions(), ledger, store.write, publish, meters={}, reports=reports,
+                 now=datetime.now(UTC))
+    # One page per failure class: the step's token failure pages once, as credential-tick.
+    assert [str(s["dedup_key"]) for s in sent if "alert_intake" in str(s["dedup_key"])] == [
+        "producer:credential-tick:alert_intake:credential_mint_failed:malformed"]
+    assert sorted(str(s["dedup_key"]) for s in sent if "credential" in str(s["dedup_key"])) == [
+        "producer:credential-refused:credential_mint_failed:mint",
+        "producer:credential-refused:credential_refused:repo_not_allowed",
+        "producer:credential-tick:alert_intake:credential_mint_failed:malformed",
+        "producer:credential-tick:intake:credential_refused:repo_not_allowed"]
+    journal = capsys.readouterr()
+    history = ledger.execute("SELECT history FROM praxis.issue_ledger")
+    published = json.dumps([sent, journal.out, journal.err, history,
+                            {k: v.decode() for k, v in store.files.items()}], default=str)
+    assert token not in published and "rejected" not in published and "password" not in published

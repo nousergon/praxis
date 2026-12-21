@@ -45,6 +45,7 @@ ReasonCode = Literal[
     "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_rounds_exhausted",
     "review_findings", "review_unavailable",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
+    "credential_refused", "credential_mint_failed",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -121,6 +122,11 @@ DONE_UNPROVEN = "done_unproven"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
+    #: The GitHub App credential helper refused the token (`run.chain_error`): the grants or the
+    #: route configuration are wrong, so every claim would fail the same way until a person fixes them.
+    "credential_refused": (r"^[a-z_]+: credential_refused: ", PARK),
+    #: The token could not be minted (the provider or the key store failed): nothing about the item.
+    "credential_mint_failed": (r"^[a-z_]+: credential_mint_failed: ", UNCOUNTED),
     "adopt_stopped": ("^" + ADOPT_STOPPED, PARK),
     "adopt_refreshed": (r"^adopt_refreshed$", UNCOUNTED),
     "adopt_conflicted": (r"^adopt_conflicted: ", PARK),
@@ -1122,15 +1128,15 @@ class Ledger:
                       limit: int = 100) -> dict[str, int]:
         """Act on each pending pull request from GitHub's own state (`inspect(receipt)`, given the
         row's receipt with its repository, pull number and any adoption): merged is
-        landed; closed unmerged is needs_fix; a queue ejection is needs_fix; still open waits; an
-        answered unknown state or a missing pull number is a refusal with its reason, never landed.
-        A read that raised gave no answer, so the item keeps waiting with `RECONCILE_RETRY` and its
+        landed; closed unmerged, a queue ejection or a required check red is needs_fix; still open
+        waits; an answered unknown state or a missing pull number is a refusal with its reason, never
+        landed. A read that raised gave no answer, so the item keeps waiting with `RECONCILE_RETRY` and its
         error class, and the next pass reads GitHub again: an outcome is only ever read, never
         inferred from a failed read (2026-12-15: a merged pull request was parked `merge_unknown`
         because the operator's tracker close raised after GitHub reported it merged). A read that
         never answers keeps the row at `pending_merge`, where the operator's stuck-merge alarm
         sees it. Returns the count of each state acted on (open included)."""
-        counts = {"merged": 0, "closed": 0, "ejected": 0, "unknown": 0, "open": 0}
+        counts = {"merged": 0, "closed": 0, "ejected": 0, "checks_red": 0, "unknown": 0, "open": 0}
         for row in self.pending(limit):
             self._inspected(row)
             receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
@@ -1190,6 +1196,9 @@ class Ledger:
             elif state == "ejected":
                 why = f"merge queue ejected the pull request: {url}"
                 counts["ejected"] += self._settle_merge(row, "needs_fix", why, "ejected")
+            elif state == "checks_red":
+                why = f"{CHECKS_REFUSED}: {why}: {url}"
+                counts["checks_red"] += self._settle_merge(row, "needs_fix", why, "checks_red")
             else:
                 why = f"pull request state unknown: {why or state}"
                 counts["unknown"] += self._settle_merge(row, "needs_fix", why, "unknown")
@@ -1381,14 +1390,14 @@ class Ledger:
                                     lane_field("decline")) + """)
             """, (ENGINE, TO_AGENT, json.dumps([dict(lane) for lane in lanes])))[0]["n"]
 
-    def publish_daily(self, day: date, *, old_engine_lines: int, package_lines: int,
+    def publish_daily(self, day: date, *, package_lines: int,
                       agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, Any]:
         """Write to the shared nightly table without replacing another producer's columns.
         `agent_lanes` (`Runner.agent_lanes`: every agent-job filter the routing allows) has no
         default: the stranded agent-job count (`unclaimable_agent_jobs`) is only true against them."""
-        if old_engine_lines < 0 or package_lines < 0:
+        if package_lines < 0:
             raise ValueError("line counts must be measured nonnegative integers")
-        report = {**self.daily(day), "old_engine_lines": old_engine_lines, "package_lines": package_lines,
+        report = {**self.daily(day), "package_lines": package_lines,
                   "unclaimable_agent_jobs": self.unclaimable_agent_jobs(agent_lanes)}
         start, _ = self.calendar.bounds(day)
         self._execute("""

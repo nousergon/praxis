@@ -61,7 +61,7 @@ def test_a_claimless_pass_publishes_the_daily_record(
         """`runner`'s signature; this pass never reaches the adapters it would build."""
         return Claimless()
 
-    def record_day(self: Ledger, day: date, *, old_engine_lines: int, package_lines: int,
+    def record_day(self: Ledger, day: date, *, package_lines: int,
                    agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, object]:
         """`publish_daily`'s signature, recording the day it would have written."""
         published.append(day)
@@ -73,7 +73,7 @@ def test_a_claimless_pass_publishes_the_daily_record(
     config.write_text(json.dumps({
         "dsn_env": "PRAXIS_TEST_DSN", "command_timeout_seconds": 1, "lease_seconds": 64,
         "sweep_day": {"timezone_name": "UTC", "start_hour": 0},
-        "commands": {}, "old_engine_files": [], **ORDERS}))
+        "commands": {}, **ORDERS}))
     monkeypatch.setenv("PRAXIS_TEST_DSN", "postgres://unused-lazy")
     monkeypatch.setattr(sys, "argv", ["praxis-run", "--config", str(config), "--lane", "codex"])
     assert main() == 0
@@ -150,7 +150,7 @@ def test_a_worker_pass_writes_its_report_as_one_typed_document(
     def bare_runner(config: dict[str, object], args: argparse.Namespace) -> Pass:
         return Pass()
 
-    def no_day(self: Ledger, day: date, *, old_engine_lines: int, package_lines: int,
+    def no_day(self: Ledger, day: date, *, package_lines: int,
                agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, object]:
         return {}
 
@@ -159,7 +159,7 @@ def test_a_worker_pass_writes_its_report_as_one_typed_document(
     config, result = tmp_path / "config.json", tmp_path / "result.json"
     config.write_text(json.dumps({"dsn_env": "PRAXIS_TEST_DSN", "command_timeout_seconds": 1,
                                   "lease_seconds": 64, "sweep_day": {"timezone_name": "UTC", "start_hour": 0},
-                                  "commands": {}, "old_engine_files": [], **ORDERS}))
+                                  "commands": {}, **ORDERS}))
     monkeypatch.setenv("PRAXIS_TEST_DSN", "postgres://unused-lazy")
     monkeypatch.setattr(sys, "argv", ["praxis-run", "--config", str(config), "--result-file", str(result)])
     assert main() == 1

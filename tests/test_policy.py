@@ -1,0 +1,263 @@
+"""What may land: the shared red-line classifier over the operator's policy file (`policy`)."""
+import base64
+import json
+import subprocess
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from praxis import policy
+from praxis.github import GitHubError
+
+REPO = "example/ops"
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+
+def commit(root: Path, path: str, text: str, message: str) -> str:
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text(text)
+    git(root, "add", path)
+    git(root, "commit", "-qm", message)
+    return git(root, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def setup(tmp_path: Path) -> tuple[Path, Path, str]:
+    """The red-line policy file, and a target repository at its first commit."""
+    root = tmp_path / "root"
+    git(tmp_path, "init", "-q", "-b", "main", str(root))
+    for key, value in (("user.name", "Example"), ("user.email", "test@example.invalid")):
+        git(root, "config", key, value)
+    (tmp_path / "redline.yaml").write_text("schema_version: 1\nguard_code: [scripts/guard.py]\n"
+                                           "authority_paths: ['cost_gate/*']\n")
+    return tmp_path / "redline.yaml", root, commit(root, "README.md", "x\n", "start")
+
+
+def local_policy(redline: Path) -> policy.PolicyReader:
+    def read(repo: str, base: str) -> policy.RedLinePolicy:
+        try:
+            return policy.load_policy(redline)
+        except ValueError as exc:
+            raise policy.Unavailable(f"red-line policy unreadable ({type(exc).__name__})") from None
+    return read
+
+
+def verdict(redline: Path, root: Path, base: str, head: str) -> dict[str, Any]:
+    change = {"repo": REPO, "base": base, "head": head, "tracker_repo": "tracker", "tracker_issue": 1}
+    return policy.policy(local_policy(redline), change,
+                         root=root, ready_label="ready", found_done_gate=False,
+                         read_issue=lambda repo, number: {"state": "open", "labels": [{"name": "ready"}]})
+
+
+def test_an_ordinary_change_lands_and_a_red_line_is_reported_from_the_policy_file(
+        setup: tuple[Path, Path, str]) -> None:
+    """A red line (a trailer, an authority-bearing path, guard code) is reported and still allowed:
+    the merge queue's required checks, not Praxis, hold it for approval."""
+    redline, root, base = setup
+    plain = commit(root, "app.py", "x = 1\n", "plain")
+    assert verdict(redline, root, base, plain) == {"head": plain, "allowed": True, "red_line": ""}
+    declared = commit(root, "app.py", "x = 2\n", "declared\n\nRed-line: 1")
+    assert verdict(redline, root, plain, declared)["red_line"].startswith("red line 1")
+    bearing = commit(root, "cost_gate/rule.py", "y = 1\n", "cost gate")
+    found = verdict(redline, root, declared, bearing)
+    assert found["allowed"] is True and "authority-bearing" in found["red_line"]
+    guard = commit(root, "scripts/guard.py", "z = 1\n", "guard")
+    assert "red line 3" in verdict(redline, root, bearing, guard)["red_line"]
+
+
+def test_an_unreadable_policy_file_refuses_the_head_instead_of_landing_it(
+        setup: tuple[Path, Path, str]) -> None:
+    redline, root, base = setup
+    redline.write_text("schema_version: 2\n")
+    refused = verdict(redline, root, base, commit(root, "app.py", "x = 1\n", "plain"))
+    assert refused["allowed"] is False and refused["reason"].startswith("red-line policy unreadable (")
+
+
+def test_intake_marks_red_line_work_from_the_landing_policy_and_an_unreadable_one_fails_the_tick(
+        setup: tuple[Path, Path, str]) -> None:
+    """Intake reads the same policy file as landing, so an issue is marked by the rules its draft
+    will land under; one it cannot read raises, failing the tick."""
+    redline, _, base = setup
+    classify = policy.issue_classifier(lambda repo: local_policy(redline)(repo, base))
+    assert classify(REPO, ["scripts/guard.py"], "t", "", []) == ["red_line"]
+    assert classify(REPO, ["cost_gate/rule.py"], "t", "", []) == ["red_line"]
+    assert classify(REPO, ["app.py"], "t", "", ["ready"]) == []
+    redline.write_text("schema_version: 2\n")
+    with pytest.raises(policy.Unavailable):
+        classify(REPO, ["app.py"], "t", "", ["ready"])
+
+
+class FakeGitHub:
+    """A queue repository's pull request and GitHub's auto-merge answer."""
+
+    def __init__(self, head: str, *, refuse: bool = False) -> None:
+        self.head, self.refuse = head, refuse
+        self.body, self.armed = "", False
+        self.contexts = ["ci"]
+        self.conclusion = "success"
+
+    def __call__(self, method: str, path: str, body: object) -> Any:
+        if path.startswith(f"/repos/{REPO}/pulls?state=all"):
+            return []
+        if method == "POST" and path == f"/repos/{REPO}/pulls":
+            self.body = str(cast(dict[str, object], body)["body"])
+            return {"number": 7, "html_url": "https://x/7"}
+        if path == f"/repos/{REPO}/pulls/7":
+            return {"number": 7, "node_id": "N", "state": "open", "head": {"sha": self.head},
+                    "base": {"ref": "main"}, "auto_merge": {} if self.armed else None}
+        if path.startswith(f"/repos/{REPO}/rules/branches/main?"):
+            return [{"type": "required_status_checks", "parameters": {
+                "required_status_checks": [{"context": context} for context in self.contexts]}}]
+        if path == f"/repos/{REPO}/branches/main":
+            return {"protection": {"required_status_checks": {"contexts": []}}}
+        if "/check-runs?" in path:
+            return {"check_runs": [{"name": "ci", "status": "completed", "conclusion": self.conclusion}]}
+        if "/statuses?" in path:
+            return []
+        if "/timeline" in path:
+            return []
+        if path == "/graphql" and "disablePullRequestAutoMerge" in str(body):
+            self.armed = False
+            return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
+        if path == "/graphql" and not self.refuse:
+            self.armed = True
+            return {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": {}}}}}
+        if path == "/graphql":
+            return {"errors": [{"message": "no"}]}
+        raise AssertionError(path)
+
+
+def payload(base: str, head: str, marks: list[str] | None = None) -> dict[str, Any]:
+    return {"repo": REPO, "base": base, "head": head, "target": "main", "branch": "praxis/c",
+            "specification": {"marks": marks or []}}
+
+
+@pytest.mark.parametrize("message", ["plain", "declared\n\nRed-line: 1"])
+def test_a_queue_landing_writes_its_red_line_trailer_and_enables_auto_merge_once(
+        setup: tuple[Path, Path, str], message: str) -> None:
+    """Red line or not, GitHub is handed the pull request at once; the trailer is what the merge
+    queue's red-line check reads."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", message)
+    gh = FakeGitHub(head)
+    receipt = policy.land(local_policy(redline), gh, payload(base, head), root=root,
+                          message="Implement x\n\nTracker: t")
+    red = message != "plain"
+    assert gh.armed and receipt["auto_merge"] is True and receipt["reviewed_red_line"] is red
+    assert ("Red-line: 1" in gh.body) is red
+    assert policy.state(gh, {**payload(base, head), **receipt}) == {"state": "open"}
+    gh.head = "e" * 40
+    assert policy.state(gh, {**payload(base, head), **receipt}) == {
+        "state": "ejected", "reason": "pull request no longer matches the recorded head"}
+
+
+def test_queue_refuses_unprotected_landing_and_disarms_when_its_required_check_fails(
+        setup: tuple[Path, Path, str]) -> None:
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    gh.contexts = []
+    item = payload(base, head)
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    assert not gh.armed and not receipt["auto_merge"]
+    assert policy.state(gh, {**item, **receipt}) == {
+        "state": "unknown", "reason": "its base branch requires no status check: main",
+    }
+
+    gh.contexts = ["ci"]
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    assert gh.armed
+    gh.conclusion = "failure"
+    assert policy.state(gh, {**item, **receipt}) == {
+        "state": "checks_red", "reason": "required checks red: ci",
+    }
+    assert not gh.armed
+
+
+def test_an_unreadable_or_unclassified_range_lands_as_red_line_3(setup: tuple[Path, Path, str]) -> None:
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    policy.land(local_policy(redline), gh, payload(base, head, ["unclassified"]),
+                root=root, message="Implement x")
+    assert "Red-line: 3" in gh.body
+    redline.write_text("schema_version: 2\n")
+    gh = FakeGitHub(head)
+    policy.land(local_policy(redline), gh, payload(base, head), root=root, message="Implement x")
+    assert "Red-line: 3" in gh.body
+
+
+def test_github_refusing_auto_merge_fails_the_landing_step(setup: tuple[Path, Path, str]) -> None:
+    """No receipt claims a hand-over GitHub refused: the step fails, and the runner's step-failure
+    path reports it."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    with pytest.raises(GitHubError, match="GitHub refused auto-merge"):
+        policy.land(local_policy(redline), FakeGitHub(head, refuse=True), payload(base, head),
+                    root=root, message="x")
+    assert policy.state(lambda method, path, body: {"head": None}, {**payload(base, head), "pull": 7}) == {
+        "state": "unknown"}
+
+
+
+@pytest.mark.parametrize("inventory_present", [True, False])
+def test_target_authority_only_path_and_missing_inventory_use_the_exact_base(
+        setup: tuple[Path, Path, str], inventory_present: bool) -> None:
+    _, root, base = setup
+    head = commit(root, "role/authority-only.txt", "x", "plain")
+
+    def read(method: str, path: str, body: object) -> object:
+        assert method == "GET" and path.endswith(f"?ref={base}")
+        if "/contents/redline-policy.yaml?" in path:
+            data = "schema_version: 1"
+        elif inventory_present:
+            data = json.dumps({"schema": "never-merge-sets/1", "authority_bearing_repo": REPO,
+                               "authority_bearing_paths": ["role/authority-only.txt"],
+                               "repo_authority_bearing_paths": {}})
+        else:
+            raise GitHubError("HTTP 404", 404)
+        return {"type": "file", "encoding": "base64", "content": base64.b64encode(data.encode()).decode()}
+
+    def rules(repo: str, revision: str) -> policy.RedLinePolicy:
+        return policy.target_rules(read, repo, revision, authority_inventory="authority.json")
+
+    found = policy.policy(rules, {**payload(base, head), "tracker_repo": "tracker", "tracker_issue": 1},
+                          root=root, ready_label="ready", found_done_gate=False,
+                          read_issue=lambda repo, number: {"state": "open", "labels": [{"name": "ready"}]})
+    assert found["red_line"].startswith("red line 3")
+    assert found["allowed"] is inventory_present
+    if inventory_present:
+        assert "authority-bearing" in found["red_line"]
+    else:
+        assert "authority inventory unreadable" in found["reason"]
+
+
+
+def test_unreadable_range_refuses_with_a_red_line_and_the_cause(tmp_path: Path) -> None:
+    change = {**payload("a" * 40, "b" * 40), "tracker_repo": "tracker", "tracker_issue": 1}
+    def unavailable_issue(repo: str, number: int) -> dict[str, Any]:
+        pytest.fail("the unreadable range must refuse first")
+
+    result = policy.policy(lambda repo, sha: policy.DEFAULT_POLICY, change, root=tmp_path,
+                           ready_label="ready", found_done_gate=False, read_issue=unavailable_issue)
+    assert result["allowed"] is False
+    assert result["reason"] == "the range could not be classified (CalledProcessError)"
+    assert result["red_line"].startswith("red line 3")
+
+
+
+def test_only_an_undeclared_and_absent_policy_uses_the_release_default() -> None:
+    base = "a" * 40
+
+    def absent(method: str, path: str, body: object) -> object:
+        if path == f"/repos/{REPO}/git/commits/{base}":
+            return {"sha": base}
+        raise GitHubError("HTTP 404", 404)
+
+    assert policy.target_rules(absent, REPO, base) == policy.DEFAULT_POLICY
+    with pytest.raises(policy.Unavailable, match="red-line policy unreadable"):
+        policy.target_rules(absent, REPO, base, policy_file=policy.DEFAULT_FILE)

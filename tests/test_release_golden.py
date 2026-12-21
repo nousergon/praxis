@@ -108,7 +108,10 @@ def test_release_golden(ledger: Ledger, repository: Repository) -> None:
     assert head == row["reviewed_sha"] == row["receipt"]["head"]
     assert git(remote, "show", f"{head}:example.txt") == "after"
     assert gate_log.read_text().splitlines() == [head, head]
-    assert [method for method, _, _ in queue.calls] == ["POST", "GET", "GET", "POST", "PUT", "GET"]
+    # Read both GitHub result surfaces before handing the reviewed head to the queue.
+    assert [method for method, _, _ in queue.calls] == [
+        "POST", "GET", "GET", "GET", "GET", "GET", "POST", "PUT", "GET"]
+    assert "/check-runs?" in queue.calls[4][1] and "/statuses?" in queue.calls[5][1]
 
     # Substitute only the IDs from this run. A wrong reference stays different.
     claim = row["history"][2]["run"]

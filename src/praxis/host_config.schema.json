@@ -50,6 +50,173 @@
       "title": "AdapterSettings",
       "type": "object"
     },
+    "AlertCondition": {
+      "additionalProperties": false,
+      "description": "One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the\nregistered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least` or\n`equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default\nevery entry), or pages each one (`each`); `rest` takes the matching entries no other condition\non the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,\nelse a generic restore action: missing data is never quiet.",
+      "properties": {
+        "above": {
+          "title": "Above",
+          "type": "number"
+        },
+        "action": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Action",
+          "type": "string"
+        },
+        "at_least": {
+          "title": "At Least",
+          "type": "number"
+        },
+        "dedup_minutes": {
+          "minimum": 1,
+          "title": "Dedup Minutes",
+          "type": "integer"
+        },
+        "each": {
+          "title": "Each",
+          "type": "boolean"
+        },
+        "equals": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "Equals"
+        },
+        "match": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Match",
+          "type": "string"
+        },
+        "metric": {
+          "minLength": 1,
+          "title": "Metric",
+          "type": "string"
+        },
+        "rest": {
+          "title": "Rest",
+          "type": "boolean"
+        },
+        "supersedes": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Supersedes",
+          "type": "array"
+        },
+        "unmeasured_action": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Unmeasured Action",
+          "type": "string"
+        }
+      },
+      "required": [
+        "metric",
+        "dedup_minutes",
+        "action"
+      ],
+      "title": "AlertCondition",
+      "type": "object"
+    },
+    "AlertIntakeSpec": {
+      "additionalProperties": false,
+      "description": "The alert intake pass (`alerts.run_alert_intake`): the alert log, the published observability\nregistry it resolves senders against, and how condition issues are labelled on the tracker.",
+      "properties": {
+        "apply": {
+          "title": "Apply",
+          "type": "boolean"
+        },
+        "author": {
+          "minLength": 1,
+          "title": "Author",
+          "type": "string"
+        },
+        "exceptions": {
+          "items": {
+            "$ref": "#/$defs/AlertKey"
+          },
+          "title": "Exceptions",
+          "type": "array"
+        },
+        "label": {
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        },
+        "log": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "Log",
+          "type": "string"
+        },
+        "person_label": {
+          "minLength": 1,
+          "title": "Person Label",
+          "type": "string"
+        },
+        "priority_label": {
+          "minLength": 1,
+          "title": "Priority Label",
+          "type": "string"
+        },
+        "ready_labels": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Ready Labels",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "registry": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "Registry",
+          "type": "string"
+        }
+      },
+      "required": [
+        "log",
+        "registry",
+        "label",
+        "author",
+        "ready_labels",
+        "person_label",
+        "priority_label",
+        "apply"
+      ],
+      "title": "AlertIntakeSpec",
+      "type": "object"
+    },
+    "AlertKey": {
+      "additionalProperties": false,
+      "description": "One (component, condition) the alert intake does not act on: the operator's exception.",
+      "properties": {
+        "component": {
+          "minLength": 1,
+          "title": "Component",
+          "type": "string"
+        },
+        "condition": {
+          "minLength": 1,
+          "title": "Condition",
+          "type": "string"
+        }
+      },
+      "required": [
+        "component",
+        "condition"
+      ],
+      "title": "AlertKey",
+      "type": "object"
+    },
     "AppIdentity": {
       "additionalProperties": false,
       "description": "Which GitHub App the host acts as and where its credentials are kept (an SSM parameter name\nprefix, never a value); `nousergon_lib.github_app.CredentialConfig` validates them.",
@@ -77,26 +244,196 @@
       "title": "AppIdentity",
       "type": "object"
     },
-    "CiCheck": {
+    "BudgetInputs": {
       "additionalProperties": false,
-      "description": "A trusted-base workflow step the landing gate runs (`gate.GateRunner.ci_red`).",
+      "description": "Where the budget step reads each meter's evidence (`budget.host_meters`).",
       "properties": {
-        "step": {
-          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-          "title": "Step",
-          "type": "string"
+        "credit": {
+          "$ref": "#/$defs/CreditLine"
         },
-        "workflow": {
-          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
-          "title": "Workflow",
+        "lines": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SpendLine"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Lines",
+          "type": "object"
+        },
+        "pacing": {
+          "$ref": "#/$defs/Pacing"
+        },
+        "plan_usage": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "Plan Usage",
           "type": "string"
         }
       },
       "required": [
-        "workflow",
-        "step"
+        "pacing",
+        "plan_usage",
+        "credit",
+        "lines"
       ],
-      "title": "CiCheck",
+      "title": "BudgetInputs",
+      "type": "object"
+    },
+    "CreditLine": {
+      "additionalProperties": false,
+      "description": "A recurring prepaid line: the ledger snapshot its proxy publishes, and the line itself. A\nsnapshot counts only when it names one of the line's monthly periods with this ceiling.",
+      "properties": {
+        "ceiling_microusd": {
+          "exclusiveMinimum": 0,
+          "title": "Ceiling Microusd",
+          "type": "integer"
+        },
+        "period_start_day": {
+          "maximum": 28,
+          "minimum": 1,
+          "title": "Period Start Day",
+          "type": "integer"
+        },
+        "snapshot": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "Snapshot",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot",
+        "ceiling_microusd",
+        "period_start_day"
+      ],
+      "title": "CreditLine",
+      "type": "object"
+    },
+    "Deploy": {
+      "additionalProperties": false,
+      "description": "How `praxis deploy` installs this host: the one definition of the worker's identity, the\nrelease root (`releases/`, `venvs/`, `current`, `previous`, `activation.json`)\nand the units rendered from them.",
+      "properties": {
+        "group": {
+          "minLength": 1,
+          "title": "Group",
+          "type": "string"
+        },
+        "health_seconds": {
+          "minimum": 0,
+          "title": "Health Seconds",
+          "type": "integer"
+        },
+        "home": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Home",
+          "type": "string"
+        },
+        "python": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Python",
+          "type": "string"
+        },
+        "release": {
+          "$ref": "#/$defs/DeployRelease"
+        },
+        "root": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Root",
+          "type": "string"
+        },
+        "service": {
+          "patternProperties": {
+            "^[A-Z][A-Za-z]+$": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Service",
+          "type": "object"
+        },
+        "source": {
+          "$ref": "#/$defs/DeploySource"
+        },
+        "unit": {
+          "patternProperties": {
+            "^[A-Z][A-Za-z]+$": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Unit",
+          "type": "object"
+        },
+        "user": {
+          "minLength": 1,
+          "title": "User",
+          "type": "string"
+        }
+      },
+      "required": [
+        "user",
+        "group",
+        "home",
+        "root",
+        "python",
+        "release",
+        "source"
+      ],
+      "title": "Deploy",
+      "type": "object"
+    },
+    "DeployRelease": {
+      "additionalProperties": false,
+      "description": "The Praxis release a host runs: its version and the SHA-256 of its published host lock\n(`praxis-host.lock`), which pins every transitive package by hash, the wheel's own included.",
+      "properties": {
+        "lock_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Lock Sha256",
+          "type": "string"
+        },
+        "version": {
+          "pattern": "^[0-9]+(?:\\.[0-9]+)*(?:\\.post[0-9]+)?$",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "lock_sha256"
+      ],
+      "title": "DeployRelease",
+      "type": "object"
+    },
+    "DeploySource": {
+      "additionalProperties": false,
+      "description": "The operator's configuration repository: fetched by `praxis deploy`, checked out on the host.",
+      "properties": {
+        "branch": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Branch",
+          "type": "string"
+        },
+        "checkout": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Checkout",
+          "type": "string"
+        },
+        "config": {
+          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
+          "title": "Config",
+          "type": "string"
+        },
+        "repository": {
+          "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
+          "title": "Repository",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repository",
+        "checkout",
+        "config"
+      ],
+      "title": "DeploySource",
       "type": "object"
     },
     "HeartbeatMetric": {
@@ -125,15 +462,6 @@
       "additionalProperties": false,
       "description": "Tracker admission policy (`intake.Config`): labels from highest to lowest priority.",
       "properties": {
-        "classifier_command": {
-          "items": {
-            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Classifier Command",
-          "type": "array"
-        },
         "frozen_adoption_note": {
           "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
           "title": "Frozen Adoption Note",
@@ -211,6 +539,14 @@
           },
           "minItems": 1,
           "title": "Router Command",
+          "type": "array"
+        },
+        "services": {
+          "items": {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+            "type": "string"
+          },
+          "title": "Services",
           "type": "array"
         }
       },
@@ -304,6 +640,80 @@
       "title": "MeasureTools",
       "type": "object"
     },
+    "MetricsSpec": {
+      "additionalProperties": false,
+      "description": "The tick's measurement pass (`metrics.tick`): its declared conditions, page record and alert\nsource.",
+      "properties": {
+        "alert_conditions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/AlertCondition"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Alert Conditions",
+          "type": "object"
+        },
+        "component": {
+          "minLength": 1,
+          "title": "Component",
+          "type": "string"
+        },
+        "link": {
+          "pattern": "^https://[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]+(?![\\s\\S])",
+          "title": "Link",
+          "type": "string"
+        },
+        "page": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "Page",
+          "type": "string"
+        },
+        "source": {
+          "minLength": 1,
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "component",
+        "page",
+        "link",
+        "source"
+      ],
+      "title": "MetricsSpec",
+      "type": "object"
+    },
+    "Pacing": {
+      "additionalProperties": false,
+      "description": "The pace a plan window or credit line is spent at (`budget.evaluate`).",
+      "properties": {
+        "daily_allowance_points": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Daily Allowance Points",
+          "type": "number"
+        },
+        "pace_cap_percent": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Pace Cap Percent",
+          "type": "number"
+        },
+        "pace_hours": {
+          "exclusiveMinimum": 0,
+          "title": "Pace Hours",
+          "type": "number"
+        }
+      },
+      "required": [
+        "pace_cap_percent",
+        "pace_hours",
+        "daily_allowance_points"
+      ],
+      "title": "Pacing",
+      "type": "object"
+    },
     "PolicyCell": {
       "additionalProperties": false,
       "description": "An annotation on one (model, complexity, visibility) cell; it never changes pairing.",
@@ -376,6 +786,11 @@
       "additionalProperties": false,
       "description": "One target repository's route. Only what differs from the default is written: the base and\ntarget branch default to `main`.",
       "properties": {
+        "authority_inventory": {
+          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
+          "title": "Authority Inventory",
+          "type": "string"
+        },
         "base": {
           "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
           "title": "Base",
@@ -384,8 +799,17 @@
         "gate": {
           "$ref": "#/$defs/RouteGate"
         },
+        "policy_file": {
+          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
+          "title": "Policy File",
+          "type": "string"
+        },
         "public": {
           "title": "Public",
+          "type": "boolean"
+        },
+        "queue": {
+          "title": "Queue",
           "type": "boolean"
         },
         "target": {
@@ -404,30 +828,13 @@
     },
     "RouteGate": {
       "additionalProperties": false,
-      "description": "A route's landing gate (`gate.host`), run on this host: its steps in gate order, the box\nprecheck's argv (exactly when `box` is a step), the test roots CI collects and the CI lint and\ntyping steps read from the repository's trusted base.",
+      "description": "A route's landing gate (`gate.host`), run on this host: its steps in gate order and the test\nroots CI collects.",
       "properties": {
-        "box": {
-          "items": {
-            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Box",
-          "type": "array"
-        },
-        "ci_checks": {
-          "items": {
-            "$ref": "#/$defs/CiCheck"
-          },
-          "title": "Ci Checks",
-          "type": "array"
-        },
         "steps": {
           "items": {
             "enum": [
               "publication",
               "credentials",
-              "box",
               "tests"
             ],
             "type": "string"
@@ -463,26 +870,6 @@
           },
           "title": "Agent Lanes",
           "type": "array"
-        },
-        "alert_intake": {
-          "additionalProperties": {
-            "$ref": "#/$defs/JsonValue"
-          },
-          "propertyNames": {
-            "minLength": 1
-          },
-          "title": "Alert Intake",
-          "type": "object"
-        },
-        "budget": {
-          "additionalProperties": {
-            "$ref": "#/$defs/JsonValue"
-          },
-          "propertyNames": {
-            "minLength": 1
-          },
-          "title": "Budget",
-          "type": "object"
         },
         "canary": {
           "items": {
@@ -614,6 +1001,72 @@
       "title": "RunnerSettings",
       "type": "object"
     },
+    "Signals": {
+      "additionalProperties": false,
+      "description": "The inputs of the host's budget step, alert intake and measurement pass; each step whose\ninput is absent is not configured (no meter known, no intake, no measurement).",
+      "properties": {
+        "alerts": {
+          "$ref": "#/$defs/AlertIntakeSpec"
+        },
+        "budget": {
+          "$ref": "#/$defs/BudgetInputs"
+        },
+        "metrics": {
+          "$ref": "#/$defs/MetricsSpec"
+        }
+      },
+      "title": "Signals",
+      "type": "object"
+    },
+    "SpendLine": {
+      "additionalProperties": false,
+      "description": "One model row's monthly dollar line (UTC calendar month) and where its reading is published.\n`provider_billing` reads one object of the provider's billed cents for the month;\n`expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line.",
+      "properties": {
+        "max_age_hours": {
+          "exclusiveMinimum": 0,
+          "maximum": 48,
+          "title": "Max Age Hours",
+          "type": "number"
+        },
+        "monthly_line_usd": {
+          "minimum": 0,
+          "title": "Monthly Line Usd",
+          "type": "number"
+        },
+        "provider": {
+          "minLength": 1,
+          "title": "Provider",
+          "type": "string"
+        },
+        "reading": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "Reading",
+          "type": "string"
+        },
+        "reserve_usd": {
+          "minimum": 0,
+          "title": "Reserve Usd",
+          "type": "number"
+        },
+        "source": {
+          "enum": [
+            "provider_billing",
+            "expense_rollup"
+          ],
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "reading",
+        "monthly_line_usd",
+        "reserve_usd",
+        "max_age_hours"
+      ],
+      "title": "SpendLine",
+      "type": "object"
+    },
     "SweepDaySettings": {
       "additionalProperties": false,
       "description": "The sweep calendar day (`sweep_day.SweepCalendar`).",
@@ -691,6 +1144,9 @@
     "adapters": {
       "$ref": "#/$defs/AdapterSettings"
     },
+    "deploy": {
+      "$ref": "#/$defs/Deploy"
+    },
     "dsn_parameter": {
       "pattern": "^(?:/[A-Za-z0-9_.-]+)+(?![\\s\\S])",
       "title": "Dsn Parameter",
@@ -755,6 +1211,9 @@
     },
     "runner": {
       "$ref": "#/$defs/RunnerSettings"
+    },
+    "signals": {
+      "$ref": "#/$defs/Signals"
     },
     "state_root": {
       "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",

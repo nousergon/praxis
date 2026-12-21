@@ -59,7 +59,9 @@ jobs:
           echo "url=$review" >> "$GITHUB_OUTPUT"
       - uses: actions/attest@v4
         with:
-          subject-path: candidate/${{ steps.candidate.outputs.wheel }}
+          subject-path: |
+            candidate/${{ steps.candidate.outputs.wheel }}
+            candidate/praxis-host.lock
           create-storage-record: false
       - name: Publish tested wheel and verify immutability
         env:
@@ -84,7 +86,7 @@ jobs:
             printf -- '- [Exact main CI](%s/%s/actions/runs/%s/attempts/%s)\n- [Cross-family review](%s)\n' \
               "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$CI_RUN" "$CI_ATTEMPT" "$REVIEW_URL"
           } > release-notes.md
-          gh release create "$tag" "candidate/$WHEEL" candidate/praxis-wheel.json \
+          gh release create "$tag" "candidate/$WHEEL" candidate/praxis-wheel.json candidate/praxis-host.lock \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "Praxis $VERSION" --notes-file release-notes.md
           python src/praxis/release_channel.py verify-release "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
             "$tag" "$WHEEL" "sha256:$DIGEST"
