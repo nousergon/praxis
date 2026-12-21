@@ -39,7 +39,7 @@ from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
 
-from praxis import adapters, alerts, deploy, github, intake, sandbox
+from praxis import adapters, alerts, deploy, github, intake, policy, sandbox
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
 from praxis.gate import exit_status, judge
@@ -70,7 +70,7 @@ from praxis.records import (
     schema,
     validated,
 )
-from praxis.run import LandingCallbacks, draft_order, run_with_landing, runner
+from praxis.run import LandingCallbacks, LandingRoute, draft_order, run_with_landing, runner
 from praxis.store import S3
 from praxis.sweep_day import SweepCalendar
 
@@ -187,6 +187,17 @@ def alert_intake_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[
                          emit=emit, now=moment.now)
 
 
+def policy_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
+    return authorize(config, json.load(sys.stdin))
+
+
+def queue_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
+    """A queue route's landing (a payload with no pull request yet) or its state."""
+    payload: dict[str, Any] = json.load(sys.stdin)
+    route = queue_routes(config)[str(payload["repo"])]
+    return route.state(payload) if "pull" in payload else route.land(payload)
+
+
 #: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and
 #: qualification read only this, so a hook is rendered exactly when this command runs it; a route
 #: step kind is accepted by the closed `records.Route` only once it is registered here
@@ -198,6 +209,9 @@ STEPS: dict[str, Step] = {
     "budget": Step("budget_command", "host", budget_step,
                    help="every budget meter the runner reads (the budget adapter's hook)"),
     "alert_intake": Step("alert_intake", "tick", alert_intake_step),
+    "policy": Step("policy_command", "host", policy_step, help="authorize one exact head (stdin)"),
+    "queue": Step("landing_command", "route", queue_step,
+                  help="land a queue route's pull request, or read its state (stdin)"),
 }
 
 
@@ -362,7 +376,54 @@ def bind(config: HostConfigSpec) -> LandingCallbacks:
         return token(config, PUSH_MODE, str(payload["repo"]))
 
     return LandingCallbacks(github_token=step_token, tracker_repo=config["tracker"],
-                            tracker_transport=tracker_transport(config))
+                            tracker_transport=tracker_transport(config), routes=queue_routes(config))
+
+
+def repo_transport(config: HostConfigSpec, repo: str) -> github.Transport:
+    return github.http_transport(token(config, PUSH_MODE, repo), api=config.get("github_api", github.API))
+
+
+def redline_policy(config: HostConfigSpec) -> policy.PolicyReader:
+    def read(repo: str, base: str) -> policy.RedLinePolicy:
+        route = config["routes"][repo]
+        try:
+            transport = repo_transport(config, repo)
+        except Exception as exc:  # noqa: BLE001 - unavailable App grants fail closed as policy inputs.
+            reason = f"red-line policy transport unavailable ({type(exc).__name__})"
+            raise policy.Unavailable(reason) from None
+        return policy.target_rules(transport, repo, base, policy_file=route.get("policy_file"),
+                                   authority_inventory=route.get("authority_inventory"))
+    return read
+
+
+def authorize(config: HostConfigSpec, payload: dict[str, Any]) -> dict[str, Any]:
+    """The `policy` step: the authority check on one exact head (`policy.policy`)."""
+    repo, tracker = str(payload["repo"]), config["tracker"]
+
+    def read_issue(name: str, number: int) -> dict[str, Any]:
+        if name not in (tracker, tracker.split("/")[1]):
+            raise ValueError("unconfigured tracker")
+        return github.read_issue(tracker_transport(config), tracker, number)
+    return policy.policy(redline_policy(config), payload, root=checkout_path(config, repo),
+                         ready_label=config["intake"]["ready_label"],
+                         found_done_gate=config["adapters"].get("found_done_gate", False),
+                         read_issue=read_issue)
+
+
+def queue_routes(config: HostConfigSpec) -> dict[str, LandingRoute]:
+    """The routes that land through the repository's merge queue (`Route.queue`): their policy,
+    landing and state steps run here, over the repository's own push-mode token."""
+    def land(payload: dict[str, Any]) -> dict[str, Any]:
+        repo = str(payload["repo"])
+        message = adapters.commit_message(payload, dict(config["routes"][repo]))
+        return policy.land(redline_policy(config), repo_transport(config, repo), payload,
+                           root=checkout_path(config, repo), message=message)
+
+    def state(payload: dict[str, Any]) -> dict[str, Any]:
+        return policy.state(repo_transport(config, str(payload["repo"])), payload)
+
+    return {repo: LandingRoute(policy=lambda payload: authorize(config, payload), land=land, state=state)
+            for repo, route in config["routes"].items() if route.get("queue")}
 
 
 def environment(config: HostConfigSpec) -> str:

@@ -722,7 +722,7 @@ Argv = Annotated[list[Text], Field(min_length=1)]
 #: hook, dispatches it and qualifies it (`tests/test_host.py` holds the two sets equal). A route
 #: step is added to `Route` and to `host.STEPS` in one change, so a host can never configure a step
 #: this package cannot run: until then the closed record refuses it.
-ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer"})
+ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer", "policy_file", "authority_inventory"})
 
 
 #: The steps a route's landing gate may run (`gate.GateRunner`).
@@ -767,6 +767,12 @@ class Route(TypedDict):
     trailer: NotRequired[Text]
     #: The landing gate step (`host.STEPS["gate"]`).
     gate: NotRequired[Annotated[RouteGate, AfterValidator(_route_gate)]]
+    #: Lands under `policy`: opened with its red-line trailer and auto-merge on (`host.STEPS["queue"]`).
+    queue: NotRequired[bool]
+    #: Set when the target expects a policy file. A missing declared file is a refusal.
+    policy_file: NotRequired[RelativePath]
+    #: Optional authority export kept alongside the target's own code and read at its base.
+    authority_inventory: NotRequired[RelativePath]
 
 
 @with_config(CLOSED)

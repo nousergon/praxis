@@ -47,7 +47,7 @@ CONFIG: dict[str, object] = {
                                      "python": "/srv/tools/python"},
                    "router_command": ["python", "-m", "router"]},
     "routes": {"example/app": {"public": True, "gate": {"steps": ["publication"]}},
-               "example/ops": {"base": "develop"}},
+               "example/ops": {"base": "develop", "queue": True}},
     "excluded": {"example/trading": "propose-only"},
     "runner": RUNNER,
     "adapters": {"timeout_seconds": 840},
@@ -58,6 +58,14 @@ def write(tmp_path: Path, config: dict[str, object]) -> Path:
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
+
+
+def test_red_line_policy_paths_are_route_local(tmp_path: Path) -> None:
+    config = {**CONFIG, "routes": {"example/app": {"policy_file": "gate/policy.yaml",
+                                                  "authority_inventory": "gate/authority.json"}}}
+    route = host.load(write(tmp_path, config))["routes"]["example/app"]
+    assert route.get("policy_file") == "gate/policy.yaml"
+    assert route.get("authority_inventory") == "gate/authority.json"
 
 
 def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
@@ -81,7 +89,7 @@ def test_a_route_step_kind_is_configurable_exactly_when_it_is_registered_with_it
     assert route_keys - ROUTE_SETTINGS == {name for name, step in host.STEPS.items() if step.scope == "route"}
 
 
-@pytest.mark.parametrize("step", ["gate", "queue", "box", "landing"])
+@pytest.mark.parametrize("step", ["gate", "box", "landing"])
 def test_a_route_configuring_an_unregistered_step_is_refused(tmp_path: Path, step: str) -> None:
     with pytest.raises(ValueError, match=f"routes.example/app.{step}"):
         host.load(write(tmp_path, {**CONFIG, "routes": {"example/app": {step: True}, "example/ops": {}}}))
@@ -98,6 +106,32 @@ def close_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     monkeypatch.setattr(host, "tracker_transport", lambda _config: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     request = {"repo": "tracker", "issue": 7, "comment": "done"}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
+    return calls
+
+
+def policy_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """An exact head for the `policy` step, against a stand-in authority check."""
+    calls: list[str] = []
+
+    def authorize(config: object, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(str(payload["head"]))
+        return {"head": payload["head"], "allowed": True, "red_line": ""}
+    monkeypatch.setattr(host, "authorize", authorize)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"repo": "example/ops", "head": "h"})))
+    return calls
+
+
+def queue_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """A queue route's pull request for the `queue` step's state read, against a fake GitHub."""
+    calls: list[str] = []
+
+    def state(transport: object, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(str(payload["pull"]))
+        return {"state": "open"}
+    monkeypatch.setattr(host.policy, "state", state)
+    monkeypatch.setattr(host, "repo_transport", lambda config, repo: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    payload = {"repo": "example/ops", "pull": 7, "head": "h"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
     return calls
 
 
@@ -178,7 +212,8 @@ def alert_intake_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[
 
 
 #: One item per registered step kind; a newly registered kind fails the tests below until it has one.
-ITEMS = {"close": close_item, "gate": gate_item, "budget": budget_item, "alert_intake": alert_intake_item}
+ITEMS = {"close": close_item, "gate": gate_item, "budget": budget_item, "alert_intake": alert_intake_item,
+         "policy": policy_item, "queue": queue_item}
 #: The base commit the runner fills a hook's `{base}` with.
 BASE = "0" * 40
 
@@ -610,3 +645,16 @@ def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_pat
     host.publish(config, tmp_path / "c.yaml")
     written = CredentialConfig.load(str(host.grants_file(config)))
     assert written == grants and str(host.grants_file(config)) in host.credential_helper(config)
+
+
+
+def test_unavailable_repository_policy_transport_refuses_classification(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(config: host.HostConfigSpec, repo: str) -> host.github.Transport:
+        raise host.github.GitHubError("HTTP 403", 403)
+
+    monkeypatch.setattr(host, "repo_transport", denied)
+    config = host.load(write(tmp_path, CONFIG))
+    with pytest.raises(host.policy.Unavailable) as refusal:
+        host.redline_policy(config)("example/app", "a" * 40)
+    assert str(refusal.value) == "red-line policy transport unavailable (GitHubError)"
