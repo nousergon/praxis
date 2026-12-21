@@ -8,7 +8,7 @@ the worker, then `current` is swapped atomically (a rename over a link). Everyth
 on (links, reloads, restarts, the health window) is one activation: any failure in it holds the
 commit and restores the previous release, or removes a first install, attempting every restore
 step even when one fails. Success is only ever reported for a worker observed live. Each step
-writes one JSON line; each run publishes the `CONTRACT` signals.
+writes one JSON line; each run publishes the signals `contract` names.
 """
 from __future__ import annotations
 
@@ -40,17 +40,35 @@ TIMER = "praxis-deploy.timer"
 BEAT = "praxis-beat.service"
 BEAT_TIMER = "praxis-beat.timer"
 TIMERS = (TIMER, BEAT_TIMER)
-#: The signals each run publishes, owned here; an operator's registry row is checked against them
-#: (`praxis deploy --contract`). A restart waits for the worker to drain, so a healthy deploy can run
-#: past the timer's five minutes; the envelope is stale only past `cadence_minutes`. `metric` is
-#: sent only for a run that ends with the configuration head observed live.
+#: The signals each run publishes, owned here; an operator's registry row and alarm are checked
+#: against `contract` (`praxis deploy --contract`). A restart waits for the worker to drain, so a
+#: healthy deploy can run past the timer's five minutes; the envelope is stale only past
+#: `INTERVAL_MINUTES`. `METRIC` is sent only for a run that ends with the head observed live.
+CHECK_ID: Final = "praxis_deploy"
+INTERVAL_MINUTES: Final = 90
+METRIC: Final = "praxis_deploy_ok"
+
+
+class ContractMetric(TypedDict):
+    namespace: str
+    name: str
+
+
 class Contract(TypedDict):
-    check_id: str
-    cadence_minutes: int
-    metric: str
+    component_id: str
+    envelope: str
+    interval_minutes: int
+    metric: ContractMetric
 
 
-CONTRACT: Final[Contract] = {"check_id": "praxis_deploy", "cadence_minutes": 90, "metric": "praxis_deploy_ok"}
+def contract(config: HostConfigSpec) -> Contract:
+    """The identifiers each run publishes under, as an operator's registry row and alarm name them."""
+    from nousergon_lib.fleet_check_result import RESEARCH_BUCKET, key_for
+    return {"component_id": CHECK_ID, "envelope": f"s3://{RESEARCH_BUCKET}/{key_for(CHECK_ID)}",
+            "interval_minutes": INTERVAL_MINUTES,
+            "metric": {"namespace": config["heartbeat_metric"]["namespace"], "name": METRIC}}
+
+
 #: Directives the rendered worker unit sets itself, so an operator's `unit`/`service` cannot
 #: replace its identity, command or sandbox. Ordering and dependencies (`After`, `Requires`) add.
 SET = frozenset({"Description", "Type", "User", "Group", "WorkingDirectory", "Environment",
@@ -71,18 +89,19 @@ def run_command(argv: Sequence[str]) -> str:
 
 
 def publisher(config: HostConfigSpec) -> Publish:
-    """The run's two signals: the check envelope the console renders, and, for a run that ends with
-    main running, one `METRIC` datapoint in the heartbeat namespace. An off-host alarm on that
-    metric's absence pages for a deploy that fails or stops running, even with the host down."""
+    """The run's two signals, as `contract` names them: the check envelope the console renders, and,
+    for a run that ends with main running, one `METRIC` datapoint in the heartbeat namespace. An
+    off-host alarm on that metric's absence pages for a deploy that fails or stops running, even
+    with the host down."""
     def publish(status: str, summary: str) -> None:
         from nousergon_lib.fleet_check_result import emit_result  # pyright: ignore[reportUnknownVariableType]
-        _ = emit_result(check_id=CONTRACT["check_id"], label="Praxis deploy", status=status, summary=summary,
-                        cadence_minutes=CONTRACT["cadence_minutes"])
+        _ = emit_result(check_id=CHECK_ID, label="Praxis deploy", status=status, summary=summary,
+                        cadence_minutes=INTERVAL_MINUTES)
         if status == "ok":
             boto3: Any = importlib.import_module("boto3")
             boto3.client("cloudwatch", region_name=config["region"]).put_metric_data(
                 Namespace=config["heartbeat_metric"]["namespace"],
-                MetricData=[{"MetricName": CONTRACT["metric"], "Value": 1, "Unit": "Count"}])
+                MetricData=[{"MetricName": METRIC, "Value": 1, "Unit": "Count"}])
     return publish
 
 
@@ -324,13 +343,13 @@ class Deployer:
         return "ok", f"{commit[:12]} deployed"
 
 
-def main(config: HostConfigSpec, *, render: Path | None, contract: bool = False,
+def main(config: HostConfigSpec, *, render: Path | None, describe: bool = False,
          publish: Publish | None = None, deployer: Deployer | None = None) -> int:
     """`praxis deploy`: reconcile once; `--render DIR` writes this release's units; `--contract`
     prints the signals each run publishes."""
     _ = section(config)
-    if contract:
-        print(json.dumps(CONTRACT, sort_keys=True))
+    if describe:
+        print(json.dumps(contract(config), sort_keys=True))
         return 0
     if render is not None:
         render.mkdir(parents=True, exist_ok=True)

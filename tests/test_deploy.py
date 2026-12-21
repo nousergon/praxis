@@ -212,3 +212,37 @@ def test_the_deploy_credential_can_only_read_its_source_repository(tmp_path: Pat
     host.spec["source"]["repository"] = "elsewhere/host-config"
     with pytest.raises(ValueError, match="deploy source"):
         _ = host.config
+
+
+def test_the_contract_names_exactly_what_a_run_publishes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A registry row or alarm checked against `--contract` watches what the run really sends."""
+    from nousergon_lib import fleet_check_result
+
+    host, sent = Host(tmp_path), list[dict[str, Any]]()
+
+    class CloudWatch:
+        def put_metric_data(self, **request: Any) -> None:
+            sent.append(request)
+
+    class Boto3:
+        def client(self, *_: object, **__: object) -> CloudWatch:
+            return CloudWatch()
+
+    def emit(envelope: dict[str, Any], **_: object) -> None:
+        sent.append(envelope)
+
+    def import_module(name: str) -> Boto3:
+        assert name == "boto3"
+        return Boto3()
+    monkeypatch.setattr(deploy.importlib, "import_module", import_module)
+    monkeypatch.setattr(fleet_check_result, "emit", emit)
+    deploy.publisher(host.config)("ok", "deployed")
+    envelope, metric = sent
+    declared = deploy.contract(host.config)
+    bucket, key = fleet_check_result.RESEARCH_BUCKET, fleet_check_result.key_for(envelope["check_id"])
+    assert declared["envelope"] == f"s3://{bucket}/{key}"
+    assert envelope["check_id"] == declared["component_id"]
+    assert envelope["cadence_minutes"] == declared["interval_minutes"]
+    named = {"namespace": metric["Namespace"], "name": metric["MetricData"][0]["MetricName"]}
+    assert declared["metric"] == named

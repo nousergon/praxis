@@ -517,7 +517,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         region = load(path)["region"]
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = region
     if args.step == "deploy":
-        return deploy.main(load(path), render=args.render, contract=args.contract)
+        return deploy.main(load(path), render=args.render, describe=args.contract)
     if args.step == "serve":
         return serve(path)
     if args.step == "work":
