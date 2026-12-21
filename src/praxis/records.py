@@ -669,6 +669,9 @@ class CycleReport(BaseModel):
     lane: str
     result: str
     reason: str
+    #: The landing gate run spool after the pass's last drain: its files and the oldest one's age.
+    spool_files: int | None = None
+    oldest_spool_age_seconds: float | None = None
 
 
 #: What `praxis-run --result-file PATH` writes: one document, told apart by `kind`.

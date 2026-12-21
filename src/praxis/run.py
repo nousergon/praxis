@@ -384,6 +384,8 @@ class Runner:
         self.ledger, self.adapters, self.trace_spool = ledger, adapters, trace_spool
         #: The landing gate's run spool (`sandbox.store`): the gate has no database credential.
         self.gate_runs = gate_runs
+        #: The gate spool's backlog after the last drain (`sandbox.Backlog`), reported every pass.
+        self.gate_backlog: sandbox.Backlog | None = None
         commands = getattr(adapters, "commands", {})
         if isinstance(commands, dict) and "land" in commands and "state" not in commands:
             raise ValueError(NO_STATE_STEP)
@@ -547,6 +549,8 @@ class Runner:
                 drain(self.ledger, self.trace_spool, payload.get("run_id"))
             if held:  # Settled: the drained receipts now carry the step's actual cost. Released on failure.
                 self.ledger.release(payload["claim"])
+            if step == "check":  # The landing gate spooled its run record: store it now.
+                self.store_gate_runs()
             log(payload.get("run_id", "admission"), step, outcome, "praxis-" + self.lane)
 
     def waived_review(self, claim: Claim, head: str) -> dict[str, Any]:
@@ -651,14 +655,16 @@ class Runner:
 
     def store_gate_runs(self) -> None:
         """Store the landing gate's spooled run records (`sandbox.store`, which logs each file it
-        quarantines). Telemetry: a storage failure is logged and the file stays for the next claim;
-        it never stops the claim."""
+        quarantines) and keep the spool's backlog for the pass's report. Telemetry: a storage
+        failure is logged and the file stays for the next drain; it never stops the claim."""
         if self.gate_runs is None:
             return
         try:
-            sandbox.store(self.ledger, self.gate_runs, source="praxis-" + self.lane)
+            stored = sandbox.store(self.ledger, self.gate_runs, source="praxis-" + self.lane)
+            self.gate_backlog = stored.backlog
         except (psycopg2.Error, OSError) as exc:
             log("gate-runs", "store", type(exc).__name__, "praxis-" + self.lane)
+            self.gate_backlog = sandbox.backlog(self.gate_runs, time.time())
 
     def pick(self) -> tuple[Claim, list[str], bool] | str:
         """Claim the first ready item for the first allowed drafter with an allowed reviewer (or, under
@@ -1293,8 +1299,13 @@ def main(
         old_engine_lines=source_lines(paths),
         package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))),
         agent_lanes=run.agent_lanes())
+    spool = run.gate_backlog
+    if spool is not None:
+        metrics = {**metrics, "spool_files": spool.files, "oldest_spool_age_seconds": spool.oldest_seconds}
     write_report(args.result_file,
-                 CycleReport(kind="cycle", lane=run.lane, result=outcome, reason=run.reason))
+                 CycleReport(kind="cycle", lane=run.lane, result=outcome, reason=run.reason,
+                             spool_files=None if spool is None else spool.files,
+                             oldest_spool_age_seconds=None if spool is None else spool.oldest_seconds))
     print(json.dumps({"result": outcome, "results": {run.lane: outcome}, "reason": run.reason,
                       "metrics": metrics}))
     return int(outcome in ("needs_fix", "lease_lost"))
