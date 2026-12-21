@@ -2,8 +2,6 @@
 failure restores the previous release (or removes a first install) and holds the commit; and no run
 reports success without observing the worker live."""
 import hashlib
-import json
-import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -30,7 +28,7 @@ class Host:
         self.fail: set[str] = set()
         self.fail_once: set[str] = set()
         self.stopped = False
-        self.writer: int | None = None  # the process serve's record names; None is the main process
+        self.unhealthy = False  # `praxis health`: live, but intake or worker progress is stale
         self.pids = iter(["7"] * 100)
         self.calls: list[str] = []
         self.spec: dict[str, Any] = {
@@ -57,7 +55,8 @@ class Host:
         if once := {word for word in self.fail_once if word in line}:
             self.fail_once -= once
             raise CommandFailed(Path(argv[0]).name, 1, "refused")
-        if any(word in line for word in self.fail) or (self.stopped and "is-active" in line):
+        if (any(word in line for word in self.fail) or (self.stopped and "is-active" in line)
+                or (self.unhealthy and argv[-1] == "health")):
             raise CommandFailed(Path(argv[0]).name, 1, "refused")
         if argv[:2] == ["git", "init"]:
             (Path(argv[3]) / ".git").mkdir(parents=True)
@@ -74,10 +73,7 @@ class Host:
             for unit in (deploy.WORKER, deploy.TIMER):
                 _ = (out / unit).write_text("")
         elif "MainPID" in argv:
-            pid = next(self.pids)  # serve writes its record from the unit's main process
-            record = {"at": time.time(), "pid": self.writer or int(pid)}
-            _ = (self.state / "serve.json").write_text(json.dumps(record))
-            return pid
+            return next(self.pids)
         return ""
 
     def deployer(self) -> deploy.Deployer:
@@ -109,12 +105,14 @@ def test_first_install_then_an_unchanged_head_restarts_nothing(tmp_path: Path) -
     assert host.deploy() == ("ok", "0", host.commit)
 
 
-def test_an_unchanged_head_with_a_stopped_worker_reports_failure_not_ok(tmp_path: Path) -> None:
+def test_an_unchanged_head_with_a_stopped_or_stalled_worker_reports_failure_not_ok(
+        tmp_path: Path) -> None:
     host = Host(tmp_path)
     _ = host.deploy()
+    assert any(line.endswith("/current/config/config.yaml health") for line in host.calls)
     host.stopped = True
     assert host.published() == ["error"]
-    host.stopped, host.writer = False, 99  # active, but the record is not the main process's
+    host.stopped, host.unhealthy = False, True  # active and live, but making no progress
     assert host.published() == ["error"]
 
 
@@ -147,16 +145,18 @@ def test_a_release_that_fails_qualification_never_replaces_the_running_one(tmp_p
     assert not any("restart" in line for line in host.calls)
 
 
-@pytest.mark.parametrize("failure",
-                         ["unhealthy", "unit link", "systemctl restart", "is-active", "daemon-reload"])
+@pytest.mark.parametrize("failure", ["restarted", "no progress", "unit link", "systemctl restart",
+                                     "is-active", "daemon-reload"])
 def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_commit(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     host = Host(tmp_path)
     first = host.commit
     _ = host.deploy()
     host.commit = "b" * 40
-    if failure == "unhealthy":
+    if failure == "restarted":
         host.pids = iter(str(pid) for pid in range(100))
+    elif failure == "no progress":
+        host.fail_once = {" health"}
     elif failure == "unit link":  # a filesystem error while linking the units, raised once
         swap, failed = deploy.swap, list[Path]()
 

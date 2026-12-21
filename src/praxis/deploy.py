@@ -254,19 +254,12 @@ class Deployer:
         _ = self.run(["systemctl", "start", *TIMERS])
 
     def live(self) -> str:
-        """The worker's main process, observed now: systemd reports the unit active, and serve's own
-        record is fresh and written by that process. Anything else is a failure."""
-        from praxis import host
+        """The worker's main process, observed now: systemd reports the unit active, and the running
+        release's `praxis health` exits 0 (liveness, intake progress and worker progress all fresh).
+        Anything else is a failure."""
         _ = self.run(["systemctl", "is-active", "--quiet", WORKER])
         pid = self.run(["systemctl", "show", WORKER, "-p", "MainPID", "--value"])
-        try:
-            written = json.loads(host.serve_record(self.config).read_text())
-            age = time.time() - float(written["at"])
-            fresh = 0 <= age <= host.FRESH_SECONDS and str(written["pid"]) == pid
-        except (OSError, ValueError, KeyError, TypeError):
-            fresh = False
-        if not fresh:
-            raise CommandFailed(WORKER, 1, "serve's record is stale or not from the unit's main process")
+        _ = self.run([*self.praxis(Path(self.spec["root"]) / "current"), "health"])
         return pid
 
     def health(self) -> None:
