@@ -22,15 +22,13 @@ from praxis.adapters import GitAdapters
 from praxis.budget import Meter
 from praxis.ledger import AGENT_JOB_FAILED, Ledger
 from praxis.process import CommandFailed
-from praxis.records import ALERT_CONDITIONS, AlertCondition, MetricsSpec, StepFailure, validated
+from praxis.records import ALERT_CONDITIONS, METRICS, AlertCondition, MetricsSpec, StepFailure, validated
 from praxis.run import chain_error
 
 LINK = "https://console.example/page/metrics"
 #: Deployment-shaped values are generated per run, so no fixture reads as a real bucket.
 STORE = f"s3://{secrets.token_hex(4)}/"
-SPEC: MetricsSpec = {"component": "praxis", "page": f"{STORE}page.json", "link": LINK, "source": "producer",
-                     "alert_conditions": {"c": {"metric": "x", "above": 0, "dedup_minutes": 60,
-                                                "action": "Act."}}}
+SPEC: MetricsSpec = {"component": "praxis", "page": f"{STORE}page.json", "link": LINK, "source": "producer"}
 MODELS = {"m": {"transport": "cli", "meter": "pace", "visibility": ["public"], "family": "f",
                 "draft_argv": ["m"], "review_argv": ["m"]}}
 
@@ -72,12 +70,18 @@ def test_a_higher_budget_level_silences_the_lower_one_for_the_same_meter_only() 
     assert keys(conditions, found) == ["budget-100:a", "budget-80:b"]
 
 
-def test_a_missing_fact_pages_only_its_declared_unmeasured_condition() -> None:
-    """Missing data is unknown, never healthy: it pages where the row says so, and never as zero."""
+def test_an_unmeasured_or_misshapen_fact_pages_its_condition_unmeasured_never_quiet() -> None:
+    """A condition whose fact was absent paged nothing unless it declared `unmeasured_action`, so a
+    metric the producer never emitted read as healthy. Every condition now pages `-unmeasured`,
+    with its own action or the generic one, and never as zero."""
     conditions = declared({
         "stranded": {"metric": "runner.unclaimable_agent_jobs", "above": 0, "unmeasured_action": "Check."},
         "intake-failed": {"metric": "alert_intake.status", "equals": "error"}})
-    assert keys(conditions, {}) == ["stranded-unmeasured"]
+    assert keys(conditions, {}) == ["intake-failed-unmeasured", "stranded-unmeasured"]
+    assert keys(conditions, {"runner.unclaimable_agent_jobs": "3", "alert_intake.status": 1}) == [
+        "intake-failed-unmeasured", "stranded-unmeasured"]
+    rows = metrics.evaluate(conditions, {"runner.unclaimable_agent_jobs": 0}, {}, LINK)
+    assert "Restore what measures alert_intake.status." in str(rows[0]["message"])
     assert keys(conditions, {"runner.unclaimable_agent_jobs": 0, "alert_intake.status": "ok"}) == []
     assert keys(conditions, {"runner.unclaimable_agent_jobs": 1, "alert_intake.status": "error"}) == [
         "intake-failed", "stranded"]
@@ -95,8 +99,11 @@ def test_a_parked_agent_job_pages_its_inner_code_when_declared_else_agent_job_fa
     assert keys(conditions, {"needs_fix_24h": {other: 1}}) == ["agent_job_failed"]
 
 
-@pytest.mark.parametrize("row", [{"metric": "x", "above": 1, "equals": "y"}, {"metric": "x"},
-                                 {"metric": "x", "above": 1, "match": "("}])
+@pytest.mark.parametrize("row", [{"metric": "chain_24h", "above": 1, "equals": "y"}, {"metric": "chain_24h"},
+                                 {"metric": "chain_24h", "above": 1, "match": "("},
+                                 {"metric": "never_emitted", "above": 0},
+                                 {"metric": "stall_minutes", "above": 0, "each": True},
+                                 {"metric": "intake.outcome", "equals": True}])
 def test_a_condition_that_could_never_fire_or_fires_ambiguously_is_refused(row: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="condition"):
         declared({"c": row})
@@ -121,17 +128,18 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
     carried between ticks), the sweep day's columns are written, and the page names the alert."""
     assert ledger.admit(issue(1)) == "admitted"
     ledger.execute("UPDATE praxis.issue_ledger SET since=now()-interval '4 hours'")
-    spec: MetricsSpec = {**SPEC, "alert_conditions": declared({
+    conditions = declared({
         "stalled": {"metric": "stall_minutes", "at_least": 180},
-        "budget": {"metric": "budget_used_pct", "each": True, "at_least": 80, "dedup_minutes": 1440}})}
+        "budget": {"metric": "budget_used_pct", "each": True, "at_least": 80, "dedup_minutes": 1440}})
     store, sent = Store({}), list[dict[str, object]]()
 
     def publish(message: str, **fields: object) -> None:
         sent.append({"message": message, **fields})
     line: Meter = {"line_usd": 10.0, "spent_usd": 9.0, "period_start": "2026-01-01T00:00:00+00:00"}
     meters = {"line": line, "draft": {}}
-    summary = metrics.tick(spec, ledger, store.write, publish, meters=meters,
-                           reports={"intake": {"outcome": "ok", "stale needs_fix": 2}}, now=datetime.now(UTC))
+    reports = {"intake": {"outcome": "ok", "stale needs_fix": 2}, "gate_runs": {"quarantined": 0}}
+    summary = metrics.tick(SPEC, conditions, ledger, store.write, publish, meters=meters, reports=reports,
+                           now=datetime.now(UTC))
     assert summary["alerts"] == ["producer:budget:line", "producer:stalled"]
     assert [s["dedup_key"] for s in sent] == summary["alerts"] and sent[1]["dedup_window_min"] == 360
     day = ledger.execute("SELECT praxis_claims, praxis_stale_needs_fix, praxis_family "
@@ -142,6 +150,12 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
     assert page["status"] == "error"  # the day's runner record is unmeasured: unknown, never ok
     assert {r["table"] for r in page["rows"]} >= {"day", "alert", "family", "policy-status"}
     assert datetime.fromisoformat(page["generated_utc"]) > datetime.now(UTC) - timedelta(minutes=1)
+    # The registry is the producer's: on a fresh ledger every registered fact of the pass's own is
+    # measured in its shape except the two whose source holds no record yet.
+    found, _ = metrics.facts(ledger, datetime.now(UTC), meters, reports)
+    unmeasured = {m for m, kind in METRICS.items()
+                  if kind.step is None and not metrics.measured(m, found.get(m))}
+    assert unmeasured == {"runner.unclaimable_agent_jobs", "gate_runs_age_minutes"}
 
 
 class Unauthorized(BaseHTTPRequestHandler):

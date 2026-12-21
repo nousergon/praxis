@@ -2,11 +2,11 @@
 and their one evaluator, and the console page record.
 
 Each tick (`host.tick`) reads the ledger, the run and trace tables and the budget meters into one
-flat map of facts (`facts`). The alert conditions are data: the host configuration declares
-them (`MetricsSpec.alert_conditions`, validated as it loads), and `evaluate` is the only code that
-decides whether one fires. Missing data is unknown: a fact the pass could not read is
-absent, so a condition on it pages nothing unless it declares its own `unmeasured_action`. No model
-call is made.
+flat map of facts (`facts`); the names a condition may compare, and their shapes, are the metric
+registry (`records.METRICS`). The alert conditions are data: praxis's packaged defaults and the
+host file's own (`records.declared_conditions`, validated as the file loads), and `evaluate` is the
+only code that decides whether one fires. Missing data is unknown: a registered fact the pass could
+not read, or read in another shape, pages its condition's `<name>-unmeasured`. No model call is made.
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from nousergon_lib import fleet_check_result
 
 from praxis.budget import Meter
 from praxis.ledger import AGENT_JOB_FAILED, ENGINE, PROPOSAL_REFUSED, Ledger, code
-from praxis.records import AlertCondition, MetricsSpec
+from praxis.records import METRICS, AlertCondition, MetricsSpec
 from praxis.sweep_day import run_headline
 
 Row = dict[str, Any]
@@ -229,8 +229,7 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         key = needs_fix_key(str(r["reason"])) if r["reason"] is not None else ""
         spec = key.split(":")[-1] in SPECIFICATION_FAILURES
         drafted[spec] += int(r["n"]) if spec or r["traced"] else 0
-    if drafted.total():
-        out["specification_failure_pct"] = 100 * drafted[True] / drafted.total()
+    out["specification_failure_pct"] = 100 * drafted[True] / drafted.total() if drafted.total() else 0.0
     out["lane_unlanded_usd"] = {str(r["name"]): r["usd"] for r in rows("lanes", *last)
                                 if number(r["usd"]) and not r["landed"]}
     holds = [str(r["reason"]) for r in rows("setup_holds", now - timedelta(hours=1), last[1])]
@@ -245,6 +244,7 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     if needs_fix:
         top = min(needs_fix, key=lambda k: (-needs_fix[k], k))
         detail["stall_minutes"] = f"Top needs_fix reason in 24 hours: {top} ({needs_fix[top]})."
+    out["pending_merge_oldest_minutes"] = 0
     if pending := rows("pending", ENGINE):
         out["pending_merge_oldest_minutes"] = minutes(now, pending[0]["entered"])
         item, entered = pending[0]["item"], pending[0]["entered"]
@@ -286,8 +286,9 @@ def budget_used(meters: Mapping[str, Meter], own: Callable[[str, str], Row]) -> 
 
 def evaluate(conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
              detail: Mapping[str, str], link: str) -> list[Row]:
-    """Pure. Every declared condition the facts meet, as `{key, window, message}`, one per condition
-    and subject; a firing condition silences the ones it `supersedes` for the same subject."""
+    """Pure. Every declared condition the facts meet, and every one whose fact is unmeasured, as
+    `{key, window, message}`, one per condition and subject; a firing condition silences the ones it
+    `supersedes` for the same subject."""
     claimed: dict[str, set[str]] = {}
     for rule in conditions.values():
         value = found.get(rule["metric"])
@@ -297,10 +298,10 @@ def evaluate(conditions: Mapping[str, AlertCondition], found: Mapping[str, objec
     fired: dict[tuple[str, str], Row] = {}
     for name, rule in sorted(conditions.items()):
         metric, value = rule["metric"], found.get(rule["metric"])
-        if value is None:
-            if "unmeasured_action" in rule:
-                fired[name + "-unmeasured", ""] = page(name + "-unmeasured", "", rule, link,
-                                                      f"{metric} is unmeasured.", rule["unmeasured_action"])
+        if not measured(metric, value):
+            action = rule.get("unmeasured_action", f"Restore what measures {metric}.")
+            fired[name + "-unmeasured", ""] = page(name + "-unmeasured", "", rule, link,
+                                                  f"{metric} is unmeasured.", action)
             continue
         subjects: list[tuple[str, object, str]] = [("", value, "")]
         if isinstance(value, Mapping):
@@ -310,16 +311,27 @@ def evaluate(conditions: Mapping[str, AlertCondition], found: Mapping[str, objec
             listed = " (" + ", ".join(f"{k} {n}" for k, n in sorted(entries.items())) + ")"
             subjects = ([(k, n, "") for k, n in entries.items()] if rule.get("each")
                         else [("", sum(entries.values()), listed)])
-        for subject, measured, listed in subjects:
-            if meets(rule, measured):
+        for subject, reading, listed in subjects:
+            if meets(rule, reading):
                 bound = next(f"{k.replace('_', ' ')} {v}" for k, v in rule.items()
                              if k in ("above", "at_least", "equals"))
                 text = f" {detail[metric]}" if metric in detail else ""
-                what = f"{metric} is {measured}{listed} ({bound}).{text}"
+                what = f"{metric} is {reading}{listed} ({bound}).{text}"
                 fired[name, subject] = page(name, subject, rule, link, what, rule["action"])
     silenced = {(old, subject) for name, subject in fired if name in conditions
                 for old in conditions[name].get("supersedes", [])}
     return [row for key, row in sorted(fired.items()) if key not in silenced]
+
+
+def measured(metric: str, value: object) -> bool:
+    """Whether `value` is a measurement of the registered `metric` (`records.METRICS`) in its shape;
+    an unregistered name is never measured."""
+    shape = METRICS[metric].shape if metric in METRICS else None
+    if shape == "numbers":
+        entries = cast(Mapping[str, object], value).values() if isinstance(value, Mapping) else None
+        return entries is not None and all(number(n) for n in entries)
+    kinds = {"number": number(value), "text": type(value) is str, "flag": type(value) is bool}
+    return kinds.get(str(shape), False)
 
 
 def meets(rule: AlertCondition, value: object) -> bool:
@@ -339,8 +351,8 @@ def page(name: str, subject: str, rule: AlertCondition, link: str, what: str, ac
 _INSTALLED: list[bool] = []
 
 
-def tick(spec: MetricsSpec, ledger: Ledger, write: Callable[[str, bytes], None],
-         publish: Publish, *, meters: Mapping[str, Meter],
+def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Ledger,
+         write: Callable[[str, bytes], None], publish: Publish, *, meters: Mapping[str, Meter],
          reports: Mapping[str, Mapping[str, object]], now: datetime) -> Row:
     """One measurement pass: write the sweep day's columns, page every declared condition the facts
     meet, and rewrite the console page record (`write`). Returns the summary for the tick's log line."""
@@ -350,7 +362,7 @@ def tick(spec: MetricsSpec, ledger: Ledger, write: Callable[[str, bytes], None],
     ledger.execute(RUN_MEASURES, (ENGINE,))
     found, detail = facts(ledger, now, meters, reports)
     fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
-             for row in evaluate(spec["alert_conditions"], found, detail, spec["link"])]
+             for row in evaluate(conditions, found, detail, spec["link"])]
     record(ledger, now, found)
     for row in fired:
         publish(str(row["message"]), severity=SEVERITY, source=spec["source"], dedup_key=str(row["key"]),

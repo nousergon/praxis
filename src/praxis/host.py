@@ -68,6 +68,7 @@ from praxis.records import (
     GateHost,
     HostConfigSpec,
     app_grants,
+    declared_conditions,
     schema,
     validated,
 )
@@ -228,7 +229,8 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
     if measured is None:
         return {"status": "not configured"}
     moment, store = cast(Tick, args.tick), S3(config["region"])
-    return metrics.tick(measured, moment.ledger, store.write, alert_transport(),
+    conditions = declared_conditions(config.get("signals", {}))
+    return metrics.tick(measured, conditions, moment.ledger, store.write, alert_transport(),
                         meters=meters(config, moment.now)["models"],
                         reports={**moment.reports, "gate_runs": {"quarantined": quarantined(config)}},
                         now=moment.now)
