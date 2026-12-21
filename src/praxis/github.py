@@ -143,44 +143,6 @@ def stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
         raise GitHubError("GitHub did not turn off auto-merge")
 
 
-QUEUE_ENTRY = "query($id: ID!) { node(id: $id) { ... on PullRequest { mergeQueueEntry { id } } } }"
-DEQUEUE = "mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { id } } }"
-
-
-def dequeue(transport: Transport, *, pull: dict[str, Any]) -> None:
-    """Take a pull request out of the merge queue if it is in it, confirmed by GitHub's answer."""
-    node = pull.get("node_id")
-    if not isinstance(node, str) or not node:
-        raise GitHubError("the pull request was not returned")
-
-    def entry() -> object:
-        answer = transport("POST", "/graphql", {"query": QUEUE_ENTRY, "variables": {"id": node}})
-        data = answer.get("data") if _is_dict(answer) else None
-        row = data.get("node") if _is_dict(data) else None
-        if not _is_dict(answer) or answer.get("errors") or not _is_dict(row) or "mergeQueueEntry" not in row:
-            raise GitHubError("GitHub did not say whether the pull request is queued")
-        return row["mergeQueueEntry"]
-    if entry() is None:
-        return
-    transport("POST", "/graphql", {"query": DEQUEUE, "variables": {"id": node}})
-    if entry() is not None:
-        raise GitHubError("GitHub did not take the pull request out of the merge queue")
-
-
-def withdraw(transport: Transport, *, pull: dict[str, Any]) -> None:
-    """Take a pull request back from GitHub: auto-merge off (`stop_auto_merge`) and out of the merge
-    queue (`dequeue`). Both are attempted whatever the other's outcome, each confirmed by GitHub's
-    answer, and each failure named. Idempotent: a pull request with neither is left as it is."""
-    failures: list[str] = []
-    for control, step in (("auto-merge", stop_auto_merge), ("merge queue", dequeue)):
-        try:
-            step(transport, pull=pull)
-        except GitHubError as exc:
-            failures.append(f"{control}: {exc}")
-    if failures:
-        raise GitHubError("withdrawal incomplete: " + "; ".join(failures))
-
-
 def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
                      pull: object) -> str:
     """Hand one pull request to GitHub to merge when its rules pass, pinned to `sha`: native
@@ -221,46 +183,6 @@ def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
     if status not in ("pending", "enqueued", "merged"):
         raise GitHubError("GitHub did not accept the merge request")
     return str(status)
-
-
-def approved_at(transport: Transport, *, repo: str, number: int, head: str, approver: str) -> bool:
-    """Whether `approver`'s latest vote on the pull request approves exactly `head`. GitHub lists
-    reviews oldest first; a comment leaves the latest vote standing, and a vote on another commit
-    approves nothing here."""
-    vote: dict[str, Any] = {}
-    for page in range(1, COMMENT_PAGES_MAX + 1):
-        path = f"/repos/{repo}/pulls/{number}/reviews?per_page={COMMENT_PAGE}&page={page}"
-        rows = transport("GET", path, None)
-        if not _is_list(rows):
-            raise GitHubError("the review list was not returned")
-        for row in rows:
-            user = row.get("user") if _is_dict(row) else None
-            if _is_dict(row) and _is_dict(user) and user.get("login") == approver and row.get("state") in (
-                    "APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-                vote = row
-        if len(rows) < COMMENT_PAGE:
-            return vote.get("state") == "APPROVED" and vote.get("commit_id") == head
-    raise GitHubError("the review list did not end")
-
-
-def required_checks(transport: Transport, *, repo: str, branch: str) -> list[str]:
-    """The status-check contexts the rulesets in force on `branch` require: GitHub's own record,
-    read at use, so no copy of the check names can drift from what the merge actually waits for."""
-    contexts: set[str] = set()
-    for page in range(1, COMMENT_PAGES_MAX + 1):
-        path = f"/repos/{repo}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100&page={page}"
-        rows = transport("GET", path, None)
-        if not _is_list(rows):
-            raise GitHubError("the branch rules were not returned")
-        for row in rows:
-            parameters = row.get("parameters") if _is_dict(row) else None
-            if _is_dict(row) and row.get("type") == "required_status_checks" and _is_dict(parameters):
-                checks = parameters.get("required_status_checks")
-                contexts |= {str(check["context"]) for check in (checks if _is_list(checks) else [])
-                             if _is_dict(check) and check.get("context")}
-        if len(rows) < 100:
-            return sorted(contexts)
-    raise GitHubError("the branch rules did not end")
 
 
 def _marked_issues(transport: Transport, path: str, since: str,
