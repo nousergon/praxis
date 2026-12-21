@@ -480,10 +480,11 @@ def drafts(document: dict[str, Any], lane: str) -> bool:
     return lane in draft_order(document, datetime.now(UTC), table(document.get("models")))
 
 
-def failed_step(exc: BaseException) -> dict[str, Any]:
-    """A tick step's failure report: its masked summary and, when a GitHub App token was refused or
-    not minted, the sanitized `credential_<outcome>:<reason>` the `credential-tick` condition pages."""
-    report: dict[str, Any] = {"outcome": "error", "error": failure_summary(exc)}
+def failure_report(exc: BaseException) -> dict[str, Any]:
+    """Every tick path's failure fields (each step's and the queue's): the masked summary and, when
+    a GitHub App token was refused or not minted, the sanitized `credential_<outcome>:<reason>` the
+    `credential-tick` condition pages."""
+    report: dict[str, Any] = {"error": failure_summary(exc)}
     if (credential := credential_failure(exc)) is not None:
         report["credential"] = f"{credential.code}:{credential.reason}"
     return report
@@ -504,7 +505,7 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
         try:
             reports[name] = {"outcome": "ok", **run()}
         except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
-            reports[name] = failed_step(exc)
+            reports[name] = {"outcome": "error", **failure_report(exc)}
         log(run_id, name, str(reports[name].get("status", reports[name]["outcome"])), "praxis-serve")
 
     def admit() -> dict[str, Any]:
@@ -543,8 +544,7 @@ def reconcile(config: HostConfigSpec, run_id: str) -> dict[str, Any]:
         outcome = {"status": "error" if unreconciled else "ok", "armed": armed,
                    "held": len(rows) - armed - unreconciled, "unreconciled": unreconciled}
     except Exception as exc:  # noqa: BLE001 - logged by class; it fails the tick (`tick`).
-        outcome = {"status": "error", "armed": 0, "held": 0, "unreconciled": -1,
-                   "error": failure_summary(exc)}
+        outcome = {"status": "error", "armed": 0, "held": 0, "unreconciled": -1, **failure_report(exc)}
     log(run_id, "queue", json.dumps(outcome, sort_keys=True), "praxis-serve")
     return outcome
 

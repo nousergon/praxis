@@ -11,7 +11,7 @@ from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from nousergon_lib import github_app
@@ -27,6 +27,7 @@ from praxis.records import (
     ALERT_CONDITIONS,
     METRICS,
     AlertCondition,
+    HostConfigSpec,
     MetricsSpec,
     StepFailure,
     default_conditions,
@@ -219,8 +220,9 @@ def _worker_failure(ledger: Ledger, number: int, step: Callable[[], object]) -> 
 @pytest.mark.reason("credential_refused")
 @pytest.mark.reason("credential_mint_failed")
 def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport_without_the_token(
-        ledger: Ledger, tmp_path: Path, git_host: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """lib#649: a deploy datapoint observes only the deploy mode, so a worker push or tracker token
+        ledger: Ledger, tmp_path: Path, git_host: str, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """lib#649: a deploy datapoint observes only the deploy mode, so a worker push, tracker or queue token
     the App refused or could not mint read as a bare `git exited 128` or tick error and paged
     nothing. Every mode's failure is one class (`nousergon_lib.github_app.CredentialError`, or the
     helper's event for a Git command); its sanitized outcome and reason reach the alert transport
@@ -255,7 +257,19 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
     # The tick's tracker token, refused before any mint.
     with pytest.raises(github_app.CredentialError) as tracker:
         github_app.mode_token(grants, "issues", "other")
-    reports = {"intake": host.failed_step(tracker.value)}
+    reports: dict[str, dict[str, object]] = {
+        "intake": {"outcome": "error", **host.failure_report(tracker.value)}}
+    # The tick's queue reconciliation, whose push-mode token the provider answers with a body that
+    # is not JSON and echoes the token.
+    def not_json(**_: object) -> str:
+        raise json.JSONDecodeError(f"Expecting value: {token}", "", 0)
+
+    def approve(_: object) -> dict[str, object]:
+        monkeypatch.setattr(github_app, "installation_token", not_json)
+        return {"tracker": github_app.mode_token(grants, "issues", "tracker")}
+    monkeypatch.setattr(host, "approve", approve)
+    reports["queue"] = host.reconcile(cast(HostConfigSpec, {}), "praxis-tick:test")
+    assert reports["queue"]["status"] == "error"
     assert [ledger.get("example/project", n)["history"][-1]["reason_code"] for n in (1, 2)] == [
         "credential_refused", "credential_mint_failed"]
 
@@ -268,7 +282,10 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
     assert sorted(str(s["dedup_key"]) for s in sent if "credential" in str(s["dedup_key"])) == [
         "producer:credential-refused:credential_mint_failed:mint",
         "producer:credential-refused:credential_refused:repo_not_allowed",
-        "producer:credential-tick:intake:credential_refused:repo_not_allowed"]
-    published = json.dumps([sent, ledger.execute("SELECT history FROM praxis.issue_ledger"),
+        "producer:credential-tick:intake:credential_refused:repo_not_allowed",
+        "producer:credential-tick:queue:credential_mint_failed:malformed"]
+    journal = capsys.readouterr()
+    history = ledger.execute("SELECT history FROM praxis.issue_ledger")
+    published = json.dumps([sent, journal.out, journal.err, history,
                             {k: v.decode() for k, v in store.files.items()}], default=str)
     assert token not in published and "rejected" not in published and "password" not in published
