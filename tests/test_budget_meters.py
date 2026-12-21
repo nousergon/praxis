@@ -1,28 +1,35 @@
 """Contract tests for the input records consumed by budget meter builders."""
 import ast
+import json
 import re
 import sys
 import tomllib
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from importlib.metadata import packages_distributions
 from pathlib import Path
 from typing import cast
 
 import pytest
+from pydantic import ValidationError
 
 from praxis import budget
+from praxis.records import SIGNALS, BudgetInputs, CreditLine, Pacing, Signals, SpendLine
 
 NOW = datetime(2031, 12, 14, 15, tzinfo=UTC)
-PACING = {"pace_cap_percent": 80, "pace_hours": 120, "daily_allowance_points": 7}
-POOL = {"monthly_line_usd": 37.0, "sweep": {"reserve_usd": 0.75}}
+PACING: Pacing = {"pace_cap_percent": 80, "pace_hours": 120, "daily_allowance_points": 7}
+LINE: SpendLine = {"source": "provider_billing", "reading": "s3://example-bucket/billing.json",
+                   "monthly_line_usd": 37.0, "reserve_usd": 0.75, "max_age_hours": 2}
+ROLLUP: SpendLine = {**LINE, "source": "expense_rollup", "reading": "s3://example-bucket/rollup/",
+                     "provider": "example", "max_age_hours": 2.5}
+CREDIT_LINE: CreditLine = {"snapshot": "s3://example-bucket/credit.json", "ceiling_microusd": 120,
+                           "period_start_day": 9}
 CREDIT = {
     "route": "api", "ceiling_microusd": 120,
     "spent_microusd": 36, "reserved_microusd": 12, "generated_at": NOW.isoformat(),
-    "expires_at": "2032-01-09T00:00:00Z",
+    "expires_at": "2032-01-09T00:00:00Z", "tranche": "line-2031-12",
 }
 WEEK = {"used_percent": 31, "week_start": "2031-12-08T00:00:00Z", "resets_at": "2031-12-15T00:00:00Z"}
 OBSERVATION = {"confidence": "measured", "stale": False, "observed_at": "2031-12-14T12:00:00Z"}
-PERIOD = date(2031, 12, 9), date(2032, 1, 9)
 
 
 def test_budget_imports_only_public_dependencies() -> None:
@@ -84,25 +91,24 @@ def test_credit_window_requires_an_explicit_aware_start(start: str) -> None:
         budget.meters({}, CREDIT, start, PACING)
 
 
-@pytest.mark.parametrize(("pool", "spent", "observed", "start", "end"), [
-    ({"monthly_line_usd": -1}, 0.0, "example", NOW, NOW.replace(year=2032)),
-    (POOL, float("nan"), "example", NOW, NOW.replace(year=2032)),
-    (POOL, True, "example", NOW, NOW.replace(year=2032)),
-    ({**POOL, "sweep": {"reserve_usd": float("inf")}}, 0, "example", NOW, NOW.replace(year=2032)),
-    (POOL, 0, None, NOW, NOW.replace(year=2032)),
-    (POOL, 0, "example", NOW.replace(tzinfo=None), NOW.replace(year=2032)),
-    (POOL, 0, "example", NOW, NOW),
+@pytest.mark.parametrize(("spent", "observed", "start", "end"), [
+    (float("nan"), "example", NOW, NOW.replace(year=2032)),
+    (True, "example", NOW, NOW.replace(year=2032)),
+    (-1, "example", NOW, NOW.replace(year=2032)),
+    (0, None, NOW, NOW.replace(year=2032)),
+    (0, "example", NOW.replace(tzinfo=None), NOW.replace(year=2032)),
+    (0, "example", NOW, NOW),
 ])
 def test_spend_meter_leaves_bad_evidence_unknown(
-    pool: budget.Record, spent: object, observed: object, start: datetime, end: datetime,
+    spent: object, observed: object, start: datetime, end: datetime,
 ) -> None:
-    assert budget.spend_meter(pool, spent, observed, start, end, 900) == {}
+    assert budget.spend_meter(LINE, spent, observed, start, end) == {}
 
 
-def test_deepinfra_meter_converts_cents_and_rolls_over_the_year() -> None:
+def test_billing_meter_converts_cents_and_rolls_over_the_year() -> None:
     reading = {"period": "2031.12", "total_cents": 283, "fetched_at": NOW.isoformat()}
-    assert budget.deepinfra_meter({"monthly_line_usd": 37}, reading, NOW) == {
-        "line_usd": 37.0, "reserve_usd": 0.0, "spent_usd": 2.83, "max_age_seconds": 7200,
+    assert budget.billing_meter(LINE, reading, NOW) == {
+        "line_usd": 37.0, "reserve_usd": 0.75, "spent_usd": 2.83, "max_age_seconds": 7200,
         "observed_at": NOW.isoformat(), "period_start": "2031-12-01T00:00:00+00:00",
         "period_end": "2032-01-01T00:00:00+00:00",
     }
@@ -111,88 +117,84 @@ def test_deepinfra_meter_converts_cents_and_rolls_over_the_year() -> None:
 @pytest.mark.parametrize("change", [
     {"error": "reading unavailable"}, {"period": "2031.11"}, {"total_cents": "283"}, {"fetched_at": None},
 ])
-def test_deepinfra_meter_refuses_an_unusable_reading(change: budget.Record) -> None:
+def test_billing_meter_refuses_an_unusable_reading(change: budget.Record) -> None:
     reading = {"period": "2031.12", "total_cents": 283, "fetched_at": NOW.isoformat(), **change}
-    assert budget.deepinfra_meter(POOL, reading, NOW) == {}
+    assert budget.billing_meter(LINE, reading, NOW) == {}
 
 
-def test_deepseek_meter_uses_the_configured_age_and_normalized_rollup() -> None:
-    rollup = {"period": "2031-12"}
+def rollup(**row: object) -> dict[str, object]:
+    return {"period": "2031-12", "as_of": NOW.isoformat(), "providers": [
+        {"key": "other", "status": "ok", "mtd_cost_usd": 99.0},
+        {"key": "example", "status": "ok", "mtd_cost_usd": 2.4, **row}]}
 
-    def normalize(doc: object, month: str) -> budget.Record:
-        assert doc is rollup and month == rollup["period"]
-        return {"meter_mtd_usd": 2.4, "meter_as_of": NOW.isoformat()}
 
-    assert budget.deepseek_meter(
-        {**POOL, "meter_max_age_hours": 2.5}, rollup, NOW, normalize_rollup=normalize,
-    ) == {
+def test_rollup_meter_reads_only_the_lines_provider_row_at_the_configured_age() -> None:
+    assert budget.rollup_meter(ROLLUP, rollup(), NOW) == {
         "line_usd": 37.0, "reserve_usd": 0.75, "spent_usd": 2.4, "max_age_seconds": 9000,
         "observed_at": NOW.isoformat(), "period_start": "2031-12-01T00:00:00+00:00",
         "period_end": "2032-01-01T00:00:00+00:00",
     }
 
 
-@pytest.mark.parametrize(("age", "change"), [
-    (None, {}), (0, {}), (49, {}), (True, {}), (3, {"refused": "reading unavailable"}),
-    (3, {"meter_mtd_usd": None}), (3, {"meter_as_of": None}),
+@pytest.mark.parametrize("doc", [
+    None, {**rollup(), "period": "2031-11"}, {**rollup(), "as_of": None}, {**rollup(), "providers": []},
+    rollup(status="error"), rollup(mtd_cost_usd=None), rollup(mtd_cost_usd=float("inf")),
 ])
-def test_deepseek_meter_refuses_an_unusable_rollup_or_age(age: object, change: budget.Record) -> None:
-    reading = {"meter_mtd_usd": 2.4, "meter_as_of": NOW.isoformat(), **change}
-    assert budget.deepseek_meter(
-        {**POOL, "meter_max_age_hours": age}, None, NOW, normalize_rollup=lambda _doc, _month: reading,
-    ) == {}
+def test_rollup_meter_refuses_another_month_a_missing_row_or_an_unclean_reading(doc: object) -> None:
+    assert budget.rollup_meter(ROLLUP, doc, NOW) == {}
 
 
-def test_gemini_meter_combines_ledger_and_outside_spend_for_the_exact_period() -> None:
-    asked: list[tuple[str, str]] = []
-
-    def outside(start: str, end: str) -> float:
-        asked.append((start, end))
-        return 1.25
-
-    got = budget.gemini_line(NOW, read=lambda: (POOL, PERIOD, 0.5), outside=outside)
-    assert got == {
-        "line_usd": 37.0, "reserve_usd": 0.75, "spent_usd": 1.75, "max_age_seconds": 900,
-        "observed_at": NOW.isoformat(), "period_start": "2031-12-09T00:00:00+00:00",
-        "period_end": "2032-01-09T00:00:00+00:00",
-    }
-    assert asked == [("2031-12-09T00:00:00+00:00", "2032-01-09T00:00:00+00:00")]
+def test_credit_start_is_the_named_period_only_with_the_lines_ceiling_and_end() -> None:
+    assert budget.credit_start(CREDIT, CREDIT_LINE) == "2031-12-09T00:00:00+00:00"
+    for change in ({"tranche": "line-2031-11"}, {"tranche": None}, {"ceiling_microusd": 121},
+                   {"expires_at": "2032-01-10T00:00:00Z"}, {"expires_at": "soon"}):
+        assert budget.credit_start({**CREDIT, **change}, CREDIT_LINE) is None
 
 
-def test_gemini_line_uses_zero_for_a_new_period_when_the_ledger_reports_zero() -> None:
-    assert budget.gemini_meter(POOL, PERIOD, 0.0, NOW, outside=lambda _start, _end: 0.0)["spent_usd"] == 0
+SIGNALS_SPEC: Signals = {
+    "budget": {"pacing": PACING, "plan_usage": "s3://example-bucket/plan.json", "credit": CREDIT_LINE,
+               "lines": {"billed": LINE, "rolled": ROLLUP}},
+    "alerts": {"log": "s3://example-bucket/alerts/", "registry": "s3://example-bucket/registry/",
+               "label": "area:alerts", "author": "example[bot]", "ready_labels": ["ready"],
+               "person_label": "triage", "priority_label": "P0", "exceptions": [], "apply": False},
+}
 
 
-def test_gemini_line_refuses_a_missing_initialized_ledger() -> None:
-    def unreadable() -> tuple[budget.Record, tuple[date, date] | None, object]:
-        raise OSError("ledger unavailable")
+class Store:
+    def __init__(self, objects: dict[str, object]) -> None:
+        self.objects = objects
 
-    assert budget.gemini_line(NOW, read=unreadable, outside=lambda _start, _end: 0.0) == {}
+    def read(self, url: str) -> bytes:
+        return json.dumps(self.objects[url]).encode()
 
-
-def test_gemini_meter_refuses_unknown_outside_spend_period_or_ledger() -> None:
-    assert budget.gemini_meter(POOL, PERIOD, 0.5, NOW, outside=budget.no_outside) == {}
-    assert budget.gemini_meter(POOL, None, 0.5, NOW, outside=lambda _start, _end: 0.0) == {}
-    assert budget.gemini_meter(POOL, PERIOD, None, NOW, outside=lambda _start, _end: 0.0) == {}
+    def keys(self, prefix: str) -> list[str]:
+        return sorted(k for k in self.objects if k.startswith(prefix))
 
 
-def test_dated_period_line_reverts_at_expiry_and_cannot_exceed_prepaid_balance() -> None:
-    until = datetime(2032, 1, 9, tzinfo=UTC)
-    dated = {"monthly_line_usd": 58.0, "until": until.isoformat()}
-    pool = {**POOL, "line_until": dated, "adhoc": {"balance_usd": 53.0}}
-    assert budget.period_line(pool, NOW) == 53.0
-    assert budget.period_line({**pool, "adhoc": {"balance_usd": 59.0}}, NOW) == 58.0
-    assert budget.period_line(pool, until) == 37.0
+def test_host_meters_read_each_configured_reading_and_an_unreadable_one_is_unknown() -> None:
+    inputs: BudgetInputs = {"pacing": PACING, "plan_usage": "s3://example-bucket/plan.json",
+                            "credit": CREDIT_LINE, "lines": {"billed": LINE, "rolled": ROLLUP}}
+    store = Store({"s3://example-bucket/credit.json": CREDIT,
+                   "s3://example-bucket/billing.json": {"period": "2031.12", "total_cents": 100,
+                                                        "fetched_at": NOW.isoformat()},
+                   "s3://example-bucket/rollup/2031-12.json": rollup()})
+    got = budget.host_meters(inputs, store, NOW)
+    assert got["draft"] == {} and got["review"]["window_start"] == "2031-12-09T00:00:00+00:00"
+    assert got["billed"]["spent_usd"] == 1.0 and got["rolled"]["spent_usd"] == 2.4
+    del store.objects["s3://example-bucket/rollup/2031-12.json"]
+    assert budget.host_meters(inputs, store, NOW)["rolled"] == {}
 
 
-@pytest.mark.parametrize("change", [
-    {"adhoc": {}}, {"adhoc": {"balance_usd": "53"}},
-    {"line_until": {"monthly_line_usd": 58, "until": "2032-01-09T00:00:00"}},
-    {"line_until": {"monthly_line_usd": 58}},
-    {"line_until": {"monthly_line_usd": 58, "until": "2032-01-09T00:00:00Z", "extra": 1}},
-    {"line_until": {"monthly_line_usd": -1, "until": "2032-01-09T00:00:00Z"}},
+@pytest.mark.parametrize("line", [
+    {**LINE, "provider": "example"},
+    {k: v for k, v in ROLLUP.items() if k != "provider"},
+    {**ROLLUP, "reading": "s3://example-bucket/rollup.json"},
 ])
-def test_malformed_dated_line_or_balance_is_no_gemini_meter(change: budget.Record) -> None:
-    pool = {**POOL, "line_until": {"monthly_line_usd": 58, "until": "2032-01-09T00:00:00Z"},
-            "adhoc": {"balance_usd": 53}, **change}
-    assert budget.gemini_meter(pool, PERIOD, 0.0, NOW, outside=lambda _start, _end: 0.0) == {}
+def test_a_line_whose_reading_cannot_name_its_row_is_refused(line: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        SIGNALS.validate_python({**SIGNALS_SPEC,
+                                 "budget": {**SIGNALS_SPEC["budget"], "lines": {"example": line}}})
+
+
+def test_the_signal_inputs_accept_each_line_source() -> None:
+    assert SIGNALS.validate_python(SIGNALS_SPEC) == SIGNALS_SPEC

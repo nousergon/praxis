@@ -85,7 +85,7 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "measure_command": [*steps, "measure", "--base", "{base}", "--repo", "{repo}"],
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
-           "old_engine_files": [], "native": native}
+           "native": native}
     adapters, runner = config.get("adapters", {}), config["runner"]
     if clash := sorted(adapters.keys() & native.keys()) + sorted(runner.keys() & top.keys()):
         raise ValueError("derived settings may not be configured: " + ", ".join(clash))

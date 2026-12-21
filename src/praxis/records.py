@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, get_args
+from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, cast, get_args
 
 from pydantic import (
     AfterValidator,
@@ -768,6 +768,104 @@ class Interfaces(TypedDict):
     router_command: Argv
 
 
+#: An S3 object, or a prefix when it ends in `/`, written `s3://bucket/key`.
+S3Url = Annotated[str, _Pattern(rf"^s3://[a-z0-9.-]+/[^{BLANKS}]*{END}")]
+#: A dollar amount: finite and never negative.
+Usd = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+@with_config(CLOSED)
+class Pacing(TypedDict):
+    """The pace a plan window or credit line is spent at (`budget.evaluate`)."""
+    pace_cap_percent: Annotated[float, Field(ge=0, le=100)]
+    pace_hours: Annotated[float, Field(gt=0)]
+    daily_allowance_points: Annotated[float, Field(ge=0, le=100)]
+
+
+@with_config(CLOSED)
+class CreditLine(TypedDict):
+    """A recurring prepaid line: the ledger snapshot its proxy publishes, and the line itself. A
+    snapshot counts only when it names one of the line's monthly periods with this ceiling."""
+    snapshot: S3Url
+    ceiling_microusd: Annotated[int, Field(gt=0)]
+    #: Each period starts at 00:00Z on this day of a month (1-28, present in every month).
+    period_start_day: Annotated[int, Field(ge=1, le=28)]
+
+
+@with_config(CLOSED)
+class SpendLine(TypedDict):
+    """One model row's monthly dollar line (UTC calendar month) and where its reading is published.
+    `provider_billing` reads one object of the provider's billed cents for the month;
+    `expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line."""
+    source: Literal["provider_billing", "expense_rollup"]
+    reading: S3Url
+    provider: NotRequired[Name]
+    monthly_line_usd: Usd
+    reserve_usd: Usd
+    #: A reading older than this is unknown spend, never headroom.
+    max_age_hours: Annotated[float, Field(gt=0, le=48)]
+
+
+def _spend_line(line: SpendLine) -> SpendLine:
+    if (line["source"] == "expense_rollup") != ("provider" in line):
+        raise ValueError("an expense rollup line names its provider row, and only it does")
+    if line["source"] == "expense_rollup" and not line["reading"].endswith("/"):
+        raise ValueError("an expense rollup reading is a prefix ending in /")
+    return line
+
+
+@with_config(CLOSED)
+class BudgetInputs(TypedDict):
+    """Where the budget step reads each meter's evidence (`budget.host_meters`)."""
+    pacing: Pacing
+    #: The plan's weekly usage window reading (the `draft` pace meter).
+    plan_usage: S3Url
+    #: The review line's credit ledger (the `review` pace meter).
+    credit: CreditLine
+    #: Dollar lines by the model row whose meter they are.
+    lines: dict[Name, Annotated[SpendLine, AfterValidator(_spend_line)]]
+
+
+@with_config(CLOSED)
+class AlertKey(TypedDict):
+    """One (component, condition) the alert intake does not act on: the operator's exception."""
+    component: Name
+    condition: Name
+
+
+@with_config(CLOSED)
+class AlertIntakeSpec(TypedDict):
+    """The alert intake pass (`alerts.run_alert_intake`): the alert log, the published observability
+    registry it resolves senders against, and how condition issues are labelled on the tracker."""
+    #: The durable alert log prefix (`dt=YYYY-MM-DD/` partitions of `nousergon.alert.v1` records).
+    log: S3Url
+    #: The published registry prefix: one YAML row per component.
+    registry: S3Url
+    #: The label the intake lists its issues by; the author it owns them as.
+    label: Name
+    author: Name
+    #: Labels of a condition whose owning repository Praxis serves, and of one a person routes.
+    ready_labels: Annotated[list[Name], UNIQUE, Field(min_length=1)]
+    person_label: Name
+    priority_label: Name
+    exceptions: Annotated[list[AlertKey], Field(default_factory=list[AlertKey])]
+    #: False reports what the pass would file, reopen and close, and writes nothing.
+    apply: bool
+
+
+def _prefixes(spec: AlertIntakeSpec) -> AlertIntakeSpec:
+    if not (spec["log"].endswith("/") and spec["registry"].endswith("/")):
+        raise ValueError("the alert log and the registry are prefixes ending in /")
+    return spec
+
+
+@with_config(CLOSED)
+class Signals(TypedDict):
+    """The inputs of the host's budget step and alert intake."""
+    budget: BudgetInputs
+    alerts: Annotated[AlertIntakeSpec, AfterValidator(_prefixes)]
+
+
 @with_config(CLOSED)
 class HostConfigSpec(TypedDict):
     """One operator host's configuration (`praxis config check`). It names where every deployment
@@ -792,6 +890,8 @@ class HostConfigSpec(TypedDict):
     publication_patterns: NotRequired[dict[Text, Text]]
     runner: dict[Name, JsonValue]
     adapters: NotRequired[dict[Name, JsonValue]]
+    #: The budget step's evidence and the alert intake (absent: every meter unknown, no intake).
+    signals: NotRequired[Signals]
 
 
 def _host(config: HostConfigSpec) -> HostConfigSpec:
@@ -831,6 +931,7 @@ REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
 GATE_DOCUMENT: TypeAdapter[GateVerdict | GatePassed | GateNoVerdict] = TypeAdapter(GateDocument)
 RUN_REPORT: TypeAdapter[ProbeReport | CanaryReport | CycleReport] = TypeAdapter(RunReport)
 HOST_CONFIG: TypeAdapter[HostConfigSpec] = TypeAdapter(HostConfig)
+SIGNALS: TypeAdapter[Signals] = TypeAdapter(Signals)
 
 
 @dataclass(frozen=True)
@@ -939,6 +1040,31 @@ def json_lines(adapter: TypeAdapter[T], text: str) -> list[T]:
     line is a whole document of `adapter`'s record, read only by `validate_json`. Nothing is searched
     for: a line that is not one, a blank line included, is a ValidationError for the whole text."""
     return [adapter.validate_json(line) for line in text.splitlines()]
+
+
+def json_sequence(text: str) -> list[dict[str, object]]:
+    """The one reader of a durable JSON object log written back to back (a Firehose delivery to object
+    storage: whole objects concatenated, not always newline-separated), each object in order. It is
+    a stored record stream, never a process's output. A span that does not decode is skipped to the
+    next line, so one damaged record never hides the rest; nothing inside it is guessed at."""
+    decoder = json.JSONDecoder()
+    out: list[dict[str, object]] = []
+    i = 0
+    while i < len(text):
+        if text[i].isspace():
+            i += 1
+            continue
+        try:
+            value, i = decoder.raw_decode(text, i)
+        except ValueError:
+            nxt = text.find("\n", i)
+            if nxt < 0:
+                break
+            i = nxt + 1
+            continue
+        if isinstance(value, dict):
+            out.append(cast(dict[str, object], value))
+    return out
 
 
 def refusal(error: ValidationError) -> str:

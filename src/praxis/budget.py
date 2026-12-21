@@ -1,11 +1,15 @@
-"""Build budget meters from supplied records and evaluate spend and pacing admission.
+"""Build budget meters from the operator's published readings and evaluate spend and pacing admission.
 
-The operator supplies the credit window start.
+The operator's configuration (`records.BudgetInputs`) names each reading and line.
 """
 import math
-from collections.abc import Callable, Mapping
-from datetime import UTC, date, datetime, time
+import re
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import Any, TypeGuard, cast
+
+from praxis.records import BudgetInputs, CreditLine, SpendLine
+from praxis.store import Store, read_json
 
 
 def _nonneg_number(value: object) -> TypeGuard[int | float]:
@@ -15,7 +19,6 @@ def _nonneg_number(value: object) -> TypeGuard[int | float]:
 
 Record = Mapping[str, object]
 Meter = dict[str, object]
-Outside = Callable[[str, str], float | None]
 
 
 def meters(codex: Record, credit: Record, credit_start: str | None, pacing: Record) -> dict[str, Meter]:
@@ -43,91 +46,77 @@ def meters(codex: Record, credit: Record, credit_start: str | None, pacing: Reco
     return {"draft": draft, "review": review}
 
 
-def _month_bounds(year: int, month: int) -> tuple[datetime, datetime]:
-    return (datetime(year, month, 1, tzinfo=UTC),
-            datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=UTC))
+def _month_bounds(year: int, month: int, day: int = 1) -> tuple[datetime, datetime]:
+    return (datetime(year, month, day, tzinfo=UTC),
+            datetime(year + (month == 12), month % 12 + 1, day, tzinfo=UTC))
 
 
-def spend_meter(pool: Record, spent_usd: object, observed_at: object, start: datetime, end: datetime,
-                max_age_seconds: int) -> Meter:
+def spend_meter(line: SpendLine, spent_usd: object, observed_at: object, start: datetime,
+                end: datetime) -> Meter:
     """Build a dollar meter. Missing or invalid figures leave the meter unknown."""
-    sweep = pool.get("sweep")
-    reserve = cast(Record, sweep).get("reserve_usd", 0.0) if isinstance(sweep, dict) else 0.0
-    line = pool.get("monthly_line_usd")
-    if (not (_nonneg_number(line) and _nonneg_number(reserve) and _nonneg_number(spent_usd))
-            or not isinstance(observed_at, str) or start.tzinfo is None or not start < end):
+    if (not _nonneg_number(spent_usd) or not isinstance(observed_at, str)
+            or start.tzinfo is None or not start < end):
         return {}
-    return {"line_usd": float(line), "reserve_usd": float(reserve), "spent_usd": float(spent_usd),
-            "max_age_seconds": max_age_seconds, "period_start": start.isoformat(),
-            "period_end": end.isoformat(), "observed_at": observed_at}
+    return {"line_usd": float(line["monthly_line_usd"]), "reserve_usd": float(line["reserve_usd"]),
+            "spent_usd": float(spent_usd), "max_age_seconds": int(line["max_age_hours"] * 3600),
+            "period_start": start.isoformat(), "period_end": end.isoformat(), "observed_at": observed_at}
 
 
-def deepinfra_meter(pool: Record, reading: Record, now: datetime) -> Meter:
+def billing_meter(line: SpendLine, reading: Record, now: datetime) -> Meter:
     """Build a meter from the provider's billed cents for the current UTC calendar month."""
     cents = reading.get("total_cents")
     if "error" in reading or reading.get("period") != now.strftime("%Y.%m") or type(cents) is not int:
         return {}
-    start, end = _month_bounds(now.year, now.month)
-    return spend_meter(pool, cents / 100, reading.get("fetched_at"), start, end, 7200)
+    return spend_meter(line, cents / 100, reading.get("fetched_at"), *_month_bounds(now.year, now.month))
 
 
-def deepseek_meter(pool: Record, rollup: object, now: datetime, *,
-                   normalize_rollup: Callable[[object, str], Record]) -> Meter:
-    """Build a meter using the operator's rollup normalizer for the current UTC calendar month."""
-    reading = normalize_rollup(rollup, now.astimezone(UTC).strftime("%Y-%m"))
-    hours = pool.get("meter_max_age_hours")
-    if "refused" in reading or type(hours) not in (int, float) or not 0 < cast(float, hours) <= 48:
+def rollup_meter(line: SpendLine, rollup: object, now: datetime) -> Meter:
+    """Build a meter from the month's cost rollup: its row for the line's provider, when that row is
+    a clean month-to-date reading of the current UTC calendar month."""
+    period = now.astimezone(UTC).strftime("%Y-%m")
+    doc: Record = cast(Record, rollup) if isinstance(rollup, dict) else {}
+    rows = doc.get("providers")
+    row = next((cast(Record, r) for r in cast(list[object], rows if isinstance(rows, list) else [])
+                if isinstance(r, dict) and cast(Record, r).get("key") == line.get("provider")), None)
+    if doc.get("period") != period or row is None or row.get("status") != "ok":
         return {}
-    start, end = _month_bounds(now.year, now.month)
-    return spend_meter(pool, reading.get("meter_mtd_usd"), reading.get("meter_as_of"), start, end,
-                       int(cast(float, hours) * 3600))
+    return spend_meter(line, row.get("mtd_cost_usd"), doc.get("as_of"), *_month_bounds(now.year, now.month))
 
 
-def period_line(pool: Record, now: datetime) -> object:
-    """Use the dated line up to the prepaid balance, then revert to the standing line at expiry."""
-    window = pool.get("line_until")
-    if window is None:
-        return pool.get("monthly_line_usd")
+def credit_start(snapshot: Record, line: CreditLine) -> str | None:
+    """The start of the credit line's period the ledger snapshot names (`<name>-YYYY-MM`), when the
+    snapshot carries the line's ceiling and that period's end; else None (no review meter)."""
+    named = re.fullmatch(r".+-([0-9]{4})-(0[1-9]|1[0-2])", str(snapshot.get("tranche")))
     try:
-        dated = cast(Record, window)
-        until = datetime.fromisoformat(str(dated["until"]))
-        line, balance = dated["monthly_line_usd"], cast(Record, pool["adhoc"])["balance_usd"]
-    except (KeyError, TypeError, ValueError):
+        expires = datetime.fromisoformat(str(snapshot.get("expires_at")))
+    except ValueError:
         return None
-    if (set(dated) != {"monthly_line_usd", "until"} or until.tzinfo is None
-            or not (_nonneg_number(line) and line > 0 and _nonneg_number(balance) and balance > 0)):
+    if named is None or snapshot.get("ceiling_microusd") != line["ceiling_microusd"]:
         return None
-    return min(line, balance) if now < until else pool.get("monthly_line_usd")
+    start, end = _month_bounds(int(named[1]), int(named[2]), line["period_start_day"])
+    return start.isoformat() if expires == end else None
 
 
-def no_outside(start: str, end: str) -> float | None:
-    """An unavailable outside-spend reading is unknown."""
-    return None
+def host_meters(inputs: BudgetInputs, store: Store, now: datetime) -> dict[str, Meter]:
+    """Every meter the budget step reports, by model row: the plan's draft window and the credit
+    line's review window (`meters`), and each dollar line. One unreadable reading leaves only its
+    own meter unknown; nothing unread is headroom."""
+    def read(url: str) -> Record:
+        try:
+            doc = read_json(store, url)
+        except Exception:  # noqa: BLE001 - an unreadable reading is an unknown meter, never headroom.
+            return {}
+        return cast(Record, doc) if isinstance(doc, dict) else {}
 
-
-def gemini_meter(pool: Record, period: tuple[date, date] | None, spent: object,
-                 now: datetime, *, outside: Outside) -> Meter:
-    """Combine same-period ledger and outside spend against the dated or standing line."""
-    if period is None:
-        return {}
-    start, end = (datetime.combine(day, time(), UTC) for day in period)
-    line = period_line(pool, now)
-    others = outside(start.isoformat(), end.isoformat())
-    if line is None or others is None or type(spent) not in (int, float):
-        return {}
-    return spend_meter({**pool, "monthly_line_usd": line}, cast(float, spent) + others, now.isoformat(),
-                       start, end, 900)
-
-
-def gemini_line(now: datetime, *,
-                read: Callable[[], tuple[Record, tuple[date, date] | None, object]],
-                outside: Outside) -> Meter:
-    """Build the Gemini meter from supplied pool and ledger data. Read failures leave it unknown."""
-    try:
-        pool, period, spent = read()
-        return gemini_meter(pool, period, spent, now, outside=outside)
-    except Exception:  # noqa: BLE001 - a failed reading leaves the meter unknown.
-        return {}
+    credit = read(inputs["credit"]["snapshot"])
+    start = credit_start(credit, inputs["credit"])
+    result = meters(read(inputs["plan_usage"]), credit, start, inputs["pacing"])
+    for name, line in inputs["lines"].items():
+        if line["source"] == "provider_billing":
+            result[name] = billing_meter(line, read(line["reading"]), now)
+        else:
+            result[name] = rollup_meter(line, read(f"{line['reading']}{now:%Y-%m}.json"), now)
+    return result
 
 
 def evaluate(meter: dict[str, Any], previous: dict[str, Any], now: datetime) -> dict[str, Any]:
