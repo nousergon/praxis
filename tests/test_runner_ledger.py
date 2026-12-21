@@ -38,6 +38,7 @@ def ledger() -> Ledger:
     with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute("DROP SCHEMA IF EXISTS praxis CASCADE")
         cur.execute("DROP SCHEMA IF EXISTS nousergon CASCADE")
+        cur.execute("DROP TABLE IF EXISTS test_gate_runs")
     store = Ledger(DSN)
     store.install()
     return store
