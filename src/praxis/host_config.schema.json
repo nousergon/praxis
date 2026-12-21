@@ -130,15 +130,43 @@
       "description": "One token shape: exact permissions, for an explicit repository allow-list.",
       "properties": {
         "permissions": {
+          "additionalProperties": {
+            "enum": [
+              "read",
+              "write"
+            ],
+            "type": "string"
+          },
           "minProperties": 1,
-          "patternProperties": {
-            "^[a-z_]+$": {
-              "enum": [
-                "read",
-                "write"
-              ],
-              "type": "string"
-            }
+          "propertyNames": {
+            "enum": [
+              "actions",
+              "administration",
+              "attestations",
+              "checks",
+              "codespaces",
+              "contents",
+              "dependabot_secrets",
+              "deployments",
+              "discussions",
+              "environments",
+              "issues",
+              "merge_queues",
+              "metadata",
+              "packages",
+              "pages",
+              "pull_requests",
+              "repository_custom_properties",
+              "repository_hooks",
+              "repository_projects",
+              "secret_scanning_alerts",
+              "secrets",
+              "security_events",
+              "single_file",
+              "statuses",
+              "vulnerability_alerts",
+              "workflows"
+            ]
           },
           "title": "Permissions",
           "type": "object"
@@ -184,6 +212,9 @@
           "title": "Python",
           "type": "string"
         },
+        "release": {
+          "$ref": "#/$defs/DeployRelease"
+        },
         "root": {
           "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
           "title": "Root",
@@ -224,9 +255,32 @@
         "home",
         "root",
         "python",
+        "release",
         "source"
       ],
       "title": "Deploy",
+      "type": "object"
+    },
+    "DeployRelease": {
+      "additionalProperties": false,
+      "description": "The Praxis release a host runs: its version and the SHA-256 of its published host lock\n(`praxis-host.lock`), which pins every transitive package by hash, the wheel's own included.",
+      "properties": {
+        "lock_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Lock Sha256",
+          "type": "string"
+        },
+        "version": {
+          "pattern": "^[0-9]+(?:\\.[0-9]+)*(?:\\.post[0-9]+)?$",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "lock_sha256"
+      ],
+      "title": "DeployRelease",
       "type": "object"
     },
     "DeploySource": {
@@ -253,11 +307,6 @@
           "title": "Credential Mode",
           "type": "string"
         },
-        "lock": {
-          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
-          "title": "Lock",
-          "type": "string"
-        },
         "repository": {
           "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
           "title": "Repository",
@@ -268,7 +317,6 @@
         "repository",
         "checkout",
         "config",
-        "lock",
         "credential_mode"
       ],
       "title": "DeploySource",

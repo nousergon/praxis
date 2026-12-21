@@ -24,6 +24,9 @@ praxis = "praxis.host:main"
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6", "basedpyright>=1.40,<2", "jsonschema>=4.18", "types-PyYAML>=6,<7"]
 postgres = ["psycopg2-binary>=2.9"]
+# What a host runs beside the worker: the router, the metric client and the measure tools at the
+# fleet's CI pins. CI compiles it, with every transitive pin hashed, into the release's host lock.
+host = ["krepis", "boto3", "ruff==0.14.14", "basedpyright==1.40.2"]
 
 [tool.hatch.version]
 source = "vcs"

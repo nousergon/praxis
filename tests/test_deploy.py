@@ -1,10 +1,15 @@
-"""`praxis deploy`: a release reaches `current` only qualified, and any activation failure restores
-the previous release (or removes a first install) and holds the commit."""
+"""`praxis deploy`: a release reaches `current` only qualified, from a verified lock; any activation
+failure restores the previous release (or removes a first install) and holds the commit; and no run
+reports success without observing the worker live."""
+import hashlib
+import json
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from test_host import CONFIG
 
 from praxis import deploy
@@ -13,26 +18,38 @@ from praxis.records import HOST_CONFIG, HostConfigSpec
 
 
 class Host:
-    """A fake host: the configuration repository's head, and every command the deployer runs."""
+    """A fake host: the configuration repository's head, the release lock, and every command."""
 
     def __init__(self, tmp_path: Path) -> None:
         self.root, self.units_dir = tmp_path / "praxis", tmp_path / "units"
+        self.state, self.checkout = tmp_path / "state", tmp_path / "source"
         self.units_dir.mkdir()
-        self.checkout = tmp_path / "source"
-        self.commit, self.lock = "a" * 40, "lock-1"
+        self.state.mkdir()
+        self.commit, self.lock = "a" * 40, b"lock-1"
+        self.served = b""  # the lock bytes the release URL serves; empty serves `lock`
         self.fail: set[str] = set()
         self.fail_once: set[str] = set()
+        self.stopped = False
+        self.writer: int | None = None  # the process serve's record names; None is the main process
         self.pids = iter(["7"] * 100)
         self.calls: list[str] = []
         self.spec: dict[str, Any] = {
             "user": "worker", "group": "worker", "home": str(tmp_path / "home"), "root": str(self.root),
             "python": "/usr/bin/python3", "health_seconds": 0,
+            "release": {"version": "1.0", "lock_sha256": ""},
             "source": {"repository": "example/host-config", "checkout": str(self.checkout),
-                       "config": "praxis/config.yaml", "lock": "praxis/requirements.lock",
-                       "credential_mode": "deploy"},
+                       "config": "praxis/config.yaml", "credential_mode": "deploy"},
             "service": {"Slice": "batch.slice", "TimeoutStopSec": "70min"},
         }
-        self.config: HostConfigSpec = HOST_CONFIG.validate_python({**CONFIG, "deploy": self.spec})
+
+    @property
+    def document(self) -> dict[str, object]:
+        release = {"version": "1.0", "lock_sha256": hashlib.sha256(self.lock).hexdigest()}
+        return {**CONFIG, "state_root": str(self.state), "deploy": {**self.spec, "release": release}}
+
+    @property
+    def config(self) -> HostConfigSpec:
+        return HOST_CONFIG.validate_python(self.document)
 
     def run(self, argv: Sequence[str]) -> str:
         line = " ".join(argv)
@@ -40,14 +57,13 @@ class Host:
         if once := {word for word in self.fail_once if word in line}:
             self.fail_once -= once
             raise CommandFailed(Path(argv[0]).name, 1, "refused")
-        if any(word in line for word in self.fail):
+        if any(word in line for word in self.fail) or (self.stopped and "is-active" in line):
             raise CommandFailed(Path(argv[0]).name, 1, "refused")
         if argv[:2] == ["git", "init"]:
             (Path(argv[3]) / ".git").mkdir(parents=True)
         elif "checkout" in argv and "FETCH_HEAD" in argv:
             (self.checkout / "praxis").mkdir(parents=True, exist_ok=True)
-            (self.checkout / "praxis/config.yaml").write_text("{}")
-            (self.checkout / "praxis/requirements.lock").write_text(self.lock)
+            _ = (self.checkout / "praxis/config.yaml").write_text(yaml.safe_dump(self.document))
         elif "rev-parse" in argv:
             return self.commit
         elif argv[1:3] == ["-m", "venv"]:
@@ -56,13 +72,17 @@ class Host:
             out = Path(argv[-1])
             out.mkdir()
             for unit in (deploy.WORKER, deploy.TIMER):
-                (out / unit).write_text("")
-        elif argv[:2] == ["systemctl", "show"]:
-            return f"ActiveState=active\nExecMainPID={next(self.pids)}"
+                _ = (out / unit).write_text("")
+        elif "MainPID" in argv:
+            pid = next(self.pids)  # serve writes its record from the unit's main process
+            record = {"at": time.time(), "pid": self.writer or int(pid)}
+            _ = (self.state / "serve.json").write_text(json.dumps(record))
+            return pid
         return ""
 
     def deployer(self) -> deploy.Deployer:
-        return deploy.Deployer(self.config, run=self.run, units_dir=self.units_dir, sleep=lambda _: None)
+        return deploy.Deployer(self.config, run=self.run, units_dir=self.units_dir, sleep=lambda _: None,
+                               fetch_url=lambda _: self.served or self.lock)
 
     def deploy(self) -> tuple[str, str, str | None]:
         """The envelope status, the worker restarts of this run, and the release `current` names."""
@@ -71,6 +91,13 @@ class Host:
         current = self.root / "current"
         restarts = sum(line == f"systemctl restart {deploy.WORKER}" for line in self.calls)
         return status, str(restarts), current.resolve().name if current.exists() else None
+
+    def published(self) -> list[str]:
+        """Run `praxis deploy` once; the statuses it published."""
+        statuses: list[str] = []
+        _ = deploy.main(self.config, render=None, publish=lambda status, _: statuses.append(status),
+                        deployer=self.deployer())
+        return statuses
 
 
 def test_first_install_then_an_unchanged_head_restarts_nothing(tmp_path: Path) -> None:
@@ -82,15 +109,31 @@ def test_first_install_then_an_unchanged_head_restarts_nothing(tmp_path: Path) -
     assert host.deploy() == ("ok", "0", host.commit)
 
 
+def test_an_unchanged_head_with_a_stopped_worker_reports_failure_not_ok(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.stopped = True
+    assert host.published() == ["error"]
+    host.stopped, host.writer = False, 99  # active, but the record is not the main process's
+    assert host.published() == ["error"]
+
+
 def test_a_new_lock_builds_its_own_venv_and_prunes_to_current_and_previous(tmp_path: Path) -> None:
     host = Host(tmp_path)
     first = host.commit
     for number, commit in enumerate(("b" * 40, "c" * 40), start=2):
-        host.commit, host.lock = commit, f"lock-{number}"
+        host.commit, host.lock = commit, f"lock-{number}".encode()
         assert host.deploy() == ("ok", "1", commit)
     assert {p.name for p in (host.root / "releases").iterdir()} == {"b" * 40, "c" * 40}
     assert len(list((host.root / "venvs").iterdir())) == 2
     assert (host.root / "previous").resolve().name == "b" * 40 and first not in str(host.calls)
+
+
+def test_a_lock_that_does_not_match_its_pinned_digest_is_never_installed(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.served = b"tampered"
+    assert host.published() == ["error"]
+    assert not any("pip" in line for line in host.calls) and not (host.root / "current").exists()
 
 
 def test_a_release_that_fails_qualification_never_replaces_the_running_one(tmp_path: Path) -> None:
@@ -104,15 +147,25 @@ def test_a_release_that_fails_qualification_never_replaces_the_running_one(tmp_p
     assert not any("restart" in line for line in host.calls)
 
 
-@pytest.mark.parametrize("failure", ["unhealthy", "systemctl restart", "systemctl show", "daemon-reload"])
+@pytest.mark.parametrize("failure",
+                         ["unhealthy", "unit link", "systemctl restart", "is-active", "daemon-reload"])
 def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_commit(
-        tmp_path: Path, failure: str) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     host = Host(tmp_path)
     first = host.commit
     _ = host.deploy()
     host.commit = "b" * 40
     if failure == "unhealthy":
         host.pids = iter(str(pid) for pid in range(100))
+    elif failure == "unit link":  # a filesystem error while linking the units, raised once
+        swap, failed = deploy.swap, list[Path]()
+
+        def link(path: Path, target: Path) -> None:
+            if path.parent == host.units_dir and not failed:
+                failed.append(path)
+                raise PermissionError(path)
+            swap(path, target)
+        monkeypatch.setattr(deploy, "swap", link)
     else:
         host.fail_once = {failure}  # the rollback's own activation succeeds
     status, _, current = host.deploy()
@@ -120,6 +173,15 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
     assert (host.root / "releases" / host.commit / ".held").exists()
     host.pids = iter(["7"] * 100)
     assert host.deploy() == ("error", "0", first)
+
+
+def test_a_rollback_whose_restore_fails_still_holds_the_commit_and_reports_it(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.fail = "b" * 40, {"daemon-reload"}
+    status, summary = host.deployer().deploy()
+    assert status == "error" and "rollback incomplete" in summary
+    assert (host.root / "releases" / host.commit / ".held").exists()
 
 
 def test_a_failed_first_install_leaves_no_release_running(tmp_path: Path) -> None:
@@ -136,18 +198,6 @@ def test_the_worker_unit_takes_its_identity_from_config_and_keeps_its_sandbox(tm
     worker = deploy.units(host.config)[deploy.WORKER]
     assert "User=worker\nGroup=worker\n" in worker and "Slice=batch.slice\n" in worker
     assert "ProtectSystem=strict\n" in worker and "NoNewPrivileges=yes\n" in worker
-    weaker = {**host.spec, "service": {"ProtectSystem": "no"}}
-    weakened = HOST_CONFIG.validate_python({**CONFIG, "deploy": weaker})
+    host.spec["service"] = {"ProtectSystem": "no"}
     with pytest.raises(ValueError, match="ProtectSystem"):
-        _ = deploy.units(weakened)
-
-
-def test_a_run_that_cannot_fetch_still_publishes_an_error_envelope(tmp_path: Path) -> None:
-    host = Host(tmp_path)
-    host.fail = {"fetch"}
-    published: list[tuple[str, str]] = []
-
-    def publish(status: str, summary: str) -> None:
-        published.append((status, summary))
-    assert deploy.main(host.config, render=None, publish=publish, deployer=host.deployer()) == 1
-    assert published == [("error", "deploy failed: CommandFailed")]
+        _ = deploy.units(host.config)

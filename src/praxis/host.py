@@ -428,6 +428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     steps.add_parser("close", help="close one tracker issue found done (JSON request on stdin)")
     deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
     deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
+    deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
     args = parser.parse_args(argv)
     if args.step == "config" and args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
@@ -440,7 +441,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         region = load(path)["region"]
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = region
     if args.step == "deploy":
-        return deploy.main(load(path), render=args.render)
+        return deploy.main(load(path), render=args.render, contract=args.contract)
     if args.step == "serve":
         return serve(path)
     if args.step == "work":

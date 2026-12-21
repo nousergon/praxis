@@ -19,7 +19,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `records.py` | Typed boundaries for work policy, ledger items, refused drafts and their SARIF-style locations, review and drafter answers, the tagged landing gate document, child step failures, done checks, replacement records and filing receipts, and pytest report-log lines. Owns validation, typed refusal codes and published JSON Schema generation, including the operator's host configuration |
 | `intake.py` | Tracker admission against the issue contract and Git base, held specification refresh before requeue, operator-authorized infrastructure recovery, and refusal and stale-row counts |
 | `issue_spec.py` | Issue contract and JSON Schema, issue-body sections, repository targeting, intake marks and the refile record marker shared by GitHub retry lookup and ordinary intake |
-| `release_channel.py` | Release eligibility from GitHub CI, tested-wheel identity, and published release verification |
+| `release_channel.py` | Release eligibility from GitHub CI, tested-wheel identity, the host lock each release publishes, and published release verification |
 | `release_review.py` | Posting and verifying GitHub release review records bound to an exact commit |
 | `verdict.py` | Reviewer answers: the forced verdict tool, each transport's typed envelope, and review verdict validation and classification (`verdict_refusal`) |
 | `credit.py` | The credit lane's thin caller of the router's `messages` command; the loopback route check and bounded read the chat client uses |
@@ -33,7 +33,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `sweep_day.py` | The configured sweep calendar day |
 | `qualify.py` | Installation qualification, including spend freshness, route and setup checks, registry validation, authority checks and qualification receipts |
 | `host.py` | The operator's `praxis` command: host configuration loading (`records.HostConfig`), the runtime document with every host path and hook derived from it, the ledger DSN read by SSM parameter name, GitHub App tokens by mode, the always-on `serve` (slots, intake tick and wake, its serve record), `work`, `beat` (liveness while that record is fresh), `qualify` (installation readiness), `checkout` and `close`; only hooks it dispatches are rendered |
-| `deploy.py` | `praxis deploy`: the host's release lifecycle (fetch the operator's configuration repository, a virtualenv per hash-pinned lock, qualification as the worker, atomic `current` swap, rendered worker, beat and deploy units, health window, rollback and hold, pruning) and its run envelope |
+| `deploy.py` | `praxis deploy`: the host's release lifecycle (fetch the operator's configuration repository, a virtualenv per release host lock verified against its pinned SHA-256, qualification as the worker, atomic `current` swap, rendered worker, beat and deploy units, live-worker check on every run, health window, total rollback and hold, pruning) and the signals it publishes (`--contract`) |
 
 ## How it runs
 

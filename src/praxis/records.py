@@ -779,11 +779,18 @@ class DeploySource(TypedDict):
     repository: FullRepo
     branch: NotRequired[Text]
     checkout: HostPath
-    #: This host configuration file and the hash-pinned requirements, inside the checkout.
+    #: This host configuration file, inside the checkout.
     config: RelativePath
-    lock: RelativePath
     #: The `github_app` mode that may read the repository (`git-credential-github-app --mode`).
     credential_mode: Text
+
+
+@with_config(CLOSED)
+class DeployRelease(TypedDict):
+    """The Praxis release a host runs: its version and the SHA-256 of its published host lock
+    (`praxis-host.lock`), which pins every transitive package by hash, the wheel's own included."""
+    version: Annotated[str, _Pattern(r"^[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$")]
+    lock_sha256: Annotated[str, _Pattern(r"^[0-9a-f]{64}$")]
 
 
 @with_config(CLOSED)
@@ -797,6 +804,7 @@ class Deploy(TypedDict):
     root: HostPath
     #: The interpreter each release's virtualenv is built with.
     python: HostPath
+    release: DeployRelease
     source: DeploySource
     #: How long the restarted worker must stay up, on one main process, before a release counts.
     health_seconds: NotRequired[Annotated[int, Field(ge=0)]]
