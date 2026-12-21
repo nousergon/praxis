@@ -105,8 +105,8 @@ def slot(ledger: Ledger, adapters: Adapters, *, trace_spool: Path | None = None)
 
 
 def test_two_worker_slots_reviewing_with_one_dollar_line_split_its_headroom(ledger: Ledger) -> None:
-    ledger.admit(issue(1))
-    ledger.admit(issue(2))
+    ledger.admit(issue(1, complexity="mid"))
+    ledger.admit(issue(2, complexity="mid"))
     meet = threading.Barrier(2)
     adapters = [Gemini(meet), Gemini(meet)]
 
@@ -124,7 +124,7 @@ def test_two_worker_slots_reviewing_with_one_dollar_line_split_its_headroom(ledg
 
 
 def test_a_failed_review_releases_its_hold(ledger: Ledger) -> None:
-    ledger.admit(issue(1))
+    ledger.admit(issue(1, complexity="mid"))
     adapters = Gemini(fail=True)
     assert slot(ledger, adapters).once() == "needs_fix"
     assert adapters.left == {"gemini": pytest.approx(3.0)}
@@ -134,7 +134,7 @@ def test_a_failed_review_releases_its_hold(ledger: Ledger) -> None:
 
 
 def test_a_settled_hold_is_the_steps_actual_cost(ledger: Ledger, tmp_path: Path) -> None:
-    ledger.admit(issue(1))
+    ledger.admit(issue(1, complexity="mid"))
     spool = Spool(tmp_path)
 
     class Priced(Gemini):
@@ -178,7 +178,7 @@ def test_uncapped_until_still_stops_on_an_unknown_meter_or_a_naive_window(ledger
 
 
 def test_an_uncapped_row_reviews_with_unbounded_headroom_and_no_hold(ledger: Ledger) -> None:
-    ledger.admit(issue(1))
+    ledger.admit(issue(1, complexity="mid"))
     adapters = Gemini()
     models = {**MODELS, "gemini": {**MODELS["gemini"],
                                    "uncapped_until": (datetime.now(UTC) + timedelta(days=1)).isoformat()}}

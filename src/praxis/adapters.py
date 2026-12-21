@@ -30,6 +30,7 @@ from praxis.github import (
     API,
     find_pull,
     http_transport,
+    label_pull,
     merge_when_ready,
     open_check_state,
     open_pull_request,
@@ -1569,7 +1570,8 @@ class GitAdapters:
         message = commit_message(payload, route)
         opened = open_pull_request(
             self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,
-            title=message.splitlines()[0], body=message)
+            title=message.splitlines()[0], body=message,
+            complexity=payload["specification"].get("complexity"))
         # Whether to merge is the runner's recorded intent; the state step hands it to GitHub.
         return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],
                 "url": opened["url"], "repo": payload["repo"], "target": target}
@@ -1593,7 +1595,11 @@ class GitAdapters:
         branch, target = payload.get("branch"), payload.get("target")
         if pull is None and isinstance(repo, str) and repo and isinstance(branch, str) and branch \
                 and isinstance(target, str) and target:
-            return find_pull(self.github_transport(), repo=repo, branch=branch, base=target)
+            transport = self.github_transport()
+            found = find_pull(transport, repo=repo, branch=branch, base=target)
+            if found["state"] == "opened" and "complexity" in payload:
+                label_pull(transport, repo, found["pull"], payload["complexity"])
+            return found
         if not isinstance(repo, str) or not repo or type(pull) is not int or pull < 1:
             raise ValueError("state requires a repository and pull number")
         adoption = payload.get("adopt")

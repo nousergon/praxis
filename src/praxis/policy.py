@@ -32,6 +32,7 @@ from praxis.github import (
     PullState,
     Transport,
     find_pull,
+    label_pull,
     merge_when_ready,
     open_check_state,
     open_pull_request,
@@ -211,14 +212,16 @@ def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any
     title, _, body = message.partition("\n")
     if found:
         body += f"\nRed-line: {', '.join(map(str, found))}"
+    complexity = payload["specification"].get("complexity")
     found_pull = find_pull(transport, repo=repo, branch=payload["branch"], base=target)
     if found_pull["state"] == "ambiguous":
         raise GitHubError("the branch's pull requests are ambiguous")
     if found_pull["state"] == "opened":
         pull, url = int(found_pull["pull"]), str(found_pull["url"])
+        label_pull(transport, repo, pull, complexity)
     else:
         opened = open_pull_request(transport, repo=repo, head=payload["branch"], base=target,
-                                   title=title, body=body.strip())
+                                   title=title, body=body.strip(), complexity=complexity)
         pull, url = int(opened["number"]), str(opened["url"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     landing, reason = _landing_state(transport, repo, pull, head, read)

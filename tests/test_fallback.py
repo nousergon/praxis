@@ -84,7 +84,7 @@ def run(
 
 
 def test_codex_allowed_reviews_the_claude_draft(ledger: Ledger) -> None:
-    ledger.admit(issue())
+    ledger.admit(issue(complexity="mid"))
     pool = Pool()
     assert run(ledger, pool) == "landed"
     assert pool.reviews == ["codex"]
@@ -93,7 +93,7 @@ def test_codex_allowed_reviews_the_claude_draft(ledger: Ledger) -> None:
 
 
 def test_codex_stopped_falls_back_to_gemini(ledger: Ledger) -> None:
-    ledger.admit(issue())
+    ledger.admit(issue(complexity="mid"))
     pool = Pool(stopped={"codex"})
     assert run(ledger, pool) == "landed"
     assert pool.reviews == ["gemini"]
@@ -103,7 +103,7 @@ def test_codex_stopped_falls_back_to_gemini(ledger: Ledger) -> None:
 
 
 def test_codex_usage_refusal_mid_item_moves_to_gemini(ledger: Ledger) -> None:
-    ledger.admit(issue())
+    ledger.admit(issue(complexity="mid"))
     pool = Pool(failing={"codex"})
     assert run(ledger, pool) == "landed"
     assert pool.reviews == ["codex", "gemini"]
@@ -112,7 +112,7 @@ def test_codex_usage_refusal_mid_item_moves_to_gemini(ledger: Ledger) -> None:
 
 
 def test_findings_are_never_reshopped_to_another_reviewer(ledger: Ledger) -> None:
-    ledger.admit(issue())
+    ledger.admit(issue(complexity="mid"))
     pool = Pool()
     pool.verdict, pool.findings = "findings", [{"message": "a blocking finding", "locations": []}]
     assert run(ledger, pool) == "needs_fix"
@@ -120,7 +120,7 @@ def test_findings_are_never_reshopped_to_another_reviewer(ledger: Ledger) -> Non
 
 
 def test_both_reviewers_stopped_means_the_item_waits(ledger: Ledger) -> None:
-    ledger.admit(issue())
+    ledger.admit(issue(complexity="mid"))
     pool = Pool(stopped={"codex", "gemini"})
     assert run(ledger, pool) == "budget_stop"
     assert ledger.get("example/project", 1)["stage"] == "ready"
@@ -130,7 +130,7 @@ def test_both_reviewers_stopped_means_the_item_waits(ledger: Ledger) -> None:
 
 
 def test_drafter_family_is_never_its_own_reviewer(ledger: Ledger) -> None:
-    ledger.admit(issue())
+    ledger.admit(issue(complexity="mid"))
     pool = Pool()
     assert run(ledger, pool, drafters=("codex",), reviewers=("codex", "gemini")) == "landed"
     assert pool.reviews == ["gemini"]
@@ -138,7 +138,7 @@ def test_drafter_family_is_never_its_own_reviewer(ledger: Ledger) -> None:
 
 
 def test_drafter_list_falls_through_to_the_next_allowed_drafter(ledger: Ledger) -> None:
-    ledger.admit(issue())
+    ledger.admit(issue(complexity="mid"))
     pool = Pool(stopped={"claude-api"})
     assert run(ledger, pool, drafters=("claude-api", "codex", "gemini"),
                reviewers=("codex", "gemini", "claude-api")) == "landed"
@@ -164,7 +164,7 @@ def test_gemini_budget_unknown_or_exhausted_is_stopped(ledger: Ledger) -> None:
     assert allowed(gemini_meter(now), own=None) is False
     # No daily line, or no reading of today's own spend, is unknown: unknown is a stop.
     assert allowed(gemini_meter(now), daily=None) is False and allowed(gemini_meter(now), today=None) is False
-    ledger.admit(issue())
+    ledger.admit(issue(complexity="mid"))
     pool = Pool(stopped={"codex"}, gemini={"line_usd": 10.0})
     assert run(ledger, pool) == "budget_stop"
     assert ledger.get("example/project", 1)["stage"] == "ready"
@@ -196,14 +196,14 @@ def test_a_spend_model_stops_at_its_own_daily_line(ledger: Ledger) -> None:
                            now=datetime.now(UTC))
     assert verdict["allowed"] is False and verdict["reason"] == "daily stop reached"
     assert verdict["own_today_usd"] == pytest.approx(4.6) and verdict["own_spent_usd"] == pytest.approx(7.6)
-    ledger.admit(issue())
+    ledger.admit(issue(complexity="mid"))
     pool = Pool(stopped={"codex"})
     assert run(ledger, pool) == "budget_stop"
     assert selected(ledger)["refusals"]["gemini"] == "daily stop reached"
 
 
 def test_private_item_waits_when_only_a_public_reviewer_is_allowed(ledger: Ledger) -> None:
-    ledger.admit(replace(issue(), visibility="private"))
+    ledger.admit(replace(issue(complexity="mid"), visibility="private"))
     pool = Pool(stopped={"codex"})
     public = {**MODELS, "gemini": {**MODELS["gemini"], "visibility": ["public"]}}
     assert run(ledger, pool, models=public) == "idle"
@@ -219,13 +219,10 @@ def test_a_public_only_drafter_never_claims_a_private_item(ledger: Ledger) -> No
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
-LOW: dict[str, Any] = {"active": True, "complexities": ["low"]}
-
-
-def test_review_waiver_lands_a_listed_complexity_on_checks_with_a_waived_review_row(ledger: Ledger) -> None:
+def test_low_lands_on_checks_without_a_reviewer_or_operator_waiver(ledger: Ledger) -> None:
     ledger.admit(issue())
     pool = Pool(stopped={"codex", "gemini"})
-    assert run(ledger, pool, review_waiver=LOW) == "landed"
+    assert run(ledger, pool) == "landed"
     assert pool.reviews == [] and "check" in pool.effects
     review = ledger.get("example/project", 1)["history"][3]["evidence"]
     assert (review["review"], review["verdict"], review["complexity"]) == ("waived", "waived", "low")
@@ -235,10 +232,10 @@ def test_review_waiver_lands_a_listed_complexity_on_checks_with_a_waived_review_
     assert selected(ledger)["waived"] is True
 
 
-def test_a_complexity_waiver_outlives_the_drafter_waivers_hard_stop(ledger: Ledger) -> None:
+def test_shared_policy_outlives_the_drafter_waivers_hard_stop(ledger: Ledger) -> None:
     ledger.admit(issue())
     earlier = (datetime.now(UTC) - timedelta(days=1)).isoformat()
-    waiver = {**LOW, "drafters": ["codex"], "until": earlier}
+    waiver = {"active": True, "drafters": ["codex"], "until": earlier}
     pool = Pool(stopped={"codex", "gemini"})
     assert run(ledger, pool, review_waiver=waiver) == "landed"
     assert pool.reviews == []
@@ -249,37 +246,36 @@ def test_a_waived_complexity_lands_even_where_no_reviewer_may_see_the_item(ledge
     ledger.admit(replace(issue(), visibility="private"))
     public = {**MODELS, **{name: {**MODELS[name], "visibility": ["public"]} for name in ("codex", "gemini")}}
     pool = Pool()
-    assert run(ledger, pool, models=public, review_waiver=LOW) == "landed"
+    assert run(ledger, pool, models=public) == "landed"
     assert pool.reviews == []
 
 
 @pytest.mark.parametrize("complexity", ["mid", "high"])
-def test_an_unlisted_complexity_is_reviewed_by_another_family_under_a_waiver(
+def test_mid_and_high_complexity_require_another_family(
     ledger: Ledger, complexity: str,
 ) -> None:
     ledger.admit(replace(issue(), complexity=complexity))
     models = {**MODELS, "claude-api": {**MODELS["claude-api"], "draft": ["low", "mid", "high"]}}
     pool = Pool()
-    assert run(ledger, pool, models=models, review_waiver=LOW) == "landed"
+    assert run(ledger, pool, models=models) == "landed"
     assert pool.reviews == ["codex"]
     assert ledger.get("example/project", 1)["history"][3]["evidence"]["verdict"] == "pass"
     assert selected(ledger)["waived"] is False
 
 
-def test_an_unlisted_complexity_waits_for_a_reviewer_under_a_waiver(ledger: Ledger) -> None:
+def test_mid_complexity_waits_for_a_reviewer(ledger: Ledger) -> None:
     ledger.admit(replace(issue(), complexity="mid"))
     models = {**MODELS, "claude-api": {**MODELS["claude-api"], "draft": ["low", "mid", "high"]}}
     pool = Pool(stopped={"codex", "gemini"})
-    assert run(ledger, pool, models=models, review_waiver=LOW) == "idle"
+    assert run(ledger, pool, models=models) == "budget_stop"
     assert "draft" not in pool.effects and ledger.get("example/project", 1)["stage"] == "ready"
 
 
 def test_an_item_with_no_complexity_is_never_waived(ledger: Ledger) -> None:
     ledger.admit(issue())
     ledger.execute("UPDATE praxis.issue_ledger SET specification=specification-'complexity'")
-    every = {"active": True, "complexities": ["low", "mid", "high"]}
     pool = Pool(stopped={"codex", "gemini"})
-    assert run(ledger, pool, review_waiver=every) == "idle"
+    assert run(ledger, pool) == "budget_stop"
     assert "draft" not in pool.effects and ledger.get("example/project", 1)["stage"] == "ready"
 
 
@@ -292,7 +288,7 @@ MID_DRAFTER: dict[str, dict[str, Any]] = {
 def test_a_listed_drafter_lands_any_complexity_on_checks_before_the_hard_stop(ledger: Ledger) -> None:
     ledger.admit(replace(issue(), complexity="high"))
     later = (datetime.now(UTC) + timedelta(days=1)).isoformat()
-    waiver = {"active": True, "complexities": ["low"], "drafters": ["claude-api"], "until": later}
+    waiver = {"active": True, "drafters": ["claude-api"], "until": later}
     pool = Pool(stopped={"codex", "gemini"})
     assert run(ledger, pool, models=MID_DRAFTER, review_waiver=waiver) == "landed"
     assert pool.reviews == []
@@ -304,13 +300,13 @@ def test_a_listed_drafter_lands_any_complexity_on_checks_before_the_hard_stop(le
 def test_a_drafter_waiver_stops_at_its_until_and_the_item_is_reviewed(ledger: Ledger) -> None:
     ledger.admit(replace(issue(), complexity="mid"))
     earlier = (datetime.now(UTC) - timedelta(days=1)).isoformat()
-    waiver = {**LOW, "drafters": ["claude-api"], "until": earlier}
+    waiver = {"active": True, "drafters": ["claude-api"], "until": earlier}
     pool = Pool()
     assert run(ledger, pool, models=MID_DRAFTER, review_waiver=waiver) == "landed"
     assert pool.reviews == ["codex"] and selected(ledger)["waived"] is False
     ledger.admit(replace(issue(2), complexity="mid"))
     pool = Pool(stopped={"codex", "gemini"})
-    assert run(ledger, pool, models=MID_DRAFTER, review_waiver=waiver) == "idle"
+    assert run(ledger, pool, models=MID_DRAFTER, review_waiver=waiver) == "budget_stop"
     assert "draft" not in pool.effects
 
 
@@ -322,7 +318,7 @@ def test_an_unlisted_drafter_is_reviewed_under_a_drafter_waiver(ledger: Ledger) 
     assert pool.reviews == ["codex"]
     ledger.admit(replace(issue(2), complexity="mid"))
     pool = Pool(stopped={"codex", "gemini"})
-    assert run(ledger, pool, models=MID_DRAFTER, review_waiver=waiver) == "idle"
+    assert run(ledger, pool, models=MID_DRAFTER, review_waiver=waiver) == "budget_stop"
     assert "draft" not in pool.effects and ledger.get("example/project", 2)["stage"] == "ready"
 
 
@@ -331,12 +327,12 @@ def test_a_listed_drafter_never_lands_an_item_with_no_complexity(ledger: Ledger)
     ledger.execute("UPDATE praxis.issue_ledger SET specification=specification-'complexity'")
     pool = Pool(stopped={"codex", "gemini"})
     waiver = {"active": True, "drafters": ["claude-api"], "until": "2999-01-01T00:00:00+00:00"}
-    assert run(ledger, pool, review_waiver=waiver) == "idle"
+    assert run(ledger, pool, review_waiver=waiver) == "budget_stop"
     assert "draft" not in pool.effects
 
 
 def test_a_reviewer_answering_waived_is_no_pass(ledger: Ledger) -> None:
-    ledger.admit(issue())
+    ledger.admit(issue(complexity="mid"))
     pool = Pool()
     pool.verdict = "waived"
     assert run(ledger, pool) == "needs_fix"
@@ -351,7 +347,7 @@ def test_a_reviewer_answering_waived_is_no_pass(ledger: Ledger) -> None:
     {"active": True},
     {"active": True, "complexities": []},
     {"active": True, "complexities": "low"},
-    {"active": True, "complexities": ["low", "trivial"]},
+    {"active": True, "complexities": ["low", "mid", "high"]},
     {"active": True, "complexities": [["low"]]},
     {"active": True, "complexities": ["low"], "until": "2099-01-01T00:00:00+00:00"},
     {"active": True, "complexities": ["low"], "drafters": ["claude-api"], "until": "2099-01-01"},
@@ -368,7 +364,7 @@ def test_a_reviewer_answering_waived_is_no_pass(ledger: Ledger) -> None:
     "low",
 ])
 def test_off_expired_or_malformed_waiver_means_review_first(ledger: Ledger, waiver: object) -> None:
-    ledger.admit(issue())
+    ledger.admit(issue(complexity="mid"))
     pool = Pool(stopped={"codex", "gemini"})
     runner = Runner(ledger, pool, lease_seconds=60, models=MODELS,
                     drafters=["claude-api"], reviewers=["codex", "gemini"])

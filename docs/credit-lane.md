@@ -86,25 +86,19 @@ and asks that item's reviewers in order. A reviewer whose call fails (a usage re
 is replaced by the next one; a verdict is never asked of a second reviewer.
 `praxis.runs.reviewer` records who reviewed each item.
 
-`review_waiver: {"active": true, "complexities": ["low"], "drafters": ["<model>"], "until": "<ISO time
-with zone>"}` lands an item on checks and the authority check alone, without review, in two cases:
-its complexity is listed, or the model that drafted it is listed. Either list may be left out, but
-not both. `complexities` is standing. `drafters` is dated: it needs `until`, which is its hard stop,
-and after that only the listed complexities stay waived.
+The [shared review policy](https://github.com/nousergon/nousergon-lib) determines which
+complexities can land on passing checks. An item eligible to land without review can be claimed
+even when no eligible reviewer can see it.
 
-Every other item is reviewed as above, and an item whose complexity is missing or unknown is never
-waived. A waived item's review step is recorded as `waived`, never as a pass: see
-`praxis.runs.reviewer` and the review evidence, which names the complexity and the drafter. A red
-line's merge is still held. Under a waiver, an item the drafter may land unreviewed is claimed even
-when no reviewer is allowed or may see it.
+`review_waiver: {"active": true, "drafters": ["<model>"], "until": "<ISO time with zone>"}`
+adds a temporary waiver for the listed drafters. It ends at `until`. An empty list, unknown
+model, missing time zone, or invalid or expired deadline grants no drafter waiver. Remove the
+legacy `complexities` setting from operator configuration.
 
-A waiver that is off or malformed waives nothing, and every item is reviewed first. Malformed
-includes:
-
-- an empty list
-- an unknown complexity or model name
-- `drafters` without an aware `until`
-- `until` without `drafters`
+Missing or unknown complexity always requires review. Praxis records a waiver as `waived`
+in `praxis.runs.reviewer` and records the complexity and drafter in the review evidence. The
+authority check still holds red-line merges for owner approval. The release workflow uses the
+shared policy and the merged PR's complexity label.
 
 ## Turning a model on
 

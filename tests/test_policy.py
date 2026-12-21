@@ -106,6 +106,9 @@ class FakeGitHub:
         if method == "POST" and path == f"/repos/{REPO}/pulls":
             self.body = str(cast(dict[str, object], body)["body"])
             return {"number": 7, "html_url": "https://x/7"}
+        if method == "POST" and path == f"/repos/{REPO}/issues/7/labels":
+            assert body == {"labels": ["complexity:low"]}
+            return [{"name": "complexity:low"}]
         if path == f"/repos/{REPO}/pulls/7":
             return {"number": 7, "node_id": "N", "state": "open", "head": {"sha": self.head},
                     "base": {"ref": "main"}, "auto_merge": {} if self.armed else None}
@@ -133,7 +136,7 @@ class FakeGitHub:
 
 def payload(base: str, head: str, marks: list[str] | None = None) -> dict[str, Any]:
     return {"repo": REPO, "base": base, "head": head, "target": "main", "branch": "praxis/c",
-            "specification": {"marks": marks or []}}
+            "specification": {"marks": marks or [], "complexity": "low"}}
 
 
 @pytest.mark.parametrize("message", ["plain", "declared\n\nRed-line: 1"])

@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 dependencies = [
     "psycopg2-binary>=2.9",
-    "nousergon-lib[github-app]>=0.124.279",
+    "nousergon-lib[github-app] @ git+https://github.com/nousergon/nousergon-lib.git@f72cc03d89d2fe2ccc1149cf845ea831e6fe4e88",
     "pydantic>=2.11,<3", "markdown-it-py>=4,<5", "PyYAML>=6,<7",
 ]
 

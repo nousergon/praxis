@@ -13,8 +13,10 @@ import urllib.request
 from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import Any, Literal, NamedTuple, TypeGuard, cast
 
+from nousergon_lib.review_policy import COMPLEXITY_LABEL_PREFIX, complexity_of
+
 from praxis import issue_spec
-from praxis.records import REPO, SHA, FiledIssue, FileReceipt, Replacement
+from praxis.records import COMPLEXITIES, REPO, SHA, Complexity, FiledIssue, FileReceipt, Replacement
 
 #: The public GitHub REST endpoint. A private deployment may name another one in its config.
 API = "https://api.github.com"
@@ -84,10 +86,49 @@ def repository_file(transport: Transport, repo: str, path: str, revision: str) -
         raise GitHubError("repository file is unreadable") from None
 
 
+def _label_names(rows: object) -> list[str]:
+    if not _is_list(rows):
+        raise GitHubError("GitHub did not return pull request labels")
+    names: list[str] = []
+    for row in rows:
+        if not _is_dict(row) or not isinstance(name := row.get("name"), str):
+            raise GitHubError("GitHub returned a malformed pull request label")
+        names.append(name)
+    return names
+
+
+def pull_complexity(labels: object) -> Complexity | None:
+    """Read the shared complexity convention from GitHub REST label objects."""
+    try:
+        return complexity_of(_label_names(labels))
+    except GitHubError:
+        return None
+
+
+def label_pull(transport: Transport, repo: str, number: int, complexity: object) -> None:
+    """Add the complexity label and confirm it is the PR's only complexity label."""
+    level = complexity if isinstance(complexity, str) and complexity in COMPLEXITIES else "unknown"
+    label = COMPLEXITY_LABEL_PREFIX + level
+    path = f"/repos/{repo}/issues/{number}/labels"
+    names = _label_names(transport("POST", path, {"labels": [label]}))
+    if label not in names:
+        # Adding an undefined label can succeed without attaching it. Define it using GitHub's
+        # repository labels API. A concurrent create is harmless if the definition now exists.
+        try:
+            transport("POST", f"/repos/{repo}/labels", {"name": label, "color": "ededed"})
+        except GitHubError as exc:
+            if exc.status != 422:
+                raise
+            transport("GET", f"/repos/{repo}/labels/{urllib.parse.quote(label, safe='')}", None)
+        names = _label_names(transport("POST", path, {"labels": [label]}))
+    if [name for name in names if name.startswith(COMPLEXITY_LABEL_PREFIX)] != [label]:
+        raise GitHubError("pull request complexity label is missing or ambiguous")
+
+
 def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, title: str,
-                      body: str) -> dict[str, Any]:
-    """Open the pull request from branch `head` to `base`. Opening is the landing's only GitHub
-    effect. The runner records the landing's intent (repository, branch, base) before this call,
+                      body: str, complexity: object) -> dict[str, Any]:
+    """Open and label the pull request from branch `head` to `base`. The runner records the
+    landing intent before this call,
     so a create whose answer is lost is found again by branch (`find_pull`) during
     reconciliation; the merge handoff (`merge_when_ready`) runs from the state step."""
     created = transport("POST", f"/repos/{repo}/pulls",
@@ -97,6 +138,7 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
     number = created.get("number")
     if type(number) is not int or number < 1:
         raise GitHubError("the create response carried no pull number")
+    label_pull(transport, repo, number, complexity)
     url = created.get("html_url")
     return {"number": number, "url": url if isinstance(url, str) else ""}
 
@@ -637,8 +679,8 @@ def file_issues(transport: Transport, tracker: str, number: int,
         raise ValueError("a proposal never closes a pull request")
     listed = original.get("labels")
     labels = [str(label.get("name")) for label in (listed if _is_list(listed) else []) if _is_dict(label)]
-    if not any(label.startswith("complexity:") for label in labels):
-        labels.append("complexity:mid")
+    if not any(label.startswith(COMPLEXITY_LABEL_PREFIX) for label in labels):
+        labels.append(COMPLEXITY_LABEL_PREFIX + "mid")
     # The original's creation time precedes every possible replacement, including a partial retry.
     existing = _marked_issues(transport, path, str(original.get("created_at") or ""),
                               markers, refile=True)

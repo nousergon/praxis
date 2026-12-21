@@ -88,7 +88,12 @@ The separate `v<version>` release tags leave version discovery unchanged. Use a
 full clone with tags when building from Git. On an untagged clone, run
 `python src/praxis/release_channel.py ensure-version-anchor` before building.
 
-The reviewing agent captures the full PR head SHA and reviews that commit from
+The release workflow uses `nousergon_lib.review_policy` and the merged PR's complexity
+label to determine whether it needs a review record. When policy allows a waiver, the
+workflow records the waived PR number in the run log and release notes. Praxis labels
+the PRs it opens from the work item's complexity.
+
+When review is required, the reviewing agent captures the full PR head SHA and reviews that commit from
 a different model family than the author. With the development dependencies
 installed, the agent uses its local credential helper to mint a ne-groomer App
 installation token scoped to this repository with **Pull requests: write**.
@@ -113,7 +118,7 @@ For one-time owner setup, select **Enable release immutability** in
 [GitHub Docs](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)
 
 The release workflow waits for the required `checks` job on the exact main SHA.
-It verifies the tested wheel against CI's manifest, verifies the trusted review,
+It verifies the tested wheel against CI's manifest, enforces the shared review policy,
 attests the wheel, and attaches the wheel and manifest to an immutable GitHub
 Release. If GitHub reports the release as mutable, the workflow deletes it and
-its tag and fails. The release notes link to the exact CI run and review.
+its tag and fails. The release notes link to the exact CI run and record the review or waiver.
