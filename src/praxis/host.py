@@ -591,6 +591,10 @@ def command_parser() -> argparse.ArgumentParser:
     deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
     deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
     deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
+    deploy_step.add_argument("--alarm", type=Path,
+                             help="with --contract: check this CloudWatch alarm definition (JSON) against it")
+    deploy_step.add_argument("--namespace",
+                             help="with --contract and no --config: the heartbeat_metric namespace")
     for name, step in STEPS.items():
         hooked = steps.add_parser(name, help=step.help)
         for index, _ in enumerate(step.arguments):
@@ -615,6 +619,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.step == "config" and args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
         return 0
+    if args.step == "deploy" and (args.alarm or args.namespace) and not args.contract:
+        parser.error("--alarm and --namespace apply only to deploy --contract")
+    if args.step == "deploy" and args.namespace:
+        if args.config is not None:  # one home: with a configuration, its heartbeat namespace
+            parser.error("--namespace replaces --config; give one")
+        return deploy.describe(args.namespace, args.alarm)
     if args.config is None:
         parser.error(f"--config or ${CONFIG_ENV} is required")
     path = Path(args.config)
@@ -622,8 +632,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         # One home for the region: every AWS client here and in each child reads it from this.
         region = load(path)["region"]
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = region
+    if args.step == "deploy" and args.contract:
+        return deploy.describe(load(path)["heartbeat_metric"]["namespace"], args.alarm)
     if args.step == "deploy":
-        return deploy.main(load(path), render=args.render, describe=args.contract)
+        return deploy.main(load(path), render=args.render)
     if args.step == "serve":
         signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
         return serve(path)

@@ -61,12 +61,41 @@ class Contract(TypedDict):
     metric: ContractMetric
 
 
-def contract(config: HostConfigSpec) -> Contract:
-    """The identifiers each run publishes under, as an operator's registry row and alarm name them."""
+def contract(namespace: str) -> Contract:
+    """The identifiers each run publishes under, as an operator's registry row and alarm name them;
+    `namespace` is the host's `heartbeat_metric.namespace`."""
     from nousergon_lib.fleet_check_result import RESEARCH_BUCKET, key_for
     return {"component_id": CHECK_ID, "envelope": f"s3://{RESEARCH_BUCKET}/{key_for(CHECK_ID)}",
-            "interval_minutes": INTERVAL_MINUTES,
-            "metric": {"namespace": config["heartbeat_metric"]["namespace"], "name": METRIC}}
+            "interval_minutes": INTERVAL_MINUTES, "metric": {"namespace": namespace, "name": METRIC}}
+
+
+def alarm_mismatches(alarm: dict[str, Any], declared: Contract) -> list[str]:
+    """Each way a CloudWatch alarm definition (`describe-alarms` / `put-metric-alarm` JSON) fails to
+    page on the contract's metric going missing, one line each; empty when it watches it. A key the
+    definition lacks is a mismatch, never a pass."""
+    expected = {"MetricName": declared["metric"]["name"], "Namespace": declared["metric"]["namespace"],
+                "TreatMissingData": "breaching"}
+    problems = [f"{key}: alarm {alarm.get(key)!r}, contract {value!r}"
+                for key, value in expected.items() if alarm.get(key) != value]
+    period, periods = alarm.get("Period"), alarm.get("EvaluationPeriods")
+    if not (isinstance(period, int) and isinstance(periods, int)):
+        problems.append(f"Period x EvaluationPeriods: alarm {period!r} x {periods!r} is not a window")
+    elif period * periods <= declared["interval_minutes"] * 60:
+        problems.append(f"window: alarm {period * periods}s, contract interval "
+                        f"{declared['interval_minutes'] * 60}s; a healthy run would page")
+    return problems
+
+
+def describe(namespace: str, alarm: Path | None) -> int:
+    """`praxis deploy --contract [--alarm FILE]`: print the contract, or, with an alarm definition,
+    `{ok, mismatches, contract}`; non-zero when the alarm does not watch the contract's metric."""
+    declared = contract(namespace)
+    if alarm is None:
+        print(json.dumps(declared, sort_keys=True))
+        return 0
+    problems = alarm_mismatches(json.loads(alarm.read_text()), declared)
+    print(json.dumps({"ok": not problems, "mismatches": problems, "contract": declared}, sort_keys=True))
+    return 1 if problems else 0
 
 
 #: Directives the rendered worker unit sets itself, so an operator's `unit`/`service` cannot
@@ -345,14 +374,10 @@ class Deployer:
         return "ok", f"{commit[:12]} deployed"
 
 
-def main(config: HostConfigSpec, *, render: Path | None, describe: bool = False,
+def main(config: HostConfigSpec, *, render: Path | None,
          publish: Publish | None = None, deployer: Deployer | None = None) -> int:
-    """`praxis deploy`: reconcile once; `--render DIR` writes this release's units; `--contract`
-    prints the signals each run publishes."""
+    """`praxis deploy`: reconcile once; `--render DIR` writes this release's units."""
     _ = section(config)
-    if describe:
-        print(json.dumps(contract(config), sort_keys=True))
-        return 0
     if render is not None:
         render.mkdir(parents=True, exist_ok=True)
         for unit, text in units(config).items():

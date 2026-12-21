@@ -253,10 +253,38 @@ def test_the_contract_names_exactly_what_a_run_publishes(
     monkeypatch.setattr(fleet_check_result, "emit", emit)
     deploy.publisher(host.config)("ok", "deployed")
     envelope, metric = sent
-    declared = deploy.contract(host.config)
+    declared = deploy.contract(host.config["heartbeat_metric"]["namespace"])
     bucket, key = fleet_check_result.RESEARCH_BUCKET, fleet_check_result.key_for(envelope["check_id"])
     assert declared["envelope"] == f"s3://{bucket}/{key}"
     assert envelope["check_id"] == declared["component_id"]
     assert envelope["cadence_minutes"] == declared["interval_minutes"]
     named = {"namespace": metric["Namespace"], "name": metric["MetricData"][0]["MetricName"]}
     assert declared["metric"] == named
+
+
+#: A missing-data alarm on the deploy metric, as an operator's alarm definition states it.
+ALARM = {"MetricName": deploy.METRIC, "Namespace": "Example/Infra", "Period": 3600, "EvaluationPeriods": 2,
+         "TreatMissingData": "breaching", "Statistic": "Sum", "Threshold": 1}
+
+
+@pytest.mark.parametrize(("change", "mismatch"), [
+    ({}, None),
+    ({"Namespace": "Other/Infra"}, "Namespace"),
+    ({"TreatMissingData": "notBreaching"}, "TreatMissingData"),
+    ({"Period": 60, "EvaluationPeriods": 1}, "window"),
+    ({"Period": None}, "Period x EvaluationPeriods"),
+])
+def test_an_alarm_that_does_not_page_on_the_contract_metric_going_missing_is_refused(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], change: dict[str, Any],
+        mismatch: str | None) -> None:
+    """An alarm that watches another metric, treats missing data as fine, or fires inside one healthy
+    interval never pages for a stopped deploy, or pages for a healthy one."""
+    from praxis import host
+
+    alarm = tmp_path / "alarm.json"
+    stated = {key: value for key, value in {**ALARM, **change}.items() if value is not None}
+    _ = alarm.write_text(json.dumps(stated))
+    code = host.main(["deploy", "--contract", "--namespace", "Example/Infra", "--alarm", str(alarm)])
+    report = json.loads(capsys.readouterr().out)
+    assert (code, report["ok"]) == ((0, True) if mismatch is None else (1, False))
+    assert [line.split(":")[0] for line in report["mismatches"]] == ([mismatch] if mismatch else [])
