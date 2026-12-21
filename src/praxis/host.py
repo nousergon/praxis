@@ -33,13 +33,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
+from urllib.parse import quote
 
 import yaml
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
 
-from praxis import adapters, alerts, deploy, github, intake, policy, sandbox
+from praxis import adapters, alerts, deploy, github, intake, policy, records, sandbox
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
 from praxis.gate import exit_status, judge
@@ -127,6 +128,11 @@ def load(path: Path) -> HostConfigSpec:
 def hook(path: Path) -> list[str]:
     """The argv prefix that runs this command against the configuration at `path`."""
     return [sys.executable, "-m", "praxis.host", "--config", str(path.resolve())]
+
+
+def checkout_url(repo: str) -> str:
+    """The one origin a routed repository's checkout has."""
+    return f"https://{GIT_HOST}/{repo}.git"
 
 
 def checkout_path(config: HostConfigSpec, repo: str) -> Path:
@@ -396,6 +402,24 @@ def redline_policy(config: HostConfigSpec) -> policy.PolicyReader:
     return read
 
 
+def branch_policy(config: HostConfigSpec, repo: str) -> policy.RedLinePolicy:
+    """Resolve a route's current base once for work that has no pull request yet."""
+    branch = config["routes"][repo].get("base", "main")
+    try:
+        transport = repo_transport(config, repo)
+        answer = transport("GET", f"/repos/{repo}/branches/{quote(branch, safe='')}", None)
+    except Exception as exc:  # noqa: BLE001 - an unreadable branch must refuse before drafting.
+        reason = f"red-line target base unavailable ({type(exc).__name__})"
+        raise policy.Unavailable(reason) from None
+    row: dict[str, object] = cast(dict[str, object], answer) if isinstance(answer, dict) else {}
+    commit = row.get("commit")
+    base = cast(dict[str, object], commit).get("sha") if isinstance(commit, dict) else None
+    if not isinstance(base, str) or not records.SHA.fullmatch(base):
+        problem = "invalid revision"
+        raise policy.Unavailable(f"red-line target base unavailable ({problem})")
+    return redline_policy(config)(repo, base)
+
+
 def authorize(config: HostConfigSpec, payload: dict[str, Any]) -> dict[str, Any]:
     """The `policy` step: the authority check on one exact head (`policy.policy`)."""
     repo, tracker = str(payload["repo"]), config["tracker"]
@@ -629,24 +653,58 @@ def beat(config: HostConfigSpec, cloudwatch: object | None = None,
     return {"outcome": "ok" if state["healthy"] else "unhealthy", **state}
 
 
-def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
+def programs(document: Mapping[str, Any]) -> dict[str, Path]:
+    """Every agent program a listed model runs (the first word of each of its `*_argv`): the CLIs
+    another installer puts on the host, such as a pinned agent CLI."""
+    rows: dict[str, Any] = document.get("models") or {}
+    listed = {*document.get("draft", []), *document.get("review", [])}
+    return {f"model {name}.{key}": Path(str(cast(list[object], argv)[0]))
+            for name, row in sorted(rows.items()) if name in listed
+            for key, argv in sorted(row.items()) if key.endswith("_argv") and isinstance(argv, list) and argv}
+
+
+def active(unit: str) -> bool:
+    ran = subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False, timeout=30)
+    return ran.returncode == 0
+
+
+def qualify(config: HostConfigSpec, path: Path, *,
+            is_active: Callable[[str], bool] = active) -> dict[str, Any]:
     """Whether this installation can run, without a model call or a database write: the
-    configuration validates, every interface another installer owns is present, the credential
-    helper is installed beside this interpreter, and every routed checkout exists."""
+    configuration validates and every rendered hook dispatches; every interface another installer
+    owns is usable as what it is (each program an executable regular file, the gate toolchain a
+    directory, each declared service active); every routed checkout is a git work tree; and the
+    red-line policy for each routed target reads at its base. Programs are checked with
+    access(2) as the identity running this command, so the deploy runs it as the worker."""
     check(path)
     rendered = hooks(config, hook(path))
-    unrunnable = sorted(where for where, argv in rendered.items() if not dispatches(argv[len(hook(path)):]))
+    missing = [f"hook {where}" for where, argv in sorted(rendered.items())
+               if not dispatches(argv[len(hook(path)):])]
     interfaces = config["interfaces"]
     tools = cast(dict[str, str], interfaces["measure_tools"])
-    needed = {"gate_toolchain": Path(interfaces["gate_toolchain"]),
-              "router_command": Path(interfaces["router_command"][0]),
-              "credential_helper": Path(credential_helper(config).split(" ", 1)[0]),
-              **{f"measure_tools.{name}": Path(tool) for name, tool in tools.items()},
-              **{f"checkout {repo}": checkout_path(config, repo) / ".git" for repo in config["routes"]}}
-    # A bare program name is found on PATH; any other path must exist.
-    missing = sorted(name for name, need in needed.items()
-                     if not (shutil.which(str(need)) if len(need.parts) == 1 else need.exists()))
-    missing += [f"hook {where}" for where in unrunnable]
+    executables = {"router_command": Path(interfaces["router_command"][0]),
+                   "credential_helper": Path(credential_helper(config).split(" ", 1)[0]),
+                   **{f"measure_tools.{name}": Path(tool) for name, tool in tools.items()},
+                   **programs(config["runner"])}
+    # A bare program name is found on PATH (which itself requires an executable); any other path
+    # must be a regular file this identity may execute: present but unusable is not installed.
+    missing += sorted(name for name, need in executables.items()
+                      if not (shutil.which(str(need)) if len(need.parts) == 1
+                              else need.is_file() and os.access(need, os.X_OK)))
+    if not Path(interfaces["gate_toolchain"]).is_dir():
+        missing.append("gate_toolchain")
+    for repo in config["routes"]:  # the identity `checkout` established, re-read as the worker
+        try:
+            adapters.verify_checkout(checkout_path(config, repo), checkout_url(repo))
+        except Refusal as exc:
+            missing.append(f"checkout {repo}: {exc}")
+    missing += [f"service {unit}" for unit in interfaces.get("services", []) if not is_active(unit)]
+    if not missing:
+        for repo in config["routes"]:
+            try:
+                branch_policy(config, repo)
+            except policy.Unavailable as exc:
+                missing.append(f"landing: {repo}: {exc}")
     return {"qualified": not missing, "missing": missing}
 
 
@@ -752,7 +810,7 @@ def checkout(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     failed: dict[str, str] = {}
     for repo, route in config["routes"].items():
         try:
-            done[repo] = str(adapters.checkout(f"https://{GIT_HOST}/{repo}.git", checkout_path(config, repo),
+            done[repo] = str(adapters.checkout(checkout_url(repo), checkout_path(config, repo),
                                                base=route.get("base", "main"), helper=helper))
         except Exception as exc:  # noqa: BLE001 - reported by type; the next run retries.
             failed[repo] = failure_summary(exc)

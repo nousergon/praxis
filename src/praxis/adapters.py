@@ -1738,20 +1738,35 @@ def native_adapters(config: dict[str, Any]) -> GitAdapters:
 CHECKOUT_IDENTITY = (("user.name", "Praxis runner"), ("user.email", "praxis@users.noreply.github.com"))
 
 
+def _git(*args: str, cwd: Path, seconds: int = 60) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                          timeout=seconds).stdout.strip()
+
+
+def verify_checkout(root: Path, url: str) -> None:
+    """The checkout identity contract: `root` is, by git's own answer as this identity, the top of
+    a work tree whose `origin` is exactly `url`. Raises `Refusal` otherwise."""
+    try:
+        top = _git("rev-parse", "--show-toplevel", cwd=root)
+        origin = _git("remote", "get-url", "origin", cwd=root)
+    except (OSError, subprocess.SubprocessError):
+        raise Refusal("configured checkout is not a readable repository") from None
+    if Path(top) != root.resolve():
+        raise Refusal("configured checkout is not a repository root")
+    if origin != url:
+        raise Refusal("configured checkout has a different origin")
+
+
 def checkout(url: str, root: Path, *, base: str, helper: str, timeout: int = 300) -> Path:
     """Clone `url` at `base` into `root`, or verify an existing checkout there; then make `helper`
     (a Git `credential.helper` value) the only one that answers it, set the commit identity and
     fetch `base`. A clone is staged beside `root` and renamed into place, so a killed clone never
     leaves a partial repository. A checkout whose root or origin differs is refused."""
     def git(*args: str, cwd: Path, seconds: int = 60) -> str:
-        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
-                              timeout=seconds).stdout.strip()
+        return _git(*args, cwd=cwd, seconds=seconds)
 
     def verify(path: Path) -> None:
-        if Path(git("rev-parse", "--show-toplevel", cwd=path)) != path.resolve():
-            raise Refusal("configured checkout is not a repository root")
-        if git("remote", "get-url", "origin", cwd=path) != url:
-            raise Refusal("configured checkout has a different origin")
+        verify_checkout(path, url)
 
     root.parent.mkdir(parents=True, exist_ok=True)
     if not root.exists():

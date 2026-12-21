@@ -799,6 +799,8 @@ class Interfaces(TypedDict):
     gate_toolchain: HostPath
     measure_tools: MeasureTools
     router_command: Argv
+    #: systemd units another installer runs that the worker needs active (e.g. the egress proxy).
+    services: NotRequired[list[Text]]
 
 
 #: An S3 object, or a prefix when it ends in `/`, written `s3://bucket/key`.

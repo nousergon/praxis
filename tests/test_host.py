@@ -18,7 +18,7 @@ import pytest
 import yaml
 from nousergon_lib.github_app import CredentialConfig
 
-from praxis import gate, host
+from praxis import adapters, gate, host
 from praxis.adapters import checkout
 from praxis.process import PAUSES, Refusal, memory_room, work
 from praxis.records import PUSH_PERMISSIONS, ROUTE_SETTINGS, Route, app_grants
@@ -599,7 +599,74 @@ def test_qualify_names_each_missing_interface_and_checkout(tmp_path: Path) -> No
     path = write(tmp_path, CONFIG)
     answer = host.qualify(host.load(path), path)
     assert answer["qualified"] is False
-    assert {"gate_toolchain", "checkout example/app", "measure_tools.ruff"} <= set(answer["missing"])
+    assert {"gate_toolchain", "measure_tools.ruff"} <= set(answer["missing"])
+    assert "checkout example/app: configured checkout is not a readable repository" in answer["missing"]
+
+
+def repository(root: Path, origin: str) -> Path:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "remote", "add", "origin", origin], check=True)
+    return root
+
+
+def test_a_checkout_qualifies_only_as_the_routes_own_repository_by_gits_answer(tmp_path: Path) -> None:
+    """Any `.git` entry, or any valid work tree, passed before: a malformed file, an empty
+    directory, a subdirectory, or another repository's checkout would qualify, and the first item
+    would fail or land in the wrong repository. Qualify re-reads the identity `checkout` set."""
+    url = host.checkout_url("example/app")
+    good = repository(tmp_path / "good", url)
+    other = repository(tmp_path / "other", host.checkout_url("example/other"))
+    file, empty = tmp_path / "file", tmp_path / "empty"
+    file.mkdir()
+    (file / ".git").write_text("not a gitdir pointer\n")
+    (empty / ".git").mkdir(parents=True)
+    (good / "sub").mkdir()
+    adapters.verify_checkout(good, url)
+    for root, reason in ((file, "not a readable repository"), (empty, "not a readable repository"),
+                         (tmp_path / "absent", "not a readable repository"),
+                         (good / "sub", "not a repository root"), (other, "has a different origin")):
+        with pytest.raises(Refusal, match=reason):
+            adapters.verify_checkout(root, url)
+
+
+def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unreadable_landing_data(
+        tmp_path: Path) -> None:
+    """The box platform another installer owns (an agent CLI, the egress proxy) and the landing
+    inputs fail the deploy's qualification instead of the first item that needs them. A program
+    that is present but not executable, or a toolchain that is a file, is as unusable as a missing
+    one: existence alone would qualify an installation whose first item then fails."""
+    root = tmp_path / "state"
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("ruff", "basedpyright", "python", "router", "agent"):
+        (tools / name).touch(mode=0o755)
+    (tools / "unusable").touch(mode=0o644)
+    repository(root / "repos" / "app", host.checkout_url("example/app"))
+    repository(root / "repos" / "ops", host.checkout_url("example/other"))
+    runner = cast(dict[str, Any], CONFIG["runner"])
+    agent = {"draft_argv": [str(tools / "agent")], "review_argv": [str(tools / "agent")]}
+    models = {"m": {**runner["models"]["m"], **agent, "review_argv": [str(tmp_path / "gone")]},
+              "r": {**runner["models"]["r"], **agent, "review_argv": [str(tools / "unusable")]}}
+    interfaces = {"gate_toolchain": str(tools / "ruff"), "router_command": [str(tools / "router")],
+                  "measure_tools": {k: str(tools / k) for k in ("ruff", "basedpyright", "python")},
+                  "services": ["proxy.service"]}
+    config = {**CONFIG, "state_root": str(root), "runner": {**runner, "models": models},
+              "interfaces": interfaces}
+    path = write(tmp_path, config)
+    helper = Path(host.credential_helper(host.load(path)).split(" ")[0])
+    if not (helper.is_file() and os.access(helper, os.X_OK)):
+        pytest.skip("the credential helper is not installed beside this interpreter")
+    answer = host.qualify(host.load(path), path, is_active=lambda unit: False)
+    assert answer["missing"] == ["model m.review_argv", "model r.review_argv", "gate_toolchain",
+                                 "checkout example/ops: configured checkout has a different origin",
+                                 "service proxy.service"]
+    subprocess.run(["git", "-C", str(root / "repos" / "ops"), "remote", "set-url", "origin",
+                    host.checkout_url("example/ops")], check=True)
+    for row in models.values():
+        row["review_argv"] = [str(tools / "agent")]
+    interfaces["gate_toolchain"] = str(tools)
+    answer = host.qualify(host.load(write(tmp_path, config)), path, is_active=lambda unit: True)
+    assert answer["qualified"] is False and answer["missing"][0].startswith("landing: ")
 
 
 class Unreadable:
@@ -658,3 +725,16 @@ def test_unavailable_repository_policy_transport_refuses_classification(
     with pytest.raises(host.policy.Unavailable) as refusal:
         host.redline_policy(config)("example/app", "a" * 40)
     assert str(refusal.value) == "red-line policy transport unavailable (GitHubError)"
+
+
+
+def test_an_unreadable_target_branch_refuses_the_pre_draft_policy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(config: host.HostConfigSpec, repo: str) -> host.github.Transport:
+        raise host.github.GitHubError("HTTP 403", 403)
+
+    monkeypatch.setattr(host, "repo_transport", denied)
+    config = host.load(write(tmp_path, CONFIG))
+    with pytest.raises(host.policy.Unavailable) as refusal:
+        host.branch_policy(config, "example/app")
+    assert str(refusal.value) == "red-line target base unavailable (GitHubError)"

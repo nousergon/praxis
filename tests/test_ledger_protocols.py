@@ -10,9 +10,8 @@ from __future__ import annotations
 
 from praxis.canary import RequeueOutcomes
 from praxis.ledger import Ledger
-from praxis.qualify import QualificationLedger
 
 
-def conformance(ledger: Ledger) -> tuple[QualificationLedger, RequeueOutcomes]:
+def conformance(ledger: Ledger) -> RequeueOutcomes:
     """Statically checked: each element is the Ledger (or its method) as one Protocol."""
-    return ledger, ledger.requeue_outcomes
+    return ledger.requeue_outcomes
