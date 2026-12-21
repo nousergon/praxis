@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib
+import io
 import json
 import os
 import shutil
@@ -27,14 +28,16 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import redirect_stderr, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 import yaml
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
+from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
 
 from praxis import adapters, alerts, github, intake, metrics
 from praxis.adapters import native_adapters
@@ -46,6 +49,7 @@ from praxis.process import (
     Refusal,
     WorkerProcess,
     configured_slots,
+    credential_failure,
     failure_summary,
     memory_room,
     seconds_until_tick,
@@ -53,7 +57,18 @@ from praxis.process import (
     wake_workers,
     work,
 )
-from praxis.records import HOST_CONFIG, SCHEMAS, CycleReport, HostConfigSpec, schema, validated
+from praxis.records import (
+    HOST_CONFIG,
+    PUSH_MODE,
+    ROUTE_SETTINGS,
+    SCHEMAS,
+    TRACKER_MODE,
+    CycleReport,
+    HostConfigSpec,
+    app_grants,
+    schema,
+    validated,
+)
 from praxis.run import LandingCallbacks, draft_order, run_with_landing, runner
 from praxis.store import S3
 from praxis.sweep_day import SweepCalendar
@@ -68,9 +83,17 @@ CONFIG_ENV = "PRAXIS_CONFIG"
 #: The tick: intake, and the wake of idle slots it leaves work for. Longer than the ledger
 #: database's idle suspend, so between ticks nothing keeps it awake.
 TICK_SECONDS = 1800
-#: The longest a serve record may be old for `beat` to vouch for it. The serve loop rewrites the
-#: record every few seconds, so an older one means the loop is stuck or gone, and no beat is sent.
+#: How often the serve loop runs: it starts slots and rewrites the serve record each time.
+LOOP_SECONDS = 5.0
+#: Liveness: the serve record is rewritten every loop, so one older than this means the process is
+#: stuck or gone (24 loops: a slow config read or slot start never reaches it).
 FRESH_SECONDS = 120.0
+#: Consecutive failed intake ticks that need a person (the declared `failed_ticks` alarm): three in
+#: a row is 90 minutes without admission. One failure is retried by the next tick on its own.
+FAILED_TICKS_ALARM = 3
+#: Progress: the last successful intake tick may be at most this old (the alarm's ticks plus one
+#: loop's slack). Before the first success there is no progress: unknown is never healthy.
+PROGRESS_SECONDS = FAILED_TICKS_ALARM * TICK_SECONDS + FRESH_SECONDS
 #: A slot that exited is restarted no sooner than this.
 RESTART_SECONDS = 60.0
 MAX_SLOTS_PER_LANE = 8
@@ -85,23 +108,13 @@ STOP = threading.Event()
 WAKE = threading.Event()
 
 
-class UniqueKeyLoader(yaml.SafeLoader):
-    """YAML's safe loader, refusing a mapping that repeats a key at any depth: the plain loader
-    keeps the last value, so a repeated setting would be silently overridden before validation."""
-
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-        keys = [str(cast(object, self.construct_object(key, deep=True)))  # pyright: ignore[reportUnknownMemberType]
-                for key, _ in cast(list[tuple[yaml.Node, yaml.Node]], node.value)]
-        if repeated := sorted({key for key in keys if keys.count(key) > 1}):
-            raise ValueError("host configuration repeats the key " + ", ".join(repeated))
-        return super().construct_mapping(node, deep=deep)
-
-
 def load(path: Path) -> HostConfigSpec:
     """The validated host configuration at `path` (YAML or JSON), or a ValueError naming each
     failed field. A key the record does not declare, or one a mapping repeats, refuses the file."""
     try:
-        value: object = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
+        value = safe_load_unique(path.read_text(encoding="utf-8"))
+    except DuplicateKeyError as error:
+        raise ValueError(f"host configuration {error.problem}") from None
     except yaml.YAMLError as error:
         raise ValueError(f"host configuration is not YAML: {type(error).__name__}") from None
     return validated(HOST_CONFIG, value)
@@ -117,24 +130,130 @@ def checkout_path(config: HostConfigSpec, repo: str) -> Path:
     return Path(config["state_root"]) / "repos" / repo.split("/")[1]
 
 
-def credential_helper(config: HostConfigSpec, path: Path) -> str:
+@dataclass(frozen=True)
+class Step:
+    """A registered step kind and its implementation. A host or route step is called by the runner
+    through a rendered hook, and `key` is where that hook is rendered: in the native settings for a
+    host step, in each route that configures the kind for a route step (`records.Route`; `{repo}`
+    in `arguments` is that route's repository). A tick step is run by the serve loop's tick after
+    intake, in registry order, and `key` names its report; it is given the tick (`Tick`) as
+    `args.tick` and renders no hook."""
+    key: str
+    scope: Literal["host", "route", "tick"]
+    run: Callable[[HostConfigSpec, argparse.Namespace], dict[str, Any]]
+    arguments: tuple[str, ...] = ()
+    help: str = ""
+
+
+@dataclass(frozen=True)
+class Tick:
+    """What a tick step is given: the tick's time, the ledger, and the reports of the steps before it."""
+    now: datetime
+    ledger: Ledger
+    reports: Mapping[str, Mapping[str, Any]]
+
+
+def close_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
+    return github.close_issue(tracker_transport(config), config["tracker"], json.load(sys.stdin))
+
+
+def budget_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
+    return meters(config)
+
+
+def alert_intake_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
+    """File, update and close one tracker issue per alerting condition from the configured log."""
+    signals = config.get("signals")
+    if signals is None:
+        return {"status": "not configured"}
+    spec, moment = signals["alerts"], cast(Tick, args.tick)
+    routable = frozenset(repo.split("/")[1] for repo in config["routes"])
+
+    def emit(run: str, name: str, outcome: str, /, **_fields: object) -> None:
+        log(run, name, outcome, "praxis-serve")
+
+    tracker = github.IssueTracker(tracker_transport(config), config["tracker"], spec["label"])
+    return alerts.intake(spec, store=S3(config["region"]), tracker=tracker, routable=routable,
+                         emit=emit, now=moment.now)
+
+
+def quarantined(config: HostConfigSpec) -> int:
+    """How many spooled gate run records wait in quarantine for the operator: the drain moves a file
+    there when it is not a run record, and the operator deletes it after inspecting it."""
+    folder = Path(config["state_root"]) / "gate-runs" / "quarantine"
+    return sum(1 for _ in folder.iterdir()) if folder.is_dir() else 0
+
+
+def alert_transport() -> metrics.Publish:
+    """The fleet's alert transport (`krepis.alerts.publish`, the host extra), imported on first use."""
+    return cast(metrics.Publish, importlib.import_module("krepis.alerts").publish)
+
+
+def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
+    """Measure what the tick saw, page each declared alert condition that holds, and rewrite the
+    console page (`metrics.tick`)."""
+    signals = config.get("signals")
+    if signals is None or (measured := signals.get("metrics")) is None:
+        return {"status": "not configured"}
+    moment, store = cast(Tick, args.tick), S3(config["region"])
+    return metrics.tick(measured, moment.ledger, store.write, alert_transport(),
+                        meters=meters(config, moment.now)["models"],
+                        reports={**moment.reports, "gate_runs": {"quarantined": quarantined(config)}},
+                        now=moment.now)
+
+
+#: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and
+#: qualification read only this, so a hook is rendered exactly when this command runs it; a route
+#: step kind is accepted by the closed `records.Route` only once it is registered here
+#: (`records.ROUTE_SETTINGS`).
+STEPS: dict[str, Step] = {
+    "close": Step("close_command", "host", close_step, help="close one tracker issue found done (stdin)"),
+    "budget": Step("budget_command", "host", budget_step,
+                   help="every budget meter the runner reads (the budget adapter's hook)"),
+    "alert_intake": Step("alert_intake", "tick", alert_intake_step),
+    "metrics": Step("metrics", "tick", metrics_step),
+}
+
+
+def hooks(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, list[str]]:
+    """Pure. Every hook a host renders, by where it is rendered (`<key>` or `<repo> <key>`)."""
+    found: dict[str, list[str]] = {}
+    for name, step in STEPS.items():
+        if step.scope == "tick":
+            continue
+        if step.scope == "host":
+            found[step.key] = [*prefix, name, *step.arguments]
+            continue
+        for repo, route in config["routes"].items():
+            if name in route:
+                arguments = (argument.replace("{repo}", repo) for argument in step.arguments)
+                found[f"{repo} {step.key}"] = [*prefix, name, *arguments]
+    return found
+
+
+def grants_file(config: HostConfigSpec) -> Path:
+    """The derived App grants (`records.app_grants`), written where the credential helper reads them."""
+    return Path(config["state_root"]) / "github-app.yaml"
+
+
+def credential_helper(config: HostConfigSpec) -> str:
     """The Git `credential.helper` value for every checkout: the GitHub App helper installed beside
-    this interpreter, minting push-mode tokens from the grants in this configuration file."""
+    this interpreter, minting push-mode tokens from the derived grants."""
     program = Path(sys.executable).parent / "git-credential-github-app"
-    return f"{program} --config {path.resolve()} --mode {config['push_mode']}"
+    return f"{program} --config {grants_file(config)} --mode {PUSH_MODE}"
 
 
 def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
     """Pure. The runtime document the runner and its native adapters read, with every host path
     and hook derived; `prefix` runs this command (`hook`). The runner and adapter settings are
-    closed records, so none can name a derived key. Only hooks this command dispatches are rendered:
-    a route's gate, landing, policy and measure hooks arrive with their steps."""
-    root, steps = Path(config["state_root"]), list(prefix)
+    closed records, so none can name a derived key. Hooks come only from `STEPS`."""
+    root = Path(config["state_root"])
+    rendered = hooks(config, prefix)
     routes: dict[str, Any] = {}
     for repo, route in config["routes"].items():
-        rendered: dict[str, Any] = {"base": "main", "target": "main", "gate_runner": "box",
-                                    **{k: v for k, v in route.items() if k not in ("public", "queue")}}
-        routes[repo] = rendered
+        routes[repo] = {"base": "main", "target": "main",
+                        **{k: v for k, v in route.items() if k in ROUTE_SETTINGS - {"public"}},
+                        **{STEPS[k].key: rendered[f"{repo} {STEPS[k].key}"] for k in route if k in STEPS}}
     interfaces = config["interfaces"]
     native = {
         "repositories": {repo: str(checkout_path(config, repo)) for repo in config["routes"]},
@@ -151,21 +270,28 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "router_command": interfaces["router_command"],
         "github": {"tracker_repo": config["tracker"], "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API)},
-        "close_command": [*steps, "close"],
-        "budget_command": [*steps, "budget"],
+        **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
                            "native": native}
     return {**config["runner"], **top, "native": {**config["adapters"], **native}}
 
 
-def publish(config: HostConfigSpec, path: Path) -> Path:
-    """Write the runtime document to `<state_root>/runtime.json`, atomically, and return its path."""
-    target = Path(config["state_root"]) / "runtime.json"
+def write(target: Path, text: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=target.parent, prefix=".runtime-", delete=False) as handle:
-        json.dump(runtime(config, hook(path)), handle, sort_keys=True)
+    with tempfile.NamedTemporaryFile("w", dir=target.parent, prefix=f".{target.name}-",
+                                     delete=False) as handle:
+        handle.write(text)
     os.replace(handle.name, target)
+
+
+def publish(config: HostConfigSpec, path: Path) -> Path:
+    """Write the derived files, atomically: the runtime document (`<state_root>/runtime.json`,
+    returned) and the App grants the credential helper reads."""
+    grants = app_grants(config).model_dump(exclude_none=True)
+    write(grants_file(config), yaml.safe_dump({"github_app": grants}))
+    target = Path(config["state_root"]) / "runtime.json"
+    write(target, json.dumps(runtime(config, hook(path)), sort_keys=True))
     return target
 
 
@@ -214,11 +340,11 @@ def dsn(config: HostConfigSpec, ssm: Parameters | None = None) -> str:
 
 def token(config: HostConfigSpec, mode: str, repo: str) -> str:
     """An installation token for one repository, with exactly the mode's permissions."""
-    return mode_token(config["github_app"], mode, repo.split("/")[1])
+    return mode_token(app_grants(config), mode, repo.split("/")[1])
 
 
 def tracker_transport(config: HostConfigSpec) -> github.Transport:
-    return github.http_transport(token(config, config["tracker_mode"], config["tracker"]),
+    return github.http_transport(token(config, TRACKER_MODE, config["tracker"]),
                                  api=config.get("github_api", github.API))
 
 
@@ -227,20 +353,18 @@ def bind(config: HostConfigSpec) -> LandingCallbacks:
     for the tracker when it files or redesigns there."""
     def step_token(step: str, payload: dict[str, Any]) -> str:
         if step in TRACKER_STEPS:
-            return token(config, config["tracker_mode"], config["tracker"])
-        return token(config, config["push_mode"], str(payload["repo"]))
+            return token(config, TRACKER_MODE, config["tracker"])
+        return token(config, PUSH_MODE, str(payload["repo"]))
 
     return LandingCallbacks(github_token=step_token, tracker_repo=config["tracker"],
                             tracker_transport=tracker_transport(config))
 
 
 def environment(config: HostConfigSpec) -> str:
-    """What a landing gate's ability to run depends on, as a digest: every route's gate placement
-    and the installed package's code. An item held because its gate could not run is released when
-    this changes, not only on its backoff clock."""
-    gates = {repo: [route["gate"], route.get("gate_runner", "box")]
-             for repo, route in config["routes"].items()}
-    digest = hashlib.sha256(json.dumps(gates, sort_keys=True).encode())
+    """What a landing gate's ability to run depends on, as a digest: every route and the installed
+    package's code. An item held because its gate could not run is released when this changes, not
+    only on its backoff clock."""
+    digest = hashlib.sha256(json.dumps(config["routes"], sort_keys=True).encode())
     for source in sorted(PACKAGE_DIR.glob("*.py")):
         digest.update(source.name.encode() + b"\0" + source.read_bytes())
     return digest.hexdigest()[:16]
@@ -271,9 +395,9 @@ def drafts(document: dict[str, Any], lane: str) -> bool:
 
 def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[int, WorkerProcess],
          lanes: dict[int, str]) -> dict[str, Any]:
-    """Admit and requeue from the tracker and wake the slots it left claimable work for; then, with
-    the host's signals configured, the alert intake and the measurement pass over what the tick saw.
-    Each step's failure is its own report and log line, so one failed step never hides the next."""
+    """Admit and requeue from the tracker and wake the slots it left claimable work for; then each
+    registered tick step (`STEPS`). Each step's failure is its own report and log line, so one
+    failed step never hides the next."""
     ledger = Ledger(os.environ[DSN_ENV], calendar=SweepCalendar(**document["sweep_day"]))
     now = datetime.now(UTC)
     run_id = f"praxis-tick:{now:%Y%m%dT%H%M}"
@@ -284,6 +408,8 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             reports[name] = {"outcome": "ok", **run()}
         except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
             reports[name] = {"outcome": "error", "error": failure_summary(exc)}
+            if (credential := credential_failure(exc)) is not None:
+                reports[name]["credential"] = f"{credential.code}:{credential.reason}"
         log(run_id, name, str(reports[name].get("status", reports[name]["outcome"])), "praxis-serve")
 
     def admit() -> dict[str, Any]:
@@ -296,24 +422,10 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
         return {**counts, "woken": woken}
 
     step("intake", admit)
-    if (signals := config.get("signals")) is not None:
-        store = S3(config["region"])
-        spec = signals["alerts"]
-        routable = frozenset(repo.split("/")[1] for repo in config["routes"])
-
-        def emit(run: str, name: str, outcome: str, /, **_fields: object) -> None:
-            log(run, name, outcome, "praxis-serve")
-
-        def intake_alerts() -> dict[str, Any]:
-            tracker = github.IssueTracker(tracker_transport(config), config["tracker"], spec["label"])
-            return alerts.intake(spec, store=store, tracker=tracker, routable=routable, emit=emit, now=now)
-
-        step("alert_intake", intake_alerts)
-        if (measured := signals.get("metrics")) is not None:
-            publish = cast(metrics.Publish, importlib.import_module("krepis.alerts").publish)
-            step("metrics", lambda: metrics.tick(
-                measured, ledger, store, store.write, publish, registry=spec["registry"],
-                meters=meters(config, now)["models"], reports=dict(reports), now=now))
+    for registered in STEPS.values():
+        if registered.scope == "tick":
+            context = argparse.Namespace(tick=Tick(now, ledger, dict(reports)))
+            step(registered.key, lambda run=registered.run, context=context: run(config, context))
     return {**reports.pop("intake"), **reports}
 
 
@@ -330,29 +442,63 @@ def serve_record(config: HostConfigSpec) -> Path:
     return Path(config["state_root"]) / "serve.json"
 
 
+def worker_records(config: HostConfigSpec) -> Path:
+    return Path(config["state_root"]) / "workers"
+
+
 def record(config: HostConfigSpec, fields: dict[str, Any]) -> None:
-    """Rewrite the serve record atomically: when the loop last ran and what it saw."""
-    target = serve_record(config)
-    with tempfile.NamedTemporaryFile("w", dir=target.parent, prefix=".serve-", delete=False) as handle:
-        json.dump({"at": time.time(), "pid": os.getpid(), **fields}, handle, sort_keys=True)
-    os.replace(handle.name, target)
+    """Rewrite the serve record atomically. `at` is liveness (the loop ran); `progress_at` is the
+    last successful intake tick and `failed_ticks` the failures since it."""
+    write(serve_record(config), json.dumps({"at": time.time(), "pid": os.getpid(), **fields}, sort_keys=True))
+
+
+def worker_pass(config: HostConfigSpec, lane: str, outcome: str) -> None:
+    """A slot's progress: the last pass on its lane that did not fail."""
+    if outcome != "error":
+        write(worker_records(config) / f"{lane}.json", json.dumps({"at": time.time(), "outcome": outcome}))
+
+
+def health(config: HostConfigSpec, now: float | None = None) -> dict[str, Any]:
+    """Whether the service is working, from its records alone: `live` (the serve loop ran within
+    FRESH_SECONDS), `progress` (an intake tick succeeded within PROGRESS_SECONDS) and `workers`
+    (with slots configured, a lane's pass finished within a tick plus a lease). Healthy is all
+    three; `alarm` is FAILED_TICKS_ALARM consecutive failed ticks. Unreadable is unknown, and
+    unknown is never healthy."""
+    now = time.time() if now is None else now
+    try:
+        written = json.loads(serve_record(config).read_text())
+        live = 0 <= now - float(written["at"]) <= FRESH_SECONDS
+        progress_at = written.get("progress_at")
+        failed = int(written.get("failed_ticks", 0))
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"healthy": False, "live": False, "progress": False, "workers": False, "alarm": False,
+                "reason": "no readable serve record"}
+    progress = isinstance(progress_at, (int, float)) and 0 <= now - progress_at <= PROGRESS_SECONDS
+    passes = [float(json.loads(entry.read_text())["at"]) for entry in worker_records(config).glob("*.json")]
+    window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
+    workers = not written.get("slots") or any(0 <= now - at <= window for at in passes)
+    return {"healthy": live and progress and workers, "live": live, "progress": progress,
+            "workers": workers, "progress_at": progress_at, "failed_ticks": failed,
+            "alarm": live and failed >= FAILED_TICKS_ALARM}
 
 
 def beat(config: HostConfigSpec, cloudwatch: object | None = None,
          now: float | None = None) -> dict[str, Any]:
-    """Send the liveness metric only while the serve record is fresh; no database is touched."""
-    try:
-        written = json.loads(serve_record(config).read_text())
-        age = (time.time() if now is None else now) - float(written["at"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return {"outcome": "stale", "reason": "no readable serve record"}
-    if not 0 <= age <= FRESH_SECONDS:
-        return {"outcome": "stale", "age_seconds": round(age)}
-    metric = config["heartbeat_metric"]
-    client: Any = aws("cloudwatch", config["region"]) if cloudwatch is None else cloudwatch
-    client.put_metric_data(Namespace=metric["namespace"], MetricData=[
-        {"MetricName": metric["name"], "Value": 1, "Unit": "Count"}])
-    return {"outcome": "ok", "age_seconds": round(age), "alive": written.get("alive")}
+    """Publish the service's two metrics; no database is touched. The heartbeat is sent only while
+    the service is healthy (`health`), so the off-host alarm sees a live process that makes no
+    progress as down. `<name>_failed_ticks`, the consecutive failed intake ticks, is sent while the
+    process is live; its alarm (at FAILED_TICKS_ALARM) says intake needs a person."""
+    state = health(config, now)
+    metric, data = config["heartbeat_metric"], list[dict[str, Any]]()
+    if state["live"]:
+        data.append({"MetricName": f"{metric['name']}_failed_ticks", "Value": state["failed_ticks"],
+                     "Unit": "Count"})
+    if state["healthy"]:
+        data.append({"MetricName": metric["name"], "Value": 1, "Unit": "Count"})
+    if data:
+        client: Any = aws("cloudwatch", config["region"]) if cloudwatch is None else cloudwatch
+        client.put_metric_data(Namespace=metric["namespace"], MetricData=data)
+    return {"outcome": "ok" if state["healthy"] else "unhealthy", **state}
 
 
 def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
@@ -360,16 +506,19 @@ def qualify(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     configuration validates, every interface another installer owns is present, the credential
     helper is installed beside this interpreter, and every routed checkout exists."""
     check(path)
+    rendered = hooks(config, hook(path))
+    unrunnable = sorted(where for where, argv in rendered.items() if not dispatches(argv[len(hook(path)):]))
     interfaces = config["interfaces"]
     tools = cast(dict[str, str], interfaces["measure_tools"])
     needed = {"gate_toolchain": Path(interfaces["gate_toolchain"]),
               "router_command": Path(interfaces["router_command"][0]),
-              "credential_helper": Path(credential_helper(config, path).split(" ", 1)[0]),
+              "credential_helper": Path(credential_helper(config).split(" ", 1)[0]),
               **{f"measure_tools.{name}": Path(tool) for name, tool in tools.items()},
               **{f"checkout {repo}": checkout_path(config, repo) / ".git" for repo in config["routes"]}}
     # A bare program name is found on PATH; any other path must exist.
     missing = sorted(name for name, need in needed.items()
                      if not (shutil.which(str(need)) if len(need.parts) == 1 else need.exists()))
+    missing += [f"hook {where}" for where in unrunnable]
     return {"qualified": not missing, "missing": missing}
 
 
@@ -379,7 +528,7 @@ def serve(path: Path, *, spawn: Callable[[str], subprocess.Popen[bytes]] | None 
     after its item in hand, beating while they drain."""
     config = load(path)
     os.environ[DSN_ENV] = dsn(config)
-    signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
+
     def slot(lane: str) -> subprocess.Popen[bytes]:
         return subprocess.Popen([*hook(path), "work", "--lane", lane])
 
@@ -387,6 +536,8 @@ def serve(path: Path, *, spawn: Callable[[str], subprocess.Popen[bytes]] | None 
     processes: dict[int, subprocess.Popen[bytes]] = {}
     started: dict[int, float] = {}
     last_tick, outcome = -1.0, "not run"
+    progress_at: float | None = None
+    failed_ticks = 0
     while not STOP.is_set():
         config = load(path)
         document = json.loads(publish(config, path).read_text())
@@ -395,22 +546,30 @@ def serve(path: Path, *, spawn: Callable[[str], subprocess.Popen[bytes]] | None 
                              room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS, spawn=start)
         if (grid := time.time() // TICK_SECONDS) > last_tick:
             try:
-                outcome = "ok: " + json.dumps(tick(config, document, processes, lanes), sort_keys=True)
+                # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
+                report = tick(config, document, processes, lanes)
+                outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
             except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
-                outcome = "error: " + failure_summary(exc)
+                report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
+            if report["outcome"] == "ok":
+                progress_at, failed_ticks = time.time(), 0
+            else:
+                failed_ticks += 1
             log(f"praxis-tick:{int(grid)}", "intake", outcome, "praxis-serve")
             last_tick = grid
         alive = sum(process.poll() is None for process in processes.values())
         record(config, {"slots": len(lanes), "alive": alive, "held": held, "tick": int(last_tick),
-                        "tick_outcome": outcome, "draining": False})
-        STOP.wait(5)
+                        "tick_outcome": outcome, "progress_at": progress_at, "failed_ticks": failed_ticks,
+                        "draining": False})
+        STOP.wait(LOOP_SECONDS)
     for process in processes.values():
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
     # Draining keeps the record fresh, so a long item in hand never reads as a dead service.
     while alive := sum(process.poll() is None for process in processes.values()):
-        record(config, {"alive": alive, "draining": True})
-        time.sleep(5)
+        record(config, {"alive": alive, "progress_at": progress_at, "failed_ticks": failed_ticks,
+                        "draining": True})
+        time.sleep(LOOP_SECONDS)
     return 0
 
 
@@ -431,22 +590,26 @@ def cycle(path: Path, lane: str) -> str:
 def work_slot(path: Path, lane: str) -> int:
     """One slot: claim passes until SIGTERM, resting until SIGUSR1 (the tick's wake) or the next
     tick boundary whenever the queue gave it nothing."""
-    os.environ[DSN_ENV] = dsn(load(path))
+    config = load(path)
+    os.environ[DSN_ENV] = dsn(config)
     signal.signal(signal.SIGTERM, lambda _signum, _frame: (STOP.set(), WAKE.set()))
     signal.signal(signal.SIGUSR1, lambda _signum, _frame: WAKE.set())
-    work(lambda: cycle(path, lane), stop=STOP.is_set, clear=WAKE.clear,
+    def passed(outcome: str, fields: dict[str, object]) -> None:
+        worker_pass(config, lane, outcome)
+        log(f"praxis-work:{lane}:{os.getpid()}", "pass", outcome + (f": {fields['error']}" if fields else ""),
+            "praxis-" + lane)
+
+    work(lambda: cycle(path, lane), stop=STOP.is_set, clear=WAKE.clear, log=passed,
          wait=lambda seconds: WAKE.wait(seconds_until_tick(time.time(), TICK_SECONDS) if seconds is None
-                                        else seconds),
-         log=lambda outcome, fields: log(f"praxis-work:{lane}:{os.getpid()}", "pass",
-                                         outcome + (f": {fields['error']}" if fields else ""),
-                                         "praxis-" + lane))
+                                        else seconds))
     return 0
 
 
 def checkout(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     """Provision or verify every routed repository's checkout. One that fails is reported and
     left untargeted (intake counts its issues as unreadable); only when none succeeds is it refused."""
-    helper = credential_helper(config, path)
+    publish(config, path)
+    helper = credential_helper(config)
     done: dict[str, str] = {}
     failed: dict[str, str] = {}
     for repo, route in config["routes"].items():
@@ -460,7 +623,7 @@ def checkout(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     return {"checkouts": done, "failed": failed}
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def command_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="praxis", description=__doc__)
     parser.add_argument("--config", type=Path, default=os.environ.get(CONFIG_ENV),
                         help=f"host configuration (default: ${CONFIG_ENV})")
@@ -470,10 +633,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     steps.add_parser("serve", help="the always-on service: worker slots, the intake tick and the beat")
     steps.add_parser("work", help="one worker slot (started by serve)").add_argument("--lane", required=True)
     steps.add_parser("checkout", help="provision or verify every routed repository's checkout")
-    steps.add_parser("beat", help="send the liveness metric while the serve record is fresh")
+    steps.add_parser("beat", help="publish the heartbeat (while healthy) and the failed-tick count")
+    steps.add_parser("health", help="whether the service is live, progressing and working (read only)")
     steps.add_parser("qualify", help="whether this installation can run (exit status)")
-    steps.add_parser("close", help="close one tracker issue found done (JSON request on stdin)")
-    steps.add_parser("budget", help="every budget meter the runner reads (the budget adapter's hook)")
+    for name, step in STEPS.items():
+        if step.scope == "tick":
+            continue
+        hooked = steps.add_parser(name, help=step.help)
+        for index, _ in enumerate(step.arguments):
+            hooked.add_argument(f"argument{index}")
+    return parser
+
+
+def dispatches(argv: Sequence[str]) -> bool:
+    """Whether a hook's arguments (after the `--config` prefix) name a registered step this command
+    parses; qualification refuses a rendered hook that does not."""
+    try:
+        with redirect_stderr(io.StringIO()):
+            args = command_parser().parse_args(["--config", "-", *argv])
+    except SystemExit:
+        return False
+    return args.step in STEPS
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = command_parser()
     args = parser.parse_args(argv)
     if args.step == "config" and args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
@@ -486,6 +670,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         region = load(path)["region"]
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = region
     if args.step == "serve":
+        signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
         return serve(path)
     if args.step == "work":
         return work_slot(path, args.lane)
@@ -504,18 +689,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = checkout(load(path), path)
         elif args.step == "beat":
             result = beat(load(path))
+        elif args.step == "health":
+            result = health(load(path))
         elif args.step == "qualify":
             result = qualify(load(path), path)
-        elif args.step == "budget":
-            result = meters(load(path))
         else:
-            config = load(path)
-            result = github.close_issue(tracker_transport(config), config["tracker"], json.load(sys.stdin))
+            result = STEPS[args.step].run(load(path), args)
     except Exception as exc:  # noqa: BLE001 - one masked summary; credential text never reaches a journal.
         print(json.dumps({"step": args.step, "error": failure_summary(exc)}), file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))
-    return int(result.get("outcome") == "stale" or result.get("qualified") is False)
+    return int(result.get("healthy") is False or result.get("qualified") is False)
 
 
 if __name__ == "__main__":

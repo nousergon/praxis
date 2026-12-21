@@ -13,7 +13,7 @@ import pytest
 
 from praxis import alerts as ap
 from praxis import issue_spec
-from praxis.records import AlertIntakeSpec, json_sequence
+from praxis.records import ALERT_RECORD, AlertIntakeSpec, json_sequence
 
 NOW = datetime(2026, 12, 15, 3, 0, tzinfo=UTC)
 #: Deployment-shaped values are generated per run, so no fixture reads as a real bucket.
@@ -445,17 +445,34 @@ def test_an_unreadable_log_is_a_red_run_record_never_a_quiet_one() -> None:
 
 
 def test_a_damaged_log_record_never_hides_the_records_after_it() -> None:
-    text = '{"id": "a"}{"id": "b"}\n{"id": broken\n{"id": "c"}\n[1]'
-    records, dropped = json_sequence(text)
-    assert [r["id"] for r in records] == ["a", "b", "c"] and dropped == 2
+    timed = '"time": "2026-12-15T01:00:00Z", "detail": {}'
+    text = f'{{"id": "a", {timed}}}{{"id": "b", {timed}}}\n{{"id": broken\n{{"id": "c", {timed}}}\n[1]'
+    records, dropped = json_sequence(text, ALERT_RECORD)
+    assert [r.id for r in records] == ["a", "b", "c"] and dropped == 2
 
 
-def test_a_window_that_dropped_a_record_closes_nothing_and_reports_the_loss() -> None:
+@pytest.mark.parametrize("invalid", [
+    b'{"id": "no-time", "detail": {"body": "disk"}}',
+    b'{"id": "naive", "time": "2026-12-15T01:00:00", "detail": {"body": "disk"}}',
+    b'{"id": "no-detail", "time": "2026-12-15T01:00:00Z"}',
+    b'{"id": broken',
+])
+def test_a_rejected_record_between_healthy_probes_closes_nothing_and_reports_the_loss(invalid: bytes) -> None:
     """A quiet window is evidence only when every stored record was read: a record that did not
-    decode may be the condition firing, so its issue stays open and the report names the loss."""
+    decode, or decoded without a zoned time or a detail, may be the condition firing, so its issue
+    stays open and the run reports the loss instead of a quiet log."""
     t = Tracker()
     file([row(1, "disk")], t)
     age(t, 901, 60)
-    out = ap.file_conditions(probes(), t, CATALOG, ROUTABLE, SPEC, now=NOW, apply=True, dropped=1)
-    assert out["closed"] == [] and out["window"]["complete"] is False and out["window"]["dropped"] == 1
-    assert file(probes(), t)["closed"] == [901]
+    healthy = probes()
+    store = published(healthy)
+    part = f"{LOG}dt={NOW.date()}/part-1"
+    lines = store.objects[part].replace(b"}{", b"}\n{").split(b"\n")
+    middle = len(lines) // 2
+    store.objects[part] = b"\n".join([*lines[:middle], invalid, *lines[middle:]])
+    report = ap.intake(SPEC, store=store, tracker=t, routable=ROUTABLE, emit=quiet, now=NOW)
+    window = cast(dict[str, object], report["window"])
+    assert report["closed"] == 0 and report["status"] == "incomplete" and window["dropped"] == 1
+    assert t.issues[901]["state"] == "open"
+    clean = ap.intake(SPEC, store=published(healthy), tracker=t, routable=ROUTABLE, emit=quiet, now=NOW)
+    assert clean["closed"] == 1 and t.issues[901]["state"] == "closed"

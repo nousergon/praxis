@@ -2,9 +2,10 @@
 and their one evaluator, and the console page record.
 
 Each tick (`host.tick`) reads the ledger, the run and trace tables and the budget meters into one
-flat map of facts (`facts`). The alert conditions are data: the component's published
-observability registry row declares them (`records.AlertCondition`), and `evaluate` is the only
-code that decides whether one fires. Missing data is unknown: a fact the pass could not read is
+flat map of facts (`facts`). The alert conditions are data: the operator's conditions file
+declares them (`records.AlertCondition`, `MetricsSpec.conditions`), and `evaluate` is the only
+code that decides whether one fires; a file it cannot use is its own page
+(`RULESET_UNAVAILABLE`). Missing data is unknown: a fact the pass could not read is
 absent, so a condition on it pages nothing unless it declares its own `unmeasured_action`. No model
 call is made.
 """
@@ -16,6 +17,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta
 from datetime import time as clock_time
+from pathlib import Path
 from typing import Any, Protocol, cast
 
 import yaml
@@ -23,14 +25,16 @@ from nousergon_lib import fleet_check_result
 
 from praxis.budget import Meter
 from praxis.ledger import AGENT_JOB_FAILED, ENGINE, PROPOSAL_REFUSED, Ledger, code
+from praxis.process import failure_summary
 from praxis.records import ALERT_CONDITIONS, AlertCondition, MetricsSpec, validated
-from praxis.store import Store
 from praxis.sweep_day import run_headline
 
 Row = dict[str, Any]
 #: The page is rewritten each tick; the console reads it stale after 1.5 cadences.
 CADENCE_MINUTES = 30
 SEVERITY = "critical"
+#: The built-in page for a missing or unusable declared ruleset (`conditions`).
+RULESET_UNAVAILABLE = "ruleset_unavailable"
 #: Needs_fix codes that mean the issue's specification failed, not the draft.
 SPECIFICATION_FAILURES = ("spec_blocked", "issue_unclear")
 PROPOSAL_REVIEW_REFUSED = "proposal-review-refused"
@@ -87,9 +91,16 @@ QUERIES = {
         AND done_at>=%s AND done_at<%s""",
     "needs_fix": """SELECT reason FROM praxis.runs WHERE kind='issue' AND source LIKE 'praxis-%%'
         AND outcome='needs_fix' AND ended_at>=%s AND ended_at<%s""",
-    #: Items the chain broke on, or whose gate answered with a structured code, by that code.
+    #: Items the chain broke on, or whose gate answered with a structured code, by that code; a
+    #: refused or failed credential by `credential_<outcome>:<helper reason>` (`run.chain_error`).
+    #: The landing gate's newest stored run record (`test_gate_runs`, environment `praxis`, the
+    #: operator's table: absent there, its freshness is unknown).
+    "gate_runs": """SELECT max(observed_at::timestamptz) newest FROM test_gate_runs
+        WHERE environment='praxis'""",
     "chain": """SELECT reason, coalesce(history->-1->'evidence'->>'gate_reason_code',
-          history->-1->'evidence'->>'gate_refusal') code FROM praxis.issue_ledger
+          history->-1->'evidence'->>'gate_refusal',
+          'credential_' || (history->-1->'evidence'->'credential_failure'->>'outcome') || ':'
+            || (history->-1->'evidence'->'credential_failure'->>'reason')) code FROM praxis.issue_ledger
         WHERE engine=%s AND done_at>=%s AND done_at<%s
           AND (chain_error OR history->-1->'evidence' ?| array['gate_reason_code', 'gate_refusal'])""",
     #: The ledger's own settlement: the newest landing, the oldest item waiting ready, and live
@@ -216,6 +227,9 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     needs_fix = Counter(needs_fix_key(str(r["reason"])) for r in rows("needs_fix", *last))
     out["needs_fix_24h"] = dict(needs_fix)
     out["chain_24h"] = dict(Counter(str(r["code"] or r["reason"]) for r in rows("chain", ENGINE, *last)))
+    # A tick step whose GitHub token was refused or not minted (`host.tick`), by step and reason.
+    out["credential_tick"] = {f"{step}:{report['credential']}": 1 for step, report in reports.items()
+                              if isinstance(report.get("credential"), str)}
     drafted = Counter[bool]()
     for r in rows("drafts", start, end):
         key = needs_fix_key(str(r["reason"])) if r["reason"] is not None else ""
@@ -248,6 +262,11 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         flatten("runner", runner[0]["runner_metrics"], out)
     out["budget_used_pct"] = budget_used(
         meters, lambda name, since: rows("line_spend", f"praxis-{name}", since)[0])
+    try:
+        newest = rows("gate_runs")[0]["newest"]
+        out["gate_runs_age_minutes"] = minutes(now, newest) if newest else None
+    except Exception:  # noqa: BLE001 - the operator's table: its freshness is unknown if absent.
+        pass
     try:
         out["credit"] = rows("credit", start, end)[0]
         out["credit_former_refusals"] = counts("credit_reasons", start, end)
@@ -323,35 +342,50 @@ def page(name: str, subject: str, rule: AlertCondition, link: str, what: str, ac
             "message": f"Praxis: {name}{' ' + subject if subject else ''}: {what} {action} See {link}"}
 
 
-def conditions(store: Store, registry: str, component: str) -> dict[str, AlertCondition]:
-    """The component's declared alert conditions, from its row in the published registry."""
-    row: object = yaml.safe_load(store.read(f"{registry}{component}.yaml"))
+def conditions(path: str) -> dict[str, AlertCondition]:
+    """The declared alert conditions in the operator's file; a file that is missing, unreadable, or
+    declares none is refused, never an empty ruleset."""
+    row: object = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     declared = cast(Row, row).get("alert_conditions") if isinstance(row, dict) else None
-    return validated(ALERT_CONDITIONS, declared)
+    found = validated(ALERT_CONDITIONS, declared)
+    if not found:
+        raise ValueError("the conditions file declares no alert_conditions")
+    return found
 
 
 _INSTALLED: list[bool] = []
 
 
-def tick(spec: MetricsSpec, ledger: Ledger, store: Store, write: Callable[[str, bytes], None],
-         publish: Publish, *, registry: str, meters: Mapping[str, Meter],
+def tick(spec: MetricsSpec, ledger: Ledger, write: Callable[[str, bytes], None],
+         publish: Publish, *, meters: Mapping[str, Meter],
          reports: Mapping[str, Mapping[str, object]], now: datetime) -> Row:
     """One measurement pass: write the sweep day's columns, page every declared condition the facts
     meet, and rewrite the console page record (`write`). Returns the summary for the tick's log line."""
-    declared = conditions(store, registry, spec["component"])
+    try:
+        declared, unavailable = conditions(spec["conditions"]), ""
+    except Exception as exc:  # noqa: BLE001 - measuring and publishing go on; the loss is its own page.
+        declared, unavailable = {}, failure_summary(exc)
     if not _INSTALLED:
         ledger.execute(SCHEMA)  # ALTER takes a lock: once per process, never each tick
         _INSTALLED.append(True)
     ledger.execute(RUN_MEASURES, (ENGINE,))
     found, detail = facts(ledger, now, meters, reports)
-    fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
-             for row in evaluate(declared, found, detail, spec["link"])]
+    fired = evaluate(declared, found, detail, spec["link"])
+    if unavailable:
+        # Without its ruleset no declared condition can fire, so this one is built in, not declared.
+        fired.insert(0, {"key": RULESET_UNAVAILABLE, "window": CADENCE_MINUTES * 2, "message": (
+            f"Praxis: {RULESET_UNAVAILABLE}: the declared alert conditions (signals.metrics.conditions) "
+            f"could not be used ({unavailable}), so no condition is evaluated. Restore the file with its "
+            f"alert_conditions. See {spec['link']}")})
+    fired = [{**row, "key": f"{spec['source']}:{row['key']}"} for row in fired]
     record(ledger, now, found)
     for row in fired:
         publish(str(row["message"]), severity=SEVERITY, source=spec["source"], dedup_key=str(row["key"]),
                 dedup_window_min=int(row["window"]))
-    write(spec["page"], json.dumps(page_record(ledger, spec, now, found, fired), default=str).encode())
-    return {"conditions": len(fired), "alerts": [row["key"] for row in fired]}
+    page = page_record(ledger, spec, now, found, fired, ruleset=not unavailable)
+    write(spec["page"], json.dumps(page, default=str).encode())
+    return {"status": "error" if unavailable else "ok", **({"ruleset": unavailable} if unavailable else {}),
+            "conditions": len(fired), "alerts": [row["key"] for row in fired]}
 
 
 def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
@@ -383,7 +417,7 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
 
 
 def page_record(ledger: Ledger, spec: MetricsSpec, now: datetime, found: Mapping[str, object],
-                fired: list[Row]) -> Row:
+                fired: list[Row], *, ruleset: bool = True) -> Row:
     """The console page record: a fleet check envelope whose status follows the day's run headline,
     with rows for the last 14 sweep days, each meter and family, the newest runs, the firing
     conditions and the model policy."""
@@ -394,7 +428,9 @@ def page_record(ledger: Ledger, spec: MetricsSpec, now: datetime, found: Mapping
     failed = bool(runner and (runner.get("chain_errors") or runner.get("expired_leases")))
     headline = run_headline(runner, failed=failed,
                             intake=intake)
-    status = "attention" if fired and headline["status"] != "error" else headline["status"]
+    # No usable ruleset: nothing is judged, so the page is red whatever the day's record says.
+    status = ("error" if not ruleset else
+              "attention" if fired and headline["status"] != "error" else headline["status"])
     envelope = cast(Callable[..., Row], fleet_check_result.build)  # pyright: ignore[reportUnknownMemberType]
     body = envelope(check_id=f"{spec['component']}-metrics", label="Praxis metrics", status=status,
                     summary=f"{headline['summary']}; {len(fired)} alert condition(s)",

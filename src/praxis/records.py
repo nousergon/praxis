@@ -12,13 +12,14 @@ import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, cast, get_args
 
 from nousergon_lib.github_app import CredentialConfig
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -433,14 +434,29 @@ GateDocument = Annotated[GateVerdict | GatePassed | GateNoVerdict, Field(discrim
 GATE_OUTCOMES: dict[int, str] = {0: "green", 1: "red"}
 
 
+class CredentialFailure(BaseModel):
+    """The GitHub App credential helper's refusal or failed mint (`nousergon_lib.github_app`, whose
+    one sanitized event per request names them): its outcome and stable reason code, never a token."""
+    model_config = CONTRACT
+    outcome: Literal["refused", "mint_failed"]
+    reason: Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")]
+
+    @property
+    def code(self) -> str:
+        """The needs_fix reason code (`ledger.REASONS`) and the fact key's lead."""
+        return f"credential_{self.outcome}"
+
+
 class StepFailure(BaseModel):
     """A child adapter step that failed, as its whole stdout (`process.run_step`): the failure's
     summary from the exception object (`process.failure_summary`), never read from stderr, and the
-    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`)."""
+    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`), and
+    the credential helper's refusal when a Git command's token was refused or not minted."""
     model_config = CONTRACT
     failure: str
     gate_refusal: GateRefusal | None = None
     reason_code: GateReasonCode | None = None
+    credential: CredentialFailure | None = None
 
 
 class DoneClaim(BaseModel):
@@ -713,43 +729,32 @@ FullRepo = Annotated[str, _Pattern(_whole(FULL_REPO))]
 HostPath = Annotated[str, _Pattern(rf"^(?:/{_SEGMENT})+{END}", "paths must be absolute")]
 #: A program and its arguments.
 Argv = Annotated[list[Text], Field(min_length=1)]
-#: The steps a route's landing gate may run (`gate.GateRunner`).
-GateStep = Literal["publication", "credentials", "box", "tests"]
-
-
-@with_config(CLOSED)
-class CiCheck(TypedDict):
-    """A trusted-base workflow step the landing gate runs (`gate.GateRunner`)."""
-    workflow: RelativePath
-    step: Text
+#: The route keys that are settings. Every other key of `Route` configures a route step kind,
+#: and each such kind is registered with its implementation in `host.STEPS`, which renders its
+#: hook, dispatches it and qualifies it (`tests/test_host.py` holds the two sets equal). A route
+#: step is added to `Route` and to `host.STEPS` in one change, so a host can never configure a step
+#: this package cannot run: until then the closed record refuses it.
+ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer"})
 
 
 @with_config(CLOSED)
 class Route(TypedDict):
-    """One target repository's landing route. Only what differs from the shared default is written:
-    the base and target branch default to `main`, the gate runs on this host, and the gate command
-    is the host's own `gate` step."""
-    gate: Annotated[list[GateStep], UNIQUE, Field(min_length=1)]
+    """One target repository's route. Only what differs from the default is written: the base and
+    target branch default to `main`."""
     base: NotRequired[Text]
     target: NotRequired[Text]
-    gate_runner: NotRequired[Literal["box", "spot"]]
     #: A public repository: a public-only model may draft for it when the issue text passes.
     public: NotRequired[bool]
-    #: Lands through the host's `landing` step (the repository's own merge queue) instead of natively.
-    queue: NotRequired[bool]
     trailer: NotRequired[Text]
-    test_roots: NotRequired[list[RelativePath]]
-    #: The route's `box` gate step: its argv, run in the draft's worktree.
-    box: NotRequired[Argv]
-    ci_checks: NotRequired[list[CiCheck]]
 
 
-def _route(route: Route) -> Route:
-    if route.get("public") and "publication" not in route["gate"]:
-        raise ValueError("a public route must run the publication gate")
-    if ("box" in route["gate"]) != ("box" in route):
-        raise ValueError("a route runs the box gate step exactly when it declares its box argv")
-    return route
+@with_config(CLOSED)
+class AppIdentity(TypedDict):
+    """Which GitHub App the host acts as and where its credentials are kept (an SSM parameter name
+    prefix, never a value); `nousergon_lib.github_app.CredentialConfig` validates them."""
+    owner: Text
+    ssm_prefix: Text
+    region: NotRequired[Text]
 
 
 @with_config(CLOSED)
@@ -862,9 +867,13 @@ def _prefixes(spec: AlertIntakeSpec) -> AlertIntakeSpec:
 
 @with_config(CLOSED)
 class MetricsSpec(TypedDict):
-    """The tick's measurement pass (`metrics.tick`): its registry row, page record and alert source."""
-    #: The component whose published registry row declares the pass's alert conditions.
+    """The tick's measurement pass (`metrics.tick`): its declared conditions, page record and alert
+    source."""
+    #: The component the page record is the check of (`<component>-metrics`).
     component: Name
+    #: The operator's file of declared alert conditions (`alert_conditions:`, `AlertCondition`), read
+    #: each pass so an unusable one is its own page, never a refused host configuration.
+    conditions: HostPath
     #: The console page record the pass rewrites, and the page a message links to.
     page: S3Url
     link: Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]
@@ -996,17 +1005,13 @@ class HostConfigSpec(TypedDict):
     github_api: NotRequired[Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]]
     #: The SSM parameter that holds the ledger DSN: its name, never its value.
     dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
-    #: The GitHub App grants (`nousergon_lib.github_app.CredentialConfig`, its one declaration): each
-    #: mode's permissions and repository allow-list. The routed repositories are exactly the
-    #: `push_mode` allow-list; the tracker is in the `tracker_mode` one.
-    github_app: CredentialConfig
-    push_mode: Text
-    tracker_mode: Text
+    #: The GitHub App identity. Its grants are derived (`app_grants`), never written.
+    github_app: AppIdentity
     heartbeat_destination: Annotated[str, _Pattern(rf"^s3://[a-z0-9.-]+/[^{BLANKS}]*{END}")]
     heartbeat_metric: HeartbeatMetric
     intake: IntakeSettings
     interfaces: Interfaces
-    routes: Annotated[dict[FullRepo, Annotated[Route, AfterValidator(_route)]], Field(min_length=1)]
+    routes: Annotated[dict[FullRepo, Route], Field(min_length=1)]
     #: Repositories intake never targets, each with the reason.
     excluded: NotRequired[dict[FullRepo, Text]]
     #: The operator's private publication patterns, added to the generic ones (`publication.PATTERNS`).
@@ -1021,17 +1026,10 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")
-    app = config["github_app"]
     owners = {repo.split("/")[0] for repo in [*config["routes"], config["tracker"]]}
-    if owners != {app.owner}:
+    if owners != {config["github_app"]["owner"]}:
         raise ValueError("every routed repository and the tracker must belong to the GitHub App owner")
-    push, tracker = app.modes.get(config["push_mode"]), app.modes.get(config["tracker_mode"])
-    if push is None or tracker is None:
-        raise ValueError("push_mode and tracker_mode must name github_app modes")
-    if set(names) != set(push.repositories):
-        raise ValueError("the routed repositories must be exactly the push mode's repositories")
-    if config["tracker"].split("/")[1] not in tracker.repositories:
-        raise ValueError("the tracker must be in the tracker mode's repositories")
+    app_grants(config)
     if config["routes"].keys() & config.get("excluded", {}).keys():
         raise ValueError("an excluded repository has a route")
     for name, pattern in config.get("publication_patterns", {}).items():
@@ -1043,6 +1041,22 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
 
 
 HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
+#: The GitHub App modes a host uses, and the exact permissions each grants.
+PUSH_MODE, TRACKER_MODE = "push", "tracker"
+PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "pull_requests": "write", "checks": "read"}
+TRACKER_PERMISSIONS = {"issues": "write"}
+
+
+def app_grants(config: HostConfigSpec) -> CredentialConfig:
+    """The App credential configuration, derived once from the validated host: the push mode may
+    mint only for the routed repositories, the tracker mode only for the tracker."""
+    app = config["github_app"]
+    return CredentialConfig.model_validate({
+        **app, "modes": {
+            PUSH_MODE: {"permissions": PUSH_PERMISSIONS,
+                        "repositories": [repo.split("/")[1] for repo in config["routes"]]},
+            TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
+                           "repositories": [config["tracker"].split("/")[1]]}}})
 
 
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
@@ -1176,15 +1190,19 @@ def json_lines(adapter: TypeAdapter[T], text: str) -> list[T]:
     return [adapter.validate_json(line) for line in text.splitlines()]
 
 
-def json_sequence(text: str) -> tuple[list[dict[str, object]], int]:
+Record = TypeVar("Record")
+
+
+def json_sequence(text: str, record: TypeAdapter[Record]) -> tuple[list[Record], int]:
     """The one reader of a durable JSON object log written back to back (a Firehose delivery to object
-    storage: whole objects concatenated, not always newline-separated): each object in order, and
-    how many spans were dropped. It is a stored record stream, never a process's output. A span that
-    does not decode is skipped to the next line, so one damaged record never hides the rest; nothing
-    inside it is guessed at, and the count lets a caller treat the stream as incomplete."""
+    storage: whole objects concatenated, not always newline-separated): each object that `record`
+    accepts, in order, and how many were rejected. It is a stored record stream, never a process's
+    output. A span that does not decode is skipped to the next line, so one damaged record never
+    hides the rest; nothing inside it is guessed at. A span that decodes but that `record` refuses
+    counts the same, so a caller treats the stream as incomplete either way."""
     decoder = json.JSONDecoder()
-    out: list[dict[str, object]] = []
-    dropped = i = 0
+    out: list[Record] = []
+    rejected = i = 0
     while i < len(text):
         if text[i].isspace():
             i += 1
@@ -1192,17 +1210,46 @@ def json_sequence(text: str) -> tuple[list[dict[str, object]], int]:
         try:
             value, i = decoder.raw_decode(text, i)
         except ValueError:
-            dropped += 1
+            rejected += 1
             nxt = text.find("\n", i)
             if nxt < 0:
                 break
             i = nxt + 1
             continue
-        if isinstance(value, dict):
-            out.append(cast(dict[str, object], value))
-        else:
-            dropped += 1
-    return out, dropped
+        try:
+            out.append(record.validate_python(value))
+        except ValidationError:
+            rejected += 1
+    return out, rejected
+
+
+class AlertDetail(BaseModel):
+    """An alert record's detail: open, but its own time, when present, is a zoned instant."""
+    model_config = ConfigDict(extra="allow", frozen=True)
+    occurred_at: AwareDatetime | None = None
+
+
+class AlertRecord(BaseModel):
+    """One stored alert record (`alerts.read_window`): a detail object and a zoned time, its own
+    `detail.occurred_at` or else the record's `time`. A record without both is refused, never kept
+    as evidence without a time or dropped silently."""
+    model_config = ConfigDict(extra="allow", frozen=True)
+    id: str = ""
+    time: AwareDatetime | None = None
+    detail: AlertDetail
+
+    @model_validator(mode="after")
+    def _timed(self) -> AlertRecord:
+        if self.detail.occurred_at is None and self.time is None:
+            raise ValueError("alert record has no zoned time")
+        return self
+
+    @property
+    def when(self) -> datetime:
+        return cast(datetime, self.detail.occurred_at or self.time).astimezone(UTC)
+
+
+ALERT_RECORD = TypeAdapter(AlertRecord)
 
 
 def refusal(error: ValidationError) -> str:

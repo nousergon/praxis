@@ -1,21 +1,44 @@
 """The measurement pass: the declared conditions' one evaluator, and one tick over a real ledger."""
 from __future__ import annotations
 
+import io
 import json
+import secrets
+import subprocess
+import threading
+from collections.abc import Iterator
+from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-from test_runner_ledger import issue
+from test_runner_ledger import _must_claim, issue  # pyright: ignore[reportPrivateUsage]
 from test_runner_ledger import ledger as ledger
 
-from praxis import metrics
+from praxis import metrics, process
+from praxis.adapters import GitAdapters
 from praxis.budget import Meter
 from praxis.ledger import AGENT_JOB_FAILED, Ledger
-from praxis.records import ALERT_CONDITIONS, AlertCondition, MetricsSpec, validated
+from praxis.process import CommandFailed
+from praxis.records import ALERT_CONDITIONS, AlertCondition, MetricsSpec, StepFailure, validated
+from praxis.run import chain_error
 
 LINK = "https://console.example/page/metrics"
+#: Deployment-shaped values are generated per run, so no fixture reads as a real bucket.
+STORE = f"s3://{secrets.token_hex(4)}/"
+SPEC: MetricsSpec = {"component": "praxis", "conditions": "/nonexistent/alert-conditions.yaml",
+                     "page": f"{STORE}page.json", "link": LINK, "source": "producer"}
+MODELS = {"m": {"transport": "cli", "meter": "pace", "visibility": ["public"], "family": "f",
+                "draft_argv": ["m"], "review_argv": ["m"]}}
+
+
+@pytest.fixture(autouse=True)
+def fresh_schema() -> None:
+    """Each test's ledger is a new schema, so the once-per-process column install runs again."""
+    metrics._INSTALLED.clear()  # pyright: ignore[reportPrivateUsage]
 
 
 def declared(rows: dict[str, dict[str, Any]]) -> dict[str, AlertCondition]:
@@ -93,26 +116,25 @@ class Store:
         self.files[url] = body
 
 
-def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(ledger: Ledger) -> None:
+def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(
+        ledger: Ledger, tmp_path: Path) -> None:
     """Work ready for four hours with no landing pages the stall from the ledger alone (no state
     carried between ticks), the sweep day's columns are written, and the page names the alert."""
     assert ledger.admit(issue(1)) == "admitted"
     ledger.execute("UPDATE praxis.issue_ledger SET since=now()-interval '4 hours'")
-    spec: MetricsSpec = {"component": "praxis", "page": "s3://bucket/page.json", "link": LINK,
-                         "source": "producer"}
-    row = {"component_id": "praxis", "alert_conditions": {
+    spec: MetricsSpec = {**SPEC, "conditions": str(tmp_path / "alert-conditions.yaml")}
+    row = {"alert_conditions": {
         "stalled": {"metric": "stall_minutes", "at_least": 180, "dedup_minutes": 360, "action": "Restore."},
         "budget": {"metric": "budget_used_pct", "each": True, "at_least": 80, "dedup_minutes": 1440,
                    "action": "Slow down."}}}
-    store = Store({"s3://bucket/registry/praxis.yaml": yaml.safe_dump(row).encode()})
-    sent: list[dict[str, object]] = []
+    Path(spec["conditions"]).write_text(yaml.safe_dump(row))
+    store, sent = Store({}), list[dict[str, object]]()
 
     def publish(message: str, **fields: object) -> None:
         sent.append({"message": message, **fields})
     line: Meter = {"line_usd": 10.0, "spent_usd": 9.0, "period_start": "2026-01-01T00:00:00+00:00"}
     meters = {"line": line, "draft": {}}
-    summary = metrics.tick(spec, ledger, store, store.write, publish,
-                           registry="s3://bucket/registry/", meters=meters,
+    summary = metrics.tick(spec, ledger, store.write, publish, meters=meters,
                            reports={"intake": {"outcome": "ok", "stale needs_fix": 2}}, now=datetime.now(UTC))
     assert summary["alerts"] == ["producer:budget:line", "producer:stalled"]
     assert [s["dedup_key"] for s in sent] == summary["alerts"] and sent[1]["dedup_window_min"] == 360
@@ -120,7 +142,99 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
                          "FROM praxis.sweep_day")[0]
     assert (day["praxis_claims"], day["praxis_stale_needs_fix"]) == (0, 2)
     assert day["praxis_family"]["budget_used_pct"] == {"line": 90.0}
-    page = json.loads(store.files["s3://bucket/page.json"])
+    page = json.loads(store.files[SPEC["page"]])
     assert page["status"] == "error"  # the day's runner record is unmeasured: unknown, never ok
     assert {r["table"] for r in page["rows"]} >= {"day", "alert", "family", "policy-status"}
     assert datetime.fromisoformat(page["generated_utc"]) > datetime.now(UTC) - timedelta(minutes=1)
+
+
+@pytest.mark.parametrize("published", [
+    None, "component_id: praxis\n", "alert_conditions: {}\n", "alert_conditions: {c: {metric: x}}\n",
+    "alert_conditions: [unclosed\n"])
+def test_a_missing_or_unusable_ruleset_still_measures_pages_ruleset_unavailable_and_turns_red(
+        ledger: Ledger, tmp_path: Path, published: str | None) -> None:
+    """Without its declared conditions no alarm can fire, so a lost or broken ruleset would be a
+    silent quiet: the pass still writes the day and the page, pages the loss itself, and is red."""
+    spec: MetricsSpec = {**SPEC, "conditions": str(tmp_path / "alert-conditions.yaml")}
+    if published is not None:
+        Path(spec["conditions"]).write_text(published)
+    store, sent = Store({}), list[dict[str, object]]()
+
+    def publish(message: str, **fields: object) -> None:
+        sent.append({"message": message, **fields})
+    summary = metrics.tick(spec, ledger, store.write, publish, meters={}, reports={},
+                           now=datetime.now(UTC))
+    assert summary["status"] == "error" and summary["alerts"] == ["producer:ruleset_unavailable"]
+    assert [s["dedup_key"] for s in sent] == ["producer:ruleset_unavailable"]
+    assert ledger.execute("SELECT praxis_metrics_at FROM praxis.sweep_day")[0]["praxis_metrics_at"]
+    assert json.loads(store.files[SPEC["page"]])["status"] == "error"
+
+
+class Unauthorized(BaseHTTPRequestHandler):
+    """A Git host that answers every request with a credential challenge."""
+
+    def do_GET(self) -> None:
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="git"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def git_host() -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Unauthorized)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/example/app.git"
+    server.shutdown()
+
+
+@pytest.mark.parametrize(("outcome", "reason", "code"), [
+    pytest.param("refused", "repo_not_allowed", "credential_refused",
+                 marks=pytest.mark.reason("credential_refused")),
+    pytest.param("mint_failed", "mint", "credential_mint_failed",
+                 marks=pytest.mark.reason("credential_mint_failed")),
+])
+def test_a_worker_push_whose_credential_was_refused_records_its_code_and_pages_it_without_the_token(
+        ledger: Ledger, tmp_path: Path, git_host: str, outcome: str, reason: str, code: str) -> None:
+    """lib#649: a push whose GitHub App token the helper refused or could not mint read as a bare
+    `git exited 128`, a draft failure that spent the item's retry and paged nothing. The helper's
+    sanitized event is typed through the step boundary into the item's reason code and evidence,
+    and the declared condition pages it with the helper's reason code, never any token text."""
+    token = "ghs_" + secrets.token_hex(18)
+    helper = tmp_path / "git-credential-github-app"
+    event = f"git-credential-github-app: op=get mode=push repo=app outcome={outcome} reason={reason}"
+    helper.write_text(f"#!/bin/sh\n# {token}\ncat >/dev/null\necho '{event}' >&2\nexit 1\n")
+    helper.chmod(0o755)
+    tree = tmp_path / "tree"
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run(["git", "init", "-q", str(tree)], check=True)
+    subprocess.run(["git", *identity, "commit", "-q", "--allow-empty", "-m", "x"], cwd=tree, check=True)
+    with pytest.raises(CommandFailed) as pushed:
+        GitAdapters({"timeout_seconds": 30, "models": MODELS}).git(
+            tree, "-c", "credential.helper=", "-c", f"credential.helper={helper}", "push", git_host,
+            "HEAD:refs/heads/b")
+
+    def draft() -> object:
+        raise pushed.value
+
+    child = io.StringIO()
+    with redirect_stdout(child):
+        assert process.run_step(draft) == 1
+    failure = StepFailure.model_validate_json(child.getvalue())  # the parent's read (`run.CommandAdapters`)
+    parent = CommandFailed("python", 1, failure.failure, credential=failure.credential)
+    why, evidence = chain_error("draft", parent)
+    ledger.admit(issue())
+    ledger.advance(_must_claim(ledger), "needs_fix", reason=why, chain_error=True, evidence=evidence)
+    assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == code
+    ledger.execute(metrics.SCHEMA)
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    rule = declared({"credential": {"metric": "chain_24h", "match": "^credential_", "each": True,
+                                    "above": 0}})
+    fired = metrics.evaluate(rule, found, detail, LINK)
+    assert [row["key"] for row in fired] == [f"credential:{code}:{reason}"]
+    recorded = json.dumps([why, evidence, fired, ledger.get("example/project", 1)["history"]], default=str)
+    assert token not in recorded and "password" not in recorded
+
