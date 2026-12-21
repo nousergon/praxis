@@ -44,6 +44,16 @@ def ledger() -> Ledger:
     return store
 
 
+def test_gate_run_table_does_not_leak_across_ledger_fixtures(request: pytest.FixtureRequest) -> None:
+    assert DSN
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("CREATE TABLE IF NOT EXISTS test_gate_runs (run_id text PRIMARY KEY)")
+        cur.execute("INSERT INTO test_gate_runs (run_id) VALUES ('previous-fixture') ON CONFLICT DO NOTHING")
+
+    store = cast(Ledger, request.getfixturevalue("ledger"))
+    assert store.execute("SELECT to_regclass('test_gate_runs') AS table_name") == [{"table_name": None}]
+
+
 def issue(
     number: int = 1,
     *,
