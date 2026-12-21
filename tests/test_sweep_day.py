@@ -71,7 +71,7 @@ def test_daily_metrics_use_same_half_open_dst_window(ledger: Ledger, day: date) 
         ))
         ledger.execute("""UPDATE praxis.issue_ledger SET stage='landed', history=jsonb_build_array(
             jsonb_build_object('stage','claimed','at',%s::text)) WHERE issue=%s""", (at.isoformat(), number))
-    report = ledger.publish_daily(day, old_engine_lines=1, package_lines=1, agent_lanes=())
+    report = ledger.publish_daily(day, package_lines=1, agent_lanes=())
     assert report["landed"] == 2
     assert report["claimed"] == 2
     row = ledger.execute("SELECT day,day_start FROM praxis.sweep_day")[0]

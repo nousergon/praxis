@@ -1381,14 +1381,14 @@ class Ledger:
                                     lane_field("decline")) + """)
             """, (ENGINE, TO_AGENT, json.dumps([dict(lane) for lane in lanes])))[0]["n"]
 
-    def publish_daily(self, day: date, *, old_engine_lines: int, package_lines: int,
+    def publish_daily(self, day: date, *, package_lines: int,
                       agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, Any]:
         """Write to the shared nightly table without replacing another producer's columns.
         `agent_lanes` (`Runner.agent_lanes`: every agent-job filter the routing allows) has no
         default: the stranded agent-job count (`unclaimable_agent_jobs`) is only true against them."""
-        if old_engine_lines < 0 or package_lines < 0:
+        if package_lines < 0:
             raise ValueError("line counts must be measured nonnegative integers")
-        report = {**self.daily(day), "old_engine_lines": old_engine_lines, "package_lines": package_lines,
+        report = {**self.daily(day), "package_lines": package_lines,
                   "unclaimable_agent_jobs": self.unclaimable_agent_jobs(agent_lanes)}
         start, _ = self.calendar.bounds(day)
         self._execute("""

@@ -50,6 +50,97 @@
       "title": "AdapterSettings",
       "type": "object"
     },
+    "AlertIntakeSpec": {
+      "additionalProperties": false,
+      "description": "The alert intake pass (`alerts.run_alert_intake`): the alert log, the published observability\nregistry it resolves senders against, and how condition issues are labelled on the tracker.",
+      "properties": {
+        "apply": {
+          "title": "Apply",
+          "type": "boolean"
+        },
+        "author": {
+          "minLength": 1,
+          "title": "Author",
+          "type": "string"
+        },
+        "exceptions": {
+          "items": {
+            "$ref": "#/$defs/AlertKey"
+          },
+          "title": "Exceptions",
+          "type": "array"
+        },
+        "label": {
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        },
+        "log": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "Log",
+          "type": "string"
+        },
+        "person_label": {
+          "minLength": 1,
+          "title": "Person Label",
+          "type": "string"
+        },
+        "priority_label": {
+          "minLength": 1,
+          "title": "Priority Label",
+          "type": "string"
+        },
+        "ready_labels": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Ready Labels",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "registry": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "Registry",
+          "type": "string"
+        }
+      },
+      "required": [
+        "log",
+        "registry",
+        "label",
+        "author",
+        "ready_labels",
+        "person_label",
+        "priority_label",
+        "apply"
+      ],
+      "title": "AlertIntakeSpec",
+      "type": "object"
+    },
+    "AlertKey": {
+      "additionalProperties": false,
+      "description": "One (component, condition) the alert intake does not act on: the operator's exception.",
+      "properties": {
+        "component": {
+          "minLength": 1,
+          "title": "Component",
+          "type": "string"
+        },
+        "condition": {
+          "minLength": 1,
+          "title": "Condition",
+          "type": "string"
+        }
+      },
+      "required": [
+        "component",
+        "condition"
+      ],
+      "title": "AlertKey",
+      "type": "object"
+    },
     "AppIdentity": {
       "additionalProperties": false,
       "description": "Which GitHub App the host acts as and where its credentials are kept (an SSM parameter name\nprefix, never a value); `nousergon_lib.github_app.CredentialConfig` validates them.",
@@ -77,6 +168,41 @@
       "title": "AppIdentity",
       "type": "object"
     },
+    "BudgetInputs": {
+      "additionalProperties": false,
+      "description": "Where the budget step reads each meter's evidence (`budget.host_meters`).",
+      "properties": {
+        "credit": {
+          "$ref": "#/$defs/CreditLine"
+        },
+        "lines": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SpendLine"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Lines",
+          "type": "object"
+        },
+        "pacing": {
+          "$ref": "#/$defs/Pacing"
+        },
+        "plan_usage": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "Plan Usage",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pacing",
+        "plan_usage",
+        "credit",
+        "lines"
+      ],
+      "title": "BudgetInputs",
+      "type": "object"
+    },
     "CiCheck": {
       "additionalProperties": false,
       "description": "A trusted-base workflow step the landing gate runs (`gate.GateRunner.ci_red`).",
@@ -97,6 +223,35 @@
         "step"
       ],
       "title": "CiCheck",
+      "type": "object"
+    },
+    "CreditLine": {
+      "additionalProperties": false,
+      "description": "A recurring prepaid line: the ledger snapshot its proxy publishes, and the line itself. A\nsnapshot counts only when it names one of the line's monthly periods with this ceiling.",
+      "properties": {
+        "ceiling_microusd": {
+          "exclusiveMinimum": 0,
+          "title": "Ceiling Microusd",
+          "type": "integer"
+        },
+        "period_start_day": {
+          "maximum": 28,
+          "minimum": 1,
+          "title": "Period Start Day",
+          "type": "integer"
+        },
+        "snapshot": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "Snapshot",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot",
+        "ceiling_microusd",
+        "period_start_day"
+      ],
+      "title": "CreditLine",
       "type": "object"
     },
     "HeartbeatMetric": {
@@ -304,6 +459,36 @@
       "title": "MeasureTools",
       "type": "object"
     },
+    "Pacing": {
+      "additionalProperties": false,
+      "description": "The pace a plan window or credit line is spent at (`budget.evaluate`).",
+      "properties": {
+        "daily_allowance_points": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Daily Allowance Points",
+          "type": "number"
+        },
+        "pace_cap_percent": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Pace Cap Percent",
+          "type": "number"
+        },
+        "pace_hours": {
+          "exclusiveMinimum": 0,
+          "title": "Pace Hours",
+          "type": "number"
+        }
+      },
+      "required": [
+        "pace_cap_percent",
+        "pace_hours",
+        "daily_allowance_points"
+      ],
+      "title": "Pacing",
+      "type": "object"
+    },
     "PolicyCell": {
       "additionalProperties": false,
       "description": "An annotation on one (model, complexity, visibility) cell; it never changes pairing.",
@@ -464,26 +649,6 @@
           "title": "Agent Lanes",
           "type": "array"
         },
-        "alert_intake": {
-          "additionalProperties": {
-            "$ref": "#/$defs/JsonValue"
-          },
-          "propertyNames": {
-            "minLength": 1
-          },
-          "title": "Alert Intake",
-          "type": "object"
-        },
-        "budget": {
-          "additionalProperties": {
-            "$ref": "#/$defs/JsonValue"
-          },
-          "propertyNames": {
-            "minLength": 1
-          },
-          "title": "Budget",
-          "type": "object"
-        },
         "canary": {
           "items": {
             "additionalProperties": {
@@ -612,6 +777,73 @@
         "slot_memory_mib"
       ],
       "title": "RunnerSettings",
+      "type": "object"
+    },
+    "Signals": {
+      "additionalProperties": false,
+      "description": "The inputs of the host's budget step and alert intake.",
+      "properties": {
+        "alerts": {
+          "$ref": "#/$defs/AlertIntakeSpec"
+        },
+        "budget": {
+          "$ref": "#/$defs/BudgetInputs"
+        }
+      },
+      "required": [
+        "budget",
+        "alerts"
+      ],
+      "title": "Signals",
+      "type": "object"
+    },
+    "SpendLine": {
+      "additionalProperties": false,
+      "description": "One model row's monthly dollar line (UTC calendar month) and where its reading is published.\n`provider_billing` reads one object of the provider's billed cents for the month;\n`expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line.",
+      "properties": {
+        "max_age_hours": {
+          "exclusiveMinimum": 0,
+          "maximum": 48,
+          "title": "Max Age Hours",
+          "type": "number"
+        },
+        "monthly_line_usd": {
+          "minimum": 0,
+          "title": "Monthly Line Usd",
+          "type": "number"
+        },
+        "provider": {
+          "minLength": 1,
+          "title": "Provider",
+          "type": "string"
+        },
+        "reading": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "Reading",
+          "type": "string"
+        },
+        "reserve_usd": {
+          "minimum": 0,
+          "title": "Reserve Usd",
+          "type": "number"
+        },
+        "source": {
+          "enum": [
+            "provider_billing",
+            "expense_rollup"
+          ],
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "reading",
+        "monthly_line_usd",
+        "reserve_usd",
+        "max_age_hours"
+      ],
+      "title": "SpendLine",
       "type": "object"
     },
     "SweepDaySettings": {
@@ -755,6 +987,9 @@
     },
     "runner": {
       "$ref": "#/$defs/RunnerSettings"
+    },
+    "signals": {
+      "$ref": "#/$defs/Signals"
     },
     "state_root": {
       "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",

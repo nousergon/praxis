@@ -39,8 +39,9 @@ from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
 
-from praxis import adapters, github, intake
+from praxis import adapters, alerts, github, intake
 from praxis.adapters import native_adapters
+from praxis.budget import host_meters
 from praxis.gate import exit_status, judge
 from praxis.ledger import Ledger
 from praxis.models import table
@@ -70,6 +71,7 @@ from praxis.records import (
     validated,
 )
 from praxis.run import LandingCallbacks, draft_order, run_with_landing, runner
+from praxis.store import S3
 from praxis.sweep_day import SweepCalendar
 
 #: The environment variable that carries the ledger DSN to the runner; the host resolves its value
@@ -134,11 +136,14 @@ def checkout_path(config: HostConfigSpec, repo: str) -> Path:
 
 @dataclass(frozen=True)
 class Step:
-    """A step kind the runner calls through a rendered hook, and its implementation. `key` is where
-    the hook is rendered: in the native settings for a host step, in each route that configures the
-    kind for a route step (`records.Route`; `{repo}` in `arguments` is that route's repository)."""
+    """A registered step kind and its implementation. A host or route step is called by the runner
+    through a rendered hook, and `key` is where that hook is rendered: in the native settings for a
+    host step, in each route that configures the kind for a route step (`records.Route`; `{repo}`
+    in `arguments` is that route's repository). A tick step is run by the serve loop's tick after
+    intake, in registry order, and `key` names its report; it is given the tick (`Tick`) as
+    `args.tick` and renders no hook."""
     key: str
-    scope: Literal["host", "route"]
+    scope: Literal["host", "route", "tick"]
     run: Callable[[HostConfigSpec, argparse.Namespace], dict[str, Any]]
     arguments: tuple[str, ...] = ()
     help: str = ""
@@ -150,17 +155,49 @@ def gate_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any
     return judge(gate_host(config, args.repo), args.base)
 
 
+@dataclass(frozen=True)
+class Tick:
+    """What a tick step is given: the tick's time, the ledger, and the reports of the steps before it."""
+    now: datetime
+    ledger: Ledger
+    reports: Mapping[str, Mapping[str, Any]]
+
+
 def close_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
     return github.close_issue(tracker_transport(config), config["tracker"], json.load(sys.stdin))
 
 
-#: The one registry of hooked step kinds. Rendering, dispatch and qualification read only this, so
-#: a hook is rendered exactly when this command runs it; a route step kind is accepted by the
-#: closed `records.Route` only once it is registered here (`records.ROUTE_SETTINGS`).
+def budget_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
+    return meters(config)
+
+
+def alert_intake_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
+    """File, update and close one tracker issue per alerting condition from the configured log."""
+    signals = config.get("signals")
+    if signals is None:
+        return {"status": "not configured"}
+    spec, moment = signals["alerts"], cast(Tick, args.tick)
+    routable = frozenset(repo.split("/")[1] for repo in config["routes"])
+
+    def emit(run: str, name: str, outcome: str, /, **_fields: object) -> None:
+        log(run, name, outcome, "praxis-serve")
+
+    tracker = github.IssueTracker(tracker_transport(config), config["tracker"], spec["label"])
+    return alerts.intake(spec, store=S3(config["region"]), tracker=tracker, routable=routable,
+                         emit=emit, now=moment.now)
+
+
+#: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and
+#: qualification read only this, so a hook is rendered exactly when this command runs it; a route
+#: step kind is accepted by the closed `records.Route` only once it is registered here
+#: (`records.ROUTE_SETTINGS`).
 STEPS: dict[str, Step] = {
     "close": Step("close_command", "host", close_step, help="close one tracker issue found done (stdin)"),
     "gate": Step("check", "route", gate_step, ("--repo", "{repo}", "--base", "{base}"),
                  help="the route's landing gate on the draft worktree (cwd)", status=exit_status),
+    "budget": Step("budget_command", "host", budget_step,
+                   help="every budget meter the runner reads (the budget adapter's hook)"),
+    "alert_intake": Step("alert_intake", "tick", alert_intake_step),
 }
 
 
@@ -168,6 +205,8 @@ def hooks(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, list[str]]
     """Pure. Every hook a host renders, by where it is rendered (`<key>` or `<repo> <key>`)."""
     found: dict[str, list[str]] = {}
     for name, step in STEPS.items():
+        if step.scope == "tick":
+            continue
         if step.scope == "host":
             found[step.key] = [*prefix, name, *step.arguments]
             continue
@@ -220,7 +259,7 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
-                           "old_engine_files": [], "native": native}
+                           "native": native}
     return {**config["runner"], **top, "native": {**config["adapters"], **native}}
 
 
@@ -360,16 +399,46 @@ def drafts(document: dict[str, Any], lane: str) -> bool:
 
 
 def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[int, WorkerProcess],
-         lanes: dict[int, str]) -> dict[str, int]:
-    """Admit and requeue from the tracker, then wake the slots it left claimable work for."""
+         lanes: dict[int, str]) -> dict[str, Any]:
+    """Admit and requeue from the tracker and wake the slots it left claimable work for; then each
+    registered tick step (`STEPS`). Each step's failure is its own report and log line, so one
+    failed step never hides the next."""
     ledger = Ledger(os.environ[DSN_ENV], calendar=SweepCalendar(**document["sweep_day"]))
-    counts = intake.intake(intake_config(config), ledger, tracker_transport(config),
-                           environment=environment(config))
-    woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
-                         agent_jobs=bool(counts.get("agent jobs queued")),
-                         agent_lanes=document.get("agent_lanes") or [],
-                         drafts=lambda lane: drafts(document, lane))
-    return {**counts, "woken": woken}
+    now = datetime.now(UTC)
+    run_id = f"praxis-tick:{now:%Y%m%dT%H%M}"
+    reports: dict[str, dict[str, Any]] = {}
+
+    def step(name: str, run: Callable[[], dict[str, Any]]) -> None:
+        try:
+            reports[name] = {"outcome": "ok", **run()}
+        except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
+            reports[name] = {"outcome": "error", "error": failure_summary(exc)}
+        log(run_id, name, str(reports[name].get("status", reports[name]["outcome"])), "praxis-serve")
+
+    def admit() -> dict[str, Any]:
+        counts = intake.intake(intake_config(config), ledger, tracker_transport(config),
+                               environment=environment(config))
+        woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
+                             agent_jobs=bool(counts.get("agent jobs queued")),
+                             agent_lanes=document.get("agent_lanes") or [],
+                             drafts=lambda lane: drafts(document, lane))
+        return {**counts, "woken": woken}
+
+    step("intake", admit)
+    for registered in STEPS.values():
+        if registered.scope == "tick":
+            context = argparse.Namespace(tick=Tick(now, ledger, dict(reports)))
+            step(registered.key, lambda run=registered.run, context=context: run(config, context))
+    return {**reports.pop("intake"), **reports}
+
+
+def meters(config: HostConfigSpec, now: datetime | None = None) -> dict[str, Any]:
+    """The `budget` step: every meter the runner's budget adapter reads (`budget.host_meters`). With
+    no signals configured every meter is unknown, so no dollar-line or paced model is admitted."""
+    signals = config.get("signals")
+    if signals is None:
+        return {"models": {}}
+    return {"models": host_meters(signals["budget"], S3(config["region"]), now or datetime.now(UTC))}
 
 
 def serve_record(config: HostConfigSpec) -> Path:
@@ -527,10 +596,15 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                              room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS, spawn=start)
         if (grid := time.time() // TICK_SECONDS) > last_tick:
             try:
-                outcome = "ok: " + json.dumps(tick(config, document, processes, lanes), sort_keys=True)
-                progress_at, failed_ticks = time.time(), 0
+                # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
+                report = tick(config, document, processes, lanes)
+                outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
             except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
-                outcome, failed_ticks = "error: " + failure_summary(exc), failed_ticks + 1
+                report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
+            if report["outcome"] == "ok":
+                progress_at, failed_ticks = time.time(), 0
+            else:
+                failed_ticks += 1
             log(f"praxis-tick:{int(grid)}", "intake", outcome, "praxis-serve")
             last_tick = grid
         alive = sum(process.poll() is None for process in processes.values())
@@ -622,6 +696,8 @@ def command_parser() -> argparse.ArgumentParser:
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
     steps.add_parser("qualify", help="whether this installation can run (exit status)")
     for name, step in STEPS.items():
+        if step.scope == "tick":
+            continue
         hooked = steps.add_parser(name, help=step.help)
         for index, argument in enumerate(step.arguments):
             if argument.startswith("--"):
