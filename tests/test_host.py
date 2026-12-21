@@ -6,9 +6,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 import yaml
@@ -24,6 +27,11 @@ FIXTURE = secrets.token_hex(4)
 DSN_PARAMETER = f"/{FIXTURE}/ledger/dsn"
 ROW = {"transport": "cli", "meter": "pace", "visibility": ["public"],
        "draft_argv": ["m"], "review_argv": ["m"]}
+RUNNER: dict[str, object] = {
+    "command_timeout_seconds": 900, "lease_seconds": 3900,
+    "sweep_day": {"timezone_name": "UTC", "start_hour": 0},
+    "models": {"m": {**ROW, "family": "f", "draft": ["low"]}, "r": {**ROW, "family": "g"}},
+    "draft": ["m"], "review": ["r"], "slots": {"m": 1}, "slot_memory_mib": 128}
 CONFIG: dict[str, object] = {
     "state_root": "/srv/praxis",
     "region": "test-region-1",
@@ -40,10 +48,7 @@ CONFIG: dict[str, object] = {
     "routes": {"example/app": {"public": True, "gate": {"steps": ["publication"]}},
                "example/ops": {"base": "develop"}},
     "excluded": {"example/trading": "propose-only"},
-    "runner": {"command_timeout_seconds": 900, "lease_seconds": 3900,
-               "sweep_day": {"timezone_name": "UTC", "start_hour": 0},
-               "models": {"m": {**ROW, "family": "f", "draft": ["low"]}, "r": {**ROW, "family": "g"}},
-               "draft": ["m"], "review": ["r"], "slots": {"m": 1}, "slot_memory_mib": 128},
+    "runner": RUNNER,
     "adapters": {"timeout_seconds": 840},
 }
 
@@ -63,8 +68,7 @@ def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
     native = host.runtime(host.load(path), ["praxis"])["native"]
     assert native["repositories"]["example/ops"] == "/srv/praxis/repos/ops"
     assert native["public_repos"] == ["example/app"] and native["timeout_seconds"] == 840
-    runner = cast(dict[str, object], CONFIG["runner"])
-    short = write(tmp_path, {**CONFIG, "runner": {**runner, "lease_seconds": 600}})
+    short = write(tmp_path, {**CONFIG, "runner": {**RUNNER, "lease_seconds": 600}})
     assert host.main(["--config", str(short), "config", "check"]) == 1
     assert "lease must cover all four command timeouts" in capsys.readouterr().err
 
@@ -183,11 +187,13 @@ def test_a_ledger_dsn_on_the_pooled_endpoint_is_refused(tmp_path: Path) -> None:
 
 
 class FakeSlot:
+    """A worker slot that runs until SIGTERM, which it obeys at once."""
+
     def __init__(self) -> None:
         self.signals: list[int] = []
 
     def poll(self) -> int | None:
-        return None
+        return 0 if signal.SIGTERM in self.signals else None
 
     def send_signal(self, sig: int, /) -> None:
         self.signals.append(sig)
@@ -282,22 +288,81 @@ def test_a_host_with_no_provisionable_checkout_refuses_to_start(
 
 class FakeMetrics:
     def __init__(self) -> None:
-        self.sent: list[str] = []
+        self.sent: list[dict[str, Any]] = []
 
     def put_metric_data(self, *, Namespace: str, MetricData: list[dict[str, Any]]) -> None:
-        self.sent.append(f"{Namespace}/{MetricData[0]['MetricName']}")
+        self.sent += [{"metric": f"{Namespace}/{row['MetricName']}", "value": row["Value"]}
+                      for row in MetricData]
 
 
-def test_beat_vouches_only_for_a_serve_loop_that_is_still_running(tmp_path: Path) -> None:
-    """A stuck loop that kept beating would hide a dead service from the off-host alarm."""
-    config = host.load(write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")}))
-    metrics = FakeMetrics()
-    assert host.beat(config, metrics) == {"outcome": "stale", "reason": "no readable serve record"}
-    (tmp_path / "state").mkdir()
-    host.record(config, {"alive": 2})
-    assert host.beat(config, metrics)["outcome"] == "ok"
-    assert host.beat(config, metrics, now=time.time() + host.FRESH_SECONDS + 1)["outcome"] == "stale"
-    assert metrics.sent == [f"{FIXTURE}/Infra/praxis_heartbeat"]
+def serve_until(path: Path, monkeypatch: pytest.MonkeyPatch, done: Callable[[dict[str, Any]], bool],
+                tick: Callable[..., dict[str, int]]) -> dict[str, Any]:
+    """Run the real serve loop in a thread on a fast grid until its record satisfies `done`."""
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tick", tick)
+    monkeypatch.setattr(host, "TICK_SECONDS", 0.02)
+    monkeypatch.setattr(host, "LOOP_SECONDS", 0.01)
+    config = host.load(path)
+    def spawn(_lane: str) -> FakeSlot:
+        return FakeSlot()
+
+    runner_thread = threading.Thread(target=host.serve, args=(path,), kwargs={"spawn": spawn})
+    runner_thread.start()
+    try:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            with suppress(OSError, ValueError):
+                written = json.loads(host.serve_record(config).read_text())
+                if done(written):
+                    return written
+            time.sleep(0.01)
+        raise AssertionError("the serve record never reached the expected state")
+    finally:
+        host.STOP.set()
+        runner_thread.join(10)
+        host.STOP.clear()
+        assert not runner_thread.is_alive()
+
+
+def test_a_live_host_whose_intake_ticks_all_fail_is_unhealthy_and_raises_the_failed_tick_alarm(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fresh process is not a working service: a heartbeat sent by liveness alone hid a host whose
+    every intake tick failed."""
+    root = str(tmp_path / "state")
+    path = write(tmp_path, {**CONFIG, "state_root": root, "runner": {**RUNNER, "slots": {}}})
+
+    def failing(*_args: object) -> dict[str, int]:
+        raise Refusal("tracker unreadable")
+
+    written = serve_until(path, monkeypatch, lambda row: row["failed_ticks"] >= host.FAILED_TICKS_ALARM,
+                          failing)
+    assert written["progress_at"] is None
+    config, metrics = host.load(path), FakeMetrics()
+    state = host.beat(config, metrics, now=written["at"])
+    assert state["live"] and not state["progress"] and not state["healthy"] and state["alarm"]
+    assert state["outcome"] == "unhealthy" and host.main(["--config", str(path), "health"]) == 1
+    assert [row["metric"] for row in metrics.sent] == [f"{FIXTURE}/Infra/praxis_heartbeat_failed_ticks"]
+    assert metrics.sent[0]["value"] >= host.FAILED_TICKS_ALARM
+
+
+def test_the_heartbeat_needs_a_live_loop_a_recent_intake_and_a_working_slot(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each of the three signals alone was once read as healthy: a stuck loop, a loop whose intake
+    fails, and a loop whose slots all fail their passes."""
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
+    config, metrics = host.load(path), FakeMetrics()
+    assert host.beat(config, metrics)["reason"] == "no readable serve record" and not metrics.sent
+    written = serve_until(path, monkeypatch, lambda row: row["progress_at"] is not None,
+                          lambda *_args: {"admitted": 0})
+    assert not host.health(config, now=written["at"])["workers"]  # no slot has finished a pass
+    host.worker_pass(config, "m", "error")
+    assert not host.health(config, now=written["at"])["workers"]
+    host.worker_pass(config, "m", "idle")
+    assert host.beat(config, metrics)["healthy"]
+    assert metrics.sent[-1] == {"metric": f"{FIXTURE}/Infra/praxis_heartbeat", "value": 1}
+    later = written["at"] + host.FRESH_SECONDS + 1
+    assert host.health(config, now=later)["live"] is False
+    assert host.health(config, now=written["progress_at"] + host.PROGRESS_SECONDS + 1)["progress"] is False
 
 
 def test_qualify_names_each_missing_interface_and_checkout(tmp_path: Path) -> None:
