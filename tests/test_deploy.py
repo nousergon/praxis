@@ -80,7 +80,8 @@ class Host:
             return self.main
         elif argv[-1] == "health":
             self.stale, earlier = max(self.stale - 1, 0), self.stale > 0
-            return json.dumps({"healthy": True, "pid": 6 if earlier else int(self.main)})
+            return json.dumps({"healthy": True, "pid": 6 if earlier else int(self.main), "live": True,
+                               "progress": True, "workers": True, "slots": [{"state": "started"}]})
         return ""
 
     def deployer(self) -> deploy.Deployer:
