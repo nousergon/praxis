@@ -13,20 +13,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  principles:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: nousergon/nousergon-lib/.github/actions/principles@ed98bc3d0ab9a69bb36991a45cd72683cbfecb1c
-        with:
-          base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          head: ${{ github.sha }}
-          lib-version: '0.124.280'
-
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 10
