@@ -19,6 +19,7 @@ import hashlib
 import importlib
 import io
 import json
+import logging
 import os
 import shutil
 import signal
@@ -27,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import redirect_stderr, suppress
 from dataclasses import dataclass
@@ -54,6 +56,7 @@ from praxis.process import (
     configured_slots,
     credential_failure,
     failure_summary,
+    masked,
     memory_room,
     release_tools,
     seconds_until_tick,
@@ -808,7 +811,11 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                 # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
                 report = tick(config, document, processes, lanes)
                 outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
-            except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
+            except Exception as exc:
+                trace = masked("".join(traceback.format_exception(exc)))
+                logging.getLogger(__name__).exception(
+                    "Serve tick %d failed\n%s", int(grid), trace, exc_info=False,
+                )
                 report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
             if report["outcome"] == "ok":
                 progress_at, failed_ticks = time.time(), 0
@@ -864,7 +871,7 @@ def work_slot(path: Path, lane: str, slot: int) -> int:
         log(f"praxis-work:{lane}:{os.getpid()}", "pass", outcome + (f": {fields['error']}" if fields else ""),
             "praxis-" + lane)
 
-    work(lambda: cycle(path, lane), stop=STOP.is_set, clear=WAKE.clear, log=passed,
+    work(lambda: cycle(path, lane), lane=lane, stop=STOP.is_set, clear=WAKE.clear, log=passed,
          wait=lambda seconds: WAKE.wait(seconds_until_tick(time.time(), TICK_SECONDS) if seconds is None
                                         else seconds))
     return 0

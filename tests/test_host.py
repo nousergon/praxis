@@ -27,6 +27,7 @@ from praxis.process import PAUSES, Refusal, memory_room, work
 from praxis.records import (
     PUSH_PERMISSIONS,
     ROUTE_SETTINGS,
+    AppIdentity,
     CommitIdentity,
     Route,
     app_grants,
@@ -456,9 +457,27 @@ def test_an_idle_slot_rests_until_woken_and_a_failed_pass_does_not_end_it() -> N
             raise Refusal("checkout missing")
         return outcome
 
-    work(cycle, stop=lambda: len(logged) == 3, wait=waits.append, clear=lambda: None,
+    work(cycle, lane="m", stop=lambda: len(logged) == 3, wait=waits.append, clear=lambda: None,
          log=lambda outcome, _fields: logged.append(outcome))
     assert logged == ["idle", "error", "landed"] and waits == [None, PAUSES["error"]]
+
+
+def test_failed_pass_logs_masked_traceback(caplog: pytest.LogCaptureFixture) -> None:
+    token = "ghp_" + secrets.token_hex(16)
+    logged: list[tuple[str, dict[str, object]]] = []
+
+    def cycle() -> str:
+        raise RuntimeError("claim failed") from ValueError(f"credential lookup failed with {token}")
+
+    work(cycle, lane="m", stop=lambda: bool(logged), wait=lambda _seconds: None, clear=lambda: None,
+         log=lambda outcome, fields: logged.append((outcome, fields)))
+
+    assert logged == [("error", {"error": "RuntimeError"})]
+    assert "Claim pass failed in lane m" in caplog.text
+    assert "Traceback (most recent call last)" in caplog.text
+    assert "ValueError: credential lookup failed with [REDACTED]" in caplog.text
+    assert "RuntimeError: claim failed" in caplog.text
+    assert token not in caplog.text
 
 
 def test_slot_room_is_the_tightest_cgroup_limit_and_unknown_is_none(tmp_path: Path) -> None:
@@ -956,6 +975,14 @@ def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_pat
     written = CredentialConfig.load(str(host.grants_file(config)))
     assert written == grants and str(host.grants_file(config)) in host.credential_helper(config)
 
+
+
+def test_app_grants_reads_the_host_region_when_the_app_block_has_none(tmp_path: Path) -> None:
+    config = host.load(write(tmp_path, CONFIG))
+    assert "region" not in config["github_app"]
+    assert app_grants(config).region == config["region"]
+    app: AppIdentity = {**config["github_app"], "region": "test-region-2"}
+    assert app_grants({**config, "github_app": app}).region == "test-region-2"
 
 
 def test_unavailable_repository_policy_transport_refuses_classification(

@@ -1229,7 +1229,7 @@ def app_grants(config: HostConfigSpec) -> CredentialConfig:
     if "deploy" in config:
         source = config["deploy"]["source"]["repository"]
         modes[DEPLOY_MODE] = {"permissions": DEPLOY_PERMISSIONS, "repositories": [source.split("/")[1]]}
-    return CredentialConfig.model_validate({**app, "modes": modes})
+    return CredentialConfig.model_validate({"region": config["region"], **app, "modes": modes})
 
 
 class GateHost(BaseModel):

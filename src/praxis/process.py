@@ -1,6 +1,7 @@
 """Child process boundaries and worker-slot scheduling. Credentials never pass through by default."""
 import fcntl
 import json
+import logging
 import os
 import re
 import signal
@@ -371,17 +372,22 @@ PAUSES: dict[str, float | None] = {"idle": None, "disabled": None, "budget_stop"
                                    "setup_hold": 900.0, "error": 60.0}
 
 
-def work(cycle: Callable[[], str], *, stop: Callable[[], bool], wait: Callable[[float | None], object],
-         clear: Callable[[], None], log: Callable[[str, dict[str, object]], None]) -> None:
+def work(cycle: Callable[[], str], *, lane: str, stop: Callable[[], bool],
+         wait: Callable[[float | None], object], clear: Callable[[], None],
+         log: Callable[[str, dict[str, object]], None]) -> None:
     """One worker slot: run a claim pass, then the next at once when it carried work, or rest per
     `PAUSES`. `clear` runs before each pass, so a wake sent during a pass ends the rest after it.
-    A failed pass is logged by its type and summary, never its text."""
+    A failed pass records a summary and logs a masked traceback."""
     while not stop():
         clear()
         fields: dict[str, object] = {}
         try:
             outcome = cycle()
-        except Exception as exc:  # noqa: BLE001 - a slot outlives one failed pass; the summary is masked.
+        except Exception as exc:
+            trace = masked("".join(traceback.format_exception(exc)))
+            logging.getLogger(__name__).exception(
+                "Claim pass failed in lane %s\n%s", lane, trace, exc_info=False,
+            )
             outcome, fields["error"] = "error", failure_summary(exc)
         log(outcome, fields)
         if outcome in PAUSES:
