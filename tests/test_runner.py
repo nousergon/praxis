@@ -445,8 +445,8 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(ledger: Led
 @pytest.mark.parametrize(("failure", "evidence"), [
     ("'gate', 0, 'verdict_missing: exit 0 with no document on stdout', gate_refusal='verdict_missing'",
      {"gate_refusal": "verdict_missing"}),
-    ("'gate', 2, 'workflow text mentions spot_worker_unavailable', reason_code='ci_workflow_unreadable'",
-     {"gate_reason_code": "ci_workflow_unreadable"}),
+    ("'gate', 2, 'workflow text mentions spot_worker_unavailable', reason_code='gate_step_failed'",
+     {"gate_reason_code": "gate_step_failed"}),
 ])
 def test_a_gate_refusal_reaches_the_ledger_as_a_typed_field_from_the_child_record(
     ledger: Ledger, failure: str, evidence: dict[str, str],

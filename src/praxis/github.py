@@ -16,9 +16,9 @@ from praxis.records import REPO, SHA, FiledIssue, FileReceipt, Replacement
 
 #: The public GitHub REST endpoint. A private deployment may name another one in its config.
 API = "https://api.github.com"
-#: A pull request's merge state as the ledger acts on it. `open` is still waiting; `unknown` is a
-#: refusal, never a landing.
-PullState = Literal["merged", "closed", "ejected", "open", "unknown"]
+#: A pull request's merge state as the ledger acts on it. `open` is still waiting; `checks_red` (a
+#: required check failed) and `unknown` are refusals, never a landing.
+PullState = Literal["merged", "closed", "ejected", "checks_red", "open", "unknown"]
 #: One GitHub call: method, path, optional JSON body; the decoded JSON answer or an empty mapping.
 Transport = Callable[[str, str, dict[str, Any] | None], object]
 
@@ -183,6 +183,48 @@ def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
     if status not in ("pending", "enqueued", "merged"):
         raise GitHubError("GitHub did not accept the merge request")
     return str(status)
+
+
+#: A check run conclusion GitHub accepts for a required check; any other completed conclusion is red.
+PASSING = frozenset({"success", "neutral", "skipped"})
+#: GitHub's largest page; a full page of branch rules may hide more, so it is unreadable.
+PAGE = 100
+
+
+def required_checks(transport: Transport, *, repo: str, branch: str) -> frozenset[str]:
+    """The status check names GitHub requires before a pull request merges into `branch`: every
+    applicable ruleset's `required_status_checks`, or, when no ruleset requires one, the branch's
+    classic protection. The repository's own branch rules are the one home of this list; an empty
+    answer is returned as empty, for the caller to refuse."""
+    path = f"branches/{urllib.parse.quote(branch, safe='')}"
+    rules = transport("GET", f"/repos/{repo}/rules/{path}?per_page={PAGE}", None)
+    if not _is_list(rules) or len(rules) >= PAGE:
+        raise GitHubError("the branch rules were not returned")
+    found: list[object] = []
+    for rule in rules:
+        required = rule.get("type") == "required_status_checks" if _is_dict(rule) else False
+        parameters = rule.get("parameters") if required and _is_dict(rule) else None
+        checks = parameters.get("required_status_checks") if _is_dict(parameters) else None
+        found += [check.get("context") for check in checks if _is_dict(check)] if _is_list(checks) else []
+    if not found:
+        answer = transport("GET", f"/repos/{repo}/{path}", None)
+        protection = answer.get("protection") if _is_dict(answer) else None
+        classic = protection.get("required_status_checks") if _is_dict(protection) else None
+        found = list(classic.get("contexts") or []) if _is_dict(classic) else []
+    if not all(isinstance(name, str) and name for name in found):
+        raise GitHubError("a required check had no name")
+    return frozenset(cast(list[str], found))
+
+
+def red_checks(transport: Transport, *, repo: str, sha: str, required: frozenset[str]) -> list[str]:
+    """The required checks whose latest run on `sha` completed with a conclusion GitHub does not
+    accept. A required check not yet run or still running is not red: GitHub waits for it."""
+    answer = transport("GET", f"/repos/{repo}/commits/{sha}/check-runs?filter=latest&per_page={PAGE}", None)
+    runs = answer.get("check_runs") if _is_dict(answer) else None
+    if not _is_list(runs) or not _is_dict(answer) or answer.get("total_count") != len(runs):
+        raise GitHubError("the check runs were not returned")
+    return sorted({str(run.get("name")) for run in runs if _is_dict(run) and run.get("name") in required
+                   and run.get("status") == "completed" and run.get("conclusion") not in PASSING})
 
 
 def _marked_issues(transport: Transport, path: str, since: str,

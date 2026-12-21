@@ -34,6 +34,8 @@ from praxis.github import (
     open_pull_request,
     open_redesign_issue,
     pull_state,
+    red_checks,
+    required_checks,
     stop_auto_merge,
 )
 from praxis.github import Transport as GitHubTransport
@@ -1580,7 +1582,8 @@ class GitAdapters:
                                    original=payload["tracker_issue"], epoch=payload["review_epoch"])
 
     def state(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """GitHub's own state for one pending pull request: merged, closed, ejected, open or unknown.
+        """GitHub's own state for one pending pull request: merged, closed, ejected, checks_red, open
+        or unknown.
         Given a landing's intent (`branch` and `target`, no pull number) instead, the pull request
         that landing opened, found by branch (`github.find_pull`)."""
         repo, pull = payload.get("repo"), payload.get("pull")
@@ -1601,9 +1604,22 @@ class GitAdapters:
         read: dict[str, Any] = answer if _is_dict(answer) else {}
         expected = head if adoption else reviewed
         state = pull_state(transport, repo=repo, number=pull, expected_head=expected, pull=answer)
+        # An ordinary open landing is graded by the checks its target branch requires, read from
+        # GitHub's branch rules, never a list typed here. None required would merge unchecked, and
+        # a required check that failed will never merge: both settle now, with their reason.
+        why = ""
+        if state == "open" and not adoption and reviewed:
+            base = read.get("base")
+            branch = base.get("ref") if _is_dict(base) else None
+            if not isinstance(branch, str) or not (
+                    required := required_checks(transport, repo=repo, branch=branch)):
+                state, why = "unknown", f"its base branch requires no status check: {branch}"
+            elif red := red_checks(transport, repo=repo, sha=reviewed, required=required):
+                state, why = "checks_red", "required checks red: " + ", ".join(red)
         # Fail closed: an open pull request whose state is unknown (its head is not the reviewed
-        # one, or GitHub's answer could not be read) never keeps auto-merge on.
-        if state == "unknown" and not adoption and read.get("state") == "open":
+        # one, GitHub's answer could not be read, or nothing is required) or red never keeps
+        # auto-merge on.
+        if state in ("unknown", "checks_red") and not adoption and read.get("state") == "open":
             stop_auto_merge(transport, pull=read)
         # A landing whose receipt asks to merge is handed to GitHub's auto-merge here, never in
         # `land`: the ledger already holds its pending-merge receipt, so a failed handoff is a
@@ -1611,7 +1627,7 @@ class GitAdapters:
         # never asks, so it is never handed over.
         if state == "open" and not adoption and payload.get("auto_merge") is True and reviewed:
             merge_when_ready(transport, repo=repo, number=pull, sha=reviewed, pull=read)
-        return {"state": state, **({"head": head} if adoption else {})}
+        return {"state": state, **({"reason": why} if why else {}), **({"head": head} if adoption else {})}
 
     def probe(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Prove one model's route before it is listed: resolve it (an agent command must be

@@ -80,8 +80,8 @@ TOKEN_ENV = "PRAXIS_GITHUB_TOKEN"
 #: The environment variable naming the host configuration when `--config` is not given.
 CONFIG_ENV = "PRAXIS_CONFIG"
 #: Directories under `state_root` the landing gate shares with the runner: its run spool (the
-#: runner stores it), its base cache and its host permits.
-GATE_RUNS, CI_CACHE, GATE_PERMITS = "gate-runs", "ci-cache", "gate-permits"
+#: runner stores it) and its host permits.
+GATE_RUNS, GATE_PERMITS = "gate-runs", "gate-permits"
 #: The tick: intake, and the wake of idle slots it leaves work for. Longer than the ledger
 #: database's idle suspend, so between ticks nothing keeps it awake.
 TICK_SECONDS = 1800
@@ -210,7 +210,6 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "worktrees": str(root / "worktrees"),
         "trace_spool": str(root / "trace-spool"),
         "gate_runs_spool": str(root / GATE_RUNS),
-        "ci_cache": str(root / CI_CACHE),
         "router_registry": str(root / "model-registry.yaml"),
         "gate_toolchain": interfaces["gate_toolchain"],
         "measure_tools": dict(interfaces["measure_tools"]),
@@ -257,7 +256,7 @@ def gate_host(config: HostConfigSpec, repo: str) -> GateHost:
         settings["permit_wait_seconds"] = adapters["gate_permit_wait_seconds"]
     return GateHost.model_validate({
         "repo": repo, "gate": gate, "toolchain": config["interfaces"]["gate_toolchain"],
-        "cache": str(root / CI_CACHE), "permits": str(root / GATE_PERMITS), "spool": str(root / GATE_RUNS),
+        "permits": str(root / GATE_PERMITS), "spool": str(root / GATE_RUNS),
         "patterns": config.get("publication_patterns", {}), **settings})
 
 

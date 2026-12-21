@@ -1031,6 +1031,20 @@ def test_merge_ejected_a_merge_queue_ejection_is_needs_fix_and_retried(ledger: L
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
 
 
+@pytest.mark.reason("checks_red")
+def test_checks_red_a_required_check_failed_on_the_open_pull_request_is_needs_fix_and_retried(
+        ledger: Ledger) -> None:
+    """A pull request whose base branch's required check failed never merges: it settles now with
+    the failed checks named, instead of waiting for the stuck-merge alarm."""
+    waiting(ledger)
+    answer = {"state": "checks_red", "reason": "required checks red: checks"}
+    assert ledger.settle_merges(lambda _receipt: answer)["checks_red"] == 1
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix" and "required checks red: checks" in row["reason"]
+    assert row["history"][-1]["reason_code"] == "checks_red"
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+
+
 @pytest.mark.reason("found_done_refused")
 def test_found_done_refused_a_recorded_row_stops_for_an_agent_to_close(ledger: Ledger) -> None:
     """No runner path records this code since found-done closes on a green current-base gate
@@ -1087,7 +1101,8 @@ def test_merge_unknown_never_recorded_for_a_state_read_that_raised(ledger: Ledge
     def failing(_receipt: dict[str, Any]) -> dict[str, Any]:
         raise raised
 
-    assert ledger.settle_merges(failing) == {"merged": 0, "closed": 0, "ejected": 0, "unknown": 0, "open": 1}
+    assert ledger.settle_merges(failing) == {"merged": 0, "closed": 0, "ejected": 0, "checks_red": 0,
+                                             "unknown": 0, "open": 1}
     row = ledger.get("example/project", 1)
     assert row["stage"] == "pending_merge" and row["done_at"] is None
     assert row["reason"] == "reconcile retry: " + ("HTTP 502" if error == "GitHubError" else error)

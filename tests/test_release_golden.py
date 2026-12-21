@@ -108,7 +108,9 @@ def test_release_golden(ledger: Ledger, repository: Repository) -> None:
     assert head == row["reviewed_sha"] == row["receipt"]["head"]
     assert git(remote, "show", f"{head}:example.txt") == "after"
     assert gate_log.read_text().splitlines() == [head, head]
-    assert [method for method, _, _ in queue.calls] == ["POST", "GET", "GET", "POST", "PUT", "GET"]
+    # Open; read the pull request, its timeline, its base's required checks and its check runs; merge.
+    assert [method for method, _, _ in queue.calls] == [
+        "POST", "GET", "GET", "GET", "GET", "POST", "PUT", "GET"]
 
     # Substitute only the IDs from this run. A wrong reference stays different.
     claim = row["history"][2]["run"]

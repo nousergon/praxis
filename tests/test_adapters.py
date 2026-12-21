@@ -99,7 +99,12 @@ class FakeGitHub:
 
     def __init__(self, state: str = "open", *, mergeable_now: bool = False,
                  graphql_errors: list[str] | None = None, graphql_raises: bool = False,
-                 head: str = "b" * 40, auto_merge_on: bool = False, pull_answer: object = None) -> None:
+                 head: str = "b" * 40, auto_merge_on: bool = False, pull_answer: object = None,
+                 rules: tuple[str, ...] = ("checks",), classic: tuple[str, ...] = (),
+                 runs: tuple[tuple[str, str], ...] = ()) -> None:
+        #: The base branch's required checks: from its rulesets, from classic protection, and the
+        #: head's check runs as (name, conclusion).
+        self.rules, self.classic, self.runs = rules, classic, runs
         #: GitHub's answer to a pull request read, when a test sets it.
         self.pull_answer = pull_answer
         self.state = state
@@ -138,13 +143,21 @@ class FakeGitHub:
             return [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"},
                     *([{"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:01:00Z"}]
                       if self.state == "ejected" else [])]
+        if method == "GET" and "/rules/branches/main" in path:
+            return [{"type": "required_status_checks", "parameters": {"required_status_checks": [
+                {"context": name} for name in self.rules]}}] if self.rules else []
+        if method == "GET" and path == "/repos/example/project/branches/main":
+            return {"protection": {"required_status_checks": {"contexts": list(self.classic)}}}
+        if method == "GET" and "/check-runs" in path:
+            return {"total_count": len(self.runs), "check_runs": [
+                {"name": name, "status": "completed", "conclusion": result} for name, result in self.runs]}
         if method == "GET" and "/pulls/" in path and self.pull_answer is not None:
             return None if self.pull_answer == "null" else self.pull_answer
         if method == "GET" and "/pulls/" in path:
             merged = self.state == "merged"
             return {"state": "closed" if self.state == "closed" else "open", "merged": merged,
                     "merged_at": "2026-01-01T00:02:00Z" if merged else None, "node_id": "PR_node7",
-                    "auto_merge": self.auto_merge, "head": {"sha": self.head}}
+                    "auto_merge": self.auto_merge, "head": {"sha": self.head}, "base": {"ref": "main"}}
         return {}
 
 
@@ -3094,6 +3107,32 @@ def test_a_landing_that_can_already_merge_is_merged_at_its_reviewed_head(reposit
                                     "head": head}) == {"state": "open"}
     assert ("PUT", "/repos/example/project/pulls/7/merge-async",
             {"merge_action": "default", "sha": head}) in github.calls
+
+
+@pytest.mark.parametrize(("github", "answer"), [
+    (FakeGitHub(runs=(("checks", "failure"), ("other", "failure"))),
+     {"state": "checks_red", "reason": "required checks red: checks"}),
+    (FakeGitHub(rules=(), classic=()),
+     {"state": "unknown", "reason": "its base branch requires no status check: main"}),
+])
+def test_required_checks_are_read_from_the_base_branchs_rules_not_typed_in_config(
+    repository: Repository, github: FakeGitHub, answer: dict[str, str],
+) -> None:
+    """The checks a landing waits on are its base branch's own required checks: a failed one settles
+    the landing red, and a branch that requires none, which GitHub would merge unchecked, is refused.
+    Neither is handed to auto-merge."""
+    adapter, _, _ = repository
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
+                                    "head": "b" * 40}) == answer
+    assert not [call for call in github.calls if call[1] == "/graphql" or call[0] == "PUT"]
+
+
+def test_classic_protection_names_the_required_checks_when_no_ruleset_does(repository: Repository) -> None:
+    adapter, _, _ = repository
+    adapter.github = FakeGitHub(rules=(), classic=("tests",), runs=(("tests", "success"),))
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
+        "state": "open"}
 
 
 @pytest.mark.parametrize("payload_extra", [
