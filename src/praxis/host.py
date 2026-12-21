@@ -533,10 +533,11 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
 
 
 def reconcile(config: HostConfigSpec, run_id: str) -> dict[str, Any]:
-    """The tick's queue outcome, logged as one line whatever happens: `status` ok or error, and the
-    agent pull requests `armed` (handed to GitHub at their approved head), `held` (kept or taken
-    back: awaiting approval, held, or authority unreadable) and `unreconciled` (GitHub did not
-    confirm either; `unreconciled` -1 when the pull request list itself could not be read)."""
+    """The tick's queue outcome, logged as one line whatever happens: `status` ok, error, or
+    credential (the App token was refused or not minted), and the agent pull requests `armed`
+    (handed to GitHub at their approved head), `held` (kept or taken back: awaiting approval, held,
+    or authority unreadable) and `unreconciled` (GitHub did not confirm either; `unreconciled` -1
+    when the pull request list itself could not be read)."""
     try:
         rows = [row for found in approve(config).values() for row in found]
         unreconciled = sum(1 for row in rows if str(row["reason"]).startswith("not reconciled ("))
@@ -544,7 +545,11 @@ def reconcile(config: HostConfigSpec, run_id: str) -> dict[str, Any]:
         outcome = {"status": "error" if unreconciled else "ok", "armed": armed,
                    "held": len(rows) - armed - unreconciled, "unreconciled": unreconciled}
     except Exception as exc:  # noqa: BLE001 - logged by class; it fails the tick (`tick`).
-        outcome = {"status": "error", "armed": 0, "held": 0, "unreconciled": -1, **failure_report(exc)}
+        failure = failure_report(exc)
+        # One page per failure class: a refused or unminted token pages as `credential-tick:queue`,
+        # so its status is `credential`, never the `error` that `queue-error` pages.
+        outcome = {"status": "credential" if "credential" in failure else "error", "armed": 0, "held": 0,
+                   "unreconciled": -1, **failure}
     log(run_id, "queue", json.dumps(outcome, sort_keys=True), "praxis-serve")
     return outcome
 

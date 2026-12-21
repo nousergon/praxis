@@ -269,7 +269,7 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
         return {"tracker": github_app.mode_token(grants, "issues", "tracker")}
     monkeypatch.setattr(host, "approve", approve)
     reports["queue"] = host.reconcile(cast(HostConfigSpec, {}), "praxis-tick:test")
-    assert reports["queue"]["status"] == "error"
+    assert reports["queue"]["status"] == "credential"
     assert [ledger.get("example/project", n)["history"][-1]["reason_code"] for n in (1, 2)] == [
         "credential_refused", "credential_mint_failed"]
 
@@ -279,6 +279,9 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
         sent.append({"message": message, **fields})
     metrics.tick(SPEC, default_conditions(), ledger, store.write, publish, meters={}, reports=reports,
                  now=datetime.now(UTC))
+    # One page per failure class: the queue's token failure pages once, never also as queue-error.
+    assert [str(s["dedup_key"]) for s in sent if "queue" in str(s["dedup_key"])] == [
+        "producer:credential-tick:queue:credential_mint_failed:malformed"]
     assert sorted(str(s["dedup_key"]) for s in sent if "credential" in str(s["dedup_key"])) == [
         "producer:credential-refused:credential_mint_failed:mint",
         "producer:credential-refused:credential_refused:repo_not_allowed",
