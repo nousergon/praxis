@@ -76,7 +76,7 @@ def test_memory_refusal_does_not_start_the_restart_clock() -> None:
     def check(room_bytes: int) -> int:
         return start_workers(
             lanes, processes, started, size_mib=1, room_bytes=room_bytes, restart_after_seconds=60,
-            spawn=lambda lane: Child(), clock=lambda: now,
+            spawn=lambda slot, lane: Child(), clock=lambda: now,
         )
 
     mib = 1024 * 1024
