@@ -24,6 +24,7 @@ from pydantic import (
     Field,
     GetCoreSchemaHandler,
     GetJsonSchemaHandler,
+    JsonValue,
     TypeAdapter,
     ValidationError,
     ValidationInfo,
@@ -704,6 +705,112 @@ def _legacy_rejected_draft(value: object) -> object:
 RejectedDraftRecord = Annotated[RejectedDraft, BeforeValidator(_legacy_rejected_draft)]
 
 
+#: A full repository name, `owner/name`: the key of a route and of the tracker.
+FULL_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+FullRepo = Annotated[str, _Pattern(_whole(FULL_REPO))]
+#: An absolute path on the operator's host (no `..` segment), never a default this package ships.
+HostPath = Annotated[str, _Pattern(rf"^(?:/{_SEGMENT})+{END}", "paths must be absolute")]
+#: A program and its arguments.
+Argv = Annotated[list[Text], Field(min_length=1)]
+#: The steps a route's landing gate may run (`gate.GateRunner`).
+GateStep = Literal["publication", "credentials", "box", "tests"]
+
+
+@with_config(CLOSED)
+class CiCheck(TypedDict):
+    """A trusted-base workflow step the landing gate runs (`gate.GateRunner`)."""
+    workflow: RelativePath
+    step: Text
+
+
+@with_config(CLOSED)
+class Route(TypedDict):
+    """One target repository's landing route. Only what differs from the shared default is written:
+    the base and target branch default to `main`, the gate runs on this host, and the gate command
+    is the host's own `gate` step."""
+    gate: Annotated[list[GateStep], UNIQUE, Field(min_length=1)]
+    base: NotRequired[Text]
+    target: NotRequired[Text]
+    gate_runner: NotRequired[Literal["box", "spot"]]
+    #: A public repository: a public-only model may draft for it when the issue text passes.
+    public: NotRequired[bool]
+    #: Lands through the host's `landing` step (the repository's own merge queue) instead of natively.
+    queue: NotRequired[bool]
+    trailer: NotRequired[Text]
+    test_roots: NotRequired[list[RelativePath]]
+    #: The route's `box` gate step: its argv, run in the draft's worktree.
+    box: NotRequired[Argv]
+    ci_checks: NotRequired[list[CiCheck]]
+
+
+def _route(route: Route) -> Route:
+    if route.get("public") and "publication" not in route["gate"]:
+        raise ValueError("a public route must run the publication gate")
+    if ("box" in route["gate"]) != ("box" in route):
+        raise ValueError("a route runs the box gate step exactly when it declares its box argv")
+    return route
+
+
+@with_config(CLOSED)
+class MeasureTools(TypedDict):
+    """The lint and type tools the measure step runs."""
+    ruff: HostPath
+    basedpyright: HostPath
+    python: HostPath
+
+
+@with_config(CLOSED)
+class Interfaces(TypedDict):
+    """What another installer puts on the host and Praxis only calls: named here, checked by
+    qualification, never installed or imported by Praxis."""
+    gate_toolchain: HostPath
+    measure_tools: MeasureTools
+    router_command: Argv
+
+
+@with_config(CLOSED)
+class HostConfigSpec(TypedDict):
+    """One operator host's configuration (`praxis config check`). It names where every deployment
+    fact is kept (an SSM parameter name, an S3 destination, a host path) and never holds a secret.
+    Every path under `state_root` is derived, so each repository's checkout is
+    `<state_root>/repos/<name>`. `runner` and `adapters` carry the runner's and the native
+    adapters' own settings, which their owners validate (`models.table`, `work_policy.load`)."""
+    state_root: HostPath
+    region: Text
+    tracker: FullRepo
+    github_api: NotRequired[Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]]
+    #: The SSM parameter that holds the ledger DSN: its name, never its value.
+    dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
+    #: The Git credential helper every checkout and the tracker transport use (Git's helper protocol).
+    credential_helper: Argv
+    heartbeat_destination: Annotated[str, _Pattern(rf"^s3://[a-z0-9.-]+/[^{BLANKS}]*{END}")]
+    interfaces: Interfaces
+    routes: Annotated[dict[FullRepo, Annotated[Route, AfterValidator(_route)]], Field(min_length=1)]
+    #: Repositories intake never targets, each with the reason.
+    excluded: NotRequired[dict[FullRepo, Text]]
+    #: The operator's private publication patterns, added to the generic ones (`publication.PATTERNS`).
+    publication_patterns: NotRequired[dict[Text, Text]]
+    runner: dict[Name, JsonValue]
+    adapters: NotRequired[dict[Name, JsonValue]]
+
+
+def _host(config: HostConfigSpec) -> HostConfigSpec:
+    names = [repo.split("/")[1] for repo in config["routes"]]
+    if len(names) != len(set(names)):
+        raise ValueError("two routed repositories share a checkout name")
+    if config["routes"].keys() & config.get("excluded", {}).keys():
+        raise ValueError("an excluded repository has a route")
+    for name, pattern in config.get("publication_patterns", {}).items():
+        try:
+            re.compile(pattern)
+        except re.error:
+            raise ValueError(f"publication pattern {name} does not compile") from None
+    return config
+
+
+HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
+
+
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
 DRAFTER_ANSWER: TypeAdapter[DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
 REJECTED_DRAFT: TypeAdapter[RejectedDraft] = TypeAdapter(RejectedDraftRecord)
@@ -723,6 +830,7 @@ LANE_SCOPE: TypeAdapter[LaneScope] = TypeAdapter(LaneScope)
 REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
 GATE_DOCUMENT: TypeAdapter[GateVerdict | GatePassed | GateNoVerdict] = TypeAdapter(GateDocument)
 RUN_REPORT: TypeAdapter[ProbeReport | CanaryReport | CycleReport] = TypeAdapter(RunReport)
+HOST_CONFIG: TypeAdapter[HostConfigSpec] = TypeAdapter(HostConfig)
 
 
 @dataclass(frozen=True)
@@ -741,7 +849,8 @@ SCHEMAS: dict[str, Shipped] = {"work_policy.schema.json": Shipped(WORK_POLICY, a
                                "ledger_item.schema.json": Shipped(ISSUE, answer=False),
                                "review_verdict.schema.json": Shipped(REVIEW_VERDICT, answer=True),
                                "gate_document.schema.json": Shipped(GATE_DOCUMENT, answer=False),
-                               "run_report.schema.json": Shipped(RUN_REPORT, answer=False)}
+                               "run_report.schema.json": Shipped(RUN_REPORT, answer=False),
+                               "host_config.schema.json": Shipped(HOST_CONFIG, answer=False)}
 #: The keywords an answer schema may carry: its shape only (types, required keys, enums, closed
 #: objects, nullable unions), the part every strict structured-output facility reads alike. Codex
 #: CLI's `--output-schema` refused keywords outside a documented list (`default`, `not`) and then

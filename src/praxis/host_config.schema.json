@@ -1,0 +1,276 @@
+{
+  "$defs": {
+    "CiCheck": {
+      "additionalProperties": false,
+      "description": "A trusted-base workflow step the landing gate runs (`gate.GateRunner`).",
+      "properties": {
+        "step": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Step",
+          "type": "string"
+        },
+        "workflow": {
+          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
+          "title": "Workflow",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workflow",
+        "step"
+      ],
+      "title": "CiCheck",
+      "type": "object"
+    },
+    "Interfaces": {
+      "additionalProperties": false,
+      "description": "What another installer puts on the host and Praxis only calls: named here, checked by\nqualification, never installed or imported by Praxis.",
+      "properties": {
+        "gate_toolchain": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Gate Toolchain",
+          "type": "string"
+        },
+        "measure_tools": {
+          "$ref": "#/$defs/MeasureTools"
+        },
+        "router_command": {
+          "items": {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Router Command",
+          "type": "array"
+        }
+      },
+      "required": [
+        "gate_toolchain",
+        "measure_tools",
+        "router_command"
+      ],
+      "title": "Interfaces",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "MeasureTools": {
+      "additionalProperties": false,
+      "description": "The lint and type tools the measure step runs.",
+      "properties": {
+        "basedpyright": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Basedpyright",
+          "type": "string"
+        },
+        "python": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Python",
+          "type": "string"
+        },
+        "ruff": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Ruff",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ruff",
+        "basedpyright",
+        "python"
+      ],
+      "title": "MeasureTools",
+      "type": "object"
+    },
+    "Route": {
+      "additionalProperties": false,
+      "description": "One target repository's landing route. Only what differs from the shared default is written:\nthe base and target branch default to `main`, the gate runs on this host, and the gate command\nis the host's own `gate` step.",
+      "properties": {
+        "base": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Base",
+          "type": "string"
+        },
+        "box": {
+          "items": {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Box",
+          "type": "array"
+        },
+        "ci_checks": {
+          "items": {
+            "$ref": "#/$defs/CiCheck"
+          },
+          "title": "Ci Checks",
+          "type": "array"
+        },
+        "gate": {
+          "items": {
+            "enum": [
+              "publication",
+              "credentials",
+              "box",
+              "tests"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Gate",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "gate_runner": {
+          "enum": [
+            "box",
+            "spot"
+          ],
+          "title": "Gate Runner",
+          "type": "string"
+        },
+        "public": {
+          "title": "Public",
+          "type": "boolean"
+        },
+        "queue": {
+          "title": "Queue",
+          "type": "boolean"
+        },
+        "target": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Target",
+          "type": "string"
+        },
+        "test_roots": {
+          "items": {
+            "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Test Roots",
+          "type": "array"
+        },
+        "trailer": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Trailer",
+          "type": "string"
+        }
+      },
+      "required": [
+        "gate"
+      ],
+      "title": "Route",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One operator host's configuration (`praxis config check`). It names where every deployment\nfact is kept (an SSM parameter name, an S3 destination, a host path) and never holds a secret.\nEvery path under `state_root` is derived, so each repository's checkout is\n`<state_root>/repos/<name>`. `runner` and `adapters` carry the runner's and the native\nadapters' own settings, which their owners validate (`models.table`, `work_policy.load`).",
+  "properties": {
+    "adapters": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Adapters",
+      "type": "object"
+    },
+    "credential_helper": {
+      "items": {
+        "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Credential Helper",
+      "type": "array"
+    },
+    "dsn_parameter": {
+      "pattern": "^(?:/[A-Za-z0-9_.-]+)+(?![\\s\\S])",
+      "title": "Dsn Parameter",
+      "type": "string"
+    },
+    "excluded": {
+      "patternProperties": {
+        "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "type": "string"
+        }
+      },
+      "title": "Excluded",
+      "type": "object"
+    },
+    "github_api": {
+      "pattern": "^https://[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]+(?![\\s\\S])",
+      "title": "Github Api",
+      "type": "string"
+    },
+    "heartbeat_destination": {
+      "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+      "title": "Heartbeat Destination",
+      "type": "string"
+    },
+    "interfaces": {
+      "$ref": "#/$defs/Interfaces"
+    },
+    "publication_patterns": {
+      "patternProperties": {
+        "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "type": "string"
+        }
+      },
+      "title": "Publication Patterns",
+      "type": "object"
+    },
+    "region": {
+      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+      "title": "Region",
+      "type": "string"
+    },
+    "routes": {
+      "minProperties": 1,
+      "patternProperties": {
+        "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])": {
+          "$ref": "#/$defs/Route"
+        }
+      },
+      "title": "Routes",
+      "type": "object"
+    },
+    "runner": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Runner",
+      "type": "object"
+    },
+    "state_root": {
+      "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+      "title": "State Root",
+      "type": "string"
+    },
+    "tracker": {
+      "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
+      "title": "Tracker",
+      "type": "string"
+    }
+  },
+  "required": [
+    "state_root",
+    "region",
+    "tracker",
+    "dsn_parameter",
+    "credential_helper",
+    "heartbeat_destination",
+    "interfaces",
+    "routes",
+    "runner"
+  ],
+  "title": "HostConfigSpec",
+  "type": "object"
+}
