@@ -23,7 +23,14 @@ from praxis import host, metrics
 from praxis.adapters import checkout
 from praxis.ledger import Ledger
 from praxis.process import PAUSES, Refusal, memory_room, work
-from praxis.records import PUSH_PERMISSIONS, ROUTE_SETTINGS, Route, app_grants
+from praxis.records import (
+    PUSH_PERMISSIONS,
+    ROUTE_SETTINGS,
+    Route,
+    app_grants,
+    declared_conditions,
+    default_conditions,
+)
 
 #: Deployment-shaped values are generated per run, so no fixture reads as a real parameter or bucket.
 FIXTURE = secrets.token_hex(4)
@@ -220,16 +227,47 @@ def test_an_item_runs_through_every_registered_tick_step(
         assert f'"step": "{key}"' in logged, key
 
 
-@pytest.mark.parametrize("declared", [{}, {"c": {"metric": "x", "dedup_minutes": 60, "action": "Act."}},
-                                      {"c": {"metric": "x", "above": 0, "match": "(", "dedup_minutes": 60,
-                                             "action": "Act."}}])
-def test_a_measurement_pass_whose_conditions_could_page_nothing_is_refused_with_the_host_file(
-        tmp_path: Path, declared: dict[str, object]) -> None:
-    """A ruleset read at run time could be missing or unusable on a live host, a silent quiet: the
-    conditions are part of the host file, refused by `config check` and at load before deploy."""
+def condition(**row: object) -> dict[str, object]:
+    return {"dedup_minutes": 60, "action": "Act.", **row}
+
+
+@pytest.mark.parametrize(("signals", "declared"), [
+    ("full", {"c": condition(metric="never_emitted", above=0)}),
+    ("full", {"c": condition(metric="stall_minutes")}),
+    ("full", {"c": condition(metric="chain_24h", above=0, match="(")}),
+    ("full", {"c": condition(metric="intake.outcome", above=0)}),
+    ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["never-declared"])}),
+    ("no alerts", {"c": condition(metric="alert_intake.legacy_open", above=0)}),
+])
+def test_a_condition_on_a_metric_the_pass_never_emits_is_refused_with_the_host_file(
+        tmp_path: Path, signals: str, declared: dict[str, object]) -> None:
+    """A condition naming a metric the producer never emits, comparing it in a shape it cannot hold,
+    or reading a step that is not configured was skipped at run time, a silent quiet: the full host
+    schema check refuses it against the metric registry (`records.METRICS`) before deploy."""
     metrics_spec = {**cast(dict[str, object], SIGNALS["metrics"]), "alert_conditions": declared}
+    parts = {**SIGNALS, "metrics": metrics_spec}
+    if signals == "no alerts":
+        del parts["alerts"]
     with pytest.raises(ValueError, match="alert_conditions"):
-        host.load(write(tmp_path, {**CONFIG, "signals": {**SIGNALS, "metrics": metrics_spec}}))
+        host.load(write(tmp_path, {**CONFIG, "signals": parts}))
+
+
+def test_the_packaged_conditions_are_in_force_unless_the_host_replaces_one_or_omits_its_step(
+        tmp_path: Path) -> None:
+    """A host carried every condition privately, so public ones drifted per host: praxis ships them,
+    a host replaces one by name, and a step the host does not run brings none of its conditions."""
+    own = {"alert-intake-window": condition(metric="alert_intake.window.current", equals=True,
+                                            action="Ours.")}
+    full = host.load(write(tmp_path, {**CONFIG, "signals": {
+        **SIGNALS, "metrics": {**cast(dict[str, object], SIGNALS["metrics"]), "alert_conditions": own}}}))
+    conditions = declared_conditions(full.get("signals", {}))
+    assert set(default_conditions()) <= set(conditions)
+    assert conditions["alert-intake-window"]["action"] == "Ours."
+    bare = {**SIGNALS, "metrics": {k: v for k, v in cast(dict[str, object], SIGNALS["metrics"]).items()
+                                   if k != "alert_conditions"}}
+    del bare["alerts"]
+    kept = declared_conditions(host.load(write(tmp_path, {**CONFIG, "signals": bare})).get("signals", {}))
+    assert kept and not any(c["metric"].startswith("alert_intake.") for c in kept.values())
 
 
 def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:

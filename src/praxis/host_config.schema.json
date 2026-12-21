@@ -60,7 +60,7 @@
     },
     "AlertCondition": {
       "additionalProperties": false,
-      "description": "One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the\nfact at `metric` compared with exactly one of `above`, `at_least` or `equals`. A map fact sums\nits entries whose name matches `match` (default every entry), or pages each one (`each`); `rest`\ntakes the matching entries no other condition on the same map names. A missing fact pages\nnothing, or `<name>-unmeasured` when `unmeasured_action` is declared.",
+      "description": "One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the\nregistered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least` or\n`equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default\nevery entry), or pages each one (`each`); `rest` takes the matching entries no other condition\non the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,\nelse a generic restore action: missing data is never quiet.",
       "properties": {
         "above": {
           "title": "Above",
@@ -529,7 +529,6 @@
           "additionalProperties": {
             "$ref": "#/$defs/AlertCondition"
           },
-          "minProperties": 1,
           "propertyNames": {
             "minLength": 1
           },
@@ -559,7 +558,6 @@
       },
       "required": [
         "component",
-        "alert_conditions",
         "page",
         "link",
         "source"
