@@ -29,12 +29,15 @@ from praxis.adapters import SHA, red_line
 from praxis.adapters import policy as authorize
 from praxis.github import (
     GitHubError,
+    PullState,
     Transport,
     find_pull,
     merge_when_ready,
+    open_check_state,
     open_pull_request,
     pull_state,
     repository_file,
+    stop_auto_merge,
 )
 from praxis.issue_spec import RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.records import Mark
@@ -193,9 +196,9 @@ def policy(read_policy: PolicyReader, payload: dict[str, Any], *, root: Path, re
 def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any], *, root: Path,
          message: str) -> dict[str, Any]:
     """Open the reviewed draft's pull request (or find the one a lost answer opened), with its
-    `Red-line:` trailer, and enable GitHub's auto-merge on it once (`github.merge_when_ready`). An
-    unreadable or unclassified range is a red line (fail closed). GitHub refusing auto-merge raises,
-    so the step fails through the runner's step-failure path."""
+    `Red-line:` trailer, and enable GitHub's auto-merge once if its required checks allow it. An
+    unreadable or unclassified range is a red line. GitHub refusing auto-merge raises through
+    the runner's step-failure path."""
     repo, head, target = str(payload["repo"]), str(payload["head"]), str(payload["target"])
     marks: list[str] = payload["specification"].get("marks") or []
     unavailable = ""
@@ -218,18 +221,32 @@ def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any
                                    title=title, body=body.strip())
         pull, url = int(opened["number"]), str(opened["url"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
-    status = merge_when_ready(transport, repo=repo, number=pull, sha=head, pull=read)
+    landing, reason = _landing_state(transport, repo, pull, head, read)
+    if landing == "open":
+        reason = merge_when_ready(transport, repo=repo, number=pull, sha=head, pull=read)
     return {"repo": repo, "head": head, "target": target, "pull": pull, "url": url, "pending_merge": True,
-            "reviewed_red_line": bool(found), "auto_merge": True, "reason": unavailable or status}
+            "reviewed_red_line": bool(found), "auto_merge": landing == "open",
+            "reason": unavailable or reason}
+
+
+def _landing_state(transport: Transport, repo: str, pull: int, head: str,
+                   answer: object) -> tuple[PullState, str]:
+    read = cast(dict[str, Any], answer) if isinstance(answer, dict) else {}
+    current = pull_state(transport, repo=repo, number=pull, expected_head=head, pull=read)
+    reason = ""
+    source = read.get("head")
+    if isinstance(source, dict) and cast(dict[str, Any], source).get("sha") != head:
+        current, reason = "ejected", "pull request no longer matches the recorded head"
+    if current == "open":
+        current, reason = open_check_state(transport, repo=repo, sha=head, pull=read)
+    if current in ("unknown", "checks_red", "ejected") and read.get("state") == "open":
+        stop_auto_merge(transport, pull=read)
+    return current, reason
 
 
 def state(transport: Transport, payload: dict[str, Any]) -> dict[str, Any]:
-    """GitHub's state for a queue route's pull request at its recorded head (`github.pull_state`);
-    a head that moved is ejected."""
+    """Settle a queue route's pull request using its recorded head and GitHub's required checks."""
     repo, pull, head = str(payload["repo"]), int(payload["pull"]), str(payload["head"])
-    read: object = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
-    answer = pull_state(transport, repo=repo, number=pull, expected_head=head, pull=read)
-    source: object = cast(dict[str, Any], read).get("head") if isinstance(read, dict) else None
-    if isinstance(source, dict) and cast(dict[str, Any], source).get("sha") != head:
-        return {"state": "ejected", "reason": "pull request no longer matches the recorded head"}
-    return {"state": answer}
+    read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
+    current, reason = _landing_state(transport, repo, pull, head, read)
+    return {"state": current, **({"reason": reason} if reason else {})}

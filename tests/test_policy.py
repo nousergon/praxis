@@ -97,6 +97,8 @@ class FakeGitHub:
     def __init__(self, head: str, *, refuse: bool = False) -> None:
         self.head, self.refuse = head, refuse
         self.body, self.armed = "", False
+        self.contexts = ["ci"]
+        self.conclusion = "success"
 
     def __call__(self, method: str, path: str, body: object) -> Any:
         if path.startswith(f"/repos/{REPO}/pulls?state=all"):
@@ -106,9 +108,21 @@ class FakeGitHub:
             return {"number": 7, "html_url": "https://x/7"}
         if path == f"/repos/{REPO}/pulls/7":
             return {"number": 7, "node_id": "N", "state": "open", "head": {"sha": self.head},
-                    "auto_merge": None}
+                    "base": {"ref": "main"}, "auto_merge": {} if self.armed else None}
+        if path.startswith(f"/repos/{REPO}/rules/branches/main?"):
+            return [{"type": "required_status_checks", "parameters": {
+                "required_status_checks": [{"context": context} for context in self.contexts]}}]
+        if path == f"/repos/{REPO}/branches/main":
+            return {"protection": {"required_status_checks": {"contexts": []}}}
+        if "/check-runs?" in path:
+            return {"check_runs": [{"name": "ci", "status": "completed", "conclusion": self.conclusion}]}
+        if "/statuses?" in path:
+            return []
         if "/timeline" in path:
             return []
+        if path == "/graphql" and "disablePullRequestAutoMerge" in str(body):
+            self.armed = False
+            return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
         if path == "/graphql" and not self.refuse:
             self.armed = True
             return {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": {}}}}}
@@ -139,6 +153,29 @@ def test_a_queue_landing_writes_its_red_line_trailer_and_enables_auto_merge_once
     gh.head = "e" * 40
     assert policy.state(gh, {**payload(base, head), **receipt}) == {
         "state": "ejected", "reason": "pull request no longer matches the recorded head"}
+
+
+def test_queue_refuses_unprotected_landing_and_disarms_when_its_required_check_fails(
+        setup: tuple[Path, Path, str]) -> None:
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    gh.contexts = []
+    item = payload(base, head)
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    assert not gh.armed and not receipt["auto_merge"]
+    assert policy.state(gh, {**item, **receipt}) == {
+        "state": "unknown", "reason": "its base branch requires no status check: main",
+    }
+
+    gh.contexts = ["ci"]
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    assert gh.armed
+    gh.conclusion = "failure"
+    assert policy.state(gh, {**item, **receipt}) == {
+        "state": "checks_red", "reason": "required checks red: ci",
+    }
+    assert not gh.armed
 
 
 def test_an_unreadable_or_unclassified_range_lands_as_red_line_3(setup: tuple[Path, Path, str]) -> None:

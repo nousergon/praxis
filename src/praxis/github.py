@@ -313,6 +313,24 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
     return sorted(red)
 
 
+def open_check_state(transport: Transport, *, repo: str, sha: str,
+                     pull: dict[str, Any]) -> tuple[PullState, str]:
+    """Assess an open, reviewed pull request against its actual base branch's required checks."""
+    base = pull.get("base")
+    branch = base.get("ref") if _is_dict(base) else None
+    try:
+        required: set[RequiredCheck] = set()
+        if isinstance(branch, str):
+            required = required_checks(transport, repo=repo, branch=branch)
+        if not required:
+            return "unknown", f"its base branch requires no status check: {branch}"
+        if red := red_checks(transport, repo=repo, sha=sha, required=required):
+            return "checks_red", "required checks red: " + ", ".join(red)
+    except GitHubError as exc:
+        return "unknown", f"required checks unreadable: {exc}"
+    return "open", ""
+
+
 def _marked_issues(transport: Transport, path: str, since: str,
                    markers: Collection[str], *, refile: bool = False) -> dict[str, dict[str, Any]]:
     """Look up receipt markers across GitHub's issue pages, skipping pull requests."""
