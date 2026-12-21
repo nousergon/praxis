@@ -19,7 +19,7 @@ import yaml
 
 from praxis.github import API
 from praxis.models import table
-from praxis.records import HOST_CONFIG, SCHEMAS, HostConfigSpec, schema, validated
+from praxis.records import HOST_CONFIG, SCHEMAS, GateHost, HostConfigSpec, schema, validated
 
 #: The environment variable that carries the ledger DSN to the runner; the host resolves its value
 #: from the configured SSM parameter, so no file holds it.
@@ -28,6 +28,9 @@ DSN_ENV = "PRAXIS_DSN"
 TOKEN_ENV = "PRAXIS_GITHUB_TOKEN"
 #: The environment variable naming the host configuration when `--config` is not given.
 CONFIG_ENV = "PRAXIS_CONFIG"
+#: Directories under `state_root` the landing gate shares with the runner: its run spool (the
+#: runner stores it), its base cache and its host permits.
+GATE_RUNS, CI_CACHE, GATE_PERMITS = "gate-runs", "ci-cache", "gate-permits"
 
 
 def load(path: Path) -> HostConfigSpec:
@@ -71,8 +74,8 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "publication_patterns": config.get("publication_patterns", {}),
         "worktrees": str(root / "worktrees"),
         "trace_spool": str(root / "trace-spool"),
-        "gate_runs_spool": str(root / "gate-runs"),
-        "ci_cache": str(root / "ci-cache"),
+        "gate_runs_spool": str(root / GATE_RUNS),
+        "ci_cache": str(root / CI_CACHE),
         "router_registry": str(root / "model-registry.yaml"),
         "gate_toolchain": interfaces["gate_toolchain"],
         "measure_tools": dict(interfaces["measure_tools"]),
@@ -90,6 +93,22 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
     if clash := sorted(adapters.keys() & native.keys()) + sorted(runner.keys() & top.keys()):
         raise ValueError("derived settings may not be configured: " + ", ".join(clash))
     return {**runner, **top, "native": {**adapters, **native}}
+
+
+def gate_host(config: HostConfigSpec, repo: str) -> GateHost:
+    """What the routed repository `repo`'s landing gate reads on this host (`gate.host`). The
+    permit count and wait are the native adapters' `gate_concurrency` and `gate_permit_wait_seconds`
+    when configured; the record refuses any other type, and an unrouted repository refuses."""
+    if repo not in config["routes"]:
+        raise ValueError(f"{repo} has no route")
+    root, adapters = Path(config["state_root"]), config.get("adapters", {})
+    settings = {key: adapters[name] for key, name in (("concurrency", "gate_concurrency"),
+                                                      ("permit_wait_seconds", "gate_permit_wait_seconds"))
+                if name in adapters}
+    return GateHost.model_validate({
+        "repo": repo, "route": config["routes"][repo], "toolchain": config["interfaces"]["gate_toolchain"],
+        "cache": str(root / CI_CACHE), "permits": str(root / GATE_PERMITS), "spool": str(root / GATE_RUNS),
+        "patterns": config.get("publication_patterns", {}), **settings})
 
 
 def check(path: Path) -> dict[str, Any]:

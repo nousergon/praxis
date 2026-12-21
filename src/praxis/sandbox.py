@@ -13,11 +13,15 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
+from psycopg2.extras import Json
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from praxis.records import CLOSED
+
+if TYPE_CHECKING:
+    from praxis.ledger import Ledger
 
 NO_VERDICT = 2
 RESULT_PATH = Path("/praxis-result.json")
@@ -528,3 +532,23 @@ def spool(record: RunRecord, directory: Path) -> Path:
     finally:
         pending.unlink(missing_ok=True)
     return path
+
+
+#: The run record's store: the operator's existing `test_gate_runs` table, whose owner keeps its
+#: schema. A row already stored (the same run id) is left as it is, so a re-drained file is harmless.
+INSERT = "INSERT INTO test_gate_runs ({}) VALUES ({}) ON CONFLICT (run_id) DO NOTHING".format(
+    ", ".join(RunRecord.model_fields), ", ".join(["%s"] * len(RunRecord.model_fields)))
+
+
+def store(ledger: Ledger, directory: Path) -> int:
+    """Store every spooled run record, deleting each file only after its row is committed; returns
+    the rows stored. A file that is not a run record raises and stays for the operator; one that
+    cannot be stored stays for the next pass."""
+    stored = 0
+    for path in sorted(directory.glob("*.json")) if directory.is_dir() else []:
+        record = RunRecord.model_validate_json(path.read_bytes())
+        values = record.model_dump()
+        ledger.execute(INSERT, tuple(Json(v) if k == "failing" else v for k, v in values.items()))
+        path.unlink()
+        stored += 1
+    return stored

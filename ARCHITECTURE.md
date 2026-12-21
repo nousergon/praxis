@@ -15,7 +15,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `models.py` | The operator's model table (family, transport, complexities, visibility, stop), its dated one-day windows and the turn-on probe |
 | `canary.py` | Canary item selection, scheduling, rearming, requeue decisions, run orchestration and versioned receipts with operator-supplied adapters |
 | `work_policy.py` | Resolving a validated work policy's lane scopes and orders over configured execution settings, shared by the runner and native adapters |
-| `gate.py` | Landing gate binding policy, trusted-base Actions workflow reading, lint and test execution, typing scope and memory-kill classification |
+| `gate.py` | Landing gate binding policy, trusted-base Actions workflow reading, lint and test execution, typing scope and memory-kill classification, the three-dot changed-path set, runtime-download detection, and the host gate: its `flock` permits, one emitted document and its run record |
 | `records.py` | Typed boundaries for work policy, ledger items, refused drafts and their SARIF-style locations, review and drafter answers, the tagged landing gate document, child step failures, done checks, replacement records and filing receipts, and pytest report-log lines. Owns validation, typed refusal codes and published JSON Schema generation, including the operator's host configuration |
 | `intake.py` | Tracker admission against the issue contract and Git base, held specification refresh before requeue, operator-authorized infrastructure recovery, and refusal and stale-row counts |
 | `issue_spec.py` | Issue contract and JSON Schema, issue-body sections, repository targeting, intake marks and the refile record marker shared by GitHub retry lookup and ordinary intake |
@@ -27,7 +27,7 @@ module in `src/praxis/` has no row here, or a row names no module.
 | `chat.py` | The router-resolved chat-wire client, spoken to callers in the Messages shape |
 | `publication.py` | Which items a public-only model may read: the target repository's visibility and the publication check on the exact issue text, and the generic deployment-fact patterns |
 | `budget.py` | Usage and spend meter construction, credit windows, and pacing and spend admission |
-| `sandbox.py` | The offline test container contract for operators: ordered image input digests and OCI tags, Podman and Docker argv and worker flag policy, request and result handling, and the spooled run record |
+| `sandbox.py` | The offline test container contract for operators: ordered image input digests and OCI tags, Podman and Docker argv and worker flag policy, request and result handling, and the spooled run record and its store into the operator's `test_gate_runs` |
 | `process.py` | Child environments, output masking, the child step boundary and its typed failure summary, the shared-checkout lock and `Refusal` |
 | `telemetry.py` | Content-free call receipts: each call's receipt, the spool and its drain to Postgres (the agent heartbeat and log line are `nousergon_lib.agent_heartbeat`) |
 | `sweep_day.py` | The configured sweep calendar day |

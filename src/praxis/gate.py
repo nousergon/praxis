@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import fcntl
 import hashlib
 import json
 import os
@@ -14,14 +15,21 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import urllib.parse
 from collections import Counter
-from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Sequence
+from contextlib import AbstractContextManager, contextmanager, redirect_stdout
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Protocol, cast
 
 import yaml
+from pydantic import ValidationError
+
+from praxis import publication, sandbox
+from praxis.process import GATE_NOT_STARTED, GATE_STARTED, failure_summary
+from praxis.records import GATE_DOCUMENT, GateHost
 
 if TYPE_CHECKING:
     from praxis.records import GateReasonCode
@@ -855,8 +863,30 @@ def require_gate_python(python: Path, base: str) -> None:
         )
 
 
+def diff(base: str, head: str, *options: str, pathspecs: Sequence[str] = ()) -> str:
+    """`git diff base...head`: what `head` carries since its merge base with `base`, the change
+    set GitHub's pull request shows. A two-dot diff also reports what the base changed while the
+    head was behind it, so a check graded files the change never touched. No merge base raises."""
+    argv = ["git", "diff", *options, f"{base}...{head}", *(["--", *pathspecs] if pathspecs else [])]
+    return subprocess.run(argv, capture_output=True, text=True, check=True, timeout=120).stdout
+
+
+def changed_paths(
+    base: str,
+    head: str,
+    *,
+    pathspecs: Sequence[str] = (),
+    diff_filter: str | None = None,
+    no_renames: bool = False,
+) -> list[str]:
+    """The paths `head` changed since its merge base with `base` (`diff`)."""
+    options = ["--name-only", "-z", *([f"--diff-filter={diff_filter}"] if diff_filter else [])]
+    out = diff(base, head, *options, *(["--no-renames"] if no_renames else []), pathspecs=pathspecs)
+    return [path for path in out.split("\0") if path]
+
+
 class ChangedPaths(Protocol):
-    """The host's shared changed-file reader."""
+    """The changed-file reader (`changed_paths`)."""
 
     def __call__(
         self,
@@ -869,18 +899,44 @@ class ChangedPaths(Protocol):
     ) -> list[str]: ...
 
 
+#: A download in a tool's output: the verb, then the URL on the same line.
+DOWNLOAD = re.compile(r"\b(?:curl|wget|downloading|fetching)\b[^\n]*?(https?://[^\s\\\"'<>]+)", re.I)
+#: The lines pytest quotes from source, assertion values and failure summaries: they describe the
+#: test, not a download.
+QUOTED = re.compile(r"^\s*(?:>\s|E\s|FAILED\s)")
+
+
+def runtime_download_url(text: str) -> str:
+    """Pure. The first URL an offline gate step's output shows it downloading, its user info and
+    query removed (a signed query is a credential), or "". Indented Python source in a traceback
+    is quoted code, not a download."""
+    for line in re.sub(r"\\\r?\n\s*", " ", text).splitlines():
+        match = DOWNLOAD.search(line)
+        if not match or QUOTED.match(line):
+            continue
+        if line[:1].isspace():
+            try:
+                ast.parse(line.strip())
+            except SyntaxError:
+                pass
+            else:
+                continue
+        parsed = urllib.parse.urlsplit(match[1].rstrip(";,)"))
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.hostname or "", parsed.path, "", ""))
+    return ""
+
+
 @dataclass
 class GateRunner:
-    """Execute a repository's gate using caller-provided tools and host facilities."""
+    """Execute a repository's gate with the host's toolchain, cache and typing permit."""
 
     tools: Path
     cache: Path
-    changed_paths: ChangedPaths
     typing_permit: Callable[[], AbstractContextManager[float]]
-    download_url: Callable[[str], str]
+    changed_paths: ChangedPaths = field(default=changed_paths)
 
     def refuse_runtime_download(self, name: str, text: str) -> None:
-        if url := self.download_url(text):
+        if url := runtime_download_url(text):
             raise GateCouldNotRun(
                 f"runtime download forbidden in offline gate step {name}: {url}",
                 "gate_runtime_download",
@@ -1111,16 +1167,12 @@ class GateRunner:
         patterns: dict[str, str],
         checks: object,
         box: object,
-        diff: Callable[[], str],
-        box_judged: Callable[[str], bool],
-        box_properties: Callable[[str], Json],
     ) -> Json:
         """Run the selected checks in gate order and report the first finding."""
-        if patterns and (found := publication_findings(diff(), patterns)):
+        if patterns and (found := publication_findings(diff(base, "HEAD", "--no-ext-diff", "-U0"), patterns)):
             return red("publication", "an added line carries a private deployment fact", found[:5])
         if found_red := self.ci_red(checks, base):
             return found_red
-        box_stdout = ""
         if "box" in wanted:
             if (
                 not isinstance(box, list)
@@ -1136,13 +1188,10 @@ class GateRunner:
             )
             if result.returncode:
                 self.refuse_runtime_download("box", result.stdout + result.stderr)
-            box_stdout = result.stdout
-            # Exit 1 can indicate a precheck finding or a setup failure. The host decodes
-            # its precheck's output and confirms it judged the draft.
+            # Exit 1 can indicate a precheck finding or a setup failure: red only when the
+            # precheck's own verdict says it judged the draft.
             if result.returncode == 1 and box_judged(result.stdout):
-                return red(
-                    "box", (result.stdout + result.stderr)[-4000:], properties=box_properties(result.stdout)
-                )
+                return red("box", (result.stdout + result.stderr)[-4000:])
             if result.returncode:
                 raise could_not_run("box", result, oom_before, oom_after)
         changed = self.changed_paths(base, "HEAD", diff_filter="d") if "tests" in wanted else []
@@ -1165,4 +1214,199 @@ class GateRunner:
         ran = [s for s in ("publication", "credentials", "box", "tests") if s in wanted] + (
             ["ci"] if checks else []
         )
-        return passed(ran, box_properties(box_stdout) if "box" in wanted else {})
+        return passed(ran)
+
+
+def box_judged(stdout: str) -> bool:
+    """Pure. Whether a box precheck's whole stdout is its red verdict: one JSON object with `"ok":
+    false` and no `harness` reason. A precheck's harness failure also exits 1 and judged nothing
+    (2026-12-11: a missing container engine read as a red draft and spent its retry), so any other
+    stdout on exit 1 could not run, never red."""
+    try:
+        document: object = json.loads(stdout)
+    except ValueError:
+        return False
+    return isinstance(document, dict) and cast(Json, document).get("ok") is False \
+        and not cast(Json, document).get("harness")
+
+
+class PermitWaitExpired(RuntimeError):
+    """No host permit came free within the wait: the gate never started, so it is neither red nor
+    a gate that ran out of its own time."""
+
+
+#: How often a waiting gate retries the permit slots.
+PERMIT_POLL_SECONDS = 2.0
+
+
+@contextmanager
+def permit(
+    directory: Path,
+    slots: int,
+    wait_seconds: float,
+    *,
+    clock: Callable[[], float] = monotonic,
+    pause: Callable[[float], None] = sleep,
+) -> Generator[float, None, None]:
+    """Hold one of `slots` host-wide permits, a counting semaphore of `flock(2)` locks on slot files
+    that the kernel releases when the holder dies; yields the seconds spent waiting. Every gate on a
+    host shares one memory budget (2026-12-11: of 22 runs that started beside another, 13 timed out
+    and none landed), so a gate's steps and their timeouts start only once it holds a permit."""
+    directory.mkdir(parents=True, exist_ok=True)
+    started = clock()
+    while True:
+        for slot in range(slots):
+            fd = os.open(directory / f"slot-{slot}", os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            try:
+                yield clock() - started
+            finally:
+                os.close(fd)
+            return
+        waited = clock() - started
+        if waited >= wait_seconds:
+            raise PermitWaitExpired(
+                f"gate_permit_wait_expired: waited {waited:.0f}s for one of {slots} host permits; "
+                "the gate did not start"
+            )
+        pause(min(PERMIT_POLL_SECONDS, max(0.0, wait_seconds - waited)))
+
+
+#: The exit status each gate document's `outcome` carries (`records.GATE_OUTCOMES`).
+OUTCOME_EXIT = {"green": 0, "red": 1, "could_not_run": 2}
+
+
+def finalized(document: Json) -> Json:
+    """The document as `records.GATE_DOCUMENT` validates it, or a could_not_run document: a gate
+    never emits an answer the runner would refuse."""
+    try:
+        return cast(Json, GATE_DOCUMENT.dump_python(GATE_DOCUMENT.validate_python(document), mode="json"))
+    except ValidationError as exc:
+        return no_verdict(
+            "gate",
+            f"gate document invalid: {exc.error_count()} error(s): "
+            + "; ".join(str(e["msg"]) for e in exc.errors()[:3]),
+            "verdict_invalid",
+        )
+
+
+def unjudged(exc: Exception) -> Json:
+    """The could_not_run document for an exception, its reason also on stderr. Only the gate's own
+    refusal keeps its text; any other is summarised from the exception object (`failure_summary`),
+    since its text may carry credentials."""
+    if isinstance(exc, GateCouldNotRun):
+        step, reason, code = exc.step, str(exc), exc.reason_code
+    else:
+        step, reason, code = "gate", failure_summary(exc), "gate_execution_failed"
+    print(json.dumps({"error": reason, "reason_code": code}), file=sys.stderr)
+    return no_verdict(step, reason, code)
+
+
+def run_record(
+    document: Json, *, repo: str, head: str, base: str, seconds: float, queue_seconds: float | None,
+    placement: str,
+) -> sandbox.RunRecord:
+    """Pure but for the run id and clock. One gate run's `test_gate_runs` row (environment
+    `praxis`): the whole gate is one run, so its image columns are empty."""
+    outcome = str(document["outcome"])
+    if outcome == "green":
+        result: Json = {"failing": []}
+    elif outcome == "red":
+        failing = [str(f) for f in cast(list[object], document.get("failing") or [])][:20]
+        result = {"failing": failing or [str(document.get("failed_step"))]}
+    else:
+        detail = " ".join(f"{document.get('could_not_run')}: {document.get('reason')}".split())
+        code = document.get("reason_code")
+        result = {"harness": (f"{code}: " if code else "") + detail[-OUTPUT_CHARS:]}
+    run = sandbox.Outcome(code=OUTCOME_EXIT[outcome], result=result, input_digest="", image_id="",
+                          seconds=round(seconds, 1), engine="")
+    return sandbox.row(run, repo=repo.split("/")[-1], sha=head, base=base, environment="praxis",
+                       queue_seconds=None if queue_seconds is None else round(queue_seconds, 1),
+                       placement=placement)
+
+
+def host(settings: GateHost, base: str) -> int:
+    """A routed repository's landing gate on this host, run in the draft's worktree: it prints
+    exactly one gate document and exits with its status (green 0, red 1, could not run 2), or
+    GATE_NOT_STARTED when no host permit came free. Its steps are the route's `gate` list and
+    `ci_checks` (`GateRunner.run`), after one of the host's permits; its typing step also holds the
+    host's one typing permit. Each started run spools one `test_gate_runs` row for the runner to
+    store (`sandbox.store`); a row that cannot be written never changes the verdict."""
+    started = monotonic()
+    if not re.fullmatch("[0-9a-f]{40}", base):
+        return emit(no_verdict("gate", "the gate needs the exact base commit", "gate_execution_failed"))
+    if settings.route.get("gate_runner", "box") != "box":
+        return emit(no_verdict("off-box gate", "this host runs no off-box gate worker",
+                               "spot_worker_unavailable"))
+    try:
+        head = command(["git", "rev-parse", "HEAD"])
+        with permit(Path(settings.permits), settings.concurrency, settings.permit_wait_seconds) as waited:
+            if waited >= 1:
+                print(f"praxis gate: waited {waited:.0f}s for a landing-gate permit", file=sys.stderr)
+            print(GATE_STARTED, file=sys.stderr, flush=True)
+            try:
+                with redirect_stdout(sys.stderr):  # The document is stdout's one line.
+                    document = finalized(steps(settings, base))
+            except Exception as exc:  # noqa: BLE001 - a gate that cannot run is a document, never red
+                document = unjudged(exc)
+            spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=waited)
+    except PermitWaitExpired as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        emit(no_verdict("gate permit", str(exc), "gate_permit_wait_expired"))
+        return GATE_NOT_STARTED
+    except Exception as exc:  # noqa: BLE001 - see above
+        document = unjudged(exc)
+    return emit(document)
+
+
+def emit(document: Json) -> int:
+    """Print the one gate document; its exit status."""
+    sys.stdout.write(json.dumps(document) + "\n")
+    sys.stdout.flush()
+    return OUTCOME_EXIT[str(document["outcome"])]
+
+
+def spool(document: Json, settings: GateHost, *, head: str, base: str, seconds: float, waited: float) -> None:
+    """Spool the run's row. Telemetry: a failure says so on stderr and never changes the verdict."""
+    try:
+        sandbox.spool(run_record(document, repo=settings.repo, head=head, base=base, seconds=seconds,
+                                 queue_seconds=waited, placement="box"), Path(settings.spool))
+    except (OSError, ValueError) as exc:
+        print(f"praxis gate: test_gate_runs row not spooled ({type(exc).__name__})", file=sys.stderr)
+
+
+def steps(settings: GateHost, base: str) -> Json:
+    """The route's steps under the host's toolchain. `publication` checks every added line against
+    the generic and the operator's patterns; a private repository's `credentials` only against the
+    generic credential patterns (`publication.CREDENTIALS`), since deployment facts belong there."""
+    route = settings.route
+    wanted = route["gate"]
+    patterns = publication.operator_patterns(settings.patterns) if "publication" in wanted else (
+        {name: publication.PATTERNS[name] for name in publication.CREDENTIALS} if "credentials" in wanted
+        else {})
+    typing = Path(settings.permits) / "typing"
+
+    @contextmanager
+    def typing_permit() -> Generator[float, None, None]:
+        try:
+            with permit(typing, 1, settings.permit_wait_seconds) as waited:
+                yield waited
+        except PermitWaitExpired as exc:
+            raise GateCouldNotRun(str(exc), "gate_typing_permit_wait_expired", step="typing") from exc
+
+    runner = GateRunner(Path(settings.toolchain), Path(settings.cache), typing_permit)
+    return runner.run(base, wanted=wanted, roots=tuple(route.get("test_roots", [])), patterns=patterns,
+                      checks=route.get("ci_checks", []), box=route.get("box"))
+
+
+def environment(routes: dict[str, object]) -> str:
+    """What a landing gate's ability to run depends on, as a digest: this installed package's code
+    and every route's settings. A held gate_could_not_run item is released when it changes, not
+    only on its backoff clock (2026-12-14: a gate-code fix left the items it was for held)."""
+    package = Path(__file__).parent
+    code = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(package.glob("*.py"))}
+    return hashlib.sha256(json.dumps([code, routes], sort_keys=True).encode()).hexdigest()[:16]

@@ -22,9 +22,7 @@ def runner(tmp_path: Path) -> gate.GateRunner:
     ) -> list[str]:
         return []
 
-    return gate.GateRunner(
-        tmp_path / "tools", tmp_path / "cache", changed, lambda: nullcontext(0.0), lambda _: ""
-    )
+    return gate.GateRunner(tmp_path / "tools", tmp_path / "cache", lambda: nullcontext(0.0), changed)
 
 
 def test_touched_file_gate_runs_changed_and_sibling_tests() -> None:

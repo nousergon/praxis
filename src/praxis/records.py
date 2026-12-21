@@ -811,6 +811,31 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
 HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
 
 
+class GateHost(BaseModel):
+    """What one routed repository's landing gate reads on its host (`gate.host`), derived from the
+    host configuration (`host.gate_host`): the route, the shared toolchain and cache, the host-wide
+    permits, the run spool and the operator's publication patterns. The permit count and wait are
+    backstops: two concurrent gates and seven minutes held every normal run on the shared host
+    (2026-12-11, 60 run records); past them a gate refuses as never started."""
+    model_config = CLOSED
+    repo: FullRepo
+    route: Annotated[Route, AfterValidator(_route)]
+    toolchain: HostPath
+    cache: HostPath
+    permits: HostPath
+    spool: HostPath
+    patterns: dict[Text, Text] = Field(default_factory=dict[str, str])
+    concurrency: int = Field(default=2, ge=1)
+    permit_wait_seconds: float = Field(default=420, ge=0)
+
+    @model_validator(mode="after")
+    def _roots(self) -> GateHost:
+        # `tests` selection matches by prefix: `tests` would also select `tests_old/`.
+        if not all(root.endswith("/") for root in self.route.get("test_roots", [])):
+            raise ValueError("a route's test_roots must be directory prefixes ending in /")
+        return self
+
+
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
 DRAFTER_ANSWER: TypeAdapter[DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
 REJECTED_DRAFT: TypeAdapter[RejectedDraft] = TypeAdapter(RejectedDraftRecord)
