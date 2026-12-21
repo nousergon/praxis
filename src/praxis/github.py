@@ -145,9 +145,11 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
 
 def find_pull(transport: Transport, *, repo: str, branch: str, base: str) -> dict[str, Any]:
     """The pull request a landing opened from `branch` into `base`, read from GitHub itself:
-    `opened` with its number and URL when exactly one exists and it is open; `unopened` when none
-    exists in any state, so the landing had no effect; anything else (several, or only closed
-    ones) is `ambiguous`, for a person."""
+    `opened` with its number and URL when exactly one exists and it is open; `unopened` when no
+    matching pull request was found at this lookup, which is only an observation at that moment: a
+    create can still be in flight (GitHub may have accepted it and the answer gone unseen), so the
+    ledger checks again on a later pass; anything else (several, or only closed ones) is
+    `ambiguous`, for a person."""
     owner = repo.split("/", 1)[0]
     query = urllib.parse.urlencode({"state": "all", "head": f"{owner}:{branch}", "base": base,
                                     "per_page": 100})
