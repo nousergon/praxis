@@ -3,7 +3,7 @@ import json
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -103,11 +103,14 @@ class FakeGitHub:
         self.head = head
         self.reviews: list[dict[str, object]] = []
         self.calls: list[tuple[str, str]] = []
+        #: GitHub's own state: auto-merge on, and the pull request's merge queue entry.
+        self.armed, self.queued = False, False
 
     def pull(self) -> dict[str, object]:
         return {"number": 7, "node_id": "N", "state": "open", "draft": False, "html_url": "https://x/7",
                 "head": {"sha": self.head, "ref": "praxis/c", "repo": {"full_name": REPO}},
-                "base": {"ref": "main"}, "user": {"login": "app[bot]"}, "auto_merge": None}
+                "base": {"ref": "main"}, "user": {"login": "app[bot]"},
+                "auto_merge": {"enabled_by": {}} if self.armed else None}
 
     def __call__(self, method: str, path: str, body: object) -> Any:
         self.calls.append((method, path.split("?")[0]))
@@ -124,7 +127,17 @@ class FakeGitHub:
         if "/timeline" in path:
             return []
         if path == "/graphql":
-            return {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": {}}}}}
+            query = str(cast(dict[str, object], body)["query"])
+            if "enablePullRequestAutoMerge" in query:
+                self.armed = True
+                return {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": {}}}}}
+            if "disablePullRequestAutoMerge" in query:
+                self.armed = False
+                return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
+            if "dequeuePullRequest" in query:
+                self.queued = False
+                return {"data": {"dequeuePullRequest": {"mergeQueueEntry": None}}}
+            return {"data": {"node": {"mergeQueueEntry": {"id": "Q"} if self.queued else None}}}
         raise AssertionError(path)
 
 
@@ -137,12 +150,12 @@ def test_a_red_line_is_handed_to_github_only_after_its_approver_approves_its_exa
                                "branch": "praxis/c", "specification": {}}
     receipt = policy.land(authority, gh, payload, root=authority.root, message="Implement x\n\nTracker: t")
     assert receipt["reviewed_red_line"] is True and receipt["auto_merge"] is False
-    assert ("POST", "/graphql") not in gh.calls
+    assert not gh.armed
     gh.reviews = [{"user": {"login": "approver"}, "state": "APPROVED", "commit_id": "f" * 40}]
     assert "awaiting" in policy.state(authority, gh, {**payload, **receipt})["reason"]
     gh.reviews.append({"user": {"login": "approver"}, "state": "APPROVED", "commit_id": head})
     assert policy.state(authority, gh, {**payload, **receipt}) == {"state": "open", "reason": "auto_merge"}
-    assert ("POST", "/graphql") in gh.calls
+    assert gh.armed
     gh.head = "e" * 40
     assert policy.state(authority, gh, {**payload, **receipt}) == {
         "state": "ejected", "reason": "pull request no longer matches the recorded head"}
@@ -183,3 +196,36 @@ def test_a_refused_handover_keeps_the_opened_pull_request_recorded_and_an_unread
     assert receipt["reason"].startswith("handing over could not be verified (")
     assert policy.state(authority, lambda method, path, body: {"head": None}, {**payload, **receipt}) == {
         "state": "unknown", "reason": "the pull request could not be read"}
+
+    def unreadable(method: str, path: str, body: object) -> Any:
+        return None if path == f"/repos/{REPO}/pulls/7" else gh(method, path, body)
+    reconciled = policy.approved(authority, unreadable, REPO, "app[bot]")
+    assert reconciled[0]["reason"].startswith("not reconciled (")
+
+
+@pytest.mark.parametrize("revoke", ["hold", "unreadable holds", "approval moved"])
+def test_an_armed_pull_request_is_taken_back_when_its_authority_is_revoked_or_unreadable(
+        setup: tuple[policy.Authority, Path, str], revoke: str) -> None:
+    """GitHub keeps auto-merge on and a queued pull request queued whatever happens after arming:
+    each reconciliation re-applies the exact-head policy and withdraws one that may no longer land."""
+    authority, origin, base = setup
+    head = commit(authority.root, "app.py", "x = 1\n", "declared\n\nRed-line: 1")
+    gh = FakeGitHub(head)
+    gh.reviews = [{"user": {"login": "approver"}, "state": "APPROVED", "commit_id": head}]
+    payload: dict[str, Any] = {"repo": REPO, "base": base, "head": head, "target": "main",
+                               "branch": "praxis/c", "specification": {}}
+    receipt = policy.land(authority, gh, payload, root=authority.root, message="Implement x")
+    assert receipt["auto_merge"] is True and gh.armed
+    gh.queued = True
+    if revoke == "hold":
+        until = (datetime.now(UTC) + timedelta(hours=1)).strftime(STAMP)
+        commit(origin, "governance/holds.json",
+               holds({"id": "late", "reason": "r", "until": until, "repos": [REPO]}), "hold")
+    elif revoke == "unreadable holds":
+        commit(origin, "governance/holds.json", "{not json", "break")
+    else:
+        gh.reviews.append({"user": {"login": "approver"}, "state": "CHANGES_REQUESTED", "commit_id": head})
+    answer = policy.state(authority, gh, {**payload, **receipt})
+    assert answer["state"] == "open" and not answer["reason"].startswith("auto_merge")
+    assert not gh.armed and not gh.queued
+    assert policy.approved(authority, gh, REPO, "app[bot]")[0]["auto_merge"] is False
