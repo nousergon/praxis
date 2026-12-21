@@ -276,7 +276,7 @@ class CommandAdapters:
                                        gate_refusal=failure.gate_refusal, reason_code=failure.reason_code,
                                        credential=failure.credential, stderr_tail=tail)
                 if failed.stderr_tail:
-                    logging.getLogger(__name__).warning("%s: %s: %s", step, failed, failed.stderr_tail)
+                    logging.getLogger(__name__).error("%s: %s: %s", step, failed, failed.stderr_tail)
                 raise failed
         result = json.loads(document)
         if not _is_dict(result):

@@ -1,6 +1,7 @@
 """The runner is exercised through real Postgres; only external adapters are substituted."""
 import dataclasses
 import json
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -428,6 +429,9 @@ raise RuntimeError('synthetic traceback')
     assert "Traceback" in tail and tail.endswith("RuntimeError: synthetic traceback")
     assert "discarded prefix" not in tail
     assert caplog.text.count(tail) == 1
+    # A child that failed without a record is an error, not a warning.
+    [record] = [r for r in caplog.records if tail in r.getMessage()]
+    assert record.levelno == logging.ERROR
     assert token not in caplog.text and tail not in str(failed.value)
     assert adapter.unclassified_child_failures == 1
 
