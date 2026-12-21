@@ -46,8 +46,11 @@ CONFIG: dict[str, object] = {
                    "measure_tools": {"ruff": "/srv/tools/ruff", "basedpyright": "/srv/tools/basedpyright",
                                      "python": "/srv/tools/python"},
                    "router_command": ["python", "-m", "router"]},
+    "landing": {"redline_policy": "redline-policy.yaml", "repository": "example/ops",
+                "holds": "governance/holds.json", "restrictions": "governance/restrictions.json",
+                "approver": "example-approver", "agent_login": "example-app[bot]"},
     "routes": {"example/app": {"public": True, "gate": {"steps": ["publication"]}},
-               "example/ops": {"base": "develop"}},
+               "example/ops": {"base": "develop", "queue": True}},
     "excluded": {"example/trading": "propose-only"},
     "runner": RUNNER,
     "adapters": {"timeout_seconds": 840},
@@ -58,6 +61,26 @@ def write(tmp_path: Path, config: dict[str, object]) -> Path:
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
+
+
+def test_the_red_line_policy_swaps_and_rolls_back_with_the_release_that_holds_the_config(
+        tmp_path: Path) -> None:
+    """Read from a checkout that advances on fetch, the policy would change under a running release;
+    resolved beside the configuration file, it is the one the release shipped, through each swap
+    of `current` and back."""
+    releases: dict[str, Path] = {}
+    for name in ("old", "new"):
+        directory = tmp_path / "releases" / name / "config"
+        directory.mkdir(parents=True)
+        write(directory, CONFIG)
+        releases[name] = directory / "redline-policy.yaml"
+    current = tmp_path / "current"
+    for name in ("old", "new", "old"):
+        swap = tmp_path / "current.next"
+        swap.symlink_to(tmp_path / "releases" / name)
+        swap.replace(current)
+        config = host.load(current / "config" / "config.yaml")
+        assert config["landing"]["redline_policy"] == str(releases[name].resolve())
 
 
 def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
@@ -81,7 +104,7 @@ def test_a_route_step_kind_is_configurable_exactly_when_it_is_registered_with_it
     assert route_keys - ROUTE_SETTINGS == {name for name, step in host.STEPS.items() if step.scope == "route"}
 
 
-@pytest.mark.parametrize("step", ["gate", "queue", "box", "landing"])
+@pytest.mark.parametrize("step", ["gate", "box", "landing"])
 def test_a_route_configuring_an_unregistered_step_is_refused(tmp_path: Path, step: str) -> None:
     with pytest.raises(ValueError, match=f"routes.example/app.{step}"):
         host.load(write(tmp_path, {**CONFIG, "routes": {"example/app": {step: True}, "example/ops": {}}}))
@@ -181,8 +204,36 @@ def alert_intake_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[
     return store.reads
 
 
+def policy_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """An exact head for the `policy` step, against a stand-in authority check."""
+    calls: list[str] = []
+
+    def authorize(config: object, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(str(payload["head"]))
+        return {"head": payload["head"], "allowed": True, "red_line": ""}
+    monkeypatch.setattr(host, "authorize", authorize)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"repo": "example/ops", "head": "h"})))
+    return calls
+
+
+def queue_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """A queue route's pull request for the `queue` step's reconciliation, against a fake GitHub."""
+    calls: list[str] = []
+
+    def state(authority: object, transport: object, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(str(payload["pull"]))
+        return {"state": "open"}
+    monkeypatch.setattr(host.policy, "state", state)
+    monkeypatch.setattr(host, "repo_transport", lambda config, repo: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    payload = {"repo": "example/ops", "pull": 7, "head": "h"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    return calls
+
+
+
 #: One item per registered step kind; a newly registered kind fails the tests below until it has one.
-ITEMS = {"close": close_item, "gate": gate_item, "budget": budget_item, "alert_intake": alert_intake_item}
+ITEMS = {"close": close_item, "gate": gate_item, "budget": budget_item, "alert_intake": alert_intake_item,
+         "policy": policy_item, "queue": queue_item}
 
 
 def test_an_item_runs_through_every_registered_step_by_its_rendered_hook(
@@ -207,6 +258,7 @@ def test_an_item_runs_through_every_registered_tick_step(
     path = write(tmp_path, {**CONFIG, "signals": SIGNALS})
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "approve", lambda _config: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     ticked = {step.key: ITEMS[name](monkeypatch, tmp_path)
               for name, step in host.STEPS.items() if step.scope == "tick"}
     document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
@@ -235,6 +287,8 @@ def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:
     ({"github_app": {"owner": "example", "ssm_prefix": "no-slash"}}, "ssm_prefix"),
     ({"github_app": {"owner": "example", "ssm_prefix": "/p/", "modes": {}}}, "github_app.modes"),
     ({"excluded": {"example/app": "no"}}, "excluded repository has a route"),
+    ({"landing": {**cast(dict[str, object], CONFIG["landing"]), "repository": "example/other"}},
+     "landing authority repository must be routed"),
     ({"tracker": "other/tracker"}, "belong to the GitHub App owner"),
     ({"dsn_parameter": "postgresql://user:secret@host/db"}, "dsn_parameter"),
     ({"state_root": "relative/root"}, "paths must be absolute"),
@@ -296,11 +350,18 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host.intake, "intake", intake)
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    reconciled: dict[str, list[dict[str, Any]]] = {"example/ops": []}
+    monkeypatch.setattr(host, "approve", lambda _config: reconciled)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
     counts["admitted"] = 1
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 1
     assert slot.signals == [signal.SIGUSR1]
+    # A pull request left armed against authority it could not re-check fails the tick, so health
+    # (and the heartbeat) sees it rather than a log line nobody reads.
+    reconciled["example/ops"] = [{"pull": 7, "auto_merge": False, "reason": "not reconciled (gone)"}]
+    failed = host.tick(config, document, {0: slot}, {0: "m"})
+    assert failed["outcome"] == "error" and failed["error"].startswith("GitHubError"), failed
 
 
 def test_an_idle_slot_rests_until_woken_and_a_failed_pass_does_not_end_it() -> None:
@@ -577,6 +638,7 @@ def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unrea
     assert json.loads(capsys.readouterr().out) == {"models": {"draft": {}, "review": {}, "m": {}}}
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "approve", lambda _config: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
     report = host.tick(host.load(path), document, {}, {})
@@ -596,3 +658,14 @@ def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_pat
     host.publish(config, tmp_path / "c.yaml")
     written = CredentialConfig.load(str(host.grants_file(config)))
     assert written == grants and str(host.grants_file(config)) in host.credential_helper(config)
+
+
+def test_the_merge_group_check_exits_unreadable_for_anything_but_a_loaded_queue_route(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A required check that errors as a deny or an allow would hide a broken configuration: every
+    failure before the authority check is exit 2, the fail-closed status the workflow reports."""
+    path = write(tmp_path, CONFIG)
+    group = ["merge-group", "--base", "a" * 40, "--head", "b" * 40, "--repo"]
+    assert host.main(["--config", str(path), *group, "example/app"]) == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "not a queue route"
+    assert host.main(["--config", str(tmp_path / "absent.yaml"), *group, "example/ops"]) == 2
