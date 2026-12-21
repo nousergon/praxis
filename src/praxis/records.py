@@ -739,7 +739,9 @@ class LandingAuthority(TypedDict):
     """What may land (`policy`): the shared red-line classifier's policy file, and the declared
     holds and authority-bearing paths, which are data documents read at `ref` of a routed
     repository's checkout (`git show`), never code Praxis imports."""
-    redline_policy: HostPath
+    #: The shared classifier's policy file, relative to this configuration file's directory (so it
+    #: ships, swaps and rolls back with the release that holds the configuration).
+    redline_policy: RelativePath
     repository: FullRepo
     #: The branch the documents are read at (default `main`).
     ref: NotRequired[Text]

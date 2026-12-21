@@ -36,7 +36,7 @@ CONFIG: dict[str, object] = {
                    "measure_tools": {"ruff": "/srv/tools/ruff", "basedpyright": "/srv/tools/basedpyright",
                                      "python": "/srv/tools/python"},
                    "router_command": ["python", "-m", "router"]},
-    "landing": {"redline_policy": "/srv/config/redline-policy.yaml", "repository": "example/ops",
+    "landing": {"redline_policy": "redline-policy.yaml", "repository": "example/ops",
                 "holds": "governance/holds.json", "restrictions": "governance/restrictions.json",
                 "approver": "example-approver", "agent_login": "example-app[bot]"},
     "routes": {"example/app": {"public": True}, "example/ops": {"base": "develop", "queue": True}},
@@ -53,6 +53,26 @@ def write(tmp_path: Path, config: dict[str, object]) -> Path:
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
+
+
+def test_the_red_line_policy_swaps_and_rolls_back_with_the_release_that_holds_the_config(
+        tmp_path: Path) -> None:
+    """Read from a checkout that advances on fetch, the policy would change under a running release;
+    resolved beside the configuration file, it is the one the release shipped, through each swap
+    of `current` and back."""
+    releases: dict[str, Path] = {}
+    for name in ("old", "new"):
+        directory = tmp_path / "releases" / name / "config"
+        directory.mkdir(parents=True)
+        write(directory, CONFIG)
+        releases[name] = directory / "redline-policy.yaml"
+    current = tmp_path / "current"
+    for name in ("old", "new", "old"):
+        swap = tmp_path / "current.next"
+        swap.symlink_to(tmp_path / "releases" / name)
+        swap.replace(current)
+        config = host.load(current / "config" / "config.yaml")
+        assert config["landing"]["redline_policy"] == str(releases[name].resolve())
 
 
 def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(

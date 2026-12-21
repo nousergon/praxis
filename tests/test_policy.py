@@ -1,6 +1,7 @@
 """What may land: the shared red-line classifier over the authority repository's data (`policy`)."""
 import json
 import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -8,6 +9,7 @@ from typing import Any, cast
 import pytest
 
 from praxis import policy
+from praxis.github import GitHubError, required_checks
 
 REPO = "example/ops"
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -46,7 +48,7 @@ def setup(tmp_path: Path) -> tuple[policy.Authority, Path, str]:
         git(root, "config", key, value)
     (tmp_path / "redline.yaml").write_text("schema_version: 1\nguard_code: [scripts/merge_holds.py]\n")
     authority = policy.Authority(tmp_path / "redline.yaml", root, "main", "governance/holds.json",
-                                 "governance/restrictions.json", "approver")
+                                 "governance/restrictions.json", "approver", lambda _repo: ["required"])
     return authority, origin, git(root, "rev-parse", "HEAD")
 
 
@@ -94,6 +96,48 @@ def test_unreadable_landing_data_refuses_the_head_instead_of_landing_it(
     head = commit(authority.root, "app.py", "x = 1\n", "plain")
     refused = verdict(authority, authority.root, base, head)
     assert refused["allowed"] is False and refused["reason"]
+
+
+WORKFLOW = ("name: ci\non: [pull_request]\njobs:\n  test:\n    name: {name}\n"
+            "    runs-on: ubuntu-latest\n{cond}    steps:\n      - run: make docs\n")
+
+
+def test_a_skipped_job_is_a_red_line_only_when_the_target_branch_rules_require_its_context(
+        setup: tuple[policy.Authority, Path, str]) -> None:
+    """The required-check names come from GitHub's branch rules at use, never a copied list: a job
+    the rules require is a guard, and one they do not is an ordinary edit."""
+    authority, _origin, _base = setup
+    root = authority.root
+    for name, red in (("required", True), ("optional", False)):
+        before = commit(root, f".github/workflows/{name}.yml", WORKFLOW.format(name=name, cond=""), "job")
+        after = commit(root, f".github/workflows/{name}.yml",
+                       WORKFLOW.format(name=name, cond="    if: github.actor == 'x'\n"), "skip")
+        assert ("red line 3" in verdict(authority, root, before, after)["red_line"]) is red, name
+
+
+def test_unreadable_branch_rules_refuse_the_head(setup: tuple[policy.Authority, Path, str]) -> None:
+    authority, _origin, base = setup
+
+    def unreadable(_repo: str) -> list[str]:
+        raise GitHubError("the branch rules were not returned")
+    head = commit(authority.root, "app.py", "x = 1\n", "plain")
+    refused = verdict(replace(authority, contexts=unreadable), authority.root, base, head)
+    assert refused["allowed"] is False and refused["reason"].startswith("required checks unreadable (")
+
+
+def test_required_checks_are_the_union_of_every_ruleset_on_the_branch() -> None:
+    pages: dict[int, list[dict[str, Any]]] = {1: [{"type": "required_status_checks",
+                  "parameters": {"required_status_checks": [{"context": "ci"}, {"context": "lint"}]}},
+                 {"type": "pull_request", "parameters": {}}] + [{"type": "deletion"}] * 98,
+             2: [{"type": "required_status_checks",
+                  "parameters": {"required_status_checks": [{"context": "ci"}]}}]}
+
+    def transport(method: str, path: str, _body: object) -> object:
+        assert method == "GET" and path.startswith("/repos/example/ops/rules/branches/release%2F1?")
+        return pages[int(path.rsplit("page=", 1)[1])]
+    assert required_checks(transport, repo=REPO, branch="release/1") == ["ci", "lint"]
+    with pytest.raises(GitHubError):
+        required_checks(lambda _method, _path, _body: {"message": "Not Found"}, repo=REPO, branch="main")
 
 
 class FakeGitHub:

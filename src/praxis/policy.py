@@ -108,11 +108,15 @@ class Authority:
     holds: str
     restrictions: str
     approver: str
+    #: The status-check contexts a repository's branch rules require (`github.required_checks`),
+    #: read at use: the classifier's guard-workflow test needs them, and GitHub is their one home.
+    contexts: Callable[[str], list[str]]
 
     @classmethod
-    def from_config(cls, config: Mapping[str, Any], checkout: Path) -> Authority:
+    def from_config(cls, config: Mapping[str, Any], checkout: Path,
+                    contexts: Callable[[str], list[str]]) -> Authority:
         return cls(Path(config["redline_policy"]), checkout, config.get("ref", "main"), config["holds"],
-                   config["restrictions"], config["approver"])
+                   config["restrictions"], config["approver"], contexts)
 
     def document(self, path: str) -> bytes:
         """One data document at the repository's branch head, fetched first so a hold declared
@@ -124,11 +128,19 @@ class Authority:
         except (OSError, subprocess.SubprocessError) as exc:
             raise Unavailable(f"{path} unreadable ({type(exc).__name__})") from None
 
-    def policy(self) -> RedLinePolicy:
+    def policy(self, repo: str | None = None) -> RedLinePolicy:
+        """The red-line policy file, and with `repo` the contexts that repository's rules require."""
         try:
-            return load_policy(self.redline_policy)
+            found = load_policy(self.redline_policy)
         except (OSError, ValueError) as exc:  # yaml.YAMLError and ValidationError are ValueErrors
             raise Unavailable(f"red-line policy unreadable ({type(exc).__name__})") from None
+        if repo is None:
+            return found
+        try:
+            required = self.contexts(repo)
+        except (OSError, GitHubError) as exc:
+            raise Unavailable(f"required checks unreadable ({type(exc).__name__})") from None
+        return found.model_copy(update={"required_contexts": sorted({*found.required_contexts, *required})})
 
     def restricted(self) -> Restrictions:
         try:
@@ -150,7 +162,7 @@ class Authority:
         with its own `Red-line:` trailers (`nousergon_lib.redline.classify_git`)."""
         if not SHA.fullmatch(base) or not SHA.fullmatch(head):
             raise ValueError("exact commit required")
-        policy, bearing = self.policy(), self.restricted().bearing(repo)
+        policy, bearing = self.policy(repo), self.restricted().bearing(repo)
         try:
             return [found for sha in git(root, "rev-list", "--reverse", f"{base}..{head}").split()
                     for found in classify_git(root, repo.rsplit("/", 1)[-1], sha, policy, authority=bearing)]

@@ -106,7 +106,12 @@ def load(path: Path) -> HostConfigSpec:
         raise ValueError(f"host configuration {error.problem}") from None
     except yaml.YAMLError as error:
         raise ValueError(f"host configuration is not YAML: {type(error).__name__}") from None
-    return validated(HOST_CONFIG, value)
+    config = validated(HOST_CONFIG, value)
+    # Resolved like a compose file's paths: beside this file, in the release that holds it, so a
+    # deploy's swap and rollback of `current` carry the policy with the configuration.
+    landing = config["landing"]
+    landing["redline_policy"] = str(path.resolve().parent / landing["redline_policy"])
+    return config
 
 
 def hook(path: Path) -> list[str]:
@@ -306,7 +311,11 @@ def repo_transport(config: HostConfigSpec, repo: str) -> github.Transport:
 
 def authority(config: HostConfigSpec) -> policy.Authority:
     settings = config["landing"]
-    return policy.Authority.from_config(settings, checkout_path(config, settings["repository"]))
+
+    def contexts(repo: str) -> list[str]:
+        branch = config["routes"][repo].get("target", "main")
+        return github.required_checks(repo_transport(config, repo), repo=repo, branch=branch)
+    return policy.Authority.from_config(settings, checkout_path(config, settings["repository"]), contexts)
 
 
 def authorize(config: HostConfigSpec, payload: dict[str, Any]) -> dict[str, Any]:

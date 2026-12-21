@@ -232,6 +232,26 @@ def approved_at(transport: Transport, *, repo: str, number: int, head: str, appr
     raise GitHubError("the review list did not end")
 
 
+def required_checks(transport: Transport, *, repo: str, branch: str) -> list[str]:
+    """The status-check contexts the rulesets in force on `branch` require: GitHub's own record,
+    read at use, so no copy of the check names can drift from what the merge actually waits for."""
+    contexts: set[str] = set()
+    for page in range(1, COMMENT_PAGES_MAX + 1):
+        path = f"/repos/{repo}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100&page={page}"
+        rows = transport("GET", path, None)
+        if not _is_list(rows):
+            raise GitHubError("the branch rules were not returned")
+        for row in rows:
+            parameters = row.get("parameters") if _is_dict(row) else None
+            if _is_dict(row) and row.get("type") == "required_status_checks" and _is_dict(parameters):
+                checks = parameters.get("required_status_checks")
+                contexts |= {str(check["context"]) for check in (checks if _is_list(checks) else [])
+                             if _is_dict(check) and check.get("context")}
+        if len(rows) < 100:
+            return sorted(contexts)
+    raise GitHubError("the branch rules did not end")
+
+
 def _marked_issues(transport: Transport, path: str, since: str,
                    markers: Collection[str], *, refile: bool = False) -> dict[str, dict[str, Any]]:
     """Look up receipt markers across GitHub's issue pages, skipping pull requests."""
