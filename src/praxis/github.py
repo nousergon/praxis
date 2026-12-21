@@ -187,39 +187,42 @@ def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
 
 #: A check run conclusion GitHub accepts for a required check; any other completed conclusion is red.
 PASSING = frozenset({"success", "neutral", "skipped"})
-#: GitHub's largest page; a full page of branch rules may hide more, so it is unreadable.
-PAGE = 100
 
 
-def required_checks(transport: Transport, *, repo: str, branch: str) -> frozenset[str]:
-    """The status check names GitHub requires before a pull request merges into `branch`: every
-    applicable ruleset's `required_status_checks`, or, when no ruleset requires one, the branch's
-    classic protection. The repository's own branch rules are the one home of this list; an empty
-    answer is returned as empty, for the caller to refuse."""
+def required_checks(transport: Transport, *, repo: str, branch: str) -> list[str]:
+    """The status-check contexts GitHub requires before a pull request merges into `branch`: every
+    ruleset in force on it, or, when no ruleset requires one, its classic protection. GitHub's own
+    record, read at use, so no copy of the check names can drift from what the merge waits for. An
+    empty answer is returned empty, for the caller to refuse."""
     path = f"branches/{urllib.parse.quote(branch, safe='')}"
-    rules = transport("GET", f"/repos/{repo}/rules/{path}?per_page={PAGE}", None)
-    if not _is_list(rules) or len(rules) >= PAGE:
-        raise GitHubError("the branch rules were not returned")
-    found: list[object] = []
-    for rule in rules:
-        required = rule.get("type") == "required_status_checks" if _is_dict(rule) else False
-        parameters = rule.get("parameters") if required and _is_dict(rule) else None
-        checks = parameters.get("required_status_checks") if _is_dict(parameters) else None
-        found += [check.get("context") for check in checks if _is_dict(check)] if _is_list(checks) else []
-    if not found:
+    contexts: set[str] = set()
+    for page in range(1, COMMENT_PAGES_MAX + 1):
+        rows = transport("GET", f"/repos/{repo}/rules/{path}?per_page={COMMENT_PAGE}&page={page}", None)
+        if not _is_list(rows):
+            raise GitHubError("the branch rules were not returned")
+        for row in rows:
+            parameters = row.get("parameters") if _is_dict(row) else None
+            if _is_dict(row) and row.get("type") == "required_status_checks" and _is_dict(parameters):
+                checks = parameters.get("required_status_checks")
+                contexts |= {str(check["context"]) for check in (checks if _is_list(checks) else [])
+                             if _is_dict(check) and check.get("context")}
+        if len(rows) < COMMENT_PAGE:
+            break
+    else:
+        raise GitHubError("the branch rules did not end")
+    if not contexts:
         answer = transport("GET", f"/repos/{repo}/{path}", None)
         protection = answer.get("protection") if _is_dict(answer) else None
         classic = protection.get("required_status_checks") if _is_dict(protection) else None
-        found = list(classic.get("contexts") or []) if _is_dict(classic) else []
-    if not all(isinstance(name, str) and name for name in found):
-        raise GitHubError("a required check had no name")
-    return frozenset(cast(list[str], found))
+        listed = classic.get("contexts") if _is_dict(classic) else None
+        contexts = {str(name) for name in (listed if _is_list(listed) else []) if name}
+    return sorted(contexts)
 
 
-def red_checks(transport: Transport, *, repo: str, sha: str, required: frozenset[str]) -> list[str]:
+def red_checks(transport: Transport, *, repo: str, sha: str, required: Collection[str]) -> list[str]:
     """The required checks whose latest run on `sha` completed with a conclusion GitHub does not
     accept. A required check not yet run or still running is not red: GitHub waits for it."""
-    answer = transport("GET", f"/repos/{repo}/commits/{sha}/check-runs?filter=latest&per_page={PAGE}", None)
+    answer = transport("GET", f"/repos/{repo}/commits/{sha}/check-runs?filter=latest&per_page=100", None)
     runs = answer.get("check_runs") if _is_dict(answer) else None
     if not _is_list(runs) or not _is_dict(answer) or answer.get("total_count") != len(runs):
         raise GitHubError("the check runs were not returned")
