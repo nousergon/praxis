@@ -255,11 +255,18 @@ class Deployer:
 
     def live(self) -> str:
         """The worker's main process, observed now: systemd reports the unit active, and the running
-        release's `praxis health` exits 0 (liveness, intake progress and worker progress all fresh).
-        Anything else is a failure."""
+        release's `praxis health` exits 0 for that process's generation: its `pid` is the unit's
+        MainPID, so the liveness, intake progress and worker progress it found healthy were written
+        by this activation's serve and its workers, never by an earlier one. Anything else fails."""
         _ = self.run(["systemctl", "is-active", "--quiet", WORKER])
         pid = self.run(["systemctl", "show", WORKER, "-p", "MainPID", "--value"])
-        _ = self.run([*self.praxis(Path(self.spec["root"]) / "current"), "health"])
+        report = self.run([*self.praxis(Path(self.spec["root"]) / "current"), "health"])
+        try:
+            generation = str(json.loads(report)["pid"])
+        except (ValueError, KeyError, TypeError):
+            generation = None
+        if generation != pid:
+            raise CommandFailed(WORKER, 1, f"health is for generation {generation}, not main PID {pid}")
         return pid
 
     def health(self) -> None:
@@ -272,12 +279,13 @@ class Deployer:
             raise CommandFailed(WORKER, 1, "the worker restarted during the health window")
 
     def restore(self, release: Path, previous: Path | None) -> list[str]:
-        """Hold `release`, then put the previous release back or remove a first install. Every step
-        is attempted even when an earlier one fails; the failures are returned."""
+        """Hold `release`, then put the previous release back, proven healthy as an activation is, or
+        remove a first install. Every step is attempted even when an earlier one fails; the failures
+        are returned, and any failure is an incomplete rollback."""
         current = Path(self.spec["root"]) / "current"
         steps: list[Callable[[], object]] = [(release / ".held").touch]
-        if previous is not None:
-            steps += [lambda: swap(current, previous), lambda: self.activate(previous)]
+        if previous is not None:  # restored only when the same health proof holds for it
+            steps += [lambda: swap(current, previous), lambda: self.activate(previous), self.health]
         else:
             steps.append(lambda: self.run(["systemctl", "disable", "--now", WORKER, BEAT_TIMER]))
             linked = (self.units_dir / name for name in (WORKER, DEPLOY, TIMER, BEAT, BEAT_TIMER))

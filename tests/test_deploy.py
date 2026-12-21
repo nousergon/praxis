@@ -2,6 +2,7 @@
 failure restores the previous release (or removes a first install) and holds the commit; and no run
 reports success without observing the worker live."""
 import hashlib
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,8 @@ class Host:
         self.stopped = False
         self.unhealthy = False  # `praxis health`: live, but intake or worker progress is stale
         self.pids = iter(["7"] * 100)
+        self.main = ""  # the unit's MainPID last reported
+        self.stale = 0  # how many next `praxis health` reports name an earlier serve's pid
         self.calls: list[str] = []
         self.spec: dict[str, Any] = {
             "user": "worker", "group": "worker", "home": str(tmp_path / "home"), "root": str(self.root),
@@ -73,7 +76,11 @@ class Host:
             for unit in (deploy.WORKER, deploy.TIMER):
                 _ = (out / unit).write_text("")
         elif "MainPID" in argv:
-            return next(self.pids)
+            self.main = next(self.pids)
+            return self.main
+        elif argv[-1] == "health":
+            self.stale, earlier = max(self.stale - 1, 0), self.stale > 0
+            return json.dumps({"healthy": True, "pid": 6 if earlier else int(self.main)})
         return ""
 
     def deployer(self) -> deploy.Deployer:
@@ -145,18 +152,20 @@ def test_a_release_that_fails_qualification_never_replaces_the_running_one(tmp_p
     assert not any("restart" in line for line in host.calls)
 
 
-@pytest.mark.parametrize("failure", ["restarted", "no progress", "unit link", "systemctl restart",
-                                     "is-active", "daemon-reload"])
+@pytest.mark.parametrize("failure", ["restarted", "no progress", "earlier generation", "unit link",
+                                     "systemctl restart", "is-active", "daemon-reload"])
 def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_commit(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     host = Host(tmp_path)
     first = host.commit
     _ = host.deploy()
     host.commit = "b" * 40
-    if failure == "restarted":
-        host.pids = iter(str(pid) for pid in range(100))
+    if failure == "restarted":  # a new main PID within the window; the restored one stays put
+        host.pids = iter(["8", "9", *["7"] * 100])
     elif failure == "no progress":
         host.fail_once = {" health"}
+    elif failure == "earlier generation":  # healthy records, but not written by this activation
+        host.stale = 1
     elif failure == "unit link":  # a filesystem error while linking the units, raised once
         swap, failed = deploy.swap, list[Path]()
 
@@ -168,17 +177,21 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
         monkeypatch.setattr(deploy, "swap", link)
     else:
         host.fail_once = {failure}  # the rollback's own activation succeeds
-    status, _, current = host.deploy()
-    assert (status, current) == ("error", first)
+    status, summary = host.deployer().deploy()
+    assert (status, (host.root / "current").resolve().name) == ("error", first)
+    assert "rollback incomplete" not in summary  # the restored release proved healthy
     assert (host.root / "releases" / host.commit / ".held").exists()
     host.pids = iter(["7"] * 100)
     assert host.deploy() == ("error", "0", first)
 
 
-def test_a_rollback_whose_restore_fails_still_holds_the_commit_and_reports_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failure", ["daemon-reload", " health"])
+def test_a_rollback_whose_restore_fails_still_holds_the_commit_and_reports_it(
+        tmp_path: Path, failure: str) -> None:
+    """A restore step that fails, or a restored release that is not proven healthy."""
     host = Host(tmp_path)
     _ = host.deploy()
-    host.commit, host.fail = "b" * 40, {"daemon-reload"}
+    host.commit, host.fail = "b" * 40, {failure}
     status, summary = host.deployer().deploy()
     assert status == "error" and "rollback incomplete" in summary
     assert (host.root / "releases" / host.commit / ".held").exists()
