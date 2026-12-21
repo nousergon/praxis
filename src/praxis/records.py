@@ -687,6 +687,8 @@ class CycleReport(BaseModel):
     lane: str
     result: str
     reason: str
+    #: Adapter children whose failure could not be classified during this pass.
+    unclassified_child_failures: int = Field(default=0, ge=0)
     #: The landing gate run spool after the pass's last drain: its files and the oldest one's age.
     spool_files: int | None = None
     oldest_spool_age_seconds: float | None = None

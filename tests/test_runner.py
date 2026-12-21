@@ -375,13 +375,12 @@ def stepped(body: str) -> str:
      "'private-response-content', {}, None)", "HTTPError status=403"),
     ("from praxis.github import GitHubError; raise GitHubError('HTTP 503', 503)", "GitHubError status=503"),
     ("raise ValueError('private-response-content')", "ValueError"),
-    ("import sys; print('private-response-content', file=sys.stderr); sys.exit(3)",
-     "unclassified child failure"),
+    ("raise LookupError('private-response-content')", "unclassified child failure"),
 ])
 def test_real_child_failure_keeps_structure_without_response_text(failure: str, expected: str) -> None:
     import sys
 
-    from praxis.process import CommandFailed
+    from praxis.process import UNCLASSIFIED_CHILD_FAILURE, CommandFailed
     from praxis.run import CommandAdapters
 
     noise = "import sys; sys.stderr.buffer.write(b'x' * 100000 + b'\\xff\\n'); "
@@ -392,13 +391,44 @@ def test_real_child_failure_keeps_structure_without_response_text(failure: str, 
         adapter.invoke("review", {})
     assert failed.value.returncode != 0
     assert failed.value.detail == expected
+    assert adapter.unclassified_child_failures == int(expected == UNCLASSIFIED_CHILD_FAILURE)
     assert "private" not in str(failed.value)
+
+
+@pytest.mark.parametrize("stdout_kind", ["empty", "invalid", "oversized"])
+def test_unclassified_child_failure_keeps_masked_stderr_tail(stdout_kind: str) -> None:
+    import sys
+
+    from praxis.process import STDOUT_BYTES, TAIL_CHARS, UNCLASSIFIED_CHILD_FAILURE, CommandFailed
+    from praxis.run import CommandAdapters
+
+    token = "example-token-for-test"
+    stdout = {"empty": "", "invalid": "print('{}')",
+              "oversized": f"print('x' * {STDOUT_BYTES})"}[stdout_kind]
+    child = [sys.executable, "-c", f"""
+import sys
+{stdout}
+print('discarded prefix ' + 'x' * {STDOUT_BYTES}, file=sys.stderr)
+print('x' * {TAIL_CHARS}, file=sys.stderr)
+print('token=' + {token!r}, file=sys.stderr)
+raise RuntimeError('synthetic traceback')
+"""]
+    adapter = CommandAdapters({s: child for s in ("budget", "draft", "review", "check", "land")}, 5)
+    with pytest.raises(CommandFailed) as failed:
+        adapter.invoke("review", {})
+    assert failed.value.returncode == 1
+    prefix, _, tail = failed.value.detail.partition(": ")
+    assert prefix == UNCLASSIFIED_CHILD_FAILURE
+    assert tail.startswith("...") and len(tail) == TAIL_CHARS
+    assert "token=[REDACTED]" in tail and token not in tail
+    assert "Traceback" in tail and tail.endswith("RuntimeError: synthetic traceback")
+    assert adapter.unclassified_child_failures == 1
 
 
 def test_the_adapter_command_reports_its_failure_as_a_typed_record(tmp_path: Path) -> None:
     """`python -m praxis.adapters` fails through its step boundary: its whole stdout is one
     `StepFailure` the runner reads (`CommandAdapters`), with the summary taken from the exception
-    object; its stderr is never read."""
+    object."""
     import sys
 
     from praxis.process import CommandFailed

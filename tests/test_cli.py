@@ -126,14 +126,19 @@ def test_agent_lanes_require_listed_models_and_native_tracker_settings(
         main()
 
 
+@pytest.mark.parametrize("before_claim", [False, True])
 def test_a_worker_pass_writes_its_report_as_one_typed_document(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    before_claim: bool,
 ) -> None:
     """The ops host reads a pass's outcome from `--result-file` (`records.RunReport`), never from
     stdout's last line; a stale file from an earlier pass is removed first, so a pass that dies
     before its report leaves no file to misread."""
     from praxis import run as run_mod
+    from praxis.process import CommandFailed
     from praxis.records import RUN_REPORT, CycleReport
+
+    command = [sys.executable, "-c", "raise SystemExit(1)"]
 
     class Pass:
         lane = "codex"
@@ -141,7 +146,15 @@ def test_a_worker_pass_writes_its_report_as_one_typed_document(
         trace_spool = None
         gate_backlog = None
         ledger = Ledger("postgres://unused-lazy")
+        adapters = run_mod.CommandAdapters(
+            {step: command for step in ("budget", "draft", "review", "check", "land")}, 5)
+
         def once(self) -> str:
+            try:
+                self.adapters.command("budget" if before_claim else "review", {})
+            except CommandFailed:
+                if before_claim:
+                    raise
             return "needs_fix"
 
         def agent_lanes(self) -> tuple[dict[str, list[str]], ...]:
@@ -162,10 +175,16 @@ def test_a_worker_pass_writes_its_report_as_one_typed_document(
                                   "commands": {}, **ORDERS}))
     monkeypatch.setenv("PRAXIS_TEST_DSN", "postgres://unused-lazy")
     monkeypatch.setattr(sys, "argv", ["praxis-run", "--config", str(config), "--result-file", str(result)])
-    assert main() == 1
+    if before_claim:
+        with pytest.raises(CommandFailed) as failed:
+            main()
+        outcome, reason = "error", str(failed.value)
+    else:
+        assert main() == 1
+        outcome, reason = "needs_fix", "review did not pass"
+        assert json.loads(capsys.readouterr().out)["result"] == outcome
     assert RUN_REPORT.validate_json(result.read_bytes()) == CycleReport(
-        kind="cycle", lane="codex", result="needs_fix", reason="review did not pass")
-    assert json.loads(capsys.readouterr().out)["result"] == "needs_fix"  # Stdout stays for people.
+        kind="cycle", lane="codex", result=outcome, reason=reason, unclassified_child_failures=1)
     result.write_text("stale")
 
     def broken(config: dict[str, object], args: argparse.Namespace) -> Pass:

@@ -47,6 +47,7 @@ from praxis.models import Meter, argv, uncapped_until
 from praxis.process import (
     GITHUB_STEPS,
     STDOUT_BYTES,
+    UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
     child_environment,
     credential_failure,
@@ -165,6 +166,7 @@ class CommandAdapters:
         self.timeout_seconds = timeout_seconds
         self.github_token_env = github_token_env
         self.landing = landing
+        self.unclassified_child_failures = 0
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         if self.landing is not None and step in ("land", "state"):
@@ -199,17 +201,18 @@ class CommandAdapters:
         """The step's result: the child's whole stdout as one JSON object. A child that failed writes
         its `records.StepFailure` there instead (`process.run_step`), which names the failure and
         carries a landing gate's refusal code as `CommandFailed.gate_refusal`; one that wrote no such
-        record is an unclassified child failure. Stderr is never read."""
-        # A temporary file bounds Python memory; stdout over STDOUT_BYTES is refused by its size.
+        record is an unclassified child failure. Stderr is kept only as a bounded, credential-masked
+        tail in that case, for evidence. Classification uses stdout alone."""
+        # Temporary files bound Python memory; an oversized stdout document is refused whole.
         # The GitHub token reaches only the steps that call GitHub (process.GITHUB_STEPS), never a
         # model step: every other child gets the bare environment.
         extra = (self.github_token_env,) if step in GITHUB_STEPS and self.github_token_env else ()
         env = child_environment(extra)
         if extra and self.landing is not None:
             env[extra[0]] = self.landing.github_token(step, payload)
-        with tempfile.TemporaryFile() as output:
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             with subprocess.Popen(self.commands[step], stdin=subprocess.PIPE, stdout=output,
-                                  stderr=subprocess.DEVNULL, start_new_session=True,
+                                  stderr=errors, start_new_session=True,
                                   env=env) as proc:
                 try:
                     proc.communicate(json.dumps(payload).encode(), timeout=self.timeout_seconds)
@@ -218,23 +221,35 @@ class CommandAdapters:
                     with suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
             size = output.tell()
-            if size > STDOUT_BYTES:
+            if size > STDOUT_BYTES and not proc.returncode:
                 raise ValueError(f"stdout over limit: {size} bytes")
             output.seek(0)
-            document = output.read()
-        if proc.returncode:
-            try:
-                failure = StepFailure.model_validate_json(document)
-            except ValidationError:
-                failure = StepFailure(failure="unclassified child failure")
-            detail = failure.failure
-            if (step == "draft" and detail.startswith("CommandFailed: git exited ")
-                    and " [remote rejected] " in detail):
-                return {"drafted": False, "pushed": False,
-                        "reason": "draft branch push rejected by GitHub: " + detail}
-            raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode, failure.failure,
-                                gate_refusal=failure.gate_refusal, reason_code=failure.reason_code,
-                                credential=failure.credential)
+            document = output.read(STDOUT_BYTES) if size <= STDOUT_BYTES else b""
+            if proc.returncode:
+                tail = ""
+                try:
+                    failure = StepFailure.model_validate_json(document)
+                except ValidationError:
+                    failure = StepFailure(failure=UNCLASSIFIED_CHILD_FAILURE)
+                    start = max(0, errors.tell() - STDOUT_BYTES)
+                    errors.seek(start)
+                    captured = errors.read(STDOUT_BYTES)
+                    if start:
+                        # Discard the leading partial line so masking never sees a split credential.
+                        captured = captured.partition(b"\n")[2]
+                    tail = failure_tail(captured.decode("utf-8", errors="replace"))
+                # A valid record can itself report an exception that run_step could not classify.
+                detail = failure.failure
+                if detail == UNCLASSIFIED_CHILD_FAILURE:
+                    self.unclassified_child_failures += 1
+                if (step == "draft" and detail.startswith("CommandFailed: git exited ")
+                        and " [remote rejected] " in detail):
+                    return {"drafted": False, "pushed": False,
+                            "reason": "draft branch push rejected by GitHub: " + detail}
+                raise CommandFailed(Path(self.commands[step][0]).name, proc.returncode,
+                                    detail + (f": {tail}" if tail else ""),
+                                    gate_refusal=failure.gate_refusal, reason_code=failure.reason_code,
+                                    credential=failure.credential)
         result = json.loads(document)
         if not _is_dict(result):
             raise TypeError("adapter must return a JSON object")
@@ -1127,10 +1142,6 @@ def runner(
         if _is_dict(github) and isinstance(github.get("token_env"), str):
             token_env = github["token_env"]
         module = [sys.executable, "-m", "praxis.adapters", "--config", str(args.config.resolve())]
-        if "work_policy" in config:
-            module = [sys.executable, "-c",
-                      "from praxis.work_policy import adapter_main; adapter_main()",
-                      str(args.config.resolve())]
         from praxis.adapters import ADAPTER_STEPS
         commands = {step: [*module, step] for step in ADAPTER_STEPS}
     else:
@@ -1256,6 +1267,15 @@ def run(config_path: Path, args: Sequence[str], *,
     return run_with_landing(bind, argv) if bind is not None else main(argv)
 
 
+def _cycle_report(run: Runner, outcome: str, reason: str) -> CycleReport:
+    adapters, spool = run.adapters, run.gate_backlog
+    return CycleReport(kind="cycle", lane=run.lane, result=outcome, reason=reason,
+                       unclassified_child_failures=(adapters.unclassified_child_failures
+                                                    if isinstance(adapters, CommandAdapters) else 0),
+                       spool_files=None if spool is None else spool.files,
+                       oldest_spool_age_seconds=None if spool is None else spool.oldest_seconds)
+
+
 def main(
     argv: Sequence[str] | None = None, *,
     make_runner: Callable[[dict[str, Any], argparse.Namespace], Runner] | None = None,
@@ -1306,7 +1326,13 @@ def main(
         return 0
     if "native" in config and run.trace_spool is None:
         raise ValueError("native execution requires a durable trace_spool")
-    outcome = run.once()
+    try:
+        outcome = run.once()
+    except CommandFailed as exc:
+        # A failure before claiming work (e.g. budget) still has an outcome and a failure count.
+        if args.result_file is not None:
+            write_report(args.result_file, _cycle_report(run, "error", str(exc)))
+        raise
     # Every pass publishes, idle or not: the pass already wrote its selection to the same daily
     # row, so this wakes no database, and a ledger whose only open work no lane may claim (every
     # pass idle) still reports its stranded agent-job count rather than nothing.
@@ -1317,10 +1343,8 @@ def main(
     spool = run.gate_backlog
     if spool is not None:
         metrics = {**metrics, "spool_files": spool.files, "oldest_spool_age_seconds": spool.oldest_seconds}
-    write_report(args.result_file,
-                 CycleReport(kind="cycle", lane=run.lane, result=outcome, reason=run.reason,
-                             spool_files=None if spool is None else spool.files,
-                             oldest_spool_age_seconds=None if spool is None else spool.oldest_seconds))
+    if args.result_file is not None:
+        write_report(args.result_file, _cycle_report(run, outcome, run.reason))
     print(json.dumps({"result": outcome, "results": {run.lane: outcome}, "reason": run.reason,
                       "metrics": metrics}))
     return int(outcome in ("needs_fix", "lease_lost"))

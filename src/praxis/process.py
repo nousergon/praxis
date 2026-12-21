@@ -88,6 +88,7 @@ _KNOWN = frozenset({"JSONDecodeError", "HTTPError", "URLError", "GitHubError", "
                     "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError", "Unavailable"})
 #: Praxis's own classes among them: a class of the same name from another module is not one.
 _OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailable"})
+UNCLASSIFIED_CHILD_FAILURE = "unclassified child failure"
 
 
 def _raised_in_praxis(exc: BaseException) -> bool:
@@ -118,7 +119,7 @@ def failure_summary(exc: BaseException) -> str:
         message = failure_tail(str(exc))[:REFUSAL_CHARS]
         return f"Refusal: {message}" if message else kind
     if kind not in _KNOWN or (kind in _OWN and not type(exc).__module__.startswith("praxis.")):
-        return "unclassified child failure"
+        return UNCLASSIFIED_CHILD_FAILURE
     if isinstance(exc, json.JSONDecodeError):
         return f"{kind} line={exc.lineno} column={exc.colno}"
     if isinstance(exc, CommandFailed) and _PROGRAM.fullmatch(exc.program):
@@ -143,7 +144,8 @@ def failure_summary(exc: BaseException) -> str:
 def run_step(step: Callable[[], object]) -> int:
     """A child adapter's boundary: the step's result as one JSON document on stdout (exit 0), or its
     failure as one `records.StepFailure` document (exit 1). The parent reads either whole
-    (`run.CommandAdapters`); nothing is read from stderr, which stays the child's own log."""
+    (`run.CommandAdapters`). When no valid failure record arrives, the parent retains a bounded,
+    credential-masked stderr tail as diagnostic evidence."""
     try:
         result = step()
     except Exception as exc:  # noqa: BLE001 - the step boundary: every failure becomes its record.

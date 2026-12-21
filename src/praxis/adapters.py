@@ -90,6 +90,7 @@ from praxis.records import (
 from praxis.run import unproven
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, OutputForm, cli_rows, cli_text, envelope, verdict_refusal
+from praxis.work_policy import load as load_work_policy
 
 AdapterStep = Literal["budget", "draft", "review", "check", "land", "state", "probe", "release", "close",
                       "file", "redesign"]
@@ -1815,8 +1816,8 @@ def main() -> int:
     args = parser.parse_args()
 
     def step() -> dict[str, Any]:
-        config, data = json.loads(args.config.read_text()), json.load(sys.stdin)
-        return native_adapters(config).invoke(args.step, data)
+        config = load_work_policy(json.loads(args.config.read_text()))
+        return native_adapters(config).invoke(args.step, json.load(sys.stdin))
 
     return run_step(step)
 
