@@ -837,7 +837,8 @@ class Runner:
                                    "failures": list(claim.failures), "job": claim.job,
                                    "rejected": list(claim.rejected)}
         payload["review_failures"] = list(claim.review_failures)
-        if not (claim.job or waiver) and len(claim.review_failures) >= self.review_round_limit:
+        if (not claim.job and review_required(claim.specification.get("complexity"))
+                and len(claim.review_failures) >= self.review_round_limit):
             return "needs_fix", self.refuse_review(
                 claim, {}, "redesign required before another review", REVIEW_EXHAUSTED, failed=False)
         started = time.monotonic()

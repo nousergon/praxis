@@ -1613,9 +1613,9 @@ def test_the_github_steps_are_exactly_the_adapter_steps_that_call_github() -> No
     assert not GITHUB_STEPS & {"draft", "review"}
 
 
-def test_review_rounds_exhausted_stops_a_ready_item_with_legacy_review_failures(ledger: Ledger) -> None:
-    ledger.admit(issue(complexity="mid"))
-    key = ("example/project", 1)
+def admit_with_legacy_review_failures(ledger: Ledger, item: Issue) -> tuple[str, int]:
+    ledger.admit(item)
+    key = (item.repo, item.issue)
     for lane, head in (("codex", "a" * 40), ("claude-api", "b" * 40)):
         claim = ledger.claim(60, lane=lane)
         assert claim
@@ -1623,7 +1623,11 @@ def test_review_rounds_exhausted_stops_a_ready_item_with_legacy_review_failures(
                        reason=f"review did not pass at the exact head {head} on work/example")
         ledger.execute("UPDATE praxis.issue_ledger SET history=history #- '{-1,reason_code}'")
         assert requeue(ledger, [key], reason="retry", before=later()) == 1
+    return key
 
+
+def test_review_rounds_exhausted_stops_a_ready_item_with_legacy_review_failures(ledger: Ledger) -> None:
+    key = admit_with_legacy_review_failures(ledger, issue(complexity="mid"))
     adapters = Adapters()
     assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).once() == "needs_fix"
     event = ledger.get(*key)["history"][-1]
@@ -1631,3 +1635,26 @@ def test_review_rounds_exhausted_stops_a_ready_item_with_legacy_review_failures(
     assert code(event["reason"]) == "review_rounds_exhausted"
     assert event["evidence"] == {"redesign_issue": 101}
     assert "draft" not in adapters.effects and "review" not in adapters.effects
+
+
+@pytest.mark.reason("review_rounds_exhausted")
+def test_review_rounds_exhausted_stops_a_review_required_item_under_a_drafter_waiver(ledger: Ledger) -> None:
+    key = admit_with_legacy_review_failures(ledger, issue(complexity="mid"))
+    adapters = Adapters()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, reviewers=["codex"],
+                    review_waiver={"active": True, "drafters": ["codex"], "until": "2999-01-01T00:00:00Z"})
+    assert runner.once() == "needs_fix"
+    event = ledger.get(*key)["history"][-1]
+    assert event["reason_code"] == "review_rounds_exhausted"
+    assert event["evidence"] == {"redesign_issue": 101}
+    assert adapters.effects == ["budget", "redesign"]
+
+
+def test_review_free_item_lands_with_exhausted_legacy_review_failures(ledger: Ledger) -> None:
+    key = admit_with_legacy_review_failures(ledger, issue(complexity="low"))
+    adapters = Adapters()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, reviewers=["codex"])
+    assert runner.once() == "landed"
+    assert adapters.effects == ["budget", "draft", "check", "land", "state"]
+    reviewed = next(event for event in ledger.get(*key)["history"] if event["stage"] == "reviewed")
+    assert reviewed["evidence"]["verdict"] == "waived"

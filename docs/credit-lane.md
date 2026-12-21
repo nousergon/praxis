@@ -85,19 +85,19 @@ and Praxis asks its eligible opposite-family reviewers in order. A reviewer whos
 is replaced by the next one; a verdict is never asked of a second reviewer.
 `praxis.runs.reviewer` records who reviewed each item.
 
-The [shared review policy](https://github.com/nousergon/nousergon-lib) determines which
-complexities can land on passing checks. An item eligible to land without review can be claimed
-even when no eligible reviewer can see it.
+An item eligible to land without review can be claimed even when no eligible reviewer can see it.
 
 `review_waiver: {"active": true, "drafters": ["<model>"], "until": "<ISO time with zone>"}`
 adds a temporary waiver for the listed drafters. It ends at `until`. An empty list, unknown
 model, missing time zone, or invalid or expired deadline grants no drafter waiver. Remove the
 legacy `complexities` setting from operator configuration.
 
-Missing or unknown complexity always requires review. Praxis records a waiver as `waived`
-in `praxis.runs.reviewer` and records the complexity and drafter in the review evidence. The
-authority check still holds red-line merges for owner approval. The release workflow uses the
-shared policy and the merged PR's complexity label.
+Praxis delegates the complexity decision to `nousergon_lib.review_policy`.
+Items classified as review-free can land on passing checks even with prior review failures.
+For review-required items, exhausting the review-round limit triggers a redesign under a drafter
+waiver as well. Praxis records a waiver as `waived` in `praxis.runs.reviewer` and records the
+complexity and drafter in the review evidence. The authority check still holds red-line merges
+for owner approval. The release workflow uses the shared policy and the merged PR's complexity label.
 
 ## Turning a model on
 
