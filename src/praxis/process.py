@@ -84,9 +84,9 @@ _PROGRAM = re.compile(r"[A-Za-z0-9_.+-]{1,64}")
 #: Exception classes a summary names; any other is an unclassified child failure.
 _KNOWN = frozenset({"JSONDecodeError", "HTTPError", "URLError", "GitHubError", "ValueError", "TypeError",
                     "KeyError", "RuntimeError", "CommandFailed", "GateCouldNotRun", "TimeoutError",
-                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError"})
+                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError", "Unavailable"})
 #: Praxis's own classes among them: a class of the same name from another module is not one.
-_OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError"})
+_OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailable"})
 
 
 def _raised_in_praxis(exc: BaseException) -> bool:

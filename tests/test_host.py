@@ -1,4 +1,5 @@
 """The operator's host configuration: one file, every host path and hook derived from it."""
+import base64
 import io
 import itertools
 import json
@@ -407,6 +408,7 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host.intake, "intake", intake)
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
     counts["admitted"] = 1
@@ -566,6 +568,51 @@ def test_a_live_host_whose_intake_ticks_all_fail_is_unhealthy_and_sends_no_heart
     state = host.beat(config, metrics, now=written["at"])
     assert state["live"] and not state["progress"] and not state["healthy"] and not metrics.sent
     assert state["outcome"] == "unhealthy" and host.main(["--config", str(path), "health"]) == 1
+
+
+def test_an_unreadable_red_line_policy_fails_every_intake_tick_and_the_host_goes_unhealthy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a classifier intake once marked every item unclassified and the tick still succeeded,
+    so no signal fired while the restricted lanes starved. The real tick now raises on a policy it
+    cannot read: progress never advances, health is unhealthy and the heartbeat (the page) stops."""
+    root = str(tmp_path / "state")
+    path = write(tmp_path, {**CONFIG, "state_root": root, "runner": {**RUNNER, "slots": {}}})
+    base = "a" * 40
+
+    def send(method: str, path: str, body: dict[str, Any] | None) -> object:
+        assert method == "GET"
+        if path == "/repos/example/app/branches/main":
+            return {"commit": {"sha": base}}
+        assert path == f"/repos/example/app/contents/redline-policy.yaml?ref={base}"
+        content = base64.b64encode(b"schema_version: 2\n").decode()
+        return {"type": "file", "encoding": "base64", "content": content}
+
+    def repo_transport(config: host.HostConfigSpec, repo: str) -> host.github.Transport:
+        return send
+
+    def tracker_transport(config: host.HostConfigSpec) -> host.github.Transport:
+        return send
+
+    def intake(config: host.intake.Config, *args: object, **kwargs: object) -> dict[str, int]:
+        config.classify("example/app", ["app.py"], "t", "", [])
+        pytest.fail("unreadable policy must refuse before work enters ready")
+
+    monkeypatch.setattr(host, "repo_transport", repo_transport)
+    monkeypatch.setattr(host, "tracker_transport", tracker_transport)
+    monkeypatch.setattr(host.intake, "intake", intake)
+
+    def stale(row: dict[str, Any]) -> bool:
+        return row["failed_ticks"] >= host.PROGRESS_TICKS
+
+    written = serve_until(path, monkeypatch, stale, host.tick)
+    # The tick report names the reason through the one failure-summary path, whether the tick raises
+    # or reports its intake step as an error.
+    assert written["progress_at"] is None
+    assert "Unavailable: red-line policy unreadable (ValidationError)" in written["tick_outcome"]
+    metrics = FakeMetrics()
+    state = host.beat(host.load(path), metrics, now=written["at"])
+    assert state["live"] and not state["progress"] and not state["healthy"] and not metrics.sent
+    assert host.main(["--config", str(path), "health"]) == 1
 
 
 def test_the_heartbeat_needs_a_live_loop_and_a_recent_intake(

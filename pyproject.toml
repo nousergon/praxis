@@ -11,10 +11,7 @@ requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 dependencies = [
     "psycopg2-binary>=2.9",
-    # nousergon-lib#649 (the GitHub App credential modes and helper) and #650 (nousergon_lib.redline),
-    # merged on branch claude/so-praxis-lib-pin until both are released: then this becomes
-    # "nousergon-lib[github-app]>=<that release>".
-    "nousergon-lib[github-app] @ git+https://github.com/nousergon/nousergon-lib@fb652ac6a723a12e9964e3cc57d83a3495155b88",
+    "nousergon-lib[github-app]>=0.124.279",
     "pydantic>=2.11,<3", "markdown-it-py>=4,<5", "PyYAML>=6,<7",
 ]
 

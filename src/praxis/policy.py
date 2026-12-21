@@ -21,7 +21,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
 import yaml
-from nousergon_lib.redline import Finding, RedLinePolicy, classify_git, load_policy
+from nousergon_lib.redline import Finding, RedLinePolicy, classify_git, classify_issue, load_policy
 from nousergon_lib.yaml_strict import safe_load_unique
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -37,6 +37,7 @@ from praxis.github import (
     repository_file,
 )
 from praxis.issue_spec import RED_LINE_MARK, UNCLASSIFIED_MARK
+from praxis.records import Mark
 
 
 class Unavailable(RuntimeError):
@@ -152,6 +153,16 @@ def findings(read_policy: PolicyReader, root: Path, repo: str, base: str, head: 
                 for found in classify_git(root, repo.rsplit("/", 1)[-1], sha, policy)]
     except (OSError, subprocess.SubprocessError) as exc:
         raise Unavailable(f"the range could not be classified ({type(exc).__name__})") from None
+
+
+def issue_classifier(read_policy: Callable[[str], RedLinePolicy]
+                     ) -> Callable[[str, list[str], str, str, list[str]], list[Mark]]:
+    """Use the target's base policy for declared paths and issue topics."""
+    def marks(repo: str, files: list[str], title: str, body: str, labels: list[str]) -> list[Mark]:
+        found = classify_issue(repo.rsplit("/", 1)[-1], files, read_policy(repo),
+                               title=title, body=body, labels=labels)
+        return [RED_LINE_MARK] if found else []
+    return marks
 
 
 def policy(read_policy: PolicyReader, payload: dict[str, Any], *, root: Path, ready_label: str,

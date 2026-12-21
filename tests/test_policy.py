@@ -77,6 +77,20 @@ def test_an_unreadable_policy_file_refuses_the_head_instead_of_landing_it(
     assert refused["allowed"] is False and refused["reason"].startswith("red-line policy unreadable (")
 
 
+def test_intake_marks_red_line_work_from_the_landing_policy_and_an_unreadable_one_fails_the_tick(
+        setup: tuple[Path, Path, str]) -> None:
+    """Intake reads the same policy file as landing, so an issue is marked by the rules its draft
+    will land under; one it cannot read raises, failing the tick."""
+    redline, _, base = setup
+    classify = policy.issue_classifier(lambda repo: local_policy(redline)(repo, base))
+    assert classify(REPO, ["scripts/guard.py"], "t", "", []) == ["red_line"]
+    assert classify(REPO, ["cost_gate/rule.py"], "t", "", []) == ["red_line"]
+    assert classify(REPO, ["app.py"], "t", "", ["ready"]) == []
+    redline.write_text("schema_version: 2\n")
+    with pytest.raises(policy.Unavailable):
+        classify(REPO, ["app.py"], "t", "", ["ready"])
+
+
 class FakeGitHub:
     """A queue repository's pull request and GitHub's auto-merge answer."""
 
