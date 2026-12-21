@@ -1329,19 +1329,16 @@ def run_record(
                        placement=placement)
 
 
-def host(settings: GateHost, base: str) -> int:
-    """A routed repository's landing gate on this host, run in the draft's worktree: it prints
-    exactly one gate document and exits with its status (green 0, red 1, could not run 2), or
-    GATE_NOT_STARTED when no host permit came free. Its steps are the route's `gate` list and
+def judge(settings: GateHost, base: str) -> Json:
+    """A routed repository's landing gate on this host, run in the draft's worktree: its one gate
+    document (`exit_status` gives the command's status). Its steps are the route gate's `steps` and
     `ci_checks` (`GateRunner.run`), after one of the host's permits; its typing step also holds the
-    host's one typing permit. Each started run spools one `test_gate_runs` row for the runner to
-    store (`sandbox.store`); a row that cannot be written never changes the verdict."""
+    host's one typing permit, and it writes GATE_STARTED once it holds a permit. Each started run
+    spools one `test_gate_runs` row for the runner to store (`sandbox.store`); a row that cannot be
+    written never changes the verdict. Anything any step prints goes to stderr."""
     started = monotonic()
     if not re.fullmatch("[0-9a-f]{40}", base):
-        return emit(no_verdict("gate", "the gate needs the exact base commit", "gate_execution_failed"))
-    if settings.route.get("gate_runner", "box") != "box":
-        return emit(no_verdict("off-box gate", "this host runs no off-box gate worker",
-                               "spot_worker_unavailable"))
+        return no_verdict("gate", "the gate needs the exact base commit", "gate_execution_failed")
     try:
         head = command(["git", "rev-parse", "HEAD"])
         with permit(Path(settings.permits), settings.concurrency, settings.permit_wait_seconds) as waited:
@@ -1349,24 +1346,24 @@ def host(settings: GateHost, base: str) -> int:
                 print(f"praxis gate: waited {waited:.0f}s for a landing-gate permit", file=sys.stderr)
             print(GATE_STARTED, file=sys.stderr, flush=True)
             try:
-                with redirect_stdout(sys.stderr):  # The document is stdout's one line.
+                with redirect_stdout(sys.stderr):
                     document = finalized(steps(settings, base))
             except Exception as exc:  # noqa: BLE001 - a gate that cannot run is a document, never red
                 document = unjudged(exc)
             spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=waited)
     except PermitWaitExpired as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
-        emit(no_verdict("gate permit", str(exc), "gate_permit_wait_expired"))
-        return GATE_NOT_STARTED
+        return no_verdict("gate permit", str(exc), "gate_permit_wait_expired")
     except Exception as exc:  # noqa: BLE001 - see above
         document = unjudged(exc)
-    return emit(document)
+    return document
 
 
-def emit(document: Json) -> int:
-    """Print the one gate document; its exit status."""
-    sys.stdout.write(json.dumps(document) + "\n")
-    sys.stdout.flush()
+def exit_status(document: Json) -> int:
+    """Pure. The gate command's exit status for its document: green 0, red 1, could not run 2, and
+    GATE_NOT_STARTED for a gate that never held a host permit (`process.GATE_NOT_STARTED`)."""
+    if document.get("reason_code") == "gate_permit_wait_expired":
+        return GATE_NOT_STARTED
     return OUTCOME_EXIT[str(document["outcome"])]
 
 
@@ -1380,11 +1377,11 @@ def spool(document: Json, settings: GateHost, *, head: str, base: str, seconds: 
 
 
 def steps(settings: GateHost, base: str) -> Json:
-    """The route's steps under the host's toolchain. `publication` checks every added line against
+    """The route gate's steps under the host's toolchain. `publication` checks every added line against
     the generic and the operator's patterns; a private repository's `credentials` only against the
     generic credential patterns (`publication.CREDENTIALS`), since deployment facts belong there."""
-    route = settings.route
-    wanted = route["gate"]
+    gate = settings.gate
+    wanted = gate["steps"]
     patterns = publication.operator_patterns(settings.patterns) if "publication" in wanted else (
         {name: publication.PATTERNS[name] for name in publication.CREDENTIALS} if "credentials" in wanted
         else {})
@@ -1399,6 +1396,6 @@ def steps(settings: GateHost, base: str) -> Json:
             raise GateCouldNotRun(str(exc), "gate_typing_permit_wait_expired", step="typing") from exc
 
     runner = GateRunner(Path(settings.toolchain), Path(settings.cache), typing_permit)
-    return runner.run(base, wanted=wanted, roots=tuple(route.get("test_roots", [])), patterns=patterns,
-                      checks=route.get("ci_checks", []), box=route.get("box"))
+    return runner.run(base, wanted=wanted, roots=tuple(gate.get("test_roots", [])), patterns=patterns,
+                      checks=gate.get("ci_checks", []), box=gate.get("box"))
 

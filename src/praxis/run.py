@@ -650,14 +650,18 @@ class Runner:
         return reason
 
     def store_gate_runs(self) -> None:
-        """Store the landing gate's spooled run records. Telemetry: a failure is logged and the
-        files stay for the next claim; it never stops the claim."""
+        """Store the landing gate's spooled run records. Telemetry: a storage failure is logged and
+        the files stay for the next claim; it never stops the claim. Each quarantined file is
+        logged with its reason: the operator inspects it under the spool's `quarantine/`."""
         if self.gate_runs is None:
             return
         try:
-            sandbox.store(self.ledger, self.gate_runs)
-        except (psycopg2.Error, OSError, ValueError) as exc:
+            stored = sandbox.store(self.ledger, self.gate_runs)
+        except (psycopg2.Error, OSError) as exc:
             log("gate-runs", "store", type(exc).__name__, "praxis-" + self.lane)
+            return
+        for name, reason in stored.quarantined.items():
+            log(Path(name).stem, "gate_runs_quarantine", reason, "praxis-" + self.lane)
 
     def pick(self) -> tuple[Claim, list[str], bool] | str:
         """Claim the first ready item for the first allowed drafter with an allowed reviewer (or, under

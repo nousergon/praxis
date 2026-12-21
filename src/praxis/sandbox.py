@@ -540,15 +540,36 @@ INSERT = "INSERT INTO test_gate_runs ({}) VALUES ({}) ON CONFLICT (run_id) DO NO
     ", ".join(RunRecord.model_fields), ", ".join(["%s"] * len(RunRecord.model_fields)))
 
 
-def store(ledger: Ledger, directory: Path) -> int:
-    """Store every spooled run record, deleting each file only after its row is committed; returns
-    the rows stored. A file that is not a run record raises and stays for the operator; one that
-    cannot be stored stays for the next pass."""
-    stored = 0
+#: The spool's subdirectory for files that are not run records. The drain never retries one: it
+#: would fail the same way and hold back every later record.
+QUARANTINE = "quarantine"
+#: Why a spooled file was quarantined: it does not decode or validate as a `RunRecord`.
+QuarantineReason = Literal["invalid_run_record"]
+
+
+@dataclass(frozen=True)
+class Stored:
+    """One drain pass: the rows stored, and each quarantined file with its reason."""
+    rows: int
+    quarantined: dict[str, QuarantineReason]
+
+
+def store(ledger: Ledger, directory: Path) -> Stored:
+    """Store every spooled run record, deleting each file only after its row is committed. A file
+    that is not a run record is moved to `QUARANTINE` with its reason and the drain goes on, so it
+    never hides the records after it. A storage failure raises and leaves the file for the next
+    pass."""
+    rows, quarantined = 0, dict[str, QuarantineReason]()
     for path in sorted(directory.glob("*.json")) if directory.is_dir() else []:
-        record = RunRecord.model_validate_json(path.read_bytes())
+        try:
+            record = RunRecord.model_validate_json(path.read_bytes())
+        except ValidationError:
+            (directory / QUARANTINE).mkdir(exist_ok=True)
+            path.replace(directory / QUARANTINE / path.name)
+            quarantined[path.name] = "invalid_run_record"
+            continue
         values = record.model_dump()
         ledger.execute(INSERT, tuple(Json(v) if k == "failing" else v for k, v in values.items()))
         path.unlink()
-        stored += 1
-    return stored
+        rows += 1
+    return Stored(rows, quarantined)

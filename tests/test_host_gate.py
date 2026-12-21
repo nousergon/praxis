@@ -6,14 +6,14 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from test_host import CONFIG
+from test_host import CONFIG, write
 from test_runner_ledger import ledger as ledger
 from test_spend_hold import MODELS
 
 from praxis import gate, host, sandbox
 from praxis.ledger import Ledger
 from praxis.process import GATE_NOT_STARTED, GATE_STARTED
-from praxis.records import HOST_CONFIG, GateHost
+from praxis.records import HOST_CONFIG
 from praxis.run import Runner
 
 #: The operator's run record columns (`test_gate_runs`).
@@ -46,14 +46,16 @@ def fixture_repo(tmp_path: Path, base: dict[str, str], head: dict[str, str]) -> 
     return repo, commit
 
 
-def settings(tmp_path: Path, route: dict[str, Any], **adapters: object) -> GateHost:
-    """The gate's settings as the host derives them from a validated host configuration."""
+def run_gate(tmp_path: Path, repo: str, route_gate: dict[str, Any], base: str, **adapters: object) -> int:
+    """The `praxis gate` command, as the runner's rendered hook calls it, in the draft's worktree."""
     config = json.loads(json.dumps(CONFIG))
     config.update(state_root=str(tmp_path / "state"), publication_patterns={"bucket name": "private-bucket"})
-    config["routes"]["example/app"] = route
+    config["routes"][repo]["gate"] = route_gate
     config["adapters"].update(adapters)
     config["interfaces"]["gate_toolchain"] = str(tmp_path / "tools")
-    return host.gate_host(HOST_CONFIG.validate_python(config), "example/app")
+    path = write(tmp_path, config)
+    hook = host.hooks(host.load(path), host.hook(path))[f"{repo} check"]
+    return host.main([a.replace("{base}", base) for a in hook[3:]])
 
 
 def toolchain(tmp_path: Path, python_exit: int) -> None:
@@ -81,16 +83,15 @@ def test_a_gate_that_cannot_run_is_never_red_and_every_run_spools_its_test_gate_
                               {"test_a.py": "def test_a():\n    assert 1 == 2\n"})
     toolchain(tmp_path, 1)
     monkeypatch.chdir(repo)
-    gated = settings(tmp_path, {"gate": ["tests"]})
-    assert gate.host(gated, base) == 1
+    assert run_gate(tmp_path, "example/ops", {"steps": ["tests"]}, base) == 1
     assert emitted(capsys)["failed_step"] == "tests"
     (tmp_path / "tools" / "python").write_text(f"#!{sys.executable}\nimport sys; sys.exit(4)\n")
-    assert gate.host(gated, base) == 2
+    assert run_gate(tmp_path, "example/ops", {"steps": ["tests"]}, base) == 2
     document = emitted(capsys)
     assert document["could_not_run"] == "tests" and document["reason_code"] == "gate_step_failed"
     red, unjudged = sorted(spooled(tmp_path), key=lambda row: row["verdict"])[::-1]
     assert set(red) == set(COLUMNS) and red["environment"] == "praxis" and red["placement"] == "box"
-    assert (red["repo"], red["commit_sha"], red["base_sha"]) == ("app", git(repo, "rev-parse", "HEAD"), base)
+    assert (red["repo"], red["commit_sha"], red["base_sha"]) == ("ops", git(repo, "rev-parse", "HEAD"), base)
     assert red["verdict"] == "red" and red["failing"] == ["tests"] and red["queue_seconds"] == 0.0
     assert unjudged["verdict"] == "no-verdict" and unjudged["harness"].startswith("gate_step_failed: tests:")
 
@@ -102,13 +103,14 @@ def test_permit_wait_expired_gate_never_starts_and_spools_no_run(
     so the runner never charges the queue to the gate's own limit."""
     repo, base = fixture_repo(tmp_path, {"a.txt": "a\n"}, {"a.txt": "b\n"})
     monkeypatch.chdir(repo)
-    gated = settings(tmp_path, {"gate": ["publication"]}, gate_concurrency=1, gate_permit_wait_seconds=1)
-    with gate.permit(Path(gated.permits), 1, 1):
-        assert gate.host(gated, base) == GATE_NOT_STARTED
+    settings: dict[str, Any] = {"gate_concurrency": 1, "gate_permit_wait_seconds": 1}
+    with gate.permit(tmp_path / "state" / host.GATE_PERMITS, 1, 1):
+        code = run_gate(tmp_path, "example/ops", {"steps": ["credentials"]}, base, **settings)
+    assert code == GATE_NOT_STARTED
     captured = capsys.readouterr()
     assert GATE_STARTED not in captured.err
     assert json.loads(captured.out)["reason_code"] == "gate_permit_wait_expired" and not spooled(tmp_path)
-    assert gate.host(gated, base) == 0  # a released permit is free again
+    assert run_gate(tmp_path, "example/ops", {"steps": ["credentials"]}, base, **settings) == 0
     assert capsys.readouterr().err.splitlines()[-1] == GATE_STARTED
     clock = [0.0]
     with (gate.permit(tmp_path / "p", 1, 60), pytest.raises(gate.PermitWaitExpired, match="waited 60s"),
@@ -123,14 +125,14 @@ def test_a_private_routes_credentials_gate_checks_only_credentials_and_never_ech
     repository's publication step adds the operator's patterns to the generic ones."""
     repo, base = fixture_repo(tmp_path, {"README.md": "x\n"}, {"README.md": "x\nreads s3://private-bucket/y\n"})
     monkeypatch.chdir(repo)
-    assert gate.host(settings(tmp_path, {"gate": ["credentials"]}), base) == 0
+    assert run_gate(tmp_path, "example/ops", {"steps": ["credentials"]}, base) == 0
     capsys.readouterr()
-    assert gate.host(settings(tmp_path, {"gate": ["publication"], "public": True}), base) == 1
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication"]}, base) == 1
     out = capsys.readouterr().out
     assert json.loads(out)["failing"] == ["README.md: bucket name"] and "s3://private-bucket" not in out
     (repo / "README.md").write_text("key AKIA" + "A" * 16 + "\n")
     git(repo, "commit", "-qam", "key")
-    assert gate.host(settings(tmp_path, {"gate": ["credentials"]}), base) == 1
+    assert run_gate(tmp_path, "example/ops", {"steps": ["credentials"]}, base) == 1
     assert emitted(capsys)["failing"] == ["README.md: access key id"]
 
 
@@ -141,21 +143,15 @@ def test_a_box_precheck_exit_1_without_its_whole_verdict_could_not_run_never_red
     repo, base = fixture_repo(tmp_path, {"a.txt": "a\n"}, {"a.txt": "b\n"})
     monkeypatch.chdir(repo)
     script = tmp_path / "precheck.py"
-    route = {"gate": ["box"], "box": [sys.executable, str(script), "{base}"]}
+    route = {"steps": ["box"], "box": [sys.executable, str(script), "{base}"]}
     script.write_text("import json, sys\nprint(json.dumps({'ok': False, 'base': sys.argv[1]}))\n"
                       "sys.exit(1)\n")
-    assert gate.host(settings(tmp_path, route), base) == 1
+    assert run_gate(tmp_path, "example/ops", route, base) == 1
     assert base in emitted(capsys)["detail"]
     for stdout in ("'progress\\n{\"ok\": false}'", "'{\"ok\": false, \"harness\": \"no engine\"}'"):
         script.write_text(f"import sys; print({stdout}); sys.exit(1)\n")
-        assert gate.host(settings(tmp_path, route), base) == 2
+        assert run_gate(tmp_path, "example/ops", route, base) == 2
         assert emitted(capsys)["could_not_run"] == "box"
-
-
-def test_a_spot_routed_gate_could_not_run_on_a_host_without_the_off_box_worker(
-        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert gate.host(settings(tmp_path, {"gate": ["publication"], "gate_runner": "spot"}), "0" * 40) == 2
-    assert emitted(capsys)["reason_code"] == "spot_worker_unavailable"
 
 
 def test_changed_paths_are_the_three_dot_set_not_what_the_base_changed_since_the_fork(
@@ -187,7 +183,7 @@ def test_a_held_gate_is_released_when_the_installed_gate_code_or_a_route_changes
     first = host.environment(config)
     (tmp_path / "gate.py").write_text("new")
     assert host.environment(config) != first
-    config["routes"]["example/app"]["gate"] = ["publication", "tests"]
+    config["routes"]["example/app"]["gate"] = {"steps": ["publication", "tests"]}
     second = host.environment(config)
     assert second != first and second != host.environment(HOST_CONFIG.validate_python(CONFIG))
 
@@ -213,6 +209,32 @@ def test_a_spooled_gate_run_is_stored_once_and_a_store_failure_never_stops_the_r
     runner.store_gate_runs()
     assert not path.exists()
     sandbox.spool(record, tmp_path)
-    assert sandbox.store(ledger, tmp_path) == 1  # the same run again is not a second row
+    assert sandbox.store(ledger, tmp_path).rows == 1  # the same run again is not a second row
     rows = ledger.execute("SELECT repo, verdict, failing, seconds FROM test_gate_runs")
     assert rows == [{"repo": "app", "verdict": "red", "failing": ["Lint"], "seconds": 3.0}]
+
+
+def test_an_invalid_run_record_is_quarantined_and_never_hides_the_records_after_it(
+        ledger: Ledger, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """praxis#136 review: one unreadable spool file aborted every drain, so no later run was ever
+    stored. It is moved aside with its reason and logged; the healthy files around it are stored."""
+    ledger.execute("DROP TABLE IF EXISTS test_gate_runs")
+    ledger.execute("CREATE TABLE test_gate_runs (run_id text PRIMARY KEY, " + ", ".join(
+        f"{c} {'jsonb' if c == 'failing' else 'text'}" for c in COLUMNS[1:]) + ")")
+    spool = tmp_path / "gate-runs"
+    for head in ("1", "3"):
+        sandbox.spool(gate.run_record({"outcome": "green", "steps": ["tests"], "properties": {}},
+                                      repo="example/app", head=head * 40, base="0" * 40, seconds=1.0,
+                                      queue_seconds=0.0, placement="box"), spool)
+    for name, text in (("2-truncated.json", '{"run_id": "x"'), ("2-wrong-shape.json", '{"run_id": "y"}')):
+        (spool / name).write_text(text)
+    runner = Runner(ledger, cast(Any, object()), lease_seconds=60, models=MODELS, drafters=["codex"],
+                    reviewers=["gemini"], gate_runs=spool)
+    runner.store_gate_runs()
+    stored = ledger.execute("SELECT commit_sha FROM test_gate_runs ORDER BY commit_sha")
+    assert [row["commit_sha"] for row in stored] == ["1" * 40, "3" * 40]
+    assert not list(spool.glob("*.json"))
+    assert sorted(p.name for p in (spool / sandbox.QUARANTINE).iterdir()) == [
+        "2-truncated.json", "2-wrong-shape.json"]
+    err = capsys.readouterr().err
+    assert err.count('"step": "gate_runs_quarantine", "outcome": "invalid_run_record"') == 2
