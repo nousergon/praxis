@@ -92,7 +92,10 @@ reading is zero, observed when the budget step runs, and the row's own receipts 
 calendar month (`cost_usd_estimate` in `nousergon.llm_trace_v1`) are its whole spend. Use it only for
 an exclusive credential, where nothing but this row can spend on the line: configuration refuses it
 unless exactly one model row reads the line and that row is a `chat` row on the configured
-`router.credential_secret`. An unreadable trace table stops the row as an unknown meter. The line,
+`router.credential_secret`. An unreadable trace table stops the row as an unknown meter. Every chat
+receipt records its request's admitted bound before the call goes out, and a call whose answer was
+lost or could not be priced counts at that bound on every dollar line; on an `own_receipts` line a
+receipt with neither a cost nor a bound refuses the row by name. The line,
 period, reserve and `daily_usd` are read as for any other line.
 
 A row with a missing or unknown field refuses the whole table; a `spend` row's `daily_usd`, when

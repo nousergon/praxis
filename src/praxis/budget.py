@@ -86,9 +86,11 @@ def rollup_meter(line: SpendLine, rollup: object, now: datetime) -> Meter:
 def own_receipts_meter(line: SpendLine, now: datetime) -> Meter:
     """A line on Praxis's exclusive credential (`records._own_receipts`): no other consumer spends on
     it, so its reading of others' spend is zero, observed now. The row's own spend is its receipts'
-    `cost_usd_estimate` in the period, which admission adds from the trace table (`Ledger.spend`);
-    an unreadable trace table leaves the row stopped there."""
-    return spend_meter(line, 0.0, now.isoformat(), *_month_bounds(now.year, now.month))
+    `cost_usd_estimate` in the period, which admission adds from the trace table (`Ledger.spend`),
+    an unpriced call at the bound its receipt recorded; a receipt with neither, or an unreadable
+    trace table, leaves the row stopped there (`own_receipts` marks the meter for that refusal)."""
+    meter = spend_meter(line, 0.0, now.isoformat(), *_month_bounds(now.year, now.month))
+    return {**meter, "own_receipts": True} if meter else meter
 
 
 def credit_start(snapshot: Record, line: CreditLine) -> str | None:

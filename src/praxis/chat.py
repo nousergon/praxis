@@ -276,8 +276,10 @@ class ChatClient:
         left = self.left_usd
         if not _is_number(left) or self.committed_usd + bound > left:
             raise SpendLineReached("chat request exceeds the admitted spend line")
+        # Durable before the physical request, with the request's admitted bound: a call whose answer is
+        # lost or unpriced counts at its own bound wherever its line is summed (`Ledger.spend`).
         with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
-                     model=self.route["model"]) as event:  # Durable record before the physical request.
+                     model=self.route["model"], bound_usd=bound) as event:
             try:
                 timeout = min(self.timeout, max(1.0, self.deadline - time.monotonic()))
                 try:

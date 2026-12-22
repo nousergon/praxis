@@ -259,14 +259,14 @@ class Unpublished:
         return []
 
 
-def own_meter(now: datetime) -> dict[str, Any]:
+def own_meter(now: datetime, next_call_usd: float = 0.5) -> dict[str, Any]:
     """The budget step's meter for the own-receipts line, with nothing published anywhere."""
     inputs: BudgetInputs = {
         "pacing": {"pace_cap_percent": 80, "pace_hours": 120, "daily_allowance_points": 7},
         "plan_usage": "s3://fixture/plan.json",
         "credit": {"snapshot": "s3://fixture/credit.json", "ceiling_microusd": 1, "period_start_day": 1},
         "lines": {"own": OWN_LINE}}
-    return {**host_meters(inputs, Unpublished(), now)["own"], "next_call_usd": 0.5}
+    return {**host_meters(inputs, Unpublished(), now)["own"], "next_call_usd": next_call_usd}
 
 
 def receipt(spool: Spool, n: int, cost: float) -> None:
@@ -299,3 +299,63 @@ def test_an_unreadable_trace_table_stops_the_row(ledger: Ledger) -> None:
     ledger.execute("ALTER TABLE nousergon.llm_trace_v1 RENAME TO llm_trace_unreadable")
     verdict = ledger.spend(own, source="praxis-gemini", daily_usd=100.0, now=now)
     assert (verdict["allowed"], verdict["reason"]) == (False, "unknown or invalid spend meter")
+
+
+#: A routed chat route priced so that one request's admitted bound is far above the line's floor.
+PRICED_ROUTE: dict[str, Any] = {
+    "kind": "api", "provider": "chat-provider", "route": "egress_proxy", "wire": "openai",
+    "api_base_url": "http://127.0.0.1:8990", "deployment_id": "chat-model",
+    "upstream_host": "provider.invalid",
+    "cache_pricing": {"cost_per_1m_input": 10.0, "cost_per_1m_output": 40.0, "cost_per_1m_cache_read": 1.0}}
+
+
+def test_a_lost_response_counts_at_its_admitted_bound(
+    ledger: Ledger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-22 review: a routed call whose answer was lost charged its whole bound in memory, but its
+    receipt carried no cost, so the next admission counted it at the line's smallest call: repeated
+    calls could spend past an own-receipts line. The receipt records the admitted bound before the
+    call goes out, and an unpriced call counts at it."""
+    import urllib.error
+    import urllib.request
+
+    from praxis.chat import ChatClient
+
+    class Lost:
+        def open(self, request: urllib.request.Request, timeout: float) -> object:
+            raise urllib.error.URLError(TimeoutError("answer lost"))
+
+    def opener(*_handlers: object) -> Lost:
+        return Lost()
+
+    monkeypatch.setattr("urllib.request.build_opener", opener)
+    client = ChatClient(PRICED_ROUTE, provider="chat-provider", source="praxis-gemini", family="google",
+                        max_tokens=8192, timeout=5, emit=Spool(tmp_path).emit, left_usd=10.0)
+    with pytest.raises(urllib.error.URLError):
+        client.send([{"role": "user", "content": "x" * 50_000}], run_id="r", step="draft")
+    charged = client.committed_usd
+    assert charged > 0.3
+    drain(ledger, tmp_path)
+    now = datetime.now(UTC)
+    verdict = ledger.spend(own_meter(now, next_call_usd=0.01), source="praxis-gemini", daily_usd=100.0,
+                           now=now)
+    assert verdict["allowed"] is True and verdict["own_spent_usd"] == pytest.approx(charged)
+
+
+def test_a_receipt_with_neither_cost_nor_bound_stops_an_own_receipts_line(
+    ledger: Ledger, tmp_path: Path,
+) -> None:
+    """An own-receipts line has no other reading: a receipt that can say neither what it cost nor what
+    it could have cost leaves the line unknown, so the row is refused by name, never admitted."""
+    from praxis.ledger import UNBOUNDED_RECEIPT
+    spool = Spool(tmp_path)
+    spool.emit({"call_id": "e" * 32, "run_id": "r", "source": "praxis-gemini", "family": "google",
+                "step": "draft", "model": "chat-model", "status": "failed",
+                "started_at": datetime.now(UTC).isoformat()})
+    drain(ledger, tmp_path)
+    now = datetime.now(UTC)
+    verdict = ledger.spend(own_meter(now), source="praxis-gemini", daily_usd=100.0, now=now)
+    assert verdict == {"allowed": False, "reason": UNBOUNDED_RECEIPT}
+    # Another dollar line keeps its published reading as the backstop and counts it at the floor.
+    published = {k: v for k, v in own_meter(now).items() if k != "own_receipts"}
+    assert ledger.spend(published, source="praxis-gemini", daily_usd=100.0, now=now)["allowed"] is True
