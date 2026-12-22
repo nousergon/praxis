@@ -8,12 +8,12 @@ from email.message import Message
 from http import HTTPStatus
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Self, cast
 
 import pytest
 from adapter_support import Repository, git, payload
 from adapter_support import repository as repository
-from test_adapters_draft import _Replay
+from test_adapters_draft import Replay
 from test_runner import MODELS
 from test_runner_ledger import issue
 from test_runner_ledger import ledger as ledger
@@ -80,7 +80,10 @@ def answering(monkeypatch: pytest.MonkeyPatch, sent: list[urllib.request.Request
                                              io.BytesIO(json.dumps(body).encode()))
             return Response()
 
-    monkeypatch.setattr("urllib.request.build_opener", lambda *_args: Opener())
+    def opener(*_handlers: object) -> Opener:
+        return Opener()
+
+    monkeypatch.setattr("urllib.request.build_opener", opener)
 
 
 def test_a_routed_chat_target_is_called_through_the_router_not_refused(
@@ -98,7 +101,7 @@ def test_a_routed_chat_target_is_called_through_the_router_not_refused(
     assert [r.full_url for r in sent] == [BASE + "/chat/completions"]
     assert sent[0].get_header("Authorization") == f"Bearer {KEY}"
     assert sent[0].get_header("X-upstream-host") is None
-    assert json.loads(sent[0].data or b"{}")["model"] == "routed-model"
+    assert json.loads(cast(bytes, sent[0].data))["model"] == "routed-model"
     cost = (1000 * 2.0 + 100 * 8.0) / 1_000_000
     assert reply["cost_usd"] == pytest.approx(cost)
     (receipt,) = [json.loads(p.read_text()) for p in Path(adapter.config["trace_spool"]).glob("*.json")]
@@ -123,7 +126,7 @@ def test_an_exhausted_provider_credit_stops_the_lane_and_never_counts_against_th
     assert result["reason"].startswith("credit closed: HTTP 429")
     assert git(remote, "branch", "--list", "praxis/*") == ""
     ledger.admit(issue())
-    assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "budget_stop"
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS).once() == "budget_stop"
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
     claim = ledger.claim(60)
