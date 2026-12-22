@@ -235,6 +235,36 @@ def test_an_armed_pull_request_stuck_at_pending_merge_pages_after_six_hours(
         assert found["pending_merge_armed_oldest_minutes"] == 0 and "pending-merge-armed-stuck" not in paged
 
 
+def test_the_reaction_latency_is_how_long_a_pending_pull_request_went_unread_and_the_day_keeps_its_worst(
+        ledger: Ledger) -> None:
+    """2026-12-22: a red check sat unread for 27 minutes and nothing measured it. The pass reports
+    the longest any pull request at pending_merge has gone since a claim pass read it (since it
+    entered the stage if never), the sweep day keeps the largest the day's passes saw, and one
+    unread past the idle tick pages."""
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue(1))
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=7, receipt={"repo": "example/project"})
+    now = datetime.now(UTC)
+    found, _ = metrics.facts(ledger, now + timedelta(minutes=27), {}, {})
+    assert 1619 <= cast(int, found["pending_unread_seconds"]) <= 1621
+    assert "pending-unread" not in keys(default_conditions(), found)
+    metrics.record(ledger, now, found)
+    unread, _ = metrics.facts(ledger, now + timedelta(minutes=46), {}, {})
+    assert "pending-unread" in keys(default_conditions(), unread)  # not even an idle tick read it
+    ledger.settle_merges(lambda _receipt: {"state": "open"})
+    found, _ = metrics.facts(ledger, now + timedelta(seconds=90), {}, {})
+    assert 89 <= cast(int, found["pending_unread_seconds"]) <= 91
+    metrics.record(ledger, now, found)
+    day = ledger.execute("SELECT praxis_pending_unread_max_s FROM praxis.sweep_day")[0]
+    assert 1619 <= day["praxis_pending_unread_max_s"] <= 1621
+    empty, _ = metrics.facts(ledger, now, {}, {})
+    assert empty["pending_unread_seconds"] in range(0, 2)
+
+
 def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(ledger: Ledger) -> None:
     """Work ready for four hours with no landing pages the stall from the ledger alone (no state
     carried between ticks), the sweep day's columns are written, and the page names the alert."""

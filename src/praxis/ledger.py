@@ -1201,6 +1201,19 @@ class Ledger:
               AND claim_token=%s AND NOT receipt ? 'pull'
             RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
+    def in_flight(self) -> dict[str, int]:
+        """This engine's items whose next step serve must look for soon (`host.pass_seconds`):
+        `working`, claimed, drafted or reviewed, whose failure waits at needs_fix for an intake pass
+        to requeue it; and `awaiting_github`, a pull request at `pending_merge` or a landing parked
+        as uncertain, which only a GitHub read moves on (`Runner.reconcile`)."""
+        row = self._execute("""
+            SELECT count(*) FILTER (WHERE stage IN ('claimed','drafted','reviewed')) working,
+              count(*) FILTER (WHERE stage IN ('pending_merge','needs_fix')) awaiting_github
+            FROM praxis.issue_ledger WHERE engine=%s
+              AND (stage IN ('claimed','drafted','reviewed','pending_merge')
+                   OR stage='needs_fix' AND strpos(reason,%s)>0)""", (ENGINE, LANDING_UNCERTAIN))[0]
+        return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"])}
+
     def pending(self, limit: int = 100) -> list[dict[str, Any]]:
         """Each item waiting at `pending_merge`, least recently read first: its repo, issue, pull
         number and the receipt that names the repository the pull request lives in."""
@@ -1213,7 +1226,7 @@ class Ledger:
             LIMIT %s""", (ENGINE, limit))
 
     def settle_merges(self, inspect: Callable[[dict[str, Any]], dict[str, Any]],
-                      limit: int = 100) -> dict[str, int]:
+                      limit: int = 100, *, read_again_seconds: float = 0) -> dict[str, int]:
         """Act on each pending pull request from GitHub's own state (`inspect(receipt)`, given the
         row's receipt with its repository, pull number and any adoption): merged is
         landed; closed unmerged, a queue ejection, a required check red or a conflict with the base
@@ -1224,10 +1237,13 @@ class Ledger:
         inferred from a failed read (2026-12-15: a merged pull request was parked `merge_unknown`
         because the operator's tracker close raised after GitHub reported it merged). A read that
         never answers keeps the row at `pending_merge`, where the operator's stuck-merge alarm
-        sees it. Returns the count of each state acted on (open included)."""
+        sees it. A row another pass read within `read_again_seconds` (or that left `pending_merge`
+        since the listing) is skipped, so passes running together read each pull request once.
+        Returns the count of each state acted on (open included)."""
         counts = {"merged": 0, "closed": 0, "ejected": 0, "checks_red": 0, "unknown": 0, "open": 0}
         for row in self.pending(limit):
-            self._inspected(row)
+            if not self._inspected(row, read_again_seconds):
+                continue
             receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
             repo = str(receipt.get("repo") or row["repo"])
             url = str(receipt.get("url") or "")
@@ -1316,14 +1332,18 @@ class Ledger:
             RETURNING issue""", (head, previous, head, row["repo"], row["issue"], ENGINE,
                                  row["claim_token"], previous))
 
-    def _inspected(self, row: dict[str, Any]) -> None:
+    def _inspected(self, row: dict[str, Any], read_again_seconds: float) -> bool:
         """Stamp a waiting pull request as read this pass, so the next pass reads the least recently
         read first and a page of long waits (red lines, slow checks) never starves a newer one of
-        its merge handoff. The wait's age (`updated_at`) is left alone."""
-        self._execute("""
+        its merge handoff. The wait's age (`updated_at`) is left alone. False, stamping nothing, when
+        a pass read it within `read_again_seconds` or it is no longer waiting under this claim: the
+        row lock makes the check and the stamp one step, so concurrent passes cannot both read it."""
+        return bool(self._execute("""
             UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('inspected',now())
             WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
-            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
+              AND (receipt->>'inspected' IS NULL
+                   OR (receipt->>'inspected')::timestamptz <= now() - make_interval(secs => %s))
+            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"], read_again_seconds)))
 
     def _record_merge_wait(self, row: dict[str, Any], reason: str) -> None:
         """Keep a transient reconciliation problem visible without resetting the wait's age."""
@@ -1692,7 +1712,7 @@ class Ledger:
             return len(rows), released
 
     def requeue_outcomes(self, keys: list[tuple[str, int]], *, reason: str, now: datetime, environment: str,
-                         before: datetime | None = None) -> RequeueOutcome:
+                         before: datetime) -> RequeueOutcome:
         """Act on each needs_fix row of a still-ready issue by its reason code (`action`): a retry or
         an uncounted failure goes back to the shared ready queue, its next claim led by the code and
         evidence (`Claim.failures`) and drafted by another model (`LAST_DRAFTER`); a `TO_AGENT` row
@@ -1705,15 +1725,17 @@ class Ledger:
         rows requeued and new agent jobs separately so an operator that idles workers can wake the
         lanes that may claim them.
 
-        Only a failure from before ``before`` (default: the start of the current sweep day) is
-        acted on, so every item claimed in a day ends that day landed or needs_fix with its
-        reason; a same-day requeue left it in ready, counted unresolved (2026-12-07: 14 of 34).
+        Only a failure written before ``before`` is acted on, so a failure written while this pass
+        runs is left for the next one (`_rewrite` guards the rest). ``before`` has no default: each
+        caller passes its own pass instant, so a retry is requeued by the next intake pass, never
+        held to the next sweep day. The former default (the sweep day's start) held a same-day
+        failure for up to a day; intake and the canary already passed their instant, and the day's
+        figures count each attempt by its own run row, so it was a second, unused rule.
         """
         if not keys:
             return RequeueOutcome()
         if not reason.strip():
             raise ValueError("requeue requires a reason")
-        before = before or self.calendar.bounds(self.calendar.day(now))[0]
         classified = self._classified(keys, before, environment, now)
         self._rewrite("SET hold=s.why::jsonb",
                       [(r, json.dumps(hold)) for r, _, _, hold in classified if hold], before)
