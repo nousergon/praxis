@@ -15,6 +15,7 @@ import pytest
 import yaml
 from test_host import CONFIG
 
+import praxis
 from praxis import deploy, host
 from praxis.process import CommandFailed, failure_summary
 from praxis.records import (
@@ -201,6 +202,36 @@ def test_a_config_repo_commit_that_changes_nothing_praxis_reads_does_not_restart
     running = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"running"' in line]
     assert [(entry["commit"], entry["release"]) for entry in running] == [(host.commit, release.name)]
     assert host.published() == ["ok"]
+
+
+@pytest.mark.parametrize(("reported", "named"), [("9.9.9", "9.9.9"), (None, "unknown")])
+def test_the_status_record_names_the_running_release(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+        reported: str | None, named: str) -> None:
+    """The deploy's published run record and its `running` log line name the `praxis-sweep`
+    version the live release's own health reports, so an operator confirms which release is live
+    without reading the host; a report that names none (a release from before this field) records
+    `unknown`, never the deployer's own version."""
+    monkeypatch.setattr(praxis, "__version__", reported or "1.2.3")
+    fake = Host(tmp_path)
+    if reported is None:
+        run = fake.run
+
+        def unversioned(argv: Sequence[str]) -> str:
+            report = run(argv)
+            if "health" not in argv:
+                return report
+            state = json.loads(report)
+            del state["version"]
+            return json.dumps(state)
+        fake.run = unversioned
+    summaries: list[str] = []
+    assert deploy.main(fake.config, render=None, publish=lambda _, summary: summaries.append(summary),
+                       deployer=fake.deployer()) == 0
+    assert summaries == [f"{fake.commit[:12]} (release {fake.release(fake.commit).name[:12]}) "
+                         f"running praxis-sweep {named}"]
+    running = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"running"' in line]
+    assert [entry["version"] for entry in running] == [named]
 
 
 @pytest.mark.parametrize("change", ["configuration", "pin"])

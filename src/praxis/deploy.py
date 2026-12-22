@@ -470,8 +470,9 @@ class Deployer:
         _ = self.run(["systemctl", "restart", WORKER])
         _ = self.run(["systemctl", "start", *TIMERS])
 
-    def live(self, release: Path) -> str:
-        """The worker's main process, observed now on `release`: systemd reports the unit active,
+    def live(self, release: Path) -> tuple[str, str]:
+        """The worker's main process and the `praxis-sweep` version its health names (`unknown`
+        when the report names none), observed now on `release`: systemd reports the unit active,
         and the running release's `praxis health --ready` exits 0 for that process's generation: its
         `pid` is the unit's MainPID, so the liveness and the started slots it found were written by
         this activation's serve and its workers, never by an earlier one. Readiness, not progress: a
@@ -485,23 +486,24 @@ class Deployer:
         try:
             state = json.loads(report)
             generation, running = str(state["pid"]), state["release"]
-        except (ValueError, KeyError, TypeError):
-            generation = running = None
+            version = state.get("version")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            generation = running = version = None
         if generation != pid:
             raise CommandFailed(WORKER, 1, f"health is for generation {generation}, not main PID {pid}")
         expected = str(release.resolve() / "config" / Path(self.spec["source"]["config"]).name)
         if running != expected:
             raise StaleRelease(WORKER, 1, f"the worker runs {running}, not {expected}")
-        return pid
+        return pid, version if isinstance(version, str) and version else "unknown"
 
     def health(self, release: Path) -> None:
         """The restarted worker is live on `release`, and still on the same main process after the
         window."""
         window = self.spec.get("health_seconds", 120)
         self.sleep(window)
-        first = self.live(release)
+        first, _ = self.live(release)
         self.sleep(window)
-        if self.live(release) != first:
+        if self.live(release)[0] != first:
             raise CommandFailed(WORKER, 1, "the worker restarted during the health window")
 
     def restore(self, record: Activation) -> list[str]:
@@ -592,10 +594,12 @@ class Deployer:
             if not self.settle(record):
                 return "error", f"{head} failed activation and is held" + (
                     "; rollback incomplete" if Activation.read(root) is not None else "")
-        _ = self.live(release)  # the head's release, its worker live: the only success
+        # The head's release, its worker live: the only success. The envelope names the version
+        # that release's own Praxis reports, so the console shows which release is live.
+        _, version = self.live(release)
         self.prune()
-        self.log("release", "running", commit=commit, release=release.name)
-        return "ok", f"{head} running"
+        self.log("release", "running", commit=commit, release=release.name, version=version)
+        return "ok", f"{head} running praxis-sweep {version}"
 
     def settle(self, record: Activation) -> bool:
         """Carry an open record to a consistent host and report whether its target is active: link
