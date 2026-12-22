@@ -363,9 +363,8 @@ def working_set(group: Path) -> int:
     except OSError:
         stat = ""
     current = _counter(group / "memory.current")
-    lines = stat.split("\n")
-    terminated, tail = lines[:-1], lines[-1]
-    named = [line for line in terminated if line.split(" ", 1)[0] == "inactive_file"]
+    terminated, _, tail = stat.rpartition("\n")
+    named = [row for row in terminated.split("\n") if row.split(" ", 1)[0] == "inactive_file"]
     whole = len(named) == 1 and tail.split(" ", 1)[0] != "inactive_file"
     found = re.fullmatch(r"inactive_file ([0-9]+)", named[0]) if whole else None
     return current if found is None else max(0, current - int(found[1]))
