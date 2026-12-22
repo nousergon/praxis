@@ -7,19 +7,22 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from importlib import resources
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TypedDict, TypeGuard, assert_never
 from urllib.error import URLError
 
+from nousergon_lib.agent_heartbeat import log
 from pydantic import ValidationError
 
 from praxis import github
@@ -293,6 +296,42 @@ def started_run(proc: subprocess.Popen[bytes], text: bytes, limit: float,
     for reader in readers:
         reader.join()
     return b"".join(out), b"".join(err)
+
+
+#: A draft's child that ends well inside this many seconds is not logged: a draft runs dozens of
+#: millisecond Git reads, and none of them can explain where a step's time went.
+QUIET_SECONDS = 1.0
+
+
+@contextmanager
+def step_log(run_id: str, argv: list[str], *, gate: bool) -> Generator[None]:
+    """One structured line (`agent_heartbeat.log`) for a child process of a draft (`run_id`): what
+    ran, its outcome and seconds, so a run's time can be traced to the step that spent it. Every
+    landing gate run is logged; any other child only when it fails, times out or takes
+    QUIET_SECONDS. It names the program, a Git subcommand or the landing gate, never an argument."""
+    if not run_id:
+        yield
+        return
+    name = "landing gate" if gate else Path(argv[0]).name
+    if name == "git":
+        name += " " + next((arg for before, arg in pairwise(argv)
+                            if not arg.startswith("-") and before not in ("--git-dir", "--work-tree")), "")
+    started, outcome = time.monotonic(), "ok"
+    try:
+        yield
+    except CommandFailed as exc:
+        outcome = f"exit {exc.returncode}"
+        raise
+    except subprocess.TimeoutExpired:
+        outcome = "timeout"
+        raise
+    except BaseException as exc:
+        outcome = type(exc).__name__
+        raise
+    finally:
+        seconds = time.monotonic() - started
+        if gate or outcome != "ok" or seconds >= QUIET_SECONDS:
+            log(run_id, "draft child " + name, f"{outcome} {seconds:.1f}s", "praxis-draft")
 
 
 def commit_message(payload: dict[str, Any], route: dict[str, Any]) -> str:
@@ -742,6 +781,10 @@ class GitAdapters:
         #: The runner's timeout for a whole step; a draft stops itself inside it with a reason.
         self.step_seconds = int(config.get("step_seconds", self.timeout))
         self.deadline = float("inf")
+        #: No child process runs past this monotonic time (`command`): the draft deadline while the
+        #: model drafts, then the step's end for the closing work. A draft's run id logs each child.
+        self.cutoff = float("inf")
+        self.run_id = ""
         #: Each drafted tree's gate run: what is red ("" when green), and its document's refusal code.
         self.verdicts: dict[str, tuple[str, GateRefusal | None, GateReasonCode | None]] = {}
         #: The refusal code of the gate run `draft_checks` last returned, if its document proved none.
@@ -759,25 +802,31 @@ class GitAdapters:
         keeps a `\r` and a `-z`
         listing splits on NUL exactly as the child wrote it; `raw` also leaves it unstripped."""
         binary = raw or deadline is not None
-        with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=not binary,
-                              env={**child_environment(), **(environment or {})}) as proc:
-            try:
-                got: tuple[str | bytes, str | bytes] = (
-                    proc.communicate(os.fsencode(text) if binary else text, timeout=timeout or self.timeout)
-                    if deadline is None
-                    else started_run(proc, os.fsencode(text), timeout or self.timeout, deadline))
-            except BaseException:
-                proc.kill()
-                proc.wait()
-                raise
-            output, errors = (os.fsdecode(part) if isinstance(part, bytes) else part for part in got)
-            if proc.returncode:
-                failed = CommandFailed(Path(argv[0]).name, proc.returncode, failure_tail(errors),
-                                       credential=credential_event(errors))
-                # Kept whole for the caller only: a gate's stdout is its verdict document.
-                failed.output = output
-                raise failed
+        # Its own limit, cut to the time left before `cutoff`; its whole process group dies with it,
+        # so neither it nor a grandchild (a gate's test run) outlives the draft deadline.
+        limit = min(timeout or self.timeout, self.cutoff - time.monotonic())
+        with step_log(self.run_id, argv, gate=deadline is not None):
+            if limit <= 0:
+                raise subprocess.TimeoutExpired(argv, 0)
+            with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=not binary, start_new_session=True,
+                                  env={**child_environment(), **(environment or {})}) as proc:
+                try:
+                    got: tuple[str | bytes, str | bytes] = (
+                        proc.communicate(os.fsencode(text) if binary else text, timeout=limit)
+                        if deadline is None else started_run(proc, os.fsencode(text), limit, deadline))
+                except BaseException:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    raise
+                output, errors = (os.fsdecode(part) if isinstance(part, bytes) else part for part in got)
+                if proc.returncode:
+                    failed = CommandFailed(Path(argv[0]).name, proc.returncode, failure_tail(errors),
+                                           credential=credential_event(errors))
+                    # Kept whole for the caller only: a gate's stdout is its verdict document.
+                    failed.output = output
+                    raise failed
         size = len(os.fsencode(output))
         if size > STDOUT_BYTES and deadline is None:  # A gate's document reader refuses it by size.
             raise ValueError(f"stdout over limit: {size} bytes")
@@ -792,8 +841,7 @@ class GitAdapters:
             _, command = release_tools()
             argv = [*command, *args, "--exec-context", self.config["router_context"]]
             registry = {"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}
-            timeout = min(self.timeout, max(1.0, deadline - time.monotonic()))
-            return self.command(argv, Path.cwd(), text, environment=registry, timeout=timeout)
+            return self.command(argv, Path.cwd(), text, environment=registry)
         source, family = "praxis-" + name, str(spec["family"])
         emit = Spool(Path(self.config["trace_spool"])).emit
         if spec["transport"] == "credit":
@@ -1085,6 +1133,7 @@ class GitAdapters:
         landing gate, and only a green draft is pushed. A drafter that can continue (the tool loop)
         gets the red output back to fix; any other is a needs_fix naming the red checks."""
         self.deadline = time.monotonic() + self.step_seconds - CLOSING_SECONDS
+        self.cutoff, self.run_id = self.deadline, str(payload.get("run_id") or payload["claim"])
         if adoption := payload["specification"].get("adopt"):
             return self.adopt(payload, adoption)
         name = payload["lane"]
@@ -1157,6 +1206,7 @@ class GitAdapters:
             # The route or provider refused for credit. Return the item untouched and idle the lane.
             return {"drafted": False, "pushed": False, "unclaim": True, "family": family,
                     "reason": f"credit closed: {exc}"}
+        self.cutoff = self.deadline + CLOSING_SECONDS  # The closing work's children run to the step's end.
         if why.startswith(DEADLINE):
             # Keep any earlier gate findings as evidence, outside the reason the ledger classifies.
             outcome = {"drafted": False, "pushed": False, "family": family, "reason": DEADLINE}

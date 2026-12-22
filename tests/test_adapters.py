@@ -1274,6 +1274,91 @@ def test_the_landing_gate_did_not_finish_before_the_draft_step_deadline(
                                 "step deadline") and result["pushed"] is False
 
 
+def _gone(pid: int) -> bool:
+    """The process has exited: no longer listed, or a zombie waiting for a reaper."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+
+
+def test_a_check_run_cannot_outlive_the_draft_deadline(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """2026-12-21: drafts ran 847 to 934 s against an 840 s deadline. Killing only the gate at the
+    deadline left its test run, a captured grandchild, running on the host with no limit at all.
+    The gate's whole process group now dies at the deadline."""
+    from praxis.process import GATE_STARTED
+    adapter, _, _ = repository
+    marker = tmp_path / "grandchild.pid"
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
+        f"import subprocess, sys; sys.stderr.write({GATE_STARTED!r} + '\\n'); sys.stderr.flush(); "
+        "p = subprocess.Popen(['sleep', '60'], stdout=subprocess.PIPE, stderr=subprocess.PIPE); "
+        f"open({str(marker)!r}, 'w').write(str(p.pid)); p.communicate(timeout=600)"]
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    adapter.step_seconds = 62  # A two-second draft after the closing reserve.
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert result["reason"] == DEADLINE and result["pushed"] is False
+    pid = int(marker.read_text())
+    settle = time.monotonic() + 5
+    while not _gone(pid) and time.monotonic() < settle:
+        time.sleep(0.05)
+    alive = not _gone(pid)
+    if alive:
+        os.kill(pid, 9)
+    assert not alive
+
+
+def test_a_git_child_cannot_outlive_the_draft_deadline(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Git child (here a commit hook) had only its fixed `timeout_seconds`, never the time left to
+    the draft deadline, so a draft could run past its step. It is now cut at the deadline, which
+    ends the draft with the deadline reason, and the cut is logged with its seconds."""
+    adapter, repo, _ = repository
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\nsleep 30\n")
+    hook.chmod(0o755)
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    adapter.step_seconds = 62
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    started = time.monotonic()
+    result = adapter.invoke("draft", p)
+    assert time.monotonic() - started < 10
+    assert result["reason"] == DEADLINE and result["pushed"] is False
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    cut = [line for line in lines if line["step"] == "draft child git commit"]
+    assert len(cut) == 1 and cut[0]["run_id"] == "test-run" and cut[0]["source"] == "praxis-draft"
+    assert re.fullmatch(r"timeout [12]\.[0-9]s", cut[0]["outcome"])
+
+
+def test_each_check_run_of_a_draft_is_logged_with_its_seconds_and_outcome(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The run record could not say which step spent a draft's time. Every landing gate run of a
+    draft is one structured line; a millisecond Git read is none."""
+    adapter, _, _ = repository
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    assert "head" in adapter.invoke("draft", p)
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    children = [line for line in lines if line["step"].startswith("draft child ")]
+    assert [line["step"] for line in children] == ["draft child landing gate"]
+    assert re.fullmatch(r"ok [0-9]+\.[0-9]s", children[0]["outcome"])
+
+
 def gate_script(queue: float, run: float, *, start: bool = True, code: int = 0, said: str = "") -> list[str]:
     """A route check that waits `queue` seconds for its host, says it started, then runs `run`."""
     from praxis.process import GATE_STARTED
@@ -1661,7 +1746,8 @@ def test_drafter_deadline_is_counted_on_every_session(
         if argv == SEND_BACK_DRAFTER and (session == "first" or "gate is red on them" in text):
             time_out()
         if argv[:len(router)] == router:
-            assert 0 < kwargs["timeout"] < adapter.step_seconds
+            # The router call, like every child of a draft, is cut at the draft deadline (`command`).
+            assert adapter.cutoff == adapter.deadline < float("inf")
             return json.dumps({**ANSWER, **send([])})
         return original(argv, cwd, text, **kwargs)
 
