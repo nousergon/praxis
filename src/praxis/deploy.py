@@ -23,7 +23,6 @@ import hashlib
 import importlib
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -37,7 +36,7 @@ from typing import Any, Final, TypedDict
 
 import yaml
 
-from praxis.process import CommandFailed, failure_summary, failure_tail
+from praxis.process import CommandFailed, credential_helper, failure_summary, failure_tail
 from praxis.records import CAP_DIRECTIVES, DEPLOY_MODE, Deploy, HostConfigSpec, UnitCap, app_grants
 from praxis.records import DeployRelease as Release
 from praxis.release_channel import HOST_LOCK as LOCK
@@ -367,11 +366,13 @@ class Deployer:
         grants = Path(self.spec["root"]) / "github-app.yaml"  # the derived grants, deploy mode included
         derived = app_grants(self.config).model_dump(exclude_none=True)
         host.write(grants, yaml.safe_dump({"github_app": derived}))
-        helper = shlex.join([str(self.bin / "git-credential-github-app"), "--config", str(grants),
-                             "--mode", DEPLOY_MODE])
+        # The helper by its Git name, as every checkout stores it; this unit's PATH does not lead
+        # with a release, so the fetch puts the running one's scripts first.
+        path = os.pathsep.join([str(self.bin), os.environ.get("PATH", os.defpath)])
         if not Path(repo, ".git").exists():
             _ = self.run(["git", "init", "--quiet", repo])
-        _ = self.run(["git", "-C", repo, "-c", "credential.helper=", "-c", f"credential.helper=!{helper}",
+        _ = self.run(["env", f"PATH={path}", "git", "-C", repo, "-c", "credential.helper=",
+                      "-c", f"credential.helper={credential_helper(grants, DEPLOY_MODE)}",
                       "-c", "credential.useHttpPath=true", "fetch", "--quiet",
                       f"https://github.com/{source['repository']}.git", source.get("branch", "main")])
         _ = self.run(["git", "-C", repo, "checkout", "--quiet", "--force", "--detach", "FETCH_HEAD"])

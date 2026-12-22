@@ -4,6 +4,8 @@ import json
 import logging
 import os
 import re
+import shlex
+import shutil
 import signal
 import sys
 import traceback
@@ -241,6 +243,39 @@ def release_tools() -> tuple[dict[str, Path], list[str]]:
     return {name: bin_dir / name for name in ("ruff", "basedpyright", "python")}, [
         sys.executable, "-m", "krepis.router",
     ]
+
+
+#: The GitHub App credential helper the release installs. Git runs a `credential.helper` value that
+#: is neither absolute nor `!`-led as `git credential-<value>`, found on PATH (gitcredentials(7)),
+#: so a stored value names no release's directory and no pruned release can leave it dangling.
+CREDENTIAL_PROGRAM = "git-credential-github-app"
+
+
+def credential_helper(grants: Path, mode: str) -> str:
+    """The one `credential.helper` value Praxis gives Git: the App helper by its Git name, reading
+    `grants` in `mode`, resolved on the PATH of the process that runs Git."""
+    return shlex.join([CREDENTIAL_PROGRAM.removeprefix("git-credential-"), "--config", str(grants),
+                       "--mode", mode])
+
+
+def helper_program(value: str, path: str | None = None) -> Path | None:
+    """Pure but for the file system. The executable Git runs for a `credential.helper` value, found
+    as Git finds it (a `!` shell snippet's first word, an absolute path, else `git-credential-<name>`
+    on `path`, default this process's PATH), or None when there is none to run."""
+    try:
+        words = shlex.split(value.removeprefix("!"))
+    except ValueError:
+        return None
+    if not words:
+        return None
+    program = words[0]
+    if value.startswith("!") and "/" not in program:
+        found = shutil.which(program, path=path)
+    elif value.startswith("!") or Path(program).is_absolute():
+        found = program if os.path.isfile(program) and os.access(program, os.X_OK) else None
+    else:
+        found = shutil.which("git-credential-" + program, path=path)
+    return Path(found) if found else None
 
 
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
