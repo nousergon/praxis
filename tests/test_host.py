@@ -64,13 +64,16 @@ CONFIG: dict[str, object] = {
     "heartbeat_destination": f"s3://{FIXTURE}/heartbeat/",
     "heartbeat_metric": {"namespace": f"{FIXTURE}/Infra", "name": "praxis_heartbeat"},
     "intake": {"ready_label": "ready", "priority_labels": ["P0", "P1"], "stale_after_hours": 48},
-    "interfaces": {"gate_toolchain": "/srv/toolchain/bin"},
+    "interfaces": {"gate_toolchain": "/srv/toolchain/bin", "router_registry": "/srv/router/registry.yaml"},
     "routes": {"example/app": {"public": True, "gate": {"steps": ["publication"]}},
                "example/ops": {"base": "develop", "queue": True}},
     "excluded": {"example/trading": "propose-only"},
     "runner": RUNNER,
     "adapters": {"timeout_seconds": 840},
 }
+
+
+INTERFACES = cast(dict[str, str], CONFIG["interfaces"])
 
 
 def write(tmp_path: Path, config: dict[str, object]) -> Path:
@@ -118,6 +121,66 @@ def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
     short = write(tmp_path, {**CONFIG, "runner": {**RUNNER, "lease_seconds": 600}})
     assert host.main(["--config", str(short), "config", "check"]) == 1
     assert "lease must cover all four command timeouts" in capsys.readouterr().err
+
+
+def test_the_resolver_reads_the_operators_router_registry_never_a_state_root_default(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The router's own registry file is the one home of its rows: a host that names none is
+    refused, and the native adapters pass exactly the named file and the router's address and
+    credential name. A router address in the clear off this host, or a credential name that is not an
+    identifier, is refused."""
+    router = {"base_url": "https://router.example.test:8443", "credential_secret": "FIXTURE_CONSUMER"}
+    path = write(tmp_path, {**CONFIG, "adapters": {"timeout_seconds": 840, "router": router}})
+    native = host.runtime(host.load(path), ["praxis"])["native"]
+    assert native["router_registry"] == INTERFACES["router_registry"]
+    assert native["router"] == router
+    missing = write(tmp_path, {**CONFIG, "interfaces": {"gate_toolchain": "/srv/toolchain/bin"}})
+    assert host.main(["--config", str(missing), "config", "check"]) == 1
+    assert "interfaces.router_registry: Field required" in capsys.readouterr().err
+    remote = write(tmp_path, {**CONFIG, "adapters": {"timeout_seconds": 840, "router": {
+        **router, "base_url": "http://router.example.test"}}})
+    assert host.main(["--config", str(remote), "config", "check"]) == 1
+    assert "a router address is https, or http to this host's loopback" in capsys.readouterr().err
+    path_name = write(tmp_path, {**CONFIG, "adapters": {"timeout_seconds": 840, "router": {
+        **router, "credential_secret": "/fixture/router/key"}}})
+    assert host.main(["--config", str(path_name), "config", "check"]) == 1
+    assert "a router credential is named by an identifier" in capsys.readouterr().err
+
+
+def own_receipts_host(tmp_path: Path, rows: dict[str, dict[str, Any]], router: bool = True) -> Path:
+    """A host whose `own` dollar line reads only Praxis's own receipts, read by `rows`."""
+    line = {"source": "own_receipts", "monthly_line_usd": 20.0, "reserve_usd": 0.0, "max_age_hours": 1}
+    budget = {"pacing": {"pace_cap_percent": 80, "pace_hours": 120, "daily_allowance_points": 7},
+              "plan_usage": f"s3://{FIXTURE}/plan.json",
+              "credit": {"snapshot": f"s3://{FIXTURE}/credit.json", "ceiling_microusd": 1,
+                         "period_start_day": 1},
+              "lines": {"own": line}}
+    adapters: dict[str, object] = {"timeout_seconds": 840}
+    if router:
+        adapters["router"] = {"base_url": "https://router.example.test", "credential_secret": "FIXTURE"}
+    models = {**cast(dict[str, Any], RUNNER["models"]), **rows}
+    return write(tmp_path, {**CONFIG, "signals": {"budget": budget}, "adapters": adapters,
+                            "runner": {**RUNNER, "models": models}})
+
+
+CHAT_ROW = {"family": "h", "transport": "chat", "meter": "spend", "meter_key": "own",
+            "visibility": ["public"], "target": "routed-model", "provider": "litellm", "max_tokens": 8192}
+
+
+@pytest.mark.parametrize(("rows", "router"), [
+    ({"a": CHAT_ROW, "b": CHAT_ROW}, True),
+    ({"a": {**CHAT_ROW, "transport": "credit"}}, True),
+    ({"a": CHAT_ROW}, False),
+    ({}, True),
+])
+def test_own_receipts_on_a_shared_line_or_off_the_routers_credential_is_refused(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], rows: dict[str, dict[str, Any]],
+        router: bool) -> None:
+    """Praxis's own receipts are the whole spend only on a line one routed chat row reads on Praxis's
+    own router credential; on a shared line each row would spend the other's credit unseen."""
+    host.load(own_receipts_host(tmp_path, {"a": CHAT_ROW}))
+    assert host.main(["--config", str(own_receipts_host(tmp_path, rows, router)), "config", "check"]) == 1
+    assert "own_receipts line own must be the spend line of exactly one chat row" in capsys.readouterr().err
 
 
 def test_config_check_names_every_combination_no_drafter_or_reviewer_covers(
@@ -174,7 +237,7 @@ def test_config_check_refuses_a_missing_commit_identity(
 @pytest.mark.parametrize("key", ["measure_tools", "router_command"])
 def test_config_check_names_the_removed_release_tool_key(
         tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str) -> None:
-    path = write(tmp_path, {**CONFIG, "interfaces": {"gate_toolchain": str(tmp_path), key: "obsolete"}})
+    path = write(tmp_path, {**CONFIG, "interfaces": {**INTERFACES, key: "obsolete"}})
     assert host.main(["--config", str(path), "config", "check"]) == 1
     result = json.loads(capsys.readouterr().err)
     assert result["valid"] is False and f"interfaces.{key}: Extra inputs are not permitted" in result["error"]
@@ -1062,7 +1125,7 @@ def test_qualify_names_each_missing_interface_and_checkout(
     path = write(tmp_path, CONFIG)
     answer = host.qualify(host.load(path), path)
     assert answer["qualified"] is False
-    assert {"gate_toolchain", "measure_tools.ruff"} <= set(answer["missing"])
+    assert {"gate_toolchain", "router_registry", "measure_tools.ruff"} <= set(answer["missing"])
     assert "checkout example/app: configured checkout is not a readable repository" in answer["missing"]
 
 
@@ -1095,12 +1158,15 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
     runner = {**RUNNER, "models": {"m": {**ROW, "family": "f", "draft": ["low"], **agent},
                                   "r": {**ROW, "family": "g", **agent}}}
     repo = "example/app"
+    registry = tmp_path / "registry.yaml"
+    registry.write_text("")
     checkout_root = repository(tmp_path / "repos" / "app", host.checkout_url(repo))
     for field, value in COMMIT_IDENTITY.items():
         subprocess.run(["git", "-C", str(checkout_root), "config", f"user.{field}", value], check=True)
     path = write(release / "config", {**CONFIG, "state_root": str(tmp_path), "runner": runner,
                                      "routes": {repo: {}},
-                                     "interfaces": {"gate_toolchain": str(tmp_path)}})
+                                     "interfaces": {"gate_toolchain": str(tmp_path),
+                                                    "router_registry": str(registry)}})
     def policy_ready(_config: host.HostConfigSpec, _repo: str) -> None:
         pass
 
@@ -1188,6 +1254,8 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
     tools.mkdir()
     (tools / "agent").touch(mode=0o755)
     (tools / "unusable").touch(mode=0o644)
+    registry = tmp_path / "registry"  # a directory: no registry file the resolver can read
+    registry.mkdir()
     app = repository(root / "repos" / "app", host.checkout_url("example/app"))
     ops = repository(root / "repos" / "ops", host.checkout_url("example/other"))
     for checkout_root in (app, ops):
@@ -1197,13 +1265,14 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
     agent = {"draft_argv": [str(tools / "agent")], "review_argv": [str(tools / "agent")]}
     models = {"m": {**runner["models"]["m"], **agent, "review_argv": [str(tmp_path / "gone")]},
               "r": {**runner["models"]["r"], **agent, "review_argv": [str(tools / "unusable")]}}
-    interfaces = {"gate_toolchain": str(release_bin / "ruff"),
+    interfaces = {"gate_toolchain": str(release_bin / "ruff"), "router_registry": str(registry),
                   "services": ["proxy.service"]}
     config = {**CONFIG, "state_root": str(root), "runner": {**runner, "models": models},
               "interfaces": interfaces}
     path = write(tmp_path, config)
     answer = host.qualify(host.load(path), path, is_active=lambda unit: False)
     assert answer["missing"] == ["model m.review_argv", "model r.review_argv", "gate_toolchain",
+                                 "router_registry",
                                  "checkout example/ops: configured checkout has a different origin",
                                  "service proxy.service"]
     subprocess.run(["git", "-C", str(root / "repos" / "ops"), "remote", "set-url", "origin",
@@ -1211,6 +1280,8 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
     for row in models.values():
         row["review_argv"] = [str(tools / "agent")]
     interfaces["gate_toolchain"] = str(tools)
+    registry.rmdir()
+    registry.write_text("")
     answer = host.qualify(host.load(write(tmp_path, config)), path, is_active=lambda unit: True)
     assert answer["qualified"] is False and answer["missing"][0].startswith("landing: ")
 

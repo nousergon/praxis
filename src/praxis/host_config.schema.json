@@ -28,6 +28,9 @@
           "title": "Gate Permit Wait Seconds",
           "type": "integer"
         },
+        "router": {
+          "$ref": "#/$defs/RouterSettings"
+        },
         "router_context": {
           "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
           "title": "Router Context",
@@ -573,6 +576,11 @@
           "title": "Gate Toolchain",
           "type": "string"
         },
+        "router_registry": {
+          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+          "title": "Router Registry",
+          "type": "string"
+        },
         "services": {
           "items": {
             "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
@@ -583,7 +591,8 @@
         }
       },
       "required": [
-        "gate_toolchain"
+        "gate_toolchain",
+        "router_registry"
       ],
       "title": "Interfaces",
       "type": "object"
@@ -893,6 +902,28 @@
       "title": "RouteGate",
       "type": "object"
     },
+    "RouterSettings": {
+      "additionalProperties": false,
+      "description": "The router a routed `chat` target is called through (`chat.Router`): its OpenAI-compatible\nbase address, which the resolver is given and its resolved route must name, and the name of\nPraxis's own router credential, which the resolver admits the route with and the call sends.\nThe router owns where that name is kept; its value never enters configuration.",
+      "properties": {
+        "base_url": {
+          "pattern": "^(?:https://[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000/?#@]+|http://(?:localhost|127\\.0\\.0\\.1|\\[::1\\])(?::[0-9]+)?)(?:/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000?#]*)?(?![\\s\\S])",
+          "title": "Base Url",
+          "type": "string"
+        },
+        "credential_secret": {
+          "pattern": "^[A-Za-z0-9_]{1,128}(?![\\s\\S])",
+          "title": "Credential Secret",
+          "type": "string"
+        }
+      },
+      "required": [
+        "base_url",
+        "credential_secret"
+      ],
+      "title": "RouterSettings",
+      "type": "object"
+    },
     "RunnerSettings": {
       "additionalProperties": false,
       "description": "The runner's settings. The key set is closed here; each value's rules stay with its owner\n(`run.runner`, `models.table`, `work_policy.load`, `budget`), which `praxis config check` runs.",
@@ -1047,7 +1078,7 @@
     },
     "SpendLine": {
       "additionalProperties": false,
-      "description": "One model row's monthly dollar line (UTC calendar month) and where its reading is published.\n`provider_billing` reads one object of the provider's billed cents for the month;\n`expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line.",
+      "description": "One model row's monthly dollar line (UTC calendar month) and where its reading is published.\n`provider_billing` reads one object of the provider's billed cents for the month;\n`expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line;\n`own_receipts` reads nothing outside Praxis: valid only where Praxis's own receipts are the whole\nspend on the line, one routed chat row on Praxis's exclusive router credential (`_own_receipts`),\nso no other consumer spends on it and the row's receipts are the whole reading.",
       "properties": {
         "max_age_hours": {
           "exclusiveMinimum": 0,
@@ -1078,7 +1109,8 @@
         "source": {
           "enum": [
             "provider_billing",
-            "expense_rollup"
+            "expense_rollup",
+            "own_receipts"
           ],
           "title": "Source",
           "type": "string"
@@ -1086,7 +1118,6 @@
       },
       "required": [
         "source",
-        "reading",
         "monthly_line_usd",
         "reserve_usd",
         "max_age_hours"

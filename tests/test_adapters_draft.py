@@ -585,7 +585,7 @@ def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
-class _Replay(Adapters):
+class Replay(Adapters):
     """The runner's adapters, whose draft step answers with a real adapter's draft result."""
 
     def __init__(self, draft: dict[str, Any]) -> None:
@@ -631,7 +631,7 @@ def test_a_draft_refused_before_its_first_call_is_unclaimed_not_needs_fix(
     # Its own reason, never "credit closed": the provider refused nothing.
     assert result["unclaim"] is True and result["reason"] == SPEND_SHARE_WAIT
     ledger.admit(issue())
-    assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "budget_stop"
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS).once() == "budget_stop"
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
     assert _spend_stops(ledger) == {"codex:spend_share_wait": 1}
@@ -646,7 +646,7 @@ def test_a_draft_stopped_at_the_line_after_calls_is_uncounted(
     result = _spend_line_draft(repository, monkeypatch, [WRITE])
     assert result["reason"] == SPEND_LINE_STOP and "unclaim" not in result
     ledger.admit(issue())
-    assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS).once() == "needs_fix"
     assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "spend_line_stopped"
     assert _spend_stops(ledger) == {"codex:spend_line_stopped": 1}
     keys = [("example/project", 1)]

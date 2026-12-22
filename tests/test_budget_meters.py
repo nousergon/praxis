@@ -191,6 +191,8 @@ def test_host_meters_read_each_configured_reading_and_an_unreadable_one_is_unkno
 
 
 @pytest.mark.parametrize("line", [
+    {**LINE, "source": "own_receipts"},
+    {k: v for k, v in LINE.items() if k != "reading"},
     {**LINE, "provider": "example"},
     {k: v for k, v in ROLLUP.items() if k != "provider"},
     {**ROLLUP, "reading": f"s3://{BUCKET}/rollup.json"},

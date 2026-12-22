@@ -384,7 +384,7 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "worktrees": str(root / "worktrees"),
         "trace_spool": str(root / "trace-spool"),
         "gate_runs_spool": str(root / GATE_RUNS),
-        "router_registry": str(root / "model-registry.yaml"),
+        "router_registry": interfaces["router_registry"],
         "gate_toolchain": interfaces["gate_toolchain"],
         "github": {"tracker_repo": config["tracker"], "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API),
@@ -896,6 +896,8 @@ def qualify(config: HostConfigSpec, path: Path, *,
                               else need.is_file() and os.access(need, os.X_OK)))
     if not Path(interfaces["gate_toolchain"]).is_dir():
         missing.append("gate_toolchain")
+    if not Path(interfaces["router_registry"]).is_file():
+        missing.append("router_registry")
     for repo in config["routes"]:  # the identity `checkout` established, re-read as the worker
         try:
             adapters.verify_checkout(checkout_path(config, repo), checkout_url(repo),
