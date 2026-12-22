@@ -50,6 +50,7 @@ from praxis.models import Meter, argv, uncapped_until
 from praxis.process import (
     GITHUB_STEPS,
     STDOUT_BYTES,
+    STEP_END,
     UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
     child_environment,
@@ -238,6 +239,8 @@ class CommandAdapters:
         # model step: every other child gets the bare environment.
         extra = (self.github_token_env,) if step in GITHUB_STEPS and self.github_token_env else ()
         env = child_environment(extra)
+        # The step's end, set once here: the adapter cuts its children before this kill.
+        env[STEP_END] = f"{time.time() + self.timeout_seconds:.3f}"
         if extra and self.landing is not None:
             env[extra[0]] = self.landing.github_token(step, payload)
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as request:
