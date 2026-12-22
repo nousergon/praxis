@@ -79,12 +79,14 @@ from praxis.records import (
     HostConfigSpec,
     app_grants,
     declared_conditions,
+    github_login,
     schema,
     validated,
 )
 from praxis.run import (
     LandingCallbacks,
     LandingRoute,
+    coverage_gaps,
     draft_order,
     drafting_rows,
     eligible_drafters,
@@ -367,7 +369,8 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "router_registry": interfaces["router_registry"],
         "gate_toolchain": interfaces["gate_toolchain"],
         "github": {"tracker_repo": config["tracker"], "token_env": TOKEN_ENV,
-                   "api": config.get("github_api", github.API)},
+                   "api": config.get("github_api", github.API),
+                   "login": github_login(config["commit_identity"])},
         **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
@@ -426,12 +429,17 @@ def check(path: Path) -> dict[str, Any]:
     previous = os.environ.get(DSN_ENV)
     os.environ[DSN_ENV] = previous or "postgresql://"
     try:
-        for lane in lanes:
-            runner(document, argparse.Namespace(config=path, lane=lane, item=None, canary=None, probe=None))
+        built = [runner(document, argparse.Namespace(config=path, lane=lane, item=None, canary=None,
+                                                     probe=None)) for lane in lanes]
     finally:
         if previous is None:
             del os.environ[DSN_ENV]
-    return {"valid": True, "routes": len(config["routes"]), "lanes": lanes[1:]}
+    # Every combination an item may have, and whether a drafter, and where it needs one a reviewer of
+    # another family, may take it (`run.coverage_gaps`). `config check` refuses on any; qualification,
+    # which a deploy runs, reports them without refusing a release.
+    whole = built[0]
+    return {"valid": True, "routes": len(config["routes"]), "lanes": lanes[1:],
+            "uncovered": coverage_gaps(whole.models, whole.configured, whole.reviewers)}
 
 
 def aws(service: str, region: str) -> object:
@@ -533,11 +541,13 @@ def queue_routes(config: HostConfigSpec) -> dict[str, LandingRoute]:
         repo = str(payload["repo"])
         message = adapters.commit_message(payload, dict(config["routes"][repo]))
         return policy.land(redline_policy(config), repo_transport(config, repo), payload,
-                           root=checkout_path(config, repo), message=message)
+                           root=checkout_path(config, repo), message=message,
+                           own=github_login(config["commit_identity"]))
 
     def state(payload: dict[str, Any]) -> dict[str, Any]:
         repo = str(payload["repo"])
-        return policy.state(repo_transport(config, repo), payload, root=checkout_path(config, repo))
+        return policy.state(repo_transport(config, repo), payload, root=checkout_path(config, repo),
+                            own=github_login(config["commit_identity"]))
 
     return {repo: LandingRoute(policy=lambda payload: authorize(config, payload), land=land, state=state)
             for repo, route in config["routes"].items() if route.get("queue")}
@@ -1101,6 +1111,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (OSError, ValueError) as error:
             # A refusal names each failed field and rule, never the value (`records.refusal`).
             print(json.dumps({"valid": False, "error": str(error)}), file=sys.stderr)
+            return 1
+        if result.get("uncovered"):
+            # Each combination no drafter, or no other-family reviewer where one is needed, takes.
+            error = "uncovered combinations: " + "; ".join(result["uncovered"])
+            print(json.dumps({"valid": False, "error": error}), file=sys.stderr)
             return 1
         print(json.dumps(result, sort_keys=True))
         return 0

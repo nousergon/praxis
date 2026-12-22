@@ -43,6 +43,8 @@ class Adapters:
         self.checks = checks
         self.effects: list[str | tuple[str, object]] = []
         self.pull_state = "merged"
+        #: What the exact range's red-line classification found (`policy.landing_red_lines`).
+        self.red_lines: list[int] | None = []
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         self.effects.append(step)
@@ -67,7 +69,7 @@ class Adapters:
                     "family": "anthropic", "proposal_checked": bool(payload.get("proposal")),
                     "findings": self.findings}
         if step == "check":
-            return {"head": payload.get("head", HEAD), "passed": self.checks}
+            return {"head": payload.get("head", HEAD), "passed": self.checks, "red_lines": self.red_lines}
         if step == "redesign":
             return {"issue": payload["tracker_issue"] + 100}
         if step == "land":
@@ -75,7 +77,8 @@ class Adapters:
             return {"head": payload.get("head", HEAD), "pending_merge": True,
                     "pull": adoption["pull"] if adoption else 3,
                     "url": "https://github.example.test/example/project/pull/3",
-                    "auto_merge": True, "repo": "example/project", "target": "stage"}
+                    "auto_merge": True, "red_lines": self.red_lines, "repo": "example/project",
+                    "target": "stage"}
         if step == "state":
             adoption = payload.get("adopt")
             return {"state": self.pull_state, **({"head": adoption["head"]} if adoption else {})}
@@ -675,6 +678,41 @@ def test_adopted_low_item_can_land_on_checks_without_a_reviewer(ledger: Ledger) 
     assert runner.once() == "landed"
     assert adapters.effects == ["budget", "draft", "check", "land", "state"]
     assert ledger.get(item.repo, item.issue)["history"][3]["evidence"]["verdict"] == "waived"
+
+
+@pytest.mark.parametrize(("marks", "found"), [
+    (("red_line",), []), (("unclassified",), []), ((), [1]), ((), None)])
+def test_a_low_red_line_item_is_reviewed_before_it_lands(
+        ledger: Ledger, marks: tuple[str, ...], found: list[int] | None) -> None:
+    """2026-12-22: the review waiver freed whole complexities whatever the item's marks, so a low
+    red-line item landed with no model review before the person's merge. An item marked a red line
+    is never review-free; a waived item whose exact range the check finds crossing a red line (or
+    cannot classify) is reviewed by another family before it lands. Neither is handed to GitHub's
+    merge."""
+    ledger.admit(issue(complexity="low", marks=marks))
+    adapters = Adapters()
+    adapters.red_lines, adapters.pull_state = found, "open"
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
+                    reviewers=["claude-api"])
+    assert runner.once() == "pending_merge"
+    assert "review" in adapters.effects
+    assert adapters.effects.index("review") < adapters.effects.index("land")
+    row = ledger.get("example/project", 1)
+    reviewed = next(entry for entry in row["history"] if entry["stage"] == "reviewed")
+    assert reviewed["evidence"]["verdict"] == "pass" and reviewed["evidence"]["family"] == "anthropic"
+    assert row["receipt"]["auto_merge"] is False and row["receipt"]["red_lines"] == (found or [3])
+
+
+def test_a_low_item_whose_range_crosses_no_red_line_still_lands_on_checks_alone(ledger: Ledger) -> None:
+    """Non-red-line rules are unchanged: a low item that crosses no red line needs no review and is
+    handed to GitHub's merge."""
+    ledger.admit(issue(complexity="low"))
+    adapters = Adapters()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"],
+                    reviewers=["claude-api"])
+    assert runner.once() == "landed"
+    assert adapters.effects == ["budget", "draft", "check", "land", "state"]
+    assert ledger.get("example/project", 1)["receipt"]["auto_merge"] is True
 
 
 def test_an_adoptions_failed_land_is_never_reconciled_as_a_landing_it_opened(ledger: Ledger) -> None:

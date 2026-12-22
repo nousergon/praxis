@@ -210,8 +210,8 @@ def test_an_engine_with_nothing_ready_pages_the_stall_from_its_last_landing(ledg
 
 
 @pytest.mark.parametrize(("receipt", "armed"), [
-    ({"auto_merge": True}, True), ({"auto_merge": False}, False),
-    ({"auto_merge": True, "reviewed_red_line": True}, False)])
+    ({"auto_merge": True, "red_lines": []}, True), ({"auto_merge": False, "red_lines": []}, False),
+    ({"auto_merge": True, "red_lines": [1]}, False), ({"auto_merge": True}, False)])
 def test_an_armed_pull_request_stuck_at_pending_merge_pages_after_six_hours(
         ledger: Ledger, receipt: dict[str, Any], armed: bool) -> None:
     """2026-12-22: an own pull request handed to auto-merge sat at pending_merge for over five hours
@@ -233,6 +233,103 @@ def test_an_armed_pull_request_stuck_at_pending_merge_pages_after_six_hours(
         assert "pending-merge-armed-stuck" in paged
     else:
         assert found["pending_merge_armed_oldest_minutes"] == 0 and "pending-merge-armed-stuck" not in paged
+
+
+def test_a_hold_github_did_not_confirm_pages_at_once(ledger: Ledger) -> None:
+    """Codex on #181: a red line GitHub may still merge on its own must page, not wait out the
+    three-day pending-merge alarm. A state pass whose hold GitHub did not confirm
+    (`github.HoldUnconfirmed`) keeps the item waiting with that reason; the next tick pages
+    `merge-hold-unconfirmed` naming it, and a confirmed hold clears it."""
+    from praxis.github import HoldUnconfirmed
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue(1))
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=7, receipt={"repo": "example/project", "red_lines": [1]})
+
+    def unconfirmed(_: dict[str, Any]) -> dict[str, Any]:
+        raise HoldUnconfirmed("GitHub did not remove the pull request from its merge queue")
+    ledger.settle_merges(unconfirmed)
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["merge_hold_unconfirmed"] == 1 and detail["merge_hold_unconfirmed"] == "example/project#1."
+    assert "merge-hold-unconfirmed" in keys(default_conditions(), found)
+    ledger.execute("UPDATE praxis.issue_ledger SET receipt=receipt-'inspected'")
+    ledger.settle_merges(lambda _: {"state": "open"})
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["merge_hold_unconfirmed"] == 0
+
+
+@pytest.mark.reason("unapproved_merge")
+@pytest.mark.parametrize("path", ["merged_while_held", "merged_after_unconfirmed_hold"])
+def test_a_held_pull_request_github_merged_is_parked_and_paged_never_landed(
+        ledger: Ledger, path: str) -> None:
+    """Codex on #181: a red line Praxis's own identity merged while Praxis was holding it, or after a
+    hold GitHub never confirmed (`github.held_merged`), landed with no person's approval. It is
+    never reported held or landed: the item is parked `unapproved_merge` for a person and
+    `unapproved-merge` pages naming it."""
+    from praxis.github import HoldUnconfirmed
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue(1))
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=7, receipt={"repo": "example/project", "red_lines": [1],
+                                                             "url": "https://example.test/pull/7"})
+    if path == "merged_while_held":
+        ledger.settle_merges(lambda _: {"state": "unapproved_merge"})
+    else:
+        def unconfirmed(_: dict[str, Any]) -> dict[str, Any]:
+            raise HoldUnconfirmed("GitHub did not remove the pull request from its merge queue")
+        ledger.settle_merges(unconfirmed)
+        ledger.execute("UPDATE praxis.issue_ledger SET receipt=receipt-'inspected'")
+        ledger.settle_merges(lambda _: {"state": "unapproved_merge"})
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix" and row["reason"].startswith("unapproved_merge: ")
+    assert row["history"][-1]["reason_code"] == "unapproved_merge"
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["unapproved_merges"] == 1 and detail["unapproved_merges"] == "example/project#1."
+    assert "unapproved-merge" in keys(default_conditions(), found)
+
+
+def test_a_held_pull_request_a_person_merged_lands_with_their_login_and_never_pages(ledger: Ledger) -> None:
+    """Codex on #181 at 71272f41: after a hold GitHub never confirmed, the ledger called any merge
+    unapproved without reading who merged it, so a red line Brian approved and queued himself paged
+    `unapproved-merge`. The state step reads who (`github.held_merged`): a person's queue entry
+    waits with their login, and their merge lands with it; neither pages."""
+    from praxis.github import HoldUnconfirmed
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue(1))
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=7, receipt={"repo": "example/project", "red_lines": [1],
+                                                             "url": "https://example.test/pull/7"})
+
+    def unconfirmed(_: dict[str, Any]) -> dict[str, Any]:
+        raise HoldUnconfirmed("who put the pull request in the merge queue is unreadable")
+
+    def again(answer: dict[str, Any]) -> None:
+        ledger.execute("UPDATE praxis.issue_ledger SET receipt=receipt-'inspected'")
+        ledger.settle_merges(lambda _: answer)
+
+    ledger.settle_merges(unconfirmed)
+    again({"state": "open", "handoff": "a-person",
+           "reason": "handed off: a-person handed it to GitHub's merge"})
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "pending_merge" and row["reason"].startswith("handed off: a-person")
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["merge_hold_unconfirmed"] == 0 and found["unapproved_merges"] == 0
+    ledger.execute("UPDATE praxis.issue_ledger SET receipt=receipt-'inspected'")
+    ledger.settle_merges(unconfirmed)
+    again({"state": "merged", "merged_by": "a-person", "reason": "merged by a-person"})
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "landed" and row["reason"] == "merged by a-person"
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["unapproved_merges"] == 0 and "unapproved-merge" not in keys(default_conditions(), found)
 
 
 def test_a_failed_pull_request_read_does_not_clear_pending_unread(ledger: Ledger) -> None:

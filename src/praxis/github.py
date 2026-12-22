@@ -33,7 +33,8 @@ API = "https://api.github.com"
 #: A pull request's merge state as the ledger acts on it. `open` is still waiting; `checks_red` (a
 #: required check failed) and `unknown` are refusals, never a landing; `conflicted` was marked
 #: superseded, its auto-merge off, because it could not take its base.
-PullState = Literal["merged", "closed", "ejected", "checks_red", "conflicted", "open", "unknown"]
+PullState = Literal["merged", "closed", "ejected", "checks_red", "conflicted", "open", "unknown",
+                    "unapproved_merge"]
 #: The comment on a pull request which conflicts with its base: Praxis turned its auto-merge off and
 #: drafts the item again; posted once, so a retried pass does not repeat it.
 SUPERSEDED = "superseded: merge_conflicted"
@@ -232,10 +233,9 @@ DISABLE_AUTO_MERGE = ("mutation($id: ID!) { disablePullRequestAutoMerge(input: {
 ALREADY_MERGEABLE = re.compile(r".*\bis in clean status\b.*", re.IGNORECASE)
 
 
-def stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
-    """Turn auto-merge off on a pull request that has it on. GitHub keeps auto-merge on when someone
-    with write access pushes a new head, so a landing whose head moved past its reviewed commit is
-    stopped here before it can merge unreviewed work."""
+def _stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
+    """Turn auto-merge off on a pull request that has it on, confirmed by GitHub's answer. Called
+    only by `release`, which first decides whose auto-merge it is."""
     node = pull.get("node_id")
     if not _is_dict(pull.get("auto_merge")):
         return
@@ -249,6 +249,138 @@ def stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
     if (not _is_dict(answer) or answer.get("errors") or not _is_dict(request)
             or "autoMergeRequest" not in request or request["autoMergeRequest"] is not None):
         raise GitHubError("GitHub did not turn off auto-merge")
+
+
+#: Takes a pull request out of its branch's merge queue (GraphQL only: REST has no dequeue).
+DEQUEUE_PULL_REQUEST = ("mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) "
+                        "{ mergeQueueEntry { id } } }")
+
+
+class HoldUnconfirmed(GitHubError):
+    """GitHub did not confirm that a held pull request is out of its merge: the hold is not done,
+    so the state step fails, the item keeps waiting and `merge_hold_unconfirmed` pages."""
+
+
+#: The state a held pull request reads when Praxis's own identity merged it, or had it merged, while
+#: Praxis held it: a red line, or an unclassified range, landed with no person's approval.
+UNAPPROVED_MERGE = "unapproved_merge"
+#: Leads a held pull request's wait reason when a person, not Praxis, armed its auto-merge or put it
+#: in the merge queue: the person's handoff, which the hold leaves alone and never pages.
+HANDED_OFF = "handed off: "
+
+
+def _login(user: object) -> str | None:
+    """The login of a GitHub user object (an actor, `merged_by`, `enabled_by`), or None unread."""
+    login = user.get("login") if _is_dict(user) else None
+    return login if isinstance(login, str) and login else None
+
+
+def held_merged(pull: dict[str, Any], own: str) -> dict[str, Any]:
+    """The state answer for a held pull request GitHub reports merged, by who merged it
+    (`merged_by`): Praxis's own identity `own` is `UNAPPROVED_MERGE`; anyone else is a person's
+    handoff, merged and recorded with their login. Who it was unread, or no `own` to compare with,
+    raises `HoldUnconfirmed`: neither landed nor called unapproved on a guess."""
+    who = _login(pull.get("merged_by"))
+    if who is None or not own:
+        raise HoldUnconfirmed("who merged the held pull request is unreadable")
+    if who == own:
+        return {"state": UNAPPROVED_MERGE, "reason": "Praxis's own identity merged it while Praxis held it"}
+    return {"state": "merged", "merged_by": who, "reason": f"merged by {who}"}
+
+
+def release(transport: Transport, *, repo: str, number: int, pull: dict[str, Any], own: str,
+            queue: bool) -> tuple[bool, str]:
+    """The one way Praxis takes a pull request back from GitHub's merge: auto-merge turned off and,
+    with `queue`, its merge-queue entry removed (the asynchronous merge enqueues with no auto-merge
+    request to turn off). Only what Praxis's own login `own` did is undone: auto-merge another
+    login turned on (`enabled_by`), or an entry another login made (the latest
+    `added_to_merge_queue` actor), is that person's handoff and is left. An actor that cannot be
+    read, or no `own` to compare with, raises `HoldUnconfirmed` before anything is undone; so does
+    an undo GitHub does not confirm. GitHub keeps auto-merge on when someone with write access
+    pushes a new head, so the state steps release a head that moved past its reviewed commit, a
+    red check and a conflict here too. Returns whether anything was undone, and the login of a
+    person whose handoff was left ("" when none). `pull` reads auto-merge off once it is."""
+    acted, handoff = False, ""
+    request = pull.get("auto_merge")
+    if _is_dict(request):
+        enabler = _login(request.get("enabled_by"))
+        if enabler is None or not own:
+            raise HoldUnconfirmed("who turned on auto-merge is unreadable")
+        if enabler == own:
+            acted = True
+            try:
+                _stop_auto_merge(transport, pull=pull)
+            except GitHubError as exc:
+                raise HoldUnconfirmed(str(exc), exc.status) from None
+            pull["auto_merge"] = None
+        else:
+            handoff = enabler
+    if queue:
+        place, enqueuer = _merge_queue_entry(transport, repo, number)
+        if place == "queued":
+            if enqueuer is None or not own:
+                raise HoldUnconfirmed("who put the pull request in the merge queue is unreadable")
+            if enqueuer == own:
+                acted = True
+                _dequeue(transport, pull)
+            else:
+                handoff = handoff or enqueuer
+    return acted, handoff
+
+
+def hold(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
+         own: str) -> dict[str, Any] | None:
+    """Hold an open pull request for a person: `release` of everything Praxis's own login `own`
+    handed to GitHub's merge, auto-merge and merge-queue entry. A person's handoff is left,
+    answered open with `HANDED_OFF` and their login. Unconfirmed raises `HoldUnconfirmed`. Returns
+    None when held; the state answer (`held_merged`) when GitHub merged it while it was being held,
+    read again after any step that acted or failed; the handoff answer otherwise. One already
+    merged when read is not held here: the caller's state read settles it with `held_merged`."""
+    if pull.get("merged") is True:
+        return None
+    try:
+        acted, handoff = release(transport, repo=repo, number=number, pull=pull, own=own, queue=True)
+    except GitHubError as exc:
+        merged = _merged_read(transport, repo, number)
+        if merged is not None:
+            return held_merged(merged, own)
+        if isinstance(exc, HoldUnconfirmed):
+            raise
+        raise HoldUnconfirmed("GitHub did not confirm the hold", exc.status) from None
+    merged = _merged_read(transport, repo, number) if acted else None
+    if merged is not None:
+        return held_merged(merged, own)
+    if handoff:
+        return {"state": "open", "handoff": handoff,
+                "reason": f"{HANDED_OFF}{handoff} handed it to GitHub's merge"}
+    return None
+
+
+def _dequeue(transport: Transport, pull: dict[str, Any]) -> None:
+    node = pull.get("node_id")
+    if not isinstance(node, str) or not node:
+        raise HoldUnconfirmed("the pull request was not returned")
+    answer = transport("POST", "/graphql", {"query": DEQUEUE_PULL_REQUEST, "variables": {"id": node}})
+    # Confirmed out only by GitHub's own answer: the mutation's removed queue entry, and no error.
+    data = answer.get("data") if _is_dict(answer) else None
+    removed = data.get("dequeuePullRequest") if _is_dict(data) else None
+    entry = removed.get("mergeQueueEntry") if _is_dict(removed) else None
+    if not _is_dict(answer) or answer.get("errors") or not _is_dict(entry) or not entry.get("id"):
+        raise HoldUnconfirmed("GitHub did not remove the pull request from its merge queue")
+
+
+def _merged_read(transport: Transport, repo: str, number: int) -> dict[str, Any] | None:
+    """The pull request read now, when GitHub reports it merged; None otherwise. An unreadable
+    answer is not merged: the caller's hold then stays unconfirmed."""
+    try:
+        read = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+    except GitHubError:
+        return None
+    if not _is_dict(read):
+        return None
+    merged_at = read.get("merged_at")
+    merged = read.get("merged") is True or (isinstance(merged_at, str) and bool(merged_at))
+    return read if merged else None
 
 
 def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
@@ -481,11 +613,13 @@ UNREAD: object = object()
 
 
 def pull_state(transport: Transport, *, repo: str, number: int,
-               expected_head: str | None = None, pull: object = UNREAD) -> PullState:
+               expected_head: str | None = None, pull: object = UNREAD, held: bool = False) -> PullState:
     """A pull request's state: merged, closed unmerged, ejected from the merge queue, still open, or
-    unknown. Ejection is the last merge-queue timeline event being a removal, not an addition.
-    `pull` is the pull request as the caller already read it, if it did. A head that is not
-    `expected_head` is unknown, whatever else the pull request says."""
+    unknown. Ejection is the last merge-queue timeline event being a removal, not an addition; a
+    `held` pull request (`hold`: never handed to GitHub's merge, waiting for a person) is never
+    graded by the queue, whose removal of it is the hold's own. `pull` is the pull request as the
+    caller already read it, if it did. A head that is not `expected_head` is unknown, whatever else
+    the pull request says."""
     if pull is UNREAD:
         pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
     if not _is_dict(pull):
@@ -501,23 +635,32 @@ def pull_state(transport: Transport, *, repo: str, number: int,
         return "closed"
     if state != "open":
         return "unknown"
+    if held:
+        return "open"
     return "ejected" if _merge_queue(transport, repo, number) == "removed" else "open"
 
 
 def _merge_queue(transport: Transport, repo: str, number: int) -> str:
+    """Where an open pull request stands with the branch's merge queue (`_merge_queue_entry`)."""
+    return _merge_queue_entry(transport, repo, number)[0]
+
+
+def _merge_queue_entry(transport: Transport, repo: str, number: int) -> tuple[str, str | None]:
     """Where an open pull request stands with the branch's merge queue, from its timeline: `queued`
-    (the last queue event is an addition), `removed` (a removal) or `never`."""
+    (the last queue event is an addition), `removed` (a removal) or `never`; with the login of
+    whoever made the latest addition (None when there is none, or it cannot be read)."""
     # Every page: a long-lived pull request's queue events can sit past the first 100. A failed or
     # malformed read raises, so the item waits for the next pass rather than reading as unknown.
     events = [event for event in _pages(transport, f"/repos/{repo}/issues/{number}/timeline")
               if _is_dict(event)]
 
-    def latest(name: str) -> str:
-        return max((str(event.get("created_at") or "") for event in events
-                    if event.get("event") == name), default="")
+    def latest(name: str) -> tuple[str, str | None]:
+        return max(((str(event.get("created_at") or ""), _login(event.get("actor"))) for event in events
+                    if event.get("event") == name), default=("", None), key=lambda pair: pair[0])
 
-    removed, added = latest("removed_from_merge_queue"), latest("added_to_merge_queue")
-    return "removed" if removed and removed >= added else "queued" if added else "never"
+    (removed, _), (added, actor) = latest("removed_from_merge_queue"), latest("added_to_merge_queue")
+    place = "removed" if removed and removed >= added else "queued" if added else "never"
+    return place, actor
 
 
 def _conflicting(pull: dict[str, Any]) -> bool:
@@ -532,11 +675,12 @@ def _superseded(transport: Transport, repo: str, number: int) -> bool:
 
 
 def supersede_conflict(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
-                       state: PullState, head: str) -> PullState:
+                       state: PullState, head: str, own: str) -> PullState:
     """The state of a Praxis pull request at its recorded `head` once a conflict with its base is
     acted on. An open or queue-ejected one GitHub reports unmergeable (`mergeable` false or
     `mergeable_state` dirty; null is not yet computed, so it waits) cannot merge as it is: its
-    auto-merge is turned off and it is commented `SUPERSEDED` (once), so it never merges beside its
+    auto-merge, if Praxis's own login `own` turned it on, is turned off (`release`; a person's is
+    left) and it is commented `SUPERSEDED` (once), so it never merges beside its
     redraft unless a person resolves it. It is left open: GitHub's close takes no expected head, so
     a close could shut a head pushed after this read with no way to tell it apart from a person's
     close. The outcome is a fresh read at `head` after auto-merge is off: merged (it landed before
@@ -550,7 +694,7 @@ def supersede_conflict(transport: Transport, *, repo: str, number: int, pull: di
     if (not _is_dict(source) or source.get("sha") != head or state not in ("open", "ejected")
             or not _conflicting(pull)):
         return state
-    stop_auto_merge(transport, pull=pull)
+    release(transport, repo=repo, number=number, pull=pull, own=own, queue=False)
     if not _superseded(transport, repo, number):
         transport("POST", f"/repos/{repo}/issues/{number}/comments", {"body": SUPERSEDED})
     final = transport("GET", f"/repos/{repo}/pulls/{number}", None)

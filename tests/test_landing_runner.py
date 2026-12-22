@@ -152,7 +152,7 @@ runpy.run_module("praxis.adapters", run_name="__main__")
         token, TRACKER, unexpected_transport)) == 0
 
 
-def test_land_refreshes_policy_and_state_refuses_missing_classification(
+def test_land_refreshes_policy_and_state_reads_a_recovered_landing_from_github(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     allowed = False
@@ -175,11 +175,9 @@ def test_land_refreshes_policy_and_state_refuses_missing_classification(
     allowed = True
     assert adapter.invoke("land", {"repo": REPO}) == {"pending_merge": True}
     assert adapter.invoke("state", {"repo": REPO, "branch": "example", "target": "main"}) == {}
+    # A landing recovered without its classification is read from GitHub like any other: its
+    # receipt records no red lines, so the route's state step never hands it to GitHub's merge.
     pending: dict[str, Any] = {"repo": REPO, "pull": 1, "item": {"repo": TRACKER, "issue": 7}}
-    assert adapter.invoke("state", pending) == {
-        "state": "unknown", "reason": "queue landing recovered without its classification",
-    }
-    pending["reviewed_red_line"] = False
     assert adapter.invoke("state", pending) == {"state": "open"}
     closed = True
     assert adapter.invoke("state", pending) == {"state": "merged"}
