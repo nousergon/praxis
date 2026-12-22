@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
-from test_adapters import FakeGitHub, Repository, git
-from test_adapters import repository as repository
+from adapter_support import FakeGitHub, Repository, git
+from adapter_support import repository as repository
 from test_runner import Adapters
 from test_runner_ledger import issue
 from test_runner_ledger import ledger as ledger

@@ -12,8 +12,8 @@ from types import TracebackType
 from typing import Any, NoReturn, Self
 
 import pytest
-from test_adapters import Repository, payload
-from test_adapters import repository as repository
+from adapter_support import Repository, payload
+from adapter_support import repository as repository
 from test_runner import MODELS, Adapters
 from test_runner_ledger import issue
 from test_runner_ledger import ledger as ledger

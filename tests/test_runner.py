@@ -589,7 +589,7 @@ def test_a_failed_review_records_verdict_and_prose_separately(
 def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Ledger) -> None:
     """2026-12-15: an agent fix job on a review_findings stop could not see the refused draft its
     findings cite and stopped spec_blocked asking for "the rejected head or diff". The reason names
-    the pushed head and branch and keeps its code (the brief says how to read it: test_adapters)."""
+    the pushed head and branch and keeps its code (the brief says how to read it: test_adapters_brief)."""
     locations = [{"path": "src/example.py", "startLine": 3, "endLine": 3}]
     forged: dict[str, Any] = {"head": "f" * 40, "branch": "praxis/forged", "locations": [], "dropped": {}}
 
