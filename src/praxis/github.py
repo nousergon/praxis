@@ -456,6 +456,13 @@ def pull_state(transport: Transport, *, repo: str, number: int,
         return "closed"
     if state != "open":
         return "unknown"
+    queue = _merge_queue(transport, repo, number)
+    return "unknown" if queue == "unknown" else "ejected" if queue == "removed" else "open"
+
+
+def _merge_queue(transport: Transport, repo: str, number: int) -> str:
+    """Where an open pull request stands with the branch's merge queue, from its timeline: `queued`
+    (the last queue event is an addition), `removed` (a removal), `never`, or `unknown`."""
     timeline = transport("GET", f"/repos/{repo}/issues/{number}/timeline?per_page=100", None)
     if not _is_list(timeline):
         return "unknown"
@@ -466,7 +473,12 @@ def pull_state(transport: Transport, *, repo: str, number: int,
                     if event.get("event") == name), default="")
 
     removed, added = latest("removed_from_merge_queue"), latest("added_to_merge_queue")
-    return "ejected" if removed and removed >= added else "open"
+    return "removed" if removed and removed >= added else "queued" if added else "never"
+
+
+def _conflicting(pull: dict[str, Any]) -> bool:
+    """GitHub reports the pull request unmergeable with its base (null is not computed yet)."""
+    return pull.get("mergeable") is False or pull.get("mergeable_state") == "dirty"
 
 
 def _superseded(transport: Transport, repo: str, number: int) -> bool:
@@ -484,18 +496,26 @@ def supersede_conflict(transport: Transport, *, repo: str, number: int, pull: di
     redraft unless a person resolves it. It is left open: GitHub's close takes no expected head, so
     a close could shut a head pushed after this read with no way to tell it apart from a person's
     close. The outcome is a fresh read at `head` after auto-merge is off: merged (it landed before
-    then) is `merged`, a moved head is `unknown`, and open or ejected is `conflicted`. Any other
-    state is returned as it is. Read before the required checks, which say nothing about a
+    then) is `merged`, a moved head is `unknown`, and `conflicted` only while GitHub can no longer
+    land it unaided: still unmergeable, auto-merge off, and not in the merge queue (`merge-async`
+    queues it without auto-merge; the queue removes a conflicting entry, and the next pass reads
+    it). Anything else keeps it `open`, waiting. Any other state is returned as it is. Read before
+    the required checks, which say nothing about a
     conflict."""
     source = pull.get("head")
-    if not _is_dict(source) or source.get("sha") != head or state not in ("open", "ejected") or (
-            pull.get("mergeable") is not False and pull.get("mergeable_state") != "dirty"):
+    if (not _is_dict(source) or source.get("sha") != head or state not in ("open", "ejected")
+            or not _conflicting(pull)):
         return state
     stop_auto_merge(transport, pull=pull)
     if not _superseded(transport, repo, number):
         transport("POST", f"/repos/{repo}/issues/{number}/comments", {"body": SUPERSEDED})
-    after = pull_state(transport, repo=repo, number=number, expected_head=head)
-    return "conflicted" if after in ("open", "ejected") else after
+    final = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+    after = pull_state(transport, repo=repo, number=number, expected_head=head, pull=final)
+    if after not in ("open", "ejected") or not _is_dict(final):
+        return after
+    landable = (not _conflicting(final) or _is_dict(final.get("auto_merge"))
+                or (after == "open" and _merge_queue(transport, repo, number) != "never"))
+    return "open" if landable else "conflicted"
 
 
 def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],

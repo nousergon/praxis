@@ -103,6 +103,8 @@ class FakeGitHub:
         #: Whether the pull request merges while its auto-merge is being turned off.
         self.merges_on_disable, self.merged = False, False
         self.comments: list[object] = []
+        #: The pull request's timeline events (merge-queue additions and removals).
+        self.timeline: list[dict[str, str]] = []
 
     def __call__(self, method: str, path: str, body: object) -> Any:
         if method == "POST" and path == f"/repos/{REPO}/issues/7/comments":
@@ -133,7 +135,7 @@ class FakeGitHub:
         if "/statuses?" in path:
             return []
         if "/timeline" in path:
-            return []
+            return self.timeline
         if path == "/graphql" and "disablePullRequestAutoMerge" in str(body):
             self.armed, self.merged = False, self.merges_on_disable
             return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
@@ -182,6 +184,20 @@ def test_the_queue_state_step_marks_a_pull_request_conflicting_with_its_base_sup
     gh.mergeable_state = "dirty"
     assert policy.state(gh, {**item, **receipt}) == {"state": "conflicted"}
     assert gh.comments == [{"body": SUPERSEDED}] and not gh.armed
+
+
+def test_a_dirty_pr_still_in_the_merge_queue_keeps_waiting(setup: tuple[Path, Path, str]) -> None:
+    """Codex on #163 round 4: `merge-async` queues a pull request without auto-merge, so turning
+    auto-merge off does not stop it; a dirty one still queued could land after its item was
+    redrafted. It waits open until the queue removes it."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    item = payload(base, head)
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    gh.mergeable_state = "dirty"
+    gh.timeline = [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"}]
+    assert policy.state(gh, {**item, **receipt})["state"] != "conflicted"
 
 
 def test_a_conflicted_queue_pr_that_merges_before_its_auto_merge_is_off_settles_merged(

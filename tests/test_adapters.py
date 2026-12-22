@@ -125,6 +125,8 @@ class FakeGitHub:
         #: What happens while auto-merge is turned off: nothing, the pull request merges, or a writer
         #: pushes a new head.
         self.on_disable = ""
+        #: Whether the merge queue holds the open pull request (its timeline's last queue event).
+        self.queued = True
 
     def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
         self.calls.append((method, path, body))
@@ -147,6 +149,10 @@ class FakeGitHub:
                 self.state = "merged"
             elif self.on_disable == "head_moves":
                 self.head = "c" * 40
+            elif self.on_disable == "rearmed":
+                self.auto_merge = {"enabled_at": "2026-01-01T00:03:00Z"}
+            elif self.on_disable == "cleans":
+                self.mergeable = True
             return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
         if method == "POST" and path == "/graphql":
             if self.graphql_raises:
@@ -161,6 +167,8 @@ class FakeGitHub:
         if method == "PUT" and path == f"/repos/example/project/pulls/{self.PULL}/merge-async":
             return {"status": "enqueued"}
         if method == "GET" and "/timeline" in path:
+            if not self.queued and self.state != "ejected":
+                return []
             return [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"},
                     *([{"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:01:00Z"}]
                       if self.state == "ejected" else [])]
@@ -3565,6 +3573,7 @@ def test_the_state_step_marks_a_pull_request_conflicting_with_its_base_supersede
     adapter, _, _ = repository
     github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
     github.mergeable = False
+    github.queued = False
     adapter.github = github
     assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
                                     "head": "b" * 40}) == {"state": "conflicted"}
@@ -3606,10 +3615,26 @@ def test_a_superseded_comment_is_posted_once_across_retried_passes(repository: R
     adapter, _, _ = repository
     github = FakeGitHub(state="open", runs=(("checks", "success"),))
     github.mergeable, github.comments = False, [{"body": SUPERSEDED}]
+    github.queued = False
     adapter.github = github
     assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
         "state": "conflicted"}
     assert github.comments == [{"body": SUPERSEDED}]
+
+
+@pytest.mark.parametrize("change", ["queued", "rearmed", "cleans"])
+def test_a_conflicted_pr_github_can_still_land_keeps_waiting(repository: Repository, change: str) -> None:
+    """Codex on #163 round 4: a dirty pull request already in the merge queue (queued by
+    `merge-async`, with no auto-merge to turn off) could land from the queue after its item was
+    redrafted. The final read must show it unmergeable, its auto-merge off and out of the queue;
+    otherwise it waits open, and the queue's removal is read on a later pass."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
+    github.mergeable, github.queued = False, change == "queued"
+    github.on_disable = "" if change == "queued" else change
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40})[
+        "state"] != "conflicted"
 
 
 def test_a_dirty_pr_ejected_from_the_merge_queue_is_marked_superseded(repository: Repository) -> None:
