@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -41,7 +42,28 @@ def loopback(route: dict[str, Any], expected: dict[str, str]) -> str:
 
 def read(request: urllib.request.Request | str, timeout: float) -> dict[str, Any]:
     """One bounded JSON object, with no ambient forward proxy, redirects, retry middleware or
-    endpoint fallback."""
+    endpoint fallback. `timeout` bounds the whole call, not each socket read: a socket timeout
+    restarts on every byte, so a server that drips keep-alive bytes held a call past the draft
+    deadline. The call runs on a daemon thread; one still running at `timeout` is abandoned, with
+    its connection, and raises TimeoutError (its cost is charged at its bound by the caller)."""
+    done: list[dict[str, Any] | BaseException] = []
+
+    def call() -> None:
+        try:
+            done.append(_read(request, timeout))
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the caller's thread
+            done.append(exc)
+    worker = threading.Thread(target=call, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if not done:
+        raise TimeoutError(f"call not answered within {timeout:.0f}s")
+    if isinstance(done[0], BaseException):
+        raise done[0]
+    return done[0]
+
+
+def _read(request: urllib.request.Request | str, timeout: float) -> dict[str, Any]:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     with opener.open(request, timeout=timeout) as response:
         data = response.read(1024 * 1024 + 1)

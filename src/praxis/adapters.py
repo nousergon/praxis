@@ -17,7 +17,6 @@ from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from importlib import resources
-from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TypedDict, TypeGuard, assert_never
 from urllib.error import URLError
@@ -49,6 +48,7 @@ from praxis.process import (
     GATE_STARTED,
     REFUSAL_CHARS,
     STDOUT_BYTES,
+    STEP_END,
     TAIL_CHARS,
     CommandFailed,
     GateCouldNotRun,
@@ -253,6 +253,9 @@ PROPOSAL_REVIEW = ("An agent proposes replacing this stopped issue with the issu
                    "pass even when you would have written it differently. ")
 #: Seconds of a draft step kept for the runner's own closing work after the last gate run.
 CLOSING_SECONDS = 60
+#: Seconds before the runner kills a step (`process.STEP_END`) at which every child is cut, so the
+#: adapter still writes its answer and exits; a step's own exit takes well under one.
+TEARDOWN_SECONDS = 5
 #: Characters of a red gate's masked output a drafter is shown.
 RED_CHARS = 20000
 #: Seconds between a running gate's checks of its start line and its two clocks.
@@ -260,18 +263,22 @@ GATE_POLL_SECONDS = 0.2
 
 
 def started_run(proc: subprocess.Popen[bytes], text: bytes, limit: float,
-                deadline: float) -> tuple[bytes, bytes]:
+                deadline: float, queued: Callable[[str, float], None]) -> tuple[bytes, bytes]:
     """A gate's (stdout, stderr) bytes, its own `limit` charged from its GATE_STARTED line and the
     step's `deadline` over the whole run. Queued time counts only against the deadline: at the
-    deadline a gate that has not started raises GateNotStarted, one that has raises TimeoutExpired."""
+    deadline a gate that has not started raises GateNotStarted, one that has raises TimeoutExpired.
+    `queued` gets the host permit wait once, as (outcome, seconds). The gate's process group is
+    killed before its output is collected, so a descendant holding a pipe cannot stall the read."""
     out: list[bytes] = []
     err: list[bytes] = []
     started: list[float] = []
+    submitted = time.monotonic()
 
     def read(stream: Iterable[bytes], into: list[bytes], watch: bool) -> None:
         for line in stream:
             if watch and not started and line.strip() == GATE_STARTED.encode():
                 started.append(time.monotonic())
+                queued("ok", started[0] - submitted)
             else:
                 into.append(line)
     readers = [threading.Thread(target=read, args=(proc.stdout, out, False), daemon=True),
@@ -291,31 +298,60 @@ def started_run(proc: subprocess.Popen[bytes], text: bytes, limit: float,
             if time.monotonic() < end:
                 continue
             if not started:
+                queued("timeout", time.monotonic() - submitted)
                 raise GateNotStarted("the landing gate did not start before the step deadline") from None
             raise
+    kill_group(proc)
     for reader in readers:
         reader.join()
+    if not started and proc.returncode == GATE_NOT_STARTED:
+        queued("host gave up", time.monotonic() - submitted)
     return b"".join(out), b"".join(err)
 
 
-#: A draft's child that ends well inside this many seconds is not logged: a draft runs dozens of
+def kill_group(proc: subprocess.Popen[Any]) -> None:
+    """SIGKILL the process group `proc` leads (`command` starts each child in its own session)."""
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+#: A child that ends well inside this many seconds is not logged: a draft runs dozens of
 #: millisecond Git reads, and none of them can explain where a step's time went.
 QUIET_SECONDS = 1.0
+#: Git's global options that take their value as the next argument, so it is never read as the
+#: subcommand. Only a subcommand-shaped word (GIT_SUBCOMMAND) is ever logged.
+GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
+                               "--super-prefix", "--exec-path"})
+GIT_SUBCOMMAND = re.compile(r"[a-z][a-z-]{0,39}")
+
+
+def child_name(argv: list[str], *, gate: bool) -> str:
+    """The name a child's log line gives it: the landing gate, the program, or `git <subcommand>`.
+    Never an argument: no path, `-c` value or `-C` directory, whatever the caller passes."""
+    if gate:
+        return "landing gate"
+    name = Path(argv[0]).name
+    if name != "git":
+        return name
+    words = iter(argv[1:])
+    for word in words:
+        if word in GIT_VALUE_OPTIONS:
+            next(words, None)
+        elif not word.startswith("-"):
+            return "git " + word if GIT_SUBCOMMAND.fullmatch(word) else "git"
+    return "git"
+
+
+def child_line(run_id: str, step: str, name: str, outcome: str, seconds: float) -> None:
+    """One structured line (`agent_heartbeat.log`) for a child of a step: what ran, its outcome and
+    its seconds, so a run's time can be traced to the child that spent it."""
+    log(run_id, f"{step} child {name}", f"{outcome} {seconds:.1f}s", "praxis-" + step)
 
 
 @contextmanager
-def step_log(run_id: str, argv: list[str], *, gate: bool) -> Generator[None]:
-    """One structured line (`agent_heartbeat.log`) for a child process of a draft (`run_id`): what
-    ran, its outcome and seconds, so a run's time can be traced to the step that spent it. Every
-    landing gate run is logged; any other child only when it fails, times out or takes
-    QUIET_SECONDS. It names the program, a Git subcommand or the landing gate, never an argument."""
-    if not run_id:
-        yield
-        return
-    name = "landing gate" if gate else Path(argv[0]).name
-    if name == "git":
-        name += " " + next((arg for before, arg in pairwise(argv)
-                            if not arg.startswith("-") and before not in ("--git-dir", "--work-tree")), "")
+def step_log(run_id: str, step: str, name: str, *, always: bool) -> Generator[None]:
+    """`child_line` for one child, when it is `always` logged (a landing gate run), fails, times out
+    or takes QUIET_SECONDS. Nothing without a `run_id`."""
     started, outcome = time.monotonic(), "ok"
     try:
         yield
@@ -330,8 +366,8 @@ def step_log(run_id: str, argv: list[str], *, gate: bool) -> Generator[None]:
         raise
     finally:
         seconds = time.monotonic() - started
-        if gate or outcome != "ok" or seconds >= QUIET_SECONDS:
-            log(run_id, "draft child " + name, f"{outcome} {seconds:.1f}s", "praxis-draft")
+        if run_id and (always or outcome != "ok" or seconds >= QUIET_SECONDS):
+            child_line(run_id, step, name, outcome, seconds)
 
 
 def commit_message(payload: dict[str, Any], route: dict[str, Any]) -> str:
@@ -778,13 +814,14 @@ class GitAdapters:
         self.timeout = int(config["timeout_seconds"])
         if not 1 <= self.timeout <= 3600:
             raise ValueError("invalid timeout")
-        #: The runner's timeout for a whole step; a draft stops itself inside it with a reason.
+        #: A step's length when no runner set its end (`process.STEP_END`): a direct invocation.
         self.step_seconds = int(config.get("step_seconds", self.timeout))
-        self.deadline = float("inf")
-        #: No child process runs past this monotonic time (`command`): the draft deadline while the
-        #: model drafts, then the step's end for the closing work. A draft's run id logs each child.
-        self.cutoff = float("inf")
-        self.run_id = ""
+        #: Set by `invoke` from the step's end: the deadline a draft or gate stops itself at, leaving
+        #: CLOSING_SECONDS, and the time no child process runs past (`command`), TEARDOWN_SECONDS
+        #: before the runner's kill. A draft lowers `cutoff` to its deadline while the model drafts.
+        self.deadline = self.cutoff = float("inf")
+        #: The step and run its children's log lines name (`child_line`).
+        self.step, self.run_id = "", ""
         #: Each drafted tree's gate run: what is red ("" when green), and its document's refusal code.
         self.verdicts: dict[str, tuple[str, GateRefusal | None, GateReasonCode | None]] = {}
         #: The refusal code of the gate run `draft_checks` last returned, if its document proved none.
@@ -802,10 +839,12 @@ class GitAdapters:
         keeps a `\r` and a `-z`
         listing splits on NUL exactly as the child wrote it; `raw` also leaves it unstripped."""
         binary = raw or deadline is not None
-        # Its own limit, cut to the time left before `cutoff`; its whole process group dies with it,
-        # so neither it nor a grandchild (a gate's test run) outlives the draft deadline.
+        # Its own limit, cut to the time left before `cutoff`, which falls before the runner kills
+        # the step. The child leads its own process group, killed however the call ends, so no
+        # descendant (a gate's test run, a background process) outlives it.
         limit = min(timeout or self.timeout, self.cutoff - time.monotonic())
-        with step_log(self.run_id, argv, gate=deadline is not None):
+        name = child_name(argv, gate=deadline is not None)
+        with step_log(self.run_id, self.step, name, always=deadline is not None):
             if limit <= 0:
                 raise subprocess.TimeoutExpired(argv, 0)
             with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -814,12 +853,10 @@ class GitAdapters:
                 try:
                     got: tuple[str | bytes, str | bytes] = (
                         proc.communicate(os.fsencode(text) if binary else text, timeout=limit)
-                        if deadline is None else started_run(proc, os.fsencode(text), limit, deadline))
-                except BaseException:
-                    with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait()
-                    raise
+                        if deadline is None else started_run(
+                            proc, os.fsencode(text), limit, min(deadline, self.cutoff), self.queued))
+                finally:
+                    kill_group(proc)
                 output, errors = (os.fsdecode(part) if isinstance(part, bytes) else part for part in got)
                 if proc.returncode:
                     failed = CommandFailed(Path(argv[0]).name, proc.returncode, failure_tail(errors),
@@ -831,6 +868,11 @@ class GitAdapters:
         if size > STDOUT_BYTES and deadline is None:  # A gate's document reader refuses it by size.
             raise ValueError(f"stdout over limit: {size} bytes")
         return output if raw else output.strip()
+
+    def queued(self, outcome: str, seconds: float) -> None:
+        """A landing gate's wait for a host permit, as its own `child_line`."""
+        if self.run_id:
+            child_line(self.run_id, self.step, "landing gate permit wait", outcome, seconds)
 
     def client(self, name: str, payload: dict[str, Any] | None = None, *,
                deadline: float = float("inf")) -> CreditClient | ChatClient:
@@ -1132,8 +1174,7 @@ class GitAdapters:
         """Every drafter, one contract: the model drafts, the runner commits and runs the route's
         landing gate, and only a green draft is pushed. A drafter that can continue (the tool loop)
         gets the red output back to fix; any other is a needs_fix naming the red checks."""
-        self.deadline = time.monotonic() + self.step_seconds - CLOSING_SECONDS
-        self.cutoff, self.run_id = self.deadline, str(payload.get("run_id") or payload["claim"])
+        self.cutoff = self.deadline
         if adoption := payload["specification"].get("adopt"):
             return self.adopt(payload, adoption)
         name = payload["lane"]
@@ -1206,7 +1247,7 @@ class GitAdapters:
             # The route or provider refused for credit. Return the item untouched and idle the lane.
             return {"drafted": False, "pushed": False, "unclaim": True, "family": family,
                     "reason": f"credit closed: {exc}"}
-        self.cutoff = self.deadline + CLOSING_SECONDS  # The closing work's children run to the step's end.
+        self.cutoff = self.deadline + CLOSING_SECONDS - TEARDOWN_SECONDS  # The closing work's.
         if why.startswith(DEADLINE):
             # Keep any earlier gate findings as evidence, outside the reason the ledger classifies.
             outcome = {"drafted": False, "pushed": False, "family": family, "reason": DEADLINE}
@@ -1529,7 +1570,6 @@ class GitAdapters:
                 if self.fetched(repo, route["base"]) != payload["head"] else "")
 
     def check(self, payload: dict[str, Any]) -> dict[str, Any]:
-        self.deadline = time.monotonic() + self.step_seconds - CLOSING_SECONDS
         repo, tree = self.pinned(payload)
         if why := self.done_base_moved(payload, repo) or self.refusal(payload, tree):
             return {"head": payload["head"], "passed": False, "detail": why}
@@ -1778,6 +1818,11 @@ class GitAdapters:
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not _is_adapter_step(step):
             raise ValueError("unknown step")
+        raw = os.environ.get(STEP_END)
+        end = (time.monotonic() + float(raw) - time.time() if raw
+               else time.monotonic() + self.step_seconds)
+        self.deadline, self.cutoff = end - CLOSING_SECONDS, end - TEARDOWN_SECONDS
+        self.step, self.run_id = step, str(payload.get("run_id") or payload.get("claim") or "")
         match step:
             case "budget":
                 return self.budget(payload.get("models") or [payload["lane"]])
@@ -1807,8 +1852,7 @@ class GitAdapters:
 
 def native_adapters(config: dict[str, Any]) -> GitAdapters:
     """The native adapters a runtime document configures, as every adapter step builds them."""
-    return GitAdapters({**config["native"], "models": config["models"],
-                        "step_seconds": config["command_timeout_seconds"]})
+    return GitAdapters({**config["native"], "models": config["models"]})
 
 
 def _git(*args: str, cwd: Path, seconds: int = 60) -> str:

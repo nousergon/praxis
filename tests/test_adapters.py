@@ -35,7 +35,7 @@ from praxis.credit_tools import DEADLINE
 from praxis.github import ENABLE_AUTO_MERGE, GitHubError
 from praxis.ledger import SHA, Issue, Ledger, code, rejected
 from praxis.models import Transport, table
-from praxis.process import STDOUT_BYTES, CommandFailed, GateCouldNotRun, Refusal
+from praxis.process import STDOUT_BYTES, CommandFailed, GateCouldNotRun, GateNotStarted, Refusal
 from praxis.records import (
     LINE_MAX,
     REVIEW_VERDICT_SCHEMA,
@@ -1357,6 +1357,101 @@ def test_each_check_run_of_a_draft_is_logged_with_its_seconds_and_outcome(
     children = [line for line in lines if line["step"].startswith("draft child ")]
     assert [line["step"] for line in children] == ["draft child landing gate"]
     assert re.fullmatch(r"ok [0-9]+\.[0-9]s", children[0]["outcome"])
+
+
+def test_a_grandchild_does_not_outlive_a_clean_return(repository: Repository, tmp_path: Path) -> None:
+    """Each child leads its own process group, out of reach of the runner's kill of the adapter's
+    group. A background process a child leaves behind is killed when the call returns."""
+    adapter, _, _ = repository
+    marker = tmp_path / "background.pid"
+    adapter.command([sys.executable, "-c",
+                     "import subprocess; p = subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL, "
+                     f"stderr=subprocess.DEVNULL); open({str(marker)!r}, 'w').write(str(p.pid))"], tmp_path)
+    pid = int(marker.read_text())
+    settle = time.monotonic() + 5
+    while not _gone(pid) and time.monotonic() < settle:
+        time.sleep(0.05)
+    alive = not _gone(pid)
+    if alive:
+        os.kill(pid, 9)
+    assert not alive
+
+
+def test_check_children_are_cut_at_the_step_end(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check step set no cutoff, so its children (here the authority check) kept their own
+    fixed limit past the runner's kill. Every step's children are now cut TEARDOWN_SECONDS before its end."""
+    from praxis.adapters import TEARDOWN_SECONDS
+    from praxis.process import STEP_END
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["policy_command"] = [sys.executable, "-c", "import time; time.sleep(30)"]
+    monkeypatch.setenv(STEP_END, str(time.time() + TEARDOWN_SECONDS + 2))
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        adapter.invoke("check", p)
+    assert time.monotonic() - started < 5
+
+
+def test_the_adapter_cuts_its_children_before_the_runner_kills_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The adapter's cutoff came from its own step start plus `step_seconds`, which always fell after
+    the runner's kill at its launch plus `command_timeout_seconds`, so a push, commit or gate still
+    running was orphaned by that kill. The runner now hands the adapter its end."""
+    from praxis.adapters import TEARDOWN_SECONDS
+    from praxis.process import STEP_END
+    seen = tmp_path / "end"
+    probe = [sys.executable, "-c",
+             f"import os; open({str(seen)!r}, 'w').write(os.environ[{STEP_END!r}]); print('{{}}')"]
+    runner_side = CommandAdapters({step: probe for step in ("budget", "draft", "review", "check", "land")},
+                                  timeout_seconds=900)
+    launched = time.time()
+    runner_side.command("draft", {})
+    end = float(seen.read_text())
+    assert launched < end <= time.time() + 900  # No later than the runner's own kill.
+    monkeypatch.setenv(STEP_END, str(end))
+    adapter = GitAdapters({"timeout_seconds": 900, "step_seconds": 3600, "models": MODELS})
+    def budget(_models: list[str]) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(adapter, "budget", budget)
+    adapter.invoke("budget", {"lane": "codex"})
+    assert adapter.cutoff <= time.monotonic() + (end - time.time()) - TEARDOWN_SECONDS + 0.5
+
+
+def test_a_logged_git_child_names_only_its_subcommand() -> None:
+    """The log line's Git parser skipped only --git-dir and --work-tree, so a `-c` value or a `-C`
+    path could be logged as the command's name. Only a subcommand-shaped word is ever logged."""
+    from praxis.adapters import child_name
+    assert child_name(["git", "-C", "/srv/x", "-c", "a.b=c", "--git-dir", "/g", "commit", "-m", "m"],
+                      gate=False) == "git commit"
+    assert child_name(["git", "-c", "core.hooksPath=/srv/hooks"], gate=False) == "git"
+    assert child_name(["git", "/srv/not-a-subcommand"], gate=False) == "git"
+    assert child_name(["/usr/bin/python3", "/srv/tool"], gate=True) == "landing gate"
+
+
+def test_a_gate_permit_wait_is_logged_and_bounded_by_the_cutoff(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A gate's wait for a host permit was invisible: a doc-only draft could spend its step queued
+    and the run record could not say so. The wait is its own line, and it ends at the cutoff."""
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = gate_script(1.2, 0.0)
+    credit_model(adapter, monkeypatch, [WRITE, FINISH])
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    assert "head" in adapter.invoke("draft", p)
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    waits = [line["outcome"] for line in lines if line["step"] == "draft child landing gate permit wait"]
+    assert len(waits) == 1 and re.fullmatch(r"ok 1\.[2-9]s", waits[0])
+    adapter.cutoff = time.monotonic() + 0.5
+    adapter.deadline = float("inf")
+    with pytest.raises(GateNotStarted):
+        adapter.command(gate_script(30.0, 0.0, start=False), Path.cwd(), timeout=60, deadline=float("inf"))
 
 
 def gate_script(queue: float, run: float, *, start: bool = True, code: int = 0, said: str = "") -> list[str]:

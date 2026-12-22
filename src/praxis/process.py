@@ -199,6 +199,10 @@ class GateCouldNotRun(CommandFailed):
 GATE_STARTED = "praxis-gate: started"
 #: The gate's exit status when its host gave up queueing (EX_TEMPFAIL): it never started.
 GATE_NOT_STARTED = 75
+#: The environment variable that carries a step's end to its adapter: the wall-clock epoch at which
+#: the runner kills it, set once by the runner (`run.CommandAdapters.command`), since monotonic time
+#: does not cross processes. The adapter cuts every child before it (`adapters.TEARDOWN_SECONDS`).
+STEP_END = "PRAXIS_STEP_END"
 
 
 class GateNotStarted(RuntimeError):
