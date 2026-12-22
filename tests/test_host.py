@@ -501,6 +501,56 @@ def test_slot_room_is_the_tightest_cgroup_limit_and_unknown_is_none(tmp_path: Pa
     assert memory_room(root, proc) == 0
 
 
+def _limited_service(tmp_path: Path, *, limit: str, current: str) -> tuple[Path, Path, Path]:
+    root, proc = tmp_path / "cgroup", tmp_path / "proc"
+    (proc / "self").mkdir(parents=True)
+    (proc / "self" / "cgroup").write_text("0::/praxis.slice/praxis.service\n")
+    (proc / "meminfo").write_text("MemAvailable:    8192 kB\n")
+    group = root / "praxis.slice" / "praxis.service"
+    group.mkdir(parents=True)
+    (group / "memory.max").write_text(limit + "\n")
+    (group / "memory.current").write_text(current + "\n")
+    return root, proc, group
+
+
+def test_reclaimable_page_cache_does_not_hold_slots_or_fail_readiness(tmp_path: Path) -> None:
+    """Gate runs and venv builds fill `inactive_file` page cache the kernel reclaims on demand;
+    counting it as used leaves no room, holds every slot and fails `health --ready`."""
+    root, proc, group = _limited_service(tmp_path, limit="3000000", current="2900000")
+    (group / "memory.stat").write_text("anon 400000\nactive_file 500000\ninactive_file 2000000\n")
+    assert memory_room(root, proc) == 2100000
+
+
+@pytest.mark.parametrize("stat", [
+    "anon 400000\ninactive_file 2000000",  # truncated: no line terminator
+    "inactive_file 2000000\ninactive_file x\n",  # a malformed duplicate
+    "inactive_file 2000000\ninactive_file 2000000\n",  # a duplicate
+])
+def test_malformed_memory_stat_grants_no_cache_credit(tmp_path: Path, stat: str) -> None:
+    """A truncated or duplicated `inactive_file` line credited cache the stat does not prove."""
+    root, proc, group = _limited_service(tmp_path, limit="3000000", current="2900000")
+    (group / "memory.stat").write_text(stat)
+    assert memory_room(root, proc) == 100000
+
+
+@pytest.mark.parametrize("current", ["-1\n", "2900000"])
+def test_malformed_memory_current_is_no_room(tmp_path: Path, current: str) -> None:
+    """A signed or unterminated `memory.current` passed `int()` and added room."""
+    root, proc, group = _limited_service(tmp_path, limit="3000000", current="0")
+    (group / "memory.current").write_text(current)
+    assert memory_room(root, proc) == 0
+
+
+def test_a_mapped_cgroup_that_is_not_mounted_is_no_room(tmp_path: Path) -> None:
+    """A missing cgroup directory read as unlimited granted all of host MemAvailable."""
+    root, proc = tmp_path / "cgroup", tmp_path / "proc"
+    (proc / "self").mkdir(parents=True)
+    (proc / "self" / "cgroup").write_text("0::/praxis.slice/praxis.service\n")
+    (proc / "meminfo").write_text("MemAvailable:    8192 kB\n")
+    root.mkdir()
+    assert memory_room(root, proc) == 0
+
+
 def test_checkout_uses_the_app_helper_and_the_host_commit_identity(tmp_path: Path) -> None:
     """A second helper (a global store, a stale token) would answer Git before the App's."""
     origin = tmp_path / "origin.git"

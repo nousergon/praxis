@@ -344,10 +344,36 @@ def start_workers(
     return held
 
 
+def _counter(path: Path) -> int:
+    """A cgroup v2 counter file: one whole line of decimal digits. Anything else, a truncated or
+    signed value included, is unknown."""
+    text = path.read_text()
+    if re.fullmatch(r"[0-9]+\n", text) is None:
+        raise ValueError(f"{path.name} is not a cgroup counter")
+    return int(text)
+
+
+def working_set(group: Path) -> int:
+    """A cgroup's working set as kubelet and cAdvisor compute it for eviction: `memory.current`
+    less the reclaimable `inactive_file` page cache in `memory.stat`. The stat is read before
+    `memory.current`, so cache charged between the reads is counted, never credited. Unless the
+    stat holds exactly one whole `inactive_file <digits>` line, all of `memory.current` counts."""
+    try:
+        stat = (group / "memory.stat").read_text()
+    except OSError:
+        stat = ""
+    current = _counter(group / "memory.current")
+    terminated, _, tail = stat.rpartition("\n")
+    named = [row for row in terminated.split("\n") if row.split(" ", 1)[0] == "inactive_file"]
+    whole = len(named) == 1 and tail.split(" ", 1)[0] != "inactive_file"
+    found = re.fullmatch(r"inactive_file ([0-9]+)", named[0]) if whole else None
+    return current if found is None else max(0, current - int(found[1]))
+
+
 def memory_room(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc")) -> int:
     """Bytes a new slot may use: the least headroom of this process's cgroup v2 and each ancestor
-    that sets `memory.max` (systemd's `MemoryMax=` on the service or its `Slice=`), bounded by the
-    kernel's `MemAvailable`. Unknown is no room."""
+    that sets `memory.max` (systemd's `MemoryMax=` on the service or its `Slice=`), less its
+    `working_set`, bounded by the kernel's `MemAvailable`. Unknown is no room."""
     try:
         rows = (proc / "self" / "cgroup").read_text().splitlines()
         line = next(row for row in rows if row.startswith("0::"))
@@ -357,9 +383,11 @@ def memory_room(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/
             return 0
         room = int(found[1]) * 1024
         while group.is_relative_to(cgroup_root) and group != cgroup_root:
-            limit = (group / "memory.max").read_text().strip() if (group / "memory.max").exists() else "max"
-            if limit != "max":
-                room = min(room, int(limit) - int((group / "memory.current").read_text()))
+            if not group.is_dir():
+                return 0  # A mapped group that is not mounted is unknown, never unlimited.
+            path = group / "memory.max"
+            if path.exists() and path.read_text() != "max\n":
+                room = min(room, _counter(path) - working_set(group))
             group = group.parent
         return max(0, room)
     except (OSError, ValueError, StopIteration):
