@@ -1227,10 +1227,6 @@ class IntakeSettings(TypedDict):
     frozen_list: NotRequired[RelativePath]
     frozen_adoption_note: NotRequired[Text]
     max_issue_size: NotRequired[Positive]
-    #: Repository-relative path patterns of generated files (`PurePosixPath.match`), each with the note
-    #: a drafter reads instead of editing one; for files the target repository does not mark
-    #: linguist-generated. Left out of an item before its marks are computed.
-    generated_files: NotRequired[dict[Text, Text]]
 
 
 @with_config(CLOSED)
@@ -1263,6 +1259,16 @@ Settings = dict[Name, JsonValue]
 
 
 @with_config(CLOSED)
+class IssueSpecSettings(TypedDict):
+    """How issue bodies are read. `generated_files` maps repository-relative path patterns of
+    generated files (`PurePosixPath.match`) to the note a drafter reads instead of editing one, for
+    files the target repository does not mark linguist-generated; intake leaves them out of an
+    item before its marks are computed. `preparer_heading` is the heading of a prepared body."""
+    preparer_heading: NotRequired[Text]
+    generated_files: NotRequired[dict[Text, Text]]
+
+
+@with_config(CLOSED)
 class RunnerSettings(TypedDict):
     """The runner's settings. The key set is closed here; each value's rules stay with its owner
     (`run.runner`, `models.table`, `work_policy.load`, `budget`), which `praxis config check` runs."""
@@ -1280,7 +1286,7 @@ class RunnerSettings(TypedDict):
     canary: NotRequired[list[Settings]]
     review_waiver: NotRequired[Settings]
     review_round_limit: NotRequired[Positive]
-    issue_spec: NotRequired[Settings]
+    issue_spec: NotRequired[IssueSpecSettings]
     work_policy: NotRequired[WorkPolicy]
 
 
