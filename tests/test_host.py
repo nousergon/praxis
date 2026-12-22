@@ -25,6 +25,7 @@ from test_runner_ledger import waiting
 from praxis import adapters, gate, host, metrics, run
 from praxis.adapters import checkout
 from praxis.ledger import Ledger
+from praxis.models import table
 from praxis.process import CREDENTIAL_PROGRAM, PAUSES, Refusal, memory_room, work
 from praxis.records import (
     PUSH_PERMISSIONS,
@@ -89,7 +90,6 @@ def test_a_worker_reads_its_models_draft_slots_from_the_host_config(
     else, every draft would again hold the whole line and starve the slots started beside it."""
     import argparse
 
-    from praxis import run
     path = write(tmp_path, {**CONFIG, "runner": {**RUNNER, "slots": {"m": 3}}})
     monkeypatch.setenv(host.DSN_ENV, "postgresql://")
     document = host.runtime(host.load(path), ["praxis"])
@@ -101,15 +101,61 @@ def test_a_worker_reads_its_models_draft_slots_from_the_host_config(
 def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
         tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """A file that passes the check but that a worker refuses at start would fail on the host."""
-    path = write(tmp_path, CONFIG)
+    both = {"visibility": ["public", "private"]}
+    covered = {**CONFIG, "runner": {**RUNNER, "models": {
+        "m": {**ROW, **both, "family": "f", "draft": ["low", "mid", "high"]},
+        "r": {**ROW, **both, "family": "g"}}}}
+    path = write(tmp_path, covered)
     assert host.main(["--config", str(path), "config", "check"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"valid": True, "routes": 2, "lanes": ["m"]}
+    assert json.loads(capsys.readouterr().out) == {"valid": True, "routes": 2, "lanes": ["m"],
+                                                   "uncovered": []}
     native = host.runtime(host.load(path), ["praxis"])["native"]
     assert native["repositories"]["example/ops"] == "/srv/praxis/repos/ops"
     assert native["public_repos"] == ["example/app"] and native["timeout_seconds"] == 840
     short = write(tmp_path, {**CONFIG, "runner": {**RUNNER, "lease_seconds": 600}})
     assert host.main(["--config", str(short), "config", "check"]) == 1
     assert "lease must cover all four command timeouts" in capsys.readouterr().err
+
+
+def test_config_check_names_every_combination_no_drafter_or_reviewer_covers(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-22: nothing showed which items the configured lanes could never carry: an item no
+    drafter takes waits forever, and one that needs a review no other family may give is never
+    reviewed. `config check` walks every complexity, visibility and set of the marks Praxis sets,
+    and refuses naming each combination no drafter, or no other-family reviewer where one is
+    needed, covers. A red line needs one at every complexity."""
+    both = {"visibility": ["public", "private"]}
+    marks = ["red_line", "unclassified", "over_tool_cap"]
+    models = {"codex": {**ROW, **both, "family": "openai", "draft": ["high"]},
+              "deepinfra": {**ROW, **both, "family": "deepseek", "draft": ["low", "mid"], "decline": marks},
+              "claude-api": {**ROW, **both, "family": "anthropic", "decline": ["over_tool_cap"]}}
+    runner = {**RUNNER, "models": models, "draft": ["deepinfra", "codex"], "review": ["codex", "claude-api"],
+              "slots": {"deepinfra": 1, "codex": 1}}
+    path = write(tmp_path, {**CONFIG, "runner": runner})
+    assert host.main(["--config", str(path), "config", "check"]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    named = error.removeprefix("uncovered combinations: ").split("; ")
+    sets = ["red_line", "unclassified", "over_tool_cap", "red_line+unclassified", "red_line+over_tool_cap",
+            "unclassified+over_tool_cap", "red_line+unclassified+over_tool_cap"]
+    undrafted = [f"{c}/{v}/{m}: no drafter may draft it"
+                 for c in ("low", "mid") for v in ("public", "private") for m in sets]
+    # A reviewer reads the diff alone, so `over_tool_cap` never stops claude-api reviewing codex's draft.
+    assert sorted(named) == sorted(undrafted) and len(named) == 28
+    # The fallback chain deepinfra -> codex -> claude-api, reviewed in reverse, covers every combination.
+    chain = {"deepinfra": models["deepinfra"],
+             "codex": {**ROW, **both, "family": "openai", "draft": ["low", "mid", "high"]},
+             "claude-api": {**ROW, **both, "family": "anthropic", "draft": ["low", "mid", "high"],
+                            "review_first": ["red_line"]}}
+    covered = {**runner, "models": chain, "draft": ["deepinfra", "codex", "claude-api"],
+               "slots": {"deepinfra": 1, "codex": 1, "claude-api": 1}}
+    path = write(tmp_path, {**CONFIG, "runner": covered})
+    assert host.main(["--config", str(path), "config", "check"]) == 0
+    assert json.loads(capsys.readouterr().out)["uncovered"] == []
+    # A red line is never review-free: a low red line with no other-family reviewer is uncovered.
+    alone = run.coverage_gaps(table({"d": {**ROW, **both, "family": "f", "draft": ["low"]}}), ["d"], [])
+    assert [gap for gap in alone if gap.startswith("low/")] == [
+        f"low/{v}/{m}: needs review and no other-family reviewer may review it"
+        for v in ("public", "private") for m in sets if "red_line" in m or "unclassified" in m]
 
 
 def test_config_check_refuses_a_missing_commit_identity(
@@ -183,7 +229,8 @@ def queue_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     """A queue route's pull request for the `queue` step's state read, against a fake GitHub."""
     calls: list[str] = []
 
-    def state(transport: object, payload: dict[str, Any], *, root: Path) -> dict[str, Any]:
+    def state(transport: object, payload: dict[str, Any], *, root: Path, own: str) -> dict[str, Any]:
+        assert own == "fixture[bot]"  # Praxis's own login, read from its commit identity
         calls.append(str(payload["pull"]))
         return {"state": "open"}
     monkeypatch.setattr(host.policy, "state", state)

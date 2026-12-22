@@ -1762,10 +1762,10 @@ def test_adopt_refreshed_requires_a_new_review_at_the_new_head(ledger: Ledger) -
                 assert payload["reviewer"] == "claude-api"
                 return {**super().invoke(step, payload), "head": payload["head"]}
             if step == "check":
-                return {"head": payload["head"], "passed": True}
+                return {"head": payload["head"], "passed": True, "red_lines": []}
             if step == "land":
                 return {"head": payload["head"], "pull": 1, "repo": item.repo, "target": "main",
-                        "pending_merge": True, "url": "https://example.com/pull/1"}
+                        "pending_merge": True, "url": "https://example.com/pull/1", "red_lines": []}
             if step == "state":
                 return {"state": "open"}
             return super().invoke(step, payload)
@@ -1950,3 +1950,4 @@ def test_verdict_missing_verdict_invalid_and_verdict_exit_mismatch_are_counted_b
     with pytest.raises(ValueError, match="Input should be 'verdict_missing'"):  # Typed at the write.
         ledger.advance(_must_claim(ledger, item="example/project#9"), "needs_fix",
                        reason=could_not_run + "verdict_unknown", evidence={"gate_refusal": "verdict_unknown"})
+

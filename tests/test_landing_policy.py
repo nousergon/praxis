@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from praxis.adapters import policy, red_line
+from praxis.adapters import policy
+from praxis.policy import findings
 
 BASE = "a" * 40
 
@@ -32,14 +33,8 @@ def test_a_red_line_change_is_authorised_and_reported(
         git(root, "add", "example.py")
         git(root, "commit", "-qm", version)
         heads.append(git(root, "rev-parse", "HEAD"))
-    first, second, head = heads
-    inspected: list[str] = []
+    head = heads[-1]
     hold: str | None = None
-
-    def classify(path: Path, repo: str, sha: str) -> str:
-        assert (path, repo) == (root, "project")
-        inspected.append(sha)
-        return "review required" if sha != first else ""
 
     def declared_hold(repo: str, now: datetime) -> str | None:
         assert repo == "project" and now.tzinfo is not None
@@ -53,11 +48,10 @@ def test_a_red_line_change_is_authorised_and_reported(
         return dict(policy({"repo": "example/project", "base": base, "head": head,
                             "tracker_repo": "example/tracker", "tracker_issue": 1},
                            root=root, ready_label="ready:work",
-                           finding=red_line(root, "example/project", base, head, classify),
+                           finding="review required" if head != base else "",
                            declared_hold=declared_hold, read_issue=read_issue))
 
     assert check(head) == {"head": head, "allowed": True, "red_line": "review required"}
-    assert inspected == [first, second]
     hold = "operator hold"
     assert check(head)["allowed"] is False
     hold = None
@@ -100,5 +94,5 @@ def test_red_line_requires_exact_commits_before_running_git(
     tmp_path: Path, base: object, head: object,
 ) -> None:
     with pytest.raises(ValueError, match="exact commit required"):
-        red_line(tmp_path, "example/project", base, head,
-                 lambda root, repo, sha: pytest.fail("invalid head was classified"))
+        findings(lambda repo, sha: pytest.fail("policy read for an invalid range"), tmp_path,
+                 "example/project", str(base), str(head))

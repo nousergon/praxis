@@ -33,6 +33,8 @@ from praxis.credit_tools import DEADLINE, SpendShareClosed
 from praxis.github import (
     API,
     find_pull,
+    held_merged,
+    hold,
     http_transport,
     label_pull,
     merge_when_ready,
@@ -40,7 +42,7 @@ from praxis.github import (
     open_pull_request,
     open_redesign_issue,
     pull_state,
-    stop_auto_merge,
+    release,
     supersede_conflict,
     update_behind,
     update_parent,
@@ -800,19 +802,6 @@ class LandingPolicy(TypedDict):
     head: str
     allowed: bool
     red_line: str
-
-
-def red_line(root: Path, repo: str, base: object, head: object,
-             classify: Callable[[Path, str, str], str]) -> str:
-    """Return the first finding on the exact base-to-head commits, oldest first."""
-    if any(not isinstance(sha, str) or not SHA.fullmatch(sha) for sha in (base, head)):
-        raise ValueError("exact commit required")
-    commits = subprocess.run(["git", "rev-list", "--reverse", f"{base}..{head}"], cwd=root,
-                             check=True, capture_output=True, text=True, timeout=60).stdout
-    for sha in commits.split():
-        if finding := classify(root, repo.rsplit("/", 1)[-1], sha):
-            return finding
-    return ""
 
 
 def policy(
@@ -1612,15 +1601,19 @@ class GitAdapters:
             return verdict_refusal(exc), usage, model
         return verdict, usage, model
 
-    def refusal(self, payload: dict[str, Any], tree: Path) -> str | None:
-        """The authority check's refusal on this exact head with its reason, or None. A refusal (a
-        declared hold, an issue no longer ready) is a certain outcome; a red line is no refusal (its
-        merge stays held); a policy command that cannot run still raises."""
+    def authority(self, payload: dict[str, Any], tree: Path) -> tuple[str | None, object]:
+        """The authority check on this exact head (the operator's `policy_command`, `policy.policy`):
+        its refusal with its reason, or None, and the red-line lines it found on the exact range,
+        as `policy.landing_red_lines` reads them (anything but a list is unclassified). A refusal
+        (a declared hold, an issue no longer ready) is a certain outcome; a red line is no refusal
+        (its merge stays held); a policy command that cannot run still raises."""
         result = json.loads(self.command(self.config["policy_command"], tree, json.dumps(payload)))
+        found = result.get("red_lines")
         if result.get("allowed") is True and result.get("head") == payload["head"]:
-            return None
+            return None, found
         why = result.get("reason")
-        return "authority check refused this head" + (f": {why}" if isinstance(why, str) and why else "")
+        detail = f": {why}" if isinstance(why, str) and why else ""
+        return "authority check refused this head" + detail, found
 
     def measure(self, payload: dict[str, Any], tree: Path) -> dict[str, Any]:
         """The operator's report-only measures of this exact head (`measure_command`, with `{base}` and
@@ -1650,8 +1643,18 @@ class GitAdapters:
 
     def check(self, payload: dict[str, Any]) -> dict[str, Any]:
         repo, tree = self.pinned(payload)
-        if why := self.done_base_moved(payload, repo) or self.refusal(payload, tree):
+        if why := self.done_base_moved(payload, repo):
             return {"head": payload["head"], "passed": False, "detail": why}
+        why, found_lines = self.authority(payload, tree)
+        if why:
+            return {"head": payload["head"], "passed": False, "detail": why}
+        result = self.checked(payload, tree, repo)
+        # A draft's check carries its exact range's red-line lines, for the runner: a review waiver
+        # never reaches a red line (`Runner.carry`). A done check's record is closed.
+        return result if _is_dict(payload.get("found_done")) else {**result, "red_lines": found_lines}
+
+    def checked(self, payload: dict[str, Any], tree: Path, repo: Path) -> dict[str, Any]:
+        """The landing gate (and any done check) on an authorized exact head."""
         measures = self.measure(payload, tree)
         found = payload.get("found_done")
         # A done claim is gated over the range its evidence names (`since`).
@@ -1729,14 +1732,18 @@ class GitAdapters:
         return http_transport(token, api=api if isinstance(api, str) and api else API)
 
     def land(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Open the reviewed draft as a pull request; its receipt records whether it asks to merge
-        (not a red line). The item waits at `pending_merge`, where the state step hands it to
+        """Open the reviewed draft as a pull request with its `Red-line:` trailer; its receipt records
+        the landing's red lines (`policy.landing_red_lines` over the item's marks and the exact
+        range's classification from the authority check) and whether it asks to merge (none). The
+        item waits at `pending_merge`, where the state step hands only such a pull request to
         GitHub's auto-merge; the runner never pushes to the target branch."""
+        from praxis.policy import landing_red_lines, trailer
         route, target = self.route(payload)
         _, tree = self.pinned(payload)
         # Refused before any effect: nothing was opened, so this is a certain outcome, not an
         # uncertain landing. The runner records needs_fix and intake may requeue it once.
-        if why := self.refusal(payload, tree):
+        why, found = self.authority(payload, tree)
+        if why:
             return dict(head=payload["head"], landed=False, pushed=False, target=target, reason=why)
         if payload["specification"].get("adopt"):
             raise Refusal("adoption requires an operator landing adapter for existing pull requests")
@@ -1745,14 +1752,17 @@ class GitAdapters:
         if target != payload.get("target"):
             return dict(head=payload["head"], landed=False, pushed=False, target=target,
                         reason="the landing route changed since the draft; draft again")
+        lines = landing_red_lines(payload["specification"].get("marks"), found)
         message = commit_message(payload, route)
+        body = message + ("\n" + trailer(lines) if lines else "")
         opened = open_pull_request(
             self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,
-            title=message.splitlines()[0], body=message,
+            title=message.splitlines()[0], body=body,
             complexity=payload["specification"].get("complexity"))
-        # Whether to merge is the runner's recorded intent; the state step hands it to GitHub.
+        # The state step hands it to GitHub only when it asks to merge.
         return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],
-                "url": opened["url"], "repo": payload["repo"], "target": target}
+                "url": opened["url"], "repo": payload["repo"], "target": target,
+                "red_lines": lines, "auto_merge": not lines}
 
     def redesign(self, payload: dict[str, Any]) -> dict[str, int]:
         """Open a redesign in the original tracker, which intake may address by its short key."""
@@ -1789,11 +1799,27 @@ class GitAdapters:
         transport = self.github_transport()
         answer = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
         read: dict[str, Any] = answer if _is_dict(answer) else {}
+        # Handed to GitHub's merge only when its landing recorded no red line
+        # (`policy.landing_red_lines`): a red line, or a receipt that records none (a recovered or
+        # older landing), is held (`github.hold`: auto-merge off, out of the merge queue) and never armed.
+        from praxis.policy import landing_red_lines
+        handed = payload.get("auto_merge") is True and not landing_red_lines((), payload.get("red_lines"))
+        held = not adoption and not handed
+        # Only what Praxis's own login did is undone; a person's handoff is left, and a merge is
+        # settled by who merged it (`github.held_merged`).
+        settings = self.config.get("github")
+        own = settings.get("login") if _is_dict(settings) else None
+        own = own if isinstance(own, str) else ""
+        if held and read.get("state") == "open":
+            outcome = hold(transport, repo=repo, number=pull, pull=read, own=own)
+            if outcome is not None:
+                return outcome
+            read["auto_merge"] = None
         # An own pull request handed to auto-merge (no red line, no adoption) is kept current with
         # its base: GitHub's update merge of it is followed, and one waiting behind its base is
         # updated before anything is decided from its old head's checks.
         followed, why = None, ""
-        if reviewed and not adoption and payload.get("auto_merge") is True:
+        if reviewed and not adoption and handed:
             checkout = self.config.get("repositories", {}).get(repo)
             root = Path(checkout).resolve() if isinstance(checkout, str) else None
             followed, why = follow_update(
@@ -1803,25 +1829,28 @@ class GitAdapters:
             if update_behind(transport, repo=repo, number=pull, pull=read, head=reviewed):
                 return {"state": "open", **({"head": followed} if followed else {})}
         expected = head if adoption else reviewed
-        state = pull_state(transport, repo=repo, number=pull, expected_head=expected, pull=answer)
+        state = pull_state(transport, repo=repo, number=pull, expected_head=expected, pull=answer,
+                           held=held)
         # An ordinary open landing is graded by the checks its target branch requires, read from
         # GitHub's branch rules, never a list typed here. None required would merge unchecked, and
         # a required check that failed will never merge: both settle now, with their reason.
+        if state == "merged" and held:
+            return held_merged(read, own)
         if not adoption and reviewed:
             state = supersede_conflict(transport, repo=repo, number=pull, pull=read, state=state,
-                                       head=reviewed)
+                                       head=reviewed, own=own)
         if state == "open" and not adoption and reviewed:
             state, why = open_check_state(transport, repo=repo, sha=reviewed, pull=read)
         # Fail closed: an open pull request whose state is unknown (its head is not the reviewed
         # one, GitHub's answer could not be read, or nothing is required) or red never keeps
-        # auto-merge on.
+        # Praxis's own auto-merge on; a person's is theirs (`github.release`).
         if state in ("unknown", "checks_red") and not adoption and read.get("state") == "open":
-            stop_auto_merge(transport, pull=read)
+            release(transport, repo=repo, number=pull, pull=read, own=own, queue=False)
         # A landing whose receipt asks to merge is handed to GitHub's auto-merge here, never in
         # `land`: the ledger already holds its pending-merge receipt, so a failed handoff is a
         # retry wait on that row, seen by the pending-merge age alarm. Idempotent. A red line
         # never asks, so it is never handed over.
-        if state == "open" and not adoption and payload.get("auto_merge") is True and reviewed:
+        if state == "open" and not adoption and handed and reviewed:
             merge_when_ready(transport, repo=repo, number=pull, sha=reviewed, pull=read)
         moved = {"head": head} if adoption else {"head": followed} if followed else {}
         return {"state": state, **({"reason": why} if why else {}), **moved}

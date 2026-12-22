@@ -15,6 +15,7 @@ import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 from pydantic import ValidationError
 
+from praxis.github import UNAPPROVED_MERGE, HoldUnconfirmed
 from praxis.models import marks, words
 from praxis.process import REMOTE_REJECTED
 from praxis.records import (
@@ -48,6 +49,7 @@ ReasonCode = Literal[
     "review_findings", "review_unavailable",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
     "credential_refused", "credential_mint_failed", "spend_line_stopped", "merge_conflicted",
+    "unapproved_merge",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -118,6 +120,8 @@ PROPOSAL_REFUSED = "proposal refused by review"
 #: Leads a pending pull request's wait reason when its state read raised instead of answering: the
 #: item keeps waiting and the next pass reads GitHub again (`Ledger.settle_merges`).
 RECONCILE_RETRY = "reconcile retry: "
+#: A pending row's reason after a state pass whose hold GitHub did not confirm (`github.HoldUnconfirmed`).
+HOLD_UNCONFIRMED = RECONCILE_RETRY + HoldUnconfirmed.__name__
 #: The prefix of a review refusal of a proposal that met the contract. A proposal only reaches a
 #: reviewer after `proposal_issue` accepted it, so every such refusal is a reviewer's second opinion:
 #: it stops the item for a person (`AGENT_JOB_FAILED`), and this prefix makes it countable apart
@@ -189,6 +193,10 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     #: conflicting.
     MERGE_CONFLICTED: (r"^" + MERGE_CONFLICTED + r": ", UNCOUNTED),
     "merge_unknown": (r"^pull request state unknown", PARK),
+    #: A pull request Praxis held for a person (a red line, or a range it could not classify) that
+    #: GitHub merged on its own while held, or after a hold it never confirmed: parked for a person,
+    #: and paged while parked (`metrics` `unapproved_merges`).
+    UNAPPROVED_MERGE: (r"^" + UNAPPROVED_MERGE + r": ", PARK),
 }
 OTHER: ReasonCode = "draft_failed"
 #: Uncounted codes whose cause lies outside the item the first time (a spend line, a base that moved)
@@ -1190,7 +1198,8 @@ class Ledger:
 
     def intend_landing(self, claim: Claim, *, head: str, intent: dict[str, Any]) -> None:
         """Record, before the landing opens anything, what it is about to open (repository, branch,
-        target, whether it asks to merge) as this attempt's receipt. A landing that then fails or
+        target) as this attempt's receipt; it records no red lines, so a landing recovered from it is
+        never handed to GitHub's merge (`policy.landing_red_lines`). A landing that then fails or
         loses its answer is found again by branch (`resolve_landings`), never left open with no
         receipt."""
         if not SHA.fullmatch(head):
@@ -1283,7 +1292,7 @@ class Ledger:
         if not 1 <= limit <= 10000:
             raise ValueError("limit must be between 1 and 10000")
         return self._execute("""
-            SELECT repo,issue,pull,receipt,claim_token,specification FROM praxis.issue_ledger
+            SELECT repo,issue,pull,receipt,claim_token,specification,reason FROM praxis.issue_ledger
             WHERE engine=%s AND stage='pending_merge' AND holder='' AND lease_until IS NULL
             ORDER BY (receipt->>'inspected')::timestamptz NULLS FIRST,updated_at,repo,issue
             LIMIT %s""", (ENGINE, limit))
@@ -1292,7 +1301,10 @@ class Ledger:
                       limit: int = 100, *, read_again_seconds: float = 0) -> dict[str, int]:
         """Act on each pending pull request from GitHub's own state (`inspect(receipt)`, given the
         row's receipt with its repository, pull number and any adoption): merged is
-        landed; closed unmerged, a queue ejection, a required check red or a conflict with the base
+        landed (a held one a person merged, with their login); a held one Praxis's own identity
+        merged (`unapproved_merge`) is needs_fix and pages; a held one a person armed or queued
+        waits with their login (`github.HANDED_OFF`); closed unmerged, a queue ejection, a required
+        check red or a conflict with the base
         (marked superseded by the state step, `merge_conflicted`) is needs_fix; still open
         waits; an answered unknown state or a missing pull number is a refusal with its reason, never
         landed. A read that raised gave no answer, so the item keeps waiting with `RECONCILE_RETRY` and its
@@ -1311,11 +1323,11 @@ class Ledger:
             repo = str(receipt.get("repo") or row["repo"])
             url = str(receipt.get("url") or "")
             pull = row["pull"]
+            status: dict[str, Any] = {}
             if type(pull) is not int or pull < 1:
                 state, why = "unknown", "no pull number recorded"
             else:
                 adoption = row.get("specification", {}).get("adopt")
-                status: dict[str, Any] = {}
                 try:
                     # The row being settled, whole: its receipt and the tracker item it implements,
                     # so the operator's state step never re-reads the ledger for it.
@@ -1359,10 +1371,24 @@ class Ledger:
                         why = why or str(receipt.get("reason") or WAITING_ON_MERGE)
                     self._record_merge_wait(row, why)
                     state = "open"
+                elif state == "open" and isinstance(status.get("handoff"), str):
+                    # A person armed or queued a held pull request: their handoff, recorded with
+                    # their login (`github.HANDED_OFF`), never paged.
+                    self._record_merge_wait(row, why)
+                elif state == "open":
+                    self._answered_retry(row)
             if state == "open":
                 counts["open"] += 1
+            elif state == UNAPPROVED_MERGE:
+                why = (f"{UNAPPROVED_MERGE}: Praxis's own identity merged a held pull request with no"
+                       f" person's approval: {url}")
+                counts.setdefault(state, 0)
+                counts[state] += self._settle_merge(row, "needs_fix", why, state)
             elif state == "merged":
-                counts["merged"] += self._settle_merge(row, "landed", "merged", "merged")
+                # A held pull request a person merged is landed with their login (`held_merged`).
+                by = status.get("merged_by")
+                why = f"merged by {by}" if isinstance(by, str) and by else "merged"
+                counts["merged"] += self._settle_merge(row, "landed", why, "merged")
             elif state == "closed":
                 why = f"pull request closed unmerged: {url}"
                 counts["closed"] += self._settle_merge(row, "needs_fix", why, "closed")
@@ -1418,6 +1444,15 @@ class Ledger:
             UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('answered',now())
             WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
             RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
+
+    def _answered_retry(self, row: dict[str, Any]) -> None:
+        """Clear a reconciliation retry GitHub has since answered: the item waits on its merge again,
+        so a retry's alarm (`metrics` `merge_hold_unconfirmed`) stops naming it."""
+        self._execute("""
+            UPDATE praxis.issue_ledger SET reason='',updated_at=now()
+            WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
+              AND starts_with(reason,%s)
+            """, (row["repo"], row["issue"], ENGINE, row["claim_token"], RECONCILE_RETRY))
 
     def _record_merge_wait(self, row: dict[str, Any], reason: str) -> None:
         """Keep a transient reconciliation problem visible without resetting the wait's age."""

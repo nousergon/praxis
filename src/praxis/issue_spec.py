@@ -7,7 +7,7 @@ import json
 import re
 from collections.abc import Iterator, Mapping
 from pathlib import PurePosixPath
-from typing import Annotated, cast
+from typing import Annotated
 
 from markdown_it import MarkdownIt
 from pydantic import BaseModel, Field, model_validator
@@ -144,14 +144,6 @@ def replacement_form(record: Replacement) -> dict[str, object]:
     files = [{"path": path, "create": path in created} for path in spec["files"]]
     return {"repo": record.repo, "files": files, "checks": spec["checks"],
             "acceptance": spec["acceptance"], "size": {"file_count": len(files)}}
-
-
-def asks_merge(specification: Mapping[str, object]) -> bool:
-    """Whether a landing asks GitHub to merge its pull request: every one but a red line, whose
-    pull request stays open for a person."""
-    marks = specification.get("marks")
-    listed: list[object] = list(cast(list[object], marks)) if isinstance(marks, list) else []
-    return RED_LINE_MARK not in listed
 
 
 UNCLASSIFIED_MARK = "unclassified"

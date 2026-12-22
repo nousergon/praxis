@@ -976,6 +976,7 @@ METRICS: dict[str, Metric] = {
     "claims_past_lease": Metric("number"), "stall_minutes": Metric("number"),
     "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
     "pending_merge_armed_oldest_minutes": Metric("number"), "pending_unread_seconds": Metric("number"),
+    "merge_hold_unconfirmed": Metric("number"), "unapproved_merges": Metric("number"),
     "files_busy": Metric("number"),
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
@@ -1310,6 +1311,13 @@ class CommitIdentity(TypedDict):
         r"^(?:[0-9]+\+[A-Za-z0-9-]+(?:\[bot\])?|[A-Za-z0-9-]+)@users\.noreply\.github\.com" + END,
         "must be a GitHub noreply address",
     )]
+
+
+def github_login(identity: CommitIdentity) -> str:
+    """Praxis's own GitHub login, read from its commit identity's noreply address: `<id>+<login>@`
+    (an App's `<slug>[bot]`), or the older `<login>@`. GitHub attributes what this host's App does
+    (auto-merge, a merge-queue entry, a merge) to that login, so a hold compares actors with it."""
+    return identity["email"].partition("@")[0].rpartition("+")[2]
 
 
 @with_config(CLOSED)

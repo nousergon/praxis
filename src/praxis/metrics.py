@@ -21,9 +21,11 @@ from typing import Any, Protocol, cast
 from nousergon_lib import fleet_check_result
 
 from praxis.budget import Meter
+from praxis.github import UNAPPROVED_MERGE
 from praxis.ledger import (
     AGENT_JOB_FAILED,
     ENGINE,
+    HOLD_UNCONFIRMED,
     IN_FLIGHT_OVER,
     PROPOSAL_REFUSED,
     REASONS,
@@ -140,8 +142,15 @@ QUERIES = {
     "pending_armed": """SELECT repo||'#'||issue item, coalesce((SELECT max((h->>'at')::timestamptz)
           FROM jsonb_array_elements(history) h WHERE h->>'stage'='pending_merge'), updated_at) entered
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'
-          AND receipt->>'auto_merge'='true' AND receipt->>'reviewed_red_line' IS DISTINCT FROM 'true'
+          AND receipt->>'auto_merge'='true' AND receipt->'red_lines'='[]'::jsonb
           AND NOT specification ? 'adopt' ORDER BY 2 LIMIT 1""",
+    #: Pull requests waiting at pending_merge whose last state pass could not get GitHub to confirm
+    #: the hold (`github.HoldUnconfirmed`): a red line GitHub may still merge on its own.
+    "hold_unconfirmed": """SELECT repo||'#'||issue item FROM praxis.issue_ledger
+        WHERE engine=%s AND stage='pending_merge' AND reason=%s ORDER BY repo,issue""",
+    #: Items parked because GitHub merged a pull request Praxis held for a person (`github.hold`).
+    "unapproved_merges": """SELECT repo||'#'||issue item FROM praxis.issue_ledger
+        WHERE engine=%s AND stage='needs_fix' AND starts_with(reason,%s) ORDER BY repo,issue""",
     #: Each ready item `Ledger.claim` skips because an item in flight declares one of its Files (or
     #: either declares none), with that blocker, its stage and when it entered that stage.
     "files_busy": """SELECT c.repo||'#'||c.issue item, f.repo||'#'||f.issue blocker, f.stage,
@@ -306,6 +315,14 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         if pending := rows(query, ENGINE):
             out[name] = minutes(now, pending[0]["entered"])
             detail[name] = f"Oldest {pending[0]['item']}, since {pending[0]['entered']}."
+    unconfirmed = rows("hold_unconfirmed", ENGINE, HOLD_UNCONFIRMED)
+    out["merge_hold_unconfirmed"] = len(unconfirmed)
+    if unconfirmed:
+        detail["merge_hold_unconfirmed"] = ", ".join(r["item"] for r in unconfirmed[:5]) + "."
+    merged = rows("unapproved_merges", ENGINE, UNAPPROVED_MERGE + ": ")
+    out["unapproved_merges"] = len(merged)
+    if merged:
+        detail["unapproved_merges"] = ", ".join(r["item"] for r in merged[:5]) + "."
     # A read stamped after this pass's instant is no wait at all.
     out["pending_unread_seconds"] = max(0, round(cast(float, rows("unread", now, ENGINE)[0]["seconds"])))
     busy = rows("files_busy", ENGINE)

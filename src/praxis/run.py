@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import combinations
 from pathlib import Path
 from select import select as select_fds
 from typing import Any, Literal, NamedTuple, Protocol, TypeGuard, TypeVar, assert_never, get_args
@@ -26,7 +27,7 @@ from pydantic import ValidationError
 
 from praxis import issue_spec, sandbox
 from praxis.github import Transport, close_landed
-from praxis.issue_spec import asks_merge
+from praxis.issue_spec import OVER_TOOL_CAP_MARK, RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.ledger import (
     CHECKS_REFUSED,
     DONE_UNPROVEN,
@@ -50,6 +51,7 @@ from praxis.ledger import (
     rejected,
 )
 from praxis.models import Meter, argv, takes, uncapped_until
+from praxis.policy import RED_LINE_MARKS, landing_red_lines
 from praxis.process import (
     GITHUB_STEPS,
     STDOUT_BYTES,
@@ -225,12 +227,7 @@ class CommandAdapters:
         if step != "state" or "pull" not in payload:
             return self.command(step, payload)
         pull = int(payload["pull"])
-        if route is None:
-            answer = self.command(step, payload)
-        elif "reviewed_red_line" not in payload:
-            return {"state": "unknown", "reason": "queue landing recovered without its classification"}
-        else:
-            answer = route.state(payload)
+        answer = self.command(step, payload) if route is None else route.state(payload)
         item = payload.get("item")
         if answer.get("state") == "merged" and item and not close_landed(
                 callbacks.tracker_transport, callbacks.tracker_repo,
@@ -414,9 +411,17 @@ def claim_filters(models: Mapping[str, Mapping[str, Any]], drafter: str, reviewe
 
 #: The complexities the shared review policy lands on checks alone (`review_required`).
 REVIEW_FREE: tuple[str, ...] = tuple(level for level in COMPLEXITIES if not review_required(level))
-#: Marks whose items are never landed on checks alone, whatever their complexity or a waiver: a red
-#: line, and an item intake could not classify.
-NEVER_REVIEW_FREE: tuple[str, ...] = (issue_spec.RED_LINE_MARK, issue_spec.UNCLASSIFIED_MARK)
+#: Marks whose items are never landed on checks alone, whatever their complexity or a waiver: the
+#: marks that are a red line before any diff exists (`policy.RED_LINE_MARKS`, their one home).
+NEVER_REVIEW_FREE: tuple[str, ...] = RED_LINE_MARKS
+
+
+def review_free(complexity: object, marks: Sequence[str] | None, free: Sequence[str]) -> bool:
+    """Pure. The one never-review-free rule: an item lands on checks alone only when its complexity is
+    in `free` (a worker's waived complexities, `waivable`) and it has no `NEVER_REVIEW_FREE` mark. A
+    red line is reviewed by another family at every complexity. `pick`, its adoption claim and
+    `chains` decide by it; `drafting_rows` is its claim filter."""
+    return complexity in free and set(NEVER_REVIEW_FREE).isdisjoint(marks or ())
 #: Marks that bound only a drafter, never a reviewer: a file past the tool loop's read cap limits the
 #: drafter's whole-file reads, while a reviewer reads the diff alone (`adapters.REVIEW_DIFF_BYTES`).
 DRAFT_ONLY_MARKS: tuple[str, ...] = (issue_spec.OVER_TOOL_CAP_MARK,)
@@ -493,7 +498,7 @@ def chains(models: Mapping[str, Mapping[str, Any]], order: Sequence[str], review
     its complexity lands on checks alone under `rule` and it has no `NEVER_REVIEW_FREE` mark. What
     `praxis config check` walks; claims and intake apply the same rule through `drafting_rows`."""
     drafters = [n for n in order if models[n]["draft"] and takes(models[n], complexity, visibility, marks)]
-    required = complexity not in rule[0] or not set(NEVER_REVIEW_FREE).isdisjoint(marks)
+    required = not review_free(complexity, marks, rule[0])
     return Chains(drafters, {n: review_chain(models, order, reviewers, n, marks, visibility)
                              for n in drafters}, required)
 
@@ -536,6 +541,30 @@ def select(drafters: list[str], reviewers: list[str], refusals: dict[str, str | 
         if allowed or waived:
             pairs.append((drafter, allowed))
     return pairs
+
+
+#: The marks Praxis itself sets on an item, whose every combination `coverage_gaps` walks.
+ITEM_MARKS = (RED_LINE_MARK, UNCLASSIFIED_MARK, OVER_TOOL_CAP_MARK)
+
+
+def coverage_gaps(models: Mapping[str, Mapping[str, Any]], order: Sequence[str],
+                  reviewers: Sequence[str]) -> list[str]:
+    """Pure. Every complexity x visibility x set of the marks Praxis sets (`ITEM_MARKS`) whose
+    `chains` name no drafter, or that needs review while no drafter in the chain has a reviewer of
+    another family (a red line needs one at every complexity). Dated drafter waivers are temporary
+    and not counted. The one enumeration `praxis config check` refuses on."""
+    gaps: list[str] = []
+    sets = [marks for size in range(len(ITEM_MARKS) + 1) for marks in combinations(ITEM_MARKS, size)]
+    for complexity in COMPLEXITIES:
+        for visibility in VISIBILITIES:
+            for marks in sets:
+                where = f"{complexity}/{visibility}/{'+'.join(marks) or 'unmarked'}"
+                found = chains(models, order, reviewers, complexity, list(marks), visibility)
+                if not found.drafters:
+                    gaps.append(f"{where}: no drafter may draft it")
+                elif found.review_required and not any(found.reviewers.values()):
+                    gaps.append(f"{where}: needs review and no other-family reviewer may review it")
+    return gaps
 
 
 class Runner:
@@ -891,7 +920,8 @@ class Runner:
             self.draft_family = family
             reviewers = [r for r in eligible if adopted.visibility in seen[r]
                          and self.models[r]["family"] != family]
-            waived = adopted.specification.get("complexity") in rule[0]
+            waived = review_free(adopted.specification.get("complexity"),
+                                 adopted.specification.get("marks"), rule[0])
             selection.update(result="claimed", author_family=family, reviewers_for_item=reviewers,
                              waived=waived, item=f"{adopted.repo}#{adopted.issue}")
             self.ledger.record_selection(now, selection)
@@ -932,8 +962,8 @@ class Runner:
         marks = list(claim.specification.get("marks") or [])
         reviewers = [r for r in review_chain(self.models, self.configured, self.reviewers, drafter, marks,
                                              claim.visibility) if r in reviewers]
-        waiver = (claim.specification.get("complexity") in self.lands_unreviewed(rule, drafter, job=claim.job)
-                  and set(NEVER_REVIEW_FREE).isdisjoint(marks))
+        waiver = review_free(claim.specification.get("complexity"), marks,
+                             self.lands_unreviewed(rule, drafter, job=claim.job))
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers, waived=waiver,
                          item=f"{claim.repo}#{claim.issue}")
@@ -1068,8 +1098,14 @@ class Runner:
         head, branch = drafted(draft, self.draft_family)
         payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
-        # Shared policy or a dated drafter waiver: land on checks alone, recorded as
-        # waived, never as a pass; a red line's merge is still held.
+        # Shared policy or a dated drafter waiver: land on checks alone, recorded as waived, never as
+        # a pass. A waiver never reaches a red line: a waived draft's exact range is checked first,
+        # and one that crosses a red line (`policy.landing_red_lines`) is reviewed by another
+        # family, as at every complexity, before it may land.
+        early = self.call(claim, "check", payload) if waiver else None
+        if (early is not None and early.get("head") == head and early.get("passed") is True
+                and landing_red_lines(claim.specification.get("marks"), early.get("red_lines"))):
+            waiver = False
         try:
             review = self.waived_review(claim, head) if waiver else self.review(claim, payload, reviewers)
         except ReviewUnavailable as exc:
@@ -1085,7 +1121,7 @@ class Runner:
             return "needs_fix", self.refuse_review(
                 claim, written, REVIEW_REFUSED + rejected(head, branch), reason_code)
         self.ledger.advance(claim, "reviewed", head=head, evidence=review)
-        check = self.call(claim, "check", payload)
+        check = early if early is not None else self.call(claim, "check", payload)
         if check.get("head") != head or check.get("passed") is not True:
             detail = check.get("detail")
             reason = (CHECKS_REFUSED + rejected(head, branch)
@@ -1102,7 +1138,6 @@ class Runner:
         if not claim.specification.get("adopt"):
             self.ledger.intend_landing(claim, head=head, intent={
                 "repo": payload["repo"], "branch": branch, "target": payload["target"],
-                "auto_merge": asks_merge(claim.specification),
                 "complexity": claim.specification.get("complexity")})
         receipt = self.call(claim, "land", payload)
         if reason := self.refused(claim, "land", receipt):
@@ -1115,8 +1150,11 @@ class Runner:
                 or not isinstance(receipt.get("url"), str) or not receipt["url"]
                 or not receipt.get("target") or receipt.get("target") != payload["target"]):
             raise ValueError("pull request receipt is missing or inconsistent")
-        # Whether to merge is the intent's, never the adapter's answer: a red line is never handed over.
-        receipt = {**receipt, "auto_merge": asks_merge(claim.specification)}
+        # What GitHub was told, under the one rule (`policy.landing_red_lines`): a landing that
+        # records a red line, or none at all, is never handed over, whatever the adapter answered.
+        lines = landing_red_lines(claim.specification.get("marks"), receipt.get("red_lines"))
+        receipt = {**receipt, "red_lines": lines,
+                   "auto_merge": receipt.get("auto_merge") is True and not lines}
         self.ledger.pending_merge(claim, head=head, pull=pull, receipt=receipt,
                                   evidence={"check": check, "receipt": receipt})
         return "pending_merge", ""

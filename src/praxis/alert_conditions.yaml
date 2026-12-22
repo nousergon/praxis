@@ -112,6 +112,22 @@ pending-merge-armed-stuck:
   action: A Praxis pull request handed to auto-merge has waited 6 h. Open the oldest one and read its
     failing or missing required check; if the failure is outside the change, fix the base, then update
     its branch; if it is the change's own, close it and requeue the item for a redraft.
+merge-hold-unconfirmed:
+  metric: merge_hold_unconfirmed
+  above: 0
+  dedup_minutes: 60
+  action: A pull request Praxis holds for a person (a red line, or a landing with no classification)
+    may still be merged by GitHub on its own; GitHub did not confirm its auto-merge off or its removal
+    from the merge queue, or who armed, queued or merged it could not be read. Open each named pull
+    request; if Praxis's own identity armed or queued it, turn auto-merge off and remove it from the
+    merge queue by hand, then read the praxis state step's error in the service journal.
+unapproved-merge:
+  metric: unapproved_merges
+  above: 0
+  dedup_minutes: 360
+  action: Praxis's own identity merged a pull request Praxis held for a person (a red line, or a range
+    it could not classify) with no person's approval. Open each named item's pull request, review the merged change now and
+    revert it if it should not have landed, then retire or requeue the parked item.
 pending-unread:
   metric: pending_unread_seconds
   above: 2700
