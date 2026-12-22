@@ -17,13 +17,12 @@ import fnmatch
 import glob
 import subprocess
 import tempfile
-from collections.abc import Callable, Collection
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
 import yaml
 from nousergon_lib.redline import Finding, RedLinePolicy, classify_git, classify_issue, load_policy
-from nousergon_lib.review_policy import review_required
 from nousergon_lib.yaml_strict import safe_load_unique
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -52,7 +51,7 @@ class Unavailable(RuntimeError):
 
 #: The item marks that are a red line before any diff exists: a classified red line, and an item
 #: intake could not classify.
-RED_LINE_MARKS = frozenset({RED_LINE_MARK, UNCLASSIFIED_MARK})
+RED_LINE_MARKS: tuple[str, ...] = (RED_LINE_MARK, UNCLASSIFIED_MARK)
 #: What an unreadable or unclassified range counts as.
 UNCLASSIFIED_LINE = 3
 
@@ -62,7 +61,7 @@ def red_line_marked(marks: object) -> bool:
     intake never classified) name one."""
     if not isinstance(marks, (list, tuple)):
         return True
-    return bool(RED_LINE_MARKS & {m for m in cast(list[object], marks) if isinstance(m, str)})
+    return not set(RED_LINE_MARKS).isdisjoint(m for m in cast(list[object], marks) if isinstance(m, str))
 
 
 def landing_red_lines(marks: object, found: object) -> list[int]:
@@ -76,16 +75,6 @@ def landing_red_lines(marks: object, found: object) -> list[int]:
         return [UNCLASSIFIED_LINE]
     lines = sorted(set(cast(list[int], found)))
     return lines or ([UNCLASSIFIED_LINE] if red_line_marked(marks) else [])
-
-
-def review_free(complexity: object, marks: object, free: Collection[str] | None = None) -> bool:
-    """Pure. Whether an item may land on checks alone: its complexity is review-free (in `free`, a
-    worker's waived complexities, else under the shared review policy, `nousergon_lib.review_policy`)
-    and its marks name no red line. A red line is reviewed by another family at every complexity,
-    before the person whose merge it needs."""
-    level = complexity if isinstance(complexity, str) else None
-    waived = (level in free) if free is not None else not review_required(level)
-    return waived and not red_line_marked(marks)
 
 
 def trailer(lines: list[int]) -> str:

@@ -137,9 +137,18 @@ def test_config_check_names_every_combination_no_drafter_or_reviewer_covers(
             "unclassified+over_tool_cap", "red_line+unclassified+over_tool_cap"]
     undrafted = [f"{c}/{v}/{m}: no drafter may draft it"
                  for c in ("low", "mid") for v in ("public", "private") for m in sets]
-    unreviewed = [f"high/{v}/{m}: needs review and no other-family reviewer may review it"
-                  for v in ("public", "private") for m in sets if "over_tool_cap" in m]
-    assert sorted(named) == sorted(undrafted + unreviewed) and len(named) == 36
+    # A reviewer reads the diff alone, so `over_tool_cap` never stops claude-api reviewing codex's draft.
+    assert sorted(named) == sorted(undrafted) and len(named) == 28
+    # The fallback chain deepinfra -> codex -> claude-api, reviewed in reverse, covers every combination.
+    chain = {"deepinfra": models["deepinfra"],
+             "codex": {**ROW, **both, "family": "openai", "draft": ["low", "mid", "high"]},
+             "claude-api": {**ROW, **both, "family": "anthropic", "draft": ["low", "mid", "high"],
+                            "review_first": ["red_line"]}}
+    covered = {**runner, "models": chain, "draft": ["deepinfra", "codex", "claude-api"],
+               "slots": {"deepinfra": 1, "codex": 1, "claude-api": 1}}
+    path = write(tmp_path, {**CONFIG, "runner": covered})
+    assert host.main(["--config", str(path), "config", "check"]) == 0
+    assert json.loads(capsys.readouterr().out)["uncovered"] == []
     # A red line is never review-free: a low red line with no other-family reviewer is uncovered.
     alone = run.coverage_gaps(table({"d": {**ROW, **both, "family": "f", "draft": ["low"]}}), ["d"], [])
     assert [gap for gap in alone if gap.startswith("low/")] == [

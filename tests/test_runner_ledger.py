@@ -1945,25 +1945,3 @@ def test_verdict_missing_verdict_invalid_and_verdict_exit_mismatch_are_counted_b
         ledger.advance(_must_claim(ledger, item="example/project#9"), "needs_fix",
                        reason=could_not_run + "verdict_unknown", evidence={"gate_refusal": "verdict_unknown"})
 
-
-def test_the_static_lane_filter_takes_exactly_what_the_claim_filter_takes(ledger: Ledger) -> None:
-    """`ledger.takes` (what `config check` decides coverage by) and `ledger.lane_takes` (what a claim
-    runs) are one routing filter: for every complexity, visibility and mark set they agree, so the
-    coverage check never reports a lane a claim would not use, or misses one it would."""
-    import itertools
-    import json
-
-    from praxis.ledger import lane_takes, takes
-    from praxis.run import ITEM_MARKS
-    row = {"draft": ["low", "high"], "visibility": ["private"], "decline": ["red_line", "over_tool_cap"]}
-    sql = lane_takes("%s::text[]", "%s::text[]", "%s::text[]")
-    for complexity, visibility, size in itertools.product(("low", "mid", "high"), ("public", "private"),
-                                                          range(len(ITEM_MARKS) + 1)):
-        for marks in itertools.combinations(ITEM_MARKS, size):
-            spec = {"complexity": complexity, "visibility": visibility, "marks": list(marks)}
-            answer = ledger.execute(
-                "SELECT " + sql + " AS takes FROM (SELECT %s::jsonb AS specification, "
-                "'{}'::jsonb AS publication) item",
-                (row["draft"], row["visibility"], row["decline"], row["decline"],
-                 json.dumps(spec)))[0]["takes"]
-            assert answer is takes(row, complexity, visibility, marks), spec

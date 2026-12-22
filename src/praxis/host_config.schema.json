@@ -497,6 +497,16 @@
           "title": "Frozen List",
           "type": "string"
         },
+        "generated_files": {
+          "patternProperties": {
+            "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Generated Files",
+          "type": "object"
+        },
         "max_issue_size": {
           "minimum": 1,
           "title": "Max Issue Size",
@@ -600,6 +610,15 @@
           "minLength": 1,
           "title": "Lane",
           "type": "string"
+        },
+        "review_first": {
+          "items": {
+            "pattern": "^(?:[a-z][a-z0-9_-]{0,31})(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Review First",
+          "type": "array",
+          "uniqueItems": true
         },
         "visibility": {
           "items": {

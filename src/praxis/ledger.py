@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -38,7 +38,7 @@ from praxis.sweep_day import SweepCalendar
 
 AdmissionReason = Literal[
     "issue_required_field", "issue_file_missing_at_base", "issue_checks_missing", "issue_size_exceeded",
-    "base_fetch_failed",
+    "base_fetch_failed", "no_drafter", "no_reviewer",
 ]
 ReasonCode = Literal[
     AdmissionReason,
@@ -444,28 +444,49 @@ def agent_job(complexities: str, visibilities: str, declined: str) -> str:
     return "(" + _AGENT_JOB + " AND " + lane_takes(complexities, visibilities, declined) + ")"
 
 
-def lane_takes(complexities: str, visibilities: str, declined: str) -> str:
+def lane_takes(complexities: str, visibilities: str, declined: str, visibility: str = VISIBILITY) -> str:
     """SQL: a lane whose filters are the text[] expressions `complexities`, `visibilities` and
-    `declined` may take this row: its complexity and visibility are listed and its marks name none
-    of the declined ones (a lane that declines marks takes only an item that lists its marks). The
-    one routing filter `claim` applies (its own filters, each alternate drafter's, and through
-    `agent_job` its agent-job filters, which `unclaimable_agent_jobs` counts against)."""
-    return ("specification->>'complexity'=ANY(" + complexities + ") AND " + VISIBILITY + "=ANY("
+    `declined` may take this row: its complexity and `visibility` (the row's `VISIBILITY`, unless a
+    caller judges a visibility the row may yet be given) are listed and its marks name none of the
+    declined ones (a lane that declines marks takes only an item that lists its marks). The one
+    routing filter `claim` applies (its own filters, each other drafter's through `no_drafter`, and
+    through `agent_job` its agent-job filters, which `unclaimable_agent_jobs` counts against)."""
+    return ("specification->>'complexity'=ANY(" + complexities + ") AND " + visibility + "=ANY("
             + visibilities + ") AND (cardinality(" + declined + ")=0 OR jsonb_typeof(specification->'marks')"
             "='array' AND NOT (specification->'marks') ?| " + declined + ")")
-
-
-def takes(row: Mapping[str, Any], complexity: str, visibility: str, marks: Collection[str]) -> bool:
-    """Pure. `lane_takes` over one static lane row (`draft`, `visibility`, `decline`) and an item's
-    complexity, visibility and listed marks: the same routing filter, for what is decided without
-    a row in the ledger (`run.coverage_gaps`)."""
-    return (complexity in row["draft"] and visibility in row["visibility"]
-            and not set(row["decline"]) & set(marks))
 
 
 def lane_field(name: str) -> str:
     """SQL: field `name` of a lane row `o` (a JSON object of string lists) as text[]."""
     return "ARRAY(SELECT jsonb_array_elements_text(o->'" + name + "'))"
+
+
+#: The static drafting row of a configured drafter (`run.drafting_rows`): its lane name, the
+#: complexities it drafts, the visibilities it reads, the marks it declines.
+DRAFTING_ROW = frozenset({"name", "draft", "visibility", "decline"})
+
+
+def drafting_rows(rows: object) -> bool:
+    """Whether `rows` is a sequence of valid static drafting rows (`DRAFTING_ROW`)."""
+    return isinstance(rows, (list, tuple)) and all(
+        isinstance(r, Mapping) and frozenset(cast(Mapping[str, object], r)) == DRAFTING_ROW
+        and isinstance(cast(Mapping[str, Any], r)["name"], str)
+        and words(list(cast(Mapping[str, Any], r)["draft"]), COMPLEXITIES)
+        and words(list(cast(Mapping[str, Any], r)["visibility"]), VISIBILITIES)
+        and marks(cast(Mapping[str, Any], r)["decline"]) for r in cast(list[object], rows))
+
+
+def no_drafter(rows: str, *, visibility: str = VISIBILITY, unless: str = "false") -> str:
+    """SQL: no drafting row in the JSON array `rows` (`DRAFTING_ROW`) may ever take this row by
+    `lane_takes`, counting none for which the SQL condition `unless` (over row `o`) holds. The one
+    rule for "only this lane may draft it" and "an earlier lane may draft it": `claim` lets a lane
+    retry its own failure only when no other drafter takes the item, and take an item only when no
+    lane before it in the drafting chain takes it (`claim`'s `before`); and the one rule for
+    "nothing may draft it": intake refuses an item no row takes (`Ledger.undraftable`). Static rows
+    only: a gated, busy or spent drafter still takes the item, unless the caller passed it over."""
+    return ("NOT EXISTS (SELECT 1 FROM jsonb_array_elements(" + rows + ") o WHERE "
+            + lane_takes(lane_field("draft"), lane_field("visibility"), lane_field("decline"), visibility)
+            + " AND NOT (" + unless + "))")
 
 
 SCHEMA = """
@@ -875,6 +896,31 @@ class Ledger:
           ORDER BY priority,since,repo,issue LIMIT %s""",
                              (ENGINE, tracker_key, complexities, visibilities, declined, declined, limit))
 
+    def undraftable(self, issue: Issue, drafters: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+        """The specification `issue` would be admitted with, when no configured drafter may ever draft
+        it (`no_drafter` over `drafters`, the rows `run.drafting_rows` gives), else None. Its
+        visibility is the row's current publication verdict for this exact
+        specification; with none yet, the item counts as undraftable only when no drafter may take it
+        at either visibility, since the verdict still to come may be either. Fail closed: with no
+        drafter configured, nothing may draft it. A keyed replacement is judged as its stored record."""
+        if not drafting_rows(drafters):
+            raise ValueError("invalid drafters")
+        try:
+            issue, specification = self._admission_item(issue)
+        except ReplacementRefused as refused:
+            self._count_intake_refusal(refused.reason)
+            raise
+        rows = self._execute("""
+            SELECT bool_and(""" + no_drafter("%s::jsonb", visibility="v.visibility") + """)
+              AS stranded
+            FROM (SELECT %s::jsonb AS specification, (SELECT publication FROM praxis.issue_ledger
+                  WHERE repo=%s AND issue=%s) AS publication) c,
+              unnest(CASE WHEN """ + _PUBLICATION_CURRENT + """ THEN ARRAY[""" + VISIBILITY + """]
+                ELSE ARRAY['public','private'] END) AS v(visibility)""",
+            (json.dumps([{k: list(v) for k, v in row.items()} for row in drafters]), specification,
+             issue.repo, issue.issue))
+        return cast(dict[str, Any], specification.adapted) if rows[0]["stranded"] else None
+
     def publish(self, decide: Callable[[dict[str, Any]], tuple[str, str]], limit: int = 500) -> int:
         """Decide visibility for unleased ready items and agent jobs whose current specification
         has no verdict, recording it with its reason and the digest of the exact specification decided.
@@ -930,17 +976,28 @@ class Ledger:
               adopt_reviewers: dict[str, list[str]] | None = None,
               adopt_review_free: tuple[str, ...] = (),
               author_families: tuple[str, ...] = (),
-              alternates: tuple[dict[str, Any], ...] | None = None) -> Claim | None:
+              others: tuple[Mapping[str, Any], ...] = (), retry_own: bool = False,
+              before: tuple[Mapping[str, Any], ...] = (),
+              passed: Mapping[str, str] | None = None) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
         item whose specification lists its marks and names none of them: an item admitted before
         marking says nothing about itself, so it waits for intake to refresh it (fail closed).
 
         A ready item whose last counted failure this lane drafted (`LAST_DRAFTER`) is left for
-        another model. With `alternates`, the static rows (`draft`, `visibility`, `decline`) of
-        every other drafter the configuration names, this lane also takes such an item when none of
-        them may ever draft it (its complexity, visibility and marks), so an item only this lane may
-        draft is retried here, once (`ATTEMPTS`), instead of waiting for a model that does not
-        exist. An alternate that is only gated or busy now still may draft it, so the item waits.
+        another model. `others` are the static drafting rows (`DRAFTING_ROW`) of every other drafter
+        the configuration names. With `retry_own`, this lane also takes such an item when none of
+        them may ever draft it (`no_drafter`: its complexity, visibility and marks), so an item only
+        this lane may draft is retried here, once (`ATTEMPTS`), instead of waiting for a model that
+        does not exist. An alternate that is only gated or busy now still may draft it, so the item
+        waits.
+
+        The drafting chain: `before` are the static rows of the lanes ahead of this one in the
+        configured drafting order that may take work now. The lane takes a ready item only when none
+        of them may draft it (`no_drafter`) or the one that may drafted its last counted failure, so
+        each item goes to the first lane in the order that can take it, and on to the next when that
+        one declines it (its complexity, visibility or marks: 2026-12-22, a red-line mid item and an
+        over-the-cap one sat ready for 100 minutes), failed it, or cannot run (the caller leaves such
+        a lane out of `before` and names why in `passed`, recorded on the claim's history entry).
 
         A lane given `jobs` (an agent lane) first takes an item stopped for an agent (a needs_fix whose
         reason leads with `TO_AGENT`) at one of those complexities, under the same visibility, mark and
@@ -952,7 +1009,7 @@ class Ledger:
         reason a requeue left on it."""
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
             raise ValueError("invalid lease duration")
-        if not (complexities or jobs) or not {*complexities, *jobs} <= {"low", "mid", "high"}:
+        if not (complexities or jobs) or not {*complexities, *jobs} <= set(COMPLEXITIES):
             raise ValueError("invalid complexity filter")
         if not visibilities or not set(visibilities) <= {"public", "private"}:
             raise ValueError("invalid visibility filter")
@@ -960,13 +1017,9 @@ class Ledger:
             raise ValueError("invalid declined marks")
         if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", lane):
             raise ValueError("invalid lane name")
-        if alternates is not None and not all(
-                set(a) == {"draft", "visibility", "decline"} and words(a["draft"], COMPLEXITIES)
-                and words(a["visibility"], VISIBILITIES) and marks(a["decline"])
-                for a in alternates):
+        if not drafting_rows(others) or not drafting_rows(before):
             raise ValueError("invalid alternate drafters")
-        others = None if alternates is None else json.dumps([{k: list(v) for k, v in a.items()}
-                                                             for a in alternates])
+        rows, ahead = (json.dumps([dict(a) for a in found]) for found in (others, before))
         token = str(uuid4())
         adopting = adopt_reviewers is not None
 
@@ -978,16 +1031,17 @@ class Ledger:
             WITH claimed AS (UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
               lease_until=now()+%s*interval '1 second',updated_at=now(),done_at=NULL,
               history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now(),
-                'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """))
+                'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """)
+                || CASE WHEN %s::jsonb IS NULL THEN '{}'::jsonb
+                   ELSE jsonb_build_object('passed',%s::jsonb) END)
             FROM (SELECT repo AS pick_repo,issue AS pick_issue,
                 CASE WHEN stage='needs_fix' THEN reason ELSE '' END AS pick_job FROM praxis.issue_ledger c
               WHERE engine=%s AND holder='' AND lease_until IS NULL
                 AND (stage='ready' AND (%s OR """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
-                       OR %s::jsonb IS NOT NULL AND NOT EXISTS (
-                         SELECT 1 FROM jsonb_array_elements(%s::jsonb) o
-                         WHERE """ + lane_takes(lane_field("draft"), lane_field("visibility"),
-                                                lane_field("decline")) + """))
+                       OR %s AND """ + no_drafter("%s::jsonb") + """)
                        AND """ + lane_takes("%s::text[]", "%s::text[]", "%s::text[]") + """
+                       AND """ + no_drafter("%s::jsonb", unless="o->>'name' IS NOT DISTINCT FROM "
+                                            + LAST_DRAFTER) + """
                      OR """ + agent_job("%s::text[]", "%s::text[]", "%s::text[]") + """)
                 AND CASE WHEN %s THEN specification->'adopt'->>'author_family'=ANY(%s)
                   AND (specification->>'complexity'=ANY(%s)
@@ -1013,9 +1067,10 @@ class Ledger:
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""")
-        params = (ENGINE, token, lease_seconds, ENGINE, adopting, *COUNTED,
-             lane, others, others,
-             *own(complexities), *own(jobs), adopting, list(author_families),
+        recorded = Json(dict(passed)) if passed else None
+        params = (ENGINE, token, lease_seconds, recorded, recorded, ENGINE, adopting, *COUNTED,
+             lane, retry_own, rows,
+             *own(complexities), ahead, *COUNTED, *own(jobs), adopting, list(author_families),
              list(adopt_review_free), Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
              *COUNTED, SETUP_FAILURE, token, lane, "praxis-" + lane)
         with self._cursor() as cur:

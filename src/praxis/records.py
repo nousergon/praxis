@@ -183,6 +183,9 @@ class LaneScope(TypedDict):
     visibility: Annotated[list[Visibility], UNIQUE, Field(min_length=1)]
     #: Any sequence, as the model table's Python entry point has always accepted a tuple here.
     decline: NotRequired[Annotated[Sequence[Mark], UNIQUE]]
+    #: Marks whose items this lane is the first reviewer of (e.g. `red_line`), ahead of the reversed
+    #: drafting order (`run.review_chain`). `decline` binds a reviewer too: it never reviews such an item.
+    review_first: NotRequired[Annotated[list[Mark], UNIQUE]]
 
 
 @with_config(CLOSED)
@@ -452,16 +455,28 @@ class CredentialFailure(BaseModel):
         return f"credential_{self.outcome}"
 
 
+class GitHubOutage(BaseModel):
+    """GitHub's own failure to answer a call (`github.GitHubError.outage`): a rate limit (429, or 403
+    with GitHub's rate-limit headers) or a server error (5xx), with when GitHub says to call again
+    (`retry-after`, else `x-ratelimit-reset`) as epoch seconds, when it said. Never the item's."""
+    model_config = CONTRACT
+    status: Annotated[int, Field(ge=400, le=599)]
+    throttled: bool
+    retry_at: float | None = None
+
+
 class StepFailure(BaseModel):
     """A child adapter step that failed, as its whole stdout (`process.run_step`): the failure's
     summary from the exception object (`process.failure_summary`), never read from stderr, and the
-    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`), and
-    the credential helper's refusal when a Git command's token was refused or not minted."""
+    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`), the
+    credential helper's refusal when a Git command's token was refused or not minted, and GitHub's
+    own failure when a GitHub call was refused for its rate limit or failed on GitHub's side."""
     model_config = CONTRACT
     failure: str
     gate_refusal: GateRefusal | None = None
     reason_code: GateReasonCode | None = None
     credential: CredentialFailure | None = None
+    github: GitHubOutage | None = None
 
 
 class DoneClaim(BaseModel):
@@ -695,6 +710,9 @@ class CycleReport(BaseModel):
     #: The landing gate run spool after the pass's last drain: its files and the oldest one's age.
     spool_files: int | None = None
     oldest_spool_age_seconds: float | None = None
+    #: When GitHub said to call again, as epoch seconds, after a pass it rate-limited: the slot rests
+    #: until then (`process.work`).
+    retry_at: float | None = None
 
 
 #: What `praxis-run --result-file PATH` writes: one document, told apart by `kind`.
@@ -962,6 +980,7 @@ METRICS: dict[str, Metric] = {
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
     "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
+    "intake.undraftable": Metric("numbers"),
     "alert_intake.status": Metric("text", "alerts"), "alert_intake.window.current": Metric("flag", "alerts"),
     "alert_intake.refused": Metric("numbers", "alerts"),
     "alert_intake.open_per_key_max": Metric("number", "alerts"),
@@ -1208,6 +1227,10 @@ class IntakeSettings(TypedDict):
     frozen_list: NotRequired[RelativePath]
     frozen_adoption_note: NotRequired[Text]
     max_issue_size: NotRequired[Positive]
+    #: Repository-relative path patterns of generated files (`PurePosixPath.match`), each with the note
+    #: a drafter reads instead of editing one; for files the target repository does not mark
+    #: linguist-generated. Left out of an item before its marks are computed.
+    generated_files: NotRequired[dict[Text, Text]]
 
 
 @with_config(CLOSED)

@@ -20,6 +20,9 @@ TRACKER = "example/tracker"
 TARGET = "example/project"
 READY_LABEL = "ready-for-work"
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
+#: A drafter row that takes every item, reviewed or not.
+ANY_DRAFTER = {"name": "any", "draft": ["low", "mid", "high"], "visibility": ["public", "private"],
+               "decline": []}
 BODY = ("Repo: project\n\n## Files\n- `src/app.py`\n\n## Checks\n- `pytest -q`"
         "\n\n## Acceptance\nWorks as described.")
 
@@ -47,6 +50,7 @@ def config(tmp_path: Path) -> intake.Config:
         ready_label=READY_LABEL, urgent_labels=("outage", "security-fix"),
         priority_labels=("critical", "important", "normal", "backlog"),
         classify=lambda repo, files, title, body, labels: [],
+        claimable=(ANY_DRAFTER,), drafters=(ANY_DRAFTER,),
     )
 
 
@@ -68,7 +72,7 @@ def listing(*issues: dict[str, Any], dependencies: Mapping[int, object] | None =
 
 def run(
     config: intake.Config, ledger: Ledger, transport: github.Transport, *, environment: str = "gate-a",
-) -> dict[str, int]:
+) -> dict[str, Any]:
     return intake.intake(config, ledger, transport, environment=environment, now=NOW)
 
 
@@ -445,3 +449,100 @@ def test_replacements_use_the_stored_files_and_the_same_admission_bound(
     assert run(replace(config, max_issue_size=1), ledger, listing(child))["issue_size_exceeded"] == 1
     assert run(config, ledger, listing(child))["admitted"] == 1
     assert ledger.get("tracker", 1)["specification"]["files"] == ["src/app.py", "src/new.py"]
+
+
+#: The fleet of the 2026-12-22 failure: one lane drafts low and mid work and declines the red-line mark
+#: and the tool cap's; the other drafts high work only.
+CHEAP = {"name": "cheap", "draft": ["low", "mid"], "visibility": ["public", "private"],
+         "decline": [issue_spec.RED_LINE_MARK, issue_spec.OVER_TOOL_CAP_MARK]}
+HIGH = {**ANY_DRAFTER, "name": "high", "draft": ["high"]}
+
+
+@pytest.mark.reason("no_drafter")
+def test_an_item_no_configured_drafter_may_take_is_refused_with_its_reason(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """A red-line mid item sat ready for 100 minutes: the only mid lane declines the mark and the
+    other drafts high only. Intake refuses it, by name, every pass it stays ready, and withdraws a row
+    admitted before the rule; a lane later in the chain that takes it lets it in."""
+    def red_line(*_args: object) -> list[str]:
+        return [issue_spec.RED_LINE_MARK]
+
+    config = replace(config, classify=red_line,
+                     claimable=(CHEAP, HIGH), drafters=(CHEAP, HIGH))
+    assert run(replace(config, claimable=(ANY_DRAFTER,)), ledger, listing(ready()))["admitted"] == 1
+    for _ in range(2):
+        counts = run(config, ledger, listing(ready()))
+        assert counts["no_drafter"] == 1 and "admitted" not in counts
+        assert counts[intake.UNDRAFTABLE] == {"tracker#1 no_drafter mid marks=red_line": 1}
+    assert ledger.get("tracker", 1)["stage"] == "withdrawn"
+    assert ledger.daily(ledger.calendar.day(NOW))["intake_contract_refusals"] == {"no_drafter": 2}
+    later = {**HIGH, "draft": ["low", "mid", "high"]}
+    counts = run(replace(config, claimable=(CHEAP, later), drafters=(CHEAP, later)), ledger, listing(ready()))
+    assert counts[intake.UNDRAFTABLE] == {} and ledger.get("tracker", 1)["stage"] == "ready"
+
+
+@pytest.mark.reason("no_reviewer")
+def test_an_item_no_reviewer_may_take_is_refused_with_its_reason(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """A drafter may take it, but no reviewer of another family may see it at a complexity that needs
+    review: it would stop after its draft, so intake refuses it instead."""
+    config = replace(config, claimable=({**ANY_DRAFTER, "draft": ["low"]},))
+    counts = run(config, ledger, listing(ready()))
+    assert counts["no_reviewer"] == 1
+    assert counts[intake.UNDRAFTABLE] == {"tracker#1 no_reviewer mid marks=none": 1}
+    assert ledger.execute("SELECT issue FROM praxis.issue_ledger") == []
+
+
+def test_an_item_is_judged_at_its_publication_verdict_not_before_it(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """With only a public lane, an item whose verdict is still to come may yet be public, so it is
+    admitted; once its verdict says private, no lane may ever take it and it is refused."""
+    public = {**ANY_DRAFTER, "visibility": ["public"]}
+    config = replace(config, claimable=(public,), drafters=(public,))
+    assert run(config, ledger, listing(ready()))["admitted"] == 1
+    assert ledger.publish(lambda _spec: ("private", "private: test")) == 1
+    counts = run(config, ledger, listing(ready()))
+    assert counts["no_drafter"] == 1 and ledger.get("tracker", 1)["stage"] == "withdrawn"
+
+
+def test_no_configured_drafter_refuses_every_item(config: intake.Config, ledger: Ledger) -> None:
+    """Fail closed: an empty drafter set is not one that takes everything."""
+    counts = run(replace(config, claimable=(), drafters=()), ledger, listing(ready()))
+    assert counts["no_drafter"] == 1
+
+
+def test_a_generated_file_does_not_mark_an_item_over_the_tool_cap(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """A 281 KB type-checker baseline, declared in Files and not marked linguist-generated, marked its
+    item over the tool cap, which the only lane declines. A configured generated-file pattern leaves
+    it out, with its note, before the mark is computed."""
+    root = config.checkouts[TARGET]
+    (root / "baseline.json").write_text("x" * (FILE_CAP_BYTES + 1))
+    git(root, "add", "baseline.json")
+    git(root, "commit", "-qm", "baseline")
+    git(root, "push", "-q", "origin", "main")
+    body = BODY.replace("- `src/app.py`", "- `src/app.py`\n- `baseline.json`")
+    config = replace(config, claimable=(CHEAP,), drafters=(CHEAP,))
+    assert run(config, ledger, listing(ready(body=body)))["no_drafter"] == 1
+    note = "baseline.json is regenerated by the type checker."
+    counts = run(replace(config, generated_files={"baseline.json": note}), ledger, listing(ready(body=body)))
+    assert counts["admitted"] == 1
+    specification = ledger.get("tracker", 1)["specification"]
+    assert specification["files"] == ["src/app.py"] and specification["marks"] == []
+    assert specification["acceptance"][-1] == note
+
+
+def test_an_item_no_lane_may_take_pages_naming_the_item_and_its_mark() -> None:
+    from praxis import metrics
+    from praxis.records import default_conditions
+
+    subject = "tracker#1 no_drafter mid marks=red_line"
+    found = {"intake.undraftable": {subject: 1}}
+    rule = {"undraftable": default_conditions()["undraftable"]}
+    assert [row["key"] for row in metrics.evaluate(rule, found, {}, "link")] == [f"undraftable:{subject}"]
+    assert metrics.evaluate(rule, {"intake.undraftable": {}}, {}, "link") == []
+    assert [row["key"] for row in metrics.evaluate(rule, {}, {}, "link")] == ["undraftable-unmeasured"]

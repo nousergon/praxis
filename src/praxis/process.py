@@ -13,14 +13,15 @@ import urllib.error
 from collections.abc import Callable, Collection, Generator, Mapping, MutableMapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from typing import Protocol, TypeVar, cast
 
 from nousergon_lib.github_app import CredentialError
 from pydantic import ValidationError
 
 import praxis
-from praxis.records import CredentialFailure, GateReasonCode, GateRefusal, StepFailure
+from praxis.github import GitHubError
+from praxis.records import CredentialFailure, GateReasonCode, GateRefusal, GitHubOutage, StepFailure
 
 TAIL_LINES = 8
 TAIL_CHARS = 600
@@ -136,7 +137,8 @@ def failure_summary(exc: BaseException) -> str:
         return f"{kind} status={exc.code}"
     if kind == "GitHubError":
         status = getattr(exc, "status", None)
-        return f"{kind} status={status}" if type(status) is int else kind
+        limited = " rate_limited" if getattr(exc, "throttled", False) is True else ""
+        return f"{kind} status={status}{limited}" if type(status) is int else kind
     if _raised_in_praxis(exc):
         # Praxis's own fixed message (e.g. "stdout over limit: 1048577 bytes"); masked and bounded.
         message = failure_tail(str(exc))[:REFUSAL_CHARS]
@@ -155,7 +157,8 @@ def run_step(step: Callable[[], object]) -> int:
         refused = exc.gate_refusal if isinstance(exc, CommandFailed) else None
         reason = exc.reason_code if isinstance(exc, (CommandFailed, GateNotStarted)) else None
         sys.stdout.write(StepFailure(failure=failure_summary(exc), gate_refusal=refused, reason_code=reason,
-                                     credential=credential_failure(exc)).model_dump_json(exclude_none=True)
+                                     credential=credential_failure(exc),
+                                     github=github_outage(exc)).model_dump_json(exclude_none=True)
                          + "\n")
         return 1
     sys.stdout.write(json.dumps(result) + "\n")
@@ -173,8 +176,11 @@ class CommandFailed(RuntimeError):
 
     def __init__(self, program: str, returncode: int, detail: str, *,
                  gate_refusal: GateRefusal | None = None, reason_code: GateReasonCode | None = None,
-                 credential: CredentialFailure | None = None, stderr_tail: str = "") -> None:
+                 credential: CredentialFailure | None = None, stderr_tail: str = "",
+                 github: GitHubOutage | None = None) -> None:
         self.program, self.returncode, self.detail = program, returncode, detail
+        #: GitHub's own failure, when the child's GitHub call was rate-limited or failed on GitHub's side.
+        self.github: GitHubOutage | None = github
         self.gate_refusal: GateRefusal | None = gate_refusal
         self.reason_code: GateReasonCode | None = reason_code
         #: The credential helper's refusal or failed mint, when a Git command's token was the cause.
@@ -318,13 +324,25 @@ def credential_failure(exc: BaseException) -> CredentialFailure | None:
 REMOTE_REJECTED = "[remote rejected]"
 
 
+def github_outage(exc: BaseException) -> GitHubOutage | None:
+    """GitHub's own failure behind a step's failure (`GitHubError.outage`), raised here or reported
+    by a child step (`CommandFailed.github`); None for any other failure."""
+    if isinstance(exc, CommandFailed):
+        return exc.github
+    return exc.outage if isinstance(exc, GitHubError) else None
+
+
 def runner_fault(exc: BaseException) -> bool:
-    """Deterministic: whether a failure raised in Praxis's own draft code is the runner's, so it says
+    """Deterministic: whether a failure raised in Praxis's own step code is the runner's, so it says
     nothing about the draft. That is Praxis's own Git process failing (a fetch, a commit, or a push
-    that never reached or never authenticated to the remote) or the OS (a missing tool, a full disk).
+    that never reached or never authenticated to the remote), the OS (a missing tool, a full disk),
+    or GitHub's API refusing a call for its rate limit or failing on its side (`github_outage`).
     A push the remote refused for its content (`REMOTE_REJECTED`) is the draft's; a credential the
     helper refused or could not mint keeps its own codes (`credential_failure`); a provider's
-    URLError is the model call's, never the runner's. Decided by where it failed, never by model text."""
+    URLError is the model call's, never the runner's; a GitHub validation or permission refusal is
+    the request's. Decided by where it failed, never by model text."""
+    if github_outage(exc) is not None:
+        return True
     if isinstance(exc, CommandFailed):
         return exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail
     return isinstance(exc, OSError) and not isinstance(exc, urllib.error.URLError)
@@ -468,17 +486,24 @@ PAUSES: dict[str, float | None] = {"idle": None, "disabled": None, "budget_stop"
                                    "setup_hold": 900.0, "error": 60.0}
 
 
-def work(cycle: Callable[[], str], *, lane: str, stop: Callable[[], bool],
+#: A pass's outcome and when GitHub said to call again (epoch seconds), after a pass it rate-limited.
+Rested = tuple[str, float]
+
+
+def work(cycle: Callable[[], str | Rested], *, lane: str, stop: Callable[[], bool],
          wait: Callable[[float | None], object], clear: Callable[[], None],
-         log: Callable[[str, dict[str, object]], None]) -> None:
+         log: Callable[[str, dict[str, object]], None], clock: Callable[[], float] = time) -> None:
     """One worker slot: run a claim pass, then the next at once when it carried work, or rest per
-    `PAUSES`. `clear` runs before each pass, so a wake sent during a pass ends the rest after it.
-    A failed pass records a summary and logs a masked traceback."""
+    `PAUSES`, and at least until GitHub's retry time when the pass names one. `clear` runs before
+    each pass, so a wake sent during a pass ends the rest after it. A failed pass records a summary
+    and logs a masked traceback."""
     while not stop():
         clear()
         fields: dict[str, object] = {}
+        until: float | None = None
         try:
-            outcome = cycle()
+            answer = cycle()
+            outcome, until = (answer, None) if isinstance(answer, str) else answer
         except Exception as exc:
             trace = masked("".join(traceback.format_exception(exc)))
             logging.getLogger(__name__).exception(
@@ -486,5 +511,8 @@ def work(cycle: Callable[[], str], *, lane: str, stop: Callable[[], bool],
             )
             outcome, fields["error"] = "error", failure_summary(exc)
         log(outcome, fields)
-        if outcome in PAUSES:
-            wait(PAUSES[outcome])
+        rest = PAUSES.get(outcome)
+        if until is not None:
+            rest = max(rest or 0.0, until - clock())
+        if outcome in PAUSES or until is not None:
+            wait(rest)
