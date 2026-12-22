@@ -1076,12 +1076,12 @@
       "description": "One unit's memory bounds: `high` throttles and reclaims (`MemoryHigh=`), `max` is the hard\nlimit past which the kernel kills it (`MemoryMax=`).",
       "properties": {
         "high": {
-          "pattern": "^(?:([1-9][0-9]*)([KMGT]?))(?![\\s\\S])",
+          "pattern": "^(?:([1-9][0-9]{0,12})([KMGT]?))(?![\\s\\S])",
           "title": "High",
           "type": "string"
         },
         "max": {
-          "pattern": "^(?:([1-9][0-9]*)([KMGT]?))(?![\\s\\S])",
+          "pattern": "^(?:([1-9][0-9]{0,12})([KMGT]?))(?![\\s\\S])",
           "title": "Max",
           "type": "string"
         }

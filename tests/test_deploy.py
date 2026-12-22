@@ -17,19 +17,31 @@ from test_host import CONFIG
 
 from praxis import deploy, host
 from praxis.process import CommandFailed
-from praxis.records import HOST_CONFIG, SIZE_REFUSAL, HostConfigSpec, validated
+from praxis.records import (
+    CAP_CEILING,
+    CAP_FLOORS,
+    HOST_CONFIG,
+    SIZE_REFUSAL,
+    HostConfigSpec,
+    size_bytes,
+    validated,
+)
 
 #: Running processes the fake serve and its worker are, and one that has exited.
 MAIN, OTHER = str(os.getpid()), str(os.getppid())
 _exited = subprocess.Popen(["true"])
 _ = _exited.wait()
 EXITED = _exited.pid
-#: Memory caps for the three units a release renders, and a head that raises the worker's.
-CAPS: dict[str, dict[str, str]] = {"worker": {"high": "3G", "max": "4G"},
-                                   "deploy": {"high": "1G", "max": "2G"},
-                                   "beat": {"high": "128M", "max": "256M"}}
-RAISED = {**CAPS, "worker": {"high": "5G", "max": "6G"}}
+#: Memory caps for the three units a release renders, and a head that raises every one of them.
+Caps = dict[str, dict[str, str]]
+CAPS: Caps = {"worker": {"high": "3G", "max": "4G"}, "deploy": {"high": "1G", "max": "2G"},
+              "beat": {"high": "128M", "max": "256M"}}
+RAISED: Caps = {"worker": {"high": "5G", "max": "6G"}, "deploy": {"high": "2G", "max": "3G"},
+                "beat": {"high": "192M", "max": "384M"}}
 CAPPED = {"worker": deploy.WORKER, "deploy": deploy.DEPLOY, "beat": deploy.BEAT}
+#: The origin's and the candidate's caps: none, changed, or added by the candidate.
+CAP_CHANGES: dict[str, tuple[Caps | None, Caps | None]] = {
+    "uncapped": (None, None), "caps changed": (CAPS, RAISED), "caps added": (None, CAPS)}
 
 
 class Host:
@@ -51,8 +63,8 @@ class Host:
         self.stale = 0  # how many next serve records an earlier serve wrote
         self.running: str | None = None  # the configuration file the worker last (re)started from
         self.calls: list[str] = []
-        #: Each capped unit's memory directives as of the last daemon-reload that succeeded.
-        self.loaded: dict[str, list[str]] = {}
+        #: Each capped unit's memory directives at every daemon-reload that succeeded, in order.
+        self.loads: list[dict[str, list[str]]] = []
         self.spec: dict[str, Any] = {
             "user": "worker", "group": "worker", "home": str(tmp_path / "home"), "root": str(self.root),
             "python": "/usr/bin/python3", "health_seconds": 0,
@@ -89,9 +101,12 @@ class Host:
         elif argv[1:3] == ["-m", "venv"]:
             (Path(argv[3]) / "bin").mkdir(parents=True)
         elif "--render" in argv:  # the real render, from the staged release's own configuration
-            assert deploy.main(host.load(Path(argv[2])), render=Path(argv[-1])) == 0
+            try:
+                _ = deploy.main(host.load(Path(argv[2])), render=Path(argv[-1]))
+            except ValueError:  # the staged praxis exits non-zero on a configuration it refuses
+                raise CommandFailed(Path(argv[0]).name, 1, "refused") from None
         elif line == "systemctl daemon-reload":  # systemd loads what the links name now
-            self.loaded = self.linked_caps()
+            self.loads.append(self.linked_caps())
         elif line == f"systemctl restart {deploy.WORKER}":  # serve resolves its file once, at start
             self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif "MainPID" in argv:
@@ -120,6 +135,11 @@ class Host:
         """Each capped unit's memory directives, read through its installed link; none when unlinked."""
         return {unit: [line for line in path.read_text().splitlines() if line.startswith("Memory")]
                 if (path := self.units_dir / unit).exists() else [] for unit in CAPPED.values()}
+
+    @property
+    def loaded(self) -> dict[str, list[str]]:
+        """What systemd holds now: the caps at the last daemon-reload that succeeded."""
+        return self.loads[-1] if self.loads else {}
 
     def deployer(self) -> deploy.Deployer:
         return deploy.Deployer(self.config, run=self.run, units_dir=self.units_dir, sleep=lambda _: None,
@@ -266,19 +286,21 @@ def directives(caps: dict[str, dict[str, str]] | None) -> dict[str, list[str]]:
             if caps and key in caps else [] for key, unit in CAPPED.items()}
 
 
-@pytest.mark.parametrize("capped", [False, True], ids=["uncapped", "capped"])
+@pytest.mark.parametrize("caps", CAP_CHANGES)
 @pytest.mark.parametrize("healthy", [True, False], ids=["newer head healthy", "newer head unhealthy"])
 def test_a_run_that_recovers_an_open_activation_still_deploys_the_newer_desired_head(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, healthy: bool, capped: bool) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, healthy: bool, caps: str) -> None:
     """The review finding: a run that found an open record for release A after the source moved to
     B reported A's recovery as the run's success. Recovery only settles A; the run then activates B
     and reports success only for B live, or an error with A restored when B fails its health. With
-    caps, the units systemd loads carry the caps of the release that ends up running, never the
-    other one's."""
+    caps, the units systemd loads carry the caps of the release that ends up running: a failed
+    candidate's caps are loaded, then replaced by the origin's, and a cap only the candidate set
+    is gone again."""
+    origin, candidate = CAP_CHANGES[caps]
     fake = Host(tmp_path)
     first = fake.commit
-    if capped:
-        fake.spec["caps"] = CAPS
+    if origin:
+        fake.spec["caps"] = origin
 
     def run(argv: Sequence[str]) -> str:
         out = Host.run(fake, argv)
@@ -291,8 +313,9 @@ def test_a_run_that_recovers_an_open_activation_still_deploys_the_newer_desired_
     monkeypatch.undo()
     assert deploy.Activation.read(fake.root) is not None
     fake.commit = "b" * 40
-    if capped:
-        fake.spec["caps"] = RAISED
+    _ = fake.spec.pop("caps", None)
+    if candidate:
+        fake.spec["caps"] = candidate
     if not healthy:  # A's recovery and its restore prove healthy; B restarts inside its window
         fake.pids = iter([MAIN, MAIN, MAIN, OTHER, *[MAIN] * 100])
     status, summary = fake.deployer().deploy()
@@ -302,11 +325,11 @@ def test_a_run_that_recovers_an_open_activation_still_deploys_the_newer_desired_
         assert (status, current, summary) == ("ok", fake.commit, f"{fake.commit[:12]} running")
         assert fake.running == os.path.realpath(fake.root / "releases" / fake.commit / "config/config.yaml")
         assert (fake.root / "previous").resolve().name == first
-        assert fake.loaded == directives(RAISED if capped else None)
+        assert fake.loaded == directives(candidate)
     else:
         assert (status, current) == ("error", first) and first[:12] not in summary
         assert (fake.root / "releases" / fake.commit / ".held").exists()
-        assert fake.loaded == directives(CAPS if capped else None)
+        assert fake.loads[-2:] == [directives(candidate), directives(origin)]
         fake.pids = iter([MAIN] * 100)
         assert fake.published() == ["error"]
 
@@ -450,31 +473,38 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
     assert host.deploy() == ("error", "0", first)
 
 
-@pytest.mark.parametrize("capped", [False, True], ids=["uncapped", "capped"])
+@pytest.mark.parametrize("caps", CAP_CHANGES)
 @pytest.mark.parametrize("failure", ["daemon-reload", " health"])
 def test_a_rollback_whose_restore_fails_still_holds_the_commit_and_reports_it(
-        tmp_path: Path, failure: str, capped: bool) -> None:
-    """A restore step that fails, or a restored release that is not proven healthy. A head that
-    changes the caps and whose daemon-reload fails leaves the record open with the origin's units
-    linked; the next run, once reloads work, reloads them and still holds the head."""
+        tmp_path: Path, failure: str, caps: str) -> None:
+    """A restore step that fails, or a restored release that is not proven healthy. A candidate
+    whose daemon-reload fails never has its caps loaded, and leaves the record open with the
+    origin's units linked; the next run, once reloads work, loads the origin's caps, a cap only the
+    candidate set included, and still holds the head. A candidate that fails its health had its
+    caps loaded, then the origin's."""
+    origin, candidate = CAP_CHANGES[caps]
     host = Host(tmp_path)
-    if capped:
-        host.spec["caps"] = CAPS
+    if origin:
+        host.spec["caps"] = origin
     _ = host.deploy()
     host.commit, host.fail = "b" * 40, {failure}
-    if capped:
-        host.spec["caps"] = RAISED
+    _ = host.spec.pop("caps", None)
+    if candidate:
+        host.spec["caps"] = candidate
     status, summary = host.deployer().deploy()
     assert status == "error" and "rollback incomplete" in summary
     assert (host.root / "releases" / host.commit / ".held").exists()
     assert deploy.Activation.read(host.root) is not None
-    assert host.loaded == directives(CAPS if capped else None)
-    assert host.linked_caps() == directives(CAPS if capped else None)  # linked, not yet loaded
+    if failure == "daemon-reload":
+        assert host.loads == [directives(origin)]  # the first install's reload only
+    else:
+        assert host.loads[-2:] == [directives(candidate), directives(origin)]
+    assert host.linked_caps() == directives(origin)
     host.fail = set()
     assert host.deploy() == ("error", "1", "a" * 40)
     assert "systemctl daemon-reload" in host.calls
     assert not deploy.Activation.path(host.root).exists()
-    assert host.loaded == directives(CAPS if capped else None)
+    assert host.loaded == directives(origin)
 
 
 def test_a_failed_first_install_leaves_no_release_running(tmp_path: Path) -> None:
@@ -586,23 +616,27 @@ def test_each_unit_renders_its_own_cap_and_a_unit_without_one_renders_none(
                    for line in rendered[unit].splitlines() if line.startswith("Memory"))
 
 
-BOUND = "deploy.caps.deploy.max: a memory cap must be below 2**64-1 bytes, which systemd reads as infinity"
+SYNTAX = f"deploy.caps.deploy.high: {SIZE_REFUSAL}"
+CEILING = f"deploy.caps.deploy: a unit's memory cap is above the {CAP_CEILING} ceiling"
 
 
 @pytest.mark.parametrize(("cap", "refusal"), [
-    *[({"high": value, "max": "4G"}, f"deploy.caps.deploy.high: {SIZE_REFUSAL}")
-      for value in ("infinity", "50%", "1.5G", "2P", "0", "2 G", "2g")],
+    *[({"high": value, "max": "4G"}, SYNTAX)
+      for value in ("infinity", "50%", "1.5G", "2P", "0", "2 G", "2g", str(2**64 - 2), "1" * 14, "9" * 4301)],
     ({"high": 2048, "max": "4G"}, "deploy.caps.deploy.high: Input should be a valid string"),
     ({"high": "1G"}, "deploy.caps.deploy.max: Field required"),
-    ({"high": "1G", "max": str(2**64 - 1)}, BOUND),
-    ({"high": "1G", "max": "16777216T"}, BOUND),
+    ({"high": "1G", "max": "4G", "hostile-key-text": "1G"},
+     "deploy.caps.deploy: unknown key in deploy.caps.deploy"),
+    ({"high": "1G", "max": str(2**40 + 1)}, CEILING),
+    ({"high": "1G", "max": "1025G"}, CEILING),
 ], ids=["infinity", "percentage", "fraction", "unsupported suffix", "zero", "inner blank",
-        "lower-case suffix", "bare number", "partial cap", "systemd infinity in bytes", "past 64 bits"])
-def test_a_cap_systemd_reads_but_praxis_cannot_compare_is_refused(
+        "lower-case suffix", "page-counter maximum", "fourteen digits", "4301 digits", "bare number",
+        "partial cap", "unknown key", "one byte past the ceiling", "ceiling by suffix"])
+def test_a_cap_the_kernel_would_not_enforce_as_written_is_refused(
         tmp_path: Path, cap: dict[str, object], refusal: str) -> None:
-    """A cap of `infinity`, a percentage, a size systemd reads as infinity, or a missing bound leaves
-    the unit without a byte bound admission can reserve. The refusal names the field and the rule,
-    never the rejected value."""
+    """A cap of `infinity`, a percentage, a size the kernel reads as no limit, a digit string too
+    long to convert, a missing bound or an unknown key. The refusal names the field and the rule,
+    never the rejected value or key."""
     host = Host(tmp_path)
     host.spec["caps"] = {"deploy": cap}
     with pytest.raises(ValueError) as refused:
@@ -610,10 +644,34 @@ def test_a_cap_systemd_reads_but_praxis_cannot_compare_is_refused(
     assert str(refused.value) == refusal
 
 
-def test_the_largest_cap_systemd_reads_as_bytes_is_rendered(tmp_path: Path) -> None:
+def test_an_unknown_unit_in_caps_is_refused_without_its_name(tmp_path: Path) -> None:
     host = Host(tmp_path)
-    host.spec["caps"] = {"deploy": {"high": "1G", "max": str(2**64 - 2)}}
-    assert f"MemoryMax={2**64 - 2}\n" in deploy.units(host.config)[deploy.DEPLOY]
+    host.spec["caps"] = {"hostile-unit-text": CAPS["worker"]}
+    with pytest.raises(ValueError) as refused:
+        _ = validated(HOST_CONFIG, host.document)
+    assert str(refused.value) == "deploy.caps: unknown key in deploy.caps"
+
+
+def test_a_cap_at_the_ceiling_is_rendered(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.spec["caps"] = {"deploy": {"high": "1G", "max": CAP_CEILING}}
+    assert f"MemoryMax={CAP_CEILING}\n" in deploy.units(host.config)[deploy.DEPLOY]
+
+
+@pytest.mark.parametrize("unit", sorted(CAP_FLOORS))
+def test_a_cap_below_its_units_floor_is_refused_and_the_floor_itself_loads(tmp_path: Path, unit: str) -> None:
+    """A one-byte cap rounds to zero pages, so the kernel kills the unit on every start."""
+    host = Host(tmp_path)
+    floor = CAP_FLOORS[unit]
+    host.spec["caps"] = {unit: {"high": floor, "max": floor}}
+    assert f"MemoryHigh={floor}\nMemoryMax={floor}\n" in deploy.units(host.config)[CAPPED[unit]]
+    below = str(size_bytes(floor) - 1)
+    for cap in ({"high": "1", "max": "1"}, {"high": below, "max": floor}):
+        host.spec["caps"] = {unit: cap}
+        with pytest.raises(ValueError) as refused:
+            _ = validated(HOST_CONFIG, host.document)
+        expected = f"the {unit} unit's memory cap is below its {floor} floor"
+        assert str(refused.value) == f"deploy.caps.{unit}: {expected}"
 
 
 @pytest.mark.parametrize(("high", "accepted"), [("3G", False), ("2049M", False), ("2147483649", False),

@@ -10,14 +10,15 @@ import hashlib
 import json
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
 from graphlib import CycleError, TopologicalSorter
 from importlib.resources import files
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, cast, get_args
+from types import MappingProxyType
+from typing import Annotated, Any, ClassVar, Final, Literal, NotRequired, TypeVar, cast, get_args
 
 import yaml
 from nousergon_lib.github_app import CredentialConfig
@@ -34,6 +35,8 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
     ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
     model_validator,
     with_config,
 )
@@ -1043,14 +1046,24 @@ SystemdKey = Annotated[str, _Pattern(r"^[A-Z][A-Za-z]+$")]
 #: systemd also reads a percentage of RAM, `infinity`, a fraction and the P and E suffixes; a cap in
 #: any of those forms is refused, so every cap is a byte count that can be compared and reserved.
 #: The size suffixes a cap may carry, each 1024 times the one before it.
-SUFFIXES = "KMGT"
-SIZE = re.compile(rf"([1-9][0-9]*)([{SUFFIXES}]?)")
-SIZE_REFUSAL = ("a memory cap is a whole number of bytes with an optional K, M, G or T suffix; "
-                "no percentage, fraction or infinity")
-#: systemd reads a size of 2**64-1 bytes or more as `infinity` or refuses it, so a cap stays below.
-SIZE_LIMIT = 2**64 - 1
+SUFFIXES: Final = "KMGT"
+#: At most this many digits before the suffix: past the ceiling in bytes, and short enough that the
+#: parser never converts an unbounded digit string.
+SIZE_DIGITS: Final = 13
+SIZE: Final = re.compile(rf"([1-9][0-9]{{0,{SIZE_DIGITS - 1}}})([{SUFFIXES}]?)")
+SIZE_REFUSAL: Final = (f"a memory cap is a whole number of at most {SIZE_DIGITS} digits with an "
+                       f"optional {', '.join(SUFFIXES[:-1])} or {SUFFIXES[-1]} suffix; "
+                       "no percentage, fraction or infinity")
+#: The largest cap any unit takes. The kernel counts a cap in pages and reads one at its page-counter
+#: maximum as no limit at all; this stays far below that, so every cap rendered is a finite bound.
+CAP_CEILING: Final = "1T"
+#: The smallest cap each unit takes: a cap the kernel rounds down to nothing, or one a Python
+#: process cannot start under, kills the unit on every start. `caps.deploy` has no floor yet: the
+#: unit that recovers an activation must not run under a cap a candidate release sets.
+CAP_FLOORS: Final[Mapping[str, str]] = MappingProxyType({"worker": "256M", "beat": "64M"})
 #: Each `caps` key and the directive it renders; the worker's `service` map may not also set them.
-CAP_DIRECTIVES: dict[Literal["high", "max"], str] = {"high": "MemoryHigh", "max": "MemoryMax"}
+CAP_DIRECTIVES: Final[Mapping[Literal["high", "max"], str]] = MappingProxyType(
+    {"high": "MemoryHigh", "max": "MemoryMax"})
 
 
 def size_bytes(value: str) -> int:
@@ -1062,19 +1075,30 @@ def size_bytes(value: str) -> int:
     return int(number) * (1024 ** (SUFFIXES.index(suffix) + 1) if suffix else 1)
 
 
-def _bounded(value: str) -> str:
-    if size_bytes(value) >= SIZE_LIMIT:
-        raise ValueError("a memory cap must be below 2**64-1 bytes, which systemd reads as infinity")
-    return value
+MemorySize = Annotated[str, _Pattern(_whole(SIZE), SIZE_REFUSAL)]
 
 
-MemorySize = Annotated[str, _Pattern(_whole(SIZE), SIZE_REFUSAL), AfterValidator(_bounded)]
+def _unknown(value: object, keys: Sequence[str], where: str) -> None:
+    """Refuse a mapping with a key outside `keys`, naming `where` and never the key."""
+    if isinstance(value, dict) and not set(cast(dict[object, object], value)) <= set(keys):
+        raise ValueError(f"unknown key in {where}")
 
 
-def _cap(cap: UnitCap) -> UnitCap:
-    if size_bytes(cap["high"]) > size_bytes(cap["max"]):
-        raise ValueError("a unit's memory cap has high above max")
-    return cap
+def _capped(unit: str) -> WrapValidator:
+    """A unit's cap validator: no key but `high` and `max`, then `high <= max`, the unit's floor and
+    the ceiling, all compared as bytes."""
+    def check(value: object, handler: ValidatorFunctionWrapHandler) -> UnitCap:
+        _unknown(value, tuple(CAP_DIRECTIVES), f"deploy.caps.{unit}")
+        cap = cast(UnitCap, handler(value))
+        high, top = size_bytes(cap["high"]), size_bytes(cap["max"])
+        if high > top:
+            raise ValueError("a unit's memory cap has high above max")
+        if unit in CAP_FLOORS and high < size_bytes(CAP_FLOORS[unit]):
+            raise ValueError(f"the {unit} unit's memory cap is below its {CAP_FLOORS[unit]} floor")
+        if top > size_bytes(CAP_CEILING):
+            raise ValueError(f"a unit's memory cap is above the {CAP_CEILING} ceiling")
+        return cap
+    return WrapValidator(check)
 
 
 @with_config(CLOSED)
@@ -1085,16 +1109,21 @@ class UnitCap(TypedDict):
     max: MemorySize
 
 
-Cap = Annotated[UnitCap, AfterValidator(_cap)]
-
-
 @with_config(CLOSED)
 class UnitCaps(TypedDict):
     """The memory caps rendered into each unit `praxis deploy` installs; a unit without one renders
     none."""
-    worker: NotRequired[Cap]
-    deploy: NotRequired[Cap]
-    beat: NotRequired[Cap]
+    worker: NotRequired[Annotated[UnitCap, _capped("worker")]]
+    deploy: NotRequired[Annotated[UnitCap, _capped("deploy")]]
+    beat: NotRequired[Annotated[UnitCap, _capped("beat")]]
+
+
+def _units(value: object) -> object:
+    _unknown(value, tuple(UnitCaps.__annotations__), "deploy.caps")
+    return value
+
+
+Caps = Annotated[UnitCaps, BeforeValidator(_units)]
 
 
 @with_config(CLOSED)
@@ -1137,7 +1166,7 @@ class Deploy(TypedDict):
     #: memory directives a `caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`).
     unit: NotRequired[dict[SystemdKey, Text]]
     service: NotRequired[dict[SystemdKey, Text]]
-    caps: NotRequired[UnitCaps]
+    caps: NotRequired[Caps]
 
 
 def _deploy(spec: Deploy) -> Deploy:
