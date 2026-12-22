@@ -487,7 +487,8 @@ def queue_routes(config: HostConfigSpec) -> dict[str, LandingRoute]:
                            root=checkout_path(config, repo), message=message)
 
     def state(payload: dict[str, Any]) -> dict[str, Any]:
-        return policy.state(repo_transport(config, str(payload["repo"])), payload)
+        repo = str(payload["repo"])
+        return policy.state(repo_transport(config, repo), payload, root=checkout_path(config, repo))
 
     return {repo: LandingRoute(policy=lambda payload: authorize(config, payload), land=land, state=state)
             for repo, route in config["routes"].items() if route.get("queue")}

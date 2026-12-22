@@ -41,7 +41,7 @@ from praxis.github import (
     stop_auto_merge,
     supersede_conflict,
     update_behind,
-    updated_head,
+    update_parent,
 )
 from praxis.github import Transport as GitHubTransport
 from praxis.ledger import SHA, code
@@ -1715,16 +1715,24 @@ class GitAdapters:
         transport = self.github_transport()
         answer = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
         read: dict[str, Any] = answer if _is_dict(answer) else {}
-        # A head GitHub's update-branch moved is followed: graded, handed over and recorded.
-        followed = updated_head(transport, repo=repo, pull=read, head=reviewed) \
-            if reviewed and not adoption else None
-        reviewed = followed or reviewed
+        # An own pull request handed to auto-merge (no red line, no adoption) is kept current with
+        # its base: GitHub's update merge of it is followed, and one waiting behind its base is
+        # updated before anything is decided from its old head's checks.
+        followed, why = None, ""
+        if reviewed and not adoption and payload.get("auto_merge") is True:
+            checkout = self.config.get("repositories", {}).get(repo)
+            root = Path(checkout).resolve() if isinstance(checkout, str) else None
+            followed, why = follow_update(
+                transport, (lambda *args: self.git(root, *args)) if root else None,
+                repo=repo, pull=pull, read=read, head=reviewed)
+            reviewed = followed or reviewed
+            if update_behind(transport, repo=repo, number=pull, pull=read, head=reviewed):
+                return {"state": "open", **({"head": followed} if followed else {})}
         expected = head if adoption else reviewed
         state = pull_state(transport, repo=repo, number=pull, expected_head=expected, pull=answer)
         # An ordinary open landing is graded by the checks its target branch requires, read from
         # GitHub's branch rules, never a list typed here. None required would merge unchecked, and
         # a required check that failed will never merge: both settle now, with their reason.
-        why = ""
         if not adoption and reviewed:
             state = supersede_conflict(transport, repo=repo, number=pull, pull=read, state=state,
                                        head=reviewed)
@@ -1741,7 +1749,6 @@ class GitAdapters:
         # never asks, so it is never handed over.
         if state == "open" and not adoption and payload.get("auto_merge") is True and reviewed:
             merge_when_ready(transport, repo=repo, number=pull, sha=reviewed, pull=read)
-            update_behind(transport, repo=repo, number=pull, pull=read, head=reviewed)
         moved = {"head": head} if adoption else {"head": followed} if followed else {}
         return {"state": state, **({"reason": why} if why else {}), **moved}
 
@@ -1867,6 +1874,64 @@ class GitAdapters:
 def native_adapters(config: dict[str, Any]) -> GitAdapters:
     """The native adapters a runtime document configures, as every adapter step builds them."""
     return GitAdapters({**config["native"], "models": config["models"]})
+
+
+#: The first Git whose `merge-tree --write-tree` computes a merge without a work tree.
+MERGE_TREE_GIT = (2, 38)
+
+
+def follow_update(transport: GitHubTransport, git: Callable[..., str] | None, *, repo: str, pull: int,
+                  read: dict[str, Any], head: str) -> tuple[str | None, str]:
+    """Whether to follow a Praxis pull request whose head moved from the recorded `head`: (the new
+    head, "") only when it is exactly GitHub's update-branch merge of its base, proven twice:
+    provenance (`github.update_parent`: two parents, `head` first, then a commit the base
+    contains) and content (`update_merge_refusal`: the merge Git computes, in the repository's
+    checkout through `git`, is clean and has the new head's tree). (None, why) when the head moved
+    and is not followed, so it stays unknown with that reason; (None, "") when it did not move."""
+    source, target = read.get("head"), read.get("base")
+    moved = source.get("sha") if _is_dict(source) else None
+    base = target.get("ref") if _is_dict(target) else None
+    if not isinstance(moved, str) or not SHA.fullmatch(moved) or moved == head or not isinstance(base, str):
+        return None, ""
+    upstream = update_parent(transport, repo=repo, pull=read, head=head)
+    if upstream is None:
+        return None, "the head moved by a commit that is not GitHub's update merge of its base"
+    if git is None:
+        return None, "no checkout is configured to prove the update merge"
+    why = update_merge_refusal(git, pull=pull, base=base, head=head, upstream=upstream, moved=moved)
+    return (None, why) if why else (moved, "")
+
+
+def checkout_git(root: Path) -> Callable[..., str]:
+    """Git in a repository's shared checkout, in turn with the worker slots (`process.locked`)."""
+    def git(*args: str) -> str:
+        with locked(root / ".git" / "praxis.lock"):
+            return _git(*args, cwd=root, seconds=300)
+    return git
+
+
+def update_merge_refusal(git: Callable[..., str], *, pull: int, base: str, head: str, upstream: str,
+                         moved: str) -> str:
+    """Why `moved` is not exactly the clean merge of `upstream` into `head`, or "" when it is: the
+    pull request's head and its base are fetched, `git merge-tree --write-tree` computes the merge,
+    and its tree must be clean and equal `moved`'s tree. A path both sides changed and a base change
+    dropped from the result both differ from that tree. A Git older than 2.38, which has no
+    `--write-tree`, or anything unreadable refuses with its reason."""
+    try:
+        found = re.search(r"(\d+)\.(\d+)", git("version"))
+        if found is None or (int(found[1]), int(found[2])) < MERGE_TREE_GIT:
+            return "the box's Git has no merge-tree --write-tree (needs Git 2.38 or later)"
+        git("fetch", "--no-tags", "origin", base, f"refs/pull/{pull}/head")
+        tree = git("rev-parse", "--verify", f"{moved}^{{tree}}")
+    except (OSError, subprocess.SubprocessError, CommandFailed, Refusal) as exc:
+        return f"the update merge could not be read ({type(exc).__name__})"
+    try:
+        merged = git("merge-tree", "--write-tree", head, upstream)
+    except (OSError, subprocess.SubprocessError, CommandFailed, Refusal):
+        return "the merge of the base into the reviewed head is not clean"
+    if merged.split("\n", 1)[0].strip() != tree:
+        return "the moved head's tree is not the merge of its base into the reviewed head"
+    return ""
 
 
 def _git(*args: str, cwd: Path, seconds: int = 60) -> str:

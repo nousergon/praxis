@@ -25,7 +25,7 @@ from nousergon_lib.redline import Finding, RedLinePolicy, classify_git, classify
 from nousergon_lib.yaml_strict import safe_load_unique
 from pydantic import BaseModel, ConfigDict, Field
 
-from praxis.adapters import SHA, red_line
+from praxis.adapters import SHA, checkout_git, follow_update, red_line
 from praxis.adapters import policy as authorize
 from praxis.github import (
     GitHubError,
@@ -41,7 +41,6 @@ from praxis.github import (
     stop_auto_merge,
     supersede_conflict,
     update_behind,
-    updated_head,
 )
 from praxis.issue_spec import RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.records import Mark
@@ -251,20 +250,27 @@ def _landing_state(transport: Transport, repo: str, pull: int, head: str,
     return current, reason
 
 
-def state(transport: Transport, payload: dict[str, Any]) -> dict[str, Any]:
+def state(transport: Transport, payload: dict[str, Any], *, root: Path) -> dict[str, Any]:
     """Settle a queue route's pull request using its recorded head and GitHub's required checks.
-    A head GitHub's update-branch moved is followed (`github.updated_head`) and returned for the
-    ledger to record, with auto-merge handed the followed head; an open one handed to auto-merge
-    that waits behind its base is updated."""
+    An own pull request handed to auto-merge (no red line, no adoption) is kept current with its
+    base, as on the native route: GitHub's update merge of it is followed once proven in the
+    checkout at `root` (`adapters.follow_update`) and returned for the ledger to record, with
+    auto-merge handed the followed head; one waiting behind its base is updated before anything is
+    decided from its old head's checks."""
     repo, pull, head = str(payload["repo"]), int(payload["pull"]), str(payload["head"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     pulled = cast(dict[str, Any], read) if isinstance(read, dict) else {}
-    followed = updated_head(transport, repo=repo, pull=pulled, head=head)
-    head = followed or head
-    current, reason = _landing_state(transport, repo, pull, head, pulled)
-    if current == "open" and payload.get("auto_merge") is True and not payload.get("reviewed_red_line"):
+    followed, why = None, ""
+    own = not payload.get("reviewed_red_line") and not payload.get("adopt")
+    if own and payload.get("auto_merge") is True:
+        followed, why = follow_update(transport, checkout_git(root), repo=repo, pull=pull, read=pulled,
+                                      head=head)
+        head = followed or head
         if followed:  # auto-merge was pinned to the head before the update: re-pin it, idempotently
             merge_when_ready(transport, repo=repo, number=pull, sha=head, pull=pulled)
-        update_behind(transport, repo=repo, number=pull, pull=pulled, head=head)
+        if update_behind(transport, repo=repo, number=pull, pull=pulled, head=head):
+            return {"state": "open", **({"head": followed} if followed else {})}
+    current, reason = _landing_state(transport, repo, pull, head, pulled)
+    reason = why or reason
     return {"state": current, **({"reason": reason} if reason else {}),
             **({"head": followed} if followed else {})}

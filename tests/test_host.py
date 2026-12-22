@@ -180,7 +180,7 @@ def queue_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     """A queue route's pull request for the `queue` step's state read, against a fake GitHub."""
     calls: list[str] = []
 
-    def state(transport: object, payload: dict[str, Any]) -> dict[str, Any]:
+    def state(transport: object, payload: dict[str, Any], *, root: Path) -> dict[str, Any]:
         calls.append(str(payload["pull"]))
         return {"state": "open"}
     monkeypatch.setattr(host.policy, "state", state)

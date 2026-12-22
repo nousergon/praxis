@@ -303,3 +303,38 @@ def public_only(adapter: GitAdapters) -> dict[str, Any]:
     p = payload()
     p["specification"] = {**p["specification"], "target_repo": "example/project"}
     return p
+
+
+def update_merge(remote: Path, work: Path, variant: str = "true") -> tuple[str, str, str]:
+    """A reviewed head `H`, the base commit `U` GitHub's update-branch merges into it, and the
+    moved head `M` pushed as the pull request's head (`refs/pull/7/head`), with `U` as the remote's
+    `main`. Both sides change `shared.txt` (different lines) and each adds a file of its own.
+    `variant`: `true` is the real merge; `both_sides` gives the path both sides changed other
+    content than the merge; `dropped` keeps the reviewed tree, dropping the base's own changes."""
+    subprocess.run(["git", "clone", "-q", str(remote), str(work)], check=True, capture_output=True)
+    git(work, "config", "user.email", "test@example.invalid")
+    git(work, "config", "user.name", "Test")
+    git(work, "checkout", "-q", "-B", "main", "origin/main")
+    (work / "shared.txt").write_text("1\n2\n3\n4\n5\n")
+    git(work, "add", ".")
+    git(work, "commit", "-qm", "fork point")
+    git(work, "checkout", "-q", "-b", "feature")
+    (work / "shared.txt").write_text("one\n2\n3\n4\n5\n")
+    (work / "change.py").write_text("x = 1\n")
+    git(work, "add", ".")
+    git(work, "commit", "-qm", "change")
+    head = git(work, "rev-parse", "HEAD")
+    git(work, "checkout", "-q", "main")
+    (work / "shared.txt").write_text("1\n2\n3\n4\nfive\n")
+    (work / "base.py").write_text("y = 1\n")
+    git(work, "add", ".")
+    git(work, "commit", "-qm", "base")
+    upstream = git(work, "rev-parse", "HEAD")
+    git(work, "checkout", "-q", "feature")
+    git(work, "merge", "-q", "--no-edit", *(["-s", "ours"] if variant == "dropped" else []), upstream)
+    if variant == "both_sides":
+        (work / "shared.txt").write_text("one\n2\nslipped in\n4\nfive\n")
+        git(work, "commit", "-q", "--amend", "--no-edit", "-a")
+    moved = git(work, "rev-parse", "HEAD")
+    git(work, "push", "-q", "origin", f"{upstream}:refs/heads/main", f"{moved}:refs/pull/7/head")
+    return head, upstream, moved
