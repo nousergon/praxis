@@ -587,7 +587,7 @@ def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake
                    for repo, route in config["routes"].items()}, classify=classify,
         claimable=intake_drafters(config, datetime.now(UTC), reviewed=True),
         drafters=intake_drafters(config, datetime.now(UTC), reviewed=False),
-        generated_files=settings.get("generated_files", {}))
+        generated_files=config["runner"].get("issue_spec", {}).get("generated_files", {}))
 
 
 def drafts(document: dict[str, Any], lane: str) -> bool:
