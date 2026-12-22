@@ -275,11 +275,14 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
                                    minutes(now, waits["landed"] or waits["ready"]))
     else:
         out["stall_minutes"] = minutes(now, waits["landed"]) if waits["landed"] else 0
+    notes: list[str] = []
     if not waits["ready"] and waits["landed"]:
-        detail["stall_minutes"] = "Nothing is ready: the queue is empty, or every item waits in needs_fix."
-    elif needs_fix:
+        notes.append("Nothing is ready, so nothing new can be claimed (items in flight may still land).")
+    if needs_fix:
         top = min(needs_fix, key=lambda k: (-needs_fix[k], k))
-        detail["stall_minutes"] = f"Top needs_fix reason in 24 hours: {top} ({needs_fix[top]})."
+        notes.append(f"Top needs_fix reason in 24 hours: {top} ({needs_fix[top]}).")
+    if notes:
+        detail["stall_minutes"] = " ".join(notes)
     out["pending_merge_oldest_minutes"] = 0
     if pending := rows("pending", ENGINE):
         out["pending_merge_oldest_minutes"] = minutes(now, pending[0]["entered"])

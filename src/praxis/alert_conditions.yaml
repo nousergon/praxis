@@ -97,8 +97,8 @@ praxis-stalled:
   at_least: 180
   dedup_minutes: 360
   action: Nothing landed for 3 h. If items are ready, inspect the leading needs_fix reason and restore
-    landing; if nothing is ready, file ready issues for the configured routes or requeue the needs_fix
-    rows.
+    landing; if nothing is ready, the engine is out of work, so file ready issues for the configured
+    routes or requeue the needs_fix rows.
 spot-worker-unavailable:
   metric: chain_24h
   match: ^spot_worker_unavailable$
