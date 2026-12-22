@@ -114,6 +114,8 @@ class FakeGitHub:
         self.timeline: list[dict[str, object]] = []
         #: Who armed, queued or merged it, as GitHub reports the actor (None: unreadable).
         self.actor: str | None = OWN
+        #: Whether the branch's pull request already exists (a landing that reuses it).
+        self.existing = False
         #: Commits by SHA, three-dot comparisons by spec, and the update-branch requests received.
         self.commits: dict[str, object] = {}
         self.compares: dict[str, object] = {}
@@ -138,7 +140,7 @@ class FakeGitHub:
         if method == "GET" and path.startswith(f"/repos/{REPO}/issues/7/comments?"):
             return self.comments
         if path.startswith(f"/repos/{REPO}/pulls?state=all"):
-            return []
+            return [{"number": 7, "state": "open", "html_url": "https://x/7"}] if self.existing else []
         if method == "POST" and path == f"/repos/{REPO}/pulls":
             self.body = str(cast(dict[str, object], body)["body"])
             return {"number": 7, "html_url": "https://x/7"}
@@ -397,6 +399,29 @@ def test_a_held_red_line_is_settled_by_who_merged_it(
     else:
         with pytest.raises(HoldUnconfirmed):
             policy.state(gh, item, root=root, own=OWN)
+
+
+@pytest.mark.parametrize("marks", [["red_line"], []])
+def test_a_red_check_never_cancels_a_persons_auto_merge(setup: tuple[Path, Path, str],
+                                                        marks: list[str]) -> None:
+    """Codex on #181 at 7c0762e0: a landing that reused its existing pull request, and every state
+    pass after it, turned auto-merge off on a failed required check without asking who turned it
+    on, so a maintainer's auto-merge on a red line was cancelled on every land while checks stayed
+    red. Only Praxis's own auto-merge is ever turned off (`github.release`). The native half is
+    `test_a_native_red_check_never_cancels_a_persons_auto_merge`."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    gh.existing, gh.armed, gh.actor, gh.conclusion = True, True, PERSON, "failure"
+    item = payload(base, head, marks)
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x", own=OWN)
+    assert receipt["reason"] == "required checks red: ci" and gh.armed and gh.arm_calls == 0
+    answer = policy.state(gh, {**item, **receipt, "pull": 7}, root=root, own=OWN)
+    assert answer["state"] in ("open", "checks_red") and gh.armed
+    handed: dict[str, Any] = {**item, "pull": 7, "red_lines": list[int](), "auto_merge": True}
+    assert policy.state(gh, handed, root=root, own=OWN)["state"] == "checks_red" and gh.armed
+    gh.actor = OWN
+    assert policy.state(gh, handed, root=root, own=OWN)["state"] == "checks_red" and not gh.armed
 
 
 def test_the_queue_state_step_marks_a_pull_request_conflicting_with_its_base_superseded(

@@ -233,10 +233,9 @@ DISABLE_AUTO_MERGE = ("mutation($id: ID!) { disablePullRequestAutoMerge(input: {
 ALREADY_MERGEABLE = re.compile(r".*\bis in clean status\b.*", re.IGNORECASE)
 
 
-def stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
-    """Turn auto-merge off on a pull request that has it on. GitHub keeps auto-merge on when someone
-    with write access pushes a new head, so a landing whose head moved past its reviewed commit is
-    stopped here before it can merge unreviewed work."""
+def _stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
+    """Turn auto-merge off on a pull request that has it on, confirmed by GitHub's answer. Called
+    only by `release`, which first decides whose auto-merge it is."""
     node = pull.get("node_id")
     if not _is_dict(pull.get("auto_merge")):
         return
@@ -289,43 +288,58 @@ def held_merged(pull: dict[str, Any], own: str) -> dict[str, Any]:
     return {"state": "merged", "merged_by": who, "reason": f"merged by {who}"}
 
 
-def hold(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
-         own: str) -> dict[str, Any] | None:
-    """Take an open pull request away from every way Praxis's own identity `own` handed it to
-    GitHub's merge: auto-merge it turned on (`stop_auto_merge`) and its merge-queue entry (the
-    asynchronous merge enqueues with no auto-merge request to turn off), removed. Only what `own`
-    did is undone: auto-merge another login turned on, or an entry another login made, is that
-    person's handoff and is left, answered open with `HANDED_OFF` and their login. Done only on
-    GitHub's own answers; an actor that cannot be read, or anything else unconfirmed, raises
-    `HoldUnconfirmed` before anything is undone. Returns None when held; the state answer
-    (`held_merged`) when GitHub merged it while it was being held, read again after any step that
-    acted or failed; the handoff answer otherwise. One already merged when read is not held here:
-    the caller's state read settles it with `held_merged`."""
-    if pull.get("merged") is True:
-        return None
+def release(transport: Transport, *, repo: str, number: int, pull: dict[str, Any], own: str,
+            queue: bool) -> tuple[bool, str]:
+    """The one way Praxis takes a pull request back from GitHub's merge: auto-merge turned off and,
+    with `queue`, its merge-queue entry removed (the asynchronous merge enqueues with no auto-merge
+    request to turn off). Only what Praxis's own login `own` did is undone: auto-merge another
+    login turned on (`enabled_by`), or an entry another login made (the latest
+    `added_to_merge_queue` actor), is that person's handoff and is left. An actor that cannot be
+    read, or no `own` to compare with, raises `HoldUnconfirmed` before anything is undone; so does
+    an undo GitHub does not confirm. GitHub keeps auto-merge on when someone with write access
+    pushes a new head, so the state steps release a head that moved past its reviewed commit, a
+    red check and a conflict here too. Returns whether anything was undone, and the login of a
+    person whose handoff was left ("" when none). `pull` reads auto-merge off once it is."""
     acted, handoff = False, ""
-    try:
-        if not own:
-            raise HoldUnconfirmed("Praxis's own GitHub login is not configured")
-        request = pull.get("auto_merge")
-        if _is_dict(request):
-            enabler = _login(request.get("enabled_by"))
-            if enabler is None:
-                raise HoldUnconfirmed("who turned on auto-merge is unreadable")
-            if enabler == own:
-                acted = True
-                stop_auto_merge(transport, pull=pull)
-            else:
-                handoff = enabler
+    request = pull.get("auto_merge")
+    if _is_dict(request):
+        enabler = _login(request.get("enabled_by"))
+        if enabler is None or not own:
+            raise HoldUnconfirmed("who turned on auto-merge is unreadable")
+        if enabler == own:
+            acted = True
+            try:
+                _stop_auto_merge(transport, pull=pull)
+            except GitHubError as exc:
+                raise HoldUnconfirmed(str(exc), exc.status) from None
+            pull["auto_merge"] = None
+        else:
+            handoff = enabler
+    if queue:
         place, enqueuer = _merge_queue_entry(transport, repo, number)
         if place == "queued":
-            if enqueuer is None:
+            if enqueuer is None or not own:
                 raise HoldUnconfirmed("who put the pull request in the merge queue is unreadable")
             if enqueuer == own:
                 acted = True
                 _dequeue(transport, pull)
             else:
                 handoff = handoff or enqueuer
+    return acted, handoff
+
+
+def hold(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
+         own: str) -> dict[str, Any] | None:
+    """Hold an open pull request for a person: `release` of everything Praxis's own login `own`
+    handed to GitHub's merge, auto-merge and merge-queue entry. A person's handoff is left,
+    answered open with `HANDED_OFF` and their login. Unconfirmed raises `HoldUnconfirmed`. Returns
+    None when held; the state answer (`held_merged`) when GitHub merged it while it was being held,
+    read again after any step that acted or failed; the handoff answer otherwise. One already
+    merged when read is not held here: the caller's state read settles it with `held_merged`."""
+    if pull.get("merged") is True:
+        return None
+    try:
+        acted, handoff = release(transport, repo=repo, number=number, pull=pull, own=own, queue=True)
     except GitHubError as exc:
         merged = _merged_read(transport, repo, number)
         if merged is not None:
@@ -661,11 +675,12 @@ def _superseded(transport: Transport, repo: str, number: int) -> bool:
 
 
 def supersede_conflict(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
-                       state: PullState, head: str) -> PullState:
+                       state: PullState, head: str, own: str) -> PullState:
     """The state of a Praxis pull request at its recorded `head` once a conflict with its base is
     acted on. An open or queue-ejected one GitHub reports unmergeable (`mergeable` false or
     `mergeable_state` dirty; null is not yet computed, so it waits) cannot merge as it is: its
-    auto-merge is turned off and it is commented `SUPERSEDED` (once), so it never merges beside its
+    auto-merge, if Praxis's own login `own` turned it on, is turned off (`release`; a person's is
+    left) and it is commented `SUPERSEDED` (once), so it never merges beside its
     redraft unless a person resolves it. It is left open: GitHub's close takes no expected head, so
     a close could shut a head pushed after this read with no way to tell it apart from a person's
     close. The outcome is a fresh read at `head` after auto-merge is off: merged (it landed before
@@ -679,7 +694,7 @@ def supersede_conflict(transport: Transport, *, repo: str, number: int, pull: di
     if (not _is_dict(source) or source.get("sha") != head or state not in ("open", "ejected")
             or not _conflicting(pull)):
         return state
-    stop_auto_merge(transport, pull=pull)
+    release(transport, repo=repo, number=number, pull=pull, own=own, queue=False)
     if not _superseded(transport, repo, number):
         transport("POST", f"/repos/{repo}/issues/{number}/comments", {"body": SUPERSEDED})
     final = transport("GET", f"/repos/{repo}/pulls/{number}", None)

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from adapter_support import SPLIT, FakeGitHub, Repository, agent_job, git, payload, update_merge
+from adapter_support import OWN, SPLIT, FakeGitHub, Repository, agent_job, git, payload, update_merge
 from adapter_support import repository as repository
 
 from praxis.github import ENABLE_AUTO_MERGE, SUPERSEDED, GitHubError, HoldUnconfirmed
@@ -668,13 +668,36 @@ def test_a_malformed_pull_request_list_is_an_error_never_proof_nothing_was_opene
 
 
 def test_a_failed_auto_merge_disable_is_an_error_not_a_confirmed_stop() -> None:
-    from praxis.github import stop_auto_merge
+    from praxis.github import release
 
     def send(method: str, path: str, body: dict[str, Any] | None = None) -> object:
         return {"data": {}}
 
-    with pytest.raises(GitHubError, match="did not turn off auto-merge"):
-        stop_auto_merge(send, pull={"node_id": "PR_node7", "auto_merge": {"enabled_at": "x"}})
+    armed = {"node_id": "PR_node7", "auto_merge": {"enabled_at": "x", "enabled_by": {"login": OWN}}}
+    with pytest.raises(HoldUnconfirmed, match="did not turn off auto-merge"):
+        release(send, repo="example/project", number=7, pull=armed, own=OWN, queue=False)
+
+
+def test_a_native_red_check_never_cancels_a_persons_auto_merge(repository: Repository) -> None:
+    """The native half of `test_a_red_check_never_cancels_a_persons_auto_merge`: a failed required
+    check turns off only Praxis's own auto-merge; a person's is left, and an unread one fails
+    closed with nothing turned off."""
+    adapter, _, _ = repository
+    handed = {"repo": "example/project", "pull": 7, "auto_merge": True, "red_lines": NONE, "head": "b" * 40}
+    for actor, kept in (("a-person", True), (OWN, False)):
+        github = FakeGitHub(state="open", runs=(("checks", "failure"),))
+        github.actor = actor
+        github.auto_merge = github.armed()
+        adapter.github = github
+        assert adapter.invoke("state", handed)["state"] == "checks_red"
+        assert (github.auto_merge is not None) is kept
+    unread = FakeGitHub(state="open", runs=(("checks", "failure"),))
+    unread.actor = None
+    unread.auto_merge = unread.armed()
+    adapter.github = unread
+    with pytest.raises(HoldUnconfirmed):
+        adapter.invoke("state", handed)
+    assert unread.auto_merge is not None
 
 
 def test_a_null_pull_request_answer_is_read_once_and_unknown(repository: Repository) -> None:

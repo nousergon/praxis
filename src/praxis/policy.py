@@ -39,8 +39,8 @@ from praxis.github import (
     open_check_state,
     open_pull_request,
     pull_state,
+    release,
     repository_file,
-    stop_auto_merge,
     supersede_conflict,
     update_behind,
 )
@@ -258,7 +258,7 @@ def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any
         # A pull request a lost answer opened, which GitHub merged while Praxis held it: the
         # landing fails, and the uncertain landing is parked for a person (`resolve_landings`).
         raise GitHubError("a red line merged while Praxis held it")
-    landing, reason = _landing_state(transport, repo, pull, head, pulled, held=bool(lines))
+    landing, reason = _landing_state(transport, repo, pull, head, pulled, own=own, held=bool(lines))
     armed = landing == "open" and not lines
     if armed:
         reason = merge_when_ready(transport, repo=repo, number=pull, sha=head, pull=pulled)
@@ -278,18 +278,20 @@ def _held(transport: Transport, repo: str, pull: int, read: dict[str, Any],
 
 
 def _landing_state(transport: Transport, repo: str, pull: int, head: str,
-                   answer: object, *, held: bool = False) -> tuple[PullState, str]:
+                   answer: object, *, own: str, held: bool = False) -> tuple[PullState, str]:
     read = cast(dict[str, Any], answer) if isinstance(answer, dict) else {}
     current = pull_state(transport, repo=repo, number=pull, expected_head=head, pull=read, held=held)
     reason = ""
     source = read.get("head")
     if isinstance(source, dict) and cast(dict[str, Any], source).get("sha") != head:
         current, reason = "ejected", "pull request no longer matches the recorded head"
-    current = supersede_conflict(transport, repo=repo, number=pull, pull=read, state=current, head=head)
+    current = supersede_conflict(transport, repo=repo, number=pull, pull=read, state=current, head=head,
+                                 own=own)
     if current == "open":
         current, reason = open_check_state(transport, repo=repo, sha=head, pull=read)
     if current in ("unknown", "checks_red", "ejected") and read.get("state") == "open":
-        stop_auto_merge(transport, pull=read)
+        # Praxis's own auto-merge only: a person's on a red check is theirs (`github.release`).
+        release(transport, repo=repo, number=pull, pull=read, own=own, queue=False)
     return current, reason
 
 
@@ -319,7 +321,7 @@ def state(transport: Transport, payload: dict[str, Any], *, root: Path, own: str
         head = followed or head
         if update_behind(transport, repo=repo, number=pull, pull=pulled, head=head):
             return {"state": "open", **({"head": followed} if followed else {})}
-    current, reason = _landing_state(transport, repo, pull, head, pulled, held=not handed)
+    current, reason = _landing_state(transport, repo, pull, head, pulled, own=own, held=not handed)
     if current == "merged" and not handed:
         return held_merged(pulled, own)
     if followed and current == "open":

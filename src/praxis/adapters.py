@@ -42,7 +42,7 @@ from praxis.github import (
     open_pull_request,
     open_redesign_issue,
     pull_state,
-    stop_auto_merge,
+    release,
     supersede_conflict,
     update_behind,
     update_parent,
@@ -1838,14 +1838,14 @@ class GitAdapters:
             return held_merged(read, own)
         if not adoption and reviewed:
             state = supersede_conflict(transport, repo=repo, number=pull, pull=read, state=state,
-                                       head=reviewed)
+                                       head=reviewed, own=own)
         if state == "open" and not adoption and reviewed:
             state, why = open_check_state(transport, repo=repo, sha=reviewed, pull=read)
         # Fail closed: an open pull request whose state is unknown (its head is not the reviewed
         # one, GitHub's answer could not be read, or nothing is required) or red never keeps
-        # auto-merge on.
+        # Praxis's own auto-merge on; a person's is theirs (`github.release`).
         if state in ("unknown", "checks_red") and not adoption and read.get("state") == "open":
-            stop_auto_merge(transport, pull=read)
+            release(transport, repo=repo, number=pull, pull=read, own=own, queue=False)
         # A landing whose receipt asks to merge is handed to GitHub's auto-merge here, never in
         # `land`: the ledger already holds its pending-merge receipt, so a failed handoff is a
         # retry wait on that row, seen by the pending-merge age alarm. Idempotent. A red line
