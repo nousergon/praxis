@@ -80,6 +80,21 @@ def test_red_line_policy_paths_are_route_local(tmp_path: Path) -> None:
     assert route.get("authority_inventory") == "gate/authority.json"
 
 
+def test_a_worker_reads_its_models_draft_slots_from_the_host_config(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A draft holds its share of its model's line among the configured slots; read from anywhere
+    else, every draft would again hold the whole line and starve the slots started beside it."""
+    import argparse
+
+    from praxis import run
+    path = write(tmp_path, {**CONFIG, "runner": {**RUNNER, "slots": {"m": 3}}})
+    monkeypatch.setenv(host.DSN_ENV, "postgresql://")
+    document = host.runtime(host.load(path), ["praxis"])
+    worker = run.runner(document, argparse.Namespace(config=path, lane=None, item=None, canary=None,
+                                                            probe=None))
+    assert worker.draft_slots == {"m": 3}
+
+
 def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
         tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """A file that passes the check but that a worker refuses at start would fail on the host."""

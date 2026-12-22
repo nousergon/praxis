@@ -21,7 +21,16 @@ from typing import Any, Protocol, cast
 from nousergon_lib import fleet_check_result
 
 from praxis.budget import Meter
-from praxis.ledger import AGENT_JOB_FAILED, ENGINE, PROPOSAL_REFUSED, Ledger, code
+from praxis.ledger import (
+    AGENT_JOB_FAILED,
+    ENGINE,
+    PROPOSAL_REFUSED,
+    REASONS,
+    SPEND_LINE_STOPPED,
+    SPEND_SHARE_WAIT,
+    Ledger,
+    code,
+)
 from praxis.records import METRICS, AlertCondition, MetricsSpec
 from praxis.sweep_day import run_headline
 
@@ -77,6 +86,14 @@ QUERIES = {
     "lanes": f"""SELECT lane name, sum(cost_usd) usd, count(*) FILTER (WHERE outcome='landed') landed {RUNS}
         GROUP BY 1""",
     "setup_holds": f"SELECT reason {RUNS} AND outcome='setup_hold' ORDER BY ended_at DESC",
+    #: Claims a budget stopped, by `<lane>:<stop>`: unclaimed before the first call because the
+    #: draft's share of its line could not fit it (`spend_share_wait`) or for any other budget or
+    #: credit refusal (`budget_stop`), or a draft stopped at its line after calls (`spend_line_stopped`).
+    "spend_stops": """SELECT lane||':'||CASE WHEN outcome='needs_fix' THEN %s
+          WHEN reason=%s THEN 'spend_share_wait' ELSE outcome END name,
+        count(*) n FROM praxis.runs WHERE kind='issue' AND source LIKE 'praxis-%%'
+        AND ended_at>=%s AND ended_at<%s
+        AND (outcome='budget_stop' OR (outcome='needs_fix' AND reason ~ %s)) GROUP BY 1""",
     "intake_defaults": """SELECT d name, count(*) n FROM praxis.issue_ledger,
         jsonb_array_elements_text(coalesce(specification->'defaults','[]'::jsonb)) d
         WHERE engine=%s AND (history->0->>'at')::timestamptz>=%s AND (history->0->>'at')::timestamptz<%s
@@ -232,6 +249,8 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     out["specification_failure_pct"] = 100 * drafted[True] / drafted.total() if drafted.total() else 0.0
     out["lane_unlanded_usd"] = {str(r["name"]): r["usd"] for r in rows("lanes", *last)
                                 if number(r["usd"]) and not r["landed"]}
+    out["lane_spend_stops_24h"] = counts("spend_stops", SPEND_LINE_STOPPED, SPEND_SHARE_WAIT, *last,
+                                         REASONS[SPEND_LINE_STOPPED][0])
     holds = [str(r["reason"]) for r in rows("setup_holds", now - timedelta(hours=1), last[1])]
     out["setup_holds_1h"] = dict(Counter(h.split(": ", 2)[1] if ": " in h else "unknown" for h in holds))
     if holds:
