@@ -31,6 +31,30 @@ def test_read_json_rejects_malformed_body(monkeypatch: pytest.MonkeyPatch) -> No
             read_json(store, "s3://bucket/a/b")
 
 
+def test_s3_read_preserves_object_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, Any]] = []
+
+    class _FakeClient:
+        def __bool__(self) -> bool:
+            return True
+
+        def get_object(self, **kwargs: Any) -> dict[str, Any]:
+            calls.append(kwargs)
+            return {"Body": io.BytesIO(b"payload")}
+
+    def fail_import(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"import_module{args!r} should not be called")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(praxis.store.importlib, "import_module", fail_import)
+        store = S3("test-region", client=_FakeClient())
+        payload = store.read("s3://bucket/a/b")
+
+    assert isinstance(payload, bytes)
+    assert payload == b"payload"
+    assert calls == [{"Bucket": "bucket", "Key": "a/b"}]
+
+
 def test_s3_write_sets_json_content_type(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict[str, Any]] = []
 
