@@ -100,6 +100,8 @@ class FakeGitHub:
         self.contexts = ["ci"]
         self.conclusion = "success"
         self.mergeable_state: str | None = None
+        #: Whether the pull request merged before a close request reached it.
+        self.merged = False
         self.comments: list[object] = []
         self.closed = False
 
@@ -109,7 +111,9 @@ class FakeGitHub:
             return body
         if method == "PATCH" and path == f"/repos/{REPO}/pulls/7":
             self.closed = body == {"state": "closed"}
-            return body
+            return {**self(method="GET", path=path, body=None), "state": "closed", "merged": self.merged}
+        if method == "GET" and path.startswith(f"/repos/{REPO}/issues/7/comments?"):
+            return self.comments
         if path.startswith(f"/repos/{REPO}/pulls?state=all"):
             return []
         if method == "POST" and path == f"/repos/{REPO}/pulls":
@@ -179,7 +183,20 @@ def test_the_queue_state_step_closes_a_pull_request_conflicting_with_its_base_as
     receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
     gh.mergeable_state = "dirty"
     assert policy.state(gh, {**item, **receipt}) == {"state": "conflicted"}
-    assert gh.comments == [{"body": SUPERSEDED}] and gh.closed
+    assert gh.comments == [{"body": SUPERSEDED}] and gh.closed and not gh.armed
+
+
+def test_a_conflicted_queue_pr_that_merges_during_close_settles_merged(
+        setup: tuple[Path, Path, str]) -> None:
+    """Codex on #163: the queue route returned conflicted for a pull request whose close answer said
+    merged at the reviewed head; it settles merged."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    item = payload(base, head)
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    gh.mergeable_state, gh.merged = "dirty", True
+    assert policy.state(gh, {**item, **receipt}) == {"state": "merged"}
 
 
 def test_queue_refuses_unprotected_landing_and_disarms_when_its_required_check_fails(

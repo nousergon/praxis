@@ -30,7 +30,6 @@ from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE, SpendShareClosed
 from praxis.github import (
     API,
-    conflicted,
     find_pull,
     http_transport,
     label_pull,
@@ -40,6 +39,7 @@ from praxis.github import (
     open_redesign_issue,
     pull_state,
     stop_auto_merge,
+    supersede_conflict,
 )
 from praxis.github import Transport as GitHubTransport
 from praxis.ledger import SHA, code
@@ -1690,7 +1690,7 @@ class GitAdapters:
 
     def state(self, payload: dict[str, Any]) -> dict[str, Any]:
         """GitHub's own state for one pending pull request: merged, closed, ejected, checks_red,
-        conflicted (closed here as superseded, `github.conflicted`), open or unknown.
+        conflicted (closed here as superseded, `github.supersede_conflict`), open or unknown.
         Given a landing's intent (`branch` and `target`, no pull number) instead, the pull request
         that landing opened, found by branch (`github.find_pull`)."""
         repo, pull = payload.get("repo"), payload.get("pull")
@@ -1719,9 +1719,9 @@ class GitAdapters:
         # GitHub's branch rules, never a list typed here. None required would merge unchecked, and
         # a required check that failed will never merge: both settle now, with their reason.
         why = ""
-        if not adoption and reviewed and conflicted(transport, repo=repo, number=pull, pull=read,
-                                                    state=state):
-            state = "conflicted"
+        if not adoption and reviewed:
+            state = supersede_conflict(transport, repo=repo, number=pull, pull=read, state=state,
+                                       head=reviewed)
         if state == "open" and not adoption and reviewed:
             state, why = open_check_state(transport, repo=repo, sha=reviewed, pull=read)
         # Fail closed: an open pull request whose state is unknown (its head is not the reviewed

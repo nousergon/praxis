@@ -469,22 +469,41 @@ def pull_state(transport: Transport, *, repo: str, number: int,
     return "ejected" if removed and removed >= added else "open"
 
 
-def conflicted(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
-               state: PullState) -> bool:
-    """Whether a Praxis pull request conflicts with its base, closing it if so. An open one GitHub
-    reports unmergeable (`mergeable` false or `mergeable_state` dirty; null is not yet computed, so
-    it waits) can never merge and must not merge beside its redraft: it is commented `SUPERSEDED`
-    and closed, its branch kept. A closed one carrying that comment was closed here by a pass whose
-    answer was lost. Read before the required checks, which say nothing about a conflict."""
-    if state == "open":
-        if pull.get("mergeable") is not False and pull.get("mergeable_state") != "dirty":
-            return False
+def _superseded(transport: Transport, repo: str, number: int) -> bool:
+    """Whether the pull request carries the `SUPERSEDED` comment."""
+    return any(_is_dict(comment) and comment.get("body") == SUPERSEDED
+               for comment in _pages(transport, f"/repos/{repo}/issues/{number}/comments"))
+
+
+def supersede_conflict(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
+                       state: PullState, head: str) -> PullState:
+    """The state of a Praxis pull request at its recorded `head` once a conflict with its base is
+    acted on. An open or queue-ejected one GitHub reports unmergeable (`mergeable` false or
+    `mergeable_state` dirty; null is not yet computed, so it waits) can never merge and must not
+    merge beside its redraft: its auto-merge is turned off, it is commented `SUPERSEDED` (once) and
+    closed, its branch kept. The outcome is GitHub's answer to the close, classified by
+    `pull_state`: closed unmerged is `conflicted`, merged (it landed before the close) is `merged`,
+    a moved head is `unknown`, and a pull request still open raises, so the item keeps waiting and
+    the next pass reads it again. A closed one carrying the comment was closed here by a pass whose
+    answer was lost (`pull_state` already confirmed it closed, unmerged, at `head`). Any other
+    state is returned as it is. Read before the required checks, which say nothing about a
+    conflict."""
+    source = pull.get("head")
+    if not _is_dict(source) or source.get("sha") != head:
+        return state
+    if state == "closed":
+        return "conflicted" if _superseded(transport, repo, number) else state
+    if state not in ("open", "ejected") or (
+            pull.get("mergeable") is not False and pull.get("mergeable_state") != "dirty"):
+        return state
+    stop_auto_merge(transport, pull=pull)
+    if not _superseded(transport, repo, number):
         transport("POST", f"/repos/{repo}/issues/{number}/comments", {"body": SUPERSEDED})
-        transport("PATCH", f"/repos/{repo}/pulls/{number}", {"state": "closed"})
-        return True
-    return state == "closed" and any(
-        _is_dict(comment) and comment.get("body") == SUPERSEDED
-        for comment in _pages(transport, f"/repos/{repo}/issues/{number}/comments"))
+    answer = transport("PATCH", f"/repos/{repo}/pulls/{number}", {"state": "closed"})
+    after = pull_state(transport, repo=repo, number=number, expected_head=head, pull=answer)
+    if after in ("open", "ejected"):
+        raise GitHubError("GitHub did not close the conflicting pull request")
+    return "conflicted" if after == "closed" else after
 
 
 def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],

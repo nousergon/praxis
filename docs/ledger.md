@@ -123,9 +123,11 @@ item's specification or the operator's configuration:
   Reviewer explanations and findings are stored in history evidence.
 
 - `merge_conflicted`: GitHub reported the waiting pull request unmergeable with its base
-  (`mergeable` false or `mergeable_state` dirty; null is not yet computed and waits). The state
-  step closes it with the comment `superseded: merge_conflicted`, keeps its branch, and the history
-  entry records `closed`. The next intake pass requeues the item, which is drafted again on the
+  (`mergeable` false or `mergeable_state` dirty; null is not yet computed and waits), open or
+  ejected from the merge queue. The state step turns its auto-merge off, comments
+  `superseded: merge_conflicted` once, closes it and keeps its branch. GitHub's answer to the close
+  decides: closed unmerged at the reviewed head records `closed` on the history entry; merged
+  settles as landed; still open keeps the item waiting for the next pass. The next intake pass requeues the item, which is drafted again on the
   current base. The first conflict spends no attempt; a repeat is recorded as `draft_failed`, so
   the attempt cap stops an item that keeps conflicting.
 

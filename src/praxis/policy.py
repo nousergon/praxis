@@ -31,7 +31,6 @@ from praxis.github import (
     GitHubError,
     PullState,
     Transport,
-    conflicted,
     find_pull,
     label_pull,
     merge_when_ready,
@@ -40,6 +39,7 @@ from praxis.github import (
     pull_state,
     repository_file,
     stop_auto_merge,
+    supersede_conflict,
 )
 from praxis.issue_spec import RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.records import Mark
@@ -241,8 +241,7 @@ def _landing_state(transport: Transport, repo: str, pull: int, head: str,
     source = read.get("head")
     if isinstance(source, dict) and cast(dict[str, Any], source).get("sha") != head:
         current, reason = "ejected", "pull request no longer matches the recorded head"
-    if conflicted(transport, repo=repo, number=pull, pull=read, state=current):
-        current = "conflicted"
+    current = supersede_conflict(transport, repo=repo, number=pull, pull=read, state=current, head=head)
     if current == "open":
         current, reason = open_check_state(transport, repo=repo, sha=head, pull=read)
     if current in ("unknown", "checks_red", "ejected") and read.get("state") == "open":

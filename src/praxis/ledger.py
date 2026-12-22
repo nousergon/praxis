@@ -121,7 +121,7 @@ REVIEW_EXHAUSTED: Literal["review_rounds_exhausted"] = "review_rounds_exhausted"
 DONE_UNPROVEN = "done_unproven"
 #: A tool-loop draft that made at least one call and whose next call's bound no longer fits its held
 #: share of the spend line (`credit_tools.draft`). The item's first such stop says nothing about it,
-#: so it is uncounted; any later one is counted as `OTHER` (`spend_line_code`), so an item that always
+#: so it is uncounted; any later one is counted as `OTHER` (`repeat_code`), so an item that always
 #: needs more than its share spends ATTEMPTS and stops for an agent, never paid calls every day.
 SPEND_LINE_STOP = "draft stopped at the admitted spend line"
 SPEND_LINE_STOPPED: Literal["spend_line_stopped"] = "spend_line_stopped"
