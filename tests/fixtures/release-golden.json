@@ -51,13 +51,15 @@
         "check": {
           "head": "<head>",
           "measures": {},
-          "passed": true
+          "passed": true,
+          "red_lines": []
         },
         "receipt": {
           "auto_merge": true,
           "head": "<head>",
           "pending_merge": true,
           "pull": 7,
+          "red_lines": [],
           "repo": "example/project",
           "target": "stage",
           "url": "https://github.example.test/example/project/pull/7"
@@ -82,6 +84,7 @@
     "inspected": "<time>",
     "pending_merge": true,
     "pull": 7,
+    "red_lines": [],
     "repo": "example/project",
     "target": "stage",
     "url": "https://github.example.test/example/project/pull/7"

@@ -216,7 +216,7 @@ def repository(tmp_path: Path) -> Repository:
         "trace_spool": str(tmp_path / "traces"),
         "policy_command": [sys.executable, "-c",
                            "import json,sys; p=json.load(sys.stdin); "
-                           "print(json.dumps(dict(allowed=True,head=p[\"head\"])))"],
+                           "print(json.dumps(dict(allowed=True,head=p[\"head\"],red_lines=[])))"],
     }
     adapter = GitAdapters(config)
     adapter.github = FakeGitHub()
@@ -225,7 +225,7 @@ def repository(tmp_path: Path) -> Repository:
 
 def payload() -> dict[str, Any]:
     return {"repo": "example/project", "issue": 1, "claim": "test-claim", "lane": "codex",
-            "specification": {"files": ["example.txt"], "checks": ["test"], "complexity": "low",
+            "specification": {"files": ["example.txt"], "checks": ["test"], "complexity": "low", "marks": [],
                               "acceptance": ["File has the new value"]}}
 
 

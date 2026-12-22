@@ -80,7 +80,7 @@ from praxis.records import (
     schema,
     validated,
 )
-from praxis.run import LandingCallbacks, LandingRoute, draft_order, run_with_landing, runner
+from praxis.run import LandingCallbacks, LandingRoute, coverage_gaps, draft_order, run_with_landing, runner
 from praxis.store import S3
 from praxis.sweep_day import SweepCalendar
 
@@ -402,12 +402,17 @@ def check(path: Path) -> dict[str, Any]:
     previous = os.environ.get(DSN_ENV)
     os.environ[DSN_ENV] = previous or "postgresql://"
     try:
-        for lane in lanes:
-            runner(document, argparse.Namespace(config=path, lane=lane, item=None, canary=None, probe=None))
+        built = [runner(document, argparse.Namespace(config=path, lane=lane, item=None, canary=None,
+                                                     probe=None)) for lane in lanes]
     finally:
         if previous is None:
             del os.environ[DSN_ENV]
-    return {"valid": True, "routes": len(config["routes"]), "lanes": lanes[1:]}
+    # Every combination an item may have, and whether a drafter, and where it needs one a reviewer of
+    # another family, may take it (`run.coverage_gaps`). `config check` refuses on any; qualification,
+    # which a deploy runs, reports them without refusing a release.
+    whole = built[0]
+    return {"valid": True, "routes": len(config["routes"]), "lanes": lanes[1:],
+            "uncovered": coverage_gaps(whole.models, whole.configured, whole.reviewers)}
 
 
 def aws(service: str, region: str) -> object:
@@ -1025,6 +1030,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (OSError, ValueError) as error:
             # A refusal names each failed field and rule, never the value (`records.refusal`).
             print(json.dumps({"valid": False, "error": str(error)}), file=sys.stderr)
+            return 1
+        if result.get("uncovered"):
+            # Each combination no drafter, or no other-family reviewer where one is needed, takes.
+            error = "uncovered combinations: " + "; ".join(result["uncovered"])
+            print(json.dumps({"valid": False, "error": error}), file=sys.stderr)
             return 1
         print(json.dumps(result, sort_keys=True))
         return 0

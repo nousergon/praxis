@@ -1,14 +1,15 @@
-"""What may land: the shared red-line classifier over the target's base revision.
+"""What may land: the shared red-line classifier over the target's base revision, and the one
+rule that decides whether a pull request is handed to GitHub's merge (`landing_red_lines`).
 
 Classification is `nousergon_lib.redline` (the classifier the fleet's merge queues run). Its result
 routes red-line work away from lanes that decline it and writes the pull request's `Red-line:`
-trailer; it never merges anything. An unreadable policy or diff fails closed: a refusal with its
-reason at the policy step, a red line at landing.
+trailer. An unreadable policy or diff fails closed: a refusal with its reason at the policy step, a
+red line at landing.
 
-A queue route (`Route.queue`) opens its pull request here and enables GitHub's auto-merge once.
-GitHub merges it when the target branch's rules pass; the merge queue's own required checks hold a
-red line until it is approved at its exact head, and take a pull request out of the queue when a
-check fails or its head moves.
+Praxis hands a pull request to GitHub's merge (auto-merge, and through it any merge queue) only when
+`landing_red_lines` finds none, on every route. A red-line pull request is opened with its trailer
+and left open for a person: no target repository is assumed to run a red-line check of its own, so
+Praxis never arms one, and disarms one it finds armed at the next state pass.
 """
 from __future__ import annotations
 
@@ -16,17 +17,16 @@ import fnmatch
 import glob
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
 import yaml
 from nousergon_lib.redline import Finding, RedLinePolicy, classify_git, classify_issue, load_policy
+from nousergon_lib.review_policy import review_required
 from nousergon_lib.yaml_strict import safe_load_unique
 from pydantic import BaseModel, ConfigDict, Field
 
-from praxis.adapters import SHA, checkout_git, follow_update, red_line
-from praxis.adapters import policy as authorize
 from praxis.github import (
     GitHubError,
     PullState,
@@ -43,11 +43,54 @@ from praxis.github import (
     update_behind,
 )
 from praxis.issue_spec import RED_LINE_MARK, UNCLASSIFIED_MARK
-from praxis.records import Mark
+from praxis.records import SHA, Mark
 
 
 class Unavailable(RuntimeError):
     """What landing must know could not be read."""
+
+
+#: The item marks that are a red line before any diff exists: a classified red line, and an item
+#: intake could not classify.
+RED_LINE_MARKS = frozenset({RED_LINE_MARK, UNCLASSIFIED_MARK})
+#: What an unreadable or unclassified range counts as.
+UNCLASSIFIED_LINE = 3
+
+
+def red_line_marked(marks: object) -> bool:
+    """Pure. Whether an item's marks already name a red line. Marks that are not a list (an item
+    intake never classified) name one."""
+    if not isinstance(marks, (list, tuple)):
+        return True
+    return bool(RED_LINE_MARKS & {m for m in cast(list[object], marks) if isinstance(m, str)})
+
+
+def landing_red_lines(marks: object, found: object) -> list[int]:
+    """Pure. THE rule for handing a pull request to GitHub's merge, on every route: the red lines its
+    landing records, empty only when neither the item's `marks` nor `found`, the red-line lines the
+    shared classifier found on the exact reviewed range, name one. `found` that is not a list of
+    line numbers (an unreadable or unclassified range, or a landing recorded without one) is red
+    line 3. Praxis arms GitHub's merge only for an empty answer, and disarms any other."""
+    if not isinstance(found, list) or not all(type(line) is int and line > 0
+                                              for line in cast(list[object], found)):
+        return [UNCLASSIFIED_LINE]
+    lines = sorted(set(cast(list[int], found)))
+    return lines or ([UNCLASSIFIED_LINE] if red_line_marked(marks) else [])
+
+
+def review_free(complexity: object, marks: object, free: Collection[str] | None = None) -> bool:
+    """Pure. Whether an item may land on checks alone: its complexity is review-free (in `free`, a
+    worker's waived complexities, else under the shared review policy, `nousergon_lib.review_policy`)
+    and its marks name no red line. A red line is reviewed by another family at every complexity,
+    before the person whose merge it needs."""
+    level = complexity if isinstance(complexity, str) else None
+    waived = (level in free) if free is not None else not review_required(level)
+    return waived and not red_line_marked(marks)
+
+
+def trailer(lines: list[int]) -> str:
+    """The pull request's `Red-line:` trailer for a landing's `landing_red_lines`, or ""."""
+    return f"Red-line: {', '.join(map(str, lines))}" if lines else ""
 
 
 DEFAULT_FILE = "redline-policy.yaml"
@@ -173,47 +216,37 @@ def issue_classifier(read_policy: Callable[[str], RedLinePolicy]
 
 def policy(read_policy: PolicyReader, payload: dict[str, Any], *, root: Path, ready_label: str,
            found_done_gate: object, read_issue: Callable[[str, int], dict[str, Any]]) -> dict[str, Any]:
-    """The authority check on an exact head (`adapters.policy`) with the shared classifier. What
-    cannot be read refuses the head with its reason."""
+    """The authority check on an exact head (`adapters.policy`) with the shared classifier, and the
+    red-line lines found on its exact range (`red_lines`, what `landing_red_lines` reads). What
+    cannot be read refuses the head with its reason, and is red line 3."""
+    from praxis.adapters import policy as authorize
     try:
-        repo = str(payload["repo"])
-        rules = read_policy(repo, payload["base"])
-
-        def classify(checkout: Path, name: str, sha: str) -> str:
-            found = classify_git(checkout, name, sha, rules)
-            return found[0].text() if found else ""
-
-        first = red_line(root, repo, payload["base"], payload["head"], classify)
-    except (OSError, subprocess.SubprocessError) as raw:
-        reason = f"the range could not be classified ({type(raw).__name__})"
-        return {"head": payload["head"], "allowed": False,
-                "red_line": f"red line 3: {reason}", "reason": reason}
+        found = findings(read_policy, root, str(payload["repo"]), payload["base"], payload["head"])
     except Unavailable as exc:
-        return {"head": payload["head"], "allowed": False,
-                "red_line": f"red line 3: {exc}", "reason": str(exc)}
-    return dict(authorize(payload, root=root, ready_label=ready_label, found_done_gate=found_done_gate,
-                          finding=first,
-                          declared_hold=lambda _repo, _now: None, read_issue=read_issue))
+        return {"head": payload["head"], "allowed": False, "red_line": f"red line 3: {exc}",
+                "red_lines": [UNCLASSIFIED_LINE], "reason": str(exc)}
+    first = found[0].text() if found else ""
+    return {**authorize(payload, root=root, ready_label=ready_label, found_done_gate=found_done_gate,
+                        finding=first, declared_hold=lambda _repo, _now: None, read_issue=read_issue),
+            "red_lines": sorted({row.line for row in found})}
 
 
 def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any], *, root: Path,
          message: str) -> dict[str, Any]:
     """Open the reviewed draft's pull request (or find the one a lost answer opened), with its
-    `Red-line:` trailer, and enable GitHub's auto-merge once if its required checks allow it. An
-    unreadable or unclassified range is a red line. GitHub refusing auto-merge raises through
-    the runner's step-failure path."""
+    `Red-line:` trailer, and hand it to GitHub's auto-merge once only when `landing_red_lines`
+    finds none and its required checks allow it; a red line is left open for a person, disarmed if
+    found armed. GitHub refusing auto-merge raises through the runner's step-failure path."""
     repo, head, target = str(payload["repo"]), str(payload["head"]), str(payload["target"])
-    marks: list[str] = payload["specification"].get("marks") or []
-    unavailable = ""
+    unavailable, found = "", None
     try:
-        found = sorted({row.line for row in findings(read_policy, root, repo, payload["base"], head)})
+        found = [row.line for row in findings(read_policy, root, repo, payload["base"], head)]
     except Unavailable as exc:
-        found, unavailable = [3], str(exc)
-    if (RED_LINE_MARK in marks or UNCLASSIFIED_MARK in marks) and not found:
-        found = [3]
+        unavailable = str(exc)
+    lines = landing_red_lines(payload["specification"].get("marks"), found)
     title, _, body = message.partition("\n")
-    if found:
-        body += f"\nRed-line: {', '.join(map(str, found))}"
+    if lines:
+        body += "\n" + trailer(lines)
     complexity = payload["specification"].get("complexity")
     found_pull = find_pull(transport, repo=repo, branch=payload["branch"], base=target)
     if found_pull["state"] == "ambiguous":
@@ -227,11 +260,13 @@ def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any
         pull, url = int(opened["number"]), str(opened["url"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     landing, reason = _landing_state(transport, repo, pull, head, read)
-    if landing == "open":
+    armed = landing == "open" and not lines
+    if armed:
         reason = merge_when_ready(transport, repo=repo, number=pull, sha=head, pull=read)
+    elif lines and landing == "open":
+        stop_auto_merge(transport, pull=cast(dict[str, Any], read) if isinstance(read, dict) else {})
     return {"repo": repo, "head": head, "target": target, "pull": pull, "url": url, "pending_merge": True,
-            "reviewed_red_line": bool(found), "auto_merge": landing == "open",
-            "reason": unavailable or reason}
+            "red_lines": lines, "auto_merge": armed, "reason": unavailable or reason}
 
 
 def _landing_state(transport: Transport, repo: str, pull: int, head: str,
@@ -252,17 +287,22 @@ def _landing_state(transport: Transport, repo: str, pull: int, head: str,
 
 def state(transport: Transport, payload: dict[str, Any], *, root: Path) -> dict[str, Any]:
     """Settle a queue route's pull request using its recorded head and GitHub's required checks.
-    An own pull request handed to auto-merge (no red line, no adoption) is kept current with its
-    base, as on the native route: GitHub's update merge of it is followed once proven in the
-    checkout at `root` (`adapters.follow_update`) and returned for the ledger to record, with
-    auto-merge handed the followed head; one waiting behind its base is updated before anything is
-    decided from its old head's checks."""
+    One whose receipt is not handed to GitHub's merge (`landing_red_lines` names a red line, or
+    the receipt records none, as a recovered or older landing) is disarmed if found armed and
+    never re-armed. An own pull request handed to auto-merge is kept current with its base, as on
+    the native route: GitHub's update merge of it is followed once proven in the checkout at
+    `root` (`adapters.follow_update`) and returned for the ledger to record, with auto-merge handed
+    the followed head; one waiting behind its base is updated before anything is decided from its
+    old head's checks."""
+    from praxis.adapters import checkout_git, follow_update
     repo, pull, head = str(payload["repo"]), int(payload["pull"]), str(payload["head"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     pulled = cast(dict[str, Any], read) if isinstance(read, dict) else {}
+    handed = payload.get("auto_merge") is True and not landing_red_lines((), payload.get("red_lines"))
+    if not handed and pulled.get("state") == "open":
+        stop_auto_merge(transport, pull=pulled)
     followed, why = None, ""
-    own = not payload.get("reviewed_red_line") and not payload.get("adopt")
-    if own and payload.get("auto_merge") is True:
+    if handed and not payload.get("adopt"):
         followed, why = follow_update(transport, checkout_git(root), repo=repo, pull=pull, read=pulled,
                                       head=head)
         head = followed or head

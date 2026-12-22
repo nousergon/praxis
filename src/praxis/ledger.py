@@ -455,6 +455,14 @@ def lane_takes(complexities: str, visibilities: str, declined: str) -> str:
             "='array' AND NOT (specification->'marks') ?| " + declined + ")")
 
 
+def takes(row: Mapping[str, Any], complexity: str, visibility: str, marks: Collection[str]) -> bool:
+    """Pure. `lane_takes` over one static lane row (`draft`, `visibility`, `decline`) and an item's
+    complexity, visibility and listed marks: the same routing filter, for what is decided without
+    a row in the ledger (`run.coverage_gaps`)."""
+    return (complexity in row["draft"] and visibility in row["visibility"]
+            and not set(row["decline"]) & set(marks))
+
+
 def lane_field(name: str) -> str:
     """SQL: field `name` of a lane row `o` (a JSON object of string lists) as text[]."""
     return "ARRAY(SELECT jsonb_array_elements_text(o->'" + name + "'))"
@@ -1127,7 +1135,8 @@ class Ledger:
 
     def intend_landing(self, claim: Claim, *, head: str, intent: dict[str, Any]) -> None:
         """Record, before the landing opens anything, what it is about to open (repository, branch,
-        target, whether it asks to merge) as this attempt's receipt. A landing that then fails or
+        target) as this attempt's receipt; it records no red lines, so a landing recovered from it is
+        never handed to GitHub's merge (`policy.landing_red_lines`). A landing that then fails or
         loses its answer is found again by branch (`resolve_landings`), never left open with no
         receipt."""
         if not SHA.fullmatch(head):

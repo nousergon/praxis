@@ -130,7 +130,7 @@ QUERIES = {
     "pending_armed": """SELECT repo||'#'||issue item, coalesce((SELECT max((h->>'at')::timestamptz)
           FROM jsonb_array_elements(history) h WHERE h->>'stage'='pending_merge'), updated_at) entered
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'
-          AND receipt->>'auto_merge'='true' AND receipt->>'reviewed_red_line' IS DISTINCT FROM 'true'
+          AND receipt->>'auto_merge'='true' AND receipt->'red_lines'='[]'::jsonb
           AND NOT specification ? 'adopt' ORDER BY 2 LIMIT 1""",
     #: Each ready item `Ledger.claim` skips because an item in flight declares one of its Files (or
     #: either declares none), with that blocker, its stage and when it entered that stage.

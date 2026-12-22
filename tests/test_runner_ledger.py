@@ -1756,10 +1756,10 @@ def test_adopt_refreshed_requires_a_new_review_at_the_new_head(ledger: Ledger) -
                 assert payload["reviewer"] == "claude-api"
                 return {**super().invoke(step, payload), "head": payload["head"]}
             if step == "check":
-                return {"head": payload["head"], "passed": True}
+                return {"head": payload["head"], "passed": True, "red_lines": []}
             if step == "land":
                 return {"head": payload["head"], "pull": 1, "repo": item.repo, "target": "main",
-                        "pending_merge": True, "url": "https://example.com/pull/1"}
+                        "pending_merge": True, "url": "https://example.com/pull/1", "red_lines": []}
             if step == "state":
                 return {"state": "open"}
             return super().invoke(step, payload)
@@ -1944,3 +1944,26 @@ def test_verdict_missing_verdict_invalid_and_verdict_exit_mismatch_are_counted_b
     with pytest.raises(ValueError, match="Input should be 'verdict_missing'"):  # Typed at the write.
         ledger.advance(_must_claim(ledger, item="example/project#9"), "needs_fix",
                        reason=could_not_run + "verdict_unknown", evidence={"gate_refusal": "verdict_unknown"})
+
+
+def test_the_static_lane_filter_takes_exactly_what_the_claim_filter_takes(ledger: Ledger) -> None:
+    """`ledger.takes` (what `config check` decides coverage by) and `ledger.lane_takes` (what a claim
+    runs) are one routing filter: for every complexity, visibility and mark set they agree, so the
+    coverage check never reports a lane a claim would not use, or misses one it would."""
+    import itertools
+    import json
+
+    from praxis.ledger import lane_takes, takes
+    from praxis.run import ITEM_MARKS
+    row = {"draft": ["low", "high"], "visibility": ["private"], "decline": ["red_line", "over_tool_cap"]}
+    sql = lane_takes("%s::text[]", "%s::text[]", "%s::text[]")
+    for complexity, visibility, size in itertools.product(("low", "mid", "high"), ("public", "private"),
+                                                          range(len(ITEM_MARKS) + 1)):
+        for marks in itertools.combinations(ITEM_MARKS, size):
+            spec = {"complexity": complexity, "visibility": visibility, "marks": list(marks)}
+            answer = ledger.execute(
+                "SELECT " + sql + " AS takes FROM (SELECT %s::jsonb AS specification, "
+                "'{}'::jsonb AS publication) item",
+                (row["draft"], row["visibility"], row["decline"], row["decline"],
+                 json.dumps(spec)))[0]["takes"]
+            assert answer is takes(row, complexity, visibility, marks), spec

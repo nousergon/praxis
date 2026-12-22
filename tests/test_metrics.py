@@ -210,8 +210,8 @@ def test_an_engine_with_nothing_ready_pages_the_stall_from_its_last_landing(ledg
 
 
 @pytest.mark.parametrize(("receipt", "armed"), [
-    ({"auto_merge": True}, True), ({"auto_merge": False}, False),
-    ({"auto_merge": True, "reviewed_red_line": True}, False)])
+    ({"auto_merge": True, "red_lines": []}, True), ({"auto_merge": False, "red_lines": []}, False),
+    ({"auto_merge": True, "red_lines": [1]}, False), ({"auto_merge": True}, False)])
 def test_an_armed_pull_request_stuck_at_pending_merge_pages_after_six_hours(
         ledger: Ledger, receipt: dict[str, Any], armed: bool) -> None:
     """2026-12-22: an own pull request handed to auto-merge sat at pending_merge for over five hours

@@ -56,13 +56,15 @@ def verdict(redline: Path, root: Path, base: str, head: str) -> dict[str, Any]:
 
 def test_an_ordinary_change_lands_and_a_red_line_is_reported_from_the_policy_file(
         setup: tuple[Path, Path, str]) -> None:
-    """A red line (a trailer, an authority-bearing path, guard code) is reported and still allowed:
-    the merge queue's required checks, not Praxis, hold it for approval."""
+    """A red line (a trailer, an authority-bearing path, guard code) is reported with its lines and is
+    no refusal: the landing opens it and never hands it to GitHub's merge (`landing_red_lines`)."""
     redline, root, base = setup
     plain = commit(root, "app.py", "x = 1\n", "plain")
-    assert verdict(redline, root, base, plain) == {"head": plain, "allowed": True, "red_line": ""}
+    assert verdict(redline, root, base, plain) == {"head": plain, "allowed": True, "red_line": "",
+                                                   "red_lines": []}
     declared = commit(root, "app.py", "x = 2\n", "declared\n\nRed-line: 1")
     assert verdict(redline, root, plain, declared)["red_line"].startswith("red line 1")
+    assert verdict(redline, root, plain, declared)["red_lines"] == [1]
     bearing = commit(root, "cost_gate/rule.py", "y = 1\n", "cost gate")
     found = verdict(redline, root, declared, bearing)
     assert found["allowed"] is True and "authority-bearing" in found["red_line"]
@@ -167,25 +169,47 @@ def payload(base: str, head: str, marks: list[str] | None = None) -> dict[str, A
             "specification": {"marks": marks or [], "complexity": "low"}}
 
 
-@pytest.mark.parametrize("message", ["plain", "declared\n\nRed-line: 1"])
-def test_a_queue_landing_writes_its_red_line_trailer_and_enables_auto_merge_once(
-        setup: tuple[Path, Path, str], message: str) -> None:
-    """Red line or not, GitHub is handed the pull request at once; the trailer is what the merge
-    queue's red-line check reads."""
+@pytest.mark.parametrize(("message", "marks"), [("plain", []), ("declared\n\nRed-line: 1", []),
+                                               ("plain", ["red_line"]), ("plain", ["unclassified"])])
+def test_a_red_line_pull_request_is_never_handed_to_github_on_any_route(
+        setup: tuple[Path, Path, str], message: str, marks: list[str]) -> None:
+    """2026-12-22: the queue route armed GitHub's auto-merge on every pull request, red line or not,
+    relying on a red-line check the target repositories do not run. A red line found on the exact
+    range, or named by the item's marks, is opened with its `Red-line:` trailer and left open for a
+    person: never armed, recorded `auto_merge: false`. The native route's half is
+    `test_an_unmarked_item_whose_diff_crosses_a_red_line_is_not_armed`."""
     redline, root, base = setup
     head = commit(root, "app.py", "x = 1\n", message)
     gh = FakeGitHub(head)
-    receipt = policy.land(local_policy(redline), gh, payload(base, head), root=root,
+    receipt = policy.land(local_policy(redline), gh, payload(base, head, marks), root=root,
                           message="Implement x\n\nTracker: t")
-    red = message != "plain"
-    assert gh.armed and receipt["auto_merge"] is True and receipt["reviewed_red_line"] is red
-    assert ("Red-line: 1" in gh.body) is red
-    assert policy.state(gh, {**payload(base, head), **receipt}, root=root) == {"state": "open"}
+    lines = [1] if message != "plain" else [3] if marks else []
+    red = bool(lines)
+    assert receipt["red_lines"] == lines and receipt["auto_merge"] is not red and gh.armed is not red
+    assert (f"Red-line: {lines[0]}" in gh.body) if red else "Red-line" not in gh.body
+    assert gh.arm_calls == (0 if red else 1)
+    assert policy.state(gh, {**payload(base, head, marks), **receipt}, root=root) == {"state": "open"}
+    assert gh.armed is not red
     gh.head = "e" * 40
-    assert policy.state(gh, {**payload(base, head), **receipt}, root=root) == {
+    assert policy.state(gh, {**payload(base, head, marks), **receipt}, root=root) == {
         "state": "ejected", "reason": (
             "pull request no longer matches the recorded head" if red else
             "the head moved by a commit that is not GitHub's update merge of its base")}
+
+
+@pytest.mark.parametrize("recorded", [{"red_lines": [1]}, {"reviewed_red_line": True}, {}])
+def test_an_armed_queue_red_line_found_at_state_is_disarmed(
+        setup: tuple[Path, Path, str], recorded: dict[str, object]) -> None:
+    """A red line armed before the one rule (its receipt names its red lines, or records them the
+    old way, or not at all, as a recovered landing) is disarmed at the next state pass and never
+    re-armed. The native route's half is `test_an_armed_red_line_found_at_state_is_disarmed`."""
+    _, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    gh.armed = True
+    item = {**payload(base, head), "pull": 7, "auto_merge": True, **recorded}
+    assert policy.state(gh, item, root=root) == {"state": "open"}
+    assert not gh.armed and gh.arm_calls == 0
 
 
 def test_a_queue_pull_request_behind_its_base_is_updated_before_its_old_checks_settle_it(
@@ -204,7 +228,7 @@ def test_a_queue_pull_request_behind_its_base_is_updated_before_its_old_checks_s
     assert policy.state(gh, {**item, **receipt}, root=root) == {"state": "open"}
     assert gh.updates == [{"expected_head_sha": head}] and gh.armed
     gh.updates.clear()
-    red_line = {**item, **receipt, "reviewed_red_line": True}
+    red_line = {**item, **receipt, "red_lines": [1], "auto_merge": False}
     assert policy.state(gh, red_line, root=root)["state"] == "checks_red"
     assert gh.updates == []
 
@@ -265,7 +289,7 @@ def test_a_queue_update_merge_whose_tree_is_not_the_true_merge_is_never_followed
 def test_a_queue_red_line_receipt_is_never_followed(setup: tuple[Path, Path, str], tmp_path: Path) -> None:
     """A red line stays pinned to the head its approval names, even for a true update merge."""
     gh, item = _moved(setup, tmp_path, "true")
-    assert policy.state(gh, {**item, "reviewed_red_line": True}, root=setup[1]) == {
+    assert policy.state(gh, {**item, "red_lines": [1], "auto_merge": False}, root=setup[1]) == {
         "state": "ejected", "reason": "pull request no longer matches the recorded head"}
 
 
