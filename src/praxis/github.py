@@ -501,8 +501,10 @@ def supersede_conflict(transport: Transport, *, repo: str, number: int, pull: di
     if not _superseded(transport, repo, number):
         transport("POST", f"/repos/{repo}/issues/{number}/comments", {"body": SUPERSEDED})
     answer = transport("PATCH", f"/repos/{repo}/pulls/{number}", {"state": "closed"})
-    moved = _is_dict(answer) and _is_dict(answer.get("head")) and answer["head"].get("sha") != head
-    if moved and answer.get("state") == "closed" and not answer.get("merged"):
+    closed: dict[str, Any] = answer if _is_dict(answer) else {}
+    now = closed.get("head")
+    if (_is_dict(now) and now.get("sha") != head and closed.get("state") == "closed"
+            and not closed.get("merged")):
         # GitHub has no head-guarded close: a head pushed between the read and the close was
         # closed with it. That pull request is not the conflicted one, so it is reopened and the
         # item waits; the next pass reads the new head as every moved head is read.
