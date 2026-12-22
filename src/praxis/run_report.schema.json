@@ -63,6 +63,18 @@
           "title": "Result",
           "type": "string"
         },
+        "retry_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retry At"
+        },
         "spool_files": {
           "anyOf": [
             {

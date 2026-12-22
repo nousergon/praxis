@@ -78,6 +78,18 @@ alert-intake-legacy-open:
   above: 0
   dedup_minutes: 360
   action: Inspect alert_intake and restore reconciliation until legacy_open is zero.
+undraftable:
+  metric: intake.undraftable
+  each: true
+  above: 0
+  dedup_minutes: 360
+  action: 'Intake refused this ready issue: no configured lane may ever claim it, by its complexity,
+    visibility or the named marks. no_drafter: give a lane that complexity or visibility, or a fallback,
+    or stop declining the mark; no_reviewer: configure a reviewer of another family that sees its
+    visibility; or relabel, rewrite or close the issue.'
+  unmeasured_action: Intake did not judge the tracker listing this tick (an error, an unreadable
+    tracker or frozen path list); read the praxis-tick intake log line and restore it, since until
+    then an issue no drafter may take cannot page.
 unclaimable-agent-jobs:
   metric: runner.unclaimable_agent_jobs
   above: 0

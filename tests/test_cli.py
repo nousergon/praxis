@@ -146,6 +146,7 @@ def test_a_worker_pass_writes_its_report_as_one_typed_document(
         lane = "codex"
         reason = "review did not pass"
         trace_spool = None
+        retry_at = None
         gate_backlog = None
         ledger = Ledger("postgres://unused-lazy")
         adapters = run_mod.CommandAdapters(

@@ -31,6 +31,15 @@
           "title": "Lane",
           "type": "string"
         },
+        "review_first": {
+          "items": {
+            "pattern": "^(?:[a-z][a-z0-9_-]{0,31})(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Review First",
+          "type": "array",
+          "uniqueItems": true
+        },
         "visibility": {
           "items": {
             "enum": [

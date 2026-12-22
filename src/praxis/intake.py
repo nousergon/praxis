@@ -6,7 +6,7 @@ import json
 import re
 import subprocess
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatchcase
@@ -33,6 +33,9 @@ TRACKER_UNREADABLE = "tracker unreadable"
 #: heartbeat stops.
 Classifier = Callable[[str, list[str], str, str, list[str]], list[Mark]]
 DEFAULT_MAX_ISSUE_SIZE = 10
+#: Counts each item no configured drafter may ever claim, by `<item> <reason> <complexity>
+#: marks=<marks>`, so the `undraftable` condition pages each with what keeps every lane from it.
+UNDRAFTABLE = "undraftable"
 #: Every base ref names an `origin` remote-tracking branch, so intake can fetch it.
 ORIGIN_REFS = "refs/remotes/origin/"
 BASE_FETCH_SECONDS = 120
@@ -79,6 +82,14 @@ class Config:
     base_refs: Mapping[str, str] = field(default_factory=dict[str, str])
     #: The red-line reading of an issue before it is drafted (`policy.issue_classifier`).
     classify: Classifier = field(kw_only=True)
+    #: Every configured drafter's claim rows with the configured reviewers (`run.drafting_rows`): an
+    #: item none may ever claim is refused, `no_drafter` when no drafter's own row (`drafters`) takes
+    #: it either, else `no_reviewer`. No default: with none configured, every item is refused.
+    claimable: tuple[Mapping[str, Sequence[str]], ...] = field(kw_only=True)
+    drafters: tuple[Mapping[str, Sequence[str]], ...] = field(kw_only=True)
+    #: Repository-relative path patterns of generated files, each with the note a drafter reads
+    #: instead of editing one (`issue_spec.generated`), beside the files Git marks linguist-generated.
+    generated_files: Mapping[str, str] = field(default_factory=dict[str, str], kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.max_issue_size) is not int or self.max_issue_size < 1:
@@ -296,13 +307,21 @@ def intake_row(
         return "workflow files: the runner cannot push them"
     if any(path.strip("/") in frozen.get(repo, ()) for path in candidate.files):
         return "target file is frozen"
+    # Generated files leave the item before its marks are computed, so a generated file's size
+    # never marks it over the tool cap (2026-12-22: a 281 KB type-checker baseline did).
     marked = repo_generated(targets[repo], candidate.files)
-    if marked:
-        if len(marked) == len(candidate.files):
+    notes = issue_spec.generated(candidate.files, config.generated_files)
+    if marked or any(notes.values()):
+        if all(path in marked or notes[path] for path in candidate.files):
             raise ContractRefused("issue_required_field")
-        names = ", ".join(f"`{path}`" for path in marked)
-        candidate = replace(candidate, files=[path for path in candidate.files if path not in marked],
-                            acceptance=[*candidate.acceptance, f"{names} is generated. Change its source."])
+        acceptance = [*candidate.acceptance]
+        if marked:
+            acceptance.append(", ".join(f"`{path}`" for path in marked) + " is generated. Change its source.")
+        acceptance += dict.fromkeys(note for path in candidate.files if path not in marked
+                                    for note in notes[path])
+        candidate = replace(candidate, files=[path for path in candidate.files
+                                              if path not in marked and not notes[path]],
+                            acceptance=acceptance)
     defaults: list[str] = []
     if not complexities:
         defaults.append("complexity defaulted to mid")
@@ -338,7 +357,8 @@ def _classify(
             return "invalid replacement specification"
         if (any(path.startswith(config.unpushable) or path.strip("/") in frozen.get(record.repo, ())
                 for path in specification.files)
-                or repo_generated(targets[record.repo], specification.files)):
+                or repo_generated(targets[record.repo], specification.files)
+                or any(issue_spec.generated(specification.files, config.generated_files).values())):
             return "replacement specification declares a protected file"
 
     target = specification.target_repo or specification.repo
@@ -352,6 +372,22 @@ def _classify(
     return replace(candidate, marks=marks)
 
 
+def claimable(candidate: Issue, config: Config, ledger: Ledger, undraftable: dict[str, int]) -> None:
+    """Refuse an item no configured lane may ever claim (`Ledger.undraftable`), recording it in
+    `undraftable` by `<item> <reason> <complexity> marks=<marks>`: `no_drafter` when no drafter's own
+    row takes it, else `no_reviewer` (a drafter may, but no reviewer of another family may see it at
+    a complexity that needs review). Such an item would sit ready with nothing to say so
+    (2026-12-22: a red-line item and an over-the-cap one, for 100 minutes)."""
+    stranded = ledger.undraftable(candidate, config.claimable)
+    if stranded is None:
+        return
+    why: AdmissionReason = ("no_drafter" if ledger.undraftable(candidate, config.drafters) is not None
+                            else "no_reviewer")
+    marks = ",".join(stranded.get("marks") or []) or "none"
+    undraftable[f"{candidate.repo}#{candidate.issue} {why} {stranded.get('complexity')} marks={marks}"] = 1
+    raise ContractRefused(why)
+
+
 def refresh_held(ledger: Ledger, fresh: Mapping[tuple[str, int], dict[str, Any]]) -> int:
     """Refresh held specifications through the ledger before any recovery can release them."""
     refreshed, _ = ledger.refresh_specifications(
@@ -363,7 +399,7 @@ def refresh_held(ledger: Ledger, fresh: Mapping[tuple[str, int], dict[str, Any]]
 def intake(
     config: Config, ledger: Ledger, transport: github.Transport, *,
     environment: str, now: datetime | None = None,
-) -> dict[str, int]:
+) -> dict[str, int | dict[str, int]]:
     """Read, admit, refresh and requeue one complete tracker snapshot."""
     if not environment.strip():
         raise ValueError("intake requires the current gate environment digest")
@@ -409,6 +445,7 @@ def intake(
     keys: list[tuple[str, int]] = []
     fresh: dict[tuple[str, int], dict[str, Any]] = {}
     refused: dict[tuple[str, int], str] = {}
+    undraftable: dict[str, int] = {}
     for issue in issues:
         key = (config.tracker_key, issue["number"])
         written = ""
@@ -417,6 +454,7 @@ def intake(
             if isinstance(candidate, Issue):
                 candidate = _classify(candidate, issue, config, ledger, targets, frozen, base_paths)
             if isinstance(candidate, Issue):
+                claimable(candidate, config, ledger, undraftable)
                 written = ledger.admit(candidate, adopt_ready=True)
         except ContractRefused as refusal:
             candidate = refusal.code
@@ -460,7 +498,7 @@ def intake(
     counts[STALE_NEEDS_FIX] = ledger.stale_needs_fix(
         before=now - config.stale_after, environment=environment, now=now,
     )
-    return dict(counts)
+    return {**counts, UNDRAFTABLE: undraftable}
 
 
 def infra_retry_class(reason: str, classes: Mapping[str, re.Pattern[str]]) -> str | None:
