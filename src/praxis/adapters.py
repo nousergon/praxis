@@ -25,7 +25,7 @@ from pydantic import ValidationError
 from praxis import github
 from praxis.chat import MAX_BODY_BYTES, ChatClient
 from praxis.credit import CreditClient, CreditClosed
-from praxis.credit_tools import DEADLINE
+from praxis.credit_tools import DEADLINE, SpendShareClosed
 from praxis.github import (
     API,
     find_pull,
@@ -1156,7 +1156,7 @@ class GitAdapters:
         except CreditClosed as exc:
             # The route or provider refused for credit. Return the item untouched and idle the lane.
             return {"drafted": False, "pushed": False, "unclaim": True, "family": family,
-                    "reason": f"credit closed: {exc}"}
+                    "reason": str(exc) if isinstance(exc, SpendShareClosed) else f"credit closed: {exc}"}
         if why.startswith(DEADLINE):
             # Keep any earlier gate findings as evidence, outside the reason the ledger classifies.
             outcome = {"drafted": False, "pushed": False, "family": family, "reason": DEADLINE}

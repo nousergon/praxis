@@ -120,10 +120,14 @@ REVIEW_EXHAUSTED: Literal["review_rounds_exhausted"] = "review_rounds_exhausted"
 #: Prefix for a done claim whose evidence the gate could not prove.
 DONE_UNPROVEN = "done_unproven"
 #: A tool-loop draft that made at least one call and whose next call's bound no longer fits its held
-#: share of the spend line (`credit_tools.draft`): nothing about the item, so it is uncounted and
-#: never spends one of the item's ATTEMPTS. A draft refused before its first call is unclaimed instead.
+#: share of the spend line (`credit_tools.draft`). The item's first such stop says nothing about it,
+#: so it is uncounted; any later one is counted as `OTHER` (`spend_line_code`), so an item that always
+#: needs more than its share spends ATTEMPTS and stops for an agent, never paid calls every day.
 SPEND_LINE_STOP = "draft stopped at the admitted spend line"
 SPEND_LINE_STOPPED: Literal["spend_line_stopped"] = "spend_line_stopped"
+#: The unclaim reason of a draft whose held share cannot fit its first request (`credit_tools.draft`):
+#: no call was sent, so the item goes back to ready and the slot waits for the line to free.
+SPEND_SHARE_WAIT = "spend share closed before the first call"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
@@ -243,6 +247,18 @@ def code(reason: str) -> ReasonCode:
         if re.search(pattern, reason):
             return reason_code
     return OTHER
+
+
+def spend_line_code(reason_code: ReasonCode, history: object) -> ReasonCode:
+    """Pure. The code a needs_fix records: a `SPEND_LINE_STOPPED` on an item whose history already
+    holds a spend-line stop (whatever code that one recorded) is counted as `OTHER`; every other code
+    is itself."""
+    if reason_code != SPEND_LINE_STOPPED or not isinstance(history, list):
+        return reason_code
+    earlier = any(_is_dict(h) and h.get("stage") == "needs_fix"
+                  and re.search(REASONS[SPEND_LINE_STOPPED][0], str(h.get("reason") or ""))
+                  for h in cast(list[object], history))
+    return OTHER if earlier else reason_code
 
 
 def legacy_proposal_refusal(row: dict[str, Any]) -> bool:
@@ -964,6 +980,10 @@ class Ledger:
             if claim.job and job_failure:
                 reason = AGENT_JOB_FAILED + reason
             reason_code = reason_code or code(reason)
+            if reason_code == SPEND_LINE_STOPPED:
+                found = self._execute("""SELECT history FROM praxis.issue_ledger WHERE repo=%s AND issue=%s
+                    AND engine=%s AND claim_token=%s""", (claim.repo, claim.issue, ENGINE, claim.token))
+                reason_code = spend_line_code(reason_code, found[0]["history"] if found else None)
         if evidence and "gate_refusal" in evidence:
             # Typed at the write, so the daily count (`gate_refusals`) reads only a valid code.
             validated(GATE_REFUSAL, evidence["gate_refusal"])

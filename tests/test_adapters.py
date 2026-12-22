@@ -34,7 +34,7 @@ from praxis.chat import SpendLineReached
 from praxis.credit import CreditClient
 from praxis.credit_tools import DEADLINE
 from praxis.github import ENABLE_AUTO_MERGE, GitHubError
-from praxis.ledger import SHA, SPEND_LINE_STOP, Issue, Ledger, code, rejected
+from praxis.ledger import SHA, SPEND_LINE_STOP, SPEND_SHARE_WAIT, Issue, Ledger, code, rejected
 from praxis.models import Transport, table
 from praxis.process import STDOUT_BYTES, CommandFailed, GateCouldNotRun, Refusal
 from praxis.records import (
@@ -1414,13 +1414,13 @@ def test_a_draft_refused_before_its_first_call_is_unclaimed_not_needs_fix(
     draft started beside it was refused before its first call and parked as a needs_fix. A refusal
     with no call sent says nothing about the item: it goes back to ready and the slot rests."""
     result = _spend_line_draft(repository, monkeypatch, [])
-    assert result["unclaim"] is True
-    assert result["reason"] == "credit closed: chat request exceeds the admitted spend line"
+    # Its own reason, never "credit closed": the provider refused nothing.
+    assert result["unclaim"] is True and result["reason"] == SPEND_SHARE_WAIT
     ledger.admit(issue())
     assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "budget_stop"
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
-    assert _spend_stops(ledger) == {"codex:budget_stop": 1}
+    assert _spend_stops(ledger) == {"codex:spend_share_wait": 1}
 
 
 @pytest.mark.reason("spend_line_stopped")
@@ -1442,6 +1442,26 @@ def test_a_draft_stopped_at_the_line_after_calls_is_uncounted(
     ledger.advance(retry, "needs_fix", reason="draft: ValueError")
     # Only the second failure counted: the item keeps its one retry.
     assert requeue(ledger, keys, reason="first counted failure", before=later()) == 1
+
+
+def test_a_repeated_spend_line_stop_is_counted_and_cannot_spend_daily_forever(ledger: Ledger) -> None:
+    """An item that always needs more than its share makes paid calls up to it and stops. Uncounted
+    each time, it would requeue and spend again every day without bound; only its first stop is free."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    stop = "draft refused before push: " + SPEND_LINE_STOP
+    codes: list[str] = []
+    requeued: list[int] = []
+    for lane in ("codex", "deepseek", "chat"):
+        claim = ledger.claim(60, lane=lane)
+        assert claim is not None
+        ledger.advance(claim, "needs_fix", reason=stop)
+        codes.append(ledger.get("example/project", 1)["history"][-1]["reason_code"])
+        requeued.append(requeue(ledger, keys, reason="spend line stop", before=later()))
+    assert codes == ["spend_line_stopped", "draft_failed", "draft_failed"]
+    # The repeats spend the item's ATTEMPTS: it stops for an agent instead of drafting again.
+    assert requeued == [1, 1, 0]
+    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
 
 
 def test_release_removes_a_finished_claims_worktree_and_local_branch(repository: Repository) -> None:

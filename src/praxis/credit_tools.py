@@ -9,13 +9,18 @@ from typing import Any, Protocol, TypeGuard
 
 from praxis.chat import RequestTooLarge, SpendLineReached
 from praxis.credit import CreditClosed
-from praxis.ledger import SPEND_LINE_STOP
+from praxis.ledger import SPEND_LINE_STOP, SPEND_SHARE_WAIT
 
 #: Leads the reason of a draft whose drafter ran out of the draft step's time, whatever its
 #: transport: the tool loop stops itself here, and a CLI session is killed at it (`send_back`). It
 #: says the item did not fit one step for this drafter, so it is a counted `draft_failed` with a
 #: retry by another model, never a chain error retried without bound.
 DEADLINE = "draft step deadline reached"
+
+
+class SpendShareClosed(CreditClosed):
+    """A draft's held share of its spend line cannot fit its first request: refused before any call,
+    like a closed credit, but its reason (`SPEND_SHARE_WAIT`) never says the provider refused."""
 
 
 def _is_list(value: object) -> TypeGuard[list[object]]:
@@ -183,9 +188,9 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         except SpendLineReached as exc:
             if len(messages) == 1:
                 # No call was sent and nothing written: the step's held share cannot fit its first
-                # request. Reported as the route's own refusal before a call (`CreditClosed`), so
-                # the adapter returns the item to ready and the slot rests until the next tick.
-                raise CreditClosed(str(exc)) from exc
+                # request. Refused before a call like a closed credit (`CreditClosed`), so the
+                # adapter returns the item to ready and the slot rests until the next tick.
+                raise SpendShareClosed(SPEND_SHARE_WAIT) from exc
             # The next turn's bound does not fit the rest of the held share: a certain non-draft
             # that says nothing about the item (`ledger.REASONS`, uncounted), never a chain error.
             return SPEND_LINE_STOP
