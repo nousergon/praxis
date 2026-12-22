@@ -20,8 +20,9 @@ import pytest
 import yaml
 from nousergon_lib.github_app import CredentialConfig
 from test_runner_ledger import ledger as ledger
+from test_runner_ledger import waiting
 
-from praxis import adapters, gate, host, metrics
+from praxis import adapters, gate, host, metrics, run
 from praxis.adapters import checkout
 from praxis.ledger import Ledger
 from praxis.process import CREDENTIAL_PROGRAM, PAUSES, Refusal, memory_room, work
@@ -446,7 +447,7 @@ class FakeSlot:
 
 
 def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
     """The slot sleeps without polling the ledger, so a tick that admits and sends no wake strands
     the item until the next boundary; one that admits nothing must not wake it."""
     config = host.load(write(tmp_path, CONFIG))
@@ -457,6 +458,7 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
         return dict(counts)
 
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", intake)
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
@@ -465,6 +467,158 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     counts["admitted"] = 1
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 1
     assert slot.signals == [signal.SIGUSR1]
+
+
+class SimulatedClock:
+    """`host.time` on simulated seconds that pass only when the serve loop rests, `step` seconds a
+    rest (`SimulatedStop`), so the loop's real cadence runs deterministically, whatever the wall
+    clock or the machine's load."""
+
+    def __init__(self, step: float, start: float = 1_800_000_007.0) -> None:
+        self.step, self.start, self.now = step, start, start
+
+    def time(self) -> float:
+        return self.now
+
+    @staticmethod
+    def sleep(seconds: float) -> None:
+        pass
+
+
+class SimulatedStop:
+    """`host.STOP`: each rest advances `clock` by its step; set once the clock reaches `end`."""
+
+    def __init__(self, clock: SimulatedClock, end: float) -> None:
+        self.clock, self.end = clock, end
+
+    def is_set(self) -> bool:
+        return self.clock.now >= self.end
+
+    def wait(self, _seconds: float) -> bool:
+        self.clock.now += self.clock.step
+        return self.is_set()
+
+
+def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, clock: SimulatedClock, *,
+                    span: float, slot: Callable[[float], None] | None = None) -> list[tuple[float, bool]]:
+    """Run the real serve loop and tick over `span` simulated seconds against `ledger`, with intake
+    admitting nothing, and return each pass's simulated time and whether it ran the tick steps. A
+    woken slot runs `slot` at the simulated time it was woken."""
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
+    passes: list[tuple[float, bool]] = []
+    tick = host.tick
+
+    def recorded(*args: Any, steps: bool = True) -> dict[str, Any]:
+        passes.append((clock.time(), steps))
+        return tick(*args, steps=steps)
+
+    class WokenSlot(FakeSlot):
+        def send_signal(self, sig: int, /) -> None:
+            super().send_signal(sig)
+            if sig == signal.SIGUSR1 and slot is not None:
+                slot(clock.time())
+
+    def spawn(_slot: int, _lane: str) -> FakeSlot:
+        return WokenSlot()
+
+    monkeypatch.setattr(host, "time", clock)
+    monkeypatch.setattr(host, "STOP", SimulatedStop(clock, clock.now + span))
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tick", recorded)
+    monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    assert host.serve(path, spawn=cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)) == 0
+    return passes
+
+
+def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """2026-12-22: a pull request's checks went red at 19:03Z, Praxis read it at 19:30Z and
+    redrafted at 20:00Z: every step after drafting waited for serve's 30-minute tick. While a pull
+    request awaits GitHub, serve passes every `IN_FLIGHT_SECONDS` and wakes the slots, whose pass
+    reads it (`Runner.reconcile`); the red check is needs_fix, for the next pass to requeue."""
+    waiting(ledger)
+    clock = SimulatedClock(step=5)  # the serve loop rests five simulated seconds
+    red_at = clock.now + 300  # the checks go red five simulated minutes in
+    read: list[tuple[float, str]] = []
+
+    def slot_pass(now: float) -> None:
+        state = "checks_red" if now >= red_at else "open"
+        # A real slot reads at most once per `run.READ_AGAIN_SECONDS` of the ledger's own clock; the
+        # simulated minutes here pass in milliseconds, so that limit is proven on its own below.
+        ledger.settle_merges(lambda _receipt: {"state": state, "reason": "required checks red: tests"},
+                             read_again_seconds=0)
+        read.append((now, state))
+
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=540, slot=slot_pass)
+    first_red = next(at for at, state in read if state == "checks_red")
+    assert first_red - red_at <= host.IN_FLIGHT_SECONDS + clock.step
+    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+    between = [at for at, steps in passes if not steps]
+    limit = host.IN_FLIGHT_SECONDS + clock.step  # a pass falls due between two rests
+    assert between and all(later - earlier <= limit for earlier, later in itertools.pairwise(
+        [at for at, _ in passes if at <= first_red]))
+    # Once nothing is in flight (the pass after the read counts none) the passes between ticks stop.
+    assert len([at for at, steps in passes if not steps and at > first_red]) <= 1
+
+
+def test_an_idle_queue_is_not_polled_faster_than_the_idle_tick(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """Nothing in flight: serve passes only on its idle tick's grid, running the tick steps each
+    time, so a scale-to-zero ledger sleeps between ticks and GitHub sees no extra reads."""
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, SimulatedClock(step=60),
+                             span=3 * host.TICK_SECONDS)
+    assert passes and all(steps for _, steps in passes)
+    # The start, then one pass per boundary of the 30-minute grid: never two in one grid period.
+    assert 3 <= len(passes) <= 4
+    assert len({at // host.TICK_SECONDS for at, _ in passes}) == len(passes)
+
+
+def test_the_in_flight_cadence_stretches_to_keep_github_calls_within_the_hourly_budget(
+        tmp_path: Path) -> None:
+    """A pass reads every pull request awaiting GitHub, so a long queue of them at the in-flight
+    cadence would spend an installation's hourly rate limit; the cadence stretches instead, never
+    past the idle tick, and a pass that could not count its work keeps the cadence it had."""
+    config = host.load(write(tmp_path, CONFIG))
+    routes = len(config["routes"])
+    assert host.pass_seconds(config, {"working": 0, "awaiting_github": 0}, 90.0) is None
+    assert host.pass_seconds(config, {"working": 0, "awaiting_github": 0, "requeued": 1}, None) == 90
+    assert host.pass_seconds(config, {"working": 1, "awaiting_github": 1}, None) == host.IN_FLIGHT_SECONDS
+    many = {"working": 0, "awaiting_github": 20}
+    stretched = host.pass_seconds(config, many, None)
+    assert stretched is not None and stretched > host.IN_FLIGHT_SECONDS
+    calls = host.PASS_CALLS + routes + host.PULL_READ_CALLS * 20
+    assert calls * 3600 / stretched == pytest.approx(host.GITHUB_CALLS_PER_HOUR)
+    assert host.pass_seconds(config, {"working": 0, "awaiting_github": 10_000}, None) == host.TICK_SECONDS
+    assert host.pass_seconds(config, {"outcome": "error"}, 90.0) == 90.0
+    tuned = host.load(write(tmp_path, {**CONFIG, "cadence": {"in_flight_seconds": 60,
+                                                             "github_calls_per_hour": 4000}}))
+    assert host.pass_seconds(tuned, {"working": 1, "awaiting_github": 1}, None) == 60
+    with pytest.raises(ValueError, match="in_flight_seconds"):
+        host.load(write(tmp_path, {**CONFIG, "cadence": {"in_flight_seconds": 10}}))
+
+
+def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger) -> None:
+    """Serve wakes every idle slot while a pull request awaits GitHub; without a shared read stamp
+    each woken slot read every pending pull request, multiplying GitHub calls by the slot count."""
+    waiting(ledger)
+    reads: list[int] = []
+
+    def inspect(receipt: dict[str, Any]) -> dict[str, Any]:
+        reads.append(receipt["pull"])
+        return {"state": "open"}
+
+    for _ in range(3):
+        ledger.settle_merges(inspect, read_again_seconds=run.READ_AGAIN_SECONDS)
+    assert reads == [7]
+    ledger.execute("""UPDATE praxis.issue_ledger SET receipt=jsonb_set(receipt,'{inspected}',
+        to_jsonb(now() - make_interval(secs => %s)))""", (run.READ_AGAIN_SECONDS + 1,))
+    ledger.settle_merges(inspect, read_again_seconds=run.READ_AGAIN_SECONDS)
+    assert reads == [7, 7]
+    assert ledger.in_flight() == {"working": 0, "awaiting_github": 1}
 
 
 def test_an_idle_slot_rests_until_woken_and_a_failed_pass_does_not_end_it() -> None:
@@ -673,15 +827,15 @@ def served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots: int) -> tuple
 
     monkeypatch.setattr(host, "running", running)
     written = serve_until(path, monkeypatch, lambda row: row["progress_at"] is not None,
-                          lambda *_args: {"outcome": "ok", "admitted": 0})
+                          lambda *_args, **_kwargs: {"outcome": "ok", "admitted": 0})
     return path, host.load(path), written
 
 
-def raising(*_args: object) -> dict[str, object]:
+def raising(*_args: object, **_kwargs: object) -> dict[str, object]:
     raise Refusal("ledger unreachable")
 
 
-def reporting(*_args: object) -> dict[str, object]:
+def reporting(*_args: object, **_kwargs: object) -> dict[str, object]:
     return {"outcome": "error", "error": "Refusal: tracker unreadable"}
 
 
@@ -1024,7 +1178,8 @@ class Unreadable:
 
 
 def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unreadable_store(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        ledger: Ledger) -> None:
     """The budget meters and the alert intake ran nowhere on the host: the runner read no meter and
     no alert was ever filed. A store the host cannot read is unknown spend and a red intake report
     with its log line, never headroom or a quiet log."""
@@ -1033,6 +1188,7 @@ def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unrea
     assert host.main(["--config", str(path), "budget"]) == 0
     assert json.loads(capsys.readouterr().out) == {"models": {"draft": {}, "review": {}, "m": {}}}
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
@@ -1178,7 +1334,8 @@ def test_a_stale_absolute_credential_helper_is_rewritten_before_serves_first_rec
         first.append(first[0] if first else {**row, "helpers": helper_values(checkout)})
         return True
 
-    written = serve_until(path, monkeypatch, recorded, lambda *_args: {"outcome": "ok", "admitted": 0})
+    written = serve_until(path, monkeypatch, recorded,
+                          lambda *_args, **_kwargs: {"outcome": "ok", "admitted": 0})
     assert first[0]["credential_helpers"] == {}
     assert first[0]["helpers"] == ["", host.credential_helper(config)]
     assert host.health(config, now=written["at"], ready=True)["healthy"]
@@ -1200,7 +1357,7 @@ def test_health_fails_naming_the_repo_whose_configured_credential_helper_does_no
     repository(host.checkout_path(config, "example/app"), host.checkout_url("example/app"))
     monkeypatch.setattr(host, "running", lambda pid: pid == os.getpid())  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     written = serve_until(path, monkeypatch, lambda row: row["progress_at"] is not None,
-                          lambda *_args: {"outcome": "ok", "admitted": 0})
+                          lambda *_args, **_kwargs: {"outcome": "ok", "admitted": 0})
     why = "credential.helper does not resolve to an executable: github-app"
     assert written["credential_helpers"] == {"example/app": why}
     for ready in (True, False):
