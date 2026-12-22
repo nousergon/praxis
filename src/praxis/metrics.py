@@ -267,10 +267,17 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         detail["setup_holds_1h"] = f"Newest: {holds[0][:400]}."
     waits = rows("waits", ENGINE, ENGINE, ENGINE)[0]
     out["claims_past_lease"] = waits["past_lease"]
-    # Work waited ready and nothing landed: minutes since the later of the two (0 with nothing ready).
-    out["stall_minutes"] = (min(minutes(now, waits["ready"]), minutes(now, waits["landed"] or waits["ready"]))
-                            if waits["ready"] else 0)
-    if needs_fix:
+    # Nothing landed: minutes since the later of the oldest ready item and the newest landing. With
+    # nothing ready it is the time since the newest landing, so an engine out of work pages too
+    # (2026-12-22: the queue ran empty for hours with no alert); 0 on a ledger that never landed.
+    if waits["ready"]:
+        out["stall_minutes"] = min(minutes(now, waits["ready"]),
+                                   minutes(now, waits["landed"] or waits["ready"]))
+    else:
+        out["stall_minutes"] = minutes(now, waits["landed"]) if waits["landed"] else 0
+    if not waits["ready"] and waits["landed"]:
+        detail["stall_minutes"] = "Nothing is ready: the queue is empty, or every item waits in needs_fix."
+    elif needs_fix:
         top = min(needs_fix, key=lambda k: (-needs_fix[k], k))
         detail["stall_minutes"] = f"Top needs_fix reason in 24 hours: {top} ({needs_fix[top]})."
     out["pending_merge_oldest_minutes"] = 0

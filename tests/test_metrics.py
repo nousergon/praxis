@@ -12,7 +12,7 @@ from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, cast, get_args
 
 import pytest
 from nousergon_lib import github_app
@@ -195,6 +195,18 @@ def test_files_busy_names_each_waiting_item_its_blocker_and_the_blockers_age(led
     found, detail = metrics.facts(ledger, datetime.now(UTC) + timedelta(minutes=3), {}, {})
     assert found["files_busy"] == 1
     assert detail["files_busy"] == "example/project#2 waits on example/project#1 (claimed, 3 min)."
+
+
+def test_an_engine_with_nothing_ready_pages_the_stall_from_its_last_landing(ledger: Ledger) -> None:
+    """2026-12-22: the ready queue ran empty and nothing was claimed for hours, but stall_minutes
+    read 0 with nothing ready, so no alert fired. With nothing ready it counts from the newest
+    landing."""
+    ledger.execute(metrics.SCHEMA)
+    assert ledger.admit(issue(1)) == "admitted"
+    ledger.execute("UPDATE praxis.issue_ledger SET stage='landed', done_at=now()-interval '4 hours'")
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert 239 <= cast(int, found["stall_minutes"]) <= 241
+    assert detail["stall_minutes"].startswith("Nothing is ready")
 
 
 def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(ledger: Ledger) -> None:
