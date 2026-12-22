@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -23,7 +24,7 @@ from test_runner_ledger import ledger as ledger
 from praxis import adapters, gate, host, metrics
 from praxis.adapters import checkout
 from praxis.ledger import Ledger
-from praxis.process import PAUSES, Refusal, memory_room, work
+from praxis.process import CREDENTIAL_PROGRAM, PAUSES, Refusal, memory_room, work
 from praxis.records import (
     PUSH_PERMISSIONS,
     ROUTE_SETTINGS,
@@ -1109,3 +1110,103 @@ def test_startup_refuses_a_route_whose_classic_protection_the_app_cannot_read(
                for reason in host.protection_refusals(host.load(path)))
     with pytest.raises(host.Refusal, match="protection example/app/main"):
         host.serve(path)
+
+
+def release_venv(root: Path, name: str) -> Path:
+    """A release virtualenv whose scripts hold the GitHub App credential helper."""
+    scripts = root / "venvs" / name / "bin"
+    scripts.mkdir(parents=True)
+    (scripts / CREDENTIAL_PROGRAM).write_text("#!/bin/sh\nexit 0\n")
+    (scripts / CREDENTIAL_PROGRAM).chmod(0o755)
+    return scripts
+
+
+def link_current(root: Path, name: str) -> None:
+    """Point `current/venv` at release `name`'s virtualenv, as an activation does."""
+    (root / "current").mkdir(exist_ok=True)
+    (root / "current" / "venv").unlink(missing_ok=True)
+    (root / "current" / "venv").symlink_to(root / "venvs" / name, target_is_directory=True)
+
+
+def helper_values(root: Path) -> list[str]:
+    return subprocess.run(["git", "-C", str(root), "config", "--local", "--get-all", "credential.helper"],
+                          capture_output=True, text=True, check=True).stdout.splitlines()
+
+
+def test_a_pruned_release_venv_never_breaks_a_checkouts_credential_helper(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-22: every draft push failed because each checkout stored the helper's absolute path
+    in the release virtualenv that provisioned it, which `deploy.prune` removed two releases later.
+    The stored value names the helper by its Git name; the worker's PATH resolves it through
+    `current`, so a pruned virtualenv cannot leave it dangling."""
+    deploy_root = tmp_path / "deploy"
+    config = host.load(write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")}))
+    stale = release_venv(deploy_root, "old") / CREDENTIAL_PROGRAM
+    release_venv(deploy_root, "a")
+    link_current(deploy_root, "a")
+    monkeypatch.setenv("PATH", f"{deploy_root / 'current' / 'venv' / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    checkout = repository(host.checkout_path(config, "example/app"), host.checkout_url("example/app"))
+    subprocess.run(["git", "-C", str(checkout), "config", "credential.helper", f"{stale} --mode push"],
+                   check=True)
+    shutil.rmtree(stale.parent.parent)  # the provisioning release is pruned
+    assert adapters.helper_refusal(checkout).endswith(str(stale))  # the incident, before the rewrite
+    assert host.heal_helpers(config) == {}
+    assert helper_values(checkout) == ["", host.credential_helper(config)]
+    assert not host.credential_helper(config).startswith("/")
+    release_venv(deploy_root, "b")  # two more releases, and the one that provisioned it pruned
+    link_current(deploy_root, "b")
+    shutil.rmtree(deploy_root / "venvs" / "a")
+    assert adapters.helper_refusal(checkout) == "" and host.heal_helpers(config) == {}
+
+
+def test_a_stale_absolute_credential_helper_is_rewritten_before_serves_first_record(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The self-heal runs in serve before the record a deploy's `health --ready` judges, so a fresh
+    activation over checkouts an older release configured is ready, never rolled back."""
+    scripts = release_venv(tmp_path / "deploy", "a")
+    monkeypatch.setenv("PATH", f"{scripts}{os.pathsep}{os.environ['PATH']}")
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state"),
+                            "runner": {**RUNNER, "slots": {}}})
+    config = host.load(path)
+    checkout = repository(host.checkout_path(config, "example/app"), host.checkout_url("example/app"))
+    subprocess.run(["git", "-C", str(checkout), "config", "credential.helper",
+                    f"{tmp_path / 'venvs' / 'pruned' / 'bin' / CREDENTIAL_PROGRAM} --mode push"], check=True)
+    monkeypatch.setattr(host, "running", lambda pid: pid == os.getpid())  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    first: list[dict[str, Any]] = []
+
+    def recorded(row: dict[str, Any]) -> bool:
+        first.append(first[0] if first else {**row, "helpers": helper_values(checkout)})
+        return True
+
+    written = serve_until(path, monkeypatch, recorded, lambda *_args: {"outcome": "ok", "admitted": 0})
+    assert first[0]["credential_helpers"] == {}
+    assert first[0]["helpers"] == ["", host.credential_helper(config)]
+    assert host.health(config, now=written["at"], ready=True)["healthy"]
+
+
+def test_health_fails_naming_the_repo_whose_configured_credential_helper_does_not_resolve(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Health once checked the helper beside the running interpreter, not the one checkouts were
+    configured with, so it stayed green while every push failed. Serve resolves each checkout's
+    helper on its own PATH; one that does not resolve fails both modes and names the repository,
+    so a deploy rolls back and the heartbeat stops."""
+    tools = tmp_path / "tools"  # the worker's PATH: Git, and no helper
+    tools.mkdir()
+    (tools / "git").symlink_to(str(shutil.which("git")))
+    monkeypatch.setenv("PATH", str(tools))
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state"),
+                            "runner": {**RUNNER, "slots": {}}})
+    config = host.load(path)
+    repository(host.checkout_path(config, "example/app"), host.checkout_url("example/app"))
+    monkeypatch.setattr(host, "running", lambda pid: pid == os.getpid())  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    written = serve_until(path, monkeypatch, lambda row: row["progress_at"] is not None,
+                          lambda *_args: {"outcome": "ok", "admitted": 0})
+    why = "credential.helper does not resolve to an executable: github-app"
+    assert written["credential_helpers"] == {"example/app": why}
+    for ready in (True, False):
+        state = host.health(config, now=written["at"], ready=ready)
+        assert not state["healthy"] and state["credential_helpers"] == {"example/app": why}
+    record = json.loads(host.serve_record(config).read_text())
+    del record["credential_helpers"]  # a record that never checked is unknown, never healthy
+    host.serve_record(config).write_text(json.dumps(record))
+    assert not host.health(config, now=written["at"], ready=True)["healthy"]

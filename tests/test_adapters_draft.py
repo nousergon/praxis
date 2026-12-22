@@ -447,6 +447,44 @@ def test_setup_failed_before_a_model_call_returns_the_item_unpushed(repository: 
     assert not marker.exists()
 
 
+def test_a_checkout_whose_credential_helper_cannot_run_is_a_setup_hold_before_any_model_call(
+        repository: Repository) -> None:
+    """2026-12-22: a checkout's helper named a pruned virtualenv, and two CLI drafts that hit it ended
+    spec_blocked, an infrastructure failure charged to the item. It is the lane's setup: the item
+    goes back to ready, the lane holds, and no drafter runs."""
+    adapter, repo, _ = repository
+    marker = repo.parent / "drafter-ran"
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')"]
+    pruned = repo.parent / "venvs" / "pruned" / "bin" / "git-credential-github-app"
+    git(repo, "config", "credential.helper", f"{pruned} --mode push")
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["pushed"] is False and result["setup"] == "credential_helper"
+    assert result["reason"] == ("setup failed before a model call: credential_helper: "
+                                f"credential.helper does not resolve to an executable: {pruned}")
+    assert not marker.exists()
+
+
+def test_a_draft_push_failing_on_a_missing_credential_helper_is_a_setup_hold_not_an_item_failure(
+        repository: Repository) -> None:
+    """A helper that vanishes while a draft runs (a release pruned mid-item) fails the push; that
+    says nothing about the item, so the draft is unclaimed as setup, never needs_fix."""
+    adapter, repo, _ = repository
+    helper = repo.parent / "bin" / "git-credential-github-app"
+    helper.parent.mkdir()
+    helper.write_text("#!/bin/sh\nexit 0\n")
+    helper.chmod(0o755)
+    git(repo, "config", "credential.helper", f"{helper} --mode push")
+    git(repo, "config", "remote.origin.pushurl", str(repo.parent / "unreachable.git"))
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        f"Path({str(helper)!r}).unlink()"]
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["pushed"] is False and result["setup"] == "push"
+    assert result["reason"] == ("setup failed at the draft push: credential_helper: "
+                                f"credential.helper does not resolve to an executable: {helper}")
+
+
 def test_parallel_slots_take_the_checkout_lock_in_turn(tmp_path: Path) -> None:
     import threading
     import time

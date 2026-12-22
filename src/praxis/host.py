@@ -50,6 +50,7 @@ from praxis.gate import exit_status, judge
 from praxis.ledger import Ledger
 from praxis.models import table
 from praxis.process import (
+    CREDENTIAL_PROGRAM,
     PACKAGE_DIR,
     Refusal,
     WorkerProcess,
@@ -64,6 +65,7 @@ from praxis.process import (
     wake_workers,
     work,
 )
+from praxis.process import credential_helper as helper_value
 from praxis.records import (
     HOST_CONFIG,
     PUSH_MODE,
@@ -289,10 +291,33 @@ def grants_file(config: HostConfigSpec) -> Path:
 
 
 def credential_helper(config: HostConfigSpec) -> str:
-    """The Git `credential.helper` value for every checkout: the GitHub App helper installed beside
-    this interpreter, minting push-mode tokens from the derived grants."""
-    program = Path(sys.executable).parent / "git-credential-github-app"
-    return f"{program} --config {grants_file(config)} --mode {PUSH_MODE}"
+    """The Git `credential.helper` value for every checkout: the GitHub App helper by its Git name,
+    minting push-mode tokens from the derived grants. Git finds it on the worker's PATH, which leads
+    with the running release's scripts (`deploy.units`), so no stored value names a release's
+    virtualenv, which `deploy.prune` removes (2026-12-22: every draft push failed on a pruned one)."""
+    return helper_value(grants_file(config), PUSH_MODE)
+
+
+def heal_helpers(config: HostConfigSpec) -> dict[str, str]:
+    """Make every provisioned routed checkout's credential helper `credential_helper`, rewriting one
+    another release left (`adapters.configure_helper`, the write `checkout` makes), then resolve
+    each as Git will for this process's children. Returns why, by repository, each one that cannot
+    run cannot; serve records it and `health` is red while any is named. A checkout not yet
+    provisioned is `qualify`'s and intake's to report, not this one's."""
+    helper, refused = credential_helper(config), dict[str, str]()
+    for repo in sorted(config["routes"]):
+        root = checkout_path(config, repo)
+        if not root.exists():
+            continue
+        try:
+            if adapters.configure_helper(root, helper):
+                log("praxis-startup", "credential_helper", f"{repo}: rewritten", "praxis-serve")
+        except (OSError, subprocess.SubprocessError) as exc:
+            refused[repo] = f"credential.helper not rewritten: {type(exc).__name__}"
+            continue
+        if why := adapters.helper_refusal(root):
+            refused[repo] = why
+    return refused
 
 
 def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
@@ -669,7 +694,9 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     the spool longer than that window). A started worker never counts, so restart
     churn of a slot, or of serve itself, stops the heartbeat. Readiness (`ready`, deploy only):
     `live` and `started` (every configured slot has a running worker of this generation), so a
-    fresh install deploys before its first pass. Unreadable is unknown, and unknown is never healthy."""
+    fresh install deploys before its first pass. Both modes also need `credential_helpers` empty: no
+    routed checkout whose Git credential helper serve found unrunnable (`heal_helpers`). Unreadable
+    is unknown, and unknown is never healthy."""
     now = time.time() if now is None else now
     mode = "ready" if ready else "progress"
     try:
@@ -678,10 +705,11 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
         live = fresh(float(written["at"]), now, FRESH_SECONDS) and running(pid)
         progress_at = written.get("progress_at")
         configured = list(written.get("workers", []))
+        refused = dict(written["credential_helpers"])
     except (OSError, ValueError, KeyError, TypeError):
         return {"mode": mode, "healthy": False, "pid": None, "release": None, "live": False,
                 "progress": False, "started": False, "passed": False, "drained": False, "slots": [],
-                "reason": "no readable serve record"}
+                "credential_helpers": None, "reason": "no readable serve record"}
     progress = fresh(progress_at, now, PROGRESS_SECONDS)
     window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
     slots = [slot_view(config, slot, pid, now, window) for slot in configured]
@@ -690,7 +718,11 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     # passing slot passes within `window`, so a file older than it is one no drain stored.
     backlog = sandbox.backlog(Path(config["state_root"]) / GATE_RUNS, now)
     drained = backlog.oldest_seconds is None or backlog.oldest_seconds <= window
-    return {"mode": mode, "healthy": live and started if ready else live and progress and passed and drained,
+    # A checkout whose helper cannot run fails every push (2026-12-22): red in both modes, so a
+    # deploy rolls back and the heartbeat stops, naming the repository.
+    working = live and started if ready else live and progress and passed and drained
+    return {"mode": mode, "healthy": working and not refused,
+            "credential_helpers": refused,
             "pid": pid, "release": written.get("release"), "live": live, "progress": progress,
             "started": started, "passed": passed,
             "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0),
@@ -760,7 +792,8 @@ def qualify(config: HostConfigSpec, path: Path, *,
     interfaces = config["interfaces"]
     tools, router = release_tools()
     executables = {"router_command": Path(router[0]),
-                   "credential_helper": Path(credential_helper(config).split(" ", 1)[0]),
+                   # The release ships it beside its interpreter; activated, that is `current`'s PATH.
+                   "credential_helper": Path(sys.executable).parent / CREDENTIAL_PROGRAM,
                    **{f"measure_tools.{name}": tool for name, tool in tools.items()},
                    **programs(config["runner"])}
     # A bare program name is found on PATH (which itself requires an executable); any other path
@@ -800,6 +833,9 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
         raise Refusal("; ".join(refused))
     os.environ[DSN_ENV] = dsn(config)
     release = os.path.realpath(path)
+    # Before the first record, so the `health --ready` a deploy judges this generation by has
+    # already seen every checkout's helper rewritten and resolved on this unit's PATH.
+    helpers = heal_helpers(config)
 
     def slot(index: int, lane: str) -> subprocess.Popen[bytes]:
         return subprocess.Popen([*hook(path), "work", "--lane", lane, "--slot", str(index)])
@@ -818,6 +854,7 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
         held = start_workers(lanes, processes, started, size_mib=document.get("slot_memory_mib"),
                              room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS, spawn=start)
         if (grid := time.time() // TICK_SECONDS) > last_tick:
+            helpers = heal_helpers(config)
             try:
                 # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
                 report = tick(config, document, processes, lanes)
@@ -839,7 +876,8 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
         prune(config, lanes)
         record(config, {"release": release, "slots": len(lanes), "workers": workers, "alive": alive,
                         "held": held, "tick": int(last_tick), "tick_outcome": outcome,
-                        "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": False})
+                        "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": False,
+                        "credential_helpers": helpers})
         STOP.wait(LOOP_SECONDS)
     for process in processes.values():
         if process.poll() is None:
@@ -847,7 +885,7 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     # Draining keeps the record fresh, so a long item in hand never reads as a dead service.
     while alive := sum(process.poll() is None for process in processes.values()):
         record(config, {"release": release, "workers": workers, "alive": alive, "progress_at": progress_at,
-                        "failed_ticks": failed_ticks, "draining": True})
+                        "failed_ticks": failed_ticks, "draining": True, "credential_helpers": helpers})
         time.sleep(LOOP_SECONDS)
     return 0
 

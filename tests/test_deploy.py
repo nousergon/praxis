@@ -121,7 +121,8 @@ class Host:
     def serve(self, pid: str) -> None:
         """The records a serve generation `pid` and its one slot's worker write."""
         record = {"at": time.time(), "pid": int(pid), "progress_at": time.time(),
-                  "release": self.running, "workers": [{"slot": 0, "lane": "m"}]}
+                  "release": self.running, "workers": [{"slot": 0, "lane": "m"}],
+                  "credential_helpers": dict[str, str]()}
         _ = (self.state / "serve.json").write_text(json.dumps(record))
         (self.state / "workers").mkdir(exist_ok=True)
         _ = (self.state / "workers/0.json").write_text(json.dumps(
@@ -528,7 +529,11 @@ def test_the_deploy_credential_can_only_read_its_source_repository(tmp_path: Pat
     _ = host.deploy()
     grants = yaml.safe_load((host.root / "github-app.yaml").read_text())["github_app"]["modes"]
     assert grants["deploy"] == {"permissions": {"contents": "read"}, "repositories": ["host-config"]}
-    assert any("--mode deploy" in line for line in host.calls)
+    fetch = next(line for line in host.calls if "--mode deploy" in line)
+    # The helper by its Git name, as checkouts store it, found first in the running release's
+    # scripts: never a release's path, which `prune` removes (2026-12-22).
+    bin_dir = deploy.Deployer(host.config).bin
+    assert fetch.startswith(f"env PATH={bin_dir}{os.pathsep}") and "credential.helper=github-app " in fetch
     host.spec["source"]["repository"] = "elsewhere/host-config"
     with pytest.raises(ValueError, match="deploy source"):
         _ = host.config
