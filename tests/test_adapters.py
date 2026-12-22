@@ -122,9 +122,9 @@ class FakeGitHub:
         #: GitHub's `mergeable` answer (None: not computed yet) and the pull request's comments.
         self.mergeable: bool | None = None
         self.comments: list[dict[str, Any]] = []
-        #: What a close request does: closes, finds the pull request merged first, leaves it open,
-        #: or closes a head pushed after the caller's read.
-        self.on_close = "closes"
+        #: What happens while auto-merge is turned off: nothing, the pull request merges, or a writer
+        #: pushes a new head.
+        self.on_disable = ""
 
     def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
         self.calls.append((method, path, body))
@@ -135,16 +135,6 @@ class FakeGitHub:
             return self.comments[-1]
         if method == "GET" and path.startswith(comments + "?"):
             return self.comments
-        if method == "PATCH" and path == f"/repos/example/project/pulls/{self.PULL}":
-            assert body in ({"state": "closed"}, {"state": "open"})
-            if body == {"state": "open"}:
-                self.state = "open"
-                return self(("GET"), path)
-            if self.on_close == "head_moves":
-                self.head = "c" * 40
-            self.state = {"closes": "closed", "merged": "merged", "stays_open": self.state,
-                          "head_moves": "closed"}[self.on_close]
-            return self(("GET"), path)
         if method == "POST" and path == "/repos/example/project/pulls":
             return {"number": self.PULL, "html_url": self.URL, "state": "open"}
         if method == "POST" and path == f"/repos/example/project/issues/{self.PULL}/labels":
@@ -153,6 +143,10 @@ class FakeGitHub:
         disabling = bool(body) and "disablePullRequestAutoMerge" in str((body or {}).get("query"))
         if method == "POST" and path == "/graphql" and disabling:
             self.auto_merge = None
+            if self.on_disable == "merges":
+                self.state = "merged"
+            elif self.on_disable == "head_moves":
+                self.head = "c" * 40
             return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
         if method == "POST" and path == "/graphql":
             if self.graphql_raises:
@@ -3561,76 +3555,73 @@ def test_the_state_step_reads_the_pull_request_once(repository: Repository) -> N
         ("GET", "/repos/example/project/pulls/7", None)]
 
 
-def test_the_state_step_closes_a_pull_request_conflicting_with_its_base_as_superseded(
+def test_the_state_step_marks_a_pull_request_conflicting_with_its_base_superseded(
         repository: Repository) -> None:
     """2026-12-22: two pull requests with green checks conflicted with main after a third that
     created the same file merged; GitHub's auto-merge could never fire and the state step read them
-    as open, so they waited for a person. A conflicting pull request is closed with `SUPERSEDED`
-    in the same step, so it can never merge beside its redraft, whatever happens to the item."""
+    as open, so they waited for a person. A conflicting pull request has its auto-merge turned off
+    and is commented `SUPERSEDED` in the same step, so it never merges beside its redraft unless a
+    person resolves it. It is never closed: GitHub's close cannot be pinned to a head."""
     adapter, _, _ = repository
     github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
     github.mergeable = False
     adapter.github = github
     assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
                                     "head": "b" * 40}) == {"state": "conflicted"}
-    assert github.comments == [{"body": SUPERSEDED}] and github.state == "closed"
-    assert ("PATCH", "/repos/example/project/pulls/7", {"state": "closed"}) in github.calls
+    assert github.comments == [{"body": SUPERSEDED}] and github.auto_merge is None
+    assert github.state == "open" and not [call for call in github.calls if call[0] == "PATCH"]
     graphql = [str(call[2]) for call in github.calls if call[1] == "/graphql"]
     assert not [query for query in graphql if "enablePullRequestAutoMerge" in query]
 
 
-def test_a_conflicted_pr_that_merges_during_close_settles_merged(repository: Repository) -> None:
-    """Codex on #163: a pull request read dirty with auto-merge on can land while the superseded
-    comment posts; recording it closed as superseded (needs_fix) loses work that landed. The close's
-    answer is classified at the reviewed head, so a merged one settles merged."""
+def test_a_conflicted_pr_that_merges_before_its_auto_merge_is_off_settles_merged(
+        repository: Repository) -> None:
+    """Codex on #163: a pull request read dirty with auto-merge on can land before Praxis turns it
+    off; recording it superseded (needs_fix) loses work that landed. The read after auto-merge is
+    off decides, at the reviewed head, so a merged one settles merged."""
     adapter, _, _ = repository
     github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
-    github.mergeable, github.on_close = False, "merged"
+    github.mergeable, github.on_disable = False, "merges"
     adapter.github = github
     assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
         "state": "merged"}
-    assert github.auto_merge is None
 
 
-def test_an_interrupted_close_is_confirmed_before_it_counts(repository: Repository) -> None:
-    """A close GitHub did not carry out (the pull request still reads open) is never recorded as
-    superseded: the step raises, so the item keeps waiting and the next pass reads it again,
-    without a second comment."""
+def test_a_head_pushed_while_a_conflict_is_acted_on_is_never_closed(repository: Repository) -> None:
+    """Codex on #163 rounds 2 and 3: a close takes no expected head, so closing a conflicted pull
+    request could shut a corrected head pushed after the read, and a lost close answer left no way
+    to tell that close from a person's. Nothing is closed: the new head reads unknown, as any moved
+    head does, and its pull request stays open."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
+    github.mergeable, github.on_disable = False, "head_moves"
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
+        "state": "unknown"}
+    assert github.state == "open" and not [call for call in github.calls if call[0] == "PATCH"]
+
+
+def test_a_superseded_comment_is_posted_once_across_retried_passes(repository: Repository) -> None:
+    """A pass that commented and then lost its answer is read again: the comment is not repeated."""
     adapter, _, _ = repository
     github = FakeGitHub(state="open", runs=(("checks", "success"),))
-    github.mergeable, github.on_close = False, "stays_open"
-    github.comments = [{"body": SUPERSEDED}]
+    github.mergeable, github.comments = False, [{"body": SUPERSEDED}]
     adapter.github = github
-    with pytest.raises(Exception, match="did not close the conflicting pull request"):
-        adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40})
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
+        "state": "conflicted"}
     assert github.comments == [{"body": SUPERSEDED}]
 
 
-def test_a_close_that_caught_a_newly_pushed_head_reopens_it_and_waits(repository: Repository) -> None:
-    """Codex on #163 round 2: GitHub's close takes no expected head, so a corrected head pushed
-    after the dirty read was closed with it and the item was parked for a person with the new work
-    closed. The close's answer shows the moved head: the pull request is reopened and the step
-    raises, so the item waits and the next pass reads the new head."""
+def test_a_dirty_pr_ejected_from_the_merge_queue_is_marked_superseded(repository: Repository) -> None:
+    """A conflicting pull request the merge queue removed read `ejected` and was redrafted while
+    its auto-merge stayed on, free to merge beside its redraft: it is marked like an open one."""
     adapter, _, _ = repository
-    github = FakeGitHub(state="open", runs=(("checks", "success"),))
-    github.mergeable, github.on_close = False, "head_moves"
-    adapter.github = github
-    with pytest.raises(Exception, match="head moved"):
-        adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40})
-    assert github.state == "open"
-    assert ("PATCH", "/repos/example/project/pulls/7", {"state": "open"}) in github.calls
-
-
-def test_a_dirty_pr_ejected_from_the_merge_queue_is_closed_as_superseded(repository: Repository) -> None:
-    """A conflicting pull request the merge queue removed read `ejected` and was redrafted while it
-    stayed open, free to merge beside its redraft: it is closed as superseded like an open one."""
-    adapter, _, _ = repository
-    github = FakeGitHub(state="ejected")
+    github = FakeGitHub(state="ejected", auto_merge_on=True)
     github.mergeable = False
     adapter.github = github
     assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
         "state": "conflicted"}
-    assert github.state == "closed"
+    assert github.auto_merge is None and github.comments == [{"body": SUPERSEDED}]
 
 
 def test_the_state_step_waits_while_github_has_not_computed_mergeability(repository: Repository) -> None:
@@ -3642,20 +3633,6 @@ def test_the_state_step_waits_while_github_has_not_computed_mergeability(reposit
     assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
         "state": "open"}
     assert not github.comments and not [call for call in github.calls if call[0] == "PATCH"]
-
-
-@pytest.mark.parametrize(("comments", "expected"), [([{"body": SUPERSEDED}], "conflicted"), ([], "closed")])
-def test_a_pull_closed_as_superseded_whose_answer_was_lost_still_reads_conflicted(
-        repository: Repository, comments: list[dict[str, Any]], expected: str) -> None:
-    """A pass that closed a conflicting pull request and then lost its answer must not leave the
-    next pass reading a closed pull request (`merge_closed`, parked for a person): the `SUPERSEDED`
-    comment says Praxis closed it. A pull request closed by anyone else stays closed."""
-    adapter, _, _ = repository
-    github = FakeGitHub(state="closed")
-    github.comments = comments
-    adapter.github = github
-    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
-        "state": expected}
 
 
 @pytest.mark.parametrize("state", ["open", "merged"])

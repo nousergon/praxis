@@ -124,11 +124,12 @@ item's specification or the operator's configuration:
 
 - `merge_conflicted`: GitHub reported the waiting pull request unmergeable with its base
   (`mergeable` false or `mergeable_state` dirty; null is not yet computed and waits), open or
-  ejected from the merge queue. The state step turns its auto-merge off, comments
-  `superseded: merge_conflicted` once, closes it and keeps its branch. GitHub's answer to the close
-  decides: closed unmerged at the reviewed head records `closed` on the history entry; merged
-  settles as landed; still open keeps the item waiting for the next pass. The next intake pass requeues the item, which is drafted again on the
-  current base. The first conflict spends no attempt; a repeat is recorded as `draft_failed`, so
+  ejected from the merge queue. The state step turns its auto-merge off and comments
+  `superseded: merge_conflicted` once; the pull request stays open, since GitHub's close cannot be
+  pinned to a head, and only a person can merge it after resolving it. A fresh read at the reviewed
+  head then decides: merged settles as landed, a moved head is unknown. The next intake pass
+  requeues the item, which is drafted again on the
+current base. The first conflict spends no attempt; a repeat is recorded as `draft_failed`, so
   the attempt cap stops an item that keeps conflicting.
 
 - `no_cross_family_reviewer`: no reviewer of another family was configured for the item. The

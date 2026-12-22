@@ -1104,17 +1104,17 @@ def conflict_once(ledger: Ledger, lane: str) -> dict[str, Any]:
 
 
 @pytest.mark.reason("merge_conflicted")
-def test_merge_conflicted_a_pull_request_closed_as_superseded_is_redrafted_without_spending_an_attempt(
+def test_merge_conflicted_a_pull_request_marked_superseded_is_redrafted_without_spending_an_attempt(
         ledger: Ledger) -> None:
     """2026-12-22: green pull requests that conflicted with main sat at pending_merge for a person.
-    The state step closes such a pull request; the item settles needs_fix with the closure recorded,
-    and the requeue sends it back to be drafted on the current base. Main moved under a sound draft,
+    The state step marks such a pull request superseded; the item settles needs_fix, and the
+    requeue sends it back to be drafted on the current base. Main moved under a sound draft,
     so the first conflict spends no attempt and the same lane may draft it again."""
     ledger.admit(issue())
     row = conflict_once(ledger, "codex")
     assert row["stage"] == "needs_fix" and row["reason"].startswith("merge_conflicted: ")
     entry = row["history"][-1]
-    assert (entry["reason_code"], entry["closed"], entry["pull"]) == ("merge_conflicted", True, 7)
+    assert (entry["reason_code"], entry["pull"]) == ("merge_conflicted", 7)
     assert not retry_spent(row["history"])
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert _must_claim(ledger, lane="codex").issue == 1

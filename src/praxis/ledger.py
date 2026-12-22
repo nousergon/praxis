@@ -171,10 +171,11 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "review_unavailable": (r"^review could not produce a verdict$", RETRY),
     "merge_closed": (r"^pull request closed unmerged", PARK),
     "merge_ejected": (r"^merge queue ejected the pull request", RETRY),
-    #: GitHub reported the open pull request conflicting with its base: the state step closed it as
-    #: superseded (`github.SUPERSEDED`) and the item is drafted again on the current base. Main moved
-    #: under a sound draft, so the first conflict spends no attempt; a repeat is counted
-    #: (`COUNTED_ON_REPEAT`), so the attempt cap bounds an item that keeps conflicting.
+    #: GitHub reported the open pull request conflicting with its base: the state step marked it
+    #: superseded (`github.SUPERSEDED`, auto-merge off) and the item is drafted again on the
+    #: current base. Main moved under a sound draft, so the first conflict spends no attempt; a
+    #: repeat is counted (`COUNTED_ON_REPEAT`), so the attempt cap bounds an item that keeps
+    #: conflicting.
     MERGE_CONFLICTED: (r"^" + MERGE_CONFLICTED + r": ", UNCOUNTED),
     "merge_unknown": (r"^pull request state unknown", PARK),
 }
@@ -1192,7 +1193,7 @@ class Ledger:
         """Act on each pending pull request from GitHub's own state (`inspect(receipt)`, given the
         row's receipt with its repository, pull number and any adoption): merged is
         landed; closed unmerged, a queue ejection, a required check red or a conflict with the base
-        (closed as superseded by the state step, `merge_conflicted`) is needs_fix; still open
+        (marked superseded by the state step, `merge_conflicted`) is needs_fix; still open
         waits; an answered unknown state or a missing pull number is a refusal with its reason, never
         landed. A read that raised gave no answer, so the item keeps waiting with `RECONCILE_RETRY` and its
         error class, and the next pass reads GitHub again: an outcome is only ever read, never
@@ -1262,9 +1263,9 @@ class Ledger:
                 counts["ejected"] += self._settle_merge(row, "needs_fix", why, "ejected")
             elif state == "conflicted":
                 why = (f"{MERGE_CONFLICTED}: GitHub could not merge the base into the head;"
-                       f" closed as superseded: {url}")
+                       f" marked superseded: {url}")
                 counts.setdefault(state, 0)
-                counts[state] += self._settle_merge(row, "needs_fix", why, state, closed=True)
+                counts[state] += self._settle_merge(row, "needs_fix", why, state)
             elif state == "checks_red":
                 why = f"{CHECKS_REFUSED}: {why}: {url}"
                 counts["checks_red"] += self._settle_merge(row, "needs_fix", why, "checks_red")
@@ -1354,10 +1355,8 @@ class Ledger:
             AND engine=%s AND claim_token=%s""", (repo, issue, ENGINE, token))
         return found[0]["history"] if found else None
 
-    def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str, *,
-                      closed: bool = False) -> int:
-        """Move one pending row to its settled stage and record the reason and its run outcome.
-        `closed`: the state step closed the pull request (`github.SUPERSEDED`), recorded on the entry."""
+    def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str) -> int:
+        """Move one pending row to its settled stage and record the reason and its run outcome."""
         reason_code = code(why) if stage == "needs_fix" else None
         if reason_code in COUNTED_ON_REPEAT:
             history = self._history(row["repo"], row["issue"], row["claim_token"])
@@ -1367,10 +1366,9 @@ class Ledger:
               done_at=CASE WHEN %s='landed' THEN now() ELSE done_at END,holder='',lease_until=NULL,
               history=history || jsonb_build_array(jsonb_build_object(
                 'stage',%s,'at',now(),'reason',%s,'state',%s,'pull',pull,'run',claim_token)
-                || jsonb_strip_nulls(jsonb_build_object('reason_code',%s::text))
-                || CASE WHEN %s THEN jsonb_build_object('closed',true) ELSE '{}'::jsonb END)
+                || jsonb_strip_nulls(jsonb_build_object('reason_code',%s::text)))
             WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
-            RETURNING claim_token""", (stage, why, stage, stage, why, state, reason_code, closed,
+            RETURNING claim_token""", (stage, why, stage, stage, why, state, reason_code,
                                        row["repo"], row["issue"], ENGINE, row["claim_token"]))
         if not rows:
             return 0

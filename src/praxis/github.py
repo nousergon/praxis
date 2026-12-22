@@ -21,11 +21,11 @@ from praxis.records import COMPLEXITIES, REPO, SHA, Complexity, FiledIssue, File
 #: The public GitHub REST endpoint. A private deployment may name another one in its config.
 API = "https://api.github.com"
 #: A pull request's merge state as the ledger acts on it. `open` is still waiting; `checks_red` (a
-#: required check failed) and `unknown` are refusals, never a landing; `conflicted` was closed as
-#: superseded because it could not take its base (`conflicted`).
+#: required check failed) and `unknown` are refusals, never a landing; `conflicted` was marked
+#: superseded, its auto-merge off, because it could not take its base.
 PullState = Literal["merged", "closed", "ejected", "checks_red", "conflicted", "open", "unknown"]
-#: The comment that closes a pull request which conflicts with its base, and marks it as closed by
-#: Praxis, so a pass whose answer was lost after the close still reads it as conflicted.
+#: The comment on a pull request which conflicts with its base: Praxis turned its auto-merge off and
+#: drafts the item again; posted once, so a retried pass does not repeat it.
 SUPERSEDED = "superseded: merge_conflicted"
 #: One GitHub call: method, path, optional JSON body; the decoded JSON answer or an empty mapping.
 Transport = Callable[[str, str, dict[str, Any] | None], object]
@@ -479,41 +479,23 @@ def supersede_conflict(transport: Transport, *, repo: str, number: int, pull: di
                        state: PullState, head: str) -> PullState:
     """The state of a Praxis pull request at its recorded `head` once a conflict with its base is
     acted on. An open or queue-ejected one GitHub reports unmergeable (`mergeable` false or
-    `mergeable_state` dirty; null is not yet computed, so it waits) can never merge and must not
-    merge beside its redraft: its auto-merge is turned off, it is commented `SUPERSEDED` (once) and
-    closed, its branch kept. The outcome is GitHub's answer to the close, classified by
-    `pull_state`: closed unmerged is `conflicted`, merged (it landed before the close) is `merged`.
-    A head pushed before the close is reopened, and that or a pull request still open raises, so
-    the item keeps waiting and the next pass reads it again. A closed one carrying the comment was
-    closed here by a pass whose answer was lost (`pull_state` already confirmed it closed,
-    unmerged, at `head`). Any other state is returned as it is. Read before the required checks,
-    which say nothing about a
+    `mergeable_state` dirty; null is not yet computed, so it waits) cannot merge as it is: its
+    auto-merge is turned off and it is commented `SUPERSEDED` (once), so it never merges beside its
+    redraft unless a person resolves it. It is left open: GitHub's close takes no expected head, so
+    a close could shut a head pushed after this read with no way to tell it apart from a person's
+    close. The outcome is a fresh read at `head` after auto-merge is off: merged (it landed before
+    then) is `merged`, a moved head is `unknown`, and open or ejected is `conflicted`. Any other
+    state is returned as it is. Read before the required checks, which say nothing about a
     conflict."""
     source = pull.get("head")
-    if not _is_dict(source) or source.get("sha") != head:
-        return state
-    if state == "closed":
-        return "conflicted" if _superseded(transport, repo, number) else state
-    if state not in ("open", "ejected") or (
+    if not _is_dict(source) or source.get("sha") != head or state not in ("open", "ejected") or (
             pull.get("mergeable") is not False and pull.get("mergeable_state") != "dirty"):
         return state
     stop_auto_merge(transport, pull=pull)
     if not _superseded(transport, repo, number):
         transport("POST", f"/repos/{repo}/issues/{number}/comments", {"body": SUPERSEDED})
-    answer = transport("PATCH", f"/repos/{repo}/pulls/{number}", {"state": "closed"})
-    closed: dict[str, Any] = answer if _is_dict(answer) else {}
-    now = closed.get("head")
-    if (_is_dict(now) and now.get("sha") != head and closed.get("state") == "closed"
-            and not closed.get("merged")):
-        # GitHub has no head-guarded close: a head pushed between the read and the close was
-        # closed with it. That pull request is not the conflicted one, so it is reopened and the
-        # item waits; the next pass reads the new head as every moved head is read.
-        transport("PATCH", f"/repos/{repo}/pulls/{number}", {"state": "open"})
-        raise GitHubError("the head moved while the conflicting pull request was closed; reopened")
-    after = pull_state(transport, repo=repo, number=number, expected_head=head, pull=answer)
-    if after in ("open", "ejected"):
-        raise GitHubError("GitHub did not close the conflicting pull request")
-    return "conflicted" if after == "closed" else after
+    after = pull_state(transport, repo=repo, number=number, expected_head=head)
+    return "conflicted" if after in ("open", "ejected") else after
 
 
 def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],

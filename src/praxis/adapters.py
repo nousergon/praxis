@@ -1690,7 +1690,7 @@ class GitAdapters:
 
     def state(self, payload: dict[str, Any]) -> dict[str, Any]:
         """GitHub's own state for one pending pull request: merged, closed, ejected, checks_red,
-        conflicted (closed here as superseded, `github.supersede_conflict`), open or unknown.
+        conflicted (marked superseded here, `github.supersede_conflict`), open or unknown.
         Given a landing's intent (`branch` and `target`, no pull number) instead, the pull request
         that landing opened, found by branch (`github.find_pull`)."""
         repo, pull = payload.get("repo"), payload.get("pull")
