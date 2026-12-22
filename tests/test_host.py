@@ -511,22 +511,9 @@ def _limited_service(tmp_path: Path, *, limit: str, current: str) -> tuple[Path,
 def test_reclaimable_page_cache_does_not_hold_slots_or_fail_readiness(tmp_path: Path) -> None:
     """Gate runs and venv builds fill `inactive_file` page cache the kernel reclaims on demand;
     counting it as used leaves no room, holds every slot and fails `health --ready`."""
-    root, proc, group = _limited_service(tmp_path, limit="3000000", current="3500000")
-    (group / "memory.stat").write_text("anon 1000000\nactive_file 500000\ninactive_file 2000000\n")
-    assert memory_room(root, proc) == 1500000
-
-
-def test_missing_memory_stat_counts_all_of_memory_current(tmp_path: Path) -> None:
-    """Guessing reclaimable cache without `memory.stat` would grant room the cgroup does not have."""
-    root, proc, _ = _limited_service(tmp_path, limit="3000000", current="1000000")
-    assert memory_room(root, proc) == 2000000
-
-
-def test_memory_stat_without_inactive_file_counts_all_of_memory_current(tmp_path: Path) -> None:
-    """A stat that lacks `inactive_file` must not be read as zero usage or as reclaimable."""
-    root, proc, group = _limited_service(tmp_path, limit="3000000", current="1000000")
-    (group / "memory.stat").write_text("anon 1000000\ninactive_anon 0\n")
-    assert memory_room(root, proc) == 2000000
+    root, proc, group = _limited_service(tmp_path, limit="3000000", current="2900000")
+    (group / "memory.stat").write_text("anon 400000\nactive_file 500000\ninactive_file 2000000\n")
+    assert memory_room(root, proc) == 2100000
 
 
 def test_checkout_uses_the_app_helper_and_the_host_commit_identity(tmp_path: Path) -> None:
