@@ -21,6 +21,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TypedDict, TypeGuard, assert_never
 from urllib.error import URLError
 
+from markdown_it import MarkdownIt
+from nousergon_lib import review_rubric
 from nousergon_lib.agent_heartbeat import log
 from pydantic import ValidationError
 
@@ -541,9 +543,35 @@ FOUND_DONE_REVIEW = ("A drafter claims this issue needs no change: the base alre
                      "meets every acceptance criterion; anything unmet or unverifiable is a finding. ")
 
 
-RUBRIC = ("Check whether the change fixes the whole failure class with a regression check, reuses "
-          "existing standards and code, removes replaced or unused code, and keeps each fact in one home. "
-          "Report every failure that blocks acceptance. ")
+def reviewer_rubric(rendered: str) -> str:
+    """Pure. The fleet's review rubric as a reviewer reads it: `rendered` (`review_rubric.render()`,
+    its only home) without its title, its generated-file comment and the author-only "How to
+    answer" section, read structurally with the CommonMark parser. Raises ValueError when the
+    pass/fail rule or that section is missing, so a library change cannot silently drop the rule."""
+    lines, blocks = rendered.splitlines(), list[str]()
+    tokens = MarkdownIt("commonmark").parse(rendered)
+    skipping = rule = dropped = False
+    for index, token in enumerate(tokens):
+        if token.level or token.nesting == -1 or token.map is None:
+            continue
+        content = tokens[index + 1].content if token.nesting == 1 else ""
+        if token.type == "heading_open" and token.tag == "h2":
+            skipping = content == "How to answer"
+            dropped = dropped or skipping
+        if skipping or token.tag == "h1" or token.type == "html_block":
+            continue
+        rule = rule or (token.type == "paragraph_open" and content.startswith("**Pass or fail.**"))
+        blocks.append("\n".join(lines[token.map[0]:token.map[1]]).strip())
+    if not (rule and dropped):
+        raise ValueError("the shared review rubric lost its pass/fail rule or its How to answer section")
+    return "\n\n".join(blocks)
+
+
+#: The reviewer's rubric, read from the installed nousergon-lib at import, and how its rule maps onto
+#: the verdict: only a failure by the rule is a finding.
+RUBRIC = ("\n" + reviewer_rubric(review_rubric.render()) + "\n\nGive a finding only for a failure by "
+          "the pass/fail rule above; when there is none, the verdict is pass and any notes go in the "
+          "reason.\n")
 
 
 def no_change_line(answer: str) -> tuple[str, str]:

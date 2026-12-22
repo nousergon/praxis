@@ -12,6 +12,7 @@ import pytest
 from adapter_support import Repository, payload
 from adapter_support import repository as repository
 from adapter_support import stub_client as _stub_client
+from nousergon_lib import review_rubric
 from pydantic import ValidationError
 from test_runner import HEAD, MODELS, Adapters
 from test_runner_ledger import issue
@@ -24,6 +25,7 @@ from praxis.adapters import (
     locate,
     patch_brief,
     rejected_brief,
+    reviewer_rubric,
 )
 from praxis.credit import CreditClient
 from praxis.ledger import Ledger
@@ -67,9 +69,23 @@ def test_review_uses_exact_diff_and_records_usage(
     assert body is not None
     prompt = body["messages"][0]["content"]
     assert p["head"] in prompt and "+after" in prompt and "File has the new value" in prompt
+    # The reviewer judges by the fleet's pass/fail rule, read from the installed library, not
+    # by a praxis copy of it; the author-only answering instructions stay out.
+    assert "**Real trigger:**" in review_rubric.render() and "**Real trigger:**" in prompt
+    assert "## How to answer" not in prompt and "**1a Fail closed.**" in prompt
     # The verdict is a forced, schema-shaped tool call, never free text to be parsed.
     assert body["tool_choice"] == {"type": "tool", "name": "verdict"}
     assert [tool["name"] for tool in body["tools"]] == ["verdict"]
+
+
+@pytest.mark.parametrize("dropped", ["**Pass or fail.**", "## How to answer"])
+def test_a_shared_rubric_without_its_pass_fail_rule_refuses_to_load(dropped: str) -> None:
+    # A library release that renames or drops the rule, or the section a reviewer must not read,
+    # stops praxis at import instead of sending reviewers a rubric without the rule.
+    rendered = review_rubric.render()
+    assert dropped in rendered
+    with pytest.raises(ValueError, match="pass/fail rule"):
+        reviewer_rubric(rendered.replace(dropped, "Elsewhere."))
 
 
 @pytest.mark.parametrize("text", [
