@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 import pytest
 import yaml
@@ -21,9 +21,9 @@ from praxis.records import (
     CAP_CEILING,
     CAP_FLOORS,
     HOST_CONFIG,
+    SERVE_ALLOWANCE,
     SIZE_REFUSAL,
     HostConfigSpec,
-    size_bytes,
     validated,
 )
 
@@ -658,20 +658,66 @@ def test_a_cap_at_the_ceiling_is_rendered(tmp_path: Path) -> None:
     assert f"MemoryMax={CAP_CEILING}\n" in deploy.units(host.config)[deploy.DEPLOY]
 
 
-@pytest.mark.parametrize("unit", sorted(CAP_FLOORS))
-def test_a_cap_below_its_units_floor_is_refused_and_the_floor_itself_loads(tmp_path: Path, unit: str) -> None:
-    """A one-byte cap rounds to zero pages, so the kernel kills the unit on every start."""
+def test_the_floors_themselves_load(tmp_path: Path) -> None:
     host = Host(tmp_path)
-    floor = CAP_FLOORS[unit]
-    host.spec["caps"] = {unit: {"high": floor, "max": floor}}
-    assert f"MemoryHigh={floor}\nMemoryMax={floor}\n" in deploy.units(host.config)[CAPPED[unit]]
-    below = str(size_bytes(floor) - 1)
-    for cap in ({"high": "1", "max": "1"}, {"high": below, "max": floor}):
-        host.spec["caps"] = {unit: cap}
+    host.spec["caps"] = {unit: dict(floors) for unit, floors in CAP_FLOORS.items()}
+    for unit, floors in CAP_FLOORS.items():
+        rendered = deploy.units(host.config)[CAPPED[unit]]
+        assert f"MemoryHigh={floors['high']}\nMemoryMax={floors['max']}\n" in rendered
+
+
+@pytest.mark.parametrize(("unit", "cap", "key"), [
+    ("deploy", {"high": "1", "max": "1"}, "high"),
+    ("deploy", {"high": str(1024 * 1048576 - 1), "max": "1536M"}, "high"),
+    ("deploy", {"high": "1G", "max": str(1536 * 1048576 - 1)}, "max"),
+    ("beat", {"high": "1", "max": "1"}, "high"),
+    ("beat", {"high": str(64 * 1048576 - 1), "max": "64M"}, "high"),
+], ids=["deploy one byte", "deploy high below", "deploy max below", "beat one byte", "beat high below"])
+def test_a_deploy_or_beat_cap_below_its_floor_is_refused(
+        tmp_path: Path, unit: str, cap: dict[str, str], key: Literal["high", "max"]) -> None:
+    """A one-byte cap rounds to zero pages and kills the unit on every start; a deploy cap under the
+    measured build peak would throttle or kill the unit that recovers an activation."""
+    host = Host(tmp_path)
+    host.spec["caps"] = {unit: cap}
+    with pytest.raises(ValueError) as refused:
+        _ = validated(HOST_CONFIG, host.document)
+    floor = CAP_FLOORS[unit][key]
+    expected = f"the {unit} unit's memory cap has {key} below its {floor} floor"
+    assert str(refused.value) == f"deploy.caps.{unit}: {expected}"
+
+
+@pytest.mark.parametrize(("slot_mib", "top", "accepted"), [
+    (128, "256M", True), (128, str(256 * 1048576 - 1), False), (128, "1", False),
+    (1024, "1G", False), (1024, "1152M", True)])
+def test_a_worker_max_below_slot_memory_mib_plus_the_serve_allowance_is_refused(
+        tmp_path: Path, slot_mib: int, top: str, accepted: bool) -> None:
+    """A worker capped below one slot and serve is killed as its first slot starts, on every restart."""
+    host = Host(tmp_path)
+    host.spec["caps"] = {"worker": {"high": "1", "max": top}}
+    document = {**host.document, "runner": {**cast(dict[str, object], host.document["runner"]),
+                                            "slot_memory_mib": slot_mib}}
+    if accepted:
+        assert f"MemoryMax={top}\n" in deploy.units(validated(HOST_CONFIG, document))[deploy.WORKER]
+    else:
         with pytest.raises(ValueError) as refused:
-            _ = validated(HOST_CONFIG, host.document)
-        expected = f"the {unit} unit's memory cap is below its {floor} floor"
-        assert str(refused.value) == f"deploy.caps.{unit}: {expected}"
+            _ = validated(HOST_CONFIG, document)
+        assert str(refused.value) == ("deploy.caps.worker: max is below runner.slot_memory_mib plus the "
+                                      f"{SERVE_ALLOWANCE} serve allowance")
+
+
+def test_a_failed_candidate_that_changes_the_deploy_cap_leaves_the_origins_deploy_cap_loaded(
+        tmp_path: Path) -> None:
+    """The deploy unit recovers the next activation, so after a rollback it runs under the origin's
+    cap, never the failed candidate's."""
+    host = Host(tmp_path)
+    host.spec["caps"] = CAPS
+    _ = host.deploy()
+    host.commit, host.fail_once = "b" * 40, {" health"}
+    host.spec["caps"] = {**CAPS, "deploy": RAISED["deploy"]}
+    assert host.deploy()[0] == "error"
+    candidate, origin = host.loads[-2:]
+    assert candidate[deploy.DEPLOY] == directives(RAISED)[deploy.DEPLOY]
+    assert origin[deploy.DEPLOY] == host.linked_caps()[deploy.DEPLOY] == directives(CAPS)[deploy.DEPLOY]
 
 
 @pytest.mark.parametrize(("high", "accepted"), [("3G", False), ("2049M", False), ("2147483649", False),

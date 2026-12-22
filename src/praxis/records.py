@@ -1057,10 +1057,18 @@ SIZE_REFUSAL: Final = (f"a memory cap is a whole number of at most {SIZE_DIGITS}
 #: The largest cap any unit takes. The kernel counts a cap in pages and reads one at its page-counter
 #: maximum as no limit at all; this stays far below that, so every cap rendered is a finite bound.
 CAP_CEILING: Final = "1T"
-#: The smallest cap each unit takes: a cap the kernel rounds down to nothing, or one a Python
-#: process cannot start under, kills the unit on every start. `caps.deploy` has no floor yet: the
-#: unit that recovers an activation must not run under a cap a candidate release sets.
-CAP_FLOORS: Final[Mapping[str, str]] = MappingProxyType({"worker": "256M", "beat": "64M"})
+#: The smallest `high` and `max` a unit's cap takes, so a configuration cannot cap a unit below what
+#: it needs to start (a cap under one page rounds to nothing). The deploy unit settles an open
+#: activation and builds the next release under the cap its candidate set, so its floors sit above
+#: the whole measured peak of a cold build and render (870.6 MiB, reclaimable cache included): even
+#: all of it unreclaimable is never throttled. The beat floor is an unmeasured backstop above an
+#: idle interpreter. The worker's floor follows its slots (`SERVE_ALLOWANCE`).
+CAP_FLOORS: Final[Mapping[str, Mapping[Literal["high", "max"], str]]] = MappingProxyType({
+    "deploy": MappingProxyType({"high": "1G", "max": "1536M"}),
+    "beat": MappingProxyType({"high": "64M", "max": "64M"})})
+#: The serve process's allowance beside one slot: a worker cap's `max` holds at least
+#: `runner.slot_memory_mib` plus this, so its first slot can start.
+SERVE_ALLOWANCE: Final = "128M"
 #: Each `caps` key and the directive it renders; the worker's `service` map may not also set them.
 CAP_DIRECTIVES: Final[Mapping[Literal["high", "max"], str]] = MappingProxyType(
     {"high": "MemoryHigh", "max": "MemoryMax"})
@@ -1093,8 +1101,9 @@ def _capped(unit: str) -> WrapValidator:
         high, top = size_bytes(cap["high"]), size_bytes(cap["max"])
         if high > top:
             raise ValueError("a unit's memory cap has high above max")
-        if unit in CAP_FLOORS and high < size_bytes(CAP_FLOORS[unit]):
-            raise ValueError(f"the {unit} unit's memory cap is below its {CAP_FLOORS[unit]} floor")
+        for key, floor in CAP_FLOORS.get(unit, {}).items():
+            if size_bytes(cap[key]) < size_bytes(floor):
+                raise ValueError(f"the {unit} unit's memory cap has {key} below its {floor} floor")
         if top > size_bytes(CAP_CEILING):
             raise ValueError(f"a unit's memory cap is above the {CAP_CEILING} ceiling")
         return cap
@@ -1282,7 +1291,17 @@ class HostConfigSpec(TypedDict):
     deploy: NotRequired[Annotated[Deploy, AfterValidator(_deploy)]]
 
 
+def _worker_room(config: HostConfigSpec) -> None:
+    """A worker cap leaves room for the serve process and one slot of `runner.slot_memory_mib`."""
+    cap = config.get("deploy", {}).get("caps", {}).get("worker")
+    room = config["runner"]["slot_memory_mib"] * 1024**2 + size_bytes(SERVE_ALLOWANCE)
+    if cap is not None and size_bytes(cap["max"]) < room:
+        raise ValueError(f"deploy.caps.worker: max is below runner.slot_memory_mib plus the "
+                         f"{SERVE_ALLOWANCE} serve allowance")
+
+
 def _host(config: HostConfigSpec) -> HostConfigSpec:
+    _worker_room(config)
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")
