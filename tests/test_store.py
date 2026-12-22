@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 import praxis.store
-from praxis.store import S3, read_json
+from praxis.store import S3, read_json, split
 
 
 class _FakeClient:
@@ -14,6 +14,13 @@ class _FakeClient:
 
     def get_object(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         return {"Body": io.BytesIO(self.body)}
+
+
+def test_split_rejects_malformed_locations() -> None:
+    assert split("s3://bucket/a/b") == ("bucket", "a/b")
+    for url in ("s3://bucket", "s3:///key", "bucket/key"):
+        with pytest.raises(ValueError):
+            split(url)
 
 
 def test_read_json_rejects_malformed_body(monkeypatch: pytest.MonkeyPatch) -> None:
