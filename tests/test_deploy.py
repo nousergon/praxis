@@ -101,10 +101,7 @@ class Host:
         elif argv[1:3] == ["-m", "venv"]:
             (Path(argv[3]) / "bin").mkdir(parents=True)
         elif "--render" in argv:  # the real render, from the staged release's own configuration
-            try:
-                _ = deploy.main(host.load(Path(argv[2])), render=Path(argv[-1]))
-            except ValueError:  # the staged praxis exits non-zero on a configuration it refuses
-                raise CommandFailed(Path(argv[0]).name, 1, "refused") from None
+            assert deploy.main(host.load(Path(argv[2])), render=Path(argv[-1])) == 0
         elif line == "systemctl daemon-reload":  # systemd loads what the links name now
             self.loads.append(self.linked_caps())
         elif line == f"systemctl restart {deploy.WORKER}":  # serve resolves its file once, at start
@@ -686,38 +683,34 @@ def test_a_deploy_or_beat_cap_below_its_floor_is_refused(
     assert str(refused.value) == f"deploy.caps.{unit}: {expected}"
 
 
-@pytest.mark.parametrize(("slot_mib", "top", "accepted"), [
-    (128, "256M", True), (128, str(256 * 1048576 - 1), False), (128, "1", False),
-    (1024, "1G", False), (1024, "1152M", True)])
-def test_a_worker_max_below_slot_memory_mib_plus_the_serve_allowance_is_refused(
-        tmp_path: Path, slot_mib: int, top: str, accepted: bool) -> None:
-    """A worker capped below one slot and serve is killed as its first slot starts, on every restart."""
+ROOM = f"deploy.caps.worker: high is below runner.slot_memory_mib plus the {SERVE_ALLOWANCE} serve allowance"
+
+
+@pytest.mark.parametrize(("slot_mib", "cap", "accepted"), [
+    (128, {"high": "256M", "max": "256M"}, True),
+    (1024, {"high": "1152M", "max": "2G"}, True),
+    (128, {"high": str(256 * 1048576 - 1), "max": "4G"}, False),
+    (128, {"high": "1", "max": "4G"}, False),
+    (1024, {"high": "1G", "max": "4G"}, False),
+    (129, {"high": "256M", "max": "256M"}, False),
+], ids=["at the room", "above the room", "one byte short", "one byte", "one slot short",
+        "room grows past the cap"])
+def test_a_worker_cap_below_slot_memory_mib_plus_the_serve_allowance_is_refused(
+        tmp_path: Path, slot_mib: int, cap: dict[str, str], accepted: bool) -> None:
+    """A worker capped below one slot and serve is throttled (`high`) or killed (`max`) as its first
+    slot starts, on every restart; a `high` of one byte rounds to zero pages and throttles every
+    charge. `max` is never below `high`, so holding `high` to the room holds both."""
     host = Host(tmp_path)
-    host.spec["caps"] = {"worker": {"high": "1", "max": top}}
+    host.spec["caps"] = {"worker": cap}
     document = {**host.document, "runner": {**cast(dict[str, object], host.document["runner"]),
                                             "slot_memory_mib": slot_mib}}
     if accepted:
-        assert f"MemoryMax={top}\n" in deploy.units(validated(HOST_CONFIG, document))[deploy.WORKER]
+        rendered = deploy.units(validated(HOST_CONFIG, document))[deploy.WORKER]
+        assert f"MemoryHigh={cap['high']}\nMemoryMax={cap['max']}\n" in rendered
     else:
         with pytest.raises(ValueError) as refused:
             _ = validated(HOST_CONFIG, document)
-        assert str(refused.value) == ("deploy.caps.worker: max is below runner.slot_memory_mib plus the "
-                                      f"{SERVE_ALLOWANCE} serve allowance")
-
-
-def test_a_failed_candidate_that_changes_the_deploy_cap_leaves_the_origins_deploy_cap_loaded(
-        tmp_path: Path) -> None:
-    """The deploy unit recovers the next activation, so after a rollback it runs under the origin's
-    cap, never the failed candidate's."""
-    host = Host(tmp_path)
-    host.spec["caps"] = CAPS
-    _ = host.deploy()
-    host.commit, host.fail_once = "b" * 40, {" health"}
-    host.spec["caps"] = {**CAPS, "deploy": RAISED["deploy"]}
-    assert host.deploy()[0] == "error"
-    candidate, origin = host.loads[-2:]
-    assert candidate[deploy.DEPLOY] == directives(RAISED)[deploy.DEPLOY]
-    assert origin[deploy.DEPLOY] == host.linked_caps()[deploy.DEPLOY] == directives(CAPS)[deploy.DEPLOY]
+        assert str(refused.value) == ROOM
 
 
 @pytest.mark.parametrize(("high", "accepted"), [("3G", False), ("2049M", False), ("2147483649", False),

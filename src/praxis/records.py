@@ -1047,27 +1047,36 @@ SystemdKey = Annotated[str, _Pattern(r"^[A-Z][A-Za-z]+$")]
 #: any of those forms is refused, so every cap is a byte count that can be compared and reserved.
 #: The size suffixes a cap may carry, each 1024 times the one before it.
 SUFFIXES: Final = "KMGT"
-#: At most this many digits before the suffix: past the ceiling in bytes, and short enough that the
-#: parser never converts an unbounded digit string.
-SIZE_DIGITS: Final = 13
+#: The largest cap any unit takes. The kernel counts a cap in pages and reads one at its page-counter
+#: maximum as no limit at all; this stays far below that, so every cap rendered is a finite bound.
+CAP_CEILING: Final = "1T"
+
+
+def _scaled(number: str, suffix: str) -> int:
+    """`number` units of `suffix` (none, or one of `SUFFIXES`) in bytes."""
+    return int(number) * (1024 ** (SUFFIXES.index(suffix) + 1) if suffix else 1)
+
+
+#: At most this many digits before the suffix: as many as the ceiling has in bytes, so the parser
+#: never converts an unbounded digit string.
+SIZE_DIGITS: Final = len(str(_scaled(CAP_CEILING[:-1], CAP_CEILING[-1])))
 SIZE: Final = re.compile(rf"([1-9][0-9]{{0,{SIZE_DIGITS - 1}}})([{SUFFIXES}]?)")
 SIZE_REFUSAL: Final = (f"a memory cap is a whole number of at most {SIZE_DIGITS} digits with an "
                        f"optional {', '.join(SUFFIXES[:-1])} or {SUFFIXES[-1]} suffix; "
                        "no percentage, fraction or infinity")
-#: The largest cap any unit takes. The kernel counts a cap in pages and reads one at its page-counter
-#: maximum as no limit at all; this stays far below that, so every cap rendered is a finite bound.
-CAP_CEILING: Final = "1T"
-#: The smallest `high` and `max` a unit's cap takes, so a configuration cannot cap a unit below what
-#: it needs to start (a cap under one page rounds to nothing). The deploy unit settles an open
+#: The smallest `high` and `max` the deploy and beat units' caps take, so a configuration cannot cap
+#: them below what they need to start; a cap under one page rounds to nothing, which throttles (as
+#: `high`) or kills (as `max`) on every charge. The worker's floor follows its slots instead
+#: (`SERVE_ALLOWANCE`). The deploy unit settles an open
 #: activation and builds the next release under the cap its candidate set, so its floors sit above
 #: the whole measured peak of a cold build and render (870.6 MiB, reclaimable cache included): even
 #: all of it unreclaimable is never throttled. The beat floor is an unmeasured backstop above an
-#: idle interpreter. The worker's floor follows its slots (`SERVE_ALLOWANCE`).
+#: idle interpreter.
 CAP_FLOORS: Final[Mapping[str, Mapping[Literal["high", "max"], str]]] = MappingProxyType({
     "deploy": MappingProxyType({"high": "1G", "max": "1536M"}),
     "beat": MappingProxyType({"high": "64M", "max": "64M"})})
-#: The serve process's allowance beside one slot: a worker cap's `max` holds at least
-#: `runner.slot_memory_mib` plus this, so its first slot can start.
+#: The serve process's allowance beside one slot: a worker cap's `high` and `max` each hold at least
+#: `runner.slot_memory_mib` plus this, so its first slot starts unthrottled.
 SERVE_ALLOWANCE: Final = "128M"
 #: Each `caps` key and the directive it renders; the worker's `service` map may not also set them.
 CAP_DIRECTIVES: Final[Mapping[Literal["high", "max"], str]] = MappingProxyType(
@@ -1080,7 +1089,7 @@ def size_bytes(value: str) -> int:
     if match is None:
         raise ValueError(SIZE_REFUSAL)
     number, suffix = match.groups()
-    return int(number) * (1024 ** (SUFFIXES.index(suffix) + 1) if suffix else 1)
+    return _scaled(number, suffix)
 
 
 MemorySize = Annotated[str, _Pattern(_whole(SIZE), SIZE_REFUSAL)]
@@ -1292,11 +1301,13 @@ class HostConfigSpec(TypedDict):
 
 
 def _worker_room(config: HostConfigSpec) -> None:
-    """A worker cap leaves room for the serve process and one slot of `runner.slot_memory_mib`."""
+    """A worker cap leaves room for the serve process and one slot of `runner.slot_memory_mib`:
+    below it the first slot is throttled (`high`) or killed (`max`). `high` is held to the room, and
+    `max`, never below `high`, holds it too."""
     cap = config.get("deploy", {}).get("caps", {}).get("worker")
     room = config["runner"]["slot_memory_mib"] * 1024**2 + size_bytes(SERVE_ALLOWANCE)
-    if cap is not None and size_bytes(cap["max"]) < room:
-        raise ValueError(f"deploy.caps.worker: max is below runner.slot_memory_mib plus the "
+    if cap is not None and size_bytes(cap["high"]) < room:
+        raise ValueError(f"deploy.caps.worker: high is below runner.slot_memory_mib plus the "
                          f"{SERVE_ALLOWANCE} serve allowance")
 
 
