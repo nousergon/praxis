@@ -266,11 +266,13 @@ def state(transport: Transport, payload: dict[str, Any], *, root: Path) -> dict[
         followed, why = follow_update(transport, checkout_git(root), repo=repo, pull=pull, read=pulled,
                                       head=head)
         head = followed or head
-        if followed:  # auto-merge was pinned to the head before the update: re-pin it, idempotently
-            merge_when_ready(transport, repo=repo, number=pull, sha=head, pull=pulled)
         if update_behind(transport, repo=repo, number=pull, pull=pulled, head=head):
             return {"state": "open", **({"head": followed} if followed else {})}
     current, reason = _landing_state(transport, repo, pull, head, pulled)
+    if followed and current == "open":
+        # Auto-merge was pinned to the head before the update: re-pin it to the followed head only
+        # once that head is graded open. A pull request already merged or closed settles first.
+        merge_when_ready(transport, repo=repo, number=pull, sha=head, pull=pulled)
     reason = why or reason
     return {"state": current, **({"reason": reason} if reason else {}),
             **({"head": followed} if followed else {})}

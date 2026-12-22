@@ -110,6 +110,7 @@ class FakeGitHub:
         self.commits: dict[str, object] = {}
         self.compares: dict[str, object] = {}
         self.updates: list[object] = []
+        self.arm_calls = 0
 
     def __call__(self, method: str, path: str, body: object) -> Any:
         if method == "PUT" and path == f"/repos/{REPO}/pulls/7/update-branch":
@@ -151,6 +152,8 @@ class FakeGitHub:
         if path == "/graphql" and "disablePullRequestAutoMerge" in str(body):
             self.armed, self.merged = False, self.merges_on_disable
             return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
+        if path == "/graphql":
+            self.arm_calls += 1
         if path == "/graphql" and not self.refuse:
             self.armed = True
             return {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": {}}}}}
@@ -233,6 +236,18 @@ def test_a_queue_head_moved_by_githubs_update_merge_is_followed_and_rearmed(
     gh.armed = False
     assert policy.state(gh, item, root=setup[1]) == {"state": "open", "head": gh.head}
     assert gh.armed
+
+
+def test_a_followed_queue_head_already_merged_settles_merged_without_rearming(
+        setup: tuple[Path, Path, str], tmp_path: Path) -> None:
+    """Codex on #173 round 2: auto-merge can complete between the update and the next poll. The
+    followed head's terminal state is read and settled first; a merged pull request is never handed
+    to auto-merge again (GitHub refuses that, which would read as a retry forever)."""
+    gh, item = _moved(setup, tmp_path, "true")
+    gh.merged, gh.refuse, gh.armed, gh.arm_calls = True, True, False, 0
+    answer = policy.state(gh, item, root=setup[1])
+    assert answer["state"] == "merged" and answer["head"] == gh.head
+    assert gh.arm_calls == 0
 
 
 @pytest.mark.parametrize("variant", ["both_sides", "dropped"])
