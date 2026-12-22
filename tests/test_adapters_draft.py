@@ -1,0 +1,1029 @@
+"""The draft step: drafters, their sessions, spend lines and no-change reasons, on real Git repositories."""
+import json
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.error import URLError
+
+import pytest
+from adapter_support import (
+    BOX,
+    FINISH,
+    GREEN,
+    GREEN_DOCUMENT,
+    RED_GATE,
+    WRITE,
+    Repository,
+    credit_model,
+    events,
+    git,
+    payload,
+    public_only,
+    red_document,
+)
+from adapter_support import no_gate as _no_gate
+from adapter_support import repository as repository
+from adapter_support import stub_client as _stub_client
+from test_runner import MODELS, Adapters
+from test_runner_ledger import issue, later, requeue
+from test_runner_ledger import ledger as ledger
+
+from praxis.adapters import (
+    GitAdapters,
+)
+from praxis.chat import SpendLineReached
+from praxis.credit_tools import DEADLINE
+from praxis.ledger import SHA, SPEND_LINE_STOP, SPEND_SHARE_WAIT, Ledger, code
+from praxis.process import CommandFailed, Refusal
+from praxis.run import Runner
+
+
+def test_draft_outside_issue_files_is_refused_before_push(repository: Repository) -> None:
+    adapter, _, remote = repository
+    adapter.models["codex"]["draft_argv"] = [
+        sys.executable, "-c", "from pathlib import Path; "
+        "Path('outside.txt').write_text('bad'); Path('also.txt').write_text('bad')"]
+    p = payload()
+    assert adapter.invoke("draft", p) == {
+        "drafted": False, "pushed": False, "family": "openai",
+        "reason": "out_of_scope_files: draft changed 2 file(s) outside the issue files: also.txt, "
+                  "outside.txt"}
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def test_a_draft_with_no_declared_files_is_bounded_by_the_route_gate_only(repository: Repository) -> None:
+    adapter, repo, _ = repository
+    adapter.models["codex"]["draft_argv"] = [
+        sys.executable, "-c", "from pathlib import Path; Path('outside.txt').write_text('fine')"]
+    p = payload()
+    p["specification"]["files"] = []
+    p.update(adapter.invoke("draft", p))
+    assert "reason" not in p and git(repo, "show", p["head"] + ":outside.txt") == "fine"
+
+
+def test_draft_cannot_redirect_host_git_to_worktree_metadata(repository: Repository) -> None:
+    adapter, _, remote = repository
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "from pathlib import Path; Path('.git').write_text('gitdir: evil\\n'); "
+        "Path('example.txt').write_text('after')"]
+    before = git(remote, "rev-parse", "stage")
+    with pytest.raises(ValueError, match="metadata"):
+        adapter.invoke("draft", payload())
+    assert git(remote, "rev-parse", "stage") == before
+
+
+def test_host_git_uses_registered_metadata_and_keeps_hooks(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    # A fresh adapter must revalidate against trusted repository registration.
+    fresh = GitAdapters(adapter.config)
+    captured: list[list[str]] = []
+    command = fresh.command
+
+    def observe(
+        argv: list[str],
+        cwd: Path,
+        text: str = "",
+        *,
+        environment: dict[str, str] | None = None,
+        timeout: float | None = None,
+        deadline: float | None = None,
+        raw: bool = False,
+    ) -> str:
+        captured.append(argv)
+        return command(argv, cwd, text, environment=environment, timeout=timeout, deadline=deadline,
+                        raw=raw)
+
+    monkeypatch.setattr(fresh, "command", observe)
+    fresh.pinned(p)
+    worktree_commands = [argv for argv in captured if "--work-tree" in argv]
+    assert worktree_commands and all("--git-dir" in argv for argv in worktree_commands)
+    assert not any("core.hooksPath" in arg for argv in captured for arg in argv)
+
+
+def test_credit_draft_gets_codex_review_only(repository: Repository) -> None:
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    p.update(lane="claude-api", draft_family="anthropic", run_id="test-run", reviewer="codex")
+    text = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": []})
+    events = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+              {"type": "turn.completed", "usage": {"input_tokens": 8, "output_tokens": 4}}]
+    adapter.models["codex"]["review_argv"] = [sys.executable, "-c", "print(" + repr(
+        "\n".join(json.dumps(e) for e in events)) + ")"]
+    result = adapter.invoke("review", p)
+    assert result["family"] == "openai" and result["head"] == p["head"]
+    assert result["usage"]["input_tokens"] == 8
+
+
+def test_native_session_totals_all_completed_turns(repository: Repository) -> None:
+    adapter, repo, _ = repository
+    events = [{"type": "turn.completed", "usage": usage} for usage in (
+        {"input_tokens": 8, "output_tokens": 4, "cached_input_tokens": 3},
+        {"input_tokens": 10, "output_tokens": 2, "cached_input_tokens": 5})]
+    argv = [sys.executable, "-c", "print(" + repr(
+        "\n".join(json.dumps(e) for e in events)) + ")"]
+    adapter.models["codex"]["review_argv"] = argv
+    _, usage = adapter.native_call("codex", repo, "test", payload(), "review")
+    assert usage == {"input_tokens": 18, "output_tokens": 6, "cache_read_input_tokens": 8}
+    # The turn cap is gone, so the session's turns and its largest turn are measured instead.
+    receipt = json.loads(next(Path(adapter.config["trace_spool"]).glob("*.json")).read_text())
+    assert (receipt["turns"], receipt["max_turn_output_tokens"]) == (2, 4)
+
+
+def test_credit_draft_tools_produce_a_real_isolated_git_commit(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, repo, _ = repository
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    replies: list[dict[str, Any]] = [
+        {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "edit", "name": "write_file",
+            "input": {"path": "example.txt", "content": "credit change"}}]},
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
+    ]
+    sent: list[str] = []
+
+    def handle(messages: list[dict[str, Any]]) -> dict[str, Any]:
+        sent.append(str(messages[0]["content"]))
+        return replies.pop(0)
+
+    _stub_client(adapter, monkeypatch, handle)
+    result = adapter.invoke("draft", p)
+    assert result["family"] == "anthropic"
+    # The credit drafter gets the same edit surface as every drafter, not a bare specification.
+    assert "Change only these files" in sent[0] and "- example.txt" in sent[0]
+    assert git(repo, "show", result["head"] + ":example.txt") == "credit change"
+    assert (repo / "example.txt").read_text() == "before\n"
+
+
+def test_policy_refusal_cannot_land(repository: Repository) -> None:
+    adapter, _, remote = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    before = git(remote, "rev-parse", "stage")
+    adapter.config["policy_command"] = [
+        sys.executable, "-c", 'print(\'{"allowed": false}\')']
+    receipt = adapter.invoke("land", p)
+    assert (receipt["landed"], receipt["pushed"], receipt["reason"]) == (
+        False, False, "authority check refused this head")
+    assert git(remote, "rev-parse", "stage") == before
+
+
+def test_an_authority_refusal_at_check_is_a_red_verdict_not_a_chain_error(
+    repository: Repository,
+) -> None:
+    # 2026-12-07: a held head raised ValueError at check and counted as a chain error.
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["policy_command"] = [sys.executable, "-c", 'print(\'{"allowed": false}\')']
+    assert adapter.invoke("check", p) == {"head": p["head"], "passed": False,
+                                          "detail": "authority check refused this head"}
+
+
+def test_main_ahead_of_stage_does_not_contaminate_draft(repository: Repository) -> None:
+    adapter, repo, remote = repository
+    (repo / "main-only.txt").write_text("unrelated")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "main ahead")
+    git(repo, "push", "origin", "main")
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    assert git(repo, "diff", "--name-only", p["base"], p["head"]) == "example.txt"
+    assert git(remote, "rev-parse", "stage") == p["base"]
+
+
+def test_unreviewed_draft_cannot_enter_batch_lane(repository: Repository) -> None:
+    adapter, _, remote = repository
+    result = adapter.invoke("draft", payload())
+    assert result["branch"].startswith("praxis/")
+    assert git(remote, "for-each-ref", "--format=%(refname)", "refs/heads/batch/") == ""
+
+
+@pytest.mark.parametrize("step", ["draft", "check", "policy"])
+def test_commands_do_not_inherit_runner_secrets(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    adapter, _, _ = repository
+    monkeypatch.setenv("TEST_REVIEW_KEY", "synthetic-review-secret")
+    monkeypatch.setenv("PRAXIS_DSN", "synthetic-database-secret")
+    probe = "import os; assert 'TEST_REVIEW_KEY' not in os.environ; assert 'PRAXIS_DSN' not in os.environ; "
+    argv = [sys.executable, "-c", probe + {
+        "draft": "from pathlib import Path; Path('example.txt').write_text('after')",
+        "check": GREEN,
+        "policy": ("import json,sys; p=json.load(sys.stdin); "
+                   "print(json.dumps(dict(allowed=True,head=p['head'])))"),
+    }[step]]
+    if step == "check":
+        adapter.config["routes"]["example/project"]["check"] = argv
+    elif step == "draft":
+        adapter.models["codex"]["draft_argv"] = argv
+    else:
+        adapter.config[step + "_command"] = argv
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    assert adapter.invoke("check", p)["passed"] is True
+
+
+def test_failed_git_command_says_what_failed(repository: Repository) -> None:
+    adapter, repo, _ = repository
+    with pytest.raises(CommandFailed) as failed:
+        adapter.git(repo, "fetch", "origin", "no-such-branch")
+    assert failed.value.program == "git" and failed.value.returncode != 0
+    assert "no-such-branch" in str(failed.value)
+    assert str(failed.value).startswith("adapter command failed: git exited")
+    # Existing callers that catch RuntimeError keep working.
+    assert isinstance(failed.value, RuntimeError)
+
+
+def test_failed_command_detail_is_masked_and_bounded(repository: Repository) -> None:
+    adapter, repo, _ = repository
+    secret = "ghs_" + "A1b2C3d4" * 5
+    noise = "".join(f"print('line {n}', file=sys.stderr); " for n in range(40))
+    argv = [sys.executable, "-c",
+            "import sys; " + noise
+            + f"print('remote: https://x-access-token:{secret}@github.com/o/r.git', file=sys.stderr); "
+            + f"print('token={secret} Authorization: Bearer {secret}', file=sys.stderr); "
+            + "sys.exit(3)"]
+    with pytest.raises(CommandFailed) as failed:
+        adapter.command(argv, repo)
+    message = str(failed.value)
+    assert secret not in message and secret[:12] not in message
+    assert "exited 3" in message and "line 39" in message and "line 0 " not in message
+    assert len(failed.value.detail) <= 600
+
+
+def test_red_gate_detail_comes_from_its_stdout_verdict(repository: Repository) -> None:
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    verdict: dict[str, Any] = {
+        "outcome": "red", "failed_step": "typecheck", "failing": [],
+        "detail": "/t/scripts/x.py\n"
+                  "  /t/scripts/x.py:3:5 - error: Type of \"a\" is partially unknown\n"
+                  "    Type of \"a\" is \"dict[Unknown, Unknown]\"\n" + "    note\n" * 20
+                  + "1 error, 0 warnings, 0 notes\n",
+    }
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
+        "import json, sys; sys.stderr.write('[stage-precheck] banner\\n'); "
+        f"print(json.dumps({verdict!r})); sys.exit(1)"]
+    result = adapter.invoke("check", p)
+    assert result["passed"] is False
+    assert result["detail"].startswith("typecheck red")
+    assert "x.py:3:5 - error: Type of" in result["detail"] and "1 error, 0 warnings" in result["detail"]
+    assert len(result["detail"]) <= 600
+
+
+def test_red_gate_names_failing_tests_and_masks_them(repository: Repository) -> None:
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    secret = "ghs_" + "A1b2C3d4" * 5
+    verdict = {"outcome": "red", "failed_step": "suite", "failing": ["tests/test_x.py::test_y"],
+               "detail": f"FAILED tests/test_x.py::test_y - token={secret}\n1 failed"}
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
+        f"import json, sys; print(json.dumps({verdict!r})); sys.exit(1)"]
+    detail = adapter.invoke("check", p)["detail"]
+    assert detail.startswith("suite red | failing: tests/test_x.py::test_y")
+    assert secret not in detail and "1 failed" in detail
+
+
+def test_a_red_suite_reason_carries_the_first_failing_assertion_line(repository: Repository) -> None:
+    """2026-12-09: test_codex_tick_box was red only on the box, and the needs_fix named the test but
+    not its assertion: pytest's short summary drops the message past the terminal width. The first
+    `E   ` line now leads the detail, masked and bounded like the rest."""
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    secret = "ghs_" + "A1b2C3d4" * 5
+    detail = ("    def test_y():\n>       assert run(token) == 0\n"
+              f"E       AssertionError: pass failed: token={secret}\n"
+              "E       assert 1 == 0\n\ntests/test_x.py:3: AssertionError\n"
+              + "x" * 3000 + "\nFAILED tests/test_x.py::test_y\n1 failed in 0.1s")
+    verdict = {"outcome": "red", "failed_step": "suite", "failing": ["tests/test_x.py::test_y"],
+               "detail": detail}
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
+        f"import json, sys; print(json.dumps({verdict!r})); sys.exit(1)"]
+    first = adapter.invoke("check", p)["detail"].splitlines()[0]
+    assert first.startswith("suite red | failing: tests/test_x.py::test_y | "
+                            "E AssertionError: pass failed: token=")
+    assert secret not in first and "assert 1 == 0" not in first and "1 failed" in first
+    assert len(first) <= 600
+
+
+def test_drafter_is_shown_the_route_gate_itself(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One source: the prompt names the route's `check` command, never a separate description."""
+    adapter, repo, _ = repository
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    adapter.config["routes"]["example/project"]["check"] = ["gate-tool", "--base", "{base}"]
+    monkeypatch.setattr(adapter, "gate", _no_gate)
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    prompt = git(repo, "show", p["head"] + ":example.txt")
+    assert f"- gate-tool --base {p['base']}" in prompt
+    assert prompt.index("landing gate") < prompt.index('"acceptance"')
+
+
+def _raised(statement: str, filename: str) -> BaseException:
+    """The exception `statement` raises, with its deepest traceback frame in `filename`: the
+    object a step boundary summarizes (`process.failure_summary`)."""
+    try:
+        exec(compile(statement, filename, "exec"), {})
+    except Exception as exc:  # noqa: BLE001 - the test returns whatever was raised.
+        return exc
+    raise AssertionError("nothing raised")
+
+
+def test_a_praxis_refusal_reaches_the_needs_fix_reason() -> None:
+    from praxis.process import failure_summary
+    assert failure_summary(Refusal("draft made no changes")) == "Refusal: draft made no changes"
+    # Any other ValueError still forwards its class only: its text may be provider data.
+    assert failure_summary(_raised("raise ValueError('provider said something')", __file__)) == "ValueError"
+
+
+def test_a_praxis_message_is_masked_and_bounded() -> None:
+    """Own-code text is forwarded like a Refusal: masked over the whole line, then bounded."""
+    import praxis
+    from praxis.process import REFUSAL_CHARS, failure_summary
+    secret = "ghs_" + "A1b2C3d4" * 5
+    frame = str(Path(praxis.__file__ or "").resolve().parent / "run.py")
+    summary = failure_summary(_raised(f"raise ValueError('token={secret} refused')", frame))
+    assert summary == "ValueError: token=[REDACTED] refused"
+    summary = failure_summary(_raised("raise ValueError('x' * 1000)", frame))
+    assert len(summary) == len("ValueError: ") + REFUSAL_CHARS
+
+
+def test_value_error_from_a_host_path_named_praxis_is_not_own() -> None:
+    """A third-party frame under a praxis-named host path is not Praxis's own: its text stays out."""
+    from praxis.process import failure_summary
+    frame = "/home/praxis/venv/lib/python3.12/site-packages/httpx/_models.py"
+    assert failure_summary(_raised("raise ValueError('provider said secret-text')", frame)) == "ValueError"
+
+
+def test_stdout_over_limit_is_named(repository: Repository) -> None:
+    """A child over the 1 MiB stdout cap says how many bytes it wrote, never any of their content."""
+    adapter, repo, _ = repository
+    size = 1024 * 1024 + 1
+    argv = [sys.executable, "-c", f"import sys; sys.stdout.write('x' * {size})"]
+    with pytest.raises(ValueError) as over:
+        adapter.command(argv, repo)
+    assert str(over.value) == f"stdout over limit: {size} bytes"
+
+
+def test_a_draft_with_no_changes_says_so(repository: Repository) -> None:
+    adapter, _, _ = repository
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c", "pass"]
+    result = adapter.invoke("draft", payload())
+    assert (result["drafted"], result["pushed"], result["reason"]) == (
+        False, False, "draft made no changes: the drafter gave no reason")
+
+
+def test_a_draft_that_produced_no_commit_is_refused_before_push(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, _, _ = repository
+    # The model rewrote a declared file with its current content: changed, but no new commit.
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "from pathlib import Path; p = Path('example.txt'); p.write_text(p.read_text())"]
+    real = adapter.git
+
+    def fake_git(tree: Path, *args: str, raw: bool = False) -> str:
+        return "example.txt" if args[:2] == ("diff", "--name-only") else real(tree, *args, raw=raw)
+
+    monkeypatch.setattr(adapter, "git", fake_git)
+    result = adapter.invoke("draft", payload())
+    assert result["reason"] == "draft produced no commit" and result["pushed"] is False
+
+
+def test_the_drafter_is_told_which_files_it_may_change(repository: Repository) -> None:
+    adapter, repo, _ = repository
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    prompt = git(repo, "show", p["head"] + ":example.txt")
+    assert "Change only these files" in prompt and "- example.txt" in prompt
+
+
+def test_a_failed_command_names_its_program_and_status_but_not_a_model_clis_output() -> None:
+    from praxis.process import failure_summary
+    assert failure_summary(CommandFailed("codex", 1, "provider text here")) == "CommandFailed: codex exited 1"
+
+
+def test_a_failed_git_command_keeps_its_masked_stderr_to_the_shared_bound() -> None:
+    """2026-12-08 03:56-04:03Z: 134 claims ended "CommandFailed: git exited 128" with Git's own
+    reason cut off, so nothing said why. Git's stderr carries no provider text: it is forwarded,
+    masked and bounded like any child tail."""
+    from praxis.process import TAIL_CHARS, failure_summary
+    summary = failure_summary(CommandFailed(
+        "git", 128, "x" * 2000 + " | token=abc123 | fatal: could not read Username"))
+    assert summary.startswith("CommandFailed: git exited 128: ...")
+    assert summary.endswith("token=[REDACTED] | fatal: could not read Username")
+    assert "abc123" not in summary and len(summary) <= len("CommandFailed: git exited 128: ") + TAIL_CHARS
+
+
+def test_setup_failed_before_a_model_call_returns_the_item_unpushed(repository: Repository) -> None:
+    """A fetch or worktree failure is Praxis's own, before any model call: the item goes back to
+    ready (unclaim) with the step and Git's reason, and the drafter never runs."""
+    adapter, repo, _ = repository
+    marker = repo.parent / "drafter-ran"
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')"]
+    git(repo, "remote", "set-url", "origin", str(repo.parent / "missing.git"))
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["pushed"] is False and result["setup"] == "fetch"
+    assert result["reason"].startswith("setup failed before a model call: fetch: adapter command failed: "
+                                       "git exited 128: ")
+    assert not marker.exists()
+
+
+def test_parallel_slots_take_the_checkout_lock_in_turn(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from praxis.process import locked
+    order: list[str] = []
+
+    def slot(name: str) -> None:
+        with locked(tmp_path / "praxis.lock"):
+            order.append(name + " in")
+            time.sleep(0.2)
+            order.append(name + " out")
+
+    first = threading.Thread(target=slot, args=("a",))
+    first.start()
+    time.sleep(0.05)
+    slot("b")
+    first.join()
+    assert order == ["a in", "a out", "b in", "b out"]
+
+
+def test_an_authority_refusal_names_the_policy_reason(repository: Repository) -> None:
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["policy_command"] = [sys.executable, "-c",
+                                        'print(\'{"allowed": false, "reason": "declared hold"}\')']
+    assert adapter.invoke("check", p)["detail"] == "authority check refused this head: declared hold"
+    assert adapter.invoke("land", p)["reason"] == "authority check refused this head: declared hold"
+
+
+def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from praxis.credit import CreditClosed
+    adapter, _, remote = repository
+
+    def closed(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        raise CreditClosed("HTTP 502: credit proxy refused admission; no upstream request sent")
+
+    _stub_client(adapter, monkeypatch, closed)
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert result["unclaim"] is True and result["pushed"] is False
+    assert result["reason"] == ("credit closed: HTTP 502: credit proxy refused "
+                                "admission; no upstream request sent")
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+class _Replay(Adapters):
+    """The runner's adapters, whose draft step answers with a real adapter's draft result."""
+
+    def __init__(self, draft: dict[str, Any]) -> None:
+        super().__init__()
+        self.draft = draft
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return dict(self.draft) if step == "draft" else super().invoke(step, payload)
+
+
+def _spend_line_draft(repository: Repository, monkeypatch: pytest.MonkeyPatch,
+                      replies: list[dict[str, Any]]) -> dict[str, Any]:
+    """A tool-loop draft whose route answers `replies`, then refuses its next request at the line."""
+    adapter, _, remote = repository
+
+    def send(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if not replies:
+            raise SpendLineReached("chat request exceeds the admitted spend line")
+        return replies.pop(0)
+
+    _stub_client(adapter, monkeypatch, send)
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert result["pushed"] is False and git(remote, "branch", "--list", "praxis/*") == ""
+    return result
+
+
+def _spend_stops(ledger: Ledger) -> object:
+    from praxis import metrics
+    ledger.execute(metrics.SCHEMA)
+    return metrics.facts(ledger, datetime.now(UTC), {}, {})[0]["lane_spend_stops_24h"]
+
+
+def test_a_draft_refused_before_its_first_call_is_unclaimed_not_needs_fix(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger,
+) -> None:
+    """Measured: three draft slots on one per-day line; one draft held the whole line, and each
+    draft started beside it was refused before its first call and parked as a needs_fix. A refusal
+    with no call sent says nothing about the item: it goes back to ready and the slot rests."""
+    result = _spend_line_draft(repository, monkeypatch, [])
+    # Its own reason, never "credit closed": the provider refused nothing.
+    assert result["unclaim"] is True and result["reason"] == SPEND_SHARE_WAIT
+    ledger.admit(issue())
+    assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "budget_stop"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
+    assert _spend_stops(ledger) == {"codex:spend_share_wait": 1}
+
+
+@pytest.mark.reason("spend_line_stopped")
+def test_a_draft_stopped_at_the_line_after_calls_is_uncounted(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger,
+) -> None:
+    """A draft that made calls and then could not fit its next one in its held share is a certain
+    non-draft that says nothing about the item: it never spends one of the item's attempts."""
+    result = _spend_line_draft(repository, monkeypatch, [WRITE])
+    assert result["reason"] == SPEND_LINE_STOP and "unclaim" not in result
+    ledger.admit(issue())
+    assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "spend_line_stopped"
+    assert _spend_stops(ledger) == {"codex:spend_line_stopped": 1}
+    keys = [("example/project", 1)]
+    assert requeue(ledger, keys, reason="spend line stop", before=later()) == 1
+    retry = ledger.claim(60, lane="deepseek")
+    assert retry is not None
+    ledger.advance(retry, "needs_fix", reason="draft: ValueError")
+    # Only the second failure counted: the item keeps its one retry.
+    assert requeue(ledger, keys, reason="first counted failure", before=later()) == 1
+
+
+def test_a_repeated_spend_line_stop_is_counted_and_cannot_spend_daily_forever(ledger: Ledger) -> None:
+    """An item that always needs more than its share makes paid calls up to it and stops. Uncounted
+    each time, it would requeue and spend again every day without bound; only its first stop is free."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    stop = "draft refused before push: " + SPEND_LINE_STOP
+    codes: list[str] = []
+    requeued: list[int] = []
+    for lane in ("codex", "deepseek", "chat"):
+        claim = ledger.claim(60, lane=lane)
+        assert claim is not None
+        ledger.advance(claim, "needs_fix", reason=stop)
+        codes.append(ledger.get("example/project", 1)["history"][-1]["reason_code"])
+        requeued.append(requeue(ledger, keys, reason="spend line stop", before=later()))
+    assert codes == ["spend_line_stopped", "draft_failed", "draft_failed"]
+    # The repeats spend the item's ATTEMPTS: it stops for an agent instead of drafting again.
+    assert requeued == [1, 1, 0]
+    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+
+
+def test_release_removes_a_finished_claims_worktree_and_local_branch(repository: Repository) -> None:
+    """2026-12-08: every claim left its worktree behind and the box's disk filled, so each later
+    draft setup failed with git exit 128. Release removes the tree and the local branch; the
+    pushed branch stays."""
+    adapter, repo, remote = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    tree = Path(adapter.config["worktrees"]) / p["claim"]
+    assert tree.exists()
+    assert adapter.invoke("release", p) == {"released": True, "claim": p["claim"]}
+    assert not tree.exists()
+    assert str(tree) not in git(repo, "worktree", "list")
+    assert git(repo, "branch", "--list", "praxis/*") == ""
+    assert git(remote, "branch", "--list", "praxis/*") != ""
+    # Idempotent: a claim with no tree left releases cleanly.
+    assert adapter.invoke("release", p)["released"] is True
+
+
+def test_draft_made_no_changes_names_the_clis_subtype_turns_and_permission_denials(
+    repository: Repository,
+) -> None:
+    """2026-12-08 15:37-15:41Z: four live CLI drafts each ended "draft made no changes" after one
+    call, and nothing said whether a tool was denied or the model only described the work. The
+    reason now carries the CLI's own result: subtype, turns and the denied tools' names, never
+    their inputs."""
+    adapter, _, _ = repository
+    result = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 3,
+              "permission_denials": [{"tool_name": "Edit", "tool_input": {"file_path": "/private/x.py"}},
+                                     {"tool_name": "Write", "tool_input": {"content": "secret text"}}],
+              "usage": {"input_tokens": 1, "output_tokens": 2}}
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+                                             f"import json; print(json.dumps({result!r}))"]
+    reason = adapter.invoke("draft", payload())["reason"]
+    assert reason == ("draft made no changes: the drafter gave no reason "
+                      "(cli: success, 3 turns, 2 permission denial(s): Edit, Write)")
+    assert "/private" not in reason and "secret" not in reason
+
+
+def test_a_cli_with_no_result_row_adds_nothing_to_the_reason() -> None:
+    from praxis.adapters import cli_note, cli_result
+    # Malformed output (a line that is no document) is read as nothing, never scavenged.
+    assert cli_result("not json\n{\"type\": \"turn.completed\"}", "events") == {} and cli_note({}) == ""
+    assert cli_result('{"type": "turn.completed"}', "events") == {}
+    assert cli_result('{"type": "result", "subtype": "error_max_turns", "is_error": true, '
+                      '"num_turns": 30}', "result")["subtype"] == "error_max_turns"
+
+
+@pytest.mark.parametrize(("line", "reason"), [
+    ("NO-CHANGE: done: scripts/x.py:12 already reads the meter",
+     "draft made no changes: the drafter says done: scripts/x.py:12 already reads the meter; "
+     "a done claim is the whole answer as one JSON object (records.DoneClaim), never a line"),
+    ("`NO-CHANGE: unclear: which of the two pages should own the total?`",
+     "draft made no changes: the drafter says unclear: which of the two pages should own the total?"),
+    ("**NO-CHANGE: blocked** - needs .github/workflows/ci.yml, which is not declared",
+     "spec_blocked: the drafter says blocked: "
+     "needs .github/workflows/ci.yml, which is not declared"),
+])
+def test_a_draft_that_changed_nothing_names_the_drafters_own_reason(
+    repository: Repository, line: str, reason: str
+) -> None:
+    """2026-12-09: 17 of 60 subscription-CLI claims ended "draft made no changes", and nothing said whether
+    the issue was already done, unclear, or beyond the draft: three causes with three different fixes.
+    The drafter is asked for one NO-CHANGE line, and the needs_fix reason carries it."""
+    adapter, _, remote = repository
+    adapter.models["codex"]["draft_argv"] = events("I looked at the files.\n" + line)
+    result = adapter.invoke("draft", payload())
+    assert (result["pushed"], result["reason"]) == (False, reason)
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def test_a_claude_result_drafters_no_change_line_reaches_the_reason(repository: Repository) -> None:
+    adapter, _, _ = repository
+    answer = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 4,
+              "result": "NO-CHANGE: done: the baseline holds no entry for scripts/x.py"}
+    adapter.models["codex"] = {**adapter.models["codex"], "output": "result", "draft_argv": [
+        sys.executable, "-c", f"import json; print(json.dumps({answer!r}))"]}
+    assert adapter.invoke("draft", payload())["reason"] == (
+        "draft made no changes: the drafter says done: the baseline holds no entry for scripts/x.py; "
+        "a done claim is the whole answer as one JSON object (records.DoneClaim), never a line "
+        "(cli: success, 4 turns, 0 permission denial(s))")
+
+
+def test_a_tool_loop_drafters_no_change_line_reaches_the_reason_without_a_gate_run(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = RED_GATE  # never run: nothing was written
+    credit_model(adapter, monkeypatch, [{"stop_reason": "end_turn", "content": [
+        {"type": "text", "text": "NO-CHANGE: unclear: the issue names no file"}]}])
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    assert adapter.invoke("draft", p)["reason"] == (
+        "draft made no changes: the drafter says unclear: the issue names no file")
+
+
+@pytest.mark.parametrize("second", [
+    "NO-CHANGE: blocked: the alert record is outside the declared files", "I looked around."])
+def test_draft_failed_the_drafter_gave_no_reason_is_asked_once_for_its_no_change_line(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, second: str,
+) -> None:
+    """2026-12-16: a tool-loop drafter finished with no change and no NO-CHANGE line, recorded as
+    `draft_failed: the drafter gave no reason`; its next claim stated the blocker. The finish is
+    asked once for the line, so the reason is the drafter's own; a second silent finish ends as
+    before, and no third turn is spent."""
+    from praxis.adapters import NO_REASON
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = RED_GATE  # never run: nothing was written
+    seen: list[list[dict[str, Any]]] = []
+    credit_model(adapter, monkeypatch, [
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Nothing to do here."}]},
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": second}]}], seen)
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    reason = adapter.invoke("draft", p)["reason"]
+    assert len(seen) == 2 and seen[1][-1] == {"role": "user", "content": NO_REASON}
+    assert reason == ("spec_blocked: the drafter says blocked: the alert record is outside the declared files"
+                      if second.startswith("NO-CHANGE") else
+                      "draft made no changes: the drafter gave no reason")
+
+
+def _assert_no_change_prompts_after_tools(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]],
+) -> None:
+    from praxis.adapters import NO_REASON
+
+    adapter, _, _ = repository
+    def unexpected_gate(*_args: object) -> str:
+        pytest.fail("ran the gate on the base")
+
+    monkeypatch.setattr(adapter, "draft_checks", unexpected_gate)
+    seen: list[list[dict[str, Any]]] = []
+    credit_model(adapter, monkeypatch, [
+        {"stop_reason": "tool_use", "content": calls},
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Finished."}]},
+        {"stop_reason": "end_turn", "content": [
+            {"type": "text", "text": "NO-CHANGE: unclear: need details"}]},
+    ], seen)
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+
+    assert adapter.invoke("draft", p)["reason"] == (
+        "draft made no changes: the drafter says unclear: need details")
+    assert len(seen) == 3
+    assert [result["is_error"] for result in seen[1][-1]["content"]] == [False] * len(calls)
+    assert seen[2][-1] == {"role": "user", "content": NO_REASON}
+
+
+def test_identical_write_counts_as_no_change(repository: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_no_change_prompts_after_tools(repository, monkeypatch, [
+        {"type": "tool_use", "id": "write", "name": "write_file",
+         "input": {"path": "example.txt", "content": "before\n"}},
+    ])
+
+
+def test_reverted_edit_counts_as_no_change(repository: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_no_change_prompts_after_tools(repository, monkeypatch, [
+        {"type": "tool_use", "id": "edit", "name": "edit_file",
+         "input": {"path": "example.txt", "old": "before", "new": "after"}},
+        {"type": "tool_use", "id": "revert", "name": "edit_file",
+         "input": {"path": "example.txt", "old": "after", "new": "before"}},
+    ])
+
+
+def test_a_no_change_reason_is_masked_and_bounded() -> None:
+    from praxis.adapters import no_change
+    said = no_change("NO-CHANGE: blocked: token AKIA" + "A" * 16 + " " + "x" * 2000)
+    assert said.startswith("the drafter says blocked: ") and "AKIA" + "A" * 16 not in said
+    assert len(said) < 700
+    assert no_change("I could not find the file.") == "the drafter gave no reason"
+    assert no_change("NO-CHANGE: done") == "the drafter says done"
+
+
+def test_the_drafter_is_asked_to_say_why_when_it_changes_nothing(repository: Repository) -> None:
+    adapter, repo, _ = repository
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    assert "NO-CHANGE: <kind>: <evidence>" in git(repo, "show", p["head"] + ":example.txt")
+
+
+def test_a_draft_that_changes_a_path_the_runner_cannot_push_is_refused_before_push(
+    repository: Repository,
+) -> None:
+    """2026-12-09: three subscription-CLI drafts edited workflow files and the remote rejected each push,
+    after the draft was paid for, as a chain error. The operator's unpushable paths are told before
+    the task, and a change under one is a needs_fix naming the path, before any push."""
+    adapter, _, remote = repository
+    adapter.config["unpushable"] = [".github/workflows/"]
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; Path('.github/workflows').mkdir(parents=True); "
+        "Path('.github/workflows/ci.yml').write_text(sys.stdin.read())"]
+    p = payload()
+    p["specification"]["files"] = []
+    result = adapter.invoke("draft", p)
+    assert (result["pushed"], result["reason"]) == (
+        False, "draft changed a path the runner cannot push: .github/workflows/ci.yml")
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+    tree = Path(adapter.config["worktrees"]) / p["claim"]
+    told = (tree / ".github/workflows/ci.yml").read_text()
+    assert "the runner cannot push them:\n- .github/workflows/" in told
+
+
+#: A CLI drafter that writes `after`, then `fixed` once its prompt carries a red gate; it counts sessions.
+SEND_BACK_DRAFTER = [sys.executable, "-c",
+    "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
+    "calls = Path('../calls'); calls.write_text(calls.read_text() + 'x' if calls.exists() else 'x'); "
+    "Path('example.txt').write_text('fixed' if 'gate is red on them' in prompt else 'after\\n')"]
+
+
+FIXED_GATE = [sys.executable, "-c",
+    "import sys; from pathlib import Path; text = Path('example.txt').read_text(); "
+    f"print({red_document('FAILED tests/test_x.py::test_y')!r} if text != 'fixed' "
+    f"else {GREEN_DOCUMENT!r}); sys.exit(text != 'fixed')"]
+
+
+def test_draft_checks_red_a_cli_drafter_gets_the_red_gate_back_and_lands_its_fix(
+    repository: Repository,
+) -> None:
+    """2026-12-10 05:05-08:19Z: 9 of 60 subscription-CLI claims ended "draft checks red" on findings a
+    second pass fixes (ANN202, a format diff, S607): a CLI drafter has no shell, and its first red gate
+    was final. The runner now starts a new session in the same worktree with the red output, as the
+    tool loop already does."""
+    adapter, repo, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = FIXED_GATE
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    assert git(repo, "show", p["head"] + ":example.txt") == "fixed"
+    assert git(repo, "rev-list", "--count", f"{p['base']}..{p['head']}") == "1"
+    assert (Path(adapter.config["worktrees"]) / "calls").read_text() == "xx"
+    assert adapter.invoke("check", p)["passed"] is True
+
+
+def test_draft_checks_red_after_every_send_back_is_refused_before_push(
+    repository: Repository,
+) -> None:
+    from praxis.adapters import SEND_BACKS
+    adapter, _, remote = repository
+    adapter.config["routes"]["example/project"]["check"] = RED_GATE
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    result = adapter.invoke("draft", payload())
+    assert result["pushed"] is False and result["reason"].startswith("draft checks red: ")
+    assert (Path(adapter.config["worktrees"]) / "calls").read_text() == "x" * (SEND_BACKS + 1)
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+@pytest.mark.parametrize("lane", ["codex", "claude-api", "chat"])
+@pytest.mark.parametrize("session", ["first", "send_back"])
+def test_drafter_deadline_is_counted_on_every_session(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, lane: str, session: str,
+) -> None:
+    from test_credit import ANSWER
+    adapter, _, remote = repository
+    p = payload()
+    p.update(lane=lane, run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    router = [sys.executable, "-m", "krepis.router"]
+    adapter.config.update(router_context="test", router_registry="test",
+                          credit={"max_tokens": 1, "reserve_microusd": 1})
+    adapter.timeout = 3600
+    tree = Path(adapter.config["worktrees"]) / p["claim"]
+    gates: list[str] = []
+
+    def gate(_route: dict[str, Any], _base: str, _head: str, tree: Path,
+             ) -> tuple[CommandFailed, tuple[str, str]]:
+        gates.append((tree / "example.txt").read_text())
+        return CommandFailed("gate", 1, "tests red"), ("verdict_missing", "exit 1")
+
+    def time_out() -> None:
+        (tree / "example.txt").write_text("partial edit before timeout")
+        if lane == "chat":
+            raise URLError(TimeoutError())
+        raise subprocess.TimeoutExpired(["drafter"], 1.0)
+
+    original = adapter.command
+
+    def command(argv: list[str], cwd: Path, text: str = "", **kwargs: Any) -> str:
+        if argv == SEND_BACK_DRAFTER and (session == "first" or "gate is red on them" in text):
+            time_out()
+        if argv[:len(router)] == router:
+            # The router call, like every child of a draft, is cut at the draft deadline (`command`).
+            assert adapter.cutoff == adapter.deadline < float("inf")
+            return json.dumps({**ANSWER, **send([])})
+        return original(argv, cwd, text, **kwargs)
+
+    replies = [] if session == "first" else [WRITE, FINISH]
+
+    def send(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if not replies:
+            time_out()
+        return replies.pop(0)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    monkeypatch.setattr(adapter, "command", command)
+    if lane == "chat":
+        _stub_client(adapter, monkeypatch, send)
+
+    result = adapter.invoke("draft", p)
+    assert result["drafted"] is False and result["pushed"] is False
+    assert result["reason"] == DEADLINE
+    assert (tree / "example.txt").read_text() == "partial edit before timeout"
+    first_edit = "after\n" if lane == "codex" else "credit change"
+    assert gates == ([] if session == "first" else [first_edit])
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+    ledger.admit(issue())
+    runner = Runner(ledger, adapter, lease_seconds=60, models=MODELS)
+    claim = ledger.claim(60)
+    assert claim is not None and len(claim.failures) == 0
+    recorded = runner.refused(claim, "draft", result)
+    assert code(recorded) == "draft_failed"
+    keys = [("example/project", 1)]
+    assert requeue(ledger, keys, reason="retry the draft", before=later()) == 1
+    retry = ledger.claim(60, lane="deepseek")
+    assert retry is not None and retry.failures == (recorded,)
+    runner.refused(retry, "draft", result)
+    assert requeue(ledger, keys, reason="draft attempts exhausted", before=later()) == 0
+
+
+def test_draft_checks_red_with_no_time_left_for_another_session_sends_nothing_back(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = RED_GATE
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    # The first session's timeout, then less time left than that session took, then the gate's timeout.
+    left = iter([600.0, 0.0])
+
+    def remaining() -> float:
+        return next(left, 600.0)
+
+    monkeypatch.setattr(adapter, "remaining", remaining)
+    result = adapter.invoke("draft", payload())
+    assert result["reason"].startswith("draft checks red: ")
+    assert (Path(adapter.config["worktrees"]) / "calls").read_text() == "x"
+
+
+def test_the_cli_drafter_is_told_the_runner_hands_back_a_red_gate(repository: Repository) -> None:
+    adapter, _, _ = repository
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    assert "You have no shell and need none" in git(repository[1], "show", p["head"] + ":example.txt")
+
+
+def test_a_public_only_model_may_not_read_this_issue_unless_it_passes_at_send_time(
+    repository: Repository,
+) -> None:
+    """The send-time check on the exact specification the prompt embeds: a public-only drafter is
+    refused before any worktree or model call when the item's target is not listed public or its
+    text fails the publication check, and drafts once both pass."""
+    adapter, _, _ = repository
+    adapter.models["codex"]["visibility"] = ["public"]
+    result = adapter.invoke("draft", payload())
+    assert (result["drafted"], result["pushed"], result["reason"]) == (
+        False, False, "a public-only model may not read this issue: private: public_repos is not configured")
+    adapter.config.update(public_repos=["example/project"],
+                          publication_patterns={"bucket name": "example-private-bucket"})
+    leaking = payload()
+    leaking["specification"] = {**leaking["specification"], "target_repo": "example/project",
+                                "acceptance": ["Write it to example-private-bucket"]}
+    assert adapter.invoke("draft", leaking)["reason"] == (
+        "a public-only model may not read this issue: private: publication check found bucket name")
+    assert not (Path(adapter.config["worktrees"]) / "test-claim").exists()
+    clean = payload()
+    clean["specification"] = {**clean["specification"], "target_repo": "example/project"}
+    assert SHA.fullmatch(adapter.invoke("draft", clean)["head"])
+    clean.update(head=git(Path(adapter.config["worktrees"]) / "test-claim", "rev-parse", "HEAD"),
+                 base=git(Path(adapter.config["worktrees"]) / "test-claim", "rev-parse", "HEAD^"),
+                 reviewer="codex", draft_family="anthropic", run_id="test-run")
+    clean["specification"] = leaking["specification"]
+    with pytest.raises(ValueError, match="a public-only model may not read this issue"):
+        adapter.invoke("review", clean)
+
+
+def test_a_failed_draft_back_in_the_shared_queue_is_drafted_with_its_failure_note(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The next drafter is briefed with each earlier counted failure as its code and evidence,
+    before the task; a first draft carries no brief."""
+    adapter, repo, _ = repository
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    monkeypatch.setattr(adapter, "gate", _no_gate)
+    p = payload()
+    p["failures"] = ["draft refused before push: draft checks red: lint red | failing: Ruff check"]
+    p.update(adapter.invoke("draft", p))
+    prompt = git(repo, "show", p["head"] + ":example.txt")
+    note = prompt.index("An earlier draft of this issue failed")
+    assert note < prompt.index("- failed checks_red: draft refused before push: draft checks red: lint red") \
+        < prompt.index('"acceptance"')
+    assert "earlier draft" not in adapter.earlier("codex", []) + adapter.earlier("codex", None)
+
+
+def test_a_failure_note_carrying_a_private_fact_is_withheld_from_a_public_only_model(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A private fact in an earlier failure never turns the item away from a public lane: the brief
+    keeps the code and withholds the evidence, and the draft goes ahead."""
+    adapter, _, _ = repository
+    p = public_only(adapter)
+    p["failures"] = [f"draft: adapter command failed: Traceback {BOX}/gate.py line 3"]
+    monkeypatch.setattr(adapter, "gate", _no_gate)
+    told: list[str] = []
+
+    def fake_native_call(
+        _name: str,
+        tree: Path,
+        prompt: str,
+        _payload: dict[str, Any],
+        _step: str,
+        timeout: float | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        del timeout
+        told.append(prompt)
+        Path(tree, "example.txt").write_text("after\n")
+        return "", {}
+
+    monkeypatch.setattr(adapter, "native_call", fake_native_call)
+    assert SHA.fullmatch(adapter.invoke("draft", p)["head"])
+    assert BOX not in told[0]
+    assert "- failed draft_failed (evidence withheld from a public-only model" in told[0]
+
+
+def test_non_object_budget_result_raises_type_error(repository: Repository) -> None:
+    adapter, _, _ = repository
+    adapter.config["budget_command"] = [sys.executable, "-c", "print('[]')"]
+    with pytest.raises(TypeError, match="invalid budget result"):
+        adapter.budget(["codex"])

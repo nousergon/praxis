@@ -1,0 +1,291 @@
+"""Shared fakes, fixtures and helpers for the adapter tests (`test_adapters_*.py`).
+
+Real local Git repositories exercise landing, not mocked Git return values."""
+import json
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_runner import MODELS
+
+from praxis.adapters import (
+    GitAdapters,
+)
+from praxis.credit import CreditClient
+from praxis.github import GitHubError
+
+Repository = tuple[GitAdapters, Path, Path]
+
+
+class _StubCreditClient(CreditClient):
+    def __init__(self, handler: Callable[[list[dict[str, Any]]], dict[str, Any]]) -> None:
+        super().__init__(
+            lambda _args, _text="": "{}",
+            {"max_tokens": 1, "reserve_microusd": 1},
+            plan="test",
+            source="praxis-test",
+            family="anthropic",
+            timeout=1,
+            emit=lambda _event: None,
+        )
+        self._handler = handler
+
+    def send(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        run_id: str,
+        step: str,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        del run_id, step, tools, tool_choice
+        return self._handler(messages)
+
+
+def no_gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path) -> None:
+    return None
+
+
+def stub_client(
+    adapter: GitAdapters,
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Callable[[list[dict[str, Any]]], dict[str, Any]],
+) -> None:
+    def get_client(_name: str, _payload: dict[str, Any] | None = None, *,
+                   deadline: float = float("inf")) -> CreditClient:
+        return _StubCreditClient(handler)
+
+    monkeypatch.setattr(adapter, "client", get_client)
+
+
+class FakeGitHub:
+    """A fake GitHub transport: the calls it received, and the states a test asks it to answer."""
+    PULL = 7
+    URL = "https://github.example.test/example/project/pull/7"
+
+    def __init__(self, state: str = "open", *, mergeable_now: bool = False,
+                 graphql_errors: list[str] | None = None, graphql_raises: bool = False,
+                 head: str = "b" * 40, auto_merge_on: bool = False, pull_answer: object = None,
+                 rules: tuple[str, ...] = ("checks",), classic: tuple[str, ...] = (),
+                 runs: tuple[tuple[str, str], ...] = ()) -> None:
+        #: The base branch's required checks: from its rulesets, from classic protection, and the
+        #: head's check runs as (name, conclusion).
+        self.rules, self.classic, self.runs = rules, classic, runs
+        #: GitHub's answer to a pull request read, when a test sets it.
+        self.pull_answer = pull_answer
+        self.state = state
+        #: The pull request's current head commit.
+        self.head = head
+        #: GitHub's refusal messages for auto-merge, or a transport failure on the call.
+        self.graphql_errors = graphql_errors
+        self.graphql_raises = graphql_raises
+        #: GitHub's answer to auto-merge on a pull request that can already merge.
+        self.mergeable_now = mergeable_now
+        self.auto_merge: dict[str, Any] | None = (
+            {"enabled_at": "2026-01-01T00:00:00Z"} if auto_merge_on else None)
+        self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
+        #: GitHub's `mergeable` answer (None: not computed yet) and the pull request's comments.
+        self.mergeable: bool | None = None
+        self.comments: list[dict[str, Any]] = []
+        #: What happens while auto-merge is turned off: nothing, the pull request merges, or a writer
+        #: pushes a new head.
+        self.on_disable = ""
+        #: Whether the merge queue holds the open pull request (its timeline's last queue event).
+        self.queued = True
+
+    def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        self.calls.append((method, path, body))
+        comments = f"/repos/example/project/issues/{self.PULL}/comments"
+        if method == "POST" and path == comments:
+            assert body is not None
+            self.comments.append({"body": body["body"]})
+            return self.comments[-1]
+        if method == "GET" and path.startswith(comments + "?"):
+            return self.comments
+        if method == "POST" and path == "/repos/example/project/pulls":
+            return {"number": self.PULL, "html_url": self.URL, "state": "open"}
+        if method == "POST" and path == f"/repos/example/project/issues/{self.PULL}/labels":
+            assert body is not None
+            return [{"name": name} for name in body["labels"]]
+        disabling = bool(body) and "disablePullRequestAutoMerge" in str((body or {}).get("query"))
+        if method == "POST" and path == "/graphql" and disabling:
+            self.auto_merge = None
+            if self.on_disable == "merges":
+                self.state = "merged"
+            elif self.on_disable == "head_moves":
+                self.head = "c" * 40
+            elif self.on_disable == "rearmed":
+                self.auto_merge = {"enabled_at": "2026-01-01T00:03:00Z"}
+            elif self.on_disable == "cleans":
+                self.mergeable = True
+            return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
+        if method == "POST" and path == "/graphql":
+            if self.graphql_raises:
+                raise GitHubError("HTTP 502", 502)
+            if self.graphql_errors is not None:
+                return {"errors": [{"message": message} for message in self.graphql_errors]}
+            if self.mergeable_now:
+                return {"errors": [{"message": "Pull request Pull request is in clean status"}]}
+            self.auto_merge = {"enabled_at": "2026-01-01T00:00:00Z"}
+            return {"data": {"enablePullRequestAutoMerge": {"pullRequest": {
+                "autoMergeRequest": {"enabledAt": "2026-01-01T00:00:00Z"}}}}}
+        if method == "PUT" and path == f"/repos/example/project/pulls/{self.PULL}/merge-async":
+            return {"status": "enqueued"}
+        if method == "GET" and "/timeline" in path:
+            if not self.queued and self.state != "ejected":
+                return []
+            return [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"},
+                    *([{"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:01:00Z"}]
+                      if self.state == "ejected" else [])]
+        if method == "GET" and "/rules/branches/main" in path:
+            return [{"type": "required_status_checks", "parameters": {"required_status_checks": [
+                {"context": name} for name in self.rules]}}] if self.rules else []
+        if method == "GET" and path == "/repos/example/project/branches/main":
+            return {"protection": {"required_status_checks": {"contexts": list(self.classic)}}}
+        if method == "GET" and "/statuses?" in path:
+            return []
+        if method == "GET" and "/check-runs" in path:
+            return {"total_count": len(self.runs), "check_runs": [
+                {"name": name, "status": "completed", "conclusion": result} for name, result in self.runs]}
+        if method == "GET" and "/pulls/" in path and self.pull_answer is not None:
+            return None if self.pull_answer == "null" else self.pull_answer
+        if method == "GET" and "/pulls/" in path:
+            merged = self.state == "merged"
+            return {"state": "closed" if self.state == "closed" else "open", "merged": merged,
+                    "mergeable": self.mergeable,
+                    "merged_at": "2026-01-01T00:02:00Z" if merged else None, "node_id": "PR_node7",
+                    "auto_merge": self.auto_merge, "head": {"sha": self.head}, "base": {"ref": "main"}}
+        return {}
+
+
+def git(path: Path | str, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+
+#: A landing gate's documents (`records.GateDocument`), as a fake gate prints them on stdout.
+GREEN_DOCUMENT = json.dumps({"outcome": "green", "steps": ["test"]})
+
+
+GREEN = f"print({GREEN_DOCUMENT!r})"
+
+
+def red_document(detail: str, step: str = "tests") -> str:
+    return json.dumps({"outcome": "red", "failed_step": step, "detail": detail})
+
+
+@pytest.fixture
+def repository(tmp_path: Path) -> Repository:
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    repo = tmp_path / "checkout"
+    subprocess.run(["git", "clone", str(remote), str(repo)], check=True, capture_output=True)
+    git(repo, "config", "user.email", "test@example.invalid")
+    git(repo, "config", "user.name", "Test")
+    (repo / "example.txt").write_text("before\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "initial")
+    git(repo, "branch", "-M", "main")
+    git(repo, "push", "origin", "main")
+    git(repo, "push", "origin", "main:stage")
+    config: dict[str, Any] = {
+        "repositories": {"example/project": str(repo)}, "worktrees": str(tmp_path / "worktrees"),
+        "models": {**MODELS, "codex": {**MODELS["codex"], "draft_argv": [sys.executable, "-c",
+                   "from pathlib import Path; Path('example.txt').write_text('after\\n')"]}},
+        "routes": {"example/project": {"base": "stage", "target": "stage",
+                                       "check": [sys.executable, "-c", GREEN]}},
+        "budget_command": [sys.executable, "-c", 'print(\'{"allowed": true}\')'],
+        "timeout_seconds": 20, "step_seconds": 600,
+        "trace_spool": str(tmp_path / "traces"),
+        "policy_command": [sys.executable, "-c",
+                           "import json,sys; p=json.load(sys.stdin); "
+                           "print(json.dumps(dict(allowed=True,head=p[\"head\"])))"],
+    }
+    adapter = GitAdapters(config)
+    adapter.github = FakeGitHub()
+    return adapter, repo, remote
+
+
+def payload() -> dict[str, Any]:
+    return {"repo": "example/project", "issue": 1, "claim": "test-claim", "lane": "codex",
+            "specification": {"files": ["example.txt"], "checks": ["test"], "complexity": "low",
+                              "acceptance": ["File has the new value"]}}
+
+
+RED_GATE = [sys.executable, "-c",
+            f"print({red_document('FAILED tests/test_x.py::test_y - assert 1 == 2')!r}); exit(1)"]
+
+
+def credit_model(
+    adapter: GitAdapters,
+    monkeypatch: pytest.MonkeyPatch,
+    replies: list[dict[str, Any]],
+    seen: list[list[dict[str, Any]]] | None = None,
+) -> None:
+    def handle(messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if seen is not None:
+            seen.append(json.loads(json.dumps(messages)))
+        return replies.pop(0)
+
+    stub_client(adapter, monkeypatch, handle)
+
+
+WRITE: dict[str, Any] = {
+    "stop_reason": "tool_use",
+    "content": [{"type": "tool_use", "id": "w", "name": "write_file",
+                 "input": {"path": "example.txt", "content": "credit change"}}],
+}
+
+
+FINISH: dict[str, Any] = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}
+
+
+def events(text: str) -> list[str]:
+    """A CLI drafter's event stream whose final answer is `text`."""
+    rows = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+            {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}]
+    return [sys.executable, "-c", "import json; [print(json.dumps(r)) for r in " + repr(rows) + "]"]
+
+
+CLOSE_TOOL = [sys.executable, "-c", "import json, sys; from pathlib import Path; "
+              "request = json.load(sys.stdin); "
+              "Path('../closed.json').write_text(json.dumps(request)); "
+              "print(json.dumps({'closed': True, 'comment_url': 'https://example.invalid/c/1'}))"]
+
+
+JOB = "to_agent: split (token_limit): draft refused before push: draft response hit the output token limit"
+
+
+SPLIT: dict[str, Any] = {"action": "split", "reason": "two halves", "issues": [
+    {"title": "Return the total", "changes": {"example.txt": "Write the total on line 1"}, "inputs": [],
+     "acceptance": {"kind": "file", "target": "example.txt", "expected": "line 1 equals 42"}},
+    {"title": "Check the input", "changes": {"test_x.py": "Test zero is a valid input"}, "inputs": [],
+     "acceptance": {"kind": "test", "target": "test_x.py::test_zero", "expected": "passes"}}]}
+
+
+def agent_job(adapter: GitAdapters, answer: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A codex agent job on the stopped item, its answer `answer`; the payload and the draft result."""
+    adapter.config.update(close_command=CLOSE_TOOL)
+    rows = [{"type": "item.completed", "item": {"type": "agent_message", "text": answer}},
+            {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}]
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c", (
+        "import json, sys; from pathlib import Path; Path('../prompt.txt').write_text(sys.stdin.read()); "
+        "[print(json.dumps(r)) for r in " + repr(rows) + "]")]
+    p = payload()
+    p.update(lane="codex", run_id="test-run", tracker_repo="tracker", tracker_issue=1, job=JOB)
+    return p, adapter.invoke("draft", p)
+
+
+BOX = "/srv/example-box"
+
+
+def public_only(adapter: GitAdapters) -> dict[str, Any]:
+    """`codex` as a public-only model, the item's target listed public, and an operator box path."""
+    adapter.models["codex"]["visibility"] = ["public"]
+    adapter.config.update(public_repos=["example/project"], publication_patterns={"box path": BOX})
+    p = payload()
+    p["specification"] = {**p["specification"], "target_repo": "example/project"}
+    return p
