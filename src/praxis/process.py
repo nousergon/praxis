@@ -344,10 +344,22 @@ def start_workers(
     return held
 
 
+def working_set(group: Path) -> int:
+    """A cgroup's working set as kubelet and cAdvisor compute it for eviction: `memory.current`
+    less the reclaimable `inactive_file` page cache in `memory.stat`. An unreadable stat, or one
+    without `inactive_file`, counts the whole of `memory.current`: never more room than known."""
+    current = int((group / "memory.current").read_text())
+    try:
+        found = re.search(r"(?m)^inactive_file ([0-9]+)$", (group / "memory.stat").read_text())
+    except OSError:
+        found = None
+    return current if found is None else max(0, current - int(found[1]))
+
+
 def memory_room(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc")) -> int:
     """Bytes a new slot may use: the least headroom of this process's cgroup v2 and each ancestor
-    that sets `memory.max` (systemd's `MemoryMax=` on the service or its `Slice=`), bounded by the
-    kernel's `MemAvailable`. Unknown is no room."""
+    that sets `memory.max` (systemd's `MemoryMax=` on the service or its `Slice=`), less its
+    `working_set`, bounded by the kernel's `MemAvailable`. Unknown is no room."""
     try:
         rows = (proc / "self" / "cgroup").read_text().splitlines()
         line = next(row for row in rows if row.startswith("0::"))
@@ -359,7 +371,7 @@ def memory_room(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/
         while group.is_relative_to(cgroup_root) and group != cgroup_root:
             limit = (group / "memory.max").read_text().strip() if (group / "memory.max").exists() else "max"
             if limit != "max":
-                room = min(room, int(limit) - int((group / "memory.current").read_text()))
+                room = min(room, int(limit) - working_set(group))
             group = group.parent
         return max(0, room)
     except (OSError, ValueError, StopIteration):
