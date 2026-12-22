@@ -1465,7 +1465,9 @@ class Ledger:
         rows never spend one headroom twice. A hold for all (a draft) takes `share`, the source's
         own draft slots, an equal part of what the source's slots may spend: min(left, (left + the
         source's live holds) / share), so a draft never holds what the drafts started beside it need
-        to make their first call. On the source's daily line that is an exact split; on a shared
+        to make their first call; but never less than the meter's `max_call_usd` (one worst-case
+        request) while that is left, so a share too small for any request still lets one draft send
+        and the others wait. On the source's daily line that is an exact split; on a shared
         period line it can only under-allocate, since every hold is capped at `left` under the line's
         lock. Before the row's `uncapped_until` the headroom is
         unbounded (budget.spend_allowed), so a hold records nothing: there is no line to share,
@@ -1500,8 +1502,10 @@ class Ledger:
             verdict = spend_allowed(meter, own[0], now, own_today=own[1], daily_usd=daily_usd,
                                     uncapped_until=uncapped_until)
             if hold is not None and verdict["allowed"] is True:
-                left = verdict["left_usd"]
-                held = min(left, (left + holds) / share if hold[1] is None else hold[1])
+                left, most = verdict["left_usd"], meter.get("max_call_usd")
+                # A draft's share is never below one worst-case request: else no slot could ever send.
+                floor = most if type(most) in (int, float) else 0.0
+                held = min(left, max((left + holds) / share, floor) if hold[1] is None else hold[1])
                 cur.execute("""UPDATE praxis.issue_ledger SET hold_source=%s,hold_usd=%s
                     WHERE claim_token=%s AND holder=%s AND lease_until>now() RETURNING issue""",
                             (source, 0.0 if verdict["uncapped"] else held, hold[0], ENGINE))

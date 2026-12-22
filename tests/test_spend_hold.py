@@ -189,11 +189,11 @@ def test_an_uncapped_row_reviews_with_unbounded_headroom_and_no_hold(ledger: Led
     assert adapters.left == {"gemini": pytest.approx(3.0)} and held(ledger) == [0.0]
 
 
-def drafting_slot(ledger: Ledger) -> Runner:
+def drafting_slot(ledger: Ledger, **changes: object) -> Runner:
     """A worker slot of a model configured with three draft slots, admitted on its dollar line."""
     runner = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, drafters=["codex"],
                     reviewers=["gemini"], draft_slots={"gemini": 3})
-    runner.meters["gemini"] = (meter(), datetime.now(UTC))
+    runner.meters["gemini"] = (meter(**changes), datetime.now(UTC))
     return runner
 
 
@@ -207,7 +207,7 @@ def test_concurrent_drafts_each_hold_a_share_of_the_line(ledger: Ledger) -> None
 
     def slot(claim: Claim | None) -> float:
         assert claim is not None
-        runner = drafting_slot(ledger)
+        runner = drafting_slot(ledger, max_call_usd=1.0)  # one request fits in a share
         start.wait()
         return runner.hold("gemini", "draft", claim.token)
 
@@ -223,3 +223,20 @@ def test_a_review_holds_its_call_bound_not_a_share(ledger: Ledger) -> None:
     # A review's one request needs its whole 3.00 bound; a third of the 5.00 line could never send it.
     assert drafting_slot(ledger).hold("gemini", "review", claim.token) == pytest.approx(3.0)
     assert held(ledger) == pytest.approx([0.0, 3.0])
+
+
+def test_a_share_below_one_request_still_lets_one_draft_send(ledger: Ledger) -> None:
+    """2.40 left, three slots and a first request bounded at 1.01: an equal share of 0.80 could never
+    send it, so every claim would be unclaimed on every tick and every day. A draft holds at least
+    one worst-case request; the slots beside it hold what is left, and one that cannot send waits."""
+    for number in (1, 2, 3):
+        ledger.admit(issue(number))
+    claims = [ledger.claim(60) for _ in range(3)]
+    grants: list[float] = []
+    for claim in claims:
+        assert claim is not None
+        verdict = ledger.spend(meter(max_call_usd=1.01), source="praxis-gemini", daily_usd=2.4,
+                               now=datetime.now(UTC), hold=(claim.token, None), share=3)
+        grants.append(float(verdict["held_usd"]))
+    assert grants == pytest.approx([1.01, 1.01, 0.38])
+    assert sum(held(ledger)) == pytest.approx(2.4)  # never more than the line's headroom
