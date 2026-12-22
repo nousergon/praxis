@@ -313,6 +313,23 @@ def credential_failure(exc: BaseException) -> CredentialFailure | None:
     return None
 
 
+#: How Git reports a push the remote refused for what was pushed (a protected-branch rule, a ruleset
+#: or a pre-receive policy on the diff): the one mark that a failed push is the draft's, not the runner's.
+REMOTE_REJECTED = "[remote rejected]"
+
+
+def runner_fault(exc: BaseException) -> bool:
+    """Deterministic: whether a failure raised in Praxis's own draft code is the runner's, so it says
+    nothing about the draft. That is Praxis's own Git process failing (a fetch, a commit, or a push
+    that never reached or never authenticated to the remote) or the OS (a missing tool, a full disk).
+    A push the remote refused for its content (`REMOTE_REJECTED`) is the draft's; a credential the
+    helper refused or could not mint keeps its own codes (`credential_failure`); a provider's
+    URLError is the model call's, never the runner's. Decided by where it failed, never by model text."""
+    if isinstance(exc, CommandFailed):
+        return exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail
+    return isinstance(exc, OSError) and not isinstance(exc, urllib.error.URLError)
+
+
 @contextmanager
 def locked(path: Path) -> Generator[None, None, None]:
     # Parallel worker slots share one repository checkout; two concurrent fetches of one ref

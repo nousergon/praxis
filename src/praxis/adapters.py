@@ -46,7 +46,7 @@ from praxis.github import (
     update_parent,
 )
 from praxis.github import Transport as GitHubTransport
-from praxis.ledger import SHA, code
+from praxis.ledger import RUNNER_FAILED, SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
     CLOSING_SECONDS,
@@ -54,6 +54,7 @@ from praxis.process import (
     GATE_NOT_STARTED,
     GATE_STARTED,
     REFUSAL_CHARS,
+    REMOTE_REJECTED,
     STDOUT_BYTES,
     STEP_END,
     TAIL_CHARS,
@@ -65,6 +66,7 @@ from praxis.process import (
     Refusal,
     child_environment,
     credential_event,
+    failure_summary,
     failure_tail,
     helper_program,
     locked,
@@ -72,6 +74,7 @@ from praxis.process import (
     release_tools,
     reserve,
     run_step,
+    runner_fault,
 )
 from praxis.publication import decide, sent
 from praxis.records import (
@@ -856,6 +859,8 @@ class GitAdapters:
         self.deadline = self.cutoff = self.closing_cutoff = float("inf")
         #: The step and run its children's log lines name (`child_line`).
         self.step, self.run_id = "", ""
+        #: Where the draft stands (fetch, draft, commit, push): a runner failure's stage (`draft`).
+        self.at = ""
         #: Each drafted tree's gate run: what is red ("" when green), and its document's refusal code.
         self.verdicts: dict[str, tuple[str, GateRefusal | None, GateReasonCode | None]] = {}
         #: The refusal code of the gate run `draft_checks` last returned, if its document proved none.
@@ -1207,8 +1212,28 @@ class GitAdapters:
     def draft(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Every drafter, one contract: the model drafts, the runner commits and runs the route's
         landing gate, and only a green draft is pushed. A drafter that can continue (the tool loop)
-        gets the red output back to fix; any other is a needs_fix naming the red checks."""
-        self.cutoff = self.deadline
+        gets the red output back to fix; any other is a needs_fix naming the red checks.
+
+        A failure of the runner itself (`process.runner_fault`), wherever the draft stood (`self.at`),
+        says nothing about the item: it goes back to ready and the lane holds, named by that stage
+        for the setup-hold alarm, and never reaches a drafter as a prior failure (2026-12-22: a push
+        without a credential helper was fed to the retry, whose drafter answered spec_blocked). A
+        push the remote refused for its content is the draft's own failure."""
+        try:
+            return self.drafting(payload)
+        except Exception as exc:
+            summary = failure_summary(exc)
+            if isinstance(exc, CommandFailed) and self.at == "push" and REMOTE_REJECTED in exc.detail:
+                return {"drafted": False, "pushed": False, "reason": "draft branch push rejected by GitHub: "
+                        + summary}
+            if not runner_fault(exc):
+                raise
+            return {"drafted": False, "pushed": False, "unclaim": True, "setup": self.at,
+                    "family": self.models[payload["lane"]]["family"],
+                    "reason": f"{RUNNER_FAILED}{self.at}: {summary}"}
+
+    def drafting(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self.cutoff, self.at = self.deadline, "fetch"
         if adoption := payload["specification"].get("adopt"):
             return self.adopt(payload, adoption)
         name = payload["lane"]
@@ -1265,6 +1290,7 @@ class GitAdapters:
         files = payload["specification"]["files"]
         family = spec["family"]
         why, note, answer = "", "", ""
+        self.at = "draft"
         try:
             if spec["transport"] == "cli":
                 output = self.send_back(name, tree, told, payload, base, files, unpushable, checks)
@@ -1288,6 +1314,7 @@ class GitAdapters:
             return {"drafted": False, "pushed": False, "unclaim": True, "family": family,
                     "reason": str(exc) if isinstance(exc, SpendShareClosed) else f"credit closed: {exc}"}
         self.cutoff = self.closing_cutoff  # The closing work's children run to the step's end.
+        self.at = "commit"
         if why.startswith(DEADLINE):
             # Keep any earlier gate findings as evidence, outside the reason the ledger classifies.
             outcome = {"drafted": False, "pushed": False, "family": family, "reason": DEADLINE}
@@ -1342,6 +1369,7 @@ class GitAdapters:
             why += note
             return {"drafted": False, "pushed": False, "reason": why, "family": family, **refused}
         head = self.git(tree, "rev-parse", "HEAD")
+        self.at = "push"
         try:
             self.git(tree, "push", "origin", f"HEAD:refs/heads/{branch}")
         except CommandFailed:

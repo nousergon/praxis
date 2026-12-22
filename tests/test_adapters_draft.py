@@ -485,6 +485,55 @@ def test_a_draft_push_failing_on_a_missing_credential_helper_is_a_setup_hold_not
                                 f"credential.helper does not resolve to an executable: {helper}")
 
 
+def test_a_push_failing_for_a_runner_fault_is_a_setup_hold_never_fed_to_the_next_drafter(
+        repository: Repository, ledger: Ledger) -> None:
+    """2026-12-22: a draft push failed on the runner's own Git (its credential helper was gone), the
+    item went needs_fix with that push error, and its retry's drafter, told it as a prior failure,
+    answered spec_blocked. A push that never reached the remote is the runner's: the item goes back
+    to ready uncounted, the lane holds under the stage's name, and no drafter ever reads it."""
+    adapter, repo, remote = repository
+    git(repo, "config", "remote.origin.pushurl", str(repo.parent / "unreachable.git"))
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["pushed"] is False and result["setup"] == "push"
+    assert result["reason"].startswith("runner failed at the draft: push: CommandFailed: git exited 128: ")
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+    assert code(result["reason"]) == "setup_failed"
+
+    class Pushless(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return dict(result) if step == "draft" else super().invoke(step, payload)
+
+    ledger.admit(issue())
+    run = Runner(ledger, Pushless(), lease_seconds=60, models=MODELS)
+    assert run.once() == "setup_hold" and run.reason == result["reason"]
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "ready" and not [h for h in row["history"] if h["stage"] == "needs_fix"]
+    claim = ledger.claim(60, lane="claude-api")
+    assert claim is not None and claim.failures == () and claim.runner_faults == (result["reason"],)
+
+
+def test_a_push_the_remote_rejects_for_its_content_stays_a_draft_failure(repository: Repository) -> None:
+    """A remote's policy on the pushed diff (a pre-receive hook, a protected-branch rule) refuses the
+    draft, not the runner: it is the draft's needs_fix, never a setup hold."""
+    adapter, _, remote = repository
+    hook = remote / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'policy refuses this diff' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    result = adapter.invoke("draft", payload())
+    assert "unclaim" not in result and result["pushed"] is False
+    assert result["reason"].startswith("draft branch push rejected by GitHub: CommandFailed: git exited 1: ")
+    assert "[remote rejected]" in result["reason"] and code(result["reason"]) == "draft_failed"
+
+
+def test_a_missing_drafting_tool_is_a_setup_hold_not_an_item_failure(repository: Repository) -> None:
+    """A drafter CLI the box does not have fails before any model ran: the runner's fault, held."""
+    adapter, repo, _ = repository
+    adapter.models["codex"]["draft_argv"] = [str(repo.parent / "missing-cli")]
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["setup"] == "draft"
+    assert result["reason"] == "runner failed at the draft: draft: FileNotFoundError"
+
+
 def test_parallel_slots_take_the_checkout_lock_in_turn(tmp_path: Path) -> None:
     import threading
     import time

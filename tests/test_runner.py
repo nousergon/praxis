@@ -1125,6 +1125,65 @@ def test_a_setup_failure_or_a_push_without_a_runnable_helper_returns_the_item_an
     assert Runner(ledger, Adapters(), lease_seconds=60, models=MODELS).once() == "landed"
 
 
+#: The chain error an earlier runner recorded, as `draft_failed`, for a push its credential helper
+#: could not authenticate (2026-12-22): the runner's failure, under a counted code.
+RUNNER_PUSH = ("draft: adapter command failed: python exited 1: CommandFailed: git exited 128: "
+               "git: 'credential-github-app' is not a git command. | fatal: could not read Username")
+
+
+def test_a_spec_blocked_answer_to_only_runner_failures_requeues_uncounted(ledger: Ledger) -> None:
+    """2026-12-22: three items whose only failure was the runner's push stopped for a rewrite when
+    their retry's drafter answered spec_blocked ("restore the runner's credential helper"). Such an
+    answer is read as one more runner failure, once per item: the item goes back to ready uncounted
+    and the lane holds. A second spec_blocked answer stands, so a real block still stops the item."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    ledger.advance(ledger.claim(60, lane="gemini") or pytest.fail("no claim"), "needs_fix",
+                   reason=RUNNER_PUSH, reason_code="draft_failed")
+    assert requeue(ledger, keys, reason="retry", before=later()) == 1
+    blocked = "spec_blocked: the drafter says blocked: restore the runner's credential helper"
+
+    class Blocked(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                assert payload["failures"] == []  # the runner's failure never reaches a drafter
+                return {"drafted": False, "pushed": False, "family": "openai", "reason": blocked}
+            return super().invoke(step, payload)
+
+    run = Runner(ledger, Blocked(), lease_seconds=60, models=MODELS)
+    assert run.once() == "setup_hold"
+    assert run.reason == "runner failed at the draft: spec_blocked: the drafter says blocked: " \
+                         "restore the runner's credential helper"
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "ready" and code(run.reason) == "setup_failed"
+    assert run.once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix" and row["history"][-1]["reason_code"] == "spec_blocked"
+
+
+def test_draft_and_release_log_lines_carry_the_issue_ref_and_reason_code(
+    ledger: Ledger, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """2026-12-22: a runner failure went unseen for 80 minutes because the draft and release lines
+    carried only a run id. Each now names the item (repo#issue) and the reason code."""
+    ledger.admit(issue())
+
+    class Held(Adapters):
+        commands: ClassVar[dict[str, list[str]]] = {"state": ["fake"], "release": ["fake"]}
+
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                return {"drafted": False, "pushed": False, "unclaim": True, "setup": "push",
+                        "family": "openai", "reason": "runner failed at the draft: push: OSError"}
+            return {} if step == "release" else super().invoke(step, payload)
+
+    assert Runner(ledger, Held(), lease_seconds=60, models=MODELS).once() == "setup_hold"
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    steps = {line["step"]: line["outcome"] for line in lines}
+    assert steps["draft example/project#1"] == "ok setup_failed"
+    assert steps["release example/project#1"] == "ok setup_hold setup_failed"
+
+
 def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(
     ledger: Ledger, tmp_path: Path
 ) -> None:

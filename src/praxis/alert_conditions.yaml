@@ -7,7 +7,8 @@ praxis-setup-hold:
   each: true
   above: 0
   dedup_minutes: 60
-  action: The items stayed ready and their lanes are held; fix the box checkout or Git credential.
+  action: The runner itself failed at the named stage, so the items stayed ready uncounted and their
+    lanes are held; fix the box's checkout, Git credential, network or tools.
 praxis-budget-80:
   metric: budget_used_pct
   each: true
