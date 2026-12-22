@@ -1,6 +1,7 @@
 """GitHub's own failures (a rate limit, a server error) are the runner's, never an item's."""
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import pytest
@@ -78,7 +79,36 @@ def test_a_server_error_while_opening_a_pull_request_stays_an_uncertain_landing(
 
 def test_a_slot_rests_until_github_says_to_call_again() -> None:
     waits: list[float | None] = []
-    passes = iter([("setup_hold", NOW + 3600.0), ("idle", NOW + 1.0)])
-    work(lambda: next(passes), lane="m", stop=lambda: len(waits) == 2, wait=waits.append,
-         clear=lambda: None, log=lambda _outcome, _fields: None, clock=lambda: NOW)
+    now = [NOW]
+    passes = iter([("setup_hold", NOW + 3600.0), ("idle", NOW + 3601.0)])
+
+    def wait(seconds: float | None) -> None:
+        waits.append(seconds)
+        now[0] += seconds or 0.0
+
+    work(lambda: next(passes), lane="m", stop=lambda: len(waits) == 2, wait=wait,
+         clear=lambda: None, log=lambda _outcome, _fields: None, clock=lambda: now[0])
     assert waits == [3600.0, 1.0] and PAUSES["setup_hold"] == 900.0
+
+
+def test_an_intake_wake_during_a_github_cooldown_does_not_start_a_pass_before_retry_at() -> None:
+    """A wake (the tick's SIGUSR1) that lands during the rate-limited pass ends only that wait: the
+    slot waits again until GitHub's retry time, and only then passes."""
+    wake = threading.Event()
+    now = [NOW]
+    starts: list[float] = []
+
+    def cycle() -> str | tuple[str, float]:
+        starts.append(now[0])
+        if len(starts) == 1:
+            wake.set()  # intake admitted work while this pass was being rate-limited
+            return ("setup_hold", NOW + 3600.0)
+        return "idle"
+
+    def wait(seconds: float | None) -> None:
+        woken = wake.wait(0.01)  # the slot's real event: set means a wake ended the wait early
+        now[0] += 1.0 if woken else (seconds or 0.0)
+
+    work(cycle, lane="m", stop=lambda: len(starts) == 2, wait=wait, clear=wake.clear,
+         log=lambda _outcome, _fields: None, clock=lambda: now[0])
+    assert starts[0] == NOW and starts[1] >= NOW + 3600.0
