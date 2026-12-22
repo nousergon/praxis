@@ -16,7 +16,7 @@ import yaml
 from test_host import CONFIG
 
 from praxis import deploy, host
-from praxis.process import CommandFailed
+from praxis.process import CommandFailed, failure_summary
 from praxis.records import (
     CAP_CEILING,
     CAP_FLOORS,
@@ -639,6 +639,35 @@ def test_a_cap_the_kernel_would_not_enforce_as_written_is_refused(
     with pytest.raises(ValueError) as refused:
         _ = validated(HOST_CONFIG, host.document)
     assert str(refused.value) == refusal
+
+
+@pytest.mark.parametrize("hostile", ["duplicate key", "4301 unquoted digits"])
+def test_a_config_that_does_not_parse_is_refused_without_its_key_or_value(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], hostile: str) -> None:
+    """The real file through the real loader: `config check` and the candidate build both read it
+    with `host.load`. A repeated key's name or an over-long integer's conversion error would reach
+    stderr and the deploy log; only the failure's type and position do."""
+    fake = Host(tmp_path)
+    secret, digits = "hostile-key-text", "9" * 4301
+    fake.spec["caps"] = {"worker": {"high": "3G", "max": "PLACEHOLDER", secret: "1"}}
+    text = yaml.safe_dump(fake.document)
+    if hostile == "duplicate key":
+        line = next(line for line in text.splitlines(keepends=True) if secret in line)
+        text = text.replace(line, line * 2)
+    else:
+        text = text.replace("PLACEHOLDER", digits)
+    path = tmp_path / "config.yaml"
+    _ = path.write_text(text)
+    assert host.main(["--config", str(path), "config", "check"]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    kind = "DuplicateKeyError" if hostile == "duplicate key" else "ValueError"
+    assert error.startswith(f"host configuration unreadable: {kind}")
+    with pytest.raises(ValueError) as refused:
+        _ = host.load(path)
+    logged = failure_summary(refused.value)  # what `deploy` logs for a candidate build it refuses
+    for text_out in (error, str(refused.value), logged):
+        assert secret not in text_out and "9999" not in text_out and "4301" not in text_out
+    assert logged == f"ValueError: {error}"
 
 
 def test_an_unknown_unit_in_caps_is_refused_without_its_name(tmp_path: Path) -> None:
