@@ -122,7 +122,8 @@ class FakeGitHub:
         #: GitHub's `mergeable` answer (None: not computed yet) and the pull request's comments.
         self.mergeable: bool | None = None
         self.comments: list[dict[str, Any]] = []
-        #: What a close request does: closes, finds the pull request merged first, or leaves it open.
+        #: What a close request does: closes, finds the pull request merged first, leaves it open,
+        #: or closes a head pushed after the caller's read.
         self.on_close = "closes"
 
     def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
@@ -135,8 +136,14 @@ class FakeGitHub:
         if method == "GET" and path.startswith(comments + "?"):
             return self.comments
         if method == "PATCH" and path == f"/repos/example/project/pulls/{self.PULL}":
-            assert body == {"state": "closed"}
-            self.state = {"closes": "closed", "merged": "merged", "stays_open": self.state}[self.on_close]
+            assert body in ({"state": "closed"}, {"state": "open"})
+            if body == {"state": "open"}:
+                self.state = "open"
+                return self(("GET"), path)
+            if self.on_close == "head_moves":
+                self.head = "c" * 40
+            self.state = {"closes": "closed", "merged": "merged", "stays_open": self.state,
+                          "head_moves": "closed"}[self.on_close]
             return self(("GET"), path)
         if method == "POST" and path == "/repos/example/project/pulls":
             return {"number": self.PULL, "html_url": self.URL, "state": "open"}
@@ -3597,6 +3604,21 @@ def test_an_interrupted_close_is_confirmed_before_it_counts(repository: Reposito
     with pytest.raises(Exception, match="did not close the conflicting pull request"):
         adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40})
     assert github.comments == [{"body": SUPERSEDED}]
+
+
+def test_a_close_that_caught_a_newly_pushed_head_reopens_it_and_waits(repository: Repository) -> None:
+    """Codex on #163 round 2: GitHub's close takes no expected head, so a corrected head pushed
+    after the dirty read was closed with it and the item was parked for a person with the new work
+    closed. The close's answer shows the moved head: the pull request is reopened and the step
+    raises, so the item waits and the next pass reads the new head."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),))
+    github.mergeable, github.on_close = False, "head_moves"
+    adapter.github = github
+    with pytest.raises(Exception, match="head moved"):
+        adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40})
+    assert github.state == "open"
+    assert ("PATCH", "/repos/example/project/pulls/7", {"state": "open"}) in github.calls
 
 
 def test_a_dirty_pr_ejected_from_the_merge_queue_is_closed_as_superseded(repository: Repository) -> None:
