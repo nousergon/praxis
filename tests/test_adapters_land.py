@@ -9,7 +9,7 @@ import pytest
 from adapter_support import SPLIT, FakeGitHub, Repository, agent_job, git, payload, update_merge
 from adapter_support import repository as repository
 
-from praxis.github import ENABLE_AUTO_MERGE, SUPERSEDED, GitHubError
+from praxis.github import ENABLE_AUTO_MERGE, SUPERSEDED, GitHubError, HoldUnconfirmed
 from praxis.process import Refusal
 
 #: A landing's recorded red lines when its exact range crosses none (`policy.landing_red_lines`).
@@ -65,8 +65,13 @@ def test_the_state_step_reads_the_pull_request_through_github(
     repository: Repository, state: str,
 ) -> None:
     adapter, _, _ = repository
-    adapter.github = FakeGitHub(state=state)
-    assert adapter.invoke("state", {"repo": "example/project", "pull": 7}) == {"state": state}
+    adapter.github = FakeGitHub(state=state, runs=(("checks", "success"),))
+    handed = {"repo": "example/project", "pull": 7, "auto_merge": True, "red_lines": NONE, "head": "b" * 40}
+    assert adapter.invoke("state", handed) == {"state": state}
+    # A held pull request waits for a person: the merge queue's removal of it is no outcome.
+    adapter.github = FakeGitHub(state=state, runs=(("checks", "success"),))
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
+        "state": "open" if state == "ejected" else state}
 
 
 def test_a_missing_github_client_is_a_refusal_before_opening_a_pull_request(
@@ -366,7 +371,8 @@ def test_a_red_line_or_unrequested_landing_is_never_handed_to_auto_merge_by_the_
     adapter.github = github
     assert adapter.invoke("state", {"repo": "example/project", "pull": 7, **payload_extra}) == {
         "state": "open"}
-    assert not [call for call in github.calls if call[1] == "/graphql" or call[0] == "PUT"]
+    assert not [call for call in github.calls
+                if call[0] == "PUT" or "enablePullRequestAutoMerge" in json.dumps(call[2])]
 
 
 def test_any_other_auto_merge_refusal_is_an_error_not_a_merge() -> None:
@@ -436,7 +442,8 @@ def test_a_pending_pull_request_read_makes_at_most_the_calls_serve_budgets(
     from praxis import host
     adapter, _, _ = repository
     adapter.github = github
-    adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True, "head": "b" * 40})
+    adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True, "red_lines": NONE,
+                             "head": "b" * 40})
     assert 0 < len(github.calls) <= host.PULL_READ_CALLS
 
 
@@ -479,8 +486,8 @@ def test_a_conflicted_pr_that_merges_before_its_auto_merge_is_off_settles_merged
     github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
     github.mergeable, github.on_disable = False, "merges"
     adapter.github = github
-    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
-        "state": "merged"}
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
+                                    "red_lines": NONE, "head": "b" * 40}) == {"state": "merged"}
 
 
 def test_a_head_pushed_while_a_conflict_is_acted_on_is_never_closed(repository: Repository) -> None:
@@ -520,8 +527,8 @@ def test_a_conflicted_pr_github_can_still_land_keeps_waiting(repository: Reposit
     github.mergeable, github.queued = False, change == "queued"
     github.on_disable = "" if change == "queued" else change
     adapter.github = github
-    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40})[
-        "state"] != "conflicted"
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
+                                    "red_lines": NONE, "head": "b" * 40})["state"] != "conflicted"
 
 
 def test_a_dirty_pr_ejected_from_the_merge_queue_is_marked_superseded(repository: Repository) -> None:
@@ -909,7 +916,8 @@ def test_an_unmarked_item_whose_diff_crosses_a_red_line_is_not_armed(
     assert opened["body"].endswith(f"\nRed-line: {lines[0]}")
     calls = len(github.calls)
     assert adapter.invoke("state", {**receipt, "head": "b" * 40})["state"] == "open"
-    assert not [call for call in github.calls[calls:] if call[1] == "/graphql" or call[0] == "PUT"]
+    assert not [call for call in github.calls[calls:]
+                if call[0] == "PUT" or "enablePullRequestAutoMerge" in json.dumps(call[2])]
 
 
 @pytest.mark.parametrize("recorded", [{"red_lines": [1]}, {"red_lines": [3]}, {}])
@@ -927,3 +935,25 @@ def test_an_armed_red_line_found_at_state_is_disarmed(
     assert github.auto_merge is None
     assert not [call for call in github.calls if call[0] == "PUT"
                 or "enablePullRequestAutoMerge" in json.dumps(call[2])]
+
+
+def test_a_native_red_line_already_in_the_merge_queue_is_removed_from_it(repository: Repository) -> None:
+    """The native half of `test_a_red_line_already_in_the_merge_queue_is_removed_from_it`: a held
+    pull request the merge queue holds with no auto-merge request is removed from the queue, on
+    GitHub's confirmation, and waits open; unconfirmed, the state step raises `HoldUnconfirmed`."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),))
+    adapter.github = github
+    receipt = {"repo": "example/project", "pull": 7, "auto_merge": False, "red_lines": [1], "head": "b" * 40}
+    assert adapter.invoke("state", receipt)["state"] == "open"
+    assert github.dequeues == 1 and not github.queued
+    refusing = FakeGitHub(state="open", runs=(("checks", "success"),))
+    refusing.dequeue_refused = True
+    adapter.github = refusing
+    with pytest.raises(HoldUnconfirmed):
+        adapter.invoke("state", receipt)
+    merging = FakeGitHub(state="open", runs=(("checks", "success"),))
+    merging.merges_on_dequeue = merging.dequeue_refused = True
+    adapter.github = merging
+    assert adapter.invoke("state", receipt) == {"state": "unapproved_merge",
+                                                "reason": "GitHub merged it while Praxis held it"}

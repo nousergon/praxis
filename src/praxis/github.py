@@ -33,7 +33,8 @@ API = "https://api.github.com"
 #: A pull request's merge state as the ledger acts on it. `open` is still waiting; `checks_red` (a
 #: required check failed) and `unknown` are refusals, never a landing; `conflicted` was marked
 #: superseded, its auto-merge off, because it could not take its base.
-PullState = Literal["merged", "closed", "ejected", "checks_red", "conflicted", "open", "unknown"]
+PullState = Literal["merged", "closed", "ejected", "checks_red", "conflicted", "open", "unknown",
+                    "unapproved_merge"]
 #: The comment on a pull request which conflicts with its base: Praxis turned its auto-merge off and
 #: drafts the item again; posted once, so a retried pass does not repeat it.
 SUPERSEDED = "superseded: merge_conflicted"
@@ -249,6 +250,70 @@ def stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
     if (not _is_dict(answer) or answer.get("errors") or not _is_dict(request)
             or "autoMergeRequest" not in request or request["autoMergeRequest"] is not None):
         raise GitHubError("GitHub did not turn off auto-merge")
+
+
+#: Takes a pull request out of its branch's merge queue (GraphQL only: REST has no dequeue).
+DEQUEUE_PULL_REQUEST = ("mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) "
+                        "{ mergeQueueEntry { id } } }")
+
+
+class HoldUnconfirmed(GitHubError):
+    """GitHub did not confirm that a held pull request is out of its merge: the hold is not done,
+    so the state step fails, the item keeps waiting and `merge_hold_unconfirmed` pages."""
+
+
+#: The state a held pull request reads when GitHub merged it while Praxis held it, or after a hold
+#: GitHub never confirmed: a red line, or an unclassified range, landed with no person's approval.
+UNAPPROVED_MERGE = "unapproved_merge"
+
+
+def hold(transport: Transport, *, repo: str, number: int, pull: dict[str, Any]) -> bool:
+    """Take an open pull request away from every way GitHub merges it on its own: its auto-merge
+    turned off (`stop_auto_merge`) and, when its merge queue holds it (the asynchronous merge enqueues
+    with no auto-merge request to turn off), removed from that queue. Done only on GitHub's own
+    answers; anything else raises `HoldUnconfirmed`. Returns True when GitHub merged the pull request
+    while it was being held, read again after any step that acted or failed: a held pull request
+    that landed with no person's approval, which is never reported held. One already merged when
+    read is not held here: the caller's state read settles it."""
+    if pull.get("merged") is True:
+        return False
+    acted = _is_dict(pull.get("auto_merge"))
+    try:
+        stop_auto_merge(transport, pull=pull)
+        if _merge_queue(transport, repo, number) == "queued":
+            acted = True
+            _dequeue(transport, pull)
+    except GitHubError as exc:
+        if _merged_now(transport, repo, number):
+            return True
+        if isinstance(exc, HoldUnconfirmed):
+            raise
+        raise HoldUnconfirmed("GitHub did not confirm the hold", exc.status) from None
+    return acted and _merged_now(transport, repo, number)
+
+
+def _dequeue(transport: Transport, pull: dict[str, Any]) -> None:
+    node = pull.get("node_id")
+    if not isinstance(node, str) or not node:
+        raise HoldUnconfirmed("the pull request was not returned")
+    answer = transport("POST", "/graphql", {"query": DEQUEUE_PULL_REQUEST, "variables": {"id": node}})
+    # Confirmed out only by GitHub's own answer: the mutation's removed queue entry, and no error.
+    data = answer.get("data") if _is_dict(answer) else None
+    removed = data.get("dequeuePullRequest") if _is_dict(data) else None
+    entry = removed.get("mergeQueueEntry") if _is_dict(removed) else None
+    if not _is_dict(answer) or answer.get("errors") or not _is_dict(entry) or not entry.get("id"):
+        raise HoldUnconfirmed("GitHub did not remove the pull request from its merge queue")
+
+
+def _merged_now(transport: Transport, repo: str, number: int) -> bool:
+    """Whether GitHub reports the pull request merged, read now. An unreadable answer is not merged:
+    the caller's hold then stays unconfirmed."""
+    try:
+        read = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+    except GitHubError:
+        return False
+    merged_at = read.get("merged_at") if _is_dict(read) else None
+    return _is_dict(read) and (read.get("merged") is True or (isinstance(merged_at, str) and bool(merged_at)))
 
 
 def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
@@ -481,11 +546,13 @@ UNREAD: object = object()
 
 
 def pull_state(transport: Transport, *, repo: str, number: int,
-               expected_head: str | None = None, pull: object = UNREAD) -> PullState:
+               expected_head: str | None = None, pull: object = UNREAD, held: bool = False) -> PullState:
     """A pull request's state: merged, closed unmerged, ejected from the merge queue, still open, or
-    unknown. Ejection is the last merge-queue timeline event being a removal, not an addition.
-    `pull` is the pull request as the caller already read it, if it did. A head that is not
-    `expected_head` is unknown, whatever else the pull request says."""
+    unknown. Ejection is the last merge-queue timeline event being a removal, not an addition; a
+    `held` pull request (`hold`: never handed to GitHub's merge, waiting for a person) is never
+    graded by the queue, whose removal of it is the hold's own. `pull` is the pull request as the
+    caller already read it, if it did. A head that is not `expected_head` is unknown, whatever else
+    the pull request says."""
     if pull is UNREAD:
         pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
     if not _is_dict(pull):
@@ -501,6 +568,8 @@ def pull_state(transport: Transport, *, repo: str, number: int,
         return "closed"
     if state != "open":
         return "unknown"
+    if held:
+        return "open"
     return "ejected" if _merge_queue(transport, repo, number) == "removed" else "open"
 
 

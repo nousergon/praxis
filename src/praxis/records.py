@@ -976,6 +976,7 @@ METRICS: dict[str, Metric] = {
     "claims_past_lease": Metric("number"), "stall_minutes": Metric("number"),
     "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
     "pending_merge_armed_oldest_minutes": Metric("number"), "pending_unread_seconds": Metric("number"),
+    "merge_hold_unconfirmed": Metric("number"), "unapproved_merges": Metric("number"),
     "files_busy": Metric("number"),
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),

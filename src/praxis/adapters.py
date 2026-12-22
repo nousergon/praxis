@@ -32,7 +32,9 @@ from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE, SpendShareClosed
 from praxis.github import (
     API,
+    UNAPPROVED_MERGE,
     find_pull,
+    hold,
     http_transport,
     label_pull,
     merge_when_ready,
@@ -1799,11 +1801,14 @@ class GitAdapters:
         read: dict[str, Any] = answer if _is_dict(answer) else {}
         # Handed to GitHub's merge only when its landing recorded no red line
         # (`policy.landing_red_lines`): a red line, or a receipt that records none (a recovered or
-        # older landing), is disarmed if found armed and never armed.
+        # older landing), is held (`github.hold`: auto-merge off, out of the merge queue) and never armed.
         from praxis.policy import landing_red_lines
         handed = payload.get("auto_merge") is True and not landing_red_lines((), payload.get("red_lines"))
-        if not adoption and not handed and read.get("state") == "open":
-            stop_auto_merge(transport, pull=read)
+        held = not adoption and not handed
+        if held and read.get("state") == "open":
+            if hold(transport, repo=repo, number=pull, pull=read):
+                return {"state": UNAPPROVED_MERGE, "reason": "GitHub merged it while Praxis held it"}
+            read["auto_merge"] = None
         # An own pull request handed to auto-merge (no red line, no adoption) is kept current with
         # its base: GitHub's update merge of it is followed, and one waiting behind its base is
         # updated before anything is decided from its old head's checks.
@@ -1818,7 +1823,8 @@ class GitAdapters:
             if update_behind(transport, repo=repo, number=pull, pull=read, head=reviewed):
                 return {"state": "open", **({"head": followed} if followed else {})}
         expected = head if adoption else reviewed
-        state = pull_state(transport, repo=repo, number=pull, expected_head=expected, pull=answer)
+        state = pull_state(transport, repo=repo, number=pull, expected_head=expected, pull=answer,
+                           held=held)
         # An ordinary open landing is graded by the checks its target branch requires, read from
         # GitHub's branch rules, never a list typed here. None required would merge unchecked, and
         # a required check that failed will never merge: both settle now, with their reason.

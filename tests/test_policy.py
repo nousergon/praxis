@@ -9,7 +9,7 @@ import pytest
 from adapter_support import update_merge
 
 from praxis import policy
-from praxis.github import SUPERSEDED, GitHubError
+from praxis.github import SUPERSEDED, GitHubError, HoldUnconfirmed
 
 REPO = "example/ops"
 
@@ -113,6 +113,10 @@ class FakeGitHub:
         self.compares: dict[str, object] = {}
         self.updates: list[object] = []
         self.arm_calls = 0
+        #: Dequeue requests received, and whether GitHub refuses to confirm them.
+        self.dequeues, self.dequeue_refused = 0, False
+        #: Whether the merge queue lands the pull request while the dequeue is being asked.
+        self.merges_on_dequeue = False
 
     def __call__(self, method: str, path: str, body: object) -> Any:
         if method == "PUT" and path == f"/repos/{REPO}/pulls/7/update-branch":
@@ -151,6 +155,13 @@ class FakeGitHub:
             return []
         if "/timeline" in path:
             return self.timeline
+        if path == "/graphql" and "dequeuePullRequest" in str(body):
+            self.dequeues += 1
+            self.merged = self.merged or self.merges_on_dequeue
+            if self.dequeue_refused:
+                return {"errors": [{"message": "not removed"}]}
+            self.timeline.append({"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:05:00Z"})
+            return {"data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE"}}}}
         if path == "/graphql" and "disablePullRequestAutoMerge" in str(body):
             self.armed, self.merged = False, self.merges_on_disable
             return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
@@ -291,6 +302,37 @@ def test_a_queue_red_line_receipt_is_never_followed(setup: tuple[Path, Path, str
     gh, item = _moved(setup, tmp_path, "true")
     assert policy.state(gh, {**item, "red_lines": [1], "auto_merge": False}, root=setup[1]) == {
         "state": "ejected", "reason": "pull request no longer matches the recorded head"}
+
+
+@pytest.mark.parametrize("recorded", [{"red_lines": [1], "auto_merge": False}, {"auto_merge": True}])
+def test_a_red_line_already_in_the_merge_queue_is_removed_from_it(
+        setup: tuple[Path, Path, str], recorded: dict[str, object]) -> None:
+    """Codex on #181: the hold turned auto-merge off, but the asynchronous merge enqueues a pull
+    request with no auto-merge request to turn off, so a red line the old code had queued stayed in
+    the merge queue and landed once its checks passed. The hold removes it from the queue, counted
+    only on GitHub's confirmation; the queue's removal is the hold's own, so the pull request still
+    waits open for a person. Unconfirmed, the state step fails (`HoldUnconfirmed`) and never reads
+    the hold as done."""
+    _, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    gh.timeline = [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"}]
+    item = {**payload(base, head), "pull": 7, **recorded}
+    assert policy.state(gh, item, root=root) == {"state": "open"}
+    assert gh.dequeues == 1 and gh.timeline[-1]["event"] == "removed_from_merge_queue"
+    assert policy.state(gh, item, root=root) == {"state": "open"} and gh.dequeues == 1
+    refusing = FakeGitHub(head)
+    refusing.timeline, refusing.dequeue_refused = list(gh.timeline[:1]), True
+    with pytest.raises(HoldUnconfirmed):
+        policy.state(refusing, item, root=root)
+    # The queue lands it while the dequeue is asked (GitHub refusing, or confirming, the removal):
+    # a red line merged with no approval, never reported held.
+    for refused in (True, False):
+        merging = FakeGitHub(head)
+        merging.timeline, merging.merges_on_dequeue = list(gh.timeline[:1]), True
+        merging.dequeue_refused = refused
+        assert policy.state(merging, item, root=root) == {
+            "state": "unapproved_merge", "reason": "GitHub merged it while Praxis held it"}
 
 
 def test_the_queue_state_step_marks_a_pull_request_conflicting_with_its_base_superseded(

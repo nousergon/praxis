@@ -96,6 +96,8 @@ class FakeGitHub:
         self.on_disable = ""
         #: Whether the merge queue holds the open pull request (its timeline's last queue event).
         self.queued = True
+        #: Dequeue requests received, and whether GitHub refuses to confirm them.
+        self.dequeues, self.dequeue_refused, self.merges_on_dequeue = 0, False, False
         #: GitHub's `mergeable_state`; update-branch's answer (accepted, or 422 refused); commits by
         #: SHA; and three-dot comparisons by their `base...head` spec.
         self.mergeable_state: str | None = None
@@ -129,6 +131,14 @@ class FakeGitHub:
             elif self.on_disable == "cleans":
                 self.mergeable = True
             return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
+        if method == "POST" and path == "/graphql" and "dequeuePullRequest" in str((body or {}).get("query")):
+            self.dequeues += 1
+            if self.merges_on_dequeue:
+                self.state = "merged"
+            if self.dequeue_refused:
+                return {"errors": [{"message": "not removed"}]}
+            self.queued = False
+            return {"data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_node7"}}}}
         if method == "POST" and path == "/graphql":
             if self.graphql_raises:
                 raise GitHubError("HTTP 502", 502)
