@@ -12,6 +12,10 @@ from praxis import policy
 from praxis.github import SUPERSEDED, GitHubError, HoldUnconfirmed
 
 REPO = "example/ops"
+#: Praxis's own GitHub login, as `records.github_login` reads it from the commit identity.
+OWN = "praxis-fixture[bot]"
+#: A person's login: whoever approves a red line and hands it to GitHub's merge.
+PERSON = "a-person"
 
 
 def git(root: Path, *args: str) -> str:
@@ -107,7 +111,9 @@ class FakeGitHub:
         self.merges_on_disable, self.merged = False, False
         self.comments: list[object] = []
         #: The pull request's timeline events (merge-queue additions and removals).
-        self.timeline: list[dict[str, str]] = []
+        self.timeline: list[dict[str, object]] = []
+        #: Who armed, queued or merged it, as GitHub reports the actor (None: unreadable).
+        self.actor: str | None = OWN
         #: Commits by SHA, three-dot comparisons by spec, and the update-branch requests received.
         self.commits: dict[str, object] = {}
         self.compares: dict[str, object] = {}
@@ -143,7 +149,10 @@ class FakeGitHub:
             return {"number": 7, "node_id": "N", "state": "closed" if self.merged else "open",
                     "merged": self.merged, "head": {"sha": self.head},
                     "mergeable_state": self.mergeable_state, "draft": False,
-                    "base": {"ref": "main"}, "auto_merge": {} if self.armed else None}
+                    "base": {"ref": "main"},
+                    "merged_by": {"login": self.actor} if self.merged and self.actor else None,
+                    "auto_merge": {"enabled_by": {"login": self.actor} if self.actor else None}
+                    if self.armed else None}
         if path.startswith(f"/repos/{REPO}/rules/branches/main?"):
             return [{"type": "required_status_checks", "parameters": {
                 "required_status_checks": [{"context": context} for context in self.contexts]}}]
@@ -160,7 +169,8 @@ class FakeGitHub:
             self.merged = self.merged or self.merges_on_dequeue
             if self.dequeue_refused:
                 return {"errors": [{"message": "not removed"}]}
-            self.timeline.append({"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:05:00Z"})
+            self.timeline.append({"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:05:00Z",
+                                  "actor": {"login": "github-merge-queue[bot]"}})
             return {"data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE"}}}}
         if path == "/graphql" and "disablePullRequestAutoMerge" in str(body):
             self.armed, self.merged = False, self.merges_on_disable
@@ -173,6 +183,12 @@ class FakeGitHub:
         if path == "/graphql":
             return {"errors": [{"message": "no"}]}
         raise AssertionError(path)
+
+
+def queued(actor: str | None) -> dict[str, object]:
+    """A merge-queue addition timeline event by `actor` (None: GitHub names none)."""
+    return {"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z",
+            **({"actor": {"login": actor}} if actor else {})}
 
 
 def payload(base: str, head: str, marks: list[str] | None = None) -> dict[str, Any]:
@@ -193,16 +209,17 @@ def test_a_red_line_pull_request_is_never_handed_to_github_on_any_route(
     head = commit(root, "app.py", "x = 1\n", message)
     gh = FakeGitHub(head)
     receipt = policy.land(local_policy(redline), gh, payload(base, head, marks), root=root,
-                          message="Implement x\n\nTracker: t")
+                          message="Implement x\n\nTracker: t", own=OWN)
     lines = [1] if message != "plain" else [3] if marks else []
     red = bool(lines)
     assert receipt["red_lines"] == lines and receipt["auto_merge"] is not red and gh.armed is not red
     assert (f"Red-line: {lines[0]}" in gh.body) if red else "Red-line" not in gh.body
     assert gh.arm_calls == (0 if red else 1)
-    assert policy.state(gh, {**payload(base, head, marks), **receipt}, root=root) == {"state": "open"}
+    item = {**payload(base, head, marks), **receipt}
+    assert policy.state(gh, item, root=root, own=OWN) == {"state": "open"}
     assert gh.armed is not red
     gh.head = "e" * 40
-    assert policy.state(gh, {**payload(base, head, marks), **receipt}, root=root) == {
+    assert policy.state(gh, {**payload(base, head, marks), **receipt}, root=root, own=OWN) == {
         "state": "ejected", "reason": (
             "pull request no longer matches the recorded head" if red else
             "the head moved by a commit that is not GitHub's update merge of its base")}
@@ -219,7 +236,7 @@ def test_an_armed_queue_red_line_found_at_state_is_disarmed(
     gh = FakeGitHub(head)
     gh.armed = True
     item = {**payload(base, head), "pull": 7, "auto_merge": True, **recorded}
-    assert policy.state(gh, item, root=root) == {"state": "open"}
+    assert policy.state(gh, item, root=root, own=OWN) == {"state": "open"}
     assert not gh.armed and gh.arm_calls == 0
 
 
@@ -234,13 +251,13 @@ def test_a_queue_pull_request_behind_its_base_is_updated_before_its_old_checks_s
     head = commit(root, "app.py", "x = 1\n", "plain")
     gh = FakeGitHub(head)
     item = payload(base, head)
-    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x", own=OWN)
     gh.mergeable_state, gh.conclusion = "behind", "failure"
-    assert policy.state(gh, {**item, **receipt}, root=root) == {"state": "open"}
+    assert policy.state(gh, {**item, **receipt}, root=root, own=OWN) == {"state": "open"}
     assert gh.updates == [{"expected_head_sha": head}] and gh.armed
     gh.updates.clear()
     red_line = {**item, **receipt, "red_lines": [1], "auto_merge": False}
-    assert policy.state(gh, red_line, root=root)["state"] == "checks_red"
+    assert policy.state(gh, red_line, root=root, own=OWN)["state"] == "checks_red"
     assert gh.updates == []
 
 
@@ -256,7 +273,7 @@ def _moved(setup: tuple[Path, Path, str], tmp_path: Path, variant: str) -> tuple
     gh = FakeGitHub(head)
     item = {**payload(git(root, "rev-parse", "HEAD"), head), "branch": "feature"}
     receipt = policy.land(local_policy(redline), gh, {**item, "base": head}, root=root,
-                          message="Implement x")
+                          message="Implement x", own=OWN)
     gh.head = moved
     gh.commits[moved] = {"parents": [{"sha": head}, {"sha": upstream}]}
     gh.compares[f"{upstream}...main"] = {"status": "identical"}
@@ -269,7 +286,7 @@ def test_a_queue_head_moved_by_githubs_update_merge_is_followed_and_rearmed(
     it is followed, graded and returned for the ledger, and auto-merge is handed that head."""
     gh, item = _moved(setup, tmp_path, "true")
     gh.armed = False
-    assert policy.state(gh, item, root=setup[1]) == {"state": "open", "head": gh.head}
+    assert policy.state(gh, item, root=setup[1], own=OWN) == {"state": "open", "head": gh.head}
     assert gh.armed
 
 
@@ -280,7 +297,7 @@ def test_a_followed_queue_head_already_merged_settles_merged_without_rearming(
     to auto-merge again (GitHub refuses that, which would read as a retry forever)."""
     gh, item = _moved(setup, tmp_path, "true")
     gh.merged, gh.refuse, gh.armed, gh.arm_calls = True, True, False, 0
-    answer = policy.state(gh, item, root=setup[1])
+    answer = policy.state(gh, item, root=setup[1], own=OWN)
     assert answer["state"] == "merged" and answer["head"] == gh.head
     assert gh.arm_calls == 0
 
@@ -291,7 +308,7 @@ def test_a_queue_update_merge_whose_tree_is_not_the_true_merge_is_never_followed
     """Codex on #173: a path both sides changed given other content, or a base-only change dropped,
     has the right parents but not the merge's tree; it is not followed and never re-armed."""
     gh, item = _moved(setup, tmp_path, variant)
-    answer = policy.state(gh, item, root=setup[1])
+    answer = policy.state(gh, item, root=setup[1], own=OWN)
     assert answer == {"state": "ejected", "reason": (
         "the moved head's tree is not the merge of its base into the reviewed head")}
     assert not gh.armed
@@ -300,7 +317,7 @@ def test_a_queue_update_merge_whose_tree_is_not_the_true_merge_is_never_followed
 def test_a_queue_red_line_receipt_is_never_followed(setup: tuple[Path, Path, str], tmp_path: Path) -> None:
     """A red line stays pinned to the head its approval names, even for a true update merge."""
     gh, item = _moved(setup, tmp_path, "true")
-    assert policy.state(gh, {**item, "red_lines": [1], "auto_merge": False}, root=setup[1]) == {
+    assert policy.state(gh, {**item, "red_lines": [1], "auto_merge": False}, root=setup[1], own=OWN) == {
         "state": "ejected", "reason": "pull request no longer matches the recorded head"}
 
 
@@ -316,23 +333,70 @@ def test_a_red_line_already_in_the_merge_queue_is_removed_from_it(
     _, root, base = setup
     head = commit(root, "app.py", "x = 1\n", "plain")
     gh = FakeGitHub(head)
-    gh.timeline = [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"}]
+    gh.timeline = [queued(OWN)]
     item = {**payload(base, head), "pull": 7, **recorded}
-    assert policy.state(gh, item, root=root) == {"state": "open"}
+    assert policy.state(gh, item, root=root, own=OWN) == {"state": "open"}
     assert gh.dequeues == 1 and gh.timeline[-1]["event"] == "removed_from_merge_queue"
-    assert policy.state(gh, item, root=root) == {"state": "open"} and gh.dequeues == 1
+    assert policy.state(gh, item, root=root, own=OWN) == {"state": "open"} and gh.dequeues == 1
     refusing = FakeGitHub(head)
     refusing.timeline, refusing.dequeue_refused = list(gh.timeline[:1]), True
     with pytest.raises(HoldUnconfirmed):
-        policy.state(refusing, item, root=root)
+        policy.state(refusing, item, root=root, own=OWN)
     # The queue lands it while the dequeue is asked (GitHub refusing, or confirming, the removal):
     # a red line merged with no approval, never reported held.
     for refused in (True, False):
         merging = FakeGitHub(head)
         merging.timeline, merging.merges_on_dequeue = list(gh.timeline[:1]), True
         merging.dequeue_refused = refused
-        assert policy.state(merging, item, root=root) == {
-            "state": "unapproved_merge", "reason": "GitHub merged it while Praxis held it"}
+        assert policy.state(merging, item, root=root, own=OWN) == {
+            "state": "unapproved_merge", "reason": "Praxis's own identity merged it while Praxis held it"}
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_a_red_line_a_person_put_in_the_merge_queue_is_left_there(
+        setup: tuple[Path, Path, str], armed: bool) -> None:
+    """Codex on #181 at 71272f41: the hold dequeued every merge-queue entry, reading only the event's
+    name and time, so a red line Brian approved and queued himself (the normal path) was taken out
+    again at the next state pass. Only what Praxis's own login did is undone: a person's entry, or
+    auto-merge a person turned on, is their handoff, left and recorded with their login, never
+    paged. An actor GitHub does not name fails closed: nothing is dequeued and the hold is
+    unconfirmed (`merge_hold_unconfirmed`), never an unapproved merge."""
+    _, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    item = {**payload(base, head), "pull": 7, "red_lines": [1], "auto_merge": False}
+    gh = FakeGitHub(head)
+    gh.actor, gh.armed = PERSON, armed
+    gh.timeline = [] if armed else [queued(PERSON)]
+    assert policy.state(gh, item, root=root, own=OWN) == {
+        "state": "open", "handoff": PERSON, "reason": f"handed off: {PERSON} handed it to GitHub's merge"}
+    assert gh.dequeues == 0 and gh.armed is armed
+    unread = FakeGitHub(head)
+    unread.actor, unread.armed = None, armed
+    unread.timeline = [] if armed else [queued(None)]
+    with pytest.raises(HoldUnconfirmed):
+        policy.state(unread, item, root=root, own=OWN)
+    assert unread.dequeues == 0 and unread.armed is armed
+
+
+@pytest.mark.parametrize(("merger", "answer"), [
+    (PERSON, {"state": "merged", "merged_by": PERSON, "reason": f"merged by {PERSON}"}),
+    (OWN, {"state": "unapproved_merge", "reason": "Praxis's own identity merged it while Praxis held it"}),
+    (None, HoldUnconfirmed)])
+def test_a_held_red_line_is_settled_by_who_merged_it(
+        setup: tuple[Path, Path, str], merger: str | None, answer: object) -> None:
+    """Codex on #181 at 71272f41: a merge of a held pull request was called unapproved without
+    reading who merged it. A person's merge (`merged_by`) is their handoff, landed with their login;
+    Praxis's own is unapproved and pages; an unread one is an unconfirmed hold, never unapproved."""
+    _, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    item = {**payload(base, head), "pull": 7, "red_lines": [1], "auto_merge": False}
+    gh = FakeGitHub(head)
+    gh.actor, gh.merged = merger, True
+    if isinstance(answer, dict):
+        assert policy.state(gh, item, root=root, own=OWN) == answer
+    else:
+        with pytest.raises(HoldUnconfirmed):
+            policy.state(gh, item, root=root, own=OWN)
 
 
 def test_the_queue_state_step_marks_a_pull_request_conflicting_with_its_base_superseded(
@@ -344,9 +408,9 @@ def test_the_queue_state_step_marks_a_pull_request_conflicting_with_its_base_sup
     head = commit(root, "app.py", "x = 1\n", "plain")
     gh = FakeGitHub(head)
     item = payload(base, head)
-    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x", own=OWN)
     gh.mergeable_state = "dirty"
-    assert policy.state(gh, {**item, **receipt}, root=root) == {"state": "conflicted"}
+    assert policy.state(gh, {**item, **receipt}, root=root, own=OWN) == {"state": "conflicted"}
     assert gh.comments == [{"body": SUPERSEDED}] and not gh.armed
 
 
@@ -358,10 +422,10 @@ def test_a_dirty_pr_still_in_the_merge_queue_keeps_waiting(setup: tuple[Path, Pa
     head = commit(root, "app.py", "x = 1\n", "plain")
     gh = FakeGitHub(head)
     item = payload(base, head)
-    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x", own=OWN)
     gh.mergeable_state = "dirty"
-    gh.timeline = [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"}]
-    assert policy.state(gh, {**item, **receipt}, root=root)["state"] != "conflicted"
+    gh.timeline = [queued(OWN)]
+    assert policy.state(gh, {**item, **receipt}, root=root, own=OWN)["state"] != "conflicted"
 
 
 def test_a_conflicted_queue_pr_that_merges_before_its_auto_merge_is_off_settles_merged(
@@ -372,9 +436,9 @@ def test_a_conflicted_queue_pr_that_merges_before_its_auto_merge_is_off_settles_
     head = commit(root, "app.py", "x = 1\n", "plain")
     gh = FakeGitHub(head)
     item = payload(base, head)
-    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x", own=OWN)
     gh.armed, gh.mergeable_state, gh.merges_on_disable = True, "dirty", True
-    assert policy.state(gh, {**item, **receipt}, root=root) == {"state": "merged"}
+    assert policy.state(gh, {**item, **receipt}, root=root, own=OWN) == {"state": "merged"}
 
 
 def test_queue_refuses_unprotected_landing_and_disarms_when_its_required_check_fails(
@@ -384,17 +448,17 @@ def test_queue_refuses_unprotected_landing_and_disarms_when_its_required_check_f
     gh = FakeGitHub(head)
     gh.contexts = []
     item = payload(base, head)
-    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x", own=OWN)
     assert not gh.armed and not receipt["auto_merge"]
-    assert policy.state(gh, {**item, **receipt}, root=root) == {
+    assert policy.state(gh, {**item, **receipt}, root=root, own=OWN) == {
         "state": "unknown", "reason": "its base branch requires no status check: main",
     }
 
     gh.contexts = ["ci"]
-    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x", own=OWN)
     assert gh.armed
     gh.conclusion = "failure"
-    assert policy.state(gh, {**item, **receipt}, root=root) == {
+    assert policy.state(gh, {**item, **receipt}, root=root, own=OWN) == {
         "state": "checks_red", "reason": "required checks red: ci",
     }
     assert not gh.armed
@@ -405,11 +469,11 @@ def test_an_unreadable_or_unclassified_range_lands_as_red_line_3(setup: tuple[Pa
     head = commit(root, "app.py", "x = 1\n", "plain")
     gh = FakeGitHub(head)
     policy.land(local_policy(redline), gh, payload(base, head, ["unclassified"]),
-                root=root, message="Implement x")
+                root=root, message="Implement x", own=OWN)
     assert "Red-line: 3" in gh.body
     redline.write_text("schema_version: 2\n")
     gh = FakeGitHub(head)
-    policy.land(local_policy(redline), gh, payload(base, head), root=root, message="Implement x")
+    policy.land(local_policy(redline), gh, payload(base, head), root=root, message="Implement x", own=OWN)
     assert "Red-line: 3" in gh.body
 
 
@@ -420,9 +484,9 @@ def test_github_refusing_auto_merge_fails_the_landing_step(setup: tuple[Path, Pa
     head = commit(root, "app.py", "x = 1\n", "plain")
     with pytest.raises(GitHubError, match="GitHub refused auto-merge"):
         policy.land(local_policy(redline), FakeGitHub(head, refuse=True), payload(base, head),
-                    root=root, message="x")
+                    root=root, message="x", own=OWN)
     assert policy.state(lambda method, path, body: {"head": None}, {**payload(base, head), "pull": 7},
-                        root=root) == {"state": "unknown"}
+                        root=root, own=OWN) == {"state": "unknown"}
 
 
 

@@ -68,10 +68,13 @@ def test_the_state_step_reads_the_pull_request_through_github(
     adapter.github = FakeGitHub(state=state, runs=(("checks", "success"),))
     handed = {"repo": "example/project", "pull": 7, "auto_merge": True, "red_lines": NONE, "head": "b" * 40}
     assert adapter.invoke("state", handed) == {"state": state}
-    # A held pull request waits for a person: the merge queue's removal of it is no outcome.
+    # A held pull request waits for a person: the merge queue's removal of it is no outcome, and
+    # its merge is a person's (`github.held_merged`).
     adapter.github = FakeGitHub(state=state, runs=(("checks", "success"),))
+    adapter.github.actor = "a-person" if state == "merged" else adapter.github.actor
+    by = {"merged_by": "a-person", "reason": "merged by a-person"} if state == "merged" else {}
     assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
-        "state": "open" if state == "ejected" else state}
+        "state": "open" if state == "ejected" else state, **by}
 
 
 def test_a_missing_github_client_is_a_refusal_before_opening_a_pull_request(
@@ -955,5 +958,30 @@ def test_a_native_red_line_already_in_the_merge_queue_is_removed_from_it(reposit
     merging = FakeGitHub(state="open", runs=(("checks", "success"),))
     merging.merges_on_dequeue = merging.dequeue_refused = True
     adapter.github = merging
-    assert adapter.invoke("state", receipt) == {"state": "unapproved_merge",
-                                                "reason": "GitHub merged it while Praxis held it"}
+    assert adapter.invoke("state", receipt) == {
+        "state": "unapproved_merge", "reason": "Praxis's own identity merged it while Praxis held it"}
+
+
+def test_a_native_red_line_a_person_handed_to_github_is_left_and_settled_by_who_merged_it(
+        repository: Repository) -> None:
+    """The native half of `test_a_red_line_a_person_put_in_the_merge_queue_is_left_there` and
+    `test_a_held_red_line_is_settled_by_who_merged_it`: a person's queue entry and auto-merge are
+    left, recorded with their login; their merge lands; an unread actor is an unconfirmed hold."""
+    adapter, _, _ = repository
+    receipt = {"repo": "example/project", "pull": 7, "auto_merge": False, "red_lines": [1], "head": "b" * 40}
+    person = FakeGitHub(state="open", runs=(("checks", "success"),))
+    person.actor = "a-person"
+    person.auto_merge = person.armed()
+    adapter.github = person
+    assert adapter.invoke("state", receipt) == {
+        "state": "open", "handoff": "a-person", "reason": "handed off: a-person handed it to GitHub's merge"}
+    assert person.dequeues == 0 and person.auto_merge is not None
+    person.state = "merged"
+    assert adapter.invoke("state", receipt) == {"state": "merged", "merged_by": "a-person",
+                                                "reason": "merged by a-person"}
+    unread = FakeGitHub(state="open", runs=(("checks", "success"),))
+    unread.actor = None
+    adapter.github = unread
+    with pytest.raises(HoldUnconfirmed):
+        adapter.invoke("state", receipt)
+    assert unread.dequeues == 0

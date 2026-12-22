@@ -79,6 +79,7 @@ from praxis.records import (
     HostConfigSpec,
     app_grants,
     declared_conditions,
+    github_login,
     schema,
     validated,
 )
@@ -368,7 +369,8 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "router_registry": str(root / "model-registry.yaml"),
         "gate_toolchain": interfaces["gate_toolchain"],
         "github": {"tracker_repo": config["tracker"], "token_env": TOKEN_ENV,
-                   "api": config.get("github_api", github.API)},
+                   "api": config.get("github_api", github.API),
+                   "login": github_login(config["commit_identity"])},
         **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
@@ -539,11 +541,13 @@ def queue_routes(config: HostConfigSpec) -> dict[str, LandingRoute]:
         repo = str(payload["repo"])
         message = adapters.commit_message(payload, dict(config["routes"][repo]))
         return policy.land(redline_policy(config), repo_transport(config, repo), payload,
-                           root=checkout_path(config, repo), message=message)
+                           root=checkout_path(config, repo), message=message,
+                           own=github_login(config["commit_identity"]))
 
     def state(payload: dict[str, Any]) -> dict[str, Any]:
         repo = str(payload["repo"])
-        return policy.state(repo_transport(config, repo), payload, root=checkout_path(config, repo))
+        return policy.state(repo_transport(config, repo), payload, root=checkout_path(config, repo),
+                            own=github_login(config["commit_identity"]))
 
     return {repo: LandingRoute(policy=lambda payload: authorize(config, payload), land=land, state=state)
             for repo, route in config["routes"].items() if route.get("queue")}

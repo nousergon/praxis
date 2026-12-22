@@ -32,8 +32,8 @@ from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE, SpendShareClosed
 from praxis.github import (
     API,
-    UNAPPROVED_MERGE,
     find_pull,
+    held_merged,
     hold,
     http_transport,
     label_pull,
@@ -1805,9 +1805,15 @@ class GitAdapters:
         from praxis.policy import landing_red_lines
         handed = payload.get("auto_merge") is True and not landing_red_lines((), payload.get("red_lines"))
         held = not adoption and not handed
+        # Only what Praxis's own login did is undone; a person's handoff is left, and a merge is
+        # settled by who merged it (`github.held_merged`).
+        settings = self.config.get("github")
+        own = settings.get("login") if _is_dict(settings) else None
+        own = own if isinstance(own, str) else ""
         if held and read.get("state") == "open":
-            if hold(transport, repo=repo, number=pull, pull=read):
-                return {"state": UNAPPROVED_MERGE, "reason": "GitHub merged it while Praxis held it"}
+            outcome = hold(transport, repo=repo, number=pull, pull=read, own=own)
+            if outcome is not None:
+                return outcome
             read["auto_merge"] = None
         # An own pull request handed to auto-merge (no red line, no adoption) is kept current with
         # its base: GitHub's update merge of it is followed, and one waiting behind its base is
@@ -1828,6 +1834,8 @@ class GitAdapters:
         # An ordinary open landing is graded by the checks its target branch requires, read from
         # GitHub's branch rules, never a list typed here. None required would merge unchecked, and
         # a required check that failed will never merge: both settle now, with their reason.
+        if state == "merged" and held:
+            return held_merged(read, own)
         if not adoption and reviewed:
             state = supersede_conflict(transport, repo=repo, number=pull, pull=read, state=state,
                                        head=reviewed)

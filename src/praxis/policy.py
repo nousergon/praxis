@@ -28,11 +28,11 @@ from nousergon_lib.yaml_strict import safe_load_unique
 from pydantic import BaseModel, ConfigDict, Field
 
 from praxis.github import (
-    UNAPPROVED_MERGE,
     GitHubError,
     PullState,
     Transport,
     find_pull,
+    held_merged,
     hold,
     label_pull,
     merge_when_ready,
@@ -224,11 +224,12 @@ def policy(read_policy: PolicyReader, payload: dict[str, Any], *, root: Path, re
 
 
 def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any], *, root: Path,
-         message: str) -> dict[str, Any]:
+         message: str, own: str) -> dict[str, Any]:
     """Open the reviewed draft's pull request (or find the one a lost answer opened), with its
     `Red-line:` trailer, and hand it to GitHub's auto-merge once only when `landing_red_lines`
     finds none and its required checks allow it; a red line is left open for a person, disarmed if
-    found armed. GitHub refusing auto-merge raises through the runner's step-failure path."""
+    found armed (`github.hold`, undoing only what Praxis's own login `own` did). GitHub refusing
+    auto-merge raises through the runner's step-failure path."""
     repo, head, target = str(payload["repo"]), str(payload["head"]), str(payload["target"])
     unavailable, found = "", None
     try:
@@ -252,7 +253,8 @@ def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any
         pull, url = int(opened["number"]), str(opened["url"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     pulled = cast(dict[str, Any], read) if isinstance(read, dict) else {}
-    if lines and pulled.get("state") == "open" and _held(transport, repo, pull, pulled):
+    held = _held(transport, repo, pull, pulled, own) if lines and pulled.get("state") == "open" else None
+    if held is not None and held["state"] != "open":
         # A pull request a lost answer opened, which GitHub merged while Praxis held it: the
         # landing fails, and the uncertain landing is parked for a person (`resolve_landings`).
         raise GitHubError("a red line merged while Praxis held it")
@@ -264,13 +266,15 @@ def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any
             "red_lines": lines, "auto_merge": armed, "reason": unavailable or reason}
 
 
-def _held(transport: Transport, repo: str, pull: int, read: dict[str, Any]) -> bool:
-    """`github.hold` on an open pull request as read in `read`, which is updated to the hold's
-    confirmed result (auto-merge off). True when GitHub merged it while it was being held."""
-    if hold(transport, repo=repo, number=pull, pull=read):
-        return True
-    read["auto_merge"] = None
-    return False
+def _held(transport: Transport, repo: str, pull: int, read: dict[str, Any],
+          own: str) -> dict[str, Any] | None:
+    """`github.hold` on an open pull request as read in `read`. When held (None), `read` is updated
+    to the hold's confirmed result (auto-merge off); otherwise the hold's answer: a person's
+    handoff, or GitHub's merge while it was being held (`github.held_merged`)."""
+    answer = hold(transport, repo=repo, number=pull, pull=read, own=own)
+    if answer is None:
+        read["auto_merge"] = None
+    return answer
 
 
 def _landing_state(transport: Transport, repo: str, pull: int, head: str,
@@ -289,22 +293,25 @@ def _landing_state(transport: Transport, repo: str, pull: int, head: str,
     return current, reason
 
 
-def state(transport: Transport, payload: dict[str, Any], *, root: Path) -> dict[str, Any]:
+def state(transport: Transport, payload: dict[str, Any], *, root: Path, own: str) -> dict[str, Any]:
     """Settle a queue route's pull request using its recorded head and GitHub's required checks.
     One whose receipt is not handed to GitHub's merge (`landing_red_lines` names a red line, or
     the receipt records none, as a recovered or older landing) is disarmed if found armed and
-    never re-armed. An own pull request handed to auto-merge is kept current with its base, as on
-    the native route: GitHub's update merge of it is followed once proven in the checkout at
-    `root` (`adapters.follow_update`) and returned for the ledger to record, with auto-merge handed
-    the followed head; one waiting behind its base is updated before anything is decided from its
-    old head's checks."""
+    never re-armed; a person's handoff of it is left, and a merge of it is settled by who merged it
+    (`github.held_merged`, against Praxis's own login `own`). An own pull request handed to
+    auto-merge is kept current with its base, as on the native route: GitHub's update merge of it
+    is followed once proven in the checkout at `root` (`adapters.follow_update`) and returned for
+    the ledger to record, with auto-merge handed the followed head; one waiting behind its base is
+    updated before anything is decided from its old head's checks."""
     from praxis.adapters import checkout_git, follow_update
     repo, pull, head = str(payload["repo"]), int(payload["pull"]), str(payload["head"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     pulled = cast(dict[str, Any], read) if isinstance(read, dict) else {}
     handed = payload.get("auto_merge") is True and not landing_red_lines((), payload.get("red_lines"))
-    if not handed and pulled.get("state") == "open" and _held(transport, repo, pull, pulled):
-        return {"state": UNAPPROVED_MERGE, "reason": "GitHub merged it while Praxis held it"}
+    if not handed and pulled.get("state") == "open":
+        answer = _held(transport, repo, pull, pulled, own)
+        if answer is not None:
+            return answer
     followed, why = None, ""
     if handed and not payload.get("adopt"):
         followed, why = follow_update(transport, checkout_git(root), repo=repo, pull=pull, read=pulled,
@@ -313,6 +320,8 @@ def state(transport: Transport, payload: dict[str, Any], *, root: Path) -> dict[
         if update_behind(transport, repo=repo, number=pull, pull=pulled, head=head):
             return {"state": "open", **({"head": followed} if followed else {})}
     current, reason = _landing_state(transport, repo, pull, head, pulled, held=not handed)
+    if current == "merged" and not handed:
+        return held_merged(pulled, own)
     if followed and current == "open":
         # Auto-merge was pinned to the head before the update: re-pin it to the followed head only
         # once that head is graded open. A pull request already merged or closed settles first.

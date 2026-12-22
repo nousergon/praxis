@@ -1301,7 +1301,10 @@ class Ledger:
                       limit: int = 100, *, read_again_seconds: float = 0) -> dict[str, int]:
         """Act on each pending pull request from GitHub's own state (`inspect(receipt)`, given the
         row's receipt with its repository, pull number and any adoption): merged is
-        landed; closed unmerged, a queue ejection, a required check red or a conflict with the base
+        landed (a held one a person merged, with their login); a held one Praxis's own identity
+        merged (`unapproved_merge`) is needs_fix and pages; a held one a person armed or queued
+        waits with their login (`github.HANDED_OFF`); closed unmerged, a queue ejection, a required
+        check red or a conflict with the base
         (marked superseded by the state step, `merge_conflicted`) is needs_fix; still open
         waits; an answered unknown state or a missing pull number is a refusal with its reason, never
         landed. A read that raised gave no answer, so the item keeps waiting with `RECONCILE_RETRY` and its
@@ -1320,11 +1323,11 @@ class Ledger:
             repo = str(receipt.get("repo") or row["repo"])
             url = str(receipt.get("url") or "")
             pull = row["pull"]
+            status: dict[str, Any] = {}
             if type(pull) is not int or pull < 1:
                 state, why = "unknown", "no pull number recorded"
             else:
                 adoption = row.get("specification", {}).get("adopt")
-                status: dict[str, Any] = {}
                 try:
                     # The row being settled, whole: its receipt and the tracker item it implements,
                     # so the operator's state step never re-reads the ledger for it.
@@ -1368,19 +1371,24 @@ class Ledger:
                         why = why or str(receipt.get("reason") or WAITING_ON_MERGE)
                     self._record_merge_wait(row, why)
                     state = "open"
+                elif state == "open" and isinstance(status.get("handoff"), str):
+                    # A person armed or queued a held pull request: their handoff, recorded with
+                    # their login (`github.HANDED_OFF`), never paged.
+                    self._record_merge_wait(row, why)
                 elif state == "open":
                     self._answered_retry(row)
-            if state == "merged" and row.get("reason") == HOLD_UNCONFIRMED:
-                # Merged after a hold GitHub never confirmed: GitHub's own merge, not a person's.
-                state = UNAPPROVED_MERGE
             if state == "open":
                 counts["open"] += 1
             elif state == UNAPPROVED_MERGE:
-                why = f"{UNAPPROVED_MERGE}: a held pull request merged with no person's approval: {url}"
+                why = (f"{UNAPPROVED_MERGE}: Praxis's own identity merged a held pull request with no"
+                       f" person's approval: {url}")
                 counts.setdefault(state, 0)
                 counts[state] += self._settle_merge(row, "needs_fix", why, state)
             elif state == "merged":
-                counts["merged"] += self._settle_merge(row, "landed", "merged", "merged")
+                # A held pull request a person merged is landed with their login (`held_merged`).
+                by = status.get("merged_by")
+                why = f"merged by {by}" if isinstance(by, str) and by else "merged"
+                counts["merged"] += self._settle_merge(row, "landed", why, "merged")
             elif state == "closed":
                 why = f"pull request closed unmerged: {url}"
                 counts["closed"] += self._settle_merge(row, "needs_fix", why, "closed")

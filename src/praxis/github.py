@@ -262,34 +262,84 @@ class HoldUnconfirmed(GitHubError):
     so the state step fails, the item keeps waiting and `merge_hold_unconfirmed` pages."""
 
 
-#: The state a held pull request reads when GitHub merged it while Praxis held it, or after a hold
-#: GitHub never confirmed: a red line, or an unclassified range, landed with no person's approval.
+#: The state a held pull request reads when Praxis's own identity merged it, or had it merged, while
+#: Praxis held it: a red line, or an unclassified range, landed with no person's approval.
 UNAPPROVED_MERGE = "unapproved_merge"
+#: Leads a held pull request's wait reason when a person, not Praxis, armed its auto-merge or put it
+#: in the merge queue: the person's handoff, which the hold leaves alone and never pages.
+HANDED_OFF = "handed off: "
 
 
-def hold(transport: Transport, *, repo: str, number: int, pull: dict[str, Any]) -> bool:
-    """Take an open pull request away from every way GitHub merges it on its own: its auto-merge
-    turned off (`stop_auto_merge`) and, when its merge queue holds it (the asynchronous merge enqueues
-    with no auto-merge request to turn off), removed from that queue. Done only on GitHub's own
-    answers; anything else raises `HoldUnconfirmed`. Returns True when GitHub merged the pull request
-    while it was being held, read again after any step that acted or failed: a held pull request
-    that landed with no person's approval, which is never reported held. One already merged when
-    read is not held here: the caller's state read settles it."""
+def _login(user: object) -> str | None:
+    """The login of a GitHub user object (an actor, `merged_by`, `enabled_by`), or None unread."""
+    login = user.get("login") if _is_dict(user) else None
+    return login if isinstance(login, str) and login else None
+
+
+def held_merged(pull: dict[str, Any], own: str) -> dict[str, Any]:
+    """The state answer for a held pull request GitHub reports merged, by who merged it
+    (`merged_by`): Praxis's own identity `own` is `UNAPPROVED_MERGE`; anyone else is a person's
+    handoff, merged and recorded with their login. Who it was unread, or no `own` to compare with,
+    raises `HoldUnconfirmed`: neither landed nor called unapproved on a guess."""
+    who = _login(pull.get("merged_by"))
+    if who is None or not own:
+        raise HoldUnconfirmed("who merged the held pull request is unreadable")
+    if who == own:
+        return {"state": UNAPPROVED_MERGE, "reason": "Praxis's own identity merged it while Praxis held it"}
+    return {"state": "merged", "merged_by": who, "reason": f"merged by {who}"}
+
+
+def hold(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
+         own: str) -> dict[str, Any] | None:
+    """Take an open pull request away from every way Praxis's own identity `own` handed it to
+    GitHub's merge: auto-merge it turned on (`stop_auto_merge`) and its merge-queue entry (the
+    asynchronous merge enqueues with no auto-merge request to turn off), removed. Only what `own`
+    did is undone: auto-merge another login turned on, or an entry another login made, is that
+    person's handoff and is left, answered open with `HANDED_OFF` and their login. Done only on
+    GitHub's own answers; an actor that cannot be read, or anything else unconfirmed, raises
+    `HoldUnconfirmed` before anything is undone. Returns None when held; the state answer
+    (`held_merged`) when GitHub merged it while it was being held, read again after any step that
+    acted or failed; the handoff answer otherwise. One already merged when read is not held here:
+    the caller's state read settles it with `held_merged`."""
     if pull.get("merged") is True:
-        return False
-    acted = _is_dict(pull.get("auto_merge"))
+        return None
+    acted, handoff = False, ""
     try:
-        stop_auto_merge(transport, pull=pull)
-        if _merge_queue(transport, repo, number) == "queued":
-            acted = True
-            _dequeue(transport, pull)
+        if not own:
+            raise HoldUnconfirmed("Praxis's own GitHub login is not configured")
+        request = pull.get("auto_merge")
+        if _is_dict(request):
+            enabler = _login(request.get("enabled_by"))
+            if enabler is None:
+                raise HoldUnconfirmed("who turned on auto-merge is unreadable")
+            if enabler == own:
+                acted = True
+                stop_auto_merge(transport, pull=pull)
+            else:
+                handoff = enabler
+        place, enqueuer = _merge_queue_entry(transport, repo, number)
+        if place == "queued":
+            if enqueuer is None:
+                raise HoldUnconfirmed("who put the pull request in the merge queue is unreadable")
+            if enqueuer == own:
+                acted = True
+                _dequeue(transport, pull)
+            else:
+                handoff = handoff or enqueuer
     except GitHubError as exc:
-        if _merged_now(transport, repo, number):
-            return True
+        merged = _merged_read(transport, repo, number)
+        if merged is not None:
+            return held_merged(merged, own)
         if isinstance(exc, HoldUnconfirmed):
             raise
         raise HoldUnconfirmed("GitHub did not confirm the hold", exc.status) from None
-    return acted and _merged_now(transport, repo, number)
+    merged = _merged_read(transport, repo, number) if acted else None
+    if merged is not None:
+        return held_merged(merged, own)
+    if handoff:
+        return {"state": "open", "handoff": handoff,
+                "reason": f"{HANDED_OFF}{handoff} handed it to GitHub's merge"}
+    return None
 
 
 def _dequeue(transport: Transport, pull: dict[str, Any]) -> None:
@@ -305,15 +355,18 @@ def _dequeue(transport: Transport, pull: dict[str, Any]) -> None:
         raise HoldUnconfirmed("GitHub did not remove the pull request from its merge queue")
 
 
-def _merged_now(transport: Transport, repo: str, number: int) -> bool:
-    """Whether GitHub reports the pull request merged, read now. An unreadable answer is not merged:
-    the caller's hold then stays unconfirmed."""
+def _merged_read(transport: Transport, repo: str, number: int) -> dict[str, Any] | None:
+    """The pull request read now, when GitHub reports it merged; None otherwise. An unreadable
+    answer is not merged: the caller's hold then stays unconfirmed."""
     try:
         read = transport("GET", f"/repos/{repo}/pulls/{number}", None)
     except GitHubError:
-        return False
-    merged_at = read.get("merged_at") if _is_dict(read) else None
-    return _is_dict(read) and (read.get("merged") is True or (isinstance(merged_at, str) and bool(merged_at)))
+        return None
+    if not _is_dict(read):
+        return None
+    merged_at = read.get("merged_at")
+    merged = read.get("merged") is True or (isinstance(merged_at, str) and bool(merged_at))
+    return read if merged else None
 
 
 def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
@@ -574,19 +627,26 @@ def pull_state(transport: Transport, *, repo: str, number: int,
 
 
 def _merge_queue(transport: Transport, repo: str, number: int) -> str:
+    """Where an open pull request stands with the branch's merge queue (`_merge_queue_entry`)."""
+    return _merge_queue_entry(transport, repo, number)[0]
+
+
+def _merge_queue_entry(transport: Transport, repo: str, number: int) -> tuple[str, str | None]:
     """Where an open pull request stands with the branch's merge queue, from its timeline: `queued`
-    (the last queue event is an addition), `removed` (a removal) or `never`."""
+    (the last queue event is an addition), `removed` (a removal) or `never`; with the login of
+    whoever made the latest addition (None when there is none, or it cannot be read)."""
     # Every page: a long-lived pull request's queue events can sit past the first 100. A failed or
     # malformed read raises, so the item waits for the next pass rather than reading as unknown.
     events = [event for event in _pages(transport, f"/repos/{repo}/issues/{number}/timeline")
               if _is_dict(event)]
 
-    def latest(name: str) -> str:
-        return max((str(event.get("created_at") or "") for event in events
-                    if event.get("event") == name), default="")
+    def latest(name: str) -> tuple[str, str | None]:
+        return max(((str(event.get("created_at") or ""), _login(event.get("actor"))) for event in events
+                    if event.get("event") == name), default=("", None), key=lambda pair: pair[0])
 
-    removed, added = latest("removed_from_merge_queue"), latest("added_to_merge_queue")
-    return "removed" if removed and removed >= added else "queued" if added else "never"
+    (removed, _), (added, actor) = latest("removed_from_merge_queue"), latest("added_to_merge_queue")
+    place = "removed" if removed and removed >= added else "queued" if added else "never"
+    return place, actor
 
 
 def _conflicting(pull: dict[str, Any]) -> bool:

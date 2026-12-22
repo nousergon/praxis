@@ -1313,6 +1313,13 @@ class CommitIdentity(TypedDict):
     )]
 
 
+def github_login(identity: CommitIdentity) -> str:
+    """Praxis's own GitHub login, read from its commit identity's noreply address: `<id>+<login>@`
+    (an App's `<slug>[bot]`), or the older `<login>@`. GitHub attributes what this host's App does
+    (auto-merge, a merge-queue entry, a merge) to that login, so a hold compares actors with it."""
+    return identity["email"].partition("@")[0].rpartition("+")[2]
+
+
 @with_config(CLOSED)
 class HostConfigSpec(TypedDict):
     """One operator host's configuration (`praxis config check`). It names where every deployment

@@ -62,6 +62,10 @@ def stub_client(
     monkeypatch.setattr(adapter, "client", get_client)
 
 
+#: Praxis's own GitHub login (the host's `github.login`, `records.github_login`).
+OWN = "praxis-fixture[bot]"
+
+
 class FakeGitHub:
     """A fake GitHub transport: the calls it received, and the states a test asks it to answer."""
     PULL = 7
@@ -85,8 +89,9 @@ class FakeGitHub:
         self.graphql_raises = graphql_raises
         #: GitHub's answer to auto-merge on a pull request that can already merge.
         self.mergeable_now = mergeable_now
-        self.auto_merge: dict[str, Any] | None = (
-            {"enabled_at": "2026-01-01T00:00:00Z"} if auto_merge_on else None)
+        #: Who armed, queued or merged it, as GitHub reports the actor (None: unreadable).
+        self.actor: str | None = OWN
+        self.auto_merge: dict[str, Any] | None = self.armed() if auto_merge_on else None
         self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
         #: GitHub's `mergeable` answer (None: not computed yet) and the pull request's comments.
         self.mergeable: bool | None = None
@@ -104,6 +109,10 @@ class FakeGitHub:
         self.update_refused = False
         self.commits: dict[str, object] = {}
         self.compares: dict[str, object] = {}
+
+    def armed(self, at: str = "2026-01-01T00:00:00Z") -> dict[str, Any]:
+        """GitHub's auto-merge request, turned on by `actor`."""
+        return {"enabled_at": at, "enabled_by": {"login": self.actor} if self.actor else None}
 
     def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
         self.calls.append((method, path, body))
@@ -127,7 +136,7 @@ class FakeGitHub:
             elif self.on_disable == "head_moves":
                 self.head = "c" * 40
             elif self.on_disable == "rearmed":
-                self.auto_merge = {"enabled_at": "2026-01-01T00:03:00Z"}
+                self.auto_merge = self.armed("2026-01-01T00:03:00Z")
             elif self.on_disable == "cleans":
                 self.mergeable = True
             return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
@@ -146,7 +155,7 @@ class FakeGitHub:
                 return {"errors": [{"message": message} for message in self.graphql_errors]}
             if self.mergeable_now:
                 return {"errors": [{"message": "Pull request Pull request is in clean status"}]}
-            self.auto_merge = {"enabled_at": "2026-01-01T00:00:00Z"}
+            self.auto_merge = self.armed()
             return {"data": {"enablePullRequestAutoMerge": {"pullRequest": {
                 "autoMergeRequest": {"enabledAt": "2026-01-01T00:00:00Z"}}}}}
         if method == "PUT" and path == f"/repos/example/project/pulls/{self.PULL}/merge-async":
@@ -162,7 +171,8 @@ class FakeGitHub:
         if method == "GET" and "/timeline" in path:
             if not self.queued and self.state != "ejected":
                 return []
-            return [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"},
+            return [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z",
+                     **({"actor": {"login": self.actor}} if self.actor else {})},
                     *([{"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:01:00Z"}]
                       if self.state == "ejected" else [])]
         if method == "GET" and "/rules/branches/main" in path:
@@ -182,6 +192,7 @@ class FakeGitHub:
             return {"state": "closed" if self.state == "closed" else "open", "merged": merged,
                     "mergeable": self.mergeable, "mergeable_state": self.mergeable_state, "draft": False,
                     "merged_at": "2026-01-01T00:02:00Z" if merged else None, "node_id": "PR_node7",
+                    "merged_by": {"login": self.actor} if merged and self.actor else None,
                     "auto_merge": self.auto_merge, "head": {"sha": self.head}, "base": {"ref": "main"}}
         return {}
 
@@ -224,6 +235,7 @@ def repository(tmp_path: Path) -> Repository:
         "budget_command": [sys.executable, "-c", 'print(\'{"allowed": true}\')'],
         "timeout_seconds": 20, "step_seconds": 600,
         "trace_spool": str(tmp_path / "traces"),
+        "github": {"login": OWN},
         "policy_command": [sys.executable, "-c",
                            "import json,sys; p=json.load(sys.stdin); "
                            "print(json.dumps(dict(allowed=True,head=p[\"head\"],red_lines=[])))"],
