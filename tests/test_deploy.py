@@ -373,7 +373,8 @@ def test_a_lock_that_does_not_match_its_pinned_digest_is_never_installed(tmp_pat
     host = Host(tmp_path)
     host.served = b"tampered"
     assert host.published() == ["error"]
-    assert not any(line.split()[0].endswith("/pip") for line in host.calls if line) and not (host.root / "current").exists()
+    assert not any(line.split()[0].endswith("/pip") for line in host.calls if line)
+    assert not (host.root / "current").exists()
 
 
 def test_a_release_that_fails_qualification_never_replaces_the_running_one(tmp_path: Path) -> None:
