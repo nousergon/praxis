@@ -37,6 +37,7 @@ from praxis.sweep_day import SweepCalendar
 
 AdmissionReason = Literal[
     "issue_required_field", "issue_file_missing_at_base", "issue_checks_missing", "issue_size_exceeded",
+    "base_fetch_failed",
 ]
 ReasonCode = Literal[
     AdmissionReason,

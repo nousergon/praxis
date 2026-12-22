@@ -24,18 +24,23 @@ BODY = ("Repo: project\n\n## Files\n- `src/app.py`\n\n## Checks\n- `pytest -q`"
         "\n\n## Acceptance\nWorks as described.")
 
 
+def git(root: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                    *args], check=True)
+
+
 @pytest.fixture
 def config(tmp_path: Path) -> intake.Config:
-    def git(*args: str) -> None:
-        subprocess.run(["git", "-C", str(tmp_path), *args], check=True)
-
-    git("init", "-q")
+    origin = tmp_path.with_name(tmp_path.name + "-origin.git")
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "remote", "add", "origin", str(origin))
     (tmp_path / "src").mkdir()
     (tmp_path / "src/app.py").touch()
     (tmp_path / "src/source.py").touch()
-    git("add", "src")
-    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
-    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git(tmp_path, "add", "src")
+    git(tmp_path, "commit", "-qm", "base")
+    git(tmp_path, "push", "-q", "origin", "main")
     return intake.Config(
         tracker=TRACKER, tracker_key="tracker", checkouts={TARGET: tmp_path},
         stale_after=timedelta(minutes=5),
@@ -379,6 +384,38 @@ def test_contract_refuses_before_classification_and_counts_each_refusal(
     assert ledger.daily(day)["intake_contract_refusals"] == {code: 2}
     assert ledger.publish_daily(day, package_lines=0, agent_lanes=())[
         "intake_contract_refusals"] == {code: 2}
+
+
+def test_file_added_on_the_remote_after_the_last_fetch_is_not_missing_at_base(
+    config: intake.Config, ledger: Ledger, tmp_path: Path,
+) -> None:
+    # The box's checkout is fetched only when a draft runs on its repository, so its base ref lags
+    # the remote: a file added upstream since then was refused as issue_file_missing_at_base.
+    upstream = tmp_path.with_name(tmp_path.name + "-upstream")
+    git(tmp_path, "clone", "-q", str(tmp_path.with_name(tmp_path.name + "-origin.git")), str(upstream))
+    (upstream / "src/added.py").touch()
+    git(upstream, "add", "src/added.py")
+    git(upstream, "commit", "-qm", "add a file")
+    git(upstream, "push", "-q", "origin", "main")
+    counts = run(config, ledger, listing(ready(1, BODY.replace("src/app.py", "src/added.py")),
+                                         ready(2, BODY.replace("src/app.py", "src/added.py"))))
+    assert counts["admitted"] == 2 and "issue_file_missing_at_base" not in counts
+    assert ledger.get("tracker", 1)["specification"]["files"] == ["src/added.py"]
+
+
+@pytest.mark.reason("base_fetch_failed")
+def test_unfetchable_base_refuses_its_issues_instead_of_reading_a_stale_tree(
+    config: intake.Config, ledger: Ledger, tmp_path: Path,
+) -> None:
+    git(tmp_path, "remote", "set-url", "origin", str(tmp_path / "absent.git"))
+    counts = run(config, ledger, listing(ready(1), ready(2)))
+    assert counts["base_fetch_failed"] == 2 and "admitted" not in counts
+    assert ledger.daily(ledger.calendar.day(NOW))["intake_contract_refusals"] == {"base_fetch_failed": 2}
+
+
+def test_base_refs_must_track_an_origin_branch(config: intake.Config) -> None:
+    with pytest.raises(ValueError, match="base_refs"):
+        replace(config, base_refs={TARGET: "refs/heads/main"})
 
 
 def test_tracked_base_survives_a_dirty_checkout_and_creation_counts_toward_the_limit(
