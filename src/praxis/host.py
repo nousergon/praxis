@@ -6,11 +6,13 @@ deployment fact once. The runner and its native adapters read the rendered runti
 (`runtime`); a hook is this command again, so no host script beside the package is needed.
 
 `serve` is the always-on service: one worker process per configured slot (`work`) and one tick that
-runs tracker intake and wakes idle slots only when intake left them work. Each loop it rewrites its
-serve record; `beat` (run by the operator's scheduler) sends the heartbeat only while `health`
-holds (live loop, recent intake, a recent completed pass on every slot), so any stop shows as the
-alarm's gap. The tick is the ledger's one rhythm: an idle slot makes no database contact of its
-own, so a scale-to-zero database sleeps between ticks.
+runs tracker intake and wakes idle slots only when intake left them work or a pull request awaits
+GitHub. Each loop it rewrites its serve record; `beat` (run by the operator's scheduler) sends the
+heartbeat only while `health` holds (live loop, recent intake, a recent completed pass on every
+slot), so any stop shows as the alarm's gap. The tick is the ledger's one rhythm: an idle slot
+makes no database contact of its own, so a scale-to-zero database sleeps between idle ticks. While
+work is in flight serve also passes between ticks (`pass_seconds`), so a red check, a merge or a
+requeue is acted on within minutes rather than at the next tick.
 """
 from __future__ import annotations
 
@@ -106,6 +108,19 @@ GATE_RUNS, GATE_PERMITS = "gate-runs", "gate-permits"
 #: The tick: intake, and the wake of idle slots it leaves work for. Longer than the ledger
 #: database's idle suspend, so between ticks nothing keeps it awake.
 TICK_SECONDS = 1800
+#: The defaults of the host file's `cadence` (`records.Cadence`): how soon serve passes again while
+#: work is in flight (2026-12-22: a red check at 19:03Z was read at 19:30Z and redrafted at 20:00Z,
+#: each retry idling up to an hour on the tick), and the GitHub calls an hour those passes may make,
+#: a fifth of a GitHub App installation's floor of 5,000.
+IN_FLIGHT_SECONDS = 90
+GITHUB_CALLS_PER_HOUR = 1000
+#: GitHub calls one pass makes beyond those per route: the ready listing (one page per 100 issues).
+PASS_CALLS = 1
+#: GitHub calls one read of a pending pull request makes at most (`adapters.GitAdapters.state`): the
+#: pull request, its timeline, the base's rulesets and classic protection, the head's check runs and
+#: statuses, and the auto-merge handoff with its merge-now fallback. A conflict or a moved head adds
+#: a few more once. `test_a_pending_pull_request_read_makes_at_most_the_calls_serve_budgets` holds it.
+PULL_READ_CALLS = 8
 #: How often the serve loop runs: it starts slots and rewrites the serve record each time.
 LOOP_SECONDS = 5.0
 #: Liveness: the serve record is rewritten every loop, so one older than this means the process is
@@ -584,11 +599,33 @@ def failure_report(exc: BaseException) -> dict[str, Any]:
     return report
 
 
+def pass_seconds(config: HostConfigSpec, report: Mapping[str, Any], previous: float | None) -> float | None:
+    """Pure. Seconds from a serve pass that reported `report` to the next: None while nothing is in
+    flight (no item working or awaiting GitHub, none requeued), so only the idle tick passes; else
+    the in-flight cadence, stretched so the pass's GitHub calls (the ready listing, a base read per
+    route, `PULL_READ_CALLS` per pull request awaiting GitHub) stay within the hourly budget, and
+    never past the idle tick. A pass that could not count its items in flight keeps `previous`:
+    unknown is neither idle nor busy."""
+    counts = [report.get(key) for key in ("working", "awaiting_github")]
+    if any(type(count) is not int for count in counts):
+        return previous
+    working, awaiting = cast(list[int], counts)
+    requeued = report.get("requeued")
+    if not (working or awaiting or (type(requeued) is int and requeued)):
+        return None
+    cadence = config.get("cadence", {})
+    calls = PASS_CALLS + len(config["routes"]) + PULL_READ_CALLS * awaiting
+    budgeted = calls * 3600 / cadence.get("github_calls_per_hour", GITHUB_CALLS_PER_HOUR)
+    return float(min(max(cadence.get("in_flight_seconds", IN_FLIGHT_SECONDS), budgeted), TICK_SECONDS))
+
+
 def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[int, WorkerProcess],
-         lanes: dict[int, str]) -> dict[str, Any]:
-    """Admit and requeue from the tracker and wake the slots it left claimable work for; then each
-    registered tick step (`STEPS`). Each step's failure is its own report and log line, so one
-    failed step never hides the next."""
+         lanes: dict[int, str], *, steps: bool = True) -> dict[str, Any]:
+    """Admit and requeue from the tracker, count the items in flight (`Ledger.in_flight`) and wake
+    the slots when intake left them claimable work or a pull request awaits GitHub (each slot's pass
+    reads it first, `Runner.reconcile`); then, with `steps` (the idle tick, not a pass between
+    ticks), each registered tick step (`STEPS`). Each step's failure is its own report and log
+    line, so one failed step never hides the next."""
     ledger = Ledger(os.environ[DSN_ENV], calendar=SweepCalendar(**document["sweep_day"]))
     now = datetime.now(UTC)
     run_id = f"praxis-tick:{now:%Y%m%dT%H%M}"
@@ -612,14 +649,17 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
     def admit() -> dict[str, Any]:
         counts = intake.intake(intake_config(config, classify), ledger, tracker_transport(config),
                                environment=environment(config))
-        woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
+        flight = ledger.in_flight()
+        counts = {**counts, **flight}
+        ready = any(counts.get(name) for name in READY_COUNTS) or bool(flight["awaiting_github"])
+        woken = wake_workers(processes, lanes, ready=ready,
                              agent_jobs=bool(counts.get("agent jobs queued")),
                              agent_lanes=document.get("agent_lanes") or [],
                              drafts=lambda lane: drafts(document, lane))
         return {**counts, "woken": woken}
 
     step("intake", admit)
-    for registered in STEPS.values():
+    for registered in STEPS.values() if steps else ():
         if registered.scope == "tick":
             context = argparse.Namespace(tick=Tick(now, ledger, dict(reports)))
             step(registered.key, lambda run=registered.run, context=context: run(config, context))
@@ -846,7 +886,8 @@ def qualify(config: HostConfigSpec, path: Path, *,
 
 def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | None = None) -> int:
     """The always-on service: start each configured slot within the memory its cgroup allows,
-    restart one that exits, run the tick on its grid and beat each minute. SIGTERM stops every slot
+    restart one that exits, run the tick on its grid, pass between ticks while work is in flight
+    (`pass_seconds`) and beat each minute. SIGTERM stops every slot
     after its item in hand, beating while they drain. Its record names the configuration file this
     process started from, resolved through any link once (`release`), so a deployer can tell an
     older process still running from the release it linked since."""
@@ -867,6 +908,8 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     processes: dict[int, subprocess.Popen[bytes]] = {}
     started: dict[int, float] = {}
     last_tick, outcome = -1.0, "not run"
+    interval: float | None = None
+    next_pass: float | None = None
     progress_at: float | None = None
     failed_ticks = 0
     workers: list[dict[str, Any]] = []
@@ -876,11 +919,14 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
         lanes = dict(enumerate(configured_slots(document.get("slots", {}), max_per_lane=MAX_SLOTS_PER_LANE)))
         held = start_workers(lanes, processes, started, size_mib=document.get("slot_memory_mib"),
                              room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS, spawn=start)
-        if (grid := time.time() // TICK_SECONDS) > last_tick:
-            helpers = heal_helpers(config)
+        now = time.time()
+        full = (grid := now // TICK_SECONDS) > last_tick
+        if full or (next_pass is not None and now >= next_pass):
+            if full:
+                helpers = heal_helpers(config)
             try:
                 # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
-                report = tick(config, document, processes, lanes)
+                report = tick(config, document, processes, lanes, steps=full)
                 outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
             except Exception as exc:
                 trace = masked("".join(traceback.format_exception(exc)))
@@ -892,15 +938,19 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                 progress_at, failed_ticks = time.time(), 0
             else:
                 failed_ticks += 1
-            log(f"praxis-tick:{int(grid)}", "intake", outcome, "praxis-serve")
-            last_tick = grid
+            interval = pass_seconds(config, report, interval)
+            next_pass = None if interval is None else time.time() + interval
+            log(f"praxis-tick:{int(grid)}" if full else f"praxis-pass:{int(now)}", "intake", outcome,
+                "praxis-serve")
+            if full:
+                last_tick = grid
         alive = sum(process.poll() is None for process in processes.values())
         workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
         prune(config, lanes)
         record(config, {"release": release, "slots": len(lanes), "workers": workers, "alive": alive,
                         "held": held, "tick": int(last_tick), "tick_outcome": outcome,
                         "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": False,
-                        "credential_helpers": helpers})
+                        "next_pass_at": next_pass, "credential_helpers": helpers})
         STOP.wait(LOOP_SECONDS)
     for process in processes.values():
         if process.poll() is None:

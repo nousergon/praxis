@@ -975,7 +975,7 @@ METRICS: dict[str, Metric] = {
     "lane_spend_stops_24h": Metric("numbers"),
     "claims_past_lease": Metric("number"), "stall_minutes": Metric("number"),
     "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
-    "pending_merge_armed_oldest_minutes": Metric("number"),
+    "pending_merge_armed_oldest_minutes": Metric("number"), "pending_unread_seconds": Metric("number"),
     "files_busy": Metric("number"),
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
@@ -1234,6 +1234,18 @@ class IntakeSettings(TypedDict):
 
 
 @with_config(CLOSED)
+class Cadence(TypedDict):
+    """How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are
+    the defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one
+    was just requeued, serve passes every `in_flight_seconds`, stretched so those passes' GitHub
+    calls stay under `github_calls_per_hour`; an idle queue keeps the idle tick. The floor is twice
+    the claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads each pull
+    request; the ceiling is the idle tick, which every pass falls back to."""
+    in_flight_seconds: NotRequired[Annotated[int, Field(ge=60, le=1800), BeforeValidator(_integral)]]
+    github_calls_per_hour: NotRequired[Positive]
+
+
+@with_config(CLOSED)
 class HeartbeatMetric(TypedDict):
     """The service's liveness metric (CloudWatch `PutMetricData`), which an off-host alarm reads."""
     namespace: Text
@@ -1313,6 +1325,7 @@ class HostConfigSpec(TypedDict):
     heartbeat_destination: Annotated[str, _Pattern(rf"^s3://[a-z0-9.-]+/[^{BLANKS}]*{END}")]
     heartbeat_metric: HeartbeatMetric
     intake: IntakeSettings
+    cadence: NotRequired[Cadence]
     interfaces: Interfaces
     routes: Annotated[dict[FullRepo, Route], Field(min_length=1)]
     #: Repositories intake never targets, each with the reason.
