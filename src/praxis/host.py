@@ -41,7 +41,7 @@ from urllib.parse import quote
 import yaml
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
-from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
+from nousergon_lib.yaml_strict import safe_load_unique
 
 from praxis import adapters, alerts, deploy, github, intake, metrics, policy, records, sandbox
 from praxis.adapters import native_adapters
@@ -122,14 +122,24 @@ WAKE = threading.Event()
 
 def load(path: Path) -> HostConfigSpec:
     """The validated host configuration at `path` (YAML or JSON), or a ValueError naming each
-    failed field. A key the record does not declare, or one a mapping repeats, refuses the file."""
+    failed field. A key the record does not declare, or one a mapping repeats, refuses the file.
+    The one reader of the host configuration file."""
     try:
         value = safe_load_unique(path.read_text(encoding="utf-8"))
-    except DuplicateKeyError as error:
-        raise ValueError(f"host configuration {error.problem}") from None
-    except yaml.YAMLError as error:
-        raise ValueError(f"host configuration is not YAML: {type(error).__name__}") from None
+    except OSError:
+        raise
+    except Exception as error:  # noqa: BLE001 - every parse or construct failure is one fixed refusal
+        raise ValueError(unreadable(error)) from None
     return validated(HOST_CONFIG, value)
+
+
+def unreadable(error: Exception) -> str:
+    """A refusal for a host configuration that does not parse: the failure's type and, for YAML,
+    where it is. Never the parser's message, which can quote a key or a value (a repeated key's
+    name, an over-long integer's digit count)."""
+    mark = (error.problem_mark or error.context_mark) if isinstance(error, yaml.MarkedYAMLError) else None
+    where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+    return f"host configuration unreadable: {type(error).__name__}{where}"
 
 
 def hook(path: Path) -> list[str]:

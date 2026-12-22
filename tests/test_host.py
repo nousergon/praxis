@@ -360,16 +360,21 @@ def test_the_packaged_conditions_are_in_force_unless_the_host_replaces_one_or_om
     assert kept and not any(c["metric"].startswith("alert_intake.") for c in kept.values())
 
 
-def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:
-    """YAML keeps the last of two equal keys, so a repeated setting would silently win."""
+def test_a_repeated_key_at_any_depth_is_refused_without_naming_it(tmp_path: Path) -> None:
+    """YAML keeps the last of two equal keys, so a repeated setting would silently win. The refusal
+    says where the repeating mapping starts, never the key: a private value typed in a key position
+    would otherwise reach the log."""
     path = tmp_path / "config.yaml"
     text = yaml.safe_dump(CONFIG)
     path.write_text(text + "region: other-region\n")
-    with pytest.raises(ValueError, match="host configuration mapping repeats the key region"):
+    with pytest.raises(ValueError) as refused:
         host.load(path)
+    assert str(refused.value) == "host configuration unreadable: DuplicateKeyError at line 1, column 1"
     path.write_text(text.replace("  lease_seconds: 3900\n", "  lease_seconds: 3900\n  lease_seconds: 9000\n"))
-    with pytest.raises(ValueError, match="host configuration mapping repeats the key lease_seconds"):
+    refusal = r"^host configuration unreadable: DuplicateKeyError at line \d+, column \d+$"
+    with pytest.raises(ValueError, match=refusal) as refused:
         host.load(path)
+    assert "lease_seconds" not in str(refused.value)
 
 
 @pytest.mark.parametrize(("change", "reason"), [
