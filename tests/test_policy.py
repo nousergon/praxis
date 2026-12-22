@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from adapter_support import RUBRIC
+from nousergon_lib.pr_rubric import check_rubric
 
 from praxis import policy
 from praxis.github import SUPERSEDED, GitHubError
@@ -149,7 +151,7 @@ class FakeGitHub:
 
 def payload(base: str, head: str, marks: list[str] | None = None) -> dict[str, Any]:
     return {"repo": REPO, "base": base, "head": head, "target": "main", "branch": "praxis/c",
-            "specification": {"marks": marks or [], "complexity": "low"}}
+            "specification": {"marks": marks or [], "complexity": "low"}, "rubric": RUBRIC}
 
 
 @pytest.mark.parametrize("message", ["plain", "declared\n\nRed-line: 1"])
@@ -165,6 +167,7 @@ def test_a_queue_landing_writes_its_red_line_trailer_and_enables_auto_merge_once
     red = message != "plain"
     assert gh.armed and receipt["auto_merge"] is True and receipt["reviewed_red_line"] is red
     assert ("Red-line: 1" in gh.body) is red
+    assert gh.body.startswith("Tracker: t") and check_rubric(gh.body) == []
     assert policy.state(gh, {**payload(base, head), **receipt}) == {"state": "open"}
     gh.head = "e" * 40
     assert policy.state(gh, {**payload(base, head), **receipt}) == {
@@ -319,3 +322,17 @@ def test_only_an_undeclared_and_absent_policy_uses_the_release_default() -> None
     assert policy.target_rules(absent, REPO, base) == policy.DEFAULT_POLICY
     with pytest.raises(policy.Unavailable, match="red-line policy unreadable"):
         policy.target_rules(absent, REPO, base, policy_file=policy.DEFAULT_FILE)
+
+
+@pytest.mark.parametrize("rubric", [None, {**RUBRIC, "1d": {"status": "unknown", "evidence": "not seen"}}])
+def test_a_queue_landing_without_a_passing_rubric_opens_no_pull_request(
+        setup: tuple[Path, Path, str], rubric: object) -> None:
+    """The fleet's rubric check turns a pull request red when its body lacks a passing block, so a
+    queue landing opens none without one: the same refusal code a draft records."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    receipt = policy.land(local_policy(redline), gh, {**payload(base, head), "rubric": rubric},
+                          root=root, message="Implement x")
+    assert receipt["landed"] is False and receipt["pushed"] is False
+    assert receipt["reason"].startswith("rubric_incomplete: ") and gh.body == ""

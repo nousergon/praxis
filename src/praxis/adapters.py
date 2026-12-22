@@ -22,6 +22,8 @@ from typing import Any, Literal, TypedDict, TypeGuard, assert_never
 from urllib.error import URLError
 
 from nousergon_lib.agent_heartbeat import log
+from nousergon_lib.review_rubric import LINES as RUBRIC_LINES
+from nousergon_lib.review_rubric import STATUSES as RUBRIC_STATUSES
 from pydantic import ValidationError
 
 from praxis import github
@@ -75,6 +77,8 @@ from praxis.records import (
     GATE_OUTCOMES,
     REJECTED_DRAFTS,
     REPORT_LINE,
+    RUBRIC_INCOMPLETE,
+    ChangeAnswer,
     CommitIdentity,
     DoneCheck,
     DoneClaim,
@@ -94,7 +98,9 @@ from praxis.records import (
     ReviewVerdict,
     TestOutcome,
     json_lines,
+    pull_body,
     refusal,
+    rubric_block,
     validated,
 )
 from praxis.run import unproven
@@ -142,13 +148,24 @@ GATE = ("When you finish, the runner commits your changes and runs the repositor
 #: The paths the runner cannot push (the operator's `unpushable` prefixes, e.g. its token holds no
 #: workflows permission): told before the task, and a change under one is refused before any push.
 UNPUSHABLE = "Never change files under these paths; the runner cannot push them:\n"
-#: The drafter's structured answers' JSON Schemas (`records.DoneClaim`, `records.Proposal`), told in
-#: the prompt: one home for each shape.
+#: The drafter's structured answers' JSON Schemas (`records.ChangeAnswer`, `records.DoneClaim`,
+#: `records.Proposal`), told in the prompt: one home for each shape.
+CHANGE_SCHEMA = json.dumps(ChangeAnswer.model_json_schema(), separators=(",", ":"))
 DONE_SCHEMA = json.dumps(DoneClaim.model_json_schema(), separators=(",", ":"))
 PROPOSAL_SCHEMA = json.dumps(Proposal.model_json_schema(), separators=(",", ":"))
 #: The shipped review verdict schema (`records.ReviewVerdict`), given to an `events` (codex exec)
 #: reviewer as its structured-output schema (`native_call`).
 REVIEW_SCHEMA = str(resources.files("praxis") / "review_verdict.schema.json")
+#: A drafter that changed files answers the fleet review rubric for its change (`records.ChangeAnswer`),
+#: and the pull request body carries the answers (`records.pull_body`), so the fleet's rubric check
+#: passes on every pull request Praxis opens. The lines and statuses are `nousergon_lib.review_rubric`'s.
+CHANGE = ("If you change files, your whole final answer is one JSON object, nothing before or after it, "
+          "matching this JSON Schema: " + CHANGE_SCHEMA + "\nIn `rubric`, answer every line of the review "
+          "rubric below for your change, by its id, with a status and evidence (words that say where to see "
+          "it, or why the line cannot apply). Only a passing status is accepted: finish the work a line "
+          "needs before you answer. The statuses:\n"
+          + "".join(f"- `{status.name}`: {status.meaning}\n" for status in RUBRIC_STATUSES if status.passes)
+          + "The rubric:\n" + "".join(f"- {line.id} {line.title}. {line.text}\n" for line in RUBRIC_LINES))
 #: Why a prose `NO-CHANGE: done` line closes nothing.
 DONE_LINE = "a done claim is the whole answer as one JSON object (records.DoneClaim), never a line"
 #: A drafter that changes nothing says why, so its needs_fix names a cause with its own fix: the base
@@ -612,18 +629,18 @@ def proposal_issue(item: ProposedIssue, repo: str, source_exists: Callable[[str]
     return {"title": title.strip(), "body": body, "record": record.model_dump(mode="json")}
 
 
-def drafter_answer(answer: str) -> DoneClaim | Proposal | str:
-    """A drafter's whole final answer as its structured contract (`records.DRAFTER_ANSWER`: a done
-    claim or a proposal), parsed only by `validate_json`, or why it is not one. Nothing is searched
-    for inside the answer: a claim wrapped in prose or a fence is refused."""
+def drafter_answer(answer: str) -> ChangeAnswer | DoneClaim | Proposal | str:
+    """A drafter's whole final answer as its structured contract (`records.DRAFTER_ANSWER`: a change's
+    rubric, a done claim or a proposal), parsed only by `validate_json`, or why it is not one. Nothing
+    is searched for inside the answer: a claim wrapped in prose or a fence is refused."""
     try:
         return DRAFTER_ANSWER.validate_json(answer)
     except ValidationError as error:
-        return "the answer is not one done claim or proposal: " + refusal(error)
+        return "the answer is not one change, done claim or proposal: " + refusal(error)
 
 
 def missing_draft_reason(answer: str) -> str:
-    if no_change_line(answer)[0] or not isinstance(drafter_answer(answer), str):
+    if no_change_line(answer)[0] or isinstance(drafter_answer(answer), DoneClaim | Proposal):
         return ""
     return NO_REASON
 
@@ -1205,7 +1222,7 @@ class GitAdapters:
                       + bullets(EDIT_SURFACE, payload["specification"].get("files"))
                       + bullets(UNPUSHABLE, list(unpushable))
                       + bullets(GATE, [gate_line(route["check"], base)])
-                      + NO_CHANGE
+                      + CHANGE + NO_CHANGE
                       + self.earlier(name, failures, payload.get("review_failures")) + drafts)
             prompt += json.dumps(payload["specification"])
             told = prompt + CLI_GATE if spec["transport"] == "cli" and not job else prompt
@@ -1287,6 +1304,20 @@ class GitAdapters:
             why = (f"spec_blocked: proposal: {wrong}" if wrong else
                    why or "an agent job changed files") + note
             return {"drafted": False, "pushed": False, "reason": why, "family": family}
+        rubric: dict[str, Any] = {}
+        if not why:
+            # A draft that changed files answers the review rubric its pull request carries.
+            change = drafter_answer(answer)
+            public = payload["repo"] in (self.config.get("public_repos") or [])
+            # The evidence is the model's own text, and a public repository's pull request shows it.
+            if (isinstance(change, ChangeAnswer) and public
+                    and (leak := sent(rubric_block(change.rubric), self.config))):
+                why = f"{RUBRIC_INCOMPLETE}: the rubric evidence fails the publication check ({leak})"
+            elif isinstance(change, ChangeAnswer):
+                rubric = change.model_dump()["rubric"]
+            else:
+                why = f"{RUBRIC_INCOMPLETE}: " + (change if isinstance(change, str) else
+                                                   f"a {change.action} answer for a draft that changed files")
         if not why and self.commit_draft(tree, base, payload, route) == base:
             why = "draft produced no commit"
         refused: dict[str, GateReasonCode] = {}
@@ -1306,7 +1337,8 @@ class GitAdapters:
             return {"drafted": False, "pushed": False, "reason": why, "family": family, **refused}
         head = self.git(tree, "rev-parse", "HEAD")
         self.git(tree, "push", "origin", f"HEAD:refs/heads/{branch}")
-        return {"head": head, "base": base, "branch": branch, "target": target, "family": family}
+        return {"head": head, "base": base, "branch": branch, "target": target, "family": family,
+                "rubric": rubric}
 
     def done_evidence(self, tree: Path, base: str, claim: DoneClaim) -> tuple[dict[str, Any], str]:
         """Deterministic. A done claim (`records.DoneClaim`) checked at the base itself: its locations
@@ -1670,9 +1702,13 @@ class GitAdapters:
             return dict(head=payload["head"], landed=False, pushed=False, target=target,
                         reason="the landing route changed since the draft; draft again")
         message = commit_message(payload, route)
+        try:
+            body = pull_body(message, payload.get("rubric"))
+        except ValueError as exc:
+            return dict(head=payload["head"], landed=False, pushed=False, target=target, reason=str(exc))
         opened = open_pull_request(
             self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,
-            title=message.splitlines()[0], body=message,
+            title=message.splitlines()[0], body=body,
             complexity=payload["specification"].get("complexity"))
         # Whether to merge is the runner's recorded intent; the state step hands it to GitHub.
         return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],

@@ -911,7 +911,8 @@ class Runner:
             # An agent job splits, rewrites or closes the issue; it never lands a draft of its own.
             return "needs_fix", self.fail(claim, draft, reason="an agent job may not push a draft")
         head, branch = drafted(draft, self.draft_family)
-        payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
+        payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"),
+                       rubric=draft.get("rubric"))
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
         # Shared policy or a dated drafter waiver: land on checks alone, recorded as
         # waived, never as a pass; a red line's merge is still held.

@@ -22,6 +22,9 @@ from typing import Annotated, Any, ClassVar, Final, Literal, NotRequired, TypeVa
 
 import yaml
 from nousergon_lib.github_app import CredentialConfig
+from nousergon_lib.pr_rubric import IDS as RUBRIC_IDS
+from nousergon_lib.pr_rubric import PASSES as RUBRIC_STATUSES
+from nousergon_lib.pr_rubric import check_rubric
 from pydantic import (
     AfterValidator,
     AwareDatetime,
@@ -653,9 +656,65 @@ class ReplacementRefused(ValueError):
         self.reason: ReplacementRefusal = reason
 
 
-#: A drafter's structured final answer when it changes nothing: a done claim or a proposal, told
-#: apart by `action`. Anything else is not one (a `NO-CHANGE:` line says why it changed nothing).
-DrafterAnswer = Annotated[DoneClaim | Proposal, Field(discriminator="action")]
+#: Leads the refusal of a draft or landing whose review rubric answers are missing or do not pass
+#: the fleet check (`nousergon_lib.pr_rubric`), so the ledger counts it as `rubric_incomplete`.
+RUBRIC_INCOMPLETE: Literal["rubric_incomplete"] = "rubric_incomplete"
+
+
+class RubricAnswer(BaseModel):
+    """One review rubric line's answer. Its ids, statuses and rules live in `nousergon_lib.pr_rubric`,
+    which checks them; the schema names them for the drafter."""
+    model_config = CONTRACT
+    status: Annotated[str, Field(json_schema_extra={
+        "enum": [name for name, passes in RUBRIC_STATUSES.items() if passes]})]
+    evidence: Text
+
+
+def rubric_block(rubric: Mapping[str, RubricAnswer]) -> str:
+    """Pure. The answers as the pull request body's fenced `yaml` rubric block."""
+    answers = {name: answer.model_dump() for name, answer in rubric.items()}
+    dumped = yaml.safe_dump({"rubric": answers}, sort_keys=False, allow_unicode=True, width=1_000_000)
+    return f"```yaml\n{dumped}```"
+
+
+def _rubric_answered(rubric: dict[str, RubricAnswer]) -> dict[str, RubricAnswer]:
+    if problems := check_rubric(rubric_block(rubric)):
+        raise ValueError("; ".join(problems))
+    return rubric
+
+
+#: Every rubric line answered with a passing status and evidence (`nousergon_lib.pr_rubric`).
+Rubric = Annotated[dict[str, RubricAnswer], AfterValidator(_rubric_answered),
+                   Field(json_schema_extra={"propertyNames": {"enum": list(RUBRIC_IDS)}})]
+RUBRIC: TypeAdapter[dict[str, RubricAnswer]] = TypeAdapter(Rubric)
+
+
+class ChangeAnswer(BaseModel):
+    """A drafter's final answer when it changed files: the review rubric answered for its change,
+    parsed only through `DRAFTER_ANSWER`. The pull request body carries it (`pull_body`)."""
+    model_config = CONTRACT
+    action: Literal["change"]
+    rubric: Rubric
+
+
+def pull_body(message: str, rubric: object) -> str:
+    """The pull request body: the draft's commit message, a blank line, then its rubric block, checked
+    whole by `nousergon_lib.pr_rubric` before anything is opened. A missing or failing rubric raises
+    a `ValueError` led by `RUBRIC_INCOMPLETE`; no pull request is opened without one."""
+    try:
+        answers = RUBRIC.validate_python(rubric)
+    except ValidationError as error:
+        raise ValueError(f"{RUBRIC_INCOMPLETE}: {refusal(error)}") from None
+    body = f"{message.rstrip()}\n\n{rubric_block(answers)}"
+    if problems := check_rubric(body):
+        raise ValueError(f"{RUBRIC_INCOMPLETE}: {'; '.join(problems)}")
+    return body
+
+
+#: A drafter's structured final answer: a change's rubric, or, when it changes nothing, a done claim
+#: or a proposal, told apart by `action`. Anything else is not one (a `NO-CHANGE:` line says why it
+#: changed nothing).
+DrafterAnswer = Annotated[ChangeAnswer | DoneClaim | Proposal, Field(discriminator="action")]
 
 
 class ProbeReport(BaseModel):
@@ -1377,7 +1436,7 @@ class GateHost(BaseModel):
 
 
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
-DRAFTER_ANSWER: TypeAdapter[DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
+DRAFTER_ANSWER: TypeAdapter[ChangeAnswer | DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
 REJECTED_DRAFT: TypeAdapter[RejectedDraft] = TypeAdapter(RejectedDraftRecord)
 REJECTED_DRAFTS: TypeAdapter[list[RejectedDraft]] = TypeAdapter(list[RejectedDraftRecord])
 #: A history entry's count of reviewer calls that yielded no verdict, by reason code.

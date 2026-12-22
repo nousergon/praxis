@@ -4,8 +4,9 @@ import json
 from typing import Any
 
 import pytest
-from adapter_support import SPLIT, FakeGitHub, Repository, agent_job, git, payload
+from adapter_support import RUBRIC, SPLIT, FakeGitHub, Repository, agent_job, git, payload
 from adapter_support import repository as repository
+from nousergon_lib.pr_rubric import check_rubric
 
 from praxis.github import ENABLE_AUTO_MERGE, SUPERSEDED, GitHubError
 from praxis.process import Refusal
@@ -26,10 +27,14 @@ def test_a_reviewed_draft_opens_a_pull_request_and_hands_it_to_the_merge_queue(
                        "url": FakeGitHub.URL, "repo": "example/project", "target": "stage"}
     # The adapter never pushes to the target: the repository's queue is the only landing path.
     assert git(remote, "rev-parse", "stage") != p["head"]
-    assert github.calls[0] == (
-        "POST", "/repos/example/project/pulls",
-        {"title": "Implement project-I1", "head": "praxis/test-claim", "base": "stage",
-         "body": "Implement project-I1\n\nTracker: project-I1\nDrafted-by: codex"})
+    method, path, sent = github.calls[0]
+    assert (method, path) == ("POST", "/repos/example/project/pulls") and sent is not None
+    assert {key: sent[key] for key in ("title", "head", "base")} == {
+        "title": "Implement project-I1", "head": "praxis/test-claim", "base": "stage"}
+    # The commit message, a blank line, then the drafter's rubric block, which the fleet check passes.
+    message = "Implement project-I1\n\nTracker: project-I1\nDrafted-by: codex"
+    assert sent["body"].startswith(message + "\n\n```yaml\n")
+    assert check_rubric(sent["body"]) == [] and p["rubric"] == RUBRIC
     # Land opens and labels the PR. The merge handoff belongs to the state step.
     assert github.calls[1:] == [
         ("POST", "/repos/example/project/issues/7/labels", {"labels": ["complexity:low"]}),
@@ -52,6 +57,22 @@ def test_a_route_changed_since_the_draft_is_refused_before_anything_is_opened(
     assert receipt["landed"] is False
     assert receipt["reason"] == "the landing route changed since the draft; draft again"
     assert github.calls == []
+
+
+@pytest.mark.parametrize("rubric", [None, {**RUBRIC, "4c": {"status": "met", "evidence": "n/a"}}])
+def test_a_landing_without_a_passing_rubric_opens_no_pull_request(
+    repository: Repository, rubric: object,
+) -> None:
+    """A pull request whose body lacks a passing review rubric block turns red at the fleet's body
+    check, so the landing is refused with the draft's refusal code before anything is opened."""
+    adapter, _, _ = repository
+    github = FakeGitHub()
+    adapter.github = github
+    p: dict[str, Any] = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
+    p.update(adapter.invoke("draft", p))
+    receipt = adapter.invoke("land", {**p, "rubric": rubric})
+    assert receipt["landed"] is False and receipt["pushed"] is False
+    assert receipt["reason"].startswith("rubric_incomplete: ") and github.calls == []
 
 
 @pytest.mark.parametrize("state", ["open", "merged", "closed", "ejected"])

@@ -25,6 +25,7 @@ from praxis.records import (
     KEY,
     REJECTED_DRAFT,
     REPLACEMENT_REFUSAL,
+    RUBRIC_INCOMPLETE,
     SHA,
     VISIBILITIES,
     Issue,
@@ -42,7 +43,8 @@ ReasonCode = Literal[
     AdmissionReason,
     "adopt_stopped", "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
     "issue_unclear", "found_done_refused", "claimed_done_gate_red", "done_unproven", "spec_blocked",
-    "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_rounds_exhausted",
+    "out_of_scope_files", "rubric_incomplete", "no_cross_family_reviewer", "checks_red",
+    "review_rounds_exhausted",
     "review_findings", "review_unavailable",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
     "credential_refused", "credential_mint_failed", "spend_line_stopped", "merge_conflicted",
@@ -162,6 +164,10 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     #: A draft changed files outside the issue's Files: the specification needs the full edit surface,
     #: so an agent rewrites it for the refile path with the changed files named.
     "out_of_scope_files": (r"^out_of_scope_files\b", "to_agent: rewrite"),
+    #: A drafter that changed files without answering every review rubric line with a passing status
+    #: and evidence (`records.ChangeAnswer`), or a landing whose body would fail the rubric check
+    #: (`records.pull_body`): no pull request is opened without the block, so another model drafts it.
+    RUBRIC_INCOMPLETE: (r"^" + RUBRIC_INCOMPLETE + r": ", RETRY),
     #: The item has no reviewer of another family: drafting it could only spend calls on a review that
     #: cannot pass, so the claim refuses before any draft. A person configures the reviewer.
     "no_cross_family_reviewer": (r"^no_cross_family_reviewer\b", PARK),
