@@ -78,8 +78,19 @@ class Refusal(ValueError):
     """
 
 
+class RouteUnavailable(Refusal):
+    """The router could not give a model a route Praxis may call: its resolver failed (the router
+    down, its credential unreadable) or resolved a route Praxis refuses. It is the runner's, never
+    the draft's (`runner_fault`): the item goes back to ready and the lane holds."""
+
+
 #: The longest refusal message a failure summary forwards.
 REFUSAL_CHARS = 200
+
+
+def refusal_name(exc: BaseException) -> str:
+    """What a recorded refusal names: a `Refusal`'s own fixed message, else only the error's class."""
+    return str(exc)[:REFUSAL_CHARS] if isinstance(exc, Refusal) and str(exc) else type(exc).__name__
 #: The largest stdout any child may write: a larger one is refused by its size, never cut.
 STDOUT_BYTES = 1024 * 1024
 #: Programs whose failed stderr tail a failure summary forwards: Praxis's own tools, never a model CLI.
@@ -340,8 +351,9 @@ def runner_fault(exc: BaseException) -> bool:
     A push the remote refused for its content (`REMOTE_REJECTED`) is the draft's; a credential the
     helper refused or could not mint keeps its own codes (`credential_failure`); a provider's
     URLError is the model call's, never the runner's; a GitHub validation or permission refusal is
-    the request's. Decided by where it failed, never by model text."""
-    if github_outage(exc) is not None:
+    the request's. A model route the router could not resolve (`RouteUnavailable`) is the runner's.
+    Decided by where it failed, never by model text."""
+    if github_outage(exc) is not None or isinstance(exc, RouteUnavailable):
         return True
     if isinstance(exc, CommandFailed):
         return exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail

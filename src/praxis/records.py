@@ -818,6 +818,9 @@ class Interfaces(TypedDict):
     """What another installer puts on the host and Praxis only calls: named here, checked by
     qualification, never installed or imported by Praxis."""
     gate_toolchain: HostPath
+    #: The model registry file the router itself runs from, passed to its resolver, so Praxis
+    #: resolves exactly the router's rows. Its one home: no path under `state_root` stands in for it.
+    router_registry: HostPath
     #: systemd units another installer runs that the worker needs active (e.g. the egress proxy).
     services: NotRequired[list[Text]]
 
@@ -850,9 +853,12 @@ class CreditLine(TypedDict):
 class SpendLine(TypedDict):
     """One model row's monthly dollar line (UTC calendar month) and where its reading is published.
     `provider_billing` reads one object of the provider's billed cents for the month;
-    `expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line."""
-    source: Literal["provider_billing", "expense_rollup"]
-    reading: S3Url
+    `expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line;
+    `own_receipts` reads nothing outside Praxis: valid only where Praxis's own receipts are the whole
+    spend on the line, one routed chat row on Praxis's exclusive router credential (`_own_receipts`),
+    so no other consumer spends on it and the row's receipts are the whole reading."""
+    source: Literal["provider_billing", "expense_rollup", "own_receipts"]
+    reading: NotRequired[S3Url]
     provider: NotRequired[Name]
     monthly_line_usd: Usd
     reserve_usd: Usd
@@ -863,7 +869,9 @@ class SpendLine(TypedDict):
 def _spend_line(line: SpendLine) -> SpendLine:
     if (line["source"] == "expense_rollup") != ("provider" in line):
         raise ValueError("an expense rollup line names its provider row, and only it does")
-    if line["source"] == "expense_rollup" and not line["reading"].endswith("/"):
+    if (line["source"] == "own_receipts") == ("reading" in line):
+        raise ValueError("an own_receipts line reads no published object, and every other line does")
+    if line["source"] == "expense_rollup" and not line.get("reading", "").endswith("/"):
         raise ValueError("an expense rollup reading is a prefix ending in /")
     return line
 
@@ -1291,6 +1299,24 @@ class RunnerSettings(TypedDict):
     work_policy: NotRequired[WorkPolicy]
 
 
+#: A router's OpenAI-compatible base address: HTTPS, or plain HTTP only to this host's loopback, so
+#: the router key never crosses a network in the clear.
+RouterUrl = Annotated[str, _Pattern(
+    rf"^(?:https://[^{BLANKS}/?#@]+|http://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?)"
+    rf"(?:/[^{BLANKS}?#]*)?{END}", "a router address is https, or http to this host's loopback")]
+
+
+@with_config(CLOSED)
+class RouterSettings(TypedDict):
+    """The router a routed `chat` target is called through (`chat.Router`): its OpenAI-compatible
+    base address, which the resolver is given and its resolved route must name, and the name of
+    Praxis's own router credential, which the resolver admits the route with and the call sends.
+    The router owns where that name is kept; its value never enters configuration."""
+    base_url: RouterUrl
+    credential_secret: Annotated[str, _Pattern(r"^[A-Za-z0-9_]{1,128}" + END,
+                                               "a router credential is named by an identifier")]
+
+
 @with_config(CLOSED)
 class AdapterSettings(TypedDict):
     """The native adapters' settings (`adapters.GitAdapters`), closed like the runner's."""
@@ -1300,6 +1326,7 @@ class AdapterSettings(TypedDict):
     gate_concurrency: NotRequired[Positive]
     gate_permit_wait_seconds: NotRequired[Positive]
     router_context: NotRequired[Text]
+    router: NotRequired[RouterSettings]
     credit: NotRequired[Settings]
 
 
@@ -1364,8 +1391,25 @@ def _worker_room(config: HostConfigSpec) -> None:
                          f"{SERVE_ALLOWANCE} serve allowance")
 
 
+def _own_receipts(config: HostConfigSpec) -> None:
+    """An `own_receipts` line counts only Praxis's own receipts, so it is valid only where those are
+    the whole spend: exactly one model row reads it, and that row is a `chat` row on the configured
+    router credential, which is Praxis's alone. A line two rows share would let either spend the
+    other's credit unseen, and a row off the router has no credential Praxis owns."""
+    lines = config.get("signals", {}).get("budget", {}).get("lines", {})
+    for line, spec in lines.items():
+        if spec["source"] != "own_receipts":
+            continue
+        rows = [row for name, row in config["runner"]["models"].items()
+                if row.get("meter") == "spend" and row.get("meter_key", name) == line]
+        if len(rows) != 1 or rows[0].get("transport") != "chat" or "router" not in config["adapters"]:
+            raise ValueError(f"own_receipts line {line} must be the spend line of exactly one chat row "
+                             "on the router's credential")
+
+
 def _host(config: HostConfigSpec) -> HostConfigSpec:
     _worker_room(config)
+    _own_receipts(config)
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")

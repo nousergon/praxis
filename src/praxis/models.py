@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from praxis.process import CommandFailed
+from praxis.process import CommandFailed, refusal_name
 from praxis.records import LANE_SCOPE, MARK, LaneScope, aware
 
 if TYPE_CHECKING:
@@ -159,7 +159,7 @@ def probe(runner: Runner, name: str, send: bool) -> dict[str, Any]:
                                          "send": send and refusal is None})
     except (RuntimeError, ValueError, TypeError, OSError) as exc:
         report = {"model": name, "route": "refused: " + (str(exc) if isinstance(exc, CommandFailed)
-                                                          else type(exc).__name__)}
+                                                          else refusal_name(exc))}
     ok = refusal is None and report.get("route") == "resolved" and report.get("sent") is send
     return {**report, "stop": refusal or "allowed", "ok": ok}
 

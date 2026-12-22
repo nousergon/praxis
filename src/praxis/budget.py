@@ -83,6 +83,16 @@ def rollup_meter(line: SpendLine, rollup: object, now: datetime) -> Meter:
     return spend_meter(line, row.get("mtd_cost_usd"), doc.get("as_of"), *_month_bounds(now.year, now.month))
 
 
+def own_receipts_meter(line: SpendLine, now: datetime) -> Meter:
+    """A line on Praxis's exclusive credential (`records._own_receipts`): no other consumer spends on
+    it, so its reading of others' spend is zero, observed now. The row's own spend is its receipts'
+    `cost_usd_estimate` in the period, which admission adds from the trace table (`Ledger.spend`),
+    an unpriced call at the bound its receipt recorded; a receipt with neither, or an unreadable
+    trace table, leaves the row stopped there (`own_receipts` marks the meter for that refusal)."""
+    meter = spend_meter(line, 0.0, now.isoformat(), *_month_bounds(now.year, now.month))
+    return {**meter, "own_receipts": True} if meter else meter
+
+
 def credit_start(snapshot: Record, line: CreditLine) -> str | None:
     """The start of the credit line's period the ledger snapshot names (`<name>-YYYY-MM`), when the
     snapshot carries the line's ceiling and that period's end; else None (no review meter)."""
@@ -112,10 +122,13 @@ def host_meters(inputs: BudgetInputs, store: Store, now: datetime) -> dict[str, 
     start = credit_start(credit, inputs["credit"])
     result = meters(read(inputs["plan_usage"]), credit, start, inputs["pacing"])
     for name, line in inputs["lines"].items():
-        if line["source"] == "provider_billing":
-            result[name] = billing_meter(line, read(line["reading"]), now)
-        else:
-            result[name] = rollup_meter(line, read(f"{line['reading']}{now:%Y-%m}.json"), now)
+        match line["source"]:
+            case "provider_billing":
+                result[name] = billing_meter(line, read(line.get("reading", "")), now)
+            case "expense_rollup":
+                result[name] = rollup_meter(line, read(f"{line.get('reading', '')}{now:%Y-%m}.json"), now)
+            case "own_receipts":
+                result[name] = own_receipts_meter(line, now)
     return result
 
 
