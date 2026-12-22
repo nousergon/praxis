@@ -53,6 +53,9 @@ class Host:
         self.units_dir.mkdir()
         self.state.mkdir()
         self.commit, self.lock = "a" * 40, b"lock-1"
+        #: The head's Praxis configuration directory's own content; None is one that each commit
+        #: changes, a string one that commits elsewhere in the repository leave as it is.
+        self.revision: str | None = None
         self.served = b""  # the lock bytes the release URL serves; empty serves `lock`
         self.fail: set[str] = set()
         self.fail_once: set[str] = set()
@@ -96,6 +99,8 @@ class Host:
         elif "checkout" in argv and "FETCH_HEAD" in argv:
             (self.checkout / "praxis").mkdir(parents=True, exist_ok=True)
             _ = (self.checkout / "praxis/config.yaml").write_text(yaml.safe_dump(self.document))
+            _ = (self.checkout / "praxis/revision").write_text(self.revision or self.commit)
+            _ = (self.checkout / "other-product.yaml").write_text(self.commit)  # never read by Praxis
         elif "rev-parse" in argv:
             return self.commit
         elif argv[1:3] == ["-m", "venv"]:
@@ -139,6 +144,15 @@ class Host:
         """What systemd holds now: the caps at the last daemon-reload that succeeded."""
         return self.loads[-1] if self.loads else {}
 
+    @staticmethod
+    def built_from(release: Path) -> str | None:
+        """The configuration revision a release (or a link to one) was built from; None for none."""
+        return (release / "config/revision").read_text() if release.exists() else None
+
+    def release(self, revision: str) -> Path:
+        """The release directory built from `revision`'s configuration."""
+        return next(path for path in (self.root / "releases").iterdir() if self.built_from(path) == revision)
+
     def deployer(self) -> deploy.Deployer:
         return deploy.Deployer(self.config, run=self.run, units_dir=self.units_dir, sleep=lambda _: None,
                                fetch_url=lambda _: self.served or self.lock)
@@ -149,7 +163,7 @@ class Host:
         status, _ = self.deployer().deploy()
         current = self.root / "current"
         restarts = sum(line == f"systemctl restart {deploy.WORKER}" for line in self.calls)
-        return status, str(restarts), current.resolve().name if current.exists() else None
+        return status, str(restarts), self.built_from(current)
 
     def published(self) -> list[str]:
         """Run `praxis deploy` once; the statuses it published."""
@@ -162,10 +176,109 @@ class Host:
 def test_first_install_then_an_unchanged_head_restarts_nothing(tmp_path: Path) -> None:
     host = Host(tmp_path)
     assert host.deploy() == ("ok", "1", host.commit)
-    release = host.root / "releases" / host.commit
+    release = host.release(host.commit)
     assert (host.units_dir / deploy.WORKER).resolve() == release / "systemd" / deploy.WORKER
     assert any(line.startswith("setpriv --reuid=worker") and line.endswith(" qualify") for line in host.calls)
     assert host.deploy() == ("ok", "0", host.commit)
+
+
+def test_a_config_repo_commit_that_changes_nothing_praxis_reads_does_not_restart_the_worker(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The release is named by what it is built from, not by the configuration repository's commit:
+    a merge elsewhere in that repository builds, qualifies and restarts nothing, and the run still
+    reports the head's release live, its log naming both the commit and the release."""
+    host = Host(tmp_path)
+    host.revision = "a" * 40
+    assert host.deploy() == ("ok", "1", "a" * 40)
+    release = (host.root / "current").resolve()
+    host.commit = "b" * 40
+    host.calls.clear()
+    _ = capsys.readouterr()
+    status, summary = host.deployer().deploy()
+    assert (status, (host.root / "current").resolve()) == ("ok", release)
+    assert summary.startswith(host.commit[:12]) and release.name[:12] in summary
+    assert not any("restart" in line or "qualify" in line or "--render" in line for line in host.calls)
+    running = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"running"' in line]
+    assert [(entry["commit"], entry["release"]) for entry in running] == [(host.commit, release.name)]
+    assert host.published() == ["ok"]
+
+
+@pytest.mark.parametrize("change", ["configuration", "pin"])
+def test_a_change_to_the_praxis_config_folder_or_the_pin_activates_it(tmp_path: Path, change: str) -> None:
+    host = Host(tmp_path)
+    host.revision = "a" * 40
+    _ = host.deploy()
+    first = (host.root / "current").resolve()
+    host.commit = "b" * 40
+    if change == "configuration":
+        host.revision = "b" * 40
+    else:
+        host.lock = b"lock-2"
+    status, restarts, _ = host.deploy()
+    assert (status, restarts, (host.root / "previous").resolve()) == ("ok", "1", first)
+    assert (host.root / "current").resolve() != first
+
+
+def test_a_fetch_that_only_moves_git_metadata_names_the_same_release(tmp_path: Path) -> None:
+    """A configuration directory at the checkout's root holds `.git`, which every fetch rewrites."""
+    host, folder = Host(tmp_path), tmp_path / "checkout"
+    (folder / ".git").mkdir(parents=True)
+    _ = (folder / "config.yaml").write_text("x")
+    pin = deploy.section(host.config)["release"]
+    before = deploy.digest(folder, pin)
+    _ = (folder / ".git/FETCH_HEAD").write_text("b" * 40)
+    assert deploy.digest(folder, pin) == before
+
+
+def test_a_host_on_a_commit_named_release_activates_its_digest_once_then_prunes_the_old_name(
+        tmp_path: Path) -> None:
+    """Migration: a release named by commit, as hosts ran before content addressing, is the origin
+    of one activation to its digest, kept as `previous`, then pruned like any other release."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    named = host.root / "releases" / host.commit
+    _ = (host.root / "current").resolve().rename(named)
+    deploy.swap(host.root / "current", named)
+    for unit in (named / "systemd").iterdir():
+        deploy.swap(host.units_dir / unit.name, host.root / "current/systemd" / unit.name)
+    assert host.deploy() == ("ok", "1", host.commit)
+    assert (host.root / "previous").resolve() == named
+    assert host.deploy() == ("ok", "0", host.commit)
+    host.commit = "b" * 40
+    assert host.deploy() == ("ok", "1", host.commit)
+    assert not named.exists()
+
+
+def test_a_held_release_stays_held_when_its_configuration_returns(tmp_path: Path) -> None:
+    """Pruning keeps a held digest's mark: the same content after a revert is still refused."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.fail_once = "b" * 40, {" health"}
+    assert host.deploy()[0] == "error"
+    held = host.release("b" * 40)
+    host.commit = "a" * 40
+    assert host.deploy() == ("ok", "0", "a" * 40)
+    host.commit = "b" * 40
+    assert host.deploy() == ("error", "0", "a" * 40)
+    assert (held / ".held").exists()
+
+
+def test_a_held_release_whose_hold_is_cleared_after_its_venv_was_pruned_is_built_again(
+        tmp_path: Path) -> None:
+    """A held release with its own host lock keeps only its mark once pruned; clearing the hold
+    rebuilds it, never qualifies through a dangling virtualenv link."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.lock, host.fail_once = "b" * 40, b"lock-2", {" health"}
+    assert host.deploy()[0] == "error"
+    held = host.release("b" * 40)
+    host.commit, host.lock = "a" * 40, b"lock-1"
+    assert host.deploy() == ("ok", "0", "a" * 40)
+    assert [entry.name for entry in held.iterdir()] == [".held"]
+    (held / ".held").unlink()
+    host.commit, host.lock = "b" * 40, b"lock-2"
+    assert host.deploy() == ("ok", "1", "b" * 40)
+    assert deploy.complete(host.release("b" * 40))
 
 
 def test_an_unchanged_head_with_a_stopped_or_stalled_worker_reports_failure_not_ok(
@@ -269,11 +382,11 @@ def test_an_activation_stopped_at_any_write_never_loses_its_predecessor(
     monkeypatch.undo()
     status, _, current = fake.deploy()
     assert (status, current) == ("ok", fake.commit)
-    assert fake.running == os.path.realpath(fake.root / "releases" / fake.commit / "config/config.yaml")
+    assert fake.running == os.path.realpath(fake.release(fake.commit) / "config/config.yaml")
     previous = fake.root / "previous"
-    assert (previous.resolve().name if previous.is_symlink() else None) == origin
+    assert (Host.built_from(previous) if previous.is_symlink() else None) == origin
     if origin:
-        assert (fake.root / "releases" / origin / "systemd").is_dir()
+        assert (fake.release(origin) / "systemd").is_dir()
     assert not deploy.Activation.path(fake.root).exists()
     assert fake.deploy() == ("ok", "0", fake.commit)
 
@@ -317,16 +430,16 @@ def test_a_run_that_recovers_an_open_activation_still_deploys_the_newer_desired_
     if not healthy:  # A's recovery and its restore prove healthy; B restarts inside its window
         fake.pids = iter([MAIN, MAIN, MAIN, OTHER, *[MAIN] * 100])
     status, summary = fake.deployer().deploy()
-    current = (fake.root / "current").resolve().name
+    current = Host.built_from(fake.root / "current")
     assert not deploy.Activation.path(fake.root).exists()
     if healthy:
-        assert (status, current, summary) == ("ok", fake.commit, f"{fake.commit[:12]} running")
-        assert fake.running == os.path.realpath(fake.root / "releases" / fake.commit / "config/config.yaml")
-        assert (fake.root / "previous").resolve().name == first
+        assert (status, current) == ("ok", fake.commit) and summary.startswith(fake.commit[:12])
+        assert fake.running == os.path.realpath(fake.release(fake.commit) / "config/config.yaml")
+        assert Host.built_from(fake.root / "previous") == first
         assert fake.loaded == directives(candidate)
     else:
         assert (status, current) == ("error", first) and first[:12] not in summary
-        assert (fake.root / "releases" / fake.commit / ".held").exists()
+        assert (fake.release(fake.commit) / ".held").exists()
         assert fake.loads[-2:] == [directives(candidate), directives(origin)]
         fake.pids = iter([MAIN] * 100)
         assert fake.published() == ["error"]
@@ -345,15 +458,15 @@ def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
 
     def link(path: Path, target: Path) -> None:
         swap(path, target)
-        if path.name == "current" and target.name == "b" * 40:
+        if path.name == "current" and Host.built_from(target) == "b" * 40:
             raise SystemExit("stopped in the rollback")
     monkeypatch.setattr(deploy, "swap", link)
     with pytest.raises(SystemExit):
         _ = fake.deploy()
     monkeypatch.undo()
     assert fake.deploy() == ("error", "1", "b" * 40)
-    assert (fake.root / "previous").resolve().name == "a" * 40
-    assert (fake.root / "releases" / ("c" * 40) / ".held").exists()
+    assert Host.built_from(fake.root / "previous") == "a" * 40
+    assert (fake.release("c" * 40) / ".held").exists()
     assert not deploy.Activation.path(fake.root).exists()
     assert fake.deploy() == ("error", "0", "b" * 40)
 
@@ -364,9 +477,9 @@ def test_a_new_lock_builds_its_own_venv_and_prunes_to_current_and_previous(tmp_p
     for number, commit in enumerate(("b" * 40, "c" * 40), start=2):
         host.commit, host.lock = commit, f"lock-{number}".encode()
         assert host.deploy() == ("ok", "1", commit)
-    assert {p.name for p in (host.root / "releases").iterdir()} == {"b" * 40, "c" * 40}
+    assert {Host.built_from(p) for p in (host.root / "releases").iterdir()} == {"b" * 40, "c" * 40}
     assert len(list((host.root / "venvs").iterdir())) == 2
-    assert (host.root / "previous").resolve().name == "b" * 40 and first not in str(host.calls)
+    assert Host.built_from(host.root / "previous") == "b" * 40 and first not in str(host.calls)
 
 
 def test_a_lock_that_does_not_match_its_pinned_digest_is_never_installed(tmp_path: Path) -> None:
@@ -384,7 +497,7 @@ def test_a_release_that_fails_qualification_never_replaces_the_running_one(tmp_p
     host.fail = {" qualify"}
     with pytest.raises(CommandFailed):
         _ = host.deploy()
-    assert (host.root / "current").resolve().name == first
+    assert Host.built_from(host.root / "current") == first
     assert not any("restart" in line for line in host.calls)
 
 
@@ -397,7 +510,7 @@ def test_deploy_installs_ledger_schema_before_swap(tmp_path: Path, monkeypatch: 
 
     def install(ledger: host.Ledger) -> None:
         assert ledger.dsn == dsn
-        installs.append(current.resolve().name if current.exists() else None)
+        installs.append(Host.built_from(current))
         if fail:
             raise RuntimeError("schema install failed")
 
@@ -427,7 +540,7 @@ def test_deploy_installs_ledger_schema_before_swap(tmp_path: Path, monkeypatch: 
     assert deploy.main(machine.config, render=None, publish=lambda status, _: statuses.append(status),
                        deployer=deployer) == 0
     first = machine.commit
-    assert installs == [None] and current.resolve().name == first
+    assert installs == [None] and Host.built_from(current) == first
 
     machine.commit, fail = "b" * 40, True
     machine.calls.clear()
@@ -435,7 +548,7 @@ def test_deploy_installs_ledger_schema_before_swap(tmp_path: Path, monkeypatch: 
                        deployer=deployer) == 1
     assert installs == [None, first]
     assert statuses == ["ok", "error"]
-    assert current.resolve().name == first
+    assert Host.built_from(current) == first
     assert not any("systemctl restart" in command for command in machine.calls)
 
 
@@ -465,9 +578,9 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
     else:
         host.fail_once = {failure}  # the rollback's own activation succeeds
     status, summary = host.deployer().deploy()
-    assert (status, (host.root / "current").resolve().name) == ("error", first)
+    assert (status, Host.built_from(host.root / "current")) == ("error", first)
     assert "rollback incomplete" not in summary  # the restored release proved healthy
-    assert (host.root / "releases" / host.commit / ".held").exists()
+    assert (host.release(host.commit) / ".held").exists()
     host.pids = iter([MAIN] * 100)
     assert host.deploy() == ("error", "0", first)
 
@@ -492,7 +605,7 @@ def test_a_rollback_whose_restore_fails_still_holds_the_commit_and_reports_it(
         host.spec["caps"] = candidate
     status, summary = host.deployer().deploy()
     assert status == "error" and "rollback incomplete" in summary
-    assert (host.root / "releases" / host.commit / ".held").exists()
+    assert (host.release(host.commit) / ".held").exists()
     assert deploy.Activation.read(host.root) is not None
     if failure == "daemon-reload":
         assert host.loads == [directives(origin)]  # the first install's reload only
