@@ -45,6 +45,7 @@ from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import safe_load_unique
 
+import praxis
 from praxis import adapters, alerts, deploy, github, intake, metrics, policy, records, sandbox, work_policy
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
@@ -769,7 +770,8 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     `live` and `started` (every configured slot has a running worker of this generation), so a
     fresh install deploys before its first pass. Both modes also need `credential_helpers` empty: no
     routed checkout whose Git credential helper serve found unrunnable (`heal_helpers`). Unreadable
-    is unknown, and unknown is never healthy."""
+    is unknown, and unknown is never healthy. `version` is this process's installed `praxis-sweep`
+    (`praxis.__version__`, `0+unknown` when unreadable): run from a release, the version it runs."""
     now = time.time() if now is None else now
     mode = "ready" if ready else "progress"
     try:
@@ -795,7 +797,7 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     # deploy rolls back and the heartbeat stops, naming the repository.
     working = live and started if ready else live and progress and passed and drained
     return {"mode": mode, "healthy": working and not refused,
-            "credential_helpers": refused,
+            "credential_helpers": refused, "version": praxis.__version__,
             "pid": pid, "release": written.get("release"), "live": live, "progress": progress,
             "started": started, "passed": passed,
             "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0),
