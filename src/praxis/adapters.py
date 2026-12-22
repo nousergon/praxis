@@ -66,6 +66,7 @@ from praxis.process import (
     child_environment,
     credential_event,
     failure_tail,
+    helper_program,
     locked,
     masked,
     release_tools,
@@ -1222,6 +1223,16 @@ class GitAdapters:
             raise Refusal("claim worktree already exists; inspect it before retry")
         branch, step = "praxis/" + payload["claim"], "fetch"
         unpushable = tuple(self.config.get("unpushable") or ())
+        def setup(step: str, detail: str) -> dict[str, Any]:
+            # Praxis's own setup failed before any model call: nothing was drafted or spent, so it
+            # says nothing about the item. The item goes back to ready and the lane holds.
+            return {"drafted": False, "pushed": False, "unclaim": True, "setup": step,
+                    "family": spec["family"], "reason": f"setup failed before a model call: {step}: {detail}"}
+
+        if unrunnable := helper_refusal(repo):
+            # Every Git call that needs the token would fail the same way, and a CLI drafter would
+            # report it as the item's fault (2026-12-22: two drafts ended spec_blocked on it).
+            return setup("credential_helper", unrunnable)
         try:
             base = self.fetched(repo, route["base"])
             failures = payload.get("failures")
@@ -1246,11 +1257,7 @@ class GitAdapters:
             tree.parent.mkdir(parents=True, exist_ok=True)
             self.git(repo, "worktree", "add", "-b", branch, str(tree), base)
         except (CommandFailed, OSError) as exc:
-            # Praxis's own setup failed before any model call: nothing was drafted or spent, so it
-            # says nothing about the item. The item goes back to ready and the lane holds.
-            detail = str(exc) if isinstance(exc, CommandFailed) else type(exc).__name__
-            return {"drafted": False, "pushed": False, "unclaim": True, "setup": step,
-                    "family": spec["family"], "reason": f"setup failed before a model call: {step}: {detail}"}
+            return setup(step, str(exc) if isinstance(exc, CommandFailed) else type(exc).__name__)
 
         def checks() -> str:
             return self.shown(name, self.draft_checks(tree, base, payload, route))
@@ -1335,7 +1342,15 @@ class GitAdapters:
             why += note
             return {"drafted": False, "pushed": False, "reason": why, "family": family, **refused}
         head = self.git(tree, "rev-parse", "HEAD")
-        self.git(tree, "push", "origin", f"HEAD:refs/heads/{branch}")
+        try:
+            self.git(tree, "push", "origin", f"HEAD:refs/heads/{branch}")
+        except CommandFailed:
+            if not (unrunnable := helper_refusal(repo)):
+                raise
+            # The push could not authenticate because Praxis's own helper cannot run: the draft says
+            # nothing about the item, which goes back to ready while the lane holds.
+            return {"drafted": False, "pushed": False, "unclaim": True, "setup": "push", "family": family,
+                    "reason": f"setup failed at the draft push: credential_helper: {unrunnable}"}
         return {"head": head, "base": base, "branch": branch, "target": target, "family": family}
 
     def done_evidence(self, tree: Path, base: str, claim: DoneClaim) -> tuple[dict[str, Any], str]:
@@ -1990,6 +2005,46 @@ def verify_checkout(root: Path, url: str, *, identity: CommitIdentity | None = N
                 raise Refusal(f"configured checkout user.{field} differs from commit_identity.{field}")
 
 
+def helpers(root: Path) -> list[str]:
+    """The credential helpers Git asks for `root`, in order: every configured value after the last
+    empty one (an empty value resets the list, gitcredentials(7))."""
+    try:
+        values = _git("config", "--get-all", "credential.helper", cwd=root).split("\n")
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 1:  # no value configured
+            return []
+        raise
+    return values[len(values) - values[::-1].index(""):] if "" in values else values
+
+
+def configure_helper(root: Path, helper: str) -> bool:
+    """Make `helper` (a Git `credential.helper` value) the only one that answers `root`; False when
+    it already was, so nothing was written. `checkout` and the worker's start (`host.heal_helpers`)
+    both write through this."""
+    with suppress(subprocess.CalledProcessError):  # an unset key exits 1: write it
+        if helpers(root) == [helper] and _git("config", "--local", "--get", "credential.useHttpPath",
+                                              cwd=root) == "true":
+            return False
+    with locked(root / ".git" / "praxis.lock"):  # no slot's Git reads the list half-written
+        _git("config", "--local", "--replace-all", "credential.helper", "", cwd=root)
+        _git("config", "--local", "--add", "credential.helper", helper, cwd=root)
+        _git("config", "--local", "credential.useHttpPath", "true", cwd=root)
+    return True
+
+
+def helper_refusal(root: Path, path: str | None = None) -> str:
+    """Why Git could not run the credential helpers `root` is configured with, resolved as Git
+    resolves them against `path` (default this process's PATH, which its Git children inherit),
+    or "" when every one runs. None configured is not this check's: Git then asks no helper, and
+    every checkout Praxis provisions or serve heals has one."""
+    try:
+        configured = helpers(root)
+    except (OSError, subprocess.SubprocessError):
+        return "credential.helper is unreadable"
+    missing = [value.split(" ", 1)[0] for value in configured if helper_program(value, path) is None]
+    return f"credential.helper does not resolve to an executable: {', '.join(missing)}" if missing else ""
+
+
 def checkout(url: str, root: Path, *, base: str, helper: str, identity: CommitIdentity,
              timeout: int = 300) -> Path:
     """Clone `url` at `base` into `root`, or verify an existing checkout there; then make `helper`
@@ -2006,9 +2061,7 @@ def checkout(url: str, root: Path, *, base: str, helper: str, identity: CommitId
             verify_checkout(candidate, url)
             candidate.rename(root)
     verify_checkout(root, url)
-    _git("config", "--local", "--replace-all", "credential.helper", "", cwd=root)
-    _git("config", "--local", "--add", "credential.helper", helper, cwd=root)
-    _git("config", "--local", "credential.useHttpPath", "true", cwd=root)
+    configure_helper(root, helper)
     for field in ("name", "email"):
         _git("config", "--local", "--replace-all", f"user.{field}", identity[field], cwd=root)
     _git("remote", "set-branches", "origin", base, cwd=root)

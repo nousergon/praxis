@@ -1095,25 +1095,31 @@ def test_release_removes_every_claims_worktree_whatever_the_outcome(ledger: Ledg
         assert adapters.effects.index(released[0]) > adapters.effects.index("land")
 
 
-def test_setup_failed_before_a_model_call_returns_the_item_to_ready_and_holds_the_lane(
-    ledger: Ledger,
+@pytest.mark.parametrize(("step", "reason"), [
+    ("fetch", "setup failed before a model call: fetch: adapter command failed: git exited 128: fatal: x"),
+    ("push", "setup failed at the draft push: credential_helper: "
+             "credential.helper does not resolve to an executable: github-app"),
+])
+def test_a_setup_failure_or_a_push_without_a_runnable_helper_returns_the_item_and_holds_the_lane(
+    ledger: Ledger, step: str, reason: str,
 ) -> None:
     """2026-12-08 03:56-04:03Z: a Git failure in Praxis's own draft setup moved 134 items to
     needs_fix as chain errors, one per claim, before any model was called. A setup failure says
-    nothing about the item: it goes back to ready, and the outcome holds the lane and names the step."""
+    nothing about the item: it goes back to ready, and the outcome holds the lane and names the step.
+    2026-12-22: a push refused because the checkout's credential helper could not run is the same."""
     ledger.admit(issue())
 
     class Broken(Adapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "draft":
                 self.effects.append(step)
-                return {"drafted": False, "pushed": False, "unclaim": True, "setup": "fetch",
-                        "family": "openai", "reason": "setup failed before a model call: fetch: "
-                                                      "adapter command failed: git exited 128: fatal: x"}
+                return {"drafted": False, "pushed": False, "unclaim": True, "setup": failed_step,
+                        "family": "openai", "reason": reason}
             return super().invoke(step, payload)
 
+    failed_step = step
     run = Runner(ledger, Broken(), lease_seconds=60, models=MODELS)
-    assert run.once() == "setup_hold" and run.reason.startswith("setup failed before a model call: fetch")
+    assert run.once() == "setup_hold" and run.reason == reason
     row = ledger.get("example/project", 1)
     assert row["stage"] == "ready" and row["chain_error"] is False and row["claim_token"] == ""
     assert Runner(ledger, Adapters(), lease_seconds=60, models=MODELS).once() == "landed"
