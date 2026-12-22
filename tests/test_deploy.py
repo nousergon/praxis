@@ -51,6 +51,8 @@ class Host:
         self.stale = 0  # how many next serve records an earlier serve wrote
         self.running: str | None = None  # the configuration file the worker last (re)started from
         self.calls: list[str] = []
+        #: Each capped unit's memory directives as of the last daemon-reload that succeeded.
+        self.loaded: dict[str, list[str]] = {}
         self.spec: dict[str, Any] = {
             "user": "worker", "group": "worker", "home": str(tmp_path / "home"), "root": str(self.root),
             "python": "/usr/bin/python3", "health_seconds": 0,
@@ -88,6 +90,8 @@ class Host:
             (Path(argv[3]) / "bin").mkdir(parents=True)
         elif "--render" in argv:  # the real render, from the staged release's own configuration
             assert deploy.main(host.load(Path(argv[2])), render=Path(argv[-1])) == 0
+        elif line == "systemctl daemon-reload":  # systemd loads what the links name now
+            self.loaded = self.linked_caps()
         elif line == f"systemctl restart {deploy.WORKER}":  # serve resolves its file once, at start
             self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif "MainPID" in argv:
@@ -112,10 +116,10 @@ class Host:
             {"slot": 0, "lane": "m", "serve": int(pid), "pid": EXITED if self.unhealthy else int(pid),
              "passed_at": self.passed_at}))
 
-    def installed_caps(self) -> dict[str, list[str]]:
-        """Each capped unit's memory directives, read through its installed link as systemd reads it."""
-        return {unit: [line for line in (self.units_dir / unit).read_text().splitlines()
-                       if line.startswith("Memory")] for unit in CAPPED.values()}
+    def linked_caps(self) -> dict[str, list[str]]:
+        """Each capped unit's memory directives, read through its installed link; none when unlinked."""
+        return {unit: [line for line in path.read_text().splitlines() if line.startswith("Memory")]
+                if (path := self.units_dir / unit).exists() else [] for unit in CAPPED.values()}
 
     def deployer(self) -> deploy.Deployer:
         return deploy.Deployer(self.config, run=self.run, units_dir=self.units_dir, sleep=lambda _: None,
@@ -298,11 +302,11 @@ def test_a_run_that_recovers_an_open_activation_still_deploys_the_newer_desired_
         assert (status, current, summary) == ("ok", fake.commit, f"{fake.commit[:12]} running")
         assert fake.running == os.path.realpath(fake.root / "releases" / fake.commit / "config/config.yaml")
         assert (fake.root / "previous").resolve().name == first
-        assert fake.installed_caps() == directives(RAISED if capped else None)
+        assert fake.loaded == directives(RAISED if capped else None)
     else:
         assert (status, current) == ("error", first) and first[:12] not in summary
         assert (fake.root / "releases" / fake.commit / ".held").exists()
-        assert fake.installed_caps() == directives(CAPS if capped else None)
+        assert fake.loaded == directives(CAPS if capped else None)
         fake.pids = iter([MAIN] * 100)
         assert fake.published() == ["error"]
 
@@ -464,12 +468,13 @@ def test_a_rollback_whose_restore_fails_still_holds_the_commit_and_reports_it(
     assert status == "error" and "rollback incomplete" in summary
     assert (host.root / "releases" / host.commit / ".held").exists()
     assert deploy.Activation.read(host.root) is not None
-    assert host.installed_caps() == directives(CAPS if capped else None)
+    assert host.loaded == directives(CAPS if capped else None)
+    assert host.linked_caps() == directives(CAPS if capped else None)  # linked, not yet loaded
     host.fail = set()
     assert host.deploy() == ("error", "1", "a" * 40)
     assert "systemctl daemon-reload" in host.calls
     assert not deploy.Activation.path(host.root).exists()
-    assert host.installed_caps() == directives(CAPS if capped else None)
+    assert host.loaded == directives(CAPS if capped else None)
 
 
 def test_a_failed_first_install_leaves_no_release_running(tmp_path: Path) -> None:
@@ -581,18 +586,34 @@ def test_each_unit_renders_its_own_cap_and_a_unit_without_one_renders_none(
                    for line in rendered[unit].splitlines() if line.startswith("Memory"))
 
 
-@pytest.mark.parametrize("value", ["infinity", "50%", "1.5G", "2P", "0", "2 G", "2g", 2048],
-                         ids=["infinity", "percentage", "fraction", "unsupported suffix", "zero",
-                              "inner blank", "lower-case suffix", "bare number"])
-def test_a_cap_systemd_reads_but_praxis_cannot_compare_is_refused(tmp_path: Path, value: object) -> None:
-    """A cap of `infinity` or a percentage leaves the unit without a byte bound admission can reserve.
-    The refusal names the field and the rule, never the rejected value."""
+BOUND = "deploy.caps.deploy.max: a memory cap must be below 2**64-1 bytes, which systemd reads as infinity"
+
+
+@pytest.mark.parametrize(("cap", "refusal"), [
+    *[({"high": value, "max": "4G"}, f"deploy.caps.deploy.high: {SIZE_REFUSAL}")
+      for value in ("infinity", "50%", "1.5G", "2P", "0", "2 G", "2g")],
+    ({"high": 2048, "max": "4G"}, "deploy.caps.deploy.high: Input should be a valid string"),
+    ({"high": "1G"}, "deploy.caps.deploy.max: Field required"),
+    ({"high": "1G", "max": str(2**64 - 1)}, BOUND),
+    ({"high": "1G", "max": "16777216T"}, BOUND),
+], ids=["infinity", "percentage", "fraction", "unsupported suffix", "zero", "inner blank",
+        "lower-case suffix", "bare number", "partial cap", "systemd infinity in bytes", "past 64 bits"])
+def test_a_cap_systemd_reads_but_praxis_cannot_compare_is_refused(
+        tmp_path: Path, cap: dict[str, object], refusal: str) -> None:
+    """A cap of `infinity`, a percentage, a size systemd reads as infinity, or a missing bound leaves
+    the unit without a byte bound admission can reserve. The refusal names the field and the rule,
+    never the rejected value."""
     host = Host(tmp_path)
-    host.spec["caps"] = {"deploy": {"high": value, "max": "4G"}}
+    host.spec["caps"] = {"deploy": cap}
     with pytest.raises(ValueError) as refused:
         _ = validated(HOST_CONFIG, host.document)
-    reason = "Input should be a valid string" if isinstance(value, int) else SIZE_REFUSAL
-    assert str(refused.value) == f"deploy.caps.deploy.high: {reason}"
+    assert str(refused.value) == refusal
+
+
+def test_the_largest_cap_systemd_reads_as_bytes_is_rendered(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.spec["caps"] = {"deploy": {"high": "1G", "max": str(2**64 - 2)}}
+    assert f"MemoryMax={2**64 - 2}\n" in deploy.units(host.config)[deploy.DEPLOY]
 
 
 @pytest.mark.parametrize(("high", "accepted"), [("3G", False), ("2049M", False), ("2147483649", False),

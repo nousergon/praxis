@@ -38,7 +38,7 @@ from typing import Any, Final, TypedDict
 import yaml
 
 from praxis.process import CommandFailed, failure_summary, failure_tail
-from praxis.records import DEPLOY_MODE, Deploy, HostConfigSpec, UnitCap, app_grants
+from praxis.records import CAP_DIRECTIVES, DEPLOY_MODE, Deploy, HostConfigSpec, UnitCap, app_grants
 from praxis.records import DeployRelease as Release
 from praxis.release_channel import HOST_LOCK as LOCK
 from praxis.release_channel import RELEASES
@@ -164,7 +164,9 @@ def section(config: HostConfigSpec) -> Deploy:
 
 def memory(cap: UnitCap | None) -> str:
     """A unit's configured memory cap as its [Service] directives; none when it has no cap."""
-    return "" if cap is None else f"MemoryHigh={cap['high']}\nMemoryMax={cap['max']}\n"
+    if cap is None:
+        return ""
+    return "".join(f"{directive}={cap[key]}\n" for key, directive in CAP_DIRECTIVES.items())
 
 
 def units(config: HostConfigSpec) -> dict[str, str]:

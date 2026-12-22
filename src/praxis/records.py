@@ -1042,12 +1042,15 @@ SystemdKey = Annotated[str, _Pattern(r"^[A-Z][A-Za-z]+$")]
 #: bytes, or of KiB, MiB, GiB or TiB with a K, M, G or T suffix (base 1024, as systemd reads it).
 #: systemd also reads a percentage of RAM, `infinity`, a fraction and the P and E suffixes; a cap in
 #: any of those forms is refused, so every cap is a byte count that can be compared and reserved.
-SIZE = re.compile(r"([1-9][0-9]*)([KMGT]?)")
+#: The size suffixes a cap may carry, each 1024 times the one before it.
+SUFFIXES = "KMGT"
+SIZE = re.compile(rf"([1-9][0-9]*)([{SUFFIXES}]?)")
 SIZE_REFUSAL = ("a memory cap is a whole number of bytes with an optional K, M, G or T suffix; "
                 "no percentage, fraction or infinity")
-MemorySize = Annotated[str, _Pattern(_whole(SIZE), SIZE_REFUSAL)]
-#: The directives a unit's `caps` entry renders; the worker's `service` map may not also set them.
-CAP_DIRECTIVES = frozenset({"MemoryHigh", "MemoryMax"})
+#: systemd reads a size of 2**64-1 bytes or more as `infinity` or refuses it, so a cap stays below.
+SIZE_LIMIT = 2**64 - 1
+#: Each `caps` key and the directive it renders; the worker's `service` map may not also set them.
+CAP_DIRECTIVES: dict[Literal["high", "max"], str] = {"high": "MemoryHigh", "max": "MemoryMax"}
 
 
 def size_bytes(value: str) -> int:
@@ -1056,7 +1059,16 @@ def size_bytes(value: str) -> int:
     if match is None:
         raise ValueError(SIZE_REFUSAL)
     number, suffix = match.groups()
-    return int(number) * 1024 ** ("", "K", "M", "G", "T").index(suffix)
+    return int(number) * (1024 ** (SUFFIXES.index(suffix) + 1) if suffix else 1)
+
+
+def _bounded(value: str) -> str:
+    if size_bytes(value) >= SIZE_LIMIT:
+        raise ValueError("a memory cap must be below 2**64-1 bytes, which systemd reads as infinity")
+    return value
+
+
+MemorySize = Annotated[str, _Pattern(_whole(SIZE), SIZE_REFUSAL), AfterValidator(_bounded)]
 
 
 def _cap(cap: UnitCap) -> UnitCap:
@@ -1129,7 +1141,7 @@ class Deploy(TypedDict):
 
 
 def _deploy(spec: Deploy) -> Deploy:
-    clash = sorted(CAP_DIRECTIVES & spec.get("service", {}).keys())
+    clash = sorted(set(CAP_DIRECTIVES.values()) & spec.get("service", {}).keys())
     if clash and "worker" in spec.get("caps", {}):
         raise ValueError("caps.worker and service both set " + ", ".join(clash))
     return spec
