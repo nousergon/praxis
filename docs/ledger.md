@@ -292,6 +292,16 @@ list in Praxis's configuration. A branch that requires none is refused as unknow
 handed to auto-merge, since GitHub would merge it unchecked. A read that raised answered nothing: the item keeps waiting with
 `reconcile retry: <error class>` as its reason and the next pass reads GitHub again, so an
 outcome is always read, never inferred from a failed read.
+GitHub's auto-merge never updates a branch, so a pull request handed to it that waits `behind` a
+base requiring up-to-date branches is updated by the state step: GitHub's update-branch pinned to
+the recorded head (`github.update_behind`, the same `update_branch` call adoption uses). A red line
+is never updated: its approval is at its exact head. The merge commit GitHub makes is followed
+(`github.updated_head`): its parents are exactly the recorded head and a commit the base contains,
+and it changes only paths the base changed since the fork, each to the base's content unless the
+pull request changed it too. The ledger records it as the receipt's `head` (the move kept in
+`followed`) and the item keeps waiting; any other moved head stays unknown. An own pull request
+handed to auto-merge that waits 6 hours pages `pending-merge-armed-stuck`
+(`pending_merge_armed_oldest_minutes`); any wait of 3 days pages `pending-merge-stuck`.
 Configure the draft command with workspace sandboxing and without network/production credentials.
 The reviewer uses the API key named by key_env and returns pass/findings with a reason.
 A review is only an input to the deterministic gates, never permission to widen authority.

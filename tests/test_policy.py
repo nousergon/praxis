@@ -105,8 +105,19 @@ class FakeGitHub:
         self.comments: list[object] = []
         #: The pull request's timeline events (merge-queue additions and removals).
         self.timeline: list[dict[str, str]] = []
+        #: Commits by SHA, three-dot comparisons by spec, and the update-branch requests received.
+        self.commits: dict[str, object] = {}
+        self.compares: dict[str, object] = {}
+        self.updates: list[object] = []
 
     def __call__(self, method: str, path: str, body: object) -> Any:
+        if method == "PUT" and path == f"/repos/{REPO}/pulls/7/update-branch":
+            self.updates.append(body)
+            return {}
+        if path.startswith(f"/repos/{REPO}/commits/") and path.count("/") == 5:
+            return self.commits.get(path.rsplit("/", 1)[1], {})
+        if path.startswith(f"/repos/{REPO}/compare/"):
+            return self.compares.get(path.rsplit("/compare/", 1)[1], {})
         if method == "POST" and path == f"/repos/{REPO}/issues/7/comments":
             self.comments.append(body)
             return body
@@ -123,7 +134,7 @@ class FakeGitHub:
         if path == f"/repos/{REPO}/pulls/7":
             return {"number": 7, "node_id": "N", "state": "closed" if self.merged else "open",
                     "merged": self.merged, "head": {"sha": self.head},
-                    "mergeable_state": self.mergeable_state,
+                    "mergeable_state": self.mergeable_state, "draft": False,
                     "base": {"ref": "main"}, "auto_merge": {} if self.armed else None}
         if path.startswith(f"/repos/{REPO}/rules/branches/main?"):
             return [{"type": "required_status_checks", "parameters": {
@@ -169,6 +180,33 @@ def test_a_queue_landing_writes_its_red_line_trailer_and_enables_auto_merge_once
     gh.head = "e" * 40
     assert policy.state(gh, {**payload(base, head), **receipt}) == {
         "state": "ejected", "reason": "pull request no longer matches the recorded head"}
+
+
+def test_a_queue_pull_request_behind_its_base_is_updated_and_githubs_merge_head_followed(
+        setup: tuple[Path, Path, str]) -> None:
+    """2026-12-22: an armed Praxis pull request waited for hours `behind` a base that requires
+    up-to-date branches; auto-merge never updates a branch. The queue state step asks GitHub to
+    update it pinned to the recorded head, then follows the merge head GitHub makes; a red line is
+    never updated."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    item = payload(base, head)
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    gh.mergeable_state = "behind"
+    assert policy.state(gh, {**item, **receipt, "reviewed_red_line": True}) == {"state": "open"}
+    assert gh.updates == []
+    assert policy.state(gh, {**item, **receipt}) == {"state": "open"}
+    assert gh.updates == [{"expected_head_sha": head}]
+    merged, upstream = "c" * 40, "d" * 40
+    gh.head, gh.mergeable_state = merged, "blocked"
+    gh.commits[merged] = {"parents": [{"sha": head}, {"sha": upstream}]}
+    gh.compares.update({
+        f"{upstream}...main": {"status": "identical", "files": []},
+        f"{head}...{merged}": {"files": [{"filename": "README.md", "status": "modified", "sha": "1"}]},
+        f"{head}...{upstream}": {"files": [{"filename": "README.md", "status": "modified", "sha": "1"}]},
+        f"{upstream}...{head}": {"files": [{"filename": "app.py", "status": "added", "sha": "2"}]}})
+    assert policy.state(gh, {**item, **receipt}) == {"state": "open", "head": merged}
 
 
 def test_the_queue_state_step_marks_a_pull_request_conflicting_with_its_base_superseded(

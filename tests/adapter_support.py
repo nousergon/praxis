@@ -96,6 +96,12 @@ class FakeGitHub:
         self.on_disable = ""
         #: Whether the merge queue holds the open pull request (its timeline's last queue event).
         self.queued = True
+        #: GitHub's `mergeable_state`; update-branch's answer (accepted, or 422 refused); commits by
+        #: SHA; and three-dot comparisons by their `base...head` spec.
+        self.mergeable_state: str | None = None
+        self.update_refused = False
+        self.commits: dict[str, object] = {}
+        self.compares: dict[str, object] = {}
 
     def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
         self.calls.append((method, path, body))
@@ -135,6 +141,14 @@ class FakeGitHub:
                 "autoMergeRequest": {"enabledAt": "2026-01-01T00:00:00Z"}}}}}
         if method == "PUT" and path == f"/repos/example/project/pulls/{self.PULL}/merge-async":
             return {"status": "enqueued"}
+        if method == "PUT" and path == f"/repos/example/project/pulls/{self.PULL}/update-branch":
+            if self.update_refused:
+                raise GitHubError("HTTP 422", 422)
+            return {"message": "Updating pull request branch."}
+        if method == "GET" and path.startswith("/repos/example/project/commits/") and "/" not in path[31:]:
+            return self.commits.get(path.rsplit("/", 1)[1], {})
+        if method == "GET" and path.startswith("/repos/example/project/compare/"):
+            return self.compares.get(path.rsplit("/compare/", 1)[1], {})
         if method == "GET" and "/timeline" in path:
             if not self.queued and self.state != "ejected":
                 return []
@@ -156,7 +170,7 @@ class FakeGitHub:
         if method == "GET" and "/pulls/" in path:
             merged = self.state == "merged"
             return {"state": "closed" if self.state == "closed" else "open", "merged": merged,
-                    "mergeable": self.mergeable,
+                    "mergeable": self.mergeable, "mergeable_state": self.mergeable_state, "draft": False,
                     "merged_at": "2026-01-01T00:02:00Z" if merged else None, "node_id": "PR_node7",
                     "auto_merge": self.auto_merge, "head": {"sha": self.head}, "base": {"ref": "main"}}
         return {}

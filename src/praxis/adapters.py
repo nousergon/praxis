@@ -40,6 +40,8 @@ from praxis.github import (
     pull_state,
     stop_auto_merge,
     supersede_conflict,
+    update_behind,
+    updated_head,
 )
 from praxis.github import Transport as GitHubTransport
 from praxis.ledger import SHA, code
@@ -1713,6 +1715,10 @@ class GitAdapters:
         transport = self.github_transport()
         answer = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
         read: dict[str, Any] = answer if _is_dict(answer) else {}
+        # A head GitHub's update-branch moved is followed: graded, handed over and recorded.
+        followed = updated_head(transport, repo=repo, pull=read, head=reviewed) \
+            if reviewed and not adoption else None
+        reviewed = followed or reviewed
         expected = head if adoption else reviewed
         state = pull_state(transport, repo=repo, number=pull, expected_head=expected, pull=answer)
         # An ordinary open landing is graded by the checks its target branch requires, read from
@@ -1735,7 +1741,9 @@ class GitAdapters:
         # never asks, so it is never handed over.
         if state == "open" and not adoption and payload.get("auto_merge") is True and reviewed:
             merge_when_ready(transport, repo=repo, number=pull, sha=reviewed, pull=read)
-        return {"state": state, **({"reason": why} if why else {}), **({"head": head} if adoption else {})}
+            update_behind(transport, repo=repo, number=pull, pull=read, head=reviewed)
+        moved = {"head": head} if adoption else {"head": followed} if followed else {}
+        return {"state": state, **({"reason": why} if why else {}), **moved}
 
     def probe(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Prove one model's route before it is listed: resolve it (an agent command must be

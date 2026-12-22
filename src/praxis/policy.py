@@ -40,6 +40,8 @@ from praxis.github import (
     repository_file,
     stop_auto_merge,
     supersede_conflict,
+    update_behind,
+    updated_head,
 )
 from praxis.issue_spec import RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.records import Mark
@@ -250,8 +252,19 @@ def _landing_state(transport: Transport, repo: str, pull: int, head: str,
 
 
 def state(transport: Transport, payload: dict[str, Any]) -> dict[str, Any]:
-    """Settle a queue route's pull request using its recorded head and GitHub's required checks."""
+    """Settle a queue route's pull request using its recorded head and GitHub's required checks.
+    A head GitHub's update-branch moved is followed (`github.updated_head`) and returned for the
+    ledger to record, with auto-merge handed the followed head; an open one handed to auto-merge
+    that waits behind its base is updated."""
     repo, pull, head = str(payload["repo"]), int(payload["pull"]), str(payload["head"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
-    current, reason = _landing_state(transport, repo, pull, head, read)
-    return {"state": current, **({"reason": reason} if reason else {})}
+    pulled = cast(dict[str, Any], read) if isinstance(read, dict) else {}
+    followed = updated_head(transport, repo=repo, pull=pulled, head=head)
+    head = followed or head
+    current, reason = _landing_state(transport, repo, pull, head, pulled)
+    if current == "open" and payload.get("auto_merge") is True and not payload.get("reviewed_red_line"):
+        if followed:  # auto-merge was pinned to the head before the update: re-pin it, idempotently
+            merge_when_ready(transport, repo=repo, number=pull, sha=head, pull=pulled)
+        update_behind(transport, repo=repo, number=pull, pull=pulled, head=head)
+    return {"state": current, **({"reason": reason} if reason else {}),
+            **({"head": followed} if followed else {})}

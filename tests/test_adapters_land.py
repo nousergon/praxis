@@ -705,3 +705,101 @@ def test_an_unreadable_timeline_raises_so_the_item_retries_instead_of_parking(fa
 
     with pytest.raises(GitHubError):
         pull_state(transport, repo="example/project", number=7)
+
+
+UPDATE_BRANCH = ("PUT", "/repos/example/project/pulls/7/update-branch", {"expected_head_sha": "b" * 40})
+
+
+def test_an_armed_own_pull_request_behind_its_base_is_updated_pinned_to_its_recorded_head(
+        repository: Repository) -> None:
+    """2026-12-22: a Praxis pull request sat at pending_merge for hours with auto-merge armed and
+    `behind` a base that requires up-to-date branches. GitHub's auto-merge never updates a branch,
+    so nothing re-ran. The state step asks GitHub to update it, pinned to the recorded head."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
+    github.mergeable_state = "behind"
+    adapter.github = github
+    receipt = {"repo": "example/project", "pull": 7, "auto_merge": True, "head": "b" * 40}
+    assert adapter.invoke("state", receipt) == {"state": "open"}
+    assert UPDATE_BRANCH in github.calls
+
+
+@pytest.mark.parametrize("receipt", [{"auto_merge": False}, {"auto_merge": True, "mergeable_state": "clean"}])
+def test_a_red_line_or_up_to_date_pull_request_is_never_updated(
+        repository: Repository, receipt: dict[str, Any]) -> None:
+    """A red line waits for a person's approval at its exact head: updating it would void that."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),))
+    github.mergeable_state = receipt.pop("mergeable_state", "behind")
+    adapter.github = github
+    adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40, **receipt})
+    assert not [call for call in github.calls if call[1].endswith("/update-branch")]
+
+
+@pytest.mark.parametrize("head", ["b" * 40, "c" * 40])
+def test_a_refused_update_of_a_behind_pull_request_is_classified_from_a_fresh_read(head: str) -> None:
+    """The 422 is classified as `refresh_adopted` classifies it, through the shared
+    `update_branch`: the fresh read's head. Neither settles the item here: a moved head is judged
+    by the next pass's read, and an unmoved one is no proof of a conflict (a conflict reads `dirty`
+    and `supersede_conflict` owns it), so nothing is commented or turned off."""
+    from praxis.github import update_behind, update_branch
+
+    github = FakeGitHub(state="open")
+    github.update_refused, github.head = True, head
+    assert update_branch(github, repo="example/project", number=7, head="b" * 40) == head
+    pull = {"state": "open", "draft": False, "mergeable_state": "behind", "head": {"sha": "b" * 40}}
+    update_behind(github, repo="example/project", number=7, pull=pull, head="b" * 40)
+    assert github.calls.count(UPDATE_BRANCH) == 2
+    assert not github.comments and not [call for call in github.calls if call[1] == "/graphql"]
+
+
+def _update_merge(github: FakeGitHub, *, first: str = "b" * 40, files: tuple[str, ...] = ("base.py",),
+                  base_blob: str = "1") -> None:
+    """GitHub's update-branch merge `c…` of base commit `e…` into reviewed head `b…`, which changed
+    `change.py`; the base changed `base.py` since the branch forked."""
+    old, new, upstream = "b" * 40, "c" * 40, "e" * 40
+    github.head = new
+    github.commits[new] = {"parents": [{"sha": first}, {"sha": upstream}]}
+    github.compares.update({
+        f"{upstream}...main": {"status": "ahead", "files": []},
+        f"{old}...{new}": {"files": [{"filename": name, "status": "modified", "sha": base_blob}
+                                      for name in files]},
+        f"{old}...{upstream}": {"files": [{"filename": "base.py", "status": "modified", "sha": "1"}]},
+        f"{upstream}...{old}": {"files": [{"filename": "change.py", "status": "modified", "sha": "2"}]},
+    })
+
+
+def test_a_head_moved_by_githubs_update_branch_merge_is_followed(repository: Repository) -> None:
+    """The update makes a new head: without following it, every pass read the pull request as
+    unknown. A merge of a base commit into the recorded head that brings only the base's own
+    changes is followed, graded at the new head and returned for the ledger to record."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
+    _update_merge(github)
+    adapter.github = github
+    receipt = {"repo": "example/project", "pull": 7, "auto_merge": True, "head": "b" * 40}
+    assert adapter.invoke("state", receipt) == {"state": "open", "head": "c" * 40}
+    assert ("GET", f"/repos/example/project/commits/{'c' * 40}/check-runs?filter=latest&per_page=100&page=1",
+            None) in github.calls
+
+
+@pytest.mark.parametrize("change", ["single_parent", "first_parent", "foreign_path", "foreign_content",
+                                    "off_base"])
+def test_a_foreign_push_is_never_followed_and_stays_unknown(repository: Repository, change: str) -> None:
+    """Only GitHub's update-branch merge is followed. A push of any other commit, a merge whose
+    first parent is not the recorded head, one that touches a path the base did not change, one
+    that gives a base path other content, or one whose second parent is not on the base stays
+    unknown, with auto-merge turned off."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
+    _update_merge(github, first="d" * 40 if change == "first_parent" else "b" * 40,
+                  files=("base.py", "evil.py") if change == "foreign_path" else ("base.py",),
+                  base_blob="9" if change == "foreign_content" else "1")
+    if change == "single_parent":
+        github.commits["c" * 40] = {"parents": [{"sha": "b" * 40}]}
+    if change == "off_base":
+        github.compares[f"{'e' * 40}...main"] = {"status": "diverged", "files": []}
+    adapter.github = github
+    receipt = {"repo": "example/project", "pull": 7, "auto_merge": True, "head": "b" * 40}
+    assert adapter.invoke("state", receipt) == {"state": "unknown"}
+    assert github.auto_merge is None
