@@ -118,13 +118,14 @@ def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
 def test_the_resolver_reads_the_operators_router_registry_never_a_state_root_default(
         tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """The router's own registry file is the one home of its rows: a host that names none is
-    refused, and the native adapters pass exactly the named file, with the router's address and key
-    parameter in the host's region."""
-    router = {"base_url": "http://127.0.0.1:4000", "key_parameter": f"/{FIXTURE}/router/key"}
+    refused, and the native adapters pass exactly the named file and the router's address and
+    credential name. A router address in the clear off this host, or a credential name that is not an
+    identifier, is refused."""
+    router = {"base_url": "https://router.example.test:8443", "credential_secret": "FIXTURE_CONSUMER"}
     path = write(tmp_path, {**CONFIG, "adapters": {"timeout_seconds": 840, "router": router}})
     native = host.runtime(host.load(path), ["praxis"])["native"]
     assert native["router_registry"] == INTERFACES["router_registry"]
-    assert native["router"] == {**router, "region": CONFIG["region"]}
+    assert native["router"] == router
     missing = write(tmp_path, {**CONFIG, "interfaces": {"gate_toolchain": "/srv/toolchain/bin"}})
     assert host.main(["--config", str(missing), "config", "check"]) == 1
     assert "interfaces.router_registry: Field required" in capsys.readouterr().err
@@ -132,6 +133,10 @@ def test_the_resolver_reads_the_operators_router_registry_never_a_state_root_def
         **router, "base_url": "http://router.example.test"}}})
     assert host.main(["--config", str(remote), "config", "check"]) == 1
     assert "a router address is https, or http to this host's loopback" in capsys.readouterr().err
+    path_name = write(tmp_path, {**CONFIG, "adapters": {"timeout_seconds": 840, "router": {
+        **router, "credential_secret": "/fixture/router/key"}}})
+    assert host.main(["--config", str(path_name), "config", "check"]) == 1
+    assert "a router credential is named by an identifier" in capsys.readouterr().err
 
 
 def test_config_check_refuses_a_missing_commit_identity(

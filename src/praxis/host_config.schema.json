@@ -904,22 +904,22 @@
     },
     "RouterSettings": {
       "additionalProperties": false,
-      "description": "The router a routed `chat` target is called through (`chat.Router`): its OpenAI-compatible\nbase address, which the router's own resolved route must name, and where Praxis's own router key\nis kept. The key is read from SSM when a client is built, never written to configuration.",
+      "description": "The router a routed `chat` target is called through (`chat.Router`): its OpenAI-compatible\nbase address, which the resolver is given and its resolved route must name, and the name of\nPraxis's own router credential, which the resolver admits the route with and the call sends.\nThe router owns where that name is kept; its value never enters configuration.",
       "properties": {
         "base_url": {
           "pattern": "^(?:https://[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000/?#@]+|http://(?:localhost|127\\.0\\.0\\.1|\\[::1\\])(?::[0-9]+)?)(?:/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000?#]*)?(?![\\s\\S])",
           "title": "Base Url",
           "type": "string"
         },
-        "key_parameter": {
-          "pattern": "^(?:/[A-Za-z0-9_.-]+)+(?![\\s\\S])",
-          "title": "Key Parameter",
+        "credential_secret": {
+          "pattern": "^[A-Za-z0-9_]{1,128}(?![\\s\\S])",
+          "title": "Credential Secret",
           "type": "string"
         }
       },
       "required": [
         "base_url",
-        "key_parameter"
+        "credential_secret"
       ],
       "title": "RouterSettings",
       "type": "object"

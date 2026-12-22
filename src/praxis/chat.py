@@ -5,6 +5,7 @@ one contract whichever wire a model answers on.
 """
 from __future__ import annotations
 
+import importlib
 import json
 import time
 import urllib.error
@@ -16,7 +17,7 @@ from http import HTTPStatus
 from typing import Any, TypeGuard
 
 from praxis.credit import CreditClosed, loopback, read
-from praxis.process import Refusal
+from praxis.process import RouteUnavailable
 from praxis.telemetry import receipt
 
 
@@ -64,9 +65,11 @@ WIRE = "openai"
 #: The resolved route kind of a target the router serves itself: called at the operator's router
 #: address with Praxis's own router key. `egress_proxy` is the direct loopback egress route.
 ROUTED = "litellm_proxy"
-#: The router's answer to a call whose provider credit is spent (HTTP 429 with this error code): the
-#: lane is out of money, never a failed draft.
-CREDIT_EXHAUSTED = "credit_balance_exhausted"
+#: The provider codes the router passes through on an HTTP 429 (`error.provider_specific_fields.code`;
+#: the router's own `error.code` is the status) that mean the provider credit is spent: the lane is
+#: out of money, never a failed draft. Any other 429 (a rate limit, `rate_limit_exceeded`; the
+#: router's cooldown after another error, `all_deployments_in_cooldown`) is an ordinary limit.
+CREDIT_EXHAUSTED = frozenset({"credit_balance_exhausted", "insufficient_quota"})
 
 
 @dataclass(frozen=True)
@@ -74,22 +77,30 @@ class Router:
     """The operator's router (`records.RouterSettings`): its OpenAI-compatible base address and the
     reader of Praxis's own router key, called only when a routed target is resolved."""
     base_url: str
-    key: Callable[[], str]
+    key: Callable[[], str | None]
+
+
+def router_key(name: str) -> str | None:
+    """The value of the router credential `name`, read by the router's own reader (environment, its
+    secrets file, then SSM under its prefix), the same reader its resolver admitted the route with."""
+    router: Any = importlib.import_module("krepis.router")
+    value = router.resolve_router_credential(name)
+    return value if isinstance(value, str) else None
 
 
 def routed(route: dict[str, Any], router: Router | None) -> tuple[str, dict[str, str]]:
     """A routed target's base address and its authorization, only at the operator's router."""
     if router is None:
-        raise Refusal("no router configured for a routed chat target")
+        raise RouteUnavailable("no router configured for a routed chat target")
     raw_url, deployment = route.get("api_base_url"), route.get("deployment_id")
     if route.get("kind") != "api" or route.get("wire") != WIRE or not isinstance(deployment, str) \
             or not deployment or any(c.isspace() for c in deployment):
-        raise Refusal("router did not resolve an OpenAI-wire API target")
+        raise RouteUnavailable("router did not resolve an OpenAI-wire API target")
     if not isinstance(raw_url, str) or raw_url.rstrip("/") != router.base_url.rstrip("/"):
-        raise Refusal("router resolved an address other than the configured router")
+        raise RouteUnavailable("router resolved an address other than the configured router")
     key = router.key()
     if not key or any(c.isspace() for c in key):
-        raise Refusal("no router key in the configured parameter")
+        raise RouteUnavailable("no value for the configured router credential")
     return router.base_url.rstrip("/"), {"Authorization": f"Bearer {key}"}
 
 
@@ -105,7 +116,7 @@ def route_config(route: dict[str, Any], provider: str, thinking: str | None = No
     elif kind == ROUTED:
         base, headers = routed(route, router)
     else:
-        raise Refusal("router resolved neither a loopback egress route nor a routed target")
+        raise RouteUnavailable("router resolved neither a loopback egress route nor a routed target")
     raw_pricing = route.get("cache_pricing")
     pricing: dict[str, Any] = raw_pricing if _is_dict(raw_pricing) else {}
     rates: dict[str, Decimal] = {}
@@ -113,7 +124,7 @@ def route_config(route: dict[str, Any], provider: str, thinking: str | None = No
                       ("cache_read", "cost_per_1m_cache_read")):
         value = pricing.get(key)
         if not _is_number(value) or value <= 0:
-            raise ValueError("chat route carries no complete registry price")
+            raise RouteUnavailable("chat route carries no complete registry price")
         rates[name] = Decimal(str(value))
     return {"model": route["deployment_id"], "rates": rates, "fields": thinking_fields(route, thinking),
             "url": base + "/chat/completions", "headers": headers}
@@ -165,14 +176,17 @@ def answer(choice: dict[str, Any]) -> dict[str, Any]:
     return {"stop_reason": stop, "content": content}
 
 
-def error_code(refused: urllib.error.HTTPError) -> object:
-    """The OpenAI-shaped error body's `error.code`, or None when the body is not that shape."""
+def provider_code(refused: urllib.error.HTTPError) -> object:
+    """The provider's own error code the router passes through (`error.provider_specific_fields.code`),
+    or None for any other body: an HTML page from the edge, a truncated or non-JSON body, another shape.
+    Never the message text."""
     try:
         body = json.loads(refused.read(64 * 1024))
     except (OSError, ValueError):
         return None
     error = body.get("error") if _is_dict(body) else None
-    return error.get("code") if _is_dict(error) else None
+    fields = error.get("provider_specific_fields") if _is_dict(error) else None
+    return fields.get("code") if _is_dict(fields) else None
 
 
 class SpendLineReached(ValueError):
@@ -275,7 +289,7 @@ class ChatClient:
                     if exc.code == HTTPStatus.PAYMENT_REQUIRED:
                         raise CreditClosed(f"HTTP {exc.code}: the provider refused the call for payment, "
                                            "billing unknown") from None
-                    if exc.code == HTTPStatus.TOO_MANY_REQUESTS and error_code(exc) == CREDIT_EXHAUSTED:
+                    if exc.code == HTTPStatus.TOO_MANY_REQUESTS and provider_code(exc) in CREDIT_EXHAUSTED:
                         raise CreditClosed(f"HTTP {exc.code}: the router reports the provider credit "
                                            "exhausted") from None
                     raise

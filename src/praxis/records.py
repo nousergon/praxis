@@ -1293,8 +1293,6 @@ class RunnerSettings(TypedDict):
     work_policy: NotRequired[WorkPolicy]
 
 
-#: The SSM parameter that holds a secret: its name, never its value.
-ParameterName = Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
 #: A router's OpenAI-compatible base address: HTTPS, or plain HTTP only to this host's loopback, so
 #: the router key never crosses a network in the clear.
 RouterUrl = Annotated[str, _Pattern(
@@ -1305,10 +1303,12 @@ RouterUrl = Annotated[str, _Pattern(
 @with_config(CLOSED)
 class RouterSettings(TypedDict):
     """The router a routed `chat` target is called through (`chat.Router`): its OpenAI-compatible
-    base address, which the router's own resolved route must name, and where Praxis's own router key
-    is kept. The key is read from SSM when a client is built, never written to configuration."""
+    base address, which the resolver is given and its resolved route must name, and the name of
+    Praxis's own router credential, which the resolver admits the route with and the call sends.
+    The router owns where that name is kept; its value never enters configuration."""
     base_url: RouterUrl
-    key_parameter: ParameterName
+    credential_secret: Annotated[str, _Pattern(r"^[A-Za-z0-9_]{1,128}" + END,
+                                               "a router credential is named by an identifier")]
 
 
 @with_config(CLOSED)
@@ -1346,7 +1346,7 @@ class HostConfigSpec(TypedDict):
     tracker: FullRepo
     github_api: NotRequired[Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]]
     #: The SSM parameter that holds the ledger DSN: its name, never its value.
-    dsn_parameter: ParameterName
+    dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
     #: The GitHub App identity. Its grants are derived (`app_grants`), never written.
     github_app: AppIdentity
     commit_identity: CommitIdentity

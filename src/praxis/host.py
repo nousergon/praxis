@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 from urllib.parse import quote
 
 import yaml
@@ -92,7 +92,7 @@ from praxis.run import (
     runner,
     validate_order,
 )
-from praxis.store import S3, Parameters, parameter
+from praxis.store import S3
 from praxis.sweep_day import SweepCalendar
 
 #: The environment variable that carries the ledger DSN to the runner; the host resolves its value
@@ -366,8 +366,6 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "gate_runs_spool": str(root / GATE_RUNS),
         "router_registry": interfaces["router_registry"],
         "gate_toolchain": interfaces["gate_toolchain"],
-        **({"router": {**config["adapters"]["router"], "region": config["region"]}}
-           if "router" in config["adapters"] else {}),
         "github": {"tracker_repo": config["tracker"], "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API)},
         **{key: argv for key, argv in rendered.items() if " " not in key},
@@ -442,10 +440,16 @@ def aws(service: str, region: str) -> object:
     return boto3.client(service, region_name=region)
 
 
+class Parameters(Protocol):
+    def get_parameter(self, *, Name: str, WithDecryption: bool) -> dict[str, Any]: ...
+
+
 def dsn(config: HostConfigSpec, ssm: Parameters | None = None) -> str:
     """The ledger DSN, read from the configured SSM parameter. A pooled endpoint is refused: the
     ledger's prepared statements and advisory locks need a direct session."""
-    value = parameter(config["region"], config["dsn_parameter"], ssm)
+    if ssm is None:
+        ssm = cast(Parameters, aws("ssm", config["region"]))
+    value = str(ssm.get_parameter(Name=config["dsn_parameter"], WithDecryption=True)["Parameter"]["Value"])
     if "-pooler." in value:
         raise Refusal("the ledger DSN names a pooled endpoint; configure the direct endpoint")
     return value

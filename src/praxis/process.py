@@ -78,6 +78,12 @@ class Refusal(ValueError):
     """
 
 
+class RouteUnavailable(Refusal):
+    """The router could not give a model a route Praxis may call: its resolver failed (the router
+    down, its credential unreadable) or resolved a route Praxis refuses. It is the runner's, never
+    the draft's (`runner_fault`): the item goes back to ready and the lane holds."""
+
+
 #: The longest refusal message a failure summary forwards.
 REFUSAL_CHARS = 200
 
@@ -345,8 +351,9 @@ def runner_fault(exc: BaseException) -> bool:
     A push the remote refused for its content (`REMOTE_REJECTED`) is the draft's; a credential the
     helper refused or could not mint keeps its own codes (`credential_failure`); a provider's
     URLError is the model call's, never the runner's; a GitHub validation or permission refusal is
-    the request's. Decided by where it failed, never by model text."""
-    if github_outage(exc) is not None:
+    the request's. A model route the router could not resolve (`RouteUnavailable`) is the runner's.
+    Decided by where it failed, never by model text."""
+    if github_outage(exc) is not None or isinstance(exc, RouteUnavailable):
         return True
     if isinstance(exc, CommandFailed):
         return exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail

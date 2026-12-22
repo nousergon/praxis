@@ -15,7 +15,7 @@ operator-owned settings:
 | --- | --- |
 | `router_context` | Resolver execution context |
 | `interfaces.router_registry` | The host configuration's absolute path to the registry file the router itself runs from, passed only to the resolver; qualification refuses a path that is not a file. There is no default |
-| `router.base_url`, `router.key_parameter` | Optional, for a routed `chat` target: the router's OpenAI-compatible base address (HTTPS, or HTTP to this host's loopback) and the SSM parameter that holds Praxis's own router key, read when a client is built |
+| `router.base_url`, `router.credential_secret` | Optional, for a routed `chat` target: the router's OpenAI-compatible base address (HTTPS, or HTTP to this host's loopback) and the name of Praxis's own router credential (an identifier). Both are given to the resolver (`KREPIS_LITELLM_PROXY_URL`, `KREPIS_ROUTER_CREDENTIAL_SECRET`), and the key is read by the router's own credential reader when a client is built |
 | `trace_spool` | Durable writable directory shared by adapters and runner |
 | `credit.reserve_microusd` | Nonnegative retained credit reserve |
 | `credit.max_tokens` | The Messages API's required output parameter: the model's own maximum, not a spend line |
@@ -78,9 +78,13 @@ code. Adding a model is a row plus its name in an order, and nothing else:
 | `thinking` | `chat`, optional: a thinking level the target model declares in the router's registry (for example `low`). The router checks it and returns the request fields it sends; a route that does not echo the level refuses the client |
 
 A routed `chat` call is priced from the registry prices the route carries and recorded on its
-receipt like any `chat` call. The router's HTTP 429 with error code `credit_balance_exhausted` is the
+receipt like any `chat` call, cached prompt tokens (`usage.prompt_tokens_details.cached_tokens`) at
+the cache-read price. The router's HTTP 429 whose provider code
+(`error.provider_specific_fields.code`) is `credit_balance_exhausted` or `insufficient_quota` is the
 provider credit spent: like a payment refusal, the item returns to ready uncounted and the lane stops
-at its budget (`budget_stop`); any other 429 or 5xx is handled as before.
+at its budget (`budget_stop`). Any other 429 (a rate limit, the router's cooldown) or 5xx, whatever
+its body, is handled as before. A route the router cannot resolve (the router down, its credential
+unreadable) or that Praxis refuses is the runner's: the item returns to ready and the lane holds.
 
 A row with a missing or unknown field refuses the whole table; a `spend` row's `daily_usd`, when
 present, must be a positive number. Any missing, stale or malformed meter field stops that model, and the reason is

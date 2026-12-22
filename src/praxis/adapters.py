@@ -27,7 +27,7 @@ from nousergon_lib.agent_heartbeat import log
 from pydantic import ValidationError
 
 from praxis import github
-from praxis.chat import MAX_BODY_BYTES, ChatClient, Router
+from praxis.chat import MAX_BODY_BYTES, ChatClient, Router, router_key
 from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE, SpendShareClosed
 from praxis.github import (
@@ -64,6 +64,7 @@ from praxis.process import (
     GateCouldNotRun,
     GateNotStarted,
     Refusal,
+    RouteUnavailable,
     child_environment,
     credential_event,
     failure_summary,
@@ -108,7 +109,6 @@ from praxis.records import (
     validated,
 )
 from praxis.run import unproven
-from praxis.store import parameter
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, OutputForm, cli_rows, cli_text, envelope, verdict_refusal
 from praxis.work_policy import load as load_work_policy
@@ -143,6 +143,9 @@ def bullets(header: str, lines: object) -> str:
     return header + "\n".join(f"- {line}" for line in lines) + "\n"
 
 
+#: The router resolver's own variables for its router address and the name of the credential it
+#: admits the router's route with (`krepis.router`); set from `RouterSettings`, never a second setting.
+RESOLVER_URL_ENV, RESOLVER_CREDENTIAL_ENV = "KREPIS_LITELLM_PROXY_URL", "KREPIS_ROUTER_CREDENTIAL_SECRET"
 #: The files a draft may change, stated before the task: a change to any other file fails the draft
 #: after all its work is spent. Then the landing gate: the route's own `check` command, which the
 #: runner runs on the draft's commit before anything is pushed, whatever the drafter.
@@ -871,8 +874,8 @@ class GitAdapters:
         self.gate_reason_code: GateReasonCode | None = None
         #: The GitHub transport, built from the operator's config on first use; a test replaces it.
         self.github: GitHubTransport | None = None
-        #: The SSM reader of the router key (`store.parameter`); a test replaces it.
-        self.parameter: Callable[[str, str], str] = parameter
+        #: The reader of Praxis's router credential by name (`chat.router_key`); a test replaces it.
+        self.router_key: Callable[[str], str | None] = router_key
 
     def command(self, argv: list[str], cwd: Path, text: str = "", *,
                 environment: dict[str, str] | None = None, timeout: float | None = None,
@@ -923,24 +926,38 @@ class GitAdapters:
         """The router-resolved client for a `credit` or `chat` row; chat sends within `payload`'s headroom."""
         spec = self.models[name]
 
-        def router(args: list[str], text: str = "") -> str:
+        settings = self.config.get("router")
+
+        def router(args: list[str], text: str = "", resolving: bool = False) -> str:
             _, command = release_tools()
             argv = [*command, *args, "--exec-context", self.config["router_context"]]
-            registry = {"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}
-            return self.command(argv, Path.cwd(), text, environment=registry)
+            environment = {"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}
+            if resolving and _is_dict(settings):
+                # The resolver admits the router's own route only at this address with this
+                # credential; without them it answers with an address that refuses Praxis's key.
+                environment |= {RESOLVER_URL_ENV: settings["base_url"],
+                                RESOLVER_CREDENTIAL_ENV: settings["credential_secret"]}
+            return self.command(argv, Path.cwd(), text, environment=environment)
         source, family = "praxis-" + name, str(spec["family"])
         emit = Spool(Path(self.config["trace_spool"])).emit
         if spec["transport"] == "credit":
             return CreditClient(router, self.config["credit"], plan=spec["target"], source=source,
                                 family=family, timeout=self.timeout, emit=emit)
         level = spec.get("thinking")
-        route = json.loads(router(["resolve-target", spec["target"], "--wire", "openai",
-                                   *(["--thinking", level] if level else [])]))
+        try:
+            route = json.loads(router(["resolve-target", spec["target"], "--wire", "openai",
+                                       *(["--thinking", level] if level else [])], resolving=True))
+        except (CommandFailed, ValueError) as exc:
+            # The router down, its credential unreadable, or no answer it can be read from: the
+            # runner's, never the item's (`process.runner_fault`).
+            raise RouteUnavailable("router could not resolve the chat target: "
+                                   + failure_summary(exc)) from exc
+        if not _is_dict(route):
+            raise RouteUnavailable("router could not resolve the chat target: not an object")
         raw_left = (payload or {}).get("spend_left_usd")
         left = raw_left.get(name) if _is_dict(raw_left) else None
-        settings = self.config.get("router")
         at = None if not _is_dict(settings) else Router(
-            settings["base_url"], lambda: self.parameter(settings["region"], settings["key_parameter"]))
+            settings["base_url"], lambda: self.router_key(settings["credential_secret"]))
         return ChatClient(route, provider=spec["provider"], source=source, family=family,
                           max_tokens=spec["max_tokens"], timeout=self.timeout, emit=emit,
                           left_usd=left, thinking=level, deadline=deadline, router=at)
@@ -1605,7 +1622,8 @@ class GitAdapters:
                     reply, usage, model = result, result["usage"], result["model"]
                 case _:
                     assert_never(transport)
-        except CommandFailed as exc:
+        except (CommandFailed, RouteUnavailable) as exc:
+            # A reviewer whose command or route failed yields no verdict; the next one is asked.
             return Refused(code="command_failed", detail=failure_tail(str(exc))), usage, model
         form: OutputForm = spec["output"] if transport == "cli" else "result"
         try:

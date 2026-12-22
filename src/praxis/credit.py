@@ -10,7 +10,7 @@ from email.message import Message
 from typing import IO, Any, TypeGuard
 from urllib.parse import urlsplit
 
-from praxis.process import CommandFailed, Refusal
+from praxis.process import CommandFailed, Refusal, RouteUnavailable
 from praxis.telemetry import receipt
 
 
@@ -36,7 +36,7 @@ def loopback(route: dict[str, Any], expected: dict[str, str]) -> str:
             or address.fragment or address.path not in ("", "/")
             or any(not isinstance(route.get(k), str) or not route[k] or any(c.isspace() for c in route[k])
                    for k in ("deployment_id", "upstream_host"))):
-        raise Refusal("router did not resolve a direct loopback egress route")
+        raise RouteUnavailable("router did not resolve a direct loopback egress route")
     return str(raw_url).rstrip("/")
 
 

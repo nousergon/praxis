@@ -1,5 +1,4 @@
-"""Operator-named S3 objects (`s3://bucket/key`): reading or replacing one object and listing a prefix;
-and reading an operator-named SSM parameter (a secret's name, never its value, is configured).
+"""Operator-named S3 objects (`s3://bucket/key`): reading or replacing one object and listing a prefix.
 
 The host's budget step and alert intake read evidence other producers publish; the operator's
 configuration names where (`records.Signals`), so no bucket or key lives in this package. boto3 is
@@ -53,13 +52,3 @@ class S3:
         bucket, key = split(prefix)
         pages = self.client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=key)
         return sorted(f"s3://{bucket}/{item['Key']}" for page in pages for item in page.get("Contents", []))
-
-
-class Parameters(Protocol):
-    def get_parameter(self, *, Name: str, WithDecryption: bool) -> dict[str, Any]: ...
-
-
-def parameter(region: str, name: str, ssm: Parameters | None = None) -> str:
-    """The decrypted value of the SSM parameter `name`, on the host's instance role."""
-    client: Any = ssm or importlib.import_module("boto3").client("ssm", region_name=region)
-    return str(client.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"])
