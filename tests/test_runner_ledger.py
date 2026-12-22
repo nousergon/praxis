@@ -748,6 +748,31 @@ def test_the_next_claim_carries_the_earlier_counted_failures_oldest_first(ledger
     assert _must_claim(ledger, lane="gemini").failures == (first,)
 
 
+@pytest.mark.reason("setup_failed")
+def test_a_recorded_runner_failure_is_never_fed_to_a_drafter_nor_counted(ledger: Ledger) -> None:
+    """2026-12-22: a push the runner's Git could not authenticate was recorded as a counted
+    `draft_failed` with Git's tail, and fed to the next drafter as the item's failure. Whatever
+    code it was recorded under, a runner failure is neither in the brief nor an attempt; a push the
+    remote rejected for its content is still both."""
+    runner = ("draft: adapter command failed: python exited 1: CommandFailed: git exited 128: "
+              "fatal: could not read Username for 'https://example.invalid': No such device")
+    content = ("draft: adapter command failed: python exited 1: CommandFailed: git exited 1: "
+               "! [remote rejected] HEAD -> praxis/x (pre-receive hook declined)")
+    assert code(runner) == "setup_failed" and code(content) == "draft_failed"
+    assert code("draft: adapter command failed: python exited 1: FileNotFoundError") == "setup_failed"
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    for _ in range(3):  # three runner failures under a counted code: none spends an attempt
+        ledger.advance(_must_claim(ledger), "needs_fix", reason=runner, reason_code="draft_failed")
+        assert requeue(ledger, keys, reason="retry", before=later()) == 1
+    claim = _must_claim(ledger)
+    assert claim.failures == () and claim.runner_faults == (runner,) * 3
+    ledger.advance(claim, "needs_fix", reason=content)
+    assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "draft_failed"
+    assert requeue(ledger, keys, reason="retry", before=later()) == 1
+    assert _must_claim(ledger, lane="deepseek").failures == (content,)
+
+
 @pytest.mark.parametrize("setup", [
     "setup failed before a model call: fetch: adapter command failed: git exited 128: fatal: x",
     "draft: adapter command failed: python exited 1: CommandFailed: git exited 128",

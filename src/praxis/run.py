@@ -38,12 +38,14 @@ from praxis.ledger import (
     REFILED,
     REVIEW_EXHAUSTED,
     REVIEW_REFUSED,
+    RUNNER_SPEC_BLOCKED,
     SHA,
     Claim,
     Issue,
     Ledger,
     LostLease,
     ReasonCode,
+    code,
     rejected,
 )
 from praxis.models import Meter, argv, uncapped_until
@@ -271,10 +273,6 @@ class CommandAdapters:
                 detail = failure.failure
                 if detail == UNCLASSIFIED_CHILD_FAILURE:
                     self.unclassified_child_failures += 1
-                if (step == "draft" and detail.startswith("CommandFailed: git exited ")
-                        and " [remote rejected] " in detail):
-                    return {"drafted": False, "pushed": False,
-                            "reason": "draft branch push rejected by GitHub: " + detail}
                 failed = CommandFailed(Path(self.commands[step][0]).name, proc.returncode, detail,
                                        gate_refusal=failure.gate_refusal, reason_code=failure.reason_code,
                                        credential=failure.credential, stderr_tail=tail)
@@ -592,7 +590,11 @@ class Runner:
                                     uncapped_until=uncapped_until(self.models[name]))
         return verdict.get("held_usd", 0.0)
 
-    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def invoke(self, step: str, payload: dict[str, Any], *, ref: str = "", label: str = "") -> dict[str, Any]:
+        """One adapter step and its log line: the step and the item's `repo#issue` (`ref`, else the
+        payload's tracker issue), its outcome and the reason code of what it answered or raised (or
+        `label`, the item's outcome a release follows), so an operator reads which item failed how
+        without the run id (2026-12-22: 80 minutes to find a failure logged by run id alone)."""
         from nousergon_lib.agent_heartbeat import log
 
         from praxis.telemetry import drain
@@ -600,11 +602,22 @@ class Runner:
         claimed, model = step in ("draft", "review"), payload.get("reviewer", self.lane)
         held, left = claimed and model in self.meters, {} if claimed else dict(self.spend_left)
         outcome = "error"
+        if not ref and payload.get("tracker_repo") and payload.get("tracker_issue"):
+            ref = f"{payload['tracker_repo']}#{payload['tracker_issue']}"
         try:
             if held:
                 left[model] = self.hold(model, step, payload["claim"])
             result = self.adapters.invoke(step, {**payload, "spend_left_usd": left})
+        except Exception as exc:
+            label = code(chain_error(step, exc)[0])
+            raise
+        else:
             outcome = "ok"
+            why = result.get("reason") if _is_dict(result) and result.get("pushed") is False else None
+            if why is not None and result.get("unclaim") is True:
+                label = "setup_failed" if result.get("setup") else "budget_stop"
+            elif isinstance(why, str) and why:
+                label = code(why)
             return result
         finally:
             if self.trace_spool is not None:
@@ -613,7 +626,8 @@ class Runner:
                 self.ledger.release(payload["claim"])
             if step == "check":  # The landing gate spooled its run record: store it now.
                 self.store_gate_runs()
-            log(payload.get("run_id", "admission"), step, outcome, "praxis-" + self.lane)
+            log(payload.get("run_id", "admission"), f"{step} {ref}".strip(), f"{outcome} {label}".strip(),
+                "praxis-" + self.lane)
 
     def waived_review(self, claim: Claim, head: str) -> dict[str, Any]:
         """Record the active policy's waiver at the exact head, without claiming a review pass."""
@@ -901,6 +915,15 @@ class Runner:
             reason = str(draft.get("reason") or "credit closed before a call was sent")
             self.ledger.unclaim(claim, reason=reason)
             return ("setup_hold" if draft.get("setup") else "budget_stop"), reason
+        if (draft.get("pushed") is False and not claim.job and claim.runner_faults and not claim.failures
+                and not claim.review_failures and code(str(draft.get("reason") or "")) == "spec_blocked"
+                and not any(r.startswith(RUNNER_SPEC_BLOCKED) for r in claim.runner_faults)):
+            # The item's only earlier failures were the runner's, so a drafter's spec_blocked answer is
+            # read as one more (2026-12-22: three items stopped for a rewrite on a broken box): the item
+            # goes back to ready uncounted and the lane holds. Once per item: a second answer stands.
+            reason = RUNNER_SPEC_BLOCKED + str(draft["reason"]).removeprefix("spec_blocked: ")
+            self.ledger.unclaim(claim, reason=reason)
+            return "setup_hold", reason
         for kind in SETTLED:
             if isinstance(draft.get(kind), dict) and draft.get("pushed") is False and (
                     kind == "found_done" or claim.job):
@@ -1102,7 +1125,7 @@ class Runner:
         finally:
             self.run_row(claim, outcome, reason=reason, terminal=True)
             self.reason = reason
-            self.release(claim)
+            self.release(claim, outcome)
         if outcome == "needs_fix":
             self.ledger.open_redesign(self.open_redesign, token=claim.token)
         if outcome == "pending_merge" and self.reconcile():
@@ -1114,14 +1137,18 @@ class Runner:
                 self.reason = reason
         return outcome
 
-    def release(self, claim: Claim) -> None:
-        """Remove the claim's worktree whatever its outcome. A failed release is logged and never
-        changes the outcome; the host's pruner removes what it leaves."""
+    def release(self, claim: Claim, outcome: str) -> None:
+        """Remove the claim's worktree whatever its `outcome`, which its log line names with the
+        item's reason code. A failed release is logged and never changes the outcome; the host's
+        pruner removes what it leaves."""
         if "release" not in getattr(self.adapters, "commands", {}):
             return
         with suppress(Exception):
             self.invoke("release", {"repo": claim.specification.get("target_repo") or claim.repo,
-                                    "claim": claim.token, "run_id": claim.token})
+                                    "claim": claim.token, "run_id": claim.token},
+                        ref=f"{claim.repo}#{claim.issue}", label=outcome + (
+                            f" {code(self.reason)}" if outcome in ("needs_fix", "setup_hold") and self.reason
+                            else ""))
 
 
 def roles(config: dict[str, Any], models: dict[str, dict[str, Any]], args: argparse.Namespace,

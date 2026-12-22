@@ -36,19 +36,16 @@ def commands(command: list[str]) -> dict[str, list[str]]:
     return dict.fromkeys(("budget", "draft", "review", "check", "land", "state"), command)
 
 
-def test_github_push_refusal_is_a_counted_draft_failure() -> None:
-    detail = "CommandFailed: git exited 1: ! [remote rejected] HEAD -> draft (workflow permission)"
-    failure = StepFailure(failure=detail).model_dump_json()
-    adapter = CommandAdapters(commands([sys.executable, "-c", f"print({failure!r}); raise SystemExit(1)"]), 5)
-    assert adapter.invoke("draft", {}) == {
-        "drafted": False, "pushed": False, "reason": "draft branch push rejected by GitHub: " + detail,
-    }
-    with pytest.raises(CommandFailed):
-        adapter.invoke("check", {})
-    failure = StepFailure(failure="CommandFailed: git exited 128: could not read Username").model_dump_json()
-    adapter.commands["draft"] = [sys.executable, "-c", f"print({failure!r}); raise SystemExit(128)"]
-    with pytest.raises(CommandFailed):
-        adapter.invoke("draft", {})
+def test_a_failed_draft_child_is_a_chain_error_whatever_git_said() -> None:
+    """The parent never reads a draft child's Git text: whether a push failed for the draft or the
+    runner is the draft step's own decision (`adapters.GitAdapters.draft`, `process.runner_fault`)."""
+    for detail in ("CommandFailed: git exited 1: ! [remote rejected] HEAD -> draft (workflow permission)",
+                   "CommandFailed: git exited 128: could not read Username"):
+        failure = StepFailure(failure=detail).model_dump_json()
+        child = [sys.executable, "-c", f"print({failure!r}); raise SystemExit(1)"]
+        adapter = CommandAdapters(commands(child), 5)
+        with pytest.raises(CommandFailed):
+            adapter.invoke("draft", {})
 
 
 def test_native_file_child_uses_the_configured_tracker_write_token(

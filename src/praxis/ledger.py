@@ -16,6 +16,7 @@ from psycopg2.extras import Json, RealDictCursor
 from pydantic import ValidationError
 
 from praxis.models import marks, words
+from praxis.process import REMOTE_REJECTED
 from praxis.records import (
     COMPLEXITIES,
     DONE_REFUSAL,
@@ -70,11 +71,20 @@ def _nonempty_str(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 ENGINE = "praxis-run"
-#: A needs_fix reason from Praxis's own draft setup, before any model call: the setup hold's reason,
-#: or the chain error a runner before the hold wrote for a Git or OS failure at the draft step
-#: (2026-12-08: a full disk). Matched in SQL; such a failure never spends the item's one retry.
-SETUP_FAILURE = (r"^(setup failed before a model call|draft: adapter command failed: python exited 1: "
-                 r"(CommandFailed: git exited [0-9]{1,3}|OSError)$)")
+#: Leads the setup-hold reason of a draft the runner itself failed after its setup
+#: (`adapters.GitAdapters.draft`), then its stage and failure: `runner failed at the draft: push: ...`.
+RUNNER_FAILED = "runner failed at the draft: "
+#: Leads the setup-hold reason of a drafter's spec_blocked answer to an item whose only earlier
+#: failures were the runner's (`run.Runner.carry`): requeued uncounted, once per item.
+RUNNER_SPEC_BLOCKED = RUNNER_FAILED + "spec_blocked: "
+#: A reason that is the runner's failure, not the item's (`process.runner_fault`, the one decision):
+#: a setup hold's (`setup failed ...`, `runner failed ...`), or the chain error an earlier runner wrote
+#: for its own Git process or the OS at the draft step, with or without Git's tail, unless the remote
+#: refused the push for its content (2026-12-08: a full disk; 2026-12-22: a push with no credential
+#: helper). Matched in SQL and Python: it never spends the item's retry, and a drafter never sees it.
+SETUP_FAILURE = (r"^(setup failed |" + RUNNER_FAILED + r"|draft: adapter command failed: python exited 1: "
+                 r"(CommandFailed: git exited [0-9]{1,3}(: (?!.*" + re.escape(REMOTE_REJECTED) + r").*)?"
+                 r"|(OSError|FileNotFoundError|PermissionError)(: .*)?)$)")
 #: A needs_fix whose landing gate never judged the draft: it could not run (GateCouldNotRun: a
 #: timeout, a host permit wait that expired, a crashed checker), or it ran out of the step's time or
 #: never started. Like a setup failure it says nothing about the item, so it never spends the one
@@ -212,9 +222,17 @@ REJECTED = ("(SELECT coalesce(jsonb_agg(h->'evidence'->'rejected' ORDER BY n),'[
             f" OR (NOT h ? 'reason_code' AND starts_with(h->>'reason','{CHECKS_REFUSED}')))"
             " AND h->'evidence' ? 'rejected')")
 #: Shared retry eligibility for structured history and older failures with only a display reason.
-COUNTED_FAILURE = ("h->>'stage'='needs_fix' AND CASE WHEN h ? 'reason_code' "
-                   "THEN NOT h->>'reason_code'=ANY(%s) ELSE coalesce(h->>'reason','') !~ %s END")
+#: A runner's failure is never counted, whatever code an earlier runner recorded for it (SETUP_FAILURE).
+COUNTED_FAILURE = ("h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s "
+                   "AND CASE WHEN h ? 'reason_code' THEN NOT h->>'reason_code'=ANY(%s) "
+                   "ELSE coalesce(h->>'reason','') !~ %s END")
 UNCOUNTED_CODES = [name for name, (_, then) in REASONS.items() if then == UNCOUNTED]
+#: COUNTED_FAILURE's parameters, in order.
+COUNTED = (SETUP_FAILURE, UNCOUNTED_CODES, NO_RETRY_SPENT)
+#: The item's runner failures, oldest first: setup holds (`ready`) and needs_fix rows alike.
+RUNNER_FAULTS = ("(SELECT coalesce(jsonb_agg(h->>'reason' ORDER BY n),'[]'::jsonb) FROM "
+                 "jsonb_array_elements(history) WITH ORDINALITY e(h,n)"
+                 " WHERE h->>'stage' IN ('ready','needs_fix') AND coalesce(h->>'reason','') ~ %s)")
 FAILURES = ("(SELECT coalesce(jsonb_agg(h->>'reason' ORDER BY n),'[]'::jsonb) FROM "
             "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE " + COUNTED_FAILURE + ")")
 DRAFT_ATTEMPTS = ("(SELECT count(*) FROM jsonb_array_elements(history) h WHERE "
@@ -269,6 +287,7 @@ def retry_spent(history: object) -> bool:
     return sum(
         1 for row in cast(list[object], history)
         if _is_dict(row) and row.get("stage") == "needs_fix"
+        and not re.search(SETUP_FAILURE, str(row.get("reason") or ""))
         and (("reason_code" in row and row["reason_code"] not in UNCOUNTED_CODES)
              or ("reason_code" not in row and not re.search(NO_RETRY_SPENT, str(row.get("reason") or ""))))
     ) >= ATTEMPTS
@@ -498,6 +517,9 @@ class Claim:
     #: runner wrote with that refusal (`records.RejectedDraft`), unvalidated until the adapter reads it.
     rejected: tuple[object, ...] = ()
     review_failures: tuple[object, ...] = ()
+    #: The runner's own failures in the item's history, oldest first (`RUNNER_FAULTS`): never in
+    #: `failures`, read only to tell a drafter's spec_blocked answer to them (`run.Runner.carry`).
+    runner_faults: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -976,18 +998,18 @@ class Ledger:
             WHERE (repo,issue)=(pick_repo,pick_issue)
             RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
               """ + FAILURES + """ AS failures,pick_job AS job,""" + REJECTED + """ AS rejected,
-              """ + REVIEW_FAILURES + """ AS review_failures),
+              """ + REVIEW_FAILURES + """ AS review_failures,""" + RUNNER_FAULTS + """ AS runner_faults),
             recorded AS (
               INSERT INTO praxis.runs
                 (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""")
-        params = (ENGINE, token, lease_seconds, ENGINE, adopting, UNCOUNTED_CODES, NO_RETRY_SPENT,
+        params = (ENGINE, token, lease_seconds, ENGINE, adopting, *COUNTED,
              lane, others, others,
              *own(complexities), *own(jobs), adopting, list(author_families),
              list(adopt_review_free), Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
-             UNCOUNTED_CODES, NO_RETRY_SPENT, token, lane, "praxis-" + lane)
+             *COUNTED, SETUP_FAILURE, token, lane, "praxis-" + lane)
         with self._cursor() as cur:
             cur.execute(CLAIM_LOCK, (CLAIM_LOCK_KEY,))
             cur.execute(sql, params)
@@ -995,7 +1017,8 @@ class Ledger:
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
                      rows[0]["job"], tuple(rows[0]["rejected"]),
-                     tuple(rows[0]["review_failures"])) if rows else None
+                     tuple(rows[0]["review_failures"]),
+                     tuple(str(r) for r in rows[0]["runner_faults"])) if rows else None
 
     def assert_owned(self, claim: Claim) -> None:
         rows = self._execute("""
@@ -1770,7 +1793,7 @@ class Ledger:
             FROM praxis.issue_ledger
             WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
               """ + scope + """ AND updated_at < %s AND reason NOT LIKE %s""",
-            (UNCOUNTED_CODES, NO_RETRY_SPENT, ENGINE,
+            (*COUNTED, ENGINE,
              *(() if keys is None else ([k[0] for k in keys], [k[1] for k in keys])),
              before, TO_AGENT + "%"))
         # Give legacy review refusals one repair through the checked proposal path. A review
