@@ -112,3 +112,28 @@ def test_an_intake_wake_during_a_github_cooldown_does_not_start_a_pass_before_re
     work(cycle, lane="m", stop=lambda: len(starts) == 2, wait=wait, clear=wake.clear,
          log=lambda _outcome, _fields: None, clock=lambda: now[0])
     assert starts[0] == NOW and starts[1] >= NOW + 3600.0
+
+
+def test_a_shutdown_that_lands_just_before_a_clear_never_waits_out_a_github_cooldown() -> None:
+    """SIGTERM sets STOP and WAKE between the loop's STOP check and its clear: the clear discards the
+    wake, so the slot must read STOP again rather than wait out GitHub's retry time."""
+    wake = threading.Event()
+    stopped = threading.Event()
+    checks = [0]
+    waits: list[float | None] = []
+
+    def stop() -> bool:
+        checks[0] += 1
+        if checks[0] == 2:  # SIGTERM lands just after the cooldown's STOP check
+            stopped.set()
+            wake.set()
+            return False
+        return stopped.is_set()
+
+    def wait(seconds: float | None) -> None:
+        waits.append(seconds)
+        wake.wait(0.01)
+
+    work(lambda: ("setup_hold", NOW + 3600.0), lane="m", stop=stop, wait=wait, clear=wake.clear,
+         log=lambda _outcome, _fields: None, clock=lambda: NOW)
+    assert waits == [3600.0]

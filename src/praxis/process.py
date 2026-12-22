@@ -494,18 +494,22 @@ def work(cycle: Callable[[], str | Rested], *, lane: str, stop: Callable[[], boo
          wait: Callable[[float | None], object], clear: Callable[[], None],
          log: Callable[[str, dict[str, object]], None], clock: Callable[[], float] = time) -> None:
     """One worker slot: run a claim pass, then the next at once when it carried work, or rest per
-    `PAUSES`. `clear` runs before each pass, so a wake sent during a pass ends the rest after it.
+    `PAUSES`. `clear` runs before each pass, so a wake sent during a pass ends the rest after it; `stop` is
+    read again after each clear.
     A pass that names GitHub's retry time sets a deadline no wake ends: until it, the slot only waits
     (a wake re-arms the wait), so no pass calls GitHub before GitHub said to; only `stop` ends it
     sooner. A failed pass records a summary and logs a masked traceback."""
     deadline: float | None = None
     while not stop():
+        # Shutdown sets STOP then WAKE; a clear can discard that wake, so STOP is read again after
+        # every clear, before any wait or pass, and a shutdown never waits out a rest.
+        clear()
+        if stop():
+            break
         if deadline is not None and (left := deadline - clock()) > 0:
-            clear()
             wait(left)
             continue
         deadline = None
-        clear()
         fields: dict[str, object] = {}
         until: float | None = None
         try:
