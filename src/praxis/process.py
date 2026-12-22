@@ -199,6 +199,21 @@ class GateCouldNotRun(CommandFailed):
 GATE_STARTED = "praxis-gate: started"
 #: The gate's exit status when its host gave up queueing (EX_TEMPFAIL): it never started.
 GATE_NOT_STARTED = 75
+#: The environment variable that carries a step's end to its adapter: the wall-clock epoch at which
+#: the runner kills it, set once by the runner (`run.CommandAdapters.command`), since monotonic time
+#: does not cross processes. The adapter cuts every child before it (TEARDOWN_SECONDS).
+STEP_END = "PRAXIS_STEP_END"
+#: Seconds of a draft step kept for the adapter's closing work (commit, gate, push) after the
+#: draft deadline, and before the runner's kill (STEP_END) at which every child is cut so the
+#: adapter still writes its answer and exits. Each is at most its share of a short step
+#: (`reserve`), so a step of any length leaves its children most of its time.
+CLOSING_SECONDS, CLOSING_SHARE = 60, 0.2
+TEARDOWN_SECONDS, TEARDOWN_SHARE = 5, 0.05
+
+
+def reserve(seconds: float, share: float, length: float) -> float:
+    """Pure. A margin of `seconds`, cut to its `share` of a step `length` seconds long."""
+    return min(seconds, share * length)
 
 
 class GateNotStarted(RuntimeError):

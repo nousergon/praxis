@@ -118,3 +118,38 @@ def test_read_rejects_non_object_json_with_type_error(monkeypatch: pytest.Monkey
     with pytest.raises(TypeError, match="invalid response"):
         read("http://127.0.0.1:1/test", timeout=1)
 
+
+
+def test_a_model_call_that_drips_keep_alive_bytes_is_cut_at_its_deadline() -> None:
+    """2026-12-21: a socket timeout restarts on every byte, so a provider sending keep-alive bytes
+    held a draft's model call past the step deadline. The whole call is now bounded."""
+    import socket
+    import threading
+    import time
+
+    from praxis.credit import read
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    stop = threading.Event()
+
+    def drip() -> None:
+        conn, _ = server.accept()
+        conn.recv(65536)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
+        with conn:
+            # Ten seconds at most, so an unbounded read fails this test instead of hanging it.
+            for _ in range(100):
+                if stop.wait(0.1):
+                    return
+                conn.sendall(b"\n")
+            conn.sendall(b"{}")
+
+    threading.Thread(target=drip, daemon=True).start()
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        read(f"http://127.0.0.1:{server.getsockname()[1]}/", timeout=1.0)
+    stop.set()
+    server.close()
+    assert time.monotonic() - started < 2

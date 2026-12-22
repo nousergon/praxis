@@ -21,8 +21,12 @@ from praxis.records import COMPLEXITIES, REPO, SHA, Complexity, FiledIssue, File
 #: The public GitHub REST endpoint. A private deployment may name another one in its config.
 API = "https://api.github.com"
 #: A pull request's merge state as the ledger acts on it. `open` is still waiting; `checks_red` (a
-#: required check failed) and `unknown` are refusals, never a landing.
-PullState = Literal["merged", "closed", "ejected", "checks_red", "open", "unknown"]
+#: required check failed) and `unknown` are refusals, never a landing; `conflicted` was marked
+#: superseded, its auto-merge off, because it could not take its base.
+PullState = Literal["merged", "closed", "ejected", "checks_red", "conflicted", "open", "unknown"]
+#: The comment on a pull request which conflicts with its base: Praxis turned its auto-merge off and
+#: drafts the item again; posted once, so a retried pass does not repeat it.
+SUPERSEDED = "superseded: merge_conflicted"
 #: One GitHub call: method, path, optional JSON body; the decoded JSON answer or an empty mapping.
 Transport = Callable[[str, str, dict[str, Any] | None], object]
 
@@ -452,17 +456,65 @@ def pull_state(transport: Transport, *, repo: str, number: int,
         return "closed"
     if state != "open":
         return "unknown"
-    timeline = transport("GET", f"/repos/{repo}/issues/{number}/timeline?per_page=100", None)
-    if not _is_list(timeline):
-        return "unknown"
-    events = [event for event in timeline if _is_dict(event)]
+    return "ejected" if _merge_queue(transport, repo, number) == "removed" else "open"
+
+
+def _merge_queue(transport: Transport, repo: str, number: int) -> str:
+    """Where an open pull request stands with the branch's merge queue, from its timeline: `queued`
+    (the last queue event is an addition), `removed` (a removal) or `never`."""
+    # Every page: a long-lived pull request's queue events can sit past the first 100. A failed or
+    # malformed read raises, so the item waits for the next pass rather than reading as unknown.
+    events = [event for event in _pages(transport, f"/repos/{repo}/issues/{number}/timeline")
+              if _is_dict(event)]
 
     def latest(name: str) -> str:
         return max((str(event.get("created_at") or "") for event in events
                     if event.get("event") == name), default="")
 
     removed, added = latest("removed_from_merge_queue"), latest("added_to_merge_queue")
-    return "ejected" if removed and removed >= added else "open"
+    return "removed" if removed and removed >= added else "queued" if added else "never"
+
+
+def _conflicting(pull: dict[str, Any]) -> bool:
+    """GitHub reports the pull request unmergeable with its base (null is not computed yet)."""
+    return pull.get("mergeable") is False or pull.get("mergeable_state") == "dirty"
+
+
+def _superseded(transport: Transport, repo: str, number: int) -> bool:
+    """Whether the pull request carries the `SUPERSEDED` comment."""
+    return any(_is_dict(comment) and comment.get("body") == SUPERSEDED
+               for comment in _pages(transport, f"/repos/{repo}/issues/{number}/comments"))
+
+
+def supersede_conflict(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
+                       state: PullState, head: str) -> PullState:
+    """The state of a Praxis pull request at its recorded `head` once a conflict with its base is
+    acted on. An open or queue-ejected one GitHub reports unmergeable (`mergeable` false or
+    `mergeable_state` dirty; null is not yet computed, so it waits) cannot merge as it is: its
+    auto-merge is turned off and it is commented `SUPERSEDED` (once), so it never merges beside its
+    redraft unless a person resolves it. It is left open: GitHub's close takes no expected head, so
+    a close could shut a head pushed after this read with no way to tell it apart from a person's
+    close. The outcome is a fresh read at `head` after auto-merge is off: merged (it landed before
+    then) is `merged`, a moved head is `unknown`, and `conflicted` only while GitHub can no longer
+    land it unaided: still unmergeable, auto-merge off, and not in the merge queue (`merge-async`
+    queues it without auto-merge; the queue removes a conflicting entry, and the next pass reads
+    it). Anything else keeps it `open`, waiting. Any other state is returned as it is. Read before
+    the required checks, which say nothing about a
+    conflict."""
+    source = pull.get("head")
+    if (not _is_dict(source) or source.get("sha") != head or state not in ("open", "ejected")
+            or not _conflicting(pull)):
+        return state
+    stop_auto_merge(transport, pull=pull)
+    if not _superseded(transport, repo, number):
+        transport("POST", f"/repos/{repo}/issues/{number}/comments", {"body": SUPERSEDED})
+    final = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+    after = pull_state(transport, repo=repo, number=number, expected_head=head, pull=final)
+    if after not in ("open", "ejected") or not _is_dict(final):
+        return after
+    landable = (not _conflicting(final) or _is_dict(final.get("auto_merge"))
+                or (after == "open" and _merge_queue(transport, repo, number) != "never"))
+    return "open" if landable else "conflicted"
 
 
 def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],

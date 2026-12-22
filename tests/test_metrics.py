@@ -185,6 +185,18 @@ class Store:
         self.files[url] = body
 
 
+def test_files_busy_names_each_waiting_item_its_blocker_and_the_blockers_age(ledger: Ledger) -> None:
+    """A ready item held back by an overlapping one in flight (`Ledger.claim`) is not a wait nobody
+    can see: the pass counts it and names its blocker, the blocker's stage and its age there."""
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue(1, files=["tests/test_store.py"], priority=1))
+    ledger.admit(issue(2, files=["tests/test_store.py"], priority=2))
+    _must_claim(ledger)
+    found, detail = metrics.facts(ledger, datetime.now(UTC) + timedelta(minutes=3), {}, {})
+    assert found["files_busy"] == 1
+    assert detail["files_busy"] == "example/project#2 waits on example/project#1 (claimed, 3 min)."
+
+
 def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(ledger: Ledger) -> None:
     """Work ready for four hours with no landing pages the stall from the ledger alone (no state
     carried between ticks), the sweep day's columns are written, and the page names the alert."""

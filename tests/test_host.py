@@ -80,6 +80,21 @@ def test_red_line_policy_paths_are_route_local(tmp_path: Path) -> None:
     assert route.get("authority_inventory") == "gate/authority.json"
 
 
+def test_a_worker_reads_its_models_draft_slots_from_the_host_config(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A draft holds its share of its model's line among the configured slots; read from anywhere
+    else, every draft would again hold the whole line and starve the slots started beside it."""
+    import argparse
+
+    from praxis import run
+    path = write(tmp_path, {**CONFIG, "runner": {**RUNNER, "slots": {"m": 3}}})
+    monkeypatch.setenv(host.DSN_ENV, "postgresql://")
+    document = host.runtime(host.load(path), ["praxis"])
+    worker = run.runner(document, argparse.Namespace(config=path, lane=None, item=None, canary=None,
+                                                            probe=None))
+    assert worker.draft_slots == {"m": 3}
+
+
 def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
         tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """A file that passes the check but that a worker refuses at start would fail on the host."""
@@ -360,16 +375,21 @@ def test_the_packaged_conditions_are_in_force_unless_the_host_replaces_one_or_om
     assert kept and not any(c["metric"].startswith("alert_intake.") for c in kept.values())
 
 
-def test_a_repeated_key_at_any_depth_is_refused(tmp_path: Path) -> None:
-    """YAML keeps the last of two equal keys, so a repeated setting would silently win."""
+def test_a_repeated_key_at_any_depth_is_refused_without_naming_it(tmp_path: Path) -> None:
+    """YAML keeps the last of two equal keys, so a repeated setting would silently win. The refusal
+    says where the repeating mapping starts, never the key: a private value typed in a key position
+    would otherwise reach the log."""
     path = tmp_path / "config.yaml"
     text = yaml.safe_dump(CONFIG)
     path.write_text(text + "region: other-region\n")
-    with pytest.raises(ValueError, match="host configuration mapping repeats the key region"):
+    with pytest.raises(ValueError) as refused:
         host.load(path)
+    assert str(refused.value) == "host configuration unreadable: DuplicateKeyError at line 1, column 1"
     path.write_text(text.replace("  lease_seconds: 3900\n", "  lease_seconds: 3900\n  lease_seconds: 9000\n"))
-    with pytest.raises(ValueError, match="host configuration mapping repeats the key lease_seconds"):
+    refusal = r"^host configuration unreadable: DuplicateKeyError at line \d+, column \d+$"
+    with pytest.raises(ValueError, match=refusal) as refused:
         host.load(path)
+    assert "lease_seconds" not in str(refused.value)
 
 
 @pytest.mark.parametrize(("change", "reason"), [

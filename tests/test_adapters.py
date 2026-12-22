@@ -30,12 +30,13 @@ from praxis.adapters import (
     ran,
     rejected_brief,
 )
+from praxis.chat import SpendLineReached
 from praxis.credit import CreditClient
 from praxis.credit_tools import DEADLINE
-from praxis.github import ENABLE_AUTO_MERGE, GitHubError
-from praxis.ledger import SHA, Issue, Ledger, code, rejected
+from praxis.github import ENABLE_AUTO_MERGE, SUPERSEDED, GitHubError
+from praxis.ledger import SHA, SPEND_LINE_STOP, SPEND_SHARE_WAIT, Issue, Ledger, code, rejected
 from praxis.models import Transport, table
-from praxis.process import STDOUT_BYTES, CommandFailed, GateCouldNotRun, Refusal
+from praxis.process import STDOUT_BYTES, CommandFailed, GateCouldNotRun, GateNotStarted, Refusal
 from praxis.records import (
     LINE_MAX,
     REVIEW_VERDICT_SCHEMA,
@@ -118,9 +119,24 @@ class FakeGitHub:
         self.auto_merge: dict[str, Any] | None = (
             {"enabled_at": "2026-01-01T00:00:00Z"} if auto_merge_on else None)
         self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
+        #: GitHub's `mergeable` answer (None: not computed yet) and the pull request's comments.
+        self.mergeable: bool | None = None
+        self.comments: list[dict[str, Any]] = []
+        #: What happens while auto-merge is turned off: nothing, the pull request merges, or a writer
+        #: pushes a new head.
+        self.on_disable = ""
+        #: Whether the merge queue holds the open pull request (its timeline's last queue event).
+        self.queued = True
 
     def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
         self.calls.append((method, path, body))
+        comments = f"/repos/example/project/issues/{self.PULL}/comments"
+        if method == "POST" and path == comments:
+            assert body is not None
+            self.comments.append({"body": body["body"]})
+            return self.comments[-1]
+        if method == "GET" and path.startswith(comments + "?"):
+            return self.comments
         if method == "POST" and path == "/repos/example/project/pulls":
             return {"number": self.PULL, "html_url": self.URL, "state": "open"}
         if method == "POST" and path == f"/repos/example/project/issues/{self.PULL}/labels":
@@ -129,6 +145,14 @@ class FakeGitHub:
         disabling = bool(body) and "disablePullRequestAutoMerge" in str((body or {}).get("query"))
         if method == "POST" and path == "/graphql" and disabling:
             self.auto_merge = None
+            if self.on_disable == "merges":
+                self.state = "merged"
+            elif self.on_disable == "head_moves":
+                self.head = "c" * 40
+            elif self.on_disable == "rearmed":
+                self.auto_merge = {"enabled_at": "2026-01-01T00:03:00Z"}
+            elif self.on_disable == "cleans":
+                self.mergeable = True
             return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
         if method == "POST" and path == "/graphql":
             if self.graphql_raises:
@@ -143,6 +167,8 @@ class FakeGitHub:
         if method == "PUT" and path == f"/repos/example/project/pulls/{self.PULL}/merge-async":
             return {"status": "enqueued"}
         if method == "GET" and "/timeline" in path:
+            if not self.queued and self.state != "ejected":
+                return []
             return [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"},
                     *([{"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:01:00Z"}]
                       if self.state == "ejected" else [])]
@@ -161,6 +187,7 @@ class FakeGitHub:
         if method == "GET" and "/pulls/" in path:
             merged = self.state == "merged"
             return {"state": "closed" if self.state == "closed" else "open", "merged": merged,
+                    "mergeable": self.mergeable,
                     "merged_at": "2026-01-01T00:02:00Z" if merged else None, "node_id": "PR_node7",
                     "auto_merge": self.auto_merge, "head": {"sha": self.head}, "base": {"ref": "main"}}
         return {}
@@ -1274,6 +1301,219 @@ def test_the_landing_gate_did_not_finish_before_the_draft_step_deadline(
                                 "step deadline") and result["pushed"] is False
 
 
+def _gone(pid: int) -> bool:
+    """The process has exited: no longer listed, or a zombie waiting for a reaper."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+
+
+def test_a_check_run_cannot_outlive_the_draft_deadline(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """2026-12-21: drafts ran 847 to 934 s against an 840 s deadline. Killing only the gate at the
+    deadline left its test run, a captured grandchild, running on the host with no limit at all.
+    The gate's whole process group now dies at the deadline."""
+    from praxis.process import GATE_STARTED
+    adapter, _, _ = repository
+    marker = tmp_path / "grandchild.pid"
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
+        f"import subprocess, sys; sys.stderr.write({GATE_STARTED!r} + '\\n'); sys.stderr.flush(); "
+        "p = subprocess.Popen(['sleep', '60'], stdout=subprocess.PIPE, stderr=subprocess.PIPE); "
+        f"open({str(marker)!r}, 'w').write(str(p.pid)); p.communicate(timeout=600)"]
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    adapter.step_seconds = 3  # A 2.4-second draft after its closing reserve.
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert result["reason"] == DEADLINE and result["pushed"] is False
+    pid = int(marker.read_text())
+    settle = time.monotonic() + 5
+    while not _gone(pid) and time.monotonic() < settle:
+        time.sleep(0.05)
+    alive = not _gone(pid)
+    if alive:
+        os.kill(pid, 9)
+    assert not alive
+
+
+def test_a_git_child_cannot_outlive_the_draft_deadline(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Git child (here a commit hook) had only its fixed `timeout_seconds`, never the time left to
+    the draft deadline, so a draft could run past its step. It is now cut at the deadline, which
+    ends the draft with the deadline reason, and the cut is logged with its seconds."""
+    adapter, repo, _ = repository
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\nsleep 30\n")
+    hook.chmod(0o755)
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    adapter.step_seconds = 3
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    started = time.monotonic()
+    result = adapter.invoke("draft", p)
+    assert time.monotonic() - started < 10
+    assert result["reason"] == DEADLINE and result["pushed"] is False
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    cut = [line for line in lines if line["step"] == "draft child git commit"]
+    assert len(cut) == 1 and cut[0]["run_id"] == "test-run" and cut[0]["source"] == "praxis-draft"
+    assert re.fullmatch(r"timeout [12]\.[0-9]s", cut[0]["outcome"])
+
+
+def test_each_check_run_of_a_draft_is_logged_with_its_seconds_and_outcome(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The run record could not say which step spent a draft's time. Every landing gate run of a
+    draft is one structured line; a millisecond Git read is none."""
+    adapter, _, _ = repository
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    assert "head" in adapter.invoke("draft", p)
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    children = [line for line in lines if line["step"].startswith("draft child ")]
+    assert [line["step"] for line in children] == ["draft child landing gate"]
+    assert re.fullmatch(r"ok [0-9]+\.[0-9]s", children[0]["outcome"])
+
+
+def test_a_grandchild_does_not_outlive_a_clean_return(repository: Repository, tmp_path: Path) -> None:
+    """Each child leads its own process group, out of reach of the runner's kill of the adapter's
+    group. A background process a child leaves behind is killed when the call returns."""
+    adapter, _, _ = repository
+    marker = tmp_path / "background.pid"
+    adapter.command([sys.executable, "-c",
+                     "import subprocess; p = subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL, "
+                     f"stderr=subprocess.DEVNULL); open({str(marker)!r}, 'w').write(str(p.pid))"], tmp_path)
+    pid = int(marker.read_text())
+    settle = time.monotonic() + 5
+    while not _gone(pid) and time.monotonic() < settle:
+        time.sleep(0.05)
+    alive = not _gone(pid)
+    if alive:
+        os.kill(pid, 9)
+    assert not alive
+
+
+def test_check_children_are_cut_at_the_step_end(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check step set no cutoff, so its children (here the authority check) kept their own
+    fixed limit past the runner's kill. Every step's children are now cut before its end."""
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    adapter.config["policy_command"] = [sys.executable, "-c", "import time; time.sleep(30)"]
+    adapter.step_end = time.time() + 2
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        adapter.invoke("check", p)
+    assert time.monotonic() - started < 5
+
+
+def test_the_adapter_cuts_its_children_before_the_runner_kills_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The adapter's cutoff came from its own step start plus `step_seconds`, which always fell after
+    the runner's kill at its launch plus `command_timeout_seconds`, so a push, commit or gate still
+    running was orphaned by that kill. The runner now hands the adapter its end."""
+    from praxis.process import STEP_END
+    seen = tmp_path / "end"
+    probe = [sys.executable, "-c",
+             f"import os; open({str(seen)!r}, 'w').write(os.environ[{STEP_END!r}]); print('{{}}')"]
+    runner_side = CommandAdapters({step: probe for step in ("budget", "draft", "review", "check", "land")},
+                                  timeout_seconds=900)
+    launched = time.time()
+    runner_side.command("draft", {})
+    end = float(seen.read_text())
+    assert launched < end <= time.time() + 900  # No later than the runner's own kill.
+    adapter = GitAdapters({"timeout_seconds": 900, "step_seconds": 3600, "models": MODELS})
+    adapter.step_end = end
+    def budget(_models: list[str]) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(adapter, "budget", budget)
+    adapter.invoke("budget", {"lane": "codex"})
+    assert adapter.cutoff < time.monotonic() + (end - time.time())
+
+
+def test_a_logged_git_child_names_only_its_subcommand() -> None:
+    """The log line's Git parser skipped only --git-dir and --work-tree, so a `-c` value or a `-C`
+    path could be logged as the command's name. Only a subcommand-shaped word is ever logged."""
+    from praxis.adapters import child_name
+    assert child_name(["git", "-C", "/srv/x", "-c", "a.b=c", "--git-dir", "/g", "commit", "-m", "m"],
+                      gate=False) == "git commit"
+    assert child_name(["git", "-c", "core.hooksPath=/srv/hooks"], gate=False) == "git"
+    assert child_name(["git", "/srv/not-a-subcommand"], gate=False) == "git"
+    assert child_name(["/usr/bin/python3", "/srv/tool"], gate=True) == "landing gate"
+
+
+def test_a_gate_permit_wait_is_logged_and_bounded_by_the_cutoff(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A gate's wait for a host permit was invisible: a doc-only draft could spend its step queued
+    and the run record could not say so. The wait is its own line, and it ends at the cutoff."""
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = gate_script(1.2, 0.0)
+    credit_model(adapter, monkeypatch, [WRITE, FINISH])
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    assert "head" in adapter.invoke("draft", p)
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    waits = [line["outcome"] for line in lines if line["step"] == "draft child landing gate permit wait"]
+    assert len(waits) == 1 and re.fullmatch(r"ok 1\.[2-9]s", waits[0])
+    adapter.cutoff = time.monotonic() + 0.5
+    adapter.deadline = float("inf")
+    with pytest.raises(GateNotStarted):
+        adapter.command(gate_script(30.0, 0.0, start=False), Path.cwd(), timeout=60, deadline=float("inf"))
+
+
+def test_a_step_end_in_the_environment_reaches_only_the_adapter_its_runner_started(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A PRAXIS_STEP_END inherited from a parent process must not cut an unrelated adapter's
+    children: only the adapter entry point reads it, and it takes it out of its environment."""
+    from praxis.process import STEP_END
+    adapter, _, _ = repository
+    monkeypatch.setenv(STEP_END, str(time.time() - 3600))
+    p = payload()
+    assert "head" in adapter.invoke("draft", p)
+    seen = tmp_path / "env"
+    adapter.command([sys.executable, "-c",
+                     f"import os; open({str(seen)!r}, 'w').write(repr(os.environ.get({STEP_END!r})))"],
+                    tmp_path)
+    assert seen.read_text() == "None"
+
+
+def test_a_short_step_keeps_usable_time_for_its_children(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A 5-second step (a supported configuration) equalled the 5-second teardown reserve, so its
+    cutoff was its start and every child timed out unstarted after 0 seconds. A reserve is now at
+    most its share of the step, so a short step's children keep most of its time."""
+    adapter, _, _ = repository
+    adapter.step_seconds = 5
+
+    def budget(_models: list[str]) -> dict[str, Any]:
+        return {"left": adapter.cutoff - time.monotonic(), "draft": adapter.deadline - time.monotonic(),
+                "ran": adapter.command([sys.executable, "-c", "import time; time.sleep(1); print('ok')"],
+                                       tmp_path)}
+
+    monkeypatch.setattr(adapter, "budget", budget)
+    answer = adapter.invoke("budget", {"lane": "codex"})
+    assert answer["ran"] == "ok" and answer["left"] > 4.5 and answer["draft"] > 3.5
+
+
 def gate_script(queue: float, run: float, *, start: bool = True, code: int = 0, said: str = "") -> list[str]:
     """A route check that waits `queue` seconds for its host, says it started, then runs `run`."""
     from praxis.process import GATE_STARTED
@@ -1317,14 +1557,14 @@ def test_a_gate_that_never_started_by_the_step_deadline_is_not_a_gate_timeout(
     p = payload()
     p.update(adapter.invoke("draft", p))
     adapter.config["routes"]["example/project"]["check"] = gate_script(30.0, 0.0, start=False)
-    adapter.step_seconds = 62  # A two-second step after the closing reserve.
+    adapter.step_seconds = 3  # A 2.4-second step after its closing reserve.
     started = time.monotonic()
     result = adapter.invoke("check", p)
     assert time.monotonic() - started < 10
     assert result["passed"] is False
     assert result["detail"] == "the landing gate did not start before the step deadline"
     fresh = GitAdapters(adapter.config)  # One process per step: no verdict carried from the draft above.
-    fresh.step_seconds = 62
+    fresh.step_seconds = 3
     result = fresh.invoke("draft", {**payload(), "claim": "queued-claim"})
     assert result["reason"] == "draft checks red: the landing gate did not start before the step deadline"
 
@@ -1368,6 +1608,99 @@ def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(
     assert result["reason"] == ("credit closed: HTTP 502: credit proxy refused "
                                 "admission; no upstream request sent")
     assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+class _Replay(Adapters):
+    """The runner's adapters, whose draft step answers with a real adapter's draft result."""
+
+    def __init__(self, draft: dict[str, Any]) -> None:
+        super().__init__()
+        self.draft = draft
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return dict(self.draft) if step == "draft" else super().invoke(step, payload)
+
+
+def _spend_line_draft(repository: Repository, monkeypatch: pytest.MonkeyPatch,
+                      replies: list[dict[str, Any]]) -> dict[str, Any]:
+    """A tool-loop draft whose route answers `replies`, then refuses its next request at the line."""
+    adapter, _, remote = repository
+
+    def send(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if not replies:
+            raise SpendLineReached("chat request exceeds the admitted spend line")
+        return replies.pop(0)
+
+    _stub_client(adapter, monkeypatch, send)
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert result["pushed"] is False and git(remote, "branch", "--list", "praxis/*") == ""
+    return result
+
+
+def _spend_stops(ledger: Ledger) -> object:
+    from praxis import metrics
+    ledger.execute(metrics.SCHEMA)
+    return metrics.facts(ledger, datetime.now(UTC), {}, {})[0]["lane_spend_stops_24h"]
+
+
+def test_a_draft_refused_before_its_first_call_is_unclaimed_not_needs_fix(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger,
+) -> None:
+    """Measured: three draft slots on one per-day line; one draft held the whole line, and each
+    draft started beside it was refused before its first call and parked as a needs_fix. A refusal
+    with no call sent says nothing about the item: it goes back to ready and the slot rests."""
+    result = _spend_line_draft(repository, monkeypatch, [])
+    # Its own reason, never "credit closed": the provider refused nothing.
+    assert result["unclaim"] is True and result["reason"] == SPEND_SHARE_WAIT
+    ledger.admit(issue())
+    assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "budget_stop"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
+    assert _spend_stops(ledger) == {"codex:spend_share_wait": 1}
+
+
+@pytest.mark.reason("spend_line_stopped")
+def test_a_draft_stopped_at_the_line_after_calls_is_uncounted(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger,
+) -> None:
+    """A draft that made calls and then could not fit its next one in its held share is a certain
+    non-draft that says nothing about the item: it never spends one of the item's attempts."""
+    result = _spend_line_draft(repository, monkeypatch, [WRITE])
+    assert result["reason"] == SPEND_LINE_STOP and "unclaim" not in result
+    ledger.admit(issue())
+    assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "spend_line_stopped"
+    assert _spend_stops(ledger) == {"codex:spend_line_stopped": 1}
+    keys = [("example/project", 1)]
+    assert requeue(ledger, keys, reason="spend line stop", before=later()) == 1
+    retry = ledger.claim(60, lane="deepseek")
+    assert retry is not None
+    ledger.advance(retry, "needs_fix", reason="draft: ValueError")
+    # Only the second failure counted: the item keeps its one retry.
+    assert requeue(ledger, keys, reason="first counted failure", before=later()) == 1
+
+
+def test_a_repeated_spend_line_stop_is_counted_and_cannot_spend_daily_forever(ledger: Ledger) -> None:
+    """An item that always needs more than its share makes paid calls up to it and stops. Uncounted
+    each time, it would requeue and spend again every day without bound; only its first stop is free."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    stop = "draft refused before push: " + SPEND_LINE_STOP
+    codes: list[str] = []
+    requeued: list[int] = []
+    for lane in ("codex", "deepseek", "chat"):
+        claim = ledger.claim(60, lane=lane)
+        assert claim is not None
+        ledger.advance(claim, "needs_fix", reason=stop)
+        codes.append(ledger.get("example/project", 1)["history"][-1]["reason_code"])
+        requeued.append(requeue(ledger, keys, reason="spend line stop", before=later()))
+    assert codes == ["spend_line_stopped", "draft_failed", "draft_failed"]
+    # The repeats spend the item's ATTEMPTS: it stops for an agent instead of drafting again.
+    assert requeued == [1, 1, 0]
+    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
 
 
 def test_release_removes_a_finished_claims_worktree_and_local_branch(repository: Repository) -> None:
@@ -1661,7 +1994,8 @@ def test_drafter_deadline_is_counted_on_every_session(
         if argv == SEND_BACK_DRAFTER and (session == "first" or "gate is red on them" in text):
             time_out()
         if argv[:len(router)] == router:
-            assert 0 < kwargs["timeout"] < adapter.step_seconds
+            # The router call, like every child of a draft, is cut at the draft deadline (`command`).
+            assert adapter.cutoff == adapter.deadline < float("inf")
             return json.dumps({**ANSWER, **send([])})
         return original(argv, cwd, text, **kwargs)
 
@@ -3229,6 +3563,103 @@ def test_the_state_step_reads_the_pull_request_once(repository: Repository) -> N
         ("GET", "/repos/example/project/pulls/7", None)]
 
 
+def test_the_state_step_marks_a_pull_request_conflicting_with_its_base_superseded(
+        repository: Repository) -> None:
+    """2026-12-22: two pull requests with green checks conflicted with main after a third that
+    created the same file merged; GitHub's auto-merge could never fire and the state step read them
+    as open, so they waited for a person. A conflicting pull request has its auto-merge turned off
+    and is commented `SUPERSEDED` in the same step, so it never merges beside its redraft unless a
+    person resolves it. It is never closed: GitHub's close cannot be pinned to a head."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
+    github.mergeable = False
+    github.queued = False
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
+                                    "head": "b" * 40}) == {"state": "conflicted"}
+    assert github.comments == [{"body": SUPERSEDED}] and github.auto_merge is None
+    assert github.state == "open" and not [call for call in github.calls if call[0] == "PATCH"]
+    graphql = [str(call[2]) for call in github.calls if call[1] == "/graphql"]
+    assert not [query for query in graphql if "enablePullRequestAutoMerge" in query]
+
+
+def test_a_conflicted_pr_that_merges_before_its_auto_merge_is_off_settles_merged(
+        repository: Repository) -> None:
+    """Codex on #163: a pull request read dirty with auto-merge on can land before Praxis turns it
+    off; recording it superseded (needs_fix) loses work that landed. The read after auto-merge is
+    off decides, at the reviewed head, so a merged one settles merged."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
+    github.mergeable, github.on_disable = False, "merges"
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
+        "state": "merged"}
+
+
+def test_a_head_pushed_while_a_conflict_is_acted_on_is_never_closed(repository: Repository) -> None:
+    """Codex on #163 rounds 2 and 3: a close takes no expected head, so closing a conflicted pull
+    request could shut a corrected head pushed after the read, and a lost close answer left no way
+    to tell that close from a person's. Nothing is closed: the new head reads unknown, as any moved
+    head does, and its pull request stays open."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
+    github.mergeable, github.on_disable = False, "head_moves"
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
+        "state": "unknown"}
+    assert github.state == "open" and not [call for call in github.calls if call[0] == "PATCH"]
+
+
+def test_a_superseded_comment_is_posted_once_across_retried_passes(repository: Repository) -> None:
+    """A pass that commented and then lost its answer is read again: the comment is not repeated."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),))
+    github.mergeable, github.comments = False, [{"body": SUPERSEDED}]
+    github.queued = False
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
+        "state": "conflicted"}
+    assert github.comments == [{"body": SUPERSEDED}]
+
+
+@pytest.mark.parametrize("change", ["queued", "rearmed", "cleans"])
+def test_a_conflicted_pr_github_can_still_land_keeps_waiting(repository: Repository, change: str) -> None:
+    """Codex on #163 round 4: a dirty pull request already in the merge queue (queued by
+    `merge-async`, with no auto-merge to turn off) could land from the queue after its item was
+    redrafted. The final read must show it unmergeable, its auto-merge off and out of the queue;
+    otherwise it waits open, and the queue's removal is read on a later pass."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),), auto_merge_on=True)
+    github.mergeable, github.queued = False, change == "queued"
+    github.on_disable = "" if change == "queued" else change
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40})[
+        "state"] != "conflicted"
+
+
+def test_a_dirty_pr_ejected_from_the_merge_queue_is_marked_superseded(repository: Repository) -> None:
+    """A conflicting pull request the merge queue removed read `ejected` and was redrafted while
+    its auto-merge stayed on, free to merge beside its redraft: it is marked like an open one."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="ejected", auto_merge_on=True)
+    github.mergeable = False
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
+        "state": "conflicted"}
+    assert github.auto_merge is None and github.comments == [{"body": SUPERSEDED}]
+
+
+def test_the_state_step_waits_while_github_has_not_computed_mergeability(repository: Repository) -> None:
+    """GitHub answers `mergeable: null` until it has computed it: that is no conflict, so the pull
+    request is never closed on it."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "success"),))
+    adapter.github = github
+    assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "head": "b" * 40}) == {
+        "state": "open"}
+    assert not github.comments and not [call for call in github.calls if call[0] == "PATCH"]
+
+
 @pytest.mark.parametrize("state", ["open", "merged"])
 def test_a_landing_whose_head_moved_past_its_reviewed_head_is_never_read_as_merged(
     repository: Repository, state: str,
@@ -3379,3 +3810,38 @@ def test_required_status_and_check_run_pages_keep_the_expected_producer() -> Non
     assert red_checks(send, repo="example/project", sha="b" * 40,
                       required={RequiredCheck("trusted", 7), RequiredCheck("late-check", 7),
                                 RequiredCheck("legacy", None)}) == ["late-check", "legacy"]
+
+
+def test_a_merge_queue_entry_past_the_first_timeline_page_is_still_read() -> None:
+    """A pull request with more than 100 timeline events kept its merge-queue addition on a later
+    page; reading only the first page saw no queue and could mark a queued pull request superseded
+    while the queue could still land it. Every page is read."""
+    from praxis.github import pull_state
+
+    noise = [{"event": "commented", "created_at": "2026-01-01T00:00:00Z"}] * 100
+    pages = {1: noise, 2: [{"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:05:00Z"}]}
+
+    def transport(method: str, path: str, body: object) -> object:
+        if "/timeline" in path:
+            return pages.get(int(path.rsplit("page=", 1)[1]), [])
+        return {"state": "open", "head": {"sha": "b" * 40}}
+
+    assert pull_state(transport, repo="example/project", number=7) == "ejected"
+
+
+@pytest.mark.parametrize("failure", ["raises", "malformed"])
+def test_an_unreadable_timeline_raises_so_the_item_retries_instead_of_parking(failure: str) -> None:
+    """Codex on #163 round 5: a transient timeline failure read as `unknown`, which parks the
+    item (`merge_unknown`) where no later pass reconciles it. A failed or malformed read raises,
+    so the ledger keeps the item at pending_merge and reads GitHub again (`RECONCILE_RETRY`)."""
+    from praxis.github import pull_state
+
+    def transport(method: str, path: str, body: object) -> object:
+        if "/timeline" in path:
+            if failure == "raises":
+                raise GitHubError("HTTP 503", 503)
+            return {"message": "Server Error"}
+        return {"state": "open", "head": {"sha": "b" * 40}}
+
+    with pytest.raises(GitHubError):
+        pull_state(transport, repo="example/project", number=7)

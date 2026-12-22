@@ -122,6 +122,16 @@ item's specification or the operator's configuration:
   contract refusals for individual reviewer calls are counted separately under `invalid_verdicts`.
   Reviewer explanations and findings are stored in history evidence.
 
+- `merge_conflicted`: GitHub reported the waiting pull request unmergeable with its base
+  (`mergeable` false or `mergeable_state` dirty; null is not yet computed and waits), open or
+  ejected from the merge queue. The state step turns its auto-merge off and comments
+  `superseded: merge_conflicted` once; the pull request stays open, since GitHub's close cannot be
+  pinned to a head, and only a person can merge it after resolving it. A fresh read at the reviewed
+  head then decides: merged settles as landed, a moved head is unknown. The next intake pass
+  requeues the item, which is drafted again on the
+current base. The first conflict spends no attempt; a repeat is recorded as `draft_failed`, so
+  the attempt cap stops an item that keeps conflicting.
+
 - `no_cross_family_reviewer`: no reviewer of another family was configured for the item. The
   runner no longer records it (such an agent job is never claimed); rows that carry it still wait
   for a person.
@@ -158,6 +168,12 @@ operator installed it. A red gate's output goes back to such a drafter only when
 check; otherwise a fixed line says the gate is red and its output was withheld.
 
 Claims use one atomic UPDATE with FOR UPDATE SKIP LOCKED. A random claim token fences every transition.
+Each claim first takes a transaction advisory lock in its own statement, so claims run one at a
+time and each sees the previous one committed. A ready item is not claimed while an item of the same
+target repository that declares a common file (or either declares none) is claimed, drafted,
+reviewed, at pending_merge, or parked with an uncertain landing. It waits without spending an
+attempt, and the measurement pass reports it as `files_busy`, naming each blocker, its stage and
+its age.
 Expired claims become needs_fix with a reconciliation reason. They never retry automatically:
 an interrupted external operation might already have pushed a branch or stage.
 Inspect the repository and receipt before explicitly authorizing any later retry.

@@ -10,14 +10,15 @@ import hashlib
 import json
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
 from graphlib import CycleError, TopologicalSorter
 from importlib.resources import files
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, NotRequired, TypeVar, cast, get_args
+from types import MappingProxyType
+from typing import Annotated, Any, ClassVar, Final, Literal, NotRequired, TypeVar, cast, get_args
 
 import yaml
 from nousergon_lib.github_app import CredentialConfig
@@ -34,6 +35,8 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
     ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
     model_validator,
     with_config,
 )
@@ -951,8 +954,10 @@ METRICS: dict[str, Metric] = {
     "setup_holds_1h": Metric("numbers"), "budget_used_pct": Metric("numbers"),
     "chain_24h": Metric("numbers"), "needs_fix_24h": Metric("numbers"),
     "credential_tick": Metric("numbers"), "lane_unlanded_usd": Metric("numbers"),
+    "lane_spend_stops_24h": Metric("numbers"),
     "claims_past_lease": Metric("number"), "stall_minutes": Metric("number"),
     "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
+    "files_busy": Metric("number"),
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
     "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
@@ -1038,6 +1043,107 @@ class Signals(TypedDict):
 
 #: A systemd directive name (`Slice`, `MemoryMax`) the operator adds to the worker unit.
 SystemdKey = Annotated[str, _Pattern(r"^[A-Z][A-Za-z]+$")]
+#: A memory cap as Praxis renders it into `MemoryHigh=`/`MemoryMax=`: a positive whole number of
+#: bytes, or of KiB, MiB, GiB or TiB with a K, M, G or T suffix (base 1024, as systemd reads it).
+#: systemd also reads a percentage of RAM, `infinity`, a fraction and the P and E suffixes; a cap in
+#: any of those forms is refused, so every cap is a byte count that can be compared and reserved.
+#: The size suffixes a cap may carry, each 1024 times the one before it.
+SUFFIXES: Final = "KMGT"
+#: The largest cap any unit takes. The kernel counts a cap in pages and reads one at its page-counter
+#: maximum as no limit at all; this stays far below that, so every cap rendered is a finite bound.
+CAP_CEILING: Final = "1T"
+
+
+def _scaled(number: str, suffix: str) -> int:
+    """`number` units of `suffix` (none, or one of `SUFFIXES`) in bytes."""
+    return int(number) * (1024 ** (SUFFIXES.index(suffix) + 1) if suffix else 1)
+
+
+#: At most this many digits before the suffix: as many as the ceiling has in bytes, so the parser
+#: never converts an unbounded digit string.
+SIZE_DIGITS: Final = len(str(_scaled(CAP_CEILING[:-1], CAP_CEILING[-1])))
+SIZE: Final = re.compile(rf"([1-9][0-9]{{0,{SIZE_DIGITS - 1}}})([{SUFFIXES}]?)")
+SIZE_REFUSAL: Final = (f"a memory cap is a whole number of at most {SIZE_DIGITS} digits with an "
+                       f"optional {', '.join(SUFFIXES[:-1])} or {SUFFIXES[-1]} suffix; "
+                       "no percentage, fraction or infinity")
+#: The smallest `high` and `max` the deploy and beat units' caps take, so a configuration cannot cap
+#: them below what they need to start; a cap under one page rounds to nothing, which throttles (as
+#: `high`) or kills (as `max`) on every charge. The worker's floor follows its slots instead
+#: (`SERVE_ALLOWANCE`). The deploy unit settles an open
+#: activation and builds the next release under the cap its candidate set, so its floors sit above
+#: the whole measured peak of a cold build and render (870.6 MiB, reclaimable cache included): even
+#: all of it unreclaimable is never throttled. The beat floor is an unmeasured backstop above an
+#: idle interpreter.
+CAP_FLOORS: Final[Mapping[str, Mapping[Literal["high", "max"], str]]] = MappingProxyType({
+    "deploy": MappingProxyType({"high": "1G", "max": "1536M"}),
+    "beat": MappingProxyType({"high": "64M", "max": "64M"})})
+#: The serve process's allowance beside one slot: a worker cap's `high` and `max` each hold at least
+#: `runner.slot_memory_mib` plus this, so its first slot starts unthrottled.
+SERVE_ALLOWANCE: Final = "128M"
+#: Each `caps` key and the directive it renders; the worker's `service` map may not also set them.
+CAP_DIRECTIVES: Final[Mapping[Literal["high", "max"], str]] = MappingProxyType(
+    {"high": "MemoryHigh", "max": "MemoryMax"})
+
+
+def size_bytes(value: str) -> int:
+    """The bytes a `MemorySize` names; the one parser of the cap syntax."""
+    match = SIZE.fullmatch(value)
+    if match is None:
+        raise ValueError(SIZE_REFUSAL)
+    number, suffix = match.groups()
+    return _scaled(number, suffix)
+
+
+MemorySize = Annotated[str, _Pattern(_whole(SIZE), SIZE_REFUSAL)]
+
+
+def _unknown(value: object, keys: Sequence[str], where: str) -> None:
+    """Refuse a mapping with a key outside `keys`, naming `where` and never the key."""
+    if isinstance(value, dict) and not set(cast(dict[object, object], value)) <= set(keys):
+        raise ValueError(f"unknown key in {where}")
+
+
+def _capped(unit: str) -> WrapValidator:
+    """A unit's cap validator: no key but `high` and `max`, then `high <= max`, the unit's floor and
+    the ceiling, all compared as bytes."""
+    def check(value: object, handler: ValidatorFunctionWrapHandler) -> UnitCap:
+        _unknown(value, tuple(CAP_DIRECTIVES), f"deploy.caps.{unit}")
+        cap = cast(UnitCap, handler(value))
+        high, top = size_bytes(cap["high"]), size_bytes(cap["max"])
+        if high > top:
+            raise ValueError("a unit's memory cap has high above max")
+        for key, floor in CAP_FLOORS.get(unit, {}).items():
+            if size_bytes(cap[key]) < size_bytes(floor):
+                raise ValueError(f"the {unit} unit's memory cap has {key} below its {floor} floor")
+        if top > size_bytes(CAP_CEILING):
+            raise ValueError(f"a unit's memory cap is above the {CAP_CEILING} ceiling")
+        return cap
+    return WrapValidator(check)
+
+
+@with_config(CLOSED)
+class UnitCap(TypedDict):
+    """One unit's memory bounds: `high` throttles and reclaims (`MemoryHigh=`), `max` is the hard
+    limit past which the kernel kills it (`MemoryMax=`)."""
+    high: MemorySize
+    max: MemorySize
+
+
+@with_config(CLOSED)
+class UnitCaps(TypedDict):
+    """The memory caps rendered into each unit `praxis deploy` installs; a unit without one renders
+    none."""
+    worker: NotRequired[Annotated[UnitCap, _capped("worker")]]
+    deploy: NotRequired[Annotated[UnitCap, _capped("deploy")]]
+    beat: NotRequired[Annotated[UnitCap, _capped("beat")]]
+
+
+def _units(value: object) -> object:
+    _unknown(value, tuple(UnitCaps.__annotations__), "deploy.caps")
+    return value
+
+
+Caps = Annotated[UnitCaps, BeforeValidator(_units)]
 
 
 @with_config(CLOSED)
@@ -1076,9 +1182,18 @@ class Deploy(TypedDict):
     #: How long the restarted worker must stay up, on one main process, before a release counts.
     health_seconds: NotRequired[Annotated[int, Field(ge=0)]]
     #: Directives added to the worker unit's [Unit] and [Service] sections (dependencies, slice,
-    #: memory and stop bounds). A directive Praxis sets itself is refused (`deploy.SET`).
+    #: memory and stop bounds). A directive Praxis sets itself is refused (`deploy.SET`), and the
+    #: memory directives a `caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`).
     unit: NotRequired[dict[SystemdKey, Text]]
     service: NotRequired[dict[SystemdKey, Text]]
+    caps: NotRequired[Caps]
+
+
+def _deploy(spec: Deploy) -> Deploy:
+    clash = sorted(set(CAP_DIRECTIVES.values()) & spec.get("service", {}).keys())
+    if clash and "worker" in spec.get("caps", {}):
+        raise ValueError("caps.worker and service both set " + ", ".join(clash))
+    return spec
 
 
 @with_config(CLOSED)
@@ -1184,10 +1299,22 @@ class HostConfigSpec(TypedDict):
     adapters: AdapterSettings
     #: Inputs of the budget step, alert intake and measurement pass.
     signals: NotRequired[Annotated[Signals, AfterValidator(_signals)]]
-    deploy: NotRequired[Deploy]
+    deploy: NotRequired[Annotated[Deploy, AfterValidator(_deploy)]]
+
+
+def _worker_room(config: HostConfigSpec) -> None:
+    """A worker cap leaves room for the serve process and one slot of `runner.slot_memory_mib`:
+    below it the first slot is throttled (`high`) or killed (`max`). `high` is held to the room, and
+    `max`, never below `high`, holds it too."""
+    cap = config.get("deploy", {}).get("caps", {}).get("worker")
+    room = config["runner"]["slot_memory_mib"] * 1024**2 + size_bytes(SERVE_ALLOWANCE)
+    if cap is not None and size_bytes(cap["high"]) < room:
+        raise ValueError(f"deploy.caps.worker: high is below runner.slot_memory_mib plus the "
+                         f"{SERVE_ALLOWANCE} serve allowance")
 
 
 def _host(config: HostConfigSpec) -> HostConfigSpec:
+    _worker_room(config)
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")

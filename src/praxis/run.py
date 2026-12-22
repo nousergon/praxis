@@ -50,6 +50,7 @@ from praxis.models import Meter, argv, uncapped_until
 from praxis.process import (
     GITHUB_STEPS,
     STDOUT_BYTES,
+    STEP_END,
     UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
     child_environment,
@@ -238,6 +239,8 @@ class CommandAdapters:
         # model step: every other child gets the bare environment.
         extra = (self.github_token_env,) if step in GITHUB_STEPS and self.github_token_env else ()
         env = child_environment(extra)
+        # The step's end, set once here: the adapter cuts its children before this kill.
+        env[STEP_END] = f"{time.time() + self.timeout_seconds:.3f}"
         if extra and self.landing is not None:
             env[extra[0]] = self.landing.github_token(step, payload)
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as request:
@@ -437,7 +440,8 @@ class Runner:
                  publish: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
                  agents: list[str] | None = None, work_policy: dict[str, Any] | None = None,
                  configured: list[str] | None = None,
-                 review_round_limit: int = DEFAULT_REVIEW_ROUND_LIMIT) -> None:
+                 review_round_limit: int = DEFAULT_REVIEW_ROUND_LIMIT,
+                 draft_slots: Mapping[str, int] | None = None) -> None:
         if type(review_round_limit) is not int or review_round_limit < 1:
             raise ValueError("review_round_limit must be a positive integer")
         self.review_round_limit = review_round_limit
@@ -465,6 +469,8 @@ class Runner:
         self.spend_left: dict[str, float] = {}
         #: Each dollar-line model's meter and admission time, from which a step holds its headroom.
         self.meters: dict[str, tuple[dict[str, Any], datetime]] = {}
+        #: Each model's configured draft slots (`runner.slots`), among which its drafts share its line.
+        self.draft_slots: Mapping[str, int] = draft_slots or {}
         self.draft_family = models[self.lane]["family"]
         self.review_family = ""
         #: The heartbeat destination from config (nousergon_lib.agent_heartbeat); None writes none.
@@ -574,12 +580,14 @@ class Runner:
     def hold(self, name: str, step: str, claim: str) -> float:
         """Hold a dollar-line model's headroom for one step of a claim, atomically in the ledger, and
         return the held amount the step may spend: a review holds its one request's bound (the
-        meter's `max_call_usd`), a draft all the headroom. Worker slots never spend one headroom twice."""
+        meter's `max_call_usd`), a draft its equal share among the model's draft slots (a model with
+        no slots entry has one). Worker slots never spend one headroom twice."""
         meter, admitted = self.meters[name]
         want = meter.get("max_call_usd") if step == "review" else None
         verdict = self.ledger.spend(meter, source="praxis-" + name,
                                     daily_usd=self.models[name].get("daily_usd"), now=admitted,
                                     hold=(claim, want if type(want) in (int, float) else None),
+                                    share=max(1, self.draft_slots.get(name, 1)) if step == "draft" else 1,
                                     line_sources=self.line_sources(name),
                                     uncapped_until=uncapped_until(self.models[name]))
         return verdict.get("held_usd", 0.0)
@@ -1189,7 +1197,8 @@ def runner(
                   publish=publisher(config.get("native", {})), agents=agents,
                   work_policy=config.get("work_policy"),
                   configured=eligible_drafters(config, now, models),
-                  review_round_limit=config.get("review_round_limit", DEFAULT_REVIEW_ROUND_LIMIT))
+                  review_round_limit=config.get("review_round_limit", DEFAULT_REVIEW_ROUND_LIMIT),
+                  draft_slots=config.get("slots") or {})
 
 
 def publisher(native: dict[str, Any]) -> Callable[[dict[str, Any]], tuple[str, str]] | None:

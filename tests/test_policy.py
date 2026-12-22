@@ -8,7 +8,7 @@ from typing import Any, cast
 import pytest
 
 from praxis import policy
-from praxis.github import GitHubError
+from praxis.github import SUPERSEDED, GitHubError
 
 REPO = "example/ops"
 
@@ -99,8 +99,19 @@ class FakeGitHub:
         self.body, self.armed = "", False
         self.contexts = ["ci"]
         self.conclusion = "success"
+        self.mergeable_state: str | None = None
+        #: Whether the pull request merges while its auto-merge is being turned off.
+        self.merges_on_disable, self.merged = False, False
+        self.comments: list[object] = []
+        #: The pull request's timeline events (merge-queue additions and removals).
+        self.timeline: list[dict[str, str]] = []
 
     def __call__(self, method: str, path: str, body: object) -> Any:
+        if method == "POST" and path == f"/repos/{REPO}/issues/7/comments":
+            self.comments.append(body)
+            return body
+        if method == "GET" and path.startswith(f"/repos/{REPO}/issues/7/comments?"):
+            return self.comments
         if path.startswith(f"/repos/{REPO}/pulls?state=all"):
             return []
         if method == "POST" and path == f"/repos/{REPO}/pulls":
@@ -110,7 +121,9 @@ class FakeGitHub:
             assert body == {"labels": ["complexity:low"]}
             return [{"name": "complexity:low"}]
         if path == f"/repos/{REPO}/pulls/7":
-            return {"number": 7, "node_id": "N", "state": "open", "head": {"sha": self.head},
+            return {"number": 7, "node_id": "N", "state": "closed" if self.merged else "open",
+                    "merged": self.merged, "head": {"sha": self.head},
+                    "mergeable_state": self.mergeable_state,
                     "base": {"ref": "main"}, "auto_merge": {} if self.armed else None}
         if path.startswith(f"/repos/{REPO}/rules/branches/main?"):
             return [{"type": "required_status_checks", "parameters": {
@@ -122,9 +135,9 @@ class FakeGitHub:
         if "/statuses?" in path:
             return []
         if "/timeline" in path:
-            return []
+            return self.timeline
         if path == "/graphql" and "disablePullRequestAutoMerge" in str(body):
-            self.armed = False
+            self.armed, self.merged = False, self.merges_on_disable
             return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
         if path == "/graphql" and not self.refuse:
             self.armed = True
@@ -156,6 +169,48 @@ def test_a_queue_landing_writes_its_red_line_trailer_and_enables_auto_merge_once
     gh.head = "e" * 40
     assert policy.state(gh, {**payload(base, head), **receipt}) == {
         "state": "ejected", "reason": "pull request no longer matches the recorded head"}
+
+
+def test_the_queue_state_step_marks_a_pull_request_conflicting_with_its_base_superseded(
+        setup: tuple[Path, Path, str]) -> None:
+    """A queue route's pull request whose base now conflicts with it (`mergeable_state` dirty) is
+    never read as open with green checks: its auto-merge is off, it is commented `SUPERSEDED` and
+    left open, and it reads conflicted."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    item = payload(base, head)
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    gh.mergeable_state = "dirty"
+    assert policy.state(gh, {**item, **receipt}) == {"state": "conflicted"}
+    assert gh.comments == [{"body": SUPERSEDED}] and not gh.armed
+
+
+def test_a_dirty_pr_still_in_the_merge_queue_keeps_waiting(setup: tuple[Path, Path, str]) -> None:
+    """Codex on #163 round 4: `merge-async` queues a pull request without auto-merge, so turning
+    auto-merge off does not stop it; a dirty one still queued could land after its item was
+    redrafted. It waits open until the queue removes it."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    item = payload(base, head)
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    gh.mergeable_state = "dirty"
+    gh.timeline = [{"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"}]
+    assert policy.state(gh, {**item, **receipt})["state"] != "conflicted"
+
+
+def test_a_conflicted_queue_pr_that_merges_before_its_auto_merge_is_off_settles_merged(
+        setup: tuple[Path, Path, str]) -> None:
+    """Codex on #163: a conflicted pull request that landed while Praxis acted on it must not settle
+    superseded; the read after auto-merge is off says merged at the reviewed head."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    item = payload(base, head)
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    gh.armed, gh.mergeable_state, gh.merges_on_disable = True, "dirty", True
+    assert policy.state(gh, {**item, **receipt}) == {"state": "merged"}
 
 
 def test_queue_refuses_unprotected_landing_and_disarms_when_its_required_check_fails(

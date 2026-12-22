@@ -45,7 +45,7 @@ ReasonCode = Literal[
     "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_rounds_exhausted",
     "review_findings", "review_unavailable",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
-    "credential_refused", "credential_mint_failed",
+    "credential_refused", "credential_mint_failed", "spend_line_stopped", "merge_conflicted",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -119,6 +119,16 @@ CHECKS_REFUSED = "checks did not pass at the exact head"
 REVIEW_EXHAUSTED: Literal["review_rounds_exhausted"] = "review_rounds_exhausted"
 #: Prefix for a done claim whose evidence the gate could not prove.
 DONE_UNPROVEN = "done_unproven"
+#: A tool-loop draft that made at least one call and whose next call's bound no longer fits its held
+#: share of the spend line (`credit_tools.draft`). The item's first such stop says nothing about it,
+#: so it is uncounted; any later one is counted as `OTHER` (`repeat_code`), so an item that always
+#: needs more than its share spends ATTEMPTS and stops for an agent, never paid calls every day.
+SPEND_LINE_STOP = "draft stopped at the admitted spend line"
+SPEND_LINE_STOPPED: Literal["spend_line_stopped"] = "spend_line_stopped"
+#: The unclaim reason of a draft whose held share cannot fit its first request (`credit_tools.draft`):
+#: no call was sent, so the item goes back to ready and the slot waits for the line to free.
+SPEND_SHARE_WAIT = "spend share closed before the first call"
+MERGE_CONFLICTED: Literal["merge_conflicted"] = "merge_conflicted"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
@@ -134,6 +144,7 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "reconcile": (r"^lease expired|landing uncertain|closing uncertain|filing uncertain|" + WAITING_ON_MERGE,
                   PARK),
     "setup_failed": (SETUP_FAILURE, UNCOUNTED),
+    SPEND_LINE_STOPPED: (SPEND_LINE_STOP + "$", UNCOUNTED),
     "gate_could_not_run": (GATE_NEVER_JUDGED, UNCOUNTED),
     "token_limit": (r"hit the output token limit", "to_agent: split"),
     "issue_unclear": (r"the (drafter|reviewer) says unclear", "to_agent: rewrite"),
@@ -160,9 +171,18 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "review_unavailable": (r"^review could not produce a verdict$", RETRY),
     "merge_closed": (r"^pull request closed unmerged", PARK),
     "merge_ejected": (r"^merge queue ejected the pull request", RETRY),
+    #: GitHub reported the open pull request conflicting with its base: the state step marked it
+    #: superseded (`github.SUPERSEDED`, auto-merge off) and the item is drafted again on the
+    #: current base. Main moved under a sound draft, so the first conflict spends no attempt; a
+    #: repeat is counted (`COUNTED_ON_REPEAT`), so the attempt cap bounds an item that keeps
+    #: conflicting.
+    MERGE_CONFLICTED: (r"^" + MERGE_CONFLICTED + r": ", UNCOUNTED),
     "merge_unknown": (r"^pull request state unknown", PARK),
 }
 OTHER: ReasonCode = "draft_failed"
+#: Uncounted codes whose cause lies outside the item the first time (a spend line, a base that moved)
+#: but in the item when it recurs: a repeat is recorded as `OTHER` (`repeat_code`), so it is counted.
+COUNTED_ON_REPEAT: tuple[ReasonCode, ...] = (SPEND_LINE_STOPPED, MERGE_CONFLICTED)
 #: A failure code whose requeue backs off: the gate never judged the draft, so the next claim fails the
 #: same way until its cause clears (2026-12-11: three items whose box gate exited 2 in its image build
 #: were re-claimed every 3.5 minutes, each claim spending calls and holding a lane slot). The item
@@ -210,6 +230,28 @@ LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT h->>'r
 #: anything, is already on GitHub. Only these landings are resolved by branch; a lease that expired
 #: mid-landing may still be opening one, so it stays parked for a person.
 LANDING_UNCERTAIN = "; landing uncertain; reconcile remote before retry"
+#: Whether row `o` is in flight over files row `c` declares, in the same target repository: `o` is
+#: claimed, drafted, reviewed or waiting at pending_merge, or parked with an uncertain landing (a
+#: pull request may be open), and the two declare a common path. An item that declares no Files
+#: bounds no edit surface, so it overlaps every item of its repository (2026-12-22: three items that
+#: each created one test file were drafted at once and two of their pull requests could never merge).
+#: `claim` skips a ready item with such a blocker; `files_busy` reports each one it skips.
+IN_FLIGHT_OVER = """({o}.engine={c}.engine AND ({o}.repo,{o}.issue)<>({c}.repo,{c}.issue)
+      AND ({o}.stage IN ('claimed','drafted','reviewed','pending_merge')
+           OR {o}.stage='needs_fix' AND strpos({o}.reason,'""" + LANDING_UNCERTAIN + """')>0)
+      AND coalesce(nullif({o}.specification->>'target_repo',''),{o}.repo)
+        =coalesce(nullif({c}.specification->>'target_repo',''),{c}.repo)
+      AND (jsonb_array_length(coalesce({o}.specification->'files','[]'::jsonb))=0
+           OR jsonb_array_length(coalesce({c}.specification->'files','[]'::jsonb))=0
+           OR coalesce({o}.specification->'files','[]'::jsonb) ?| ARRAY(
+             SELECT jsonb_array_elements_text(coalesce({c}.specification->'files','[]'::jsonb)))))"""
+#: The advisory lock every claim takes in its own statement before it reads the queue, in the same
+#: transaction: under READ COMMITTED the claim statement then takes its snapshot after the previous
+#: claim committed, so two claims never both see the other's overlapping item as not in flight.
+CLAIM_LOCK = "SELECT pg_advisory_xact_lock(hashtext(%s))"
+CLAIM_LOCK_KEY = "praxis.claim:" + ENGINE
+
+
 #: The attempt's run record follows its issue to `pending_merge`: every path that moves an issue
 #: there (`pending_merge`, `resolve_landings`) writes both in one statement, after an `advanced`
 #: step that returns the claim token.
@@ -237,6 +279,18 @@ def code(reason: str) -> ReasonCode:
         if re.search(pattern, reason):
             return reason_code
     return OTHER
+
+
+def repeat_code(reason_code: ReasonCode, history: object) -> ReasonCode:
+    """Pure. The code a needs_fix records: a `COUNTED_ON_REPEAT` code on an item whose history
+    already holds a failure matching that code's pattern (whatever code that one recorded) is
+    counted as `OTHER`; every other code is itself."""
+    if reason_code not in COUNTED_ON_REPEAT or not isinstance(history, list):
+        return reason_code
+    earlier = any(_is_dict(h) and h.get("stage") == "needs_fix"
+                  and re.search(REASONS[reason_code][0], str(h.get("reason") or ""))
+                  for h in cast(list[object], history))
+    return OTHER if earlier else reason_code
 
 
 def legacy_proposal_refusal(row: dict[str, Any]) -> bool:
@@ -889,7 +943,7 @@ class Ledger:
             """This lane's `lane_takes` parameters with `listed` complexities."""
             return list(listed), list(visibilities), list(declined), list(declined)
 
-        rows = self._execute("""
+        sql = ("""
             WITH claimed AS (UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
               lease_until=now()+%s*interval '1 second',updated_at=now(),done_at=NULL,
               history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now(),
@@ -915,6 +969,8 @@ class Ledger:
                      AND coalesce(h.specification->>'target_repo',h.repo)
                        =coalesce(c.specification->>'target_repo',c.repo))<%s
                 AND (%s::text IS NULL OR repo||'#'||issue=%s)
+                AND NOT (stage='ready' AND EXISTS (SELECT 1 FROM praxis.issue_ledger f WHERE """
+                + IN_FLIGHT_OVER.format(o="f", c="c") + """))
               ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1) p
             WHERE (repo,issue)=(pick_repo,pick_issue)
             RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
@@ -925,12 +981,16 @@ class Ledger:
                 (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
               SELECT %s,repo||'#'||issue,'issue','Issue #'||issue,%s,repo,issue,'claimed',now(),now(),%s,now()
               FROM claimed RETURNING run_id)
-            SELECT claimed.* FROM claimed CROSS JOIN recorded""",
-            (ENGINE, token, lease_seconds, ENGINE, adopting, UNCOUNTED_CODES, NO_RETRY_SPENT,
+            SELECT claimed.* FROM claimed CROSS JOIN recorded""")
+        params = (ENGINE, token, lease_seconds, ENGINE, adopting, UNCOUNTED_CODES, NO_RETRY_SPENT,
              lane, others, others,
              *own(complexities), *own(jobs), adopting, list(author_families),
              list(adopt_review_free), Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
-             UNCOUNTED_CODES, NO_RETRY_SPENT, token, lane, "praxis-" + lane))
+             UNCOUNTED_CODES, NO_RETRY_SPENT, token, lane, "praxis-" + lane)
+        with self._cursor() as cur:
+            cur.execute(CLAIM_LOCK, (CLAIM_LOCK_KEY,))
+            cur.execute(sql, params)
+            rows = [dict(r) for r in cur.fetchall()]
         return Claim(rows[0]["repo"], rows[0]["issue"], token, rows[0]["specification"],
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
                      rows[0]["job"], tuple(rows[0]["rejected"]),
@@ -958,6 +1018,8 @@ class Ledger:
             if claim.job and job_failure:
                 reason = AGENT_JOB_FAILED + reason
             reason_code = reason_code or code(reason)
+            if reason_code in COUNTED_ON_REPEAT:
+                reason_code = repeat_code(reason_code, self._history(claim.repo, claim.issue, claim.token))
         if evidence and "gate_refusal" in evidence:
             # Typed at the write, so the daily count (`gate_refusals`) reads only a valid code.
             validated(GATE_REFUSAL, evidence["gate_refusal"])
@@ -1130,7 +1192,8 @@ class Ledger:
                       limit: int = 100) -> dict[str, int]:
         """Act on each pending pull request from GitHub's own state (`inspect(receipt)`, given the
         row's receipt with its repository, pull number and any adoption): merged is
-        landed; closed unmerged, a queue ejection or a required check red is needs_fix; still open
+        landed; closed unmerged, a queue ejection, a required check red or a conflict with the base
+        (marked superseded by the state step, `merge_conflicted`) is needs_fix; still open
         waits; an answered unknown state or a missing pull number is a refusal with its reason, never
         landed. A read that raised gave no answer, so the item keeps waiting with `RECONCILE_RETRY` and its
         error class, and the next pass reads GitHub again: an outcome is only ever read, never
@@ -1198,6 +1261,11 @@ class Ledger:
             elif state == "ejected":
                 why = f"merge queue ejected the pull request: {url}"
                 counts["ejected"] += self._settle_merge(row, "needs_fix", why, "ejected")
+            elif state == "conflicted":
+                why = (f"{MERGE_CONFLICTED}: GitHub could not merge the base into the head;"
+                       f" marked superseded: {url}")
+                counts.setdefault(state, 0)
+                counts[state] += self._settle_merge(row, "needs_fix", why, state)
             elif state == "checks_red":
                 why = f"{CHECKS_REFUSED}: {why}: {url}"
                 counts["checks_red"] += self._settle_merge(row, "needs_fix", why, "checks_red")
@@ -1281,9 +1349,18 @@ class Ledger:
                   redesign_issue))
         return len(rows)
 
+    def _history(self, repo: str, issue: int, token: str) -> object:
+        """The history of the row this claim token still holds, or None."""
+        found = self._execute("""SELECT history FROM praxis.issue_ledger WHERE repo=%s AND issue=%s
+            AND engine=%s AND claim_token=%s""", (repo, issue, ENGINE, token))
+        return found[0]["history"] if found else None
+
     def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str) -> int:
         """Move one pending row to its settled stage and record the reason and its run outcome."""
         reason_code = code(why) if stage == "needs_fix" else None
+        if reason_code in COUNTED_ON_REPEAT:
+            history = self._history(row["repo"], row["issue"], row["claim_token"])
+            reason_code = repeat_code(reason_code, history)
         rows = self._execute("""
             UPDATE praxis.issue_ledger SET stage=%s,reason=%s,updated_at=now(),since=now(),
               done_at=CASE WHEN %s='landed' THEN now() ELSE done_at END,holder='',lease_until=NULL,
@@ -1427,7 +1504,7 @@ class Ledger:
         return {"allowed": bool(results) and all(r["allowed"] for r in results.values()), "models": results}
 
     def spend(self, meter: dict[str, Any], *, source: str, daily_usd: float | None, now: datetime,
-              hold: tuple[str, float | None] | None = None,
+              hold: tuple[str, float | None] | None = None, share: int = 1,
               line_sources: tuple[str, ...] = (), uncapped_until: datetime | None = None) -> dict[str, Any]:
         """A dollar-line model's admission: the operator's reading plus this engine's own recorded
         calls in the period and in the sweep day (an unpriced call counts at the bound), plus every
@@ -1436,11 +1513,20 @@ class Ledger:
         it; the daily line counts `source` alone. With `hold` (a claim token and the most its step
         may need, None for all), the admitted headroom up to that is held on the live claim in the
         same transaction, under one lock per line, so concurrent worker slots and the line's other
-        rows never spend one headroom twice. Before the row's `uncapped_until` the headroom is
+        rows never spend one headroom twice. A hold for all (a draft) takes `share`, the source's
+        own draft slots, an equal part of what the source's slots may spend: min(left, (left + the
+        source's live holds) / share), so a draft never holds what the drafts started beside it need
+        to make their first call; but never less than the meter's `max_call_usd` (one worst-case
+        request) while that is left, so a share too small for any request still lets one draft send
+        and the others wait. On the source's daily line that is an exact split; on a shared
+        period line it can only under-allocate, since every hold is capped at `left` under the line's
+        lock. Before the row's `uncapped_until` the headroom is
         unbounded (budget.spend_allowed), so a hold records nothing: there is no line to share,
         and the step's calls are still counted from their trace rows once the lines return."""
         from praxis.budget import spend_allowed
 
+        if type(share) is not int or share < 1:
+            raise ValueError("share must be a positive slot count")
         try:
             start, bound = datetime.fromisoformat(meter["period_start"]), meter["next_call_usd"]
             day_start, _ = self.calendar.bounds(self.calendar.day(now))
@@ -1454,18 +1540,23 @@ class Ledger:
         with self._cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (",".join(line),))
             own: list[float] = []
+            holds = 0.0  # The last query's: `source`'s own live holds.
             for since, sources in ((start, line), (day_start, [source])):
                 cur.execute("""SELECT (SELECT coalesce(sum(coalesce(cost_usd_estimate,%s)),0)
-                      FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s)
-                    + (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
-                      WHERE hold_source=ANY(%s) AND lease_until>now()) AS usd""",
+                      FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s) AS calls,
+                    (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
+                      WHERE hold_source=ANY(%s) AND lease_until>now()) AS holds""",
                             (bound, sources, since, sources))
                 row = cur.fetchone()
-                own.append(float(row["usd"]) if row is not None else 0.0)
+                holds = float(row["holds"]) if row is not None else 0.0
+                own.append(float(row["calls"]) + holds if row is not None else 0.0)
             verdict = spend_allowed(meter, own[0], now, own_today=own[1], daily_usd=daily_usd,
                                     uncapped_until=uncapped_until)
             if hold is not None and verdict["allowed"] is True:
-                held = verdict["left_usd"] if hold[1] is None else min(verdict["left_usd"], hold[1])
+                left, most = verdict["left_usd"], meter.get("max_call_usd")
+                # A draft's share is never below one worst-case request: else no slot could ever send.
+                floor = most if type(most) in (int, float) else 0.0
+                held = min(left, max((left + holds) / share, floor) if hold[1] is None else hold[1])
                 cur.execute("""UPDATE praxis.issue_ledger SET hold_source=%s,hold_usd=%s
                     WHERE claim_token=%s AND holder=%s AND lease_until>now() RETURNING issue""",
                             (source, 0.0 if verdict["uncapped"] else held, hold[0], ENGINE))
