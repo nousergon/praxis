@@ -7,7 +7,7 @@ import json
 import re
 from collections.abc import Iterator, Mapping
 from pathlib import PurePosixPath
-from typing import Annotated
+from typing import Annotated, Any, Literal, cast
 
 from markdown_it import MarkdownIt
 from pydantic import BaseModel, Field, model_validator
@@ -315,6 +315,73 @@ def repo_lines(body: str, *, repo_org: str) -> set[str]:
         for prefix in REPO_LINES
         for repo in re.findall(prefix + name, text, re.I | re.M)
     }
+
+
+def tracker_key(tracker: str) -> str:
+    """The ledger key of the configured tracker `owner/name`: its name. Intake keys every row it
+    admits by it, and a claim takes only rows under it (`Ledger.claim`), so a row admitted under a
+    former tracker stays history and is never drafted."""
+    owner, _, name = tracker.partition("/")
+    if not owner or not name or "/" in name:
+        raise ValueError("the tracker is a full owner/name repository")
+    return name
+
+
+#: An issue's readiness as intake reads it (`readiness`): `ready`, or why it is not.
+Readiness = Literal["ready", "closed", "unlabelled", "gated", "pull_request"]
+#: Why a claimed item may never be drafted now (`Runner.claim`): its issue is not ready
+#: (`readiness`), its issue now names another target repository than its row (`claim_refusal`),
+#: or its target has no landing route (`landing_route`). Each retires the row with this code.
+ClaimRefusal = Literal["issue_not_ready", "target_changed", "no_landing_route"]
+
+
+def readiness(issue: Mapping[str, Any], ready_label: str) -> Readiness:
+    """The one rule for whether a tracker issue is ready work: an open issue, not a pull request,
+    carrying `ready_label` and no `gate:` label. Intake admits by it (`intake.intake_row`), every
+    claim re-reads it (`claim_refusal`) and the authority check refuses a head by it
+    (`adapters.policy`). Labels that are not named objects are no labels (fail closed)."""
+    raw: object = issue.get("labels")
+    listed: list[object] = cast(list[object], raw) if isinstance(raw, list) else []
+    labels = [str(cast(dict[str, object], row).get("name")) for row in listed if isinstance(row, dict)]
+    if "pull_request" in issue:
+        return "pull_request"
+    if str(issue.get("state") or "").lower() != "open":
+        return "closed"
+    if ready_label not in labels:
+        return "unlabelled"
+    if any(label.startswith("gate:") for label in labels):
+        return "gated"
+    return "ready"
+
+
+def landing_route(route: object) -> bool:
+    """Whether a runtime route (`host.runtime`) can land a draft: a base and a target branch and a
+    landing gate. The draft step refuses a repository without one (`adapters.GitAdapters.route`), and
+    a claim retires an item whose target has none (`no_landing_route`)."""
+    if not isinstance(route, dict):
+        return False
+    found = cast(dict[str, object], route)
+    check: object = found.get("check")
+    return (all(isinstance(found.get(key), str) and found[key] for key in ("base", "target"))
+            and isinstance(check, list) and len(cast(list[object], check)) > 0)
+
+
+def claim_refusal(issue: Mapping[str, Any], *, target: str, ready_label: str,
+                  repo_org: str) -> tuple[ClaimRefusal, str] | None:
+    """Why the claimed item of tracker issue `issue`, whose row targets `target`, may not be
+    drafted, or None: the issue is not ready (`readiness`), or it no longer names `target` on its
+    one Repo line (`repo_lines`, the rule intake derived the target by). A replacement's target is
+    its stored record's, so only its readiness is read again."""
+    state = readiness(issue, ready_label)
+    if state != "ready":
+        return "issue_not_ready", state
+    body = str(issue.get("body") or "")
+    if REFILE_PREFIX in body:
+        return None
+    named = repo_lines(body, repo_org=repo_org)
+    if named != {target.rsplit("/", 1)[-1].lower()}:
+        return "target_changed", f"the issue names {', '.join(sorted(named)) or 'no repository'}"
+    return None
 
 
 def blockers(body: str, *, tracker_key: str) -> set[int]:

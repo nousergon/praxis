@@ -1951,3 +1951,146 @@ def test_verdict_missing_verdict_invalid_and_verdict_exit_mismatch_are_counted_b
         ledger.advance(_must_claim(ledger, item="example/project#9"), "needs_fix",
                        reason=could_not_run + "verdict_unknown", evidence={"gate_refusal": "verdict_unknown"})
 
+
+
+# ── A claim re-checks its item: open, ready, routed, the configured tracker's ──────────────────────
+
+TRACKER = "example/tracker"
+ROUTED = "example/app"
+
+
+def keyed(number: int = 1, *, key: str = "tracker", target: str = ROUTED) -> Issue:
+    """One admissible item of tracker `key` (intake's `issue_spec.tracker_key`) that targets `target`."""
+    return replace(issue(number), repo=key, target_repo=target)
+
+
+def tracker_issue(*, state: str = "open", labels: Sequence[str] = ("ready",),
+                  repo: str = "app") -> dict[str, Any]:
+    return {"number": 1, "state": state, "labels": [{"name": name} for name in labels],
+            "body": f"Repo: {repo}\n"}
+
+
+def admitting_runner(ledger: Ledger, read: Any, *, routable: Sequence[str] = (ROUTED,),
+                     agents: list[str] | None = None) -> tuple[Runner, Any]:
+    """A runner whose claims re-read the tracker through `read` (`run.Admission`), and its fake steps."""
+    from test_runner import MODELS, Adapters
+
+    from praxis.run import Admission, Runner
+
+    adapters = Adapters()
+    admission = Admission(tracker=TRACKER, ready_label="ready", routable=frozenset(routable), read_issue=read)
+    return Runner(ledger, adapters, lease_seconds=60, models=MODELS, reviewers=["claude-api"], agents=agents,
+                  tracker_key="tracker", admission=admission), adapters
+
+
+@pytest.mark.parametrize(("answer", "why"), [
+    (tracker_issue(state="closed"), "closed"),
+    (tracker_issue(labels=()), "unlabelled"),
+], ids=["closed", "unlabelled"])
+@pytest.mark.reason("issue_not_ready")
+def test_a_closed_or_unlabelled_issues_ready_row_is_retired_never_claimed(
+    ledger: Ledger, answer: dict[str, Any], why: str,
+) -> None:
+    """2026-12-22: a lane drafted long-closed issues, and an open one without the ready label, from
+    ready rows intake no longer listed. The claim re-reads the issue by intake's own rule
+    (`issue_spec.readiness`): such a row is retired with its reason code, never drafted nor counted,
+    and intake admitting the issue again returns it to ready."""
+    ledger.admit(keyed())
+    run, adapters = admitting_runner(ledger, lambda _number: answer)
+    assert run.pick() == "idle"
+    assert "draft" not in adapters.effects
+    row = ledger.get("tracker", 1)
+    assert row["stage"] == "withdrawn" and row["reason"] == f"withdrawn: issue_not_ready: {why}"
+    assert row["history"][-1]["reason_code"] == "issue_not_ready" and row["history"][-1]["from"] == "ready"
+    assert ledger.execute("SELECT outcome FROM praxis.runs") == [{"outcome": "withdrawn"}]
+    assert ledger.admit(keyed()) == "readmitted" and ledger.get("tracker", 1)["stage"] == "ready"
+
+
+@pytest.mark.reason("no_landing_route")
+def test_an_item_whose_target_has_no_landing_route_is_retired_never_claimed(ledger: Ledger) -> None:
+    """2026-12-22: seven drafts failed with "no landing route configured for the repository". The
+    claim checks the route first, by the draft step's own rule (`issue_spec.landing_route`), and
+    reads nothing from GitHub for it."""
+    ledger.admit(keyed(target="example/unrouted"))
+
+    def unread(_number: int) -> dict[str, Any]:
+        raise AssertionError("an unrouted item needs no tracker read")
+
+    run, adapters = admitting_runner(ledger, unread)
+    assert run.pick() == "idle" and "draft" not in adapters.effects
+    row = ledger.get("tracker", 1)
+    assert row["stage"] == "withdrawn" and row["history"][-1]["reason_code"] == "no_landing_route"
+
+
+@pytest.mark.reason("target_changed")
+def test_a_row_whose_issue_now_names_another_repository_is_retired_never_drafted(ledger: Ledger) -> None:
+    """2026-12-22: a stale row was drafted against the repository its issue named when admitted, not
+    the one it names now. The claim derives the target again by intake's rule (`repo_lines`)."""
+    ledger.admit(keyed())
+    run, _ = admitting_runner(ledger, lambda _number: tracker_issue(repo="other"),
+                              routable=(ROUTED, "example/other"))
+    assert run.pick() == "idle"
+    row = ledger.get("tracker", 1)
+    assert row["stage"] == "withdrawn" and row["history"][-1]["reason_code"] == "target_changed"
+
+
+def test_an_open_routed_ready_item_is_still_claimed(ledger: Ledger) -> None:
+    ledger.admit(keyed(1))
+    ledger.admit(replace(keyed(2), priority=0))  # claimed first, and closed: retired, then the next
+    states = {1: "open", 2: "closed"}
+    run, _ = admitting_runner(ledger,
+                              lambda number: {**tracker_issue(state=states[number]), "number": number})
+    picked = run.pick()
+    assert not isinstance(picked, str) and (picked[0].repo, picked[0].issue) == ("tracker", 1)
+    assert ledger.get("tracker", 2)["stage"] == "withdrawn"
+
+
+def test_an_unreadable_tracker_at_claim_holds_the_item_uncounted(ledger: Ledger) -> None:
+    """Unknown is never claimable: GitHub's own failure puts the item back uncounted and holds the
+    lane until GitHub's retry time, the path every step's GitHub outage takes."""
+    from praxis.github import GitHubError
+
+    ledger.admit(keyed())
+
+    def outage(_number: int) -> dict[str, Any]:
+        raise GitHubError("HTTP 503", 503)
+
+    run, adapters = admitting_runner(ledger, outage)
+    assert run.once() == "setup_hold" and "draft" not in adapters.effects
+    row = ledger.get("tracker", 1)
+    assert row["stage"] == "ready" and code(run.reason) == "setup_failed"
+    assert _must_claim(ledger).failures == ()
+
+
+def test_a_row_from_another_tracker_is_never_claimed(ledger: Ledger) -> None:
+    """Switching the configured tracker starts from an empty list: a row admitted under another
+    tracker key stays as history and no claim takes it."""
+    ledger.admit(keyed(1, key="former"))
+    assert ledger.claim(60, lane="codex", tracker_key="tracker") is None
+    ledger.admit(keyed(2))
+    claim = ledger.claim(60, lane="codex", tracker_key="tracker")
+    assert claim is not None and (claim.repo, claim.issue) == ("tracker", 2)
+    assert ledger.get("former", 1)["stage"] == "ready"
+
+
+def test_a_row_of_a_former_tracker_is_never_claimed_by_the_chain_or_a_requeue(ledger: Ledger) -> None:
+    """A former tracker's agent job is not taken by an agent lane, its needs_fix row is never
+    requeued by the configured tracker's intake, nor counted as a stalled requeue."""
+    for key in ("former", "tracker"):
+        ledger.admit(keyed(1, key=key))
+        ledger.advance(_must_claim(ledger, item=f"{key}#1"), "needs_fix",
+                       reason="draft refused before push: draft response hit the output token limit")
+    before_switch = [("former", 1), ("tracker", 1)]  # both stopped for an agent under the old config
+    assert ledger.requeue_outcomes(before_switch, reason="r", now=later(), before=later(),
+                                   environment="").agent_jobs == 2
+    keys = [("tracker", 1)]  # intake requeues only the configured tracker's keys
+    assert ledger.claim(60, lane="codex", jobs=("low",), tracker_key="tracker") is not None
+    assert ledger.claim(60, lane="codex", jobs=("low",), tracker_key="tracker") is None
+    assert ledger.get("former", 1)["stage"] == "needs_fix"
+    ledger.admit(keyed(2, key="former"))
+    ledger.advance(_must_claim(ledger, item="former#2"), "needs_fix", reason=CHECKS_FAILURE)
+    assert requeue(ledger, [*keys, ("tracker", 2)], reason="retry", before=later()) == 0
+    assert ledger.stale_needs_fix(before=later(), environment="", now=later(), tracker_key="tracker") == 0
+    assert ledger.stale_needs_fix(before=later(), environment="", now=later()) == 1
+    run, _ = admitting_runner(ledger, lambda _number: tracker_issue(), agents=["codex"])
+    assert run.pick() == "idle"

@@ -18,7 +18,7 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, TypedDict, TypeGuard, assert_never
+from typing import Any, Literal, NotRequired, TypedDict, TypeGuard, assert_never
 from urllib.error import URLError
 
 from markdown_it import MarkdownIt
@@ -48,6 +48,7 @@ from praxis.github import (
     update_parent,
 )
 from praxis.github import Transport as GitHubTransport
+from praxis.issue_spec import landing_route, readiness
 from praxis.ledger import RUNNER_FAILED, SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
@@ -802,6 +803,8 @@ class LandingPolicy(TypedDict):
     head: str
     allowed: bool
     red_line: str
+    #: Why the head is refused: the issue's `issue_spec.readiness`, or a hold.
+    reason: NotRequired[str]
 
 
 def policy(
@@ -823,11 +826,11 @@ def policy(
                  and all(isinstance(found.get(key), list) and found[key] for key in ("locations", "excerpts"))
                  and any(isinstance(found.get(key), list) and found[key] for key in ("commits", "pulls")))
     held = (not files and not done_gate) or declared_hold(repo.rsplit("/", 1)[-1], datetime.now(UTC))
-    issue = read_issue(payload["tracker_repo"], payload["tracker_issue"])
-    labels = {row["name"] for row in issue["labels"]}
-    allowed = not held and issue["state"].upper() == "OPEN" and ready_label in labels and not any(
-        label.startswith("gate:") for label in labels)
-    return {"head": head, "allowed": allowed, "red_line": finding}
+    state = readiness(read_issue(payload["tracker_repo"], payload["tracker_issue"]), ready_label)
+    verdict: LandingPolicy = {"head": head, "allowed": not held and state == "ready", "red_line": finding}
+    if state != "ready":
+        verdict["reason"] = f"issue {state}"
+    return verdict
 
 
 class GitAdapters:
@@ -1074,9 +1077,7 @@ class GitAdapters:
         is data: the branch a draft is cut from (`base`), the branch whose native merge queue lands
         it (`target`; `{claim}` names a per-claim branch) and the gate argv."""
         route = self.config.get("routes", {}).get(payload["repo"])
-        if (not _is_dict(route) or not all(isinstance(route.get(k), str) and route[k]
-                                           for k in ("base", "target"))
-                or not _is_list(route.get("check")) or not route["check"]):
+        if not landing_route(route):
             raise Refusal("no landing route configured for the repository")
         return route, route["target"].replace("{claim}", payload["claim"])
 

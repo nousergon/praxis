@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import traceback
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import redirect_stderr, suppress
 from dataclasses import dataclass
@@ -46,7 +47,19 @@ from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import safe_load_unique
 
 import praxis
-from praxis import adapters, alerts, deploy, github, intake, metrics, policy, records, sandbox, work_policy
+from praxis import (
+    adapters,
+    alerts,
+    deploy,
+    github,
+    intake,
+    issue_spec,
+    metrics,
+    policy,
+    records,
+    sandbox,
+    work_policy,
+)
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
 from praxis.gate import exit_status, judge
@@ -85,6 +98,7 @@ from praxis.records import (
     validated,
 )
 from praxis.run import (
+    Admission,
     LandingCallbacks,
     LandingRoute,
     coverage_gaps,
@@ -234,7 +248,10 @@ def alert_intake_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[
     def emit(run: str, name: str, outcome: str, /, **_fields: object) -> None:
         log(run, name, outcome, "praxis-serve")
 
-    tracker = github.IssueTracker(tracker_transport(config), config["tracker"], spec["label"])
+    where = records.alert_tracker(config)
+    transport = github.http_transport(token(config, TRACKER_MODE, where),
+                                      api=config.get("github_api", github.API))
+    tracker = github.IssueTracker(transport, where, spec["label"])
     return alerts.intake(spec, store=S3(config["region"]), tracker=tracker, routable=routable,
                          emit=emit, now=moment.now)
 
@@ -483,7 +500,8 @@ def bind(config: HostConfigSpec) -> LandingCallbacks:
         return token(config, PUSH_MODE, str(payload["repo"]))
 
     return LandingCallbacks(github_token=step_token, tracker_repo=config["tracker"],
-                            tracker_transport=tracker_transport(config), routes=queue_routes(config))
+                            tracker_transport=tracker_transport(config), routes=queue_routes(config),
+                            ready_label=config["intake"]["ready_label"])
 
 
 def repo_transport(config: HostConfigSpec, repo: str) -> github.Transport:
@@ -579,7 +597,7 @@ def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake
     settings = config["intake"]
     frozen = settings.get("frozen_list")
     return intake.Config(
-        tracker=config["tracker"], tracker_key=config["tracker"].split("/")[1],
+        tracker=config["tracker"], tracker_key=issue_spec.tracker_key(config["tracker"]),
         checkouts={repo: checkout_path(config, repo) for repo in config["routes"]},
         stale_after=timedelta(hours=settings["stale_after_hours"]),
         ready_label=settings["ready_label"], urgent_labels=tuple(settings.get("urgent_labels", ())),
@@ -925,12 +943,27 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     progress_at: float | None = None
     failed_ticks = 0
     workers: list[dict[str, Any]] = []
+
+    def snapshot(config: HostConfigSpec, lanes: dict[int, str], held: object) -> None:
+        """This generation's serve record, as the loop stands now."""
+        prune(config, lanes)
+        record(config, {"release": release, "slots": len(lanes), "workers": workers,
+                        "alive": sum(process.poll() is None for process in processes.values()),
+                        "held": held, "tick": int(last_tick), "tick_outcome": outcome,
+                        "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": False,
+                        "next_pass_at": next_pass, "credential_helpers": helpers})
+
     while not STOP.is_set():
         config = load(path)
         document = json.loads(publish(config, path).read_text())
         lanes = dict(enumerate(configured_slots(document.get("slots", {}), max_per_lane=MAX_SLOTS_PER_LANE)))
         held = start_workers(lanes, processes, started, size_mib=document.get("slot_memory_mib"),
                              room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS, spawn=start)
+        workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
+        # Before the tick, so this generation is live the moment its workers start: a deploy's
+        # `health --ready` never waits on intake (2026-12-22: a first tick of two minutes and more
+        # left the previous generation's record in place past the health window, twice).
+        snapshot(config, lanes, held)
         now = time.time()
         full = (grid := now // TICK_SECONDS) > last_tick
         if full or (next_pass is not None and now >= next_pass):
@@ -956,13 +989,7 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                 "praxis-serve")
             if full:
                 last_tick = grid
-        alive = sum(process.poll() is None for process in processes.values())
-        workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
-        prune(config, lanes)
-        record(config, {"release": release, "slots": len(lanes), "workers": workers, "alive": alive,
-                        "held": held, "tick": int(last_tick), "tick_outcome": outcome,
-                        "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": False,
-                        "next_pass_at": next_pass, "credential_helpers": helpers})
+            snapshot(config, lanes, held)
         STOP.wait(LOOP_SECONDS)
     for process in processes.values():
         if process.poll() is None:
@@ -973,6 +1000,64 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                         "failed_ticks": failed_ticks, "draining": True, "credential_helpers": helpers})
         time.sleep(LOOP_SECONDS)
     return 0
+
+
+#: The unclaimable report's bound, so an operator can paste it whole (`unclaimable`).
+REPORT_CHARS = 24_000
+
+
+def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
+    """Read only: every unleased ready or needs_fix row a claim would retire (`run.Admission`, the
+    rule each claim applies) or never take (a former tracker's), counted by why, ledger stage and
+    target repository, with their issue numbers, in under REPORT_CHARS characters. The ledger is
+    read in a read-only transaction (`Ledger.claimable_rows`); the tracker through its one ready
+    listing, then one read per row not in it, with the tracker token intake already uses. An
+    adopted pull request is the operator's route, never re-read."""
+    key = issue_spec.tracker_key(config["tracker"])
+    rows = Ledger(dsn(config)).claimable_rows()
+    routes: dict[str, object] = runtime(config, hook(path))["native"]["routes"]
+    transport = tracker_transport(config)
+    listed = {issue["number"]: issue for issue in github.issues_with_label(
+        transport, config["tracker"], config["intake"]["ready_label"])}
+
+    def read(number: int) -> dict[str, Any]:
+        return listed.get(number) or github.read_issue(transport, config["tracker"], number)
+
+    admission = Admission(tracker=config["tracker"], ready_label=config["intake"]["ready_label"],
+                          routable=frozenset(repo for repo, route in routes.items()
+                                             if issue_spec.landing_route(route)), read_issue=read)
+    found: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        if row["adopted"]:
+            continue
+        if row["repo"] != key:
+            why = "other_tracker"
+        else:
+            try:
+                refused = admission.refusal(int(row["issue"]), str(row["target"]))
+            except Exception:  # noqa: BLE001 - an unread issue is reported, never guessed.
+                why = "unreadable"
+            else:
+                if refused is None:
+                    continue
+                why = refused[1] if refused[0] == "issue_not_ready" else refused[0]
+        found.setdefault(why, []).append(row)
+
+    def report(limit: int) -> dict[str, Any]:
+        groups = {why: {"count": len(listed_rows),
+                        "stages": dict(Counter(str(r["stage"]) for r in listed_rows)),
+                        "repos": dict(Counter(str(r["target"]) for r in listed_rows)),
+                        "issues": [r["issue"] if r["repo"] == key else f"{r['repo']}#{r['issue']}"
+                                   for r in listed_rows][:limit],
+                        "more": max(0, len(listed_rows) - limit)}
+                  for why, listed_rows in sorted(found.items())}
+        return {"tracker": key, "rows": len(rows), "unclaimable": sum(len(v) for v in found.values()),
+                "reasons": groups}
+
+    limit = max((len(v) for v in found.values()), default=0)
+    while len(json.dumps(report(limit), sort_keys=True)) >= REPORT_CHARS and limit:
+        limit //= 2
+    return report(limit)
 
 
 def cycle(path: Path, lane: str) -> str | tuple[str, float]:
@@ -1047,6 +1132,8 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("health", help="whether every slot is progressing (read only)").add_argument(
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
     steps.add_parser("qualify", help="check this release and install its ledger schema")
+    steps.add_parser("unclaimable",
+                     help="count the ready and needs_fix rows a claim would retire (read only)")
     deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
     deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
     deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
@@ -1127,6 +1214,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = beat(load(path))
         elif args.step == "health":
             result = health(load(path), ready=args.ready)
+        elif args.step == "unclaimable":
+            result = unclaimable(load(path), path)
         elif args.step == "qualify":
             config = load(path)
             result = qualify(config, path)
