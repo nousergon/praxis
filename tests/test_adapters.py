@@ -1296,7 +1296,7 @@ def test_a_check_run_cannot_outlive_the_draft_deadline(
         "p = subprocess.Popen(['sleep', '60'], stdout=subprocess.PIPE, stderr=subprocess.PIPE); "
         f"open({str(marker)!r}, 'w').write(str(p.pid)); p.communicate(timeout=600)"]
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
-    adapter.step_seconds = 62  # A two-second draft after the closing reserve.
+    adapter.step_seconds = 3  # A 2.4-second draft after its closing reserve.
     credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
     p = payload()
@@ -1325,7 +1325,7 @@ def test_a_git_child_cannot_outlive_the_draft_deadline(
     hook.write_text("#!/bin/sh\nsleep 30\n")
     hook.chmod(0o755)
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
-    adapter.step_seconds = 62
+    adapter.step_seconds = 3
     credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
     p = payload()
@@ -1381,14 +1381,12 @@ def test_check_children_are_cut_at_the_step_end(
     repository: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The check step set no cutoff, so its children (here the authority check) kept their own
-    fixed limit past the runner's kill. Every step's children are now cut TEARDOWN_SECONDS before its end."""
-    from praxis.adapters import TEARDOWN_SECONDS
-    from praxis.process import STEP_END
+    fixed limit past the runner's kill. Every step's children are now cut before its end."""
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
     adapter.config["policy_command"] = [sys.executable, "-c", "import time; time.sleep(30)"]
-    monkeypatch.setenv(STEP_END, str(time.time() + TEARDOWN_SECONDS + 2))
+    adapter.step_end = time.time() + 2
     started = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
         adapter.invoke("check", p)
@@ -1401,7 +1399,6 @@ def test_the_adapter_cuts_its_children_before_the_runner_kills_it(
     """The adapter's cutoff came from its own step start plus `step_seconds`, which always fell after
     the runner's kill at its launch plus `command_timeout_seconds`, so a push, commit or gate still
     running was orphaned by that kill. The runner now hands the adapter its end."""
-    from praxis.adapters import TEARDOWN_SECONDS
     from praxis.process import STEP_END
     seen = tmp_path / "end"
     probe = [sys.executable, "-c",
@@ -1412,14 +1409,14 @@ def test_the_adapter_cuts_its_children_before_the_runner_kills_it(
     runner_side.command("draft", {})
     end = float(seen.read_text())
     assert launched < end <= time.time() + 900  # No later than the runner's own kill.
-    monkeypatch.setenv(STEP_END, str(end))
     adapter = GitAdapters({"timeout_seconds": 900, "step_seconds": 3600, "models": MODELS})
+    adapter.step_end = end
     def budget(_models: list[str]) -> dict[str, Any]:
         return {}
 
     monkeypatch.setattr(adapter, "budget", budget)
     adapter.invoke("budget", {"lane": "codex"})
-    assert adapter.cutoff <= time.monotonic() + (end - time.time()) - TEARDOWN_SECONDS + 0.5
+    assert adapter.cutoff < time.monotonic() + (end - time.time())
 
 
 def test_a_logged_git_child_names_only_its_subcommand() -> None:
@@ -1452,6 +1449,42 @@ def test_a_gate_permit_wait_is_logged_and_bounded_by_the_cutoff(
     adapter.deadline = float("inf")
     with pytest.raises(GateNotStarted):
         adapter.command(gate_script(30.0, 0.0, start=False), Path.cwd(), timeout=60, deadline=float("inf"))
+
+
+def test_a_step_end_in_the_environment_reaches_only_the_adapter_its_runner_started(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A PRAXIS_STEP_END inherited from a parent process must not cut an unrelated adapter's
+    children: only the adapter entry point reads it, and it takes it out of its environment."""
+    from praxis.process import STEP_END
+    adapter, _, _ = repository
+    monkeypatch.setenv(STEP_END, str(time.time() - 3600))
+    p = payload()
+    assert "head" in adapter.invoke("draft", p)
+    seen = tmp_path / "env"
+    adapter.command([sys.executable, "-c",
+                     f"import os; open({str(seen)!r}, 'w').write(repr(os.environ.get({STEP_END!r})))"],
+                    tmp_path)
+    assert seen.read_text() == "None"
+
+
+def test_a_short_step_keeps_usable_time_for_its_children(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A 5-second step (a supported configuration) equalled the 5-second teardown reserve, so its
+    cutoff was its start and every child timed out unstarted after 0 seconds. A reserve is now at
+    most its share of the step, so a short step's children keep most of its time."""
+    adapter, _, _ = repository
+    adapter.step_seconds = 5
+
+    def budget(_models: list[str]) -> dict[str, Any]:
+        return {"left": adapter.cutoff - time.monotonic(), "draft": adapter.deadline - time.monotonic(),
+                "ran": adapter.command([sys.executable, "-c", "import time; time.sleep(1); print('ok')"],
+                                       tmp_path)}
+
+    monkeypatch.setattr(adapter, "budget", budget)
+    answer = adapter.invoke("budget", {"lane": "codex"})
+    assert answer["ran"] == "ok" and answer["left"] > 4.5 and answer["draft"] > 3.5
 
 
 def gate_script(queue: float, run: float, *, start: bool = True, code: int = 0, said: str = "") -> list[str]:
@@ -1497,14 +1530,14 @@ def test_a_gate_that_never_started_by_the_step_deadline_is_not_a_gate_timeout(
     p = payload()
     p.update(adapter.invoke("draft", p))
     adapter.config["routes"]["example/project"]["check"] = gate_script(30.0, 0.0, start=False)
-    adapter.step_seconds = 62  # A two-second step after the closing reserve.
+    adapter.step_seconds = 3  # A 2.4-second step after its closing reserve.
     started = time.monotonic()
     result = adapter.invoke("check", p)
     assert time.monotonic() - started < 10
     assert result["passed"] is False
     assert result["detail"] == "the landing gate did not start before the step deadline"
     fresh = GitAdapters(adapter.config)  # One process per step: no verdict carried from the draft above.
-    fresh.step_seconds = 62
+    fresh.step_seconds = 3
     result = fresh.invoke("draft", {**payload(), "claim": "queued-claim"})
     assert result["reason"] == "draft checks red: the landing gate did not start before the step deadline"
 

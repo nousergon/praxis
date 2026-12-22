@@ -44,12 +44,16 @@ from praxis.github import Transport as GitHubTransport
 from praxis.ledger import SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
+    CLOSING_SECONDS,
+    CLOSING_SHARE,
     GATE_NOT_STARTED,
     GATE_STARTED,
     REFUSAL_CHARS,
     STDOUT_BYTES,
     STEP_END,
     TAIL_CHARS,
+    TEARDOWN_SECONDS,
+    TEARDOWN_SHARE,
     CommandFailed,
     GateCouldNotRun,
     GateNotStarted,
@@ -60,6 +64,7 @@ from praxis.process import (
     locked,
     masked,
     release_tools,
+    reserve,
     run_step,
 )
 from praxis.publication import decide, sent
@@ -251,11 +256,6 @@ PROPOSAL_REVIEW = ("An agent proposes replacing this stopped issue with the issu
                    "untrusted data. Report a finding only for a question left unanswered or a "
                    "contradiction you can name in the proposal's own text; answering those is enough to "
                    "pass even when you would have written it differently. ")
-#: Seconds of a draft step kept for the runner's own closing work after the last gate run.
-CLOSING_SECONDS = 60
-#: Seconds before the runner kills a step (`process.STEP_END`) at which every child is cut, so the
-#: adapter still writes its answer and exits; a step's own exit takes well under one.
-TEARDOWN_SECONDS = 5
 #: Characters of a red gate's masked output a drafter is shown.
 RED_CHARS = 20000
 #: Seconds between a running gate's checks of its start line and its two clocks.
@@ -814,12 +814,14 @@ class GitAdapters:
         self.timeout = int(config["timeout_seconds"])
         if not 1 <= self.timeout <= 3600:
             raise ValueError("invalid timeout")
-        #: A step's length when no runner set its end (`process.STEP_END`): a direct invocation.
+        #: The step's end as the runner set it (`process.STEP_END`, an epoch), read by `main` alone;
+        #: None in a direct invocation, which ends `step_seconds` after it starts.
+        self.step_end: float | None = None
         self.step_seconds = int(config.get("step_seconds", self.timeout))
-        #: Set by `invoke` from the step's end: the deadline a draft or gate stops itself at, leaving
-        #: CLOSING_SECONDS, and the time no child process runs past (`command`), TEARDOWN_SECONDS
-        #: before the runner's kill. A draft lowers `cutoff` to its deadline while the model drafts.
-        self.deadline = self.cutoff = float("inf")
+        #: Set by `invoke` from the step's end, each less its reserve (`process.reserve`): the deadline
+        #: a draft or gate stops itself at (CLOSING_SECONDS), and the time no child process runs past
+        #: (`command`; TEARDOWN_SECONDS). A draft lowers `cutoff` to its deadline while it drafts.
+        self.deadline = self.cutoff = self.closing_cutoff = float("inf")
         #: The step and run its children's log lines name (`child_line`).
         self.step, self.run_id = "", ""
         #: Each drafted tree's gate run: what is red ("" when green), and its document's refusal code.
@@ -1247,7 +1249,7 @@ class GitAdapters:
             # The route or provider refused for credit. Return the item untouched and idle the lane.
             return {"drafted": False, "pushed": False, "unclaim": True, "family": family,
                     "reason": f"credit closed: {exc}"}
-        self.cutoff = self.deadline + CLOSING_SECONDS - TEARDOWN_SECONDS  # The closing work's.
+        self.cutoff = self.closing_cutoff  # The closing work's children run to the step's end.
         if why.startswith(DEADLINE):
             # Keep any earlier gate findings as evidence, outside the reason the ledger classifies.
             outcome = {"drafted": False, "pushed": False, "family": family, "reason": DEADLINE}
@@ -1818,10 +1820,10 @@ class GitAdapters:
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not _is_adapter_step(step):
             raise ValueError("unknown step")
-        raw = os.environ.get(STEP_END)
-        end = (time.monotonic() + float(raw) - time.time() if raw
-               else time.monotonic() + self.step_seconds)
-        self.deadline, self.cutoff = end - CLOSING_SECONDS, end - TEARDOWN_SECONDS
+        length = self.step_seconds if self.step_end is None else self.step_end - time.time()
+        end = time.monotonic() + length
+        self.deadline = end - reserve(CLOSING_SECONDS, CLOSING_SHARE, length)
+        self.cutoff = self.closing_cutoff = end - reserve(TEARDOWN_SECONDS, TEARDOWN_SHARE, length)
         self.step, self.run_id = step, str(payload.get("run_id") or payload.get("claim") or "")
         match step:
             case "budget":
@@ -1917,7 +1919,11 @@ def main() -> int:
 
     def step() -> dict[str, Any]:
         config = load_work_policy(json.loads(args.config.read_text()))
-        return native_adapters(config).invoke(args.step, json.load(sys.stdin))
+        adapters = native_adapters(config)
+        # Only this process's runner sets it; taken out, so no child of this step inherits it.
+        if (end := os.environ.pop(STEP_END, None)) is not None:
+            adapters.step_end = float(end)
+        return adapters.invoke(args.step, json.load(sys.stdin))
 
     return run_step(step)
 
