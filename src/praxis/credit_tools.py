@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, Protocol, TypeGuard
 
 from praxis.chat import RequestTooLarge, SpendLineReached
+from praxis.credit import CreditClosed
+from praxis.ledger import SPEND_LINE_STOP
 
 #: Leads the reason of a draft whose drafter ran out of the draft step's time, whatever its
 #: transport: the tool loop stops itself here, and a CLI session is killed at it (`send_back`). It
@@ -178,10 +180,15 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         compact(messages)
         try:
             result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
-        except SpendLineReached:
-            # The next turn's bound does not fit the day's admitted headroom: a certain non-draft,
-            # never a chain error, so the item keeps its one requeue for another day.
-            return "draft stopped at the admitted spend line"
+        except SpendLineReached as exc:
+            if len(messages) == 1:
+                # No call was sent and nothing written: the step's held share cannot fit its first
+                # request. Reported as the route's own refusal before a call (`CreditClosed`), so
+                # the adapter returns the item to ready and the slot rests until the next tick.
+                raise CreditClosed(str(exc)) from exc
+            # The next turn's bound does not fit the rest of the held share: a certain non-draft
+            # that says nothing about the item (`ledger.REASONS`, uncounted), never a chain error.
+            return SPEND_LINE_STOP
         except RequestTooLarge:
             # Compaction keeps only the task and the latest exchange whole: those alone are over the cap.
             return "draft conversation outgrew the chat request cap"

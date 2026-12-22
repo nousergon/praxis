@@ -45,7 +45,7 @@ ReasonCode = Literal[
     "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_rounds_exhausted",
     "review_findings", "review_unavailable",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
-    "credential_refused", "credential_mint_failed",
+    "credential_refused", "credential_mint_failed", "spend_line_stopped",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -119,6 +119,11 @@ CHECKS_REFUSED = "checks did not pass at the exact head"
 REVIEW_EXHAUSTED: Literal["review_rounds_exhausted"] = "review_rounds_exhausted"
 #: Prefix for a done claim whose evidence the gate could not prove.
 DONE_UNPROVEN = "done_unproven"
+#: A tool-loop draft that made at least one call and whose next call's bound no longer fits its held
+#: share of the spend line (`credit_tools.draft`): nothing about the item, so it is uncounted and
+#: never spends one of the item's ATTEMPTS. A draft refused before its first call is unclaimed instead.
+SPEND_LINE_STOP = "draft stopped at the admitted spend line"
+SPEND_LINE_STOPPED: Literal["spend_line_stopped"] = "spend_line_stopped"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
@@ -134,6 +139,7 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "reconcile": (r"^lease expired|landing uncertain|closing uncertain|filing uncertain|" + WAITING_ON_MERGE,
                   PARK),
     "setup_failed": (SETUP_FAILURE, UNCOUNTED),
+    SPEND_LINE_STOPPED: (SPEND_LINE_STOP + "$", UNCOUNTED),
     "gate_could_not_run": (GATE_NEVER_JUDGED, UNCOUNTED),
     "token_limit": (r"hit the output token limit", "to_agent: split"),
     "issue_unclear": (r"the (drafter|reviewer) says unclear", "to_agent: rewrite"),
@@ -1427,7 +1433,7 @@ class Ledger:
         return {"allowed": bool(results) and all(r["allowed"] for r in results.values()), "models": results}
 
     def spend(self, meter: dict[str, Any], *, source: str, daily_usd: float | None, now: datetime,
-              hold: tuple[str, float | None] | None = None,
+              hold: tuple[str, float | None] | None = None, share: int = 1,
               line_sources: tuple[str, ...] = (), uncapped_until: datetime | None = None) -> dict[str, Any]:
         """A dollar-line model's admission: the operator's reading plus this engine's own recorded
         calls in the period and in the sweep day (an unpriced call counts at the bound), plus every
@@ -1436,11 +1442,18 @@ class Ledger:
         it; the daily line counts `source` alone. With `hold` (a claim token and the most its step
         may need, None for all), the admitted headroom up to that is held on the live claim in the
         same transaction, under one lock per line, so concurrent worker slots and the line's other
-        rows never spend one headroom twice. Before the row's `uncapped_until` the headroom is
+        rows never spend one headroom twice. A hold for all (a draft) takes `share`, the source's
+        own draft slots, an equal part of what the source's slots may spend: min(left, (left + the
+        source's live holds) / share), so a draft never holds what the drafts started beside it need
+        to make their first call. On the source's daily line that is an exact split; on a shared
+        period line it can only under-allocate, since every hold is capped at `left` under the line's
+        lock. Before the row's `uncapped_until` the headroom is
         unbounded (budget.spend_allowed), so a hold records nothing: there is no line to share,
         and the step's calls are still counted from their trace rows once the lines return."""
         from praxis.budget import spend_allowed
 
+        if type(share) is not int or share < 1:
+            raise ValueError("share must be a positive slot count")
         try:
             start, bound = datetime.fromisoformat(meter["period_start"]), meter["next_call_usd"]
             day_start, _ = self.calendar.bounds(self.calendar.day(now))
@@ -1454,18 +1467,21 @@ class Ledger:
         with self._cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (",".join(line),))
             own: list[float] = []
+            holds = 0.0  # The last query's: `source`'s own live holds.
             for since, sources in ((start, line), (day_start, [source])):
                 cur.execute("""SELECT (SELECT coalesce(sum(coalesce(cost_usd_estimate,%s)),0)
-                      FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s)
-                    + (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
-                      WHERE hold_source=ANY(%s) AND lease_until>now()) AS usd""",
+                      FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s) AS calls,
+                    (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
+                      WHERE hold_source=ANY(%s) AND lease_until>now()) AS holds""",
                             (bound, sources, since, sources))
                 row = cur.fetchone()
-                own.append(float(row["usd"]) if row is not None else 0.0)
+                holds = float(row["holds"]) if row is not None else 0.0
+                own.append(float(row["calls"]) + holds if row is not None else 0.0)
             verdict = spend_allowed(meter, own[0], now, own_today=own[1], daily_usd=daily_usd,
                                     uncapped_until=uncapped_until)
             if hold is not None and verdict["allowed"] is True:
-                held = verdict["left_usd"] if hold[1] is None else min(verdict["left_usd"], hold[1])
+                left = verdict["left_usd"]
+                held = min(left, (left + holds) / share if hold[1] is None else hold[1])
                 cur.execute("""UPDATE praxis.issue_ledger SET hold_source=%s,hold_usd=%s
                     WHERE claim_token=%s AND holder=%s AND lease_until>now() RETURNING issue""",
                             (source, 0.0 if verdict["uncapped"] else held, hold[0], ENGINE))

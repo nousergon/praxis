@@ -187,3 +187,39 @@ def test_an_uncapped_row_reviews_with_unbounded_headroom_and_no_hold(ledger: Led
     assert runner.once() == "landed"
     # The review holds min(unbounded headroom, its 3.00 request bound) in-process; the ledger holds nothing.
     assert adapters.left == {"gemini": pytest.approx(3.0)} and held(ledger) == [0.0]
+
+
+def drafting_slot(ledger: Ledger) -> Runner:
+    """A worker slot of a model configured with three draft slots, admitted on its dollar line."""
+    runner = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, drafters=["codex"],
+                    reviewers=["gemini"], draft_slots={"gemini": 3})
+    runner.meters["gemini"] = (meter(), datetime.now(UTC))
+    return runner
+
+
+def test_concurrent_drafts_each_hold_a_share_of_the_line(ledger: Ledger) -> None:
+    """Measured: three draft slots on one per-day line; the first draft held the whole line, and
+    the drafts started beside it were refused before their first call. Each now holds its share."""
+    for number in (1, 2, 3):
+        ledger.admit(issue(number))
+    claims = [ledger.claim(60) for _ in range(3)]
+    start = threading.Barrier(3)
+
+    def slot(claim: Claim | None) -> float:
+        assert claim is not None
+        runner = drafting_slot(ledger)
+        start.wait()
+        return runner.hold("gemini", "draft", claim.token)
+
+    with ThreadPoolExecutor(3) as pool:
+        grants = list(pool.map(slot, claims))
+    # The daily line is 5.00: each of the three slots holds a third, whichever locks first.
+    assert grants == pytest.approx([5 / 3] * 3)
+    assert held(ledger) == pytest.approx([5 / 3] * 3)
+
+
+def test_a_review_holds_its_call_bound_not_a_share(ledger: Ledger) -> None:
+    claim, _ = two_claims(ledger)
+    # A review's one request needs its whole 3.00 bound; a third of the 5.00 line could never send it.
+    assert drafting_slot(ledger).hold("gemini", "review", claim.token) == pytest.approx(3.0)
+    assert held(ledger) == pytest.approx([0.0, 3.0])

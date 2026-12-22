@@ -30,10 +30,11 @@ from praxis.adapters import (
     ran,
     rejected_brief,
 )
+from praxis.chat import SpendLineReached
 from praxis.credit import CreditClient
 from praxis.credit_tools import DEADLINE
 from praxis.github import ENABLE_AUTO_MERGE, GitHubError
-from praxis.ledger import SHA, Issue, Ledger, code, rejected
+from praxis.ledger import SHA, SPEND_LINE_STOP, Issue, Ledger, code, rejected
 from praxis.models import Transport, table
 from praxis.process import STDOUT_BYTES, CommandFailed, GateCouldNotRun, Refusal
 from praxis.records import (
@@ -1368,6 +1369,79 @@ def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(
     assert result["reason"] == ("credit closed: HTTP 502: credit proxy refused "
                                 "admission; no upstream request sent")
     assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+class _Replay(Adapters):
+    """The runner's adapters, whose draft step answers with a real adapter's draft result."""
+
+    def __init__(self, draft: dict[str, Any]) -> None:
+        super().__init__()
+        self.draft = draft
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return dict(self.draft) if step == "draft" else super().invoke(step, payload)
+
+
+def _spend_line_draft(repository: Repository, monkeypatch: pytest.MonkeyPatch,
+                      replies: list[dict[str, Any]]) -> dict[str, Any]:
+    """A tool-loop draft whose route answers `replies`, then refuses its next request at the line."""
+    adapter, _, remote = repository
+
+    def send(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if not replies:
+            raise SpendLineReached("chat request exceeds the admitted spend line")
+        return replies.pop(0)
+
+    _stub_client(adapter, monkeypatch, send)
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert result["pushed"] is False and git(remote, "branch", "--list", "praxis/*") == ""
+    return result
+
+
+def _spend_stops(ledger: Ledger) -> object:
+    from praxis import metrics
+    ledger.execute(metrics.SCHEMA)
+    return metrics.facts(ledger, datetime.now(UTC), {}, {})[0]["lane_spend_stops_24h"]
+
+
+def test_a_draft_refused_before_its_first_call_is_unclaimed_not_needs_fix(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger,
+) -> None:
+    """Measured: three draft slots on one per-day line; one draft held the whole line, and each
+    draft started beside it was refused before its first call and parked as a needs_fix. A refusal
+    with no call sent says nothing about the item: it goes back to ready and the slot rests."""
+    result = _spend_line_draft(repository, monkeypatch, [])
+    assert result["unclaim"] is True
+    assert result["reason"] == "credit closed: chat request exceeds the admitted spend line"
+    ledger.admit(issue())
+    assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "budget_stop"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
+    assert _spend_stops(ledger) == {"codex:budget_stop": 1}
+
+
+@pytest.mark.reason("spend_line_stopped")
+def test_a_draft_stopped_at_the_line_after_calls_is_uncounted(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger,
+) -> None:
+    """A draft that made calls and then could not fit its next one in its held share is a certain
+    non-draft that says nothing about the item: it never spends one of the item's attempts."""
+    result = _spend_line_draft(repository, monkeypatch, [WRITE])
+    assert result["reason"] == SPEND_LINE_STOP and "unclaim" not in result
+    ledger.admit(issue())
+    assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "spend_line_stopped"
+    assert _spend_stops(ledger) == {"codex:spend_line_stopped": 1}
+    keys = [("example/project", 1)]
+    assert requeue(ledger, keys, reason="spend line stop", before=later()) == 1
+    retry = ledger.claim(60, lane="deepseek")
+    assert retry is not None
+    ledger.advance(retry, "needs_fix", reason="draft: ValueError")
+    # Only the second failure counted: the item keeps its one retry.
+    assert requeue(ledger, keys, reason="first counted failure", before=later()) == 1
 
 
 def test_release_removes_a_finished_claims_worktree_and_local_branch(repository: Repository) -> None:
