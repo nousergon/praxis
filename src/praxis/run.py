@@ -17,14 +17,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from select import select as select_fds
-from typing import Any, Literal, Protocol, TypeGuard, TypeVar, assert_never, get_args
+from typing import Any, Literal, NamedTuple, Protocol, TypeGuard, TypeVar, assert_never, get_args
 
 import psycopg2
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.review_policy import review_required
 from pydantic import ValidationError
 
-from praxis import sandbox
+from praxis import issue_spec, sandbox
 from praxis.github import Transport, close_landed
 from praxis.issue_spec import asks_merge
 from praxis.ledger import (
@@ -38,6 +38,7 @@ from praxis.ledger import (
     REFILED,
     REVIEW_EXHAUSTED,
     REVIEW_REFUSED,
+    RUNNER_FAILED,
     RUNNER_SPEC_BLOCKED,
     SHA,
     Claim,
@@ -48,7 +49,7 @@ from praxis.ledger import (
     code,
     rejected,
 )
-from praxis.models import Meter, argv, uncapped_until
+from praxis.models import Meter, argv, takes, uncapped_until
 from praxis.process import (
     GITHUB_STEPS,
     STDOUT_BYTES,
@@ -57,7 +58,9 @@ from praxis.process import (
     CommandFailed,
     child_environment,
     credential_failure,
+    failure_summary,
     failure_tail,
+    github_outage,
 )
 from praxis.records import (
     COMPLEXITIES,
@@ -275,7 +278,8 @@ class CommandAdapters:
                     self.unclassified_child_failures += 1
                 failed = CommandFailed(Path(self.commands[step][0]).name, proc.returncode, detail,
                                        gate_refusal=failure.gate_refusal, reason_code=failure.reason_code,
-                                       credential=failure.credential, stderr_tail=tail)
+                                       credential=failure.credential, stderr_tail=tail,
+                                       github=failure.github)
                 if failed.stderr_tail:
                     logging.getLogger(__name__).error("%s: %s: %s", step, failed, failed.stderr_tail)
                 raise failed
@@ -388,6 +392,107 @@ def eligible_drafters(config: dict[str, Any], now: datetime, models: dict[str, d
                               + draft_order(config, now, models)))
 
 
+Filter = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+
+
+def claim_filters(models: Mapping[str, Mapping[str, Any]], drafter: str, reviewers: Sequence[str], *,
+                  agent: bool) -> list[Filter]:
+    """Pure. The (complexities, jobs, visibilities) filters an agent lane claims agent jobs with
+    (`jobs`, at every complexity: they push no draft), only where a reviewer may see them: a job may
+    file a split or rewrite, which no waiver lands unreviewed. So `pick` never claims an agent job it
+    cannot carry; one no reviewer may see stays queued and counted (`agent_lanes`). Ready items are
+    claimed by `drafting_rows`."""
+    seen = {name: models[name]["visibility"] for name in models}
+    reviewed = tuple(v for v in seen[drafter] if any(v in seen[r] for r in reviewers))
+    return [((), COMPLEXITIES, reviewed)] if agent and reviewed else []
+
+
+#: The complexities the shared review policy lands on checks alone (`review_required`).
+REVIEW_FREE: tuple[str, ...] = tuple(level for level in COMPLEXITIES if not review_required(level))
+#: Marks whose items are never landed on checks alone, whatever their complexity or a waiver: a red
+#: line, and an item intake could not classify.
+NEVER_REVIEW_FREE: tuple[str, ...] = (issue_spec.RED_LINE_MARK, issue_spec.UNCLASSIFIED_MARK)
+#: Marks that bound only a drafter, never a reviewer: a file past the tool loop's read cap limits the
+#: drafter's whole-file reads, while a reviewer reads the diff alone (`adapters.REVIEW_DIFF_BYTES`).
+DRAFT_ONLY_MARKS: tuple[str, ...] = (issue_spec.OVER_TOOL_CAP_MARK,)
+
+
+def reviews(row: Mapping[str, Any], visibility: str, marks: Sequence[str]) -> bool:
+    """Pure. Whether a lane `row` may review an item of this visibility and marks: `models.takes` at
+    any complexity, with the marks that bind only a drafter (`DRAFT_ONLY_MARKS`) left out."""
+    return takes(row, None, visibility, [m for m in marks if m not in DRAFT_ONLY_MARKS])
+
+
+def drafting_rows(models: Mapping[str, Mapping[str, Any]], names: Sequence[str],
+                  reviewers: Sequence[str] | None,
+                  rule: tuple[tuple[str, ...], tuple[str, ...]] = (REVIEW_FREE, ()),
+                  ) -> tuple[dict[str, Any], ...]:
+    """Pure. The rows (`ledger.DRAFTING_ROW`) the named drafters claim ready items with, each judged
+    by `ledger.lane_takes`, the one eligibility rule. Without `reviewers`, each drafter's own row:
+    what it may draft, review aside. With them, the pairs a claim may carry: the drafter with each
+    reviewer of another family, as one row that both take (the visibilities both read, the marks
+    either declines), and the complexities it lands on checks alone under `rule` (`waivable`), which
+    no item with a `NEVER_REVIEW_FREE` mark is. Static: whether a lane may run now is the caller's.
+    One input for claims (their own filters, `others` and `before`) and for intake's refusal of an
+    item no lane, or no reviewer, may ever take (`host.intake_config`)."""
+    rows: list[dict[str, Any]] = []
+    for name in names:
+        row = models[name]
+        if not row["draft"]:
+            continue
+        if reviewers is None:
+            rows.append({"name": name, "draft": list(row["draft"]), "visibility": list(row["visibility"]),
+                         "decline": list(row["decline"])})
+            continue
+        for reviewer in reviewers:
+            other = models[reviewer]
+            both = [v for v in row["visibility"] if v in other["visibility"]]
+            if other["family"] != row["family"] and both:
+                rows.append({"name": name, "draft": list(row["draft"]), "visibility": both,
+                             "decline": sorted({*row["decline"], *(m for m in other["decline"]
+                                                                   if m not in DRAFT_ONLY_MARKS)})})
+        free = [level for level in row["draft"] if level in waivable(rule, name)]
+        if free:
+            rows.append({"name": name, "draft": free, "visibility": list(row["visibility"]),
+                         "decline": sorted({*row["decline"], *NEVER_REVIEW_FREE})})
+    return tuple(dict(found) for found in dict.fromkeys(json.dumps(r, sort_keys=True) for r in rows)
+                 for found in [json.loads(found)])
+
+
+class Chains(NamedTuple):
+    """Who may take one item: the drafting chain (`drafters`, in the configured drafting order),
+    each drafter's reviewing chain (`reviewers`), and whether the item needs a review at all."""
+    drafters: list[str]
+    reviewers: dict[str, list[str]]
+    review_required: bool
+
+
+def review_chain(models: Mapping[str, Mapping[str, Any]], order: Sequence[str], reviewers: Sequence[str],
+                 drafter: str, marks: Sequence[str], visibility: str) -> list[str]:
+    """Pure. The reviewers of `drafter`'s draft of an item with `marks` and `visibility`, in the order
+    they are asked: first each lane whose row names one of the marks in `review_first`, then the
+    drafting `order` reversed, then any other configured reviewer; only those of another family that
+    read the visibility and decline none of the marks (`reviews`)."""
+    first = [r for r in reviewers if set(models[r].get("review_first", ())) & set(marks)]
+    walk = dict.fromkeys([*first, *reversed([n for n in order if n in reviewers]), *reviewers])
+    return [r for r in walk if models[r]["family"] != models[drafter]["family"]
+            and reviews(models[r], visibility, marks)]
+
+
+def chains(models: Mapping[str, Mapping[str, Any]], order: Sequence[str], reviewers: Sequence[str],
+           complexity: str, marks: Sequence[str], visibility: str,
+           rule: tuple[tuple[str, ...], tuple[str, ...]] = (REVIEW_FREE, ())) -> Chains:
+    """Pure. The drafting and reviewing chains for an item of this complexity, marks and visibility
+    under the configured drafting `order` and `reviewers`: every lane that may draft it, in order,
+    and for each the reviewers its draft is offered to (`review_chain`). An item needs review unless
+    its complexity lands on checks alone under `rule` and it has no `NEVER_REVIEW_FREE` mark. What
+    `praxis config check` walks; claims and intake apply the same rule through `drafting_rows`."""
+    drafters = [n for n in order if models[n]["draft"] and takes(models[n], complexity, visibility, marks)]
+    required = complexity not in rule[0] or not set(NEVER_REVIEW_FREE).isdisjoint(marks)
+    return Chains(drafters, {n: review_chain(models, order, reviewers, n, marks, visibility)
+                             for n in drafters}, required)
+
+
 def draft_order(config: dict[str, Any], now: datetime, models: dict[str, dict[str, Any]]) -> list[str]:
     """The drafting order: a dated override until its `until`, then the standing `draft` list."""
     # `draft_until` is {"order": [...], "until": an aware ISO time}, so a one-night order reverts
@@ -414,7 +519,7 @@ def waivable(rule: tuple[tuple[str, ...], tuple[str, ...]], drafter: str) -> tup
 
 
 def select(drafters: list[str], reviewers: list[str], refusals: dict[str, str | None],
-           models: dict[str, dict[str, Any]], waived: bool = False) -> list[tuple[str, list[str]]]:
+           models: Mapping[str, Mapping[str, Any]], waived: bool = False) -> list[tuple[str, list[str]]]:
     """Each allowed drafter, in order, with its allowed opposite-family reviewers, in order.
     Under a review waiver a drafter needs no reviewer."""
     pairs: list[tuple[str, list[str]]] = []
@@ -465,6 +570,8 @@ class Runner:
         self.lane = self.drafters[0]
         #: Each dollar-line model's admitted headroom from the latest refusals; sent with every step.
         self.spend_left: dict[str, float] = {}
+        #: When GitHub said to call again after it rate-limited this pass, as epoch seconds, or None.
+        self.retry_at: float | None = None
         #: Each dollar-line model's meter and admission time, from which a step holds its headroom.
         self.meters: dict[str, tuple[dict[str, Any], datetime]] = {}
         #: Each model's configured draft slots (`runner.slots`), among which its drafts share its line.
@@ -508,7 +615,7 @@ class Runner:
 
     def waived(self, now: datetime) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Return the shared review-free complexities and any active dated drafter waivers."""
-        free = tuple(level for level in COMPLEXITIES if not review_required(level))
+        free = REVIEW_FREE
         waiver = self.review_waiver
         if not _is_dict(waiver) or waiver.get("active") is not True:
             return free, ()
@@ -753,7 +860,8 @@ class Runner:
         self.ledger.recover()
         rule = self.waived(datetime.now(UTC))
         self.record_policy(rule)
-        names = list(dict.fromkeys(self.drafters + self.reviewers))
+        names = list(dict.fromkeys(self.drafters + self.reviewers
+                                   + [n for d in self.drafters for n in self.ahead(d)]))
         budget = self.adapters.invoke("budget", {"lane": self.lane, "models": names})
         now = datetime.now(UTC)
         refusals = self.refusals(budget, now, names)
@@ -790,14 +898,23 @@ class Runner:
         # configured drafter may ever draft (2026-12-15: three high items, which one lane alone
         # drafts, sat ready for 3 days after that lane's failure while every slot idled).
         for drafter, reviewers, same_drafter in [(d, r, same) for same in (False, True) for d, r in pairs]:
-            declined = tuple(self.models[drafter]["decline"])
-            filters = self.claim_filters(drafter, reviewers, rule)
-            claim = next((c for complexities, lane_jobs, visibilities in filters
+            declined: tuple[str, ...] = tuple(self.models[drafter]["decline"])
+            passed = self.passed(drafter, refusals)
+            # A canary's one pinned item is the operator's choice of lane, so it walks no chain.
+            before = () if self.item else drafting_rows(
+                self.models, [n for n in self.ahead(drafter) if n not in passed], self.reviewers)
+            # Agent jobs first, then ready items by each row the drafter may claim with now.
+            filters: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = [
+                *[(*found, declined) for found in self.claim_filters(drafter, reviewers)],
+                *[(tuple(row["draft"]), (), tuple(row["visibility"]), tuple(row["decline"]))
+                  for row in drafting_rows(self.models, [drafter], reviewers, rule)]]
+            claim = next((c for complexities, lane_jobs, visibilities, marks in filters
                           if (c := self.ledger.claim(self.lease_seconds, complexities=complexities,
                                                      lane=drafter, visibilities=visibilities,
-                                                     item=self.item, declined=declined, jobs=lane_jobs,
-                                                     alternates=self.alternates(drafter)
-                                                     if same_drafter else None))
+                                                     item=self.item, jobs=lane_jobs, declined=marks,
+                                                     others=self.alternates(drafter),
+                                                     retry_own=same_drafter, before=before,
+                                                     passed=passed))
                           is not None), None)
             if claim is not None:
                 selection["same_drafter_retry"] = same_drafter
@@ -807,8 +924,11 @@ class Runner:
             selection["result"] = "idle" if paired else "wait: no allowed drafter with an allowed reviewer"
             self.ledger.record_selection(now, selection)
             return "idle" if paired else "budget_stop"
-        reviewers = [r for r in reviewers if claim.visibility in seen[r]]
-        waiver = claim.specification.get("complexity") in self.lands_unreviewed(rule, drafter, job=claim.job)
+        marks = list(claim.specification.get("marks") or [])
+        reviewers = [r for r in review_chain(self.models, self.configured, self.reviewers, drafter, marks,
+                                             claim.visibility) if r in reviewers]
+        waiver = (claim.specification.get("complexity") in self.lands_unreviewed(rule, drafter, job=claim.job)
+                  and set(NEVER_REVIEW_FREE).isdisjoint(marks))
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers, waived=waiver,
                          item=f"{claim.repo}#{claim.issue}")
@@ -817,29 +937,16 @@ class Runner:
         self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver
 
-    def claim_filters(self, drafter: str, reviewers: list[str], rule: tuple[tuple[str, ...], tuple[str, ...]],
-                      ) -> list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]]:
-        """No I/O. The (complexities, jobs, visibilities) filters `pick` claims with for `drafter`
-        paired with `reviewers`, in order: first what a reviewer may see; else, under the waiver
-        `rule`, what it may land unreviewed. An agent lane takes agent jobs (`jobs`) at every
-        complexity (they push no draft), and only where a reviewer may see them: a job may file a
-        split or rewrite, which no waiver lands unreviewed. So `pick` never claims an agent job it
-        cannot carry; one no reviewer may see stays queued and counted (`agent_lanes`). The one
-        routing decision `pick` and `agent_lanes` share."""
-        row, seen = self.models[drafter], {name: self.models[name]["visibility"] for name in self.models}
-        reviewed = tuple(v for v in seen[drafter] if any(v in seen[r] for r in reviewers))
-        lanes = ((tuple(row["draft"]), COMPLEXITIES if drafter in self.agents else (), reviewed),
-                 (tuple(c for c in row["draft"] if c in self.lands_unreviewed(rule, drafter, job="")), (),
-                  tuple(seen[drafter])))
-        return [lane for lane in lanes if (lane[0] or lane[1]) and lane[2]]
+    def claim_filters(self, drafter: str, reviewers: list[str]) -> list[Filter]:
+        """No I/O. `claim_filters` for this runner's models and agent lanes."""
+        return claim_filters(self.models, drafter, reviewers, agent=drafter in self.agents)
 
     @staticmethod
     def lands_unreviewed(rule: tuple[tuple[str, ...], tuple[str, ...]], drafter: str, *,
                          job: str) -> tuple[str, ...]:
         """Pure. The complexities whose claim by `drafter` lands on checks alone under the waiver
         `rule`: none for an agent job (`Claim.job`), whose split or rewrite no waiver lands
-        unreviewed. The one home for that rule: `claim_filters` claims by it and `pick` records the
-        claim's waiver by it."""
+        unreviewed. `pick` records the claim's waiver by it, as `drafting_rows` claims by `waivable`."""
         return () if job else waivable(rule, drafter)
 
     def agent_lanes(self) -> tuple[dict[str, list[str]], ...]:
@@ -854,13 +961,31 @@ class Runner:
                       "decline": list(self.models[drafter]["decline"])}
                      for drafter, reviewers in select([d for d in self.configured if d in self.agents],
                                                       self.reviewers, able, self.models)
-                     for _, jobs, visibilities in self.claim_filters(drafter, reviewers, ((), ())) if jobs)
+                     for _, jobs, visibilities in self.claim_filters(drafter, reviewers)
+                     if jobs)
 
     def alternates(self, drafter: str) -> tuple[dict[str, Any], ...]:
-        """The static drafting rows of every other configured drafter: what the configuration lets
-        each draft, never whether it may run now, so a gated or busy lane still counts."""
-        return tuple({key: list(self.models[name][key]) for key in ("draft", "visibility", "decline")}
-                     for name in self.configured if name != drafter and self.models[name]["draft"])
+        """The claim rows of every other configured drafter with the configured reviewers
+        (`drafting_rows`): an item none of them may ever claim is this lane's alone."""
+        return drafting_rows(self.models, [name for name in self.configured if name != drafter],
+                             self.reviewers)
+
+    def ahead(self, drafter: str) -> list[str]:
+        """The lanes before `drafter` in the configured drafting order: the drafting chain an item
+        walks, from the first lane that may take it, before it reaches this one."""
+        return self.configured[:self.configured.index(drafter)] if drafter in self.configured else []
+
+    def passed(self, drafter: str, refusals: Mapping[str, str | None]) -> dict[str, str]:
+        """Each lane ahead of `drafter` that cannot take work now, with why: its budget or credit
+        stop, or no worker slot configured for it. An item such a lane would draft walks on to the
+        next lane in the chain (`Ledger.claim`'s `before`), and the claim records these reasons."""
+        found: dict[str, str] = {}
+        for name in self.ahead(drafter):
+            if (why := refusals.get(name)) is not None:
+                found[name] = f"refused: {why}"
+            elif self.draft_slots and not self.draft_slots.get(name):
+                found[name] = "no draft slot"
+        return found
 
     def record_policy(self, rule: tuple[tuple[str, ...], tuple[str, ...]]) -> None:
         """Snapshot the policy read by this worker, including effective config review waivers.
@@ -914,6 +1039,8 @@ class Runner:
             # every claim would fail the same way, and names its step for the operator's alarm.
             reason = str(draft.get("reason") or "credit closed before a call was sent")
             self.ledger.unclaim(claim, reason=reason)
+            if type(draft.get("retry_at")) in (int, float):
+                self.retry_at = float(draft["retry_at"])
             return ("setup_hold" if draft.get("setup") else "budget_stop"), reason
         if (draft.get("pushed") is False and not claim.job and claim.runner_faults and not claim.failures
                 and not claim.review_failures and code(str(draft.get("reason") or "")) == "spec_blocked"
@@ -1116,9 +1243,19 @@ class Runner:
             self.ledger.recover()
             outcome, reason = "lease_lost", "claim lost; inspect external effects"
         except Exception as exc:  # noqa: BLE001 - claim boundary; records chain_error and releases lease.
-            reason, evidence = chain_error(self.step, exc)
+            outage = github_outage(exc)
+            # GitHub's own failure says nothing about the item: it is held uncounted like a setup
+            # failure, never fed to a drafter, and the lane rests until GitHub's retry time. A landing
+            # GitHub may have half done (a server error while opening its pull request) stays uncertain.
+            held = outage is not None and (self.step not in UNCERTAIN or outage.throttled)
+            reason, evidence = ((f"{RUNNER_FAILED}{self.step}: {failure_summary(exc)}", None) if held
+                                else chain_error(self.step, exc))
+            if held:
+                outcome = "setup_hold"
+                self.retry_at = outage.retry_at if outage is not None else None
             try:
-                self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True, evidence=evidence)
+                self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=not held,
+                                    evidence=evidence)
             except LostLease:
                 self.ledger.recover()
                 outcome = "lease_lost"
@@ -1323,7 +1460,7 @@ def run(config_path: Path, args: Sequence[str], *,
 
 def _cycle_report(run: Runner, outcome: str, reason: str) -> CycleReport:
     adapters, spool = run.adapters, run.gate_backlog
-    return CycleReport(kind="cycle", lane=run.lane, result=outcome, reason=reason,
+    return CycleReport(kind="cycle", lane=run.lane, result=outcome, reason=reason, retry_at=run.retry_at,
                        unclassified_child_failures=(adapters.unclassified_child_failures
                                                     if isinstance(adapters, CommandAdapters) else 0),
                        spool_files=None if spool is None else spool.files,
