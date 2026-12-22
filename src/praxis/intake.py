@@ -33,6 +33,9 @@ TRACKER_UNREADABLE = "tracker unreadable"
 #: heartbeat stops.
 Classifier = Callable[[str, list[str], str, str, list[str]], list[Mark]]
 DEFAULT_MAX_ISSUE_SIZE = 10
+#: Every base ref names an `origin` remote-tracking branch, so intake can fetch it.
+ORIGIN_REFS = "refs/remotes/origin/"
+BASE_FETCH_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,8 @@ class Config:
             raise ValueError("max_issue_size must be a positive integer")
         if self.base_refs.keys() - self.checkouts.keys():
             raise ValueError("base_refs may only name configured checkouts")
+        if any(not ref.startswith(ORIGIN_REFS) or ref == ORIGIN_REFS for ref in self.base_refs.values()):
+            raise ValueError("base_refs must name origin remote-tracking branches")
         targets = set(self.checkouts) | self.excluded_targets
         if (not REPO.fullmatch(self.tracker) or "/" not in self.tracker
                 or not REPO.fullmatch(self.tracker_key)):
@@ -210,9 +215,28 @@ def validate_contract(
     return contract, list(surface)
 
 
+def base_ref(config: Config, repo: str) -> str:
+    return config.base_refs.get(repo, ORIGIN_REFS + "main")
+
+
+def fetch_base(config: Config, repo: str) -> None:
+    """Bring the configured base ref up to the remote branch it tracks, under the parent-repository
+    lock the adapters' Git commands take, with the credential helper the checkout's own config names
+    (`adapters.checkout`). A checkout is otherwise fetched only when a draft runs on it, so a repo with
+    no recent draft read files added since its last fetch as missing (2026-12-22)."""
+    ref = base_ref(config, repo)
+    root = config.checkouts[repo]
+    with locked(root / ".git" / "praxis.lock"):
+        subprocess.run(
+            ["git", "-C", str(root), "fetch", "--quiet", "--no-tags", "origin",
+             f"+refs/heads/{ref.removeprefix(ORIGIN_REFS)}:{ref}"],
+            check=True, capture_output=True, timeout=BASE_FETCH_SECONDS,
+        )
+
+
 def git_base_paths(config: Config, repo: str) -> frozenset[str]:
     """Read tracked paths from the configured draft base without trusting the index or checkout."""
-    ref = config.base_refs.get(repo, "refs/remotes/origin/main")
+    ref = base_ref(config, repo)
     result = subprocess.run(
         ["git", "-C", str(config.checkouts[repo]), "ls-tree", "-rz", "--name-only", "--full-tree",
          "--", ref],
@@ -365,12 +389,22 @@ def intake(
                      if n in ready or issue_open(transport, config.tracker, n)}
     counts: Counter[str] = Counter()
     contract_refusals: Counter[AdmissionReason] = Counter()
-    trees: dict[str, frozenset[str]] = {}
+    # One fetch per repository per pass; a failed fetch refuses that repository's issues this pass
+    # rather than reading a stale base.
+    trees: dict[str, frozenset[str] | None] = {}
 
     def base_paths(repo: str) -> frozenset[str]:
         if repo not in trees:
-            trees[repo] = git_base_paths(config, repo)
-        return trees[repo]
+            try:
+                fetch_base(config, repo)
+            except (OSError, subprocess.SubprocessError):
+                trees[repo] = None
+            else:
+                trees[repo] = git_base_paths(config, repo)
+        tree = trees[repo]
+        if tree is None:
+            raise ContractRefused("base_fetch_failed")
+        return tree
 
     keys: list[tuple[str, int]] = []
     fresh: dict[tuple[str, int], dict[str, Any]] = {}
