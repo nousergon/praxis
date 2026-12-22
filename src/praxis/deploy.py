@@ -38,7 +38,7 @@ from typing import Any, Final, TypedDict
 import yaml
 
 from praxis.process import CommandFailed, failure_summary, failure_tail
-from praxis.records import DEPLOY_MODE, Deploy, HostConfigSpec, app_grants
+from praxis.records import DEPLOY_MODE, Deploy, HostConfigSpec, UnitCap, app_grants
 from praxis.records import DeployRelease as Release
 from praxis.release_channel import HOST_LOCK as LOCK
 from praxis.release_channel import RELEASES
@@ -162,8 +162,14 @@ def section(config: HostConfigSpec) -> Deploy:
     return config["deploy"]
 
 
+def memory(cap: UnitCap | None) -> str:
+    """A unit's configured memory cap as its [Service] directives; none when it has no cap."""
+    return "" if cap is None else f"MemoryHigh={cap['high']}\nMemoryMax={cap['max']}\n"
+
+
 def units(config: HostConfigSpec) -> dict[str, str]:
-    """Pure. The worker and deploy units, each running the configuration file in `current`."""
+    """Pure. The worker, deploy and beat units, each running the configuration file in `current`
+    and bounded by its `caps` entry."""
     spec = section(config)
     name = Path(spec["source"]["config"]).name
     if clash := sorted((spec.get("unit", {}).keys() | spec.get("service", {}).keys()) & SET):
@@ -174,6 +180,7 @@ def units(config: HostConfigSpec) -> dict[str, str]:
                "ProtectKernelModules=yes\nLockPersonality=yes\nRestrictRealtime=yes\n")
     extra_unit = "".join(f"{k}={v}\n" for k, v in spec.get("unit", {}).items())
     extra_service = "".join(f"{k}={v}\n" for k, v in spec.get("service", {}).items())
+    caps = spec.get("caps", {})
     return {
         WORKER: (
             "[Unit]\nDescription=Praxis worker: claims ready items and runs them in its slots\n"
@@ -183,18 +190,19 @@ def units(config: HostConfigSpec) -> dict[str, str]:
             f"ExecStart={praxis} serve\nRestart=always\nRestartSec=60\n"
             # Stop signals serve only; it asks each slot to finish its item, then exit.
             f"KillMode=mixed\nLimitCORE=0\n{sandbox}ReadWritePaths={home} {config['state_root']}\n"
-            f"{extra_service}\n[Install]\nWantedBy=multi-user.target\n"),
+            f"{memory(caps.get('worker'))}{extra_service}\n[Install]\nWantedBy=multi-user.target\n"),
         DEPLOY: (
             "[Unit]\nDescription=Reconcile Praxis with the operator's configuration repository\n"
             "After=network-online.target\nWants=network-online.target\n\n"
             f"[Service]\nType=oneshot\nExecStart={praxis} deploy\nTimeoutStartSec=2h\n"
             "CacheDirectory=praxis-deploy\nEnvironment=HOME=/var/cache/praxis-deploy\n"
             f"{sandbox}ReadWritePaths={root} {spec['source']['checkout']} /etc/systemd/system {home} "
-            f"{config['state_root']}\n"),
+            f"{config['state_root']}\n{memory(caps.get('deploy'))}"),
         BEAT: (
             "[Unit]\nDescription=Praxis liveness: the heartbeat metric while serve's record is fresh\n\n"
             f"[Service]\nType=oneshot\nUser={spec['user']}\nGroup={spec['group']}\nWorkingDirectory={home}\n"
-            f"Environment=HOME={home}\nExecStart={praxis} beat\nTimeoutStartSec=50\n{sandbox}"),
+            f"Environment=HOME={home}\nExecStart={praxis} beat\nTimeoutStartSec=50\n{sandbox}"
+            f"{memory(caps.get('beat'))}"),
         BEAT_TIMER: ("[Unit]\nDescription=Praxis liveness every minute\n\n"
                      "[Timer]\nOnActiveSec=60\nOnUnitActiveSec=60\nAccuracySec=5\n\n"
                      "[Install]\nWantedBy=timers.target\n"),

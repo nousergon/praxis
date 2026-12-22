@@ -1038,6 +1038,51 @@ class Signals(TypedDict):
 
 #: A systemd directive name (`Slice`, `MemoryMax`) the operator adds to the worker unit.
 SystemdKey = Annotated[str, _Pattern(r"^[A-Z][A-Za-z]+$")]
+#: A memory cap as Praxis renders it into `MemoryHigh=`/`MemoryMax=`: a positive whole number of
+#: bytes, or of KiB, MiB, GiB or TiB with a K, M, G or T suffix (base 1024, as systemd reads it).
+#: systemd also reads a percentage of RAM, `infinity`, a fraction and the P and E suffixes; a cap in
+#: any of those forms is refused, so every cap is a byte count that can be compared and reserved.
+SIZE = re.compile(r"([1-9][0-9]*)([KMGT]?)")
+SIZE_REFUSAL = ("a memory cap is a whole number of bytes with an optional K, M, G or T suffix; "
+                "no percentage, fraction or infinity")
+MemorySize = Annotated[str, _Pattern(_whole(SIZE), SIZE_REFUSAL)]
+#: The directives a unit's `caps` entry renders; the worker's `service` map may not also set them.
+CAP_DIRECTIVES = frozenset({"MemoryHigh", "MemoryMax"})
+
+
+def size_bytes(value: str) -> int:
+    """The bytes a `MemorySize` names; the one parser of the cap syntax."""
+    match = SIZE.fullmatch(value)
+    if match is None:
+        raise ValueError(SIZE_REFUSAL)
+    number, suffix = match.groups()
+    return int(number) * 1024 ** ("", "K", "M", "G", "T").index(suffix)
+
+
+def _cap(cap: UnitCap) -> UnitCap:
+    if size_bytes(cap["high"]) > size_bytes(cap["max"]):
+        raise ValueError("a unit's memory cap has high above max")
+    return cap
+
+
+@with_config(CLOSED)
+class UnitCap(TypedDict):
+    """One unit's memory bounds: `high` throttles and reclaims (`MemoryHigh=`), `max` is the hard
+    limit past which the kernel kills it (`MemoryMax=`)."""
+    high: MemorySize
+    max: MemorySize
+
+
+Cap = Annotated[UnitCap, AfterValidator(_cap)]
+
+
+@with_config(CLOSED)
+class UnitCaps(TypedDict):
+    """The memory caps rendered into each unit `praxis deploy` installs; a unit without one renders
+    none."""
+    worker: NotRequired[Cap]
+    deploy: NotRequired[Cap]
+    beat: NotRequired[Cap]
 
 
 @with_config(CLOSED)
@@ -1076,9 +1121,18 @@ class Deploy(TypedDict):
     #: How long the restarted worker must stay up, on one main process, before a release counts.
     health_seconds: NotRequired[Annotated[int, Field(ge=0)]]
     #: Directives added to the worker unit's [Unit] and [Service] sections (dependencies, slice,
-    #: memory and stop bounds). A directive Praxis sets itself is refused (`deploy.SET`).
+    #: memory and stop bounds). A directive Praxis sets itself is refused (`deploy.SET`), and the
+    #: memory directives a `caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`).
     unit: NotRequired[dict[SystemdKey, Text]]
     service: NotRequired[dict[SystemdKey, Text]]
+    caps: NotRequired[UnitCaps]
+
+
+def _deploy(spec: Deploy) -> Deploy:
+    clash = sorted(CAP_DIRECTIVES & spec.get("service", {}).keys())
+    if clash and "worker" in spec.get("caps", {}):
+        raise ValueError("caps.worker and service both set " + ", ".join(clash))
+    return spec
 
 
 @with_config(CLOSED)
@@ -1184,7 +1238,7 @@ class HostConfigSpec(TypedDict):
     adapters: AdapterSettings
     #: Inputs of the budget step, alert intake and measurement pass.
     signals: NotRequired[Annotated[Signals, AfterValidator(_signals)]]
-    deploy: NotRequired[Deploy]
+    deploy: NotRequired[Annotated[Deploy, AfterValidator(_deploy)]]
 
 
 def _host(config: HostConfigSpec) -> HostConfigSpec:

@@ -17,13 +17,19 @@ from test_host import CONFIG
 
 from praxis import deploy, host
 from praxis.process import CommandFailed
-from praxis.records import HOST_CONFIG, HostConfigSpec
+from praxis.records import HOST_CONFIG, SIZE_REFUSAL, HostConfigSpec, validated
 
 #: Running processes the fake serve and its worker are, and one that has exited.
 MAIN, OTHER = str(os.getpid()), str(os.getppid())
 _exited = subprocess.Popen(["true"])
 _ = _exited.wait()
 EXITED = _exited.pid
+#: Memory caps for the three units a release renders, and a head that raises the worker's.
+CAPS: dict[str, dict[str, str]] = {"worker": {"high": "3G", "max": "4G"},
+                                   "deploy": {"high": "1G", "max": "2G"},
+                                   "beat": {"high": "128M", "max": "256M"}}
+RAISED = {**CAPS, "worker": {"high": "5G", "max": "6G"}}
+CAPPED = {"worker": deploy.WORKER, "deploy": deploy.DEPLOY, "beat": deploy.BEAT}
 
 
 class Host:
@@ -80,11 +86,8 @@ class Host:
             return self.commit
         elif argv[1:3] == ["-m", "venv"]:
             (Path(argv[3]) / "bin").mkdir(parents=True)
-        elif "--render" in argv:
-            out = Path(argv[-1])
-            out.mkdir()
-            for unit in (deploy.WORKER, deploy.TIMER):
-                _ = (out / unit).write_text("")
+        elif "--render" in argv:  # the real render, from the staged release's own configuration
+            assert deploy.main(host.load(Path(argv[2])), render=Path(argv[-1])) == 0
         elif line == f"systemctl restart {deploy.WORKER}":  # serve resolves its file once, at start
             self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif "MainPID" in argv:
@@ -108,6 +111,11 @@ class Host:
         _ = (self.state / "workers/0.json").write_text(json.dumps(
             {"slot": 0, "lane": "m", "serve": int(pid), "pid": EXITED if self.unhealthy else int(pid),
              "passed_at": self.passed_at}))
+
+    def installed_caps(self) -> dict[str, list[str]]:
+        """Each capped unit's memory directives, read through its installed link as systemd reads it."""
+        return {unit: [line for line in (self.units_dir / unit).read_text().splitlines()
+                       if line.startswith("Memory")] for unit in CAPPED.values()}
 
     def deployer(self) -> deploy.Deployer:
         return deploy.Deployer(self.config, run=self.run, units_dir=self.units_dir, sleep=lambda _: None,
@@ -248,14 +256,25 @@ def test_an_activation_stopped_at_any_write_never_loses_its_predecessor(
     assert fake.deploy() == ("ok", "0", fake.commit)
 
 
+def directives(caps: dict[str, dict[str, str]] | None) -> dict[str, list[str]]:
+    """The memory directives each capped unit renders from `caps`."""
+    return {unit: [f"MemoryHigh={caps[key]['high']}", f"MemoryMax={caps[key]['max']}"]
+            if caps and key in caps else [] for key, unit in CAPPED.items()}
+
+
+@pytest.mark.parametrize("capped", [False, True], ids=["uncapped", "capped"])
 @pytest.mark.parametrize("healthy", [True, False], ids=["newer head healthy", "newer head unhealthy"])
 def test_a_run_that_recovers_an_open_activation_still_deploys_the_newer_desired_head(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, healthy: bool) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, healthy: bool, capped: bool) -> None:
     """The review finding: a run that found an open record for release A after the source moved to
     B reported A's recovery as the run's success. Recovery only settles A; the run then activates B
-    and reports success only for B live, or an error with A restored when B fails its health."""
+    and reports success only for B live, or an error with A restored when B fails its health. With
+    caps, the units systemd loads carry the caps of the release that ends up running, never the
+    other one's."""
     fake = Host(tmp_path)
     first = fake.commit
+    if capped:
+        fake.spec["caps"] = CAPS
 
     def run(argv: Sequence[str]) -> str:
         out = Host.run(fake, argv)
@@ -268,6 +287,8 @@ def test_a_run_that_recovers_an_open_activation_still_deploys_the_newer_desired_
     monkeypatch.undo()
     assert deploy.Activation.read(fake.root) is not None
     fake.commit = "b" * 40
+    if capped:
+        fake.spec["caps"] = RAISED
     if not healthy:  # A's recovery and its restore prove healthy; B restarts inside its window
         fake.pids = iter([MAIN, MAIN, MAIN, OTHER, *[MAIN] * 100])
     status, summary = fake.deployer().deploy()
@@ -277,9 +298,11 @@ def test_a_run_that_recovers_an_open_activation_still_deploys_the_newer_desired_
         assert (status, current, summary) == ("ok", fake.commit, f"{fake.commit[:12]} running")
         assert fake.running == os.path.realpath(fake.root / "releases" / fake.commit / "config/config.yaml")
         assert (fake.root / "previous").resolve().name == first
+        assert fake.installed_caps() == directives(RAISED if capped else None)
     else:
         assert (status, current) == ("error", first) and first[:12] not in summary
         assert (fake.root / "releases" / fake.commit / ".held").exists()
+        assert fake.installed_caps() == directives(CAPS if capped else None)
         fake.pids = iter([MAIN] * 100)
         assert fake.published() == ["error"]
 
@@ -423,16 +446,30 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
     assert host.deploy() == ("error", "0", first)
 
 
+@pytest.mark.parametrize("capped", [False, True], ids=["uncapped", "capped"])
 @pytest.mark.parametrize("failure", ["daemon-reload", " health"])
 def test_a_rollback_whose_restore_fails_still_holds_the_commit_and_reports_it(
-        tmp_path: Path, failure: str) -> None:
-    """A restore step that fails, or a restored release that is not proven healthy."""
+        tmp_path: Path, failure: str, capped: bool) -> None:
+    """A restore step that fails, or a restored release that is not proven healthy. A head that
+    changes the caps and whose daemon-reload fails leaves the record open with the origin's units
+    linked; the next run, once reloads work, reloads them and still holds the head."""
     host = Host(tmp_path)
+    if capped:
+        host.spec["caps"] = CAPS
     _ = host.deploy()
     host.commit, host.fail = "b" * 40, {failure}
+    if capped:
+        host.spec["caps"] = RAISED
     status, summary = host.deployer().deploy()
     assert status == "error" and "rollback incomplete" in summary
     assert (host.root / "releases" / host.commit / ".held").exists()
+    assert deploy.Activation.read(host.root) is not None
+    assert host.installed_caps() == directives(CAPS if capped else None)
+    host.fail = set()
+    assert host.deploy() == ("error", "1", "a" * 40)
+    assert "systemctl daemon-reload" in host.calls
+    assert not deploy.Activation.path(host.root).exists()
+    assert host.installed_caps() == directives(CAPS if capped else None)
 
 
 def test_a_failed_first_install_leaves_no_release_running(tmp_path: Path) -> None:
@@ -528,3 +565,59 @@ def test_an_alarm_that_does_not_page_on_the_contract_metric_going_missing_is_ref
     report = json.loads(capsys.readouterr().out)
     assert (code, report["ok"]) == ((0, True) if mismatch is None else (1, False))
     assert [line.split(":")[0] for line in report["mismatches"]] == ([mismatch] if mismatch else [])
+
+
+@pytest.mark.parametrize("caps", [CAPS, {"worker": CAPS["worker"]}, None], ids=["all", "worker only", "none"])
+def test_each_unit_renders_its_own_cap_and_a_unit_without_one_renders_none(
+        tmp_path: Path, caps: dict[str, dict[str, str]] | None) -> None:
+    host = Host(tmp_path)
+    if caps is not None:
+        host.spec["caps"] = caps
+    rendered = deploy.units(host.config)
+    assert {unit: [line for line in rendered[unit].splitlines() if line.startswith("Memory")]
+            for unit in CAPPED.values()} == directives(caps)
+    for unit in CAPPED.values():  # a cap bounds the [Service] section, where systemd reads it
+        assert all(rendered[unit].index(line) > rendered[unit].index("[Service]")
+                   for line in rendered[unit].splitlines() if line.startswith("Memory"))
+
+
+@pytest.mark.parametrize("value", ["infinity", "50%", "1.5G", "2P", "0", "2 G", "2g", 2048],
+                         ids=["infinity", "percentage", "fraction", "unsupported suffix", "zero",
+                              "inner blank", "lower-case suffix", "bare number"])
+def test_a_cap_systemd_reads_but_praxis_cannot_compare_is_refused(tmp_path: Path, value: object) -> None:
+    """A cap of `infinity` or a percentage leaves the unit without a byte bound admission can reserve.
+    The refusal names the field and the rule, never the rejected value."""
+    host = Host(tmp_path)
+    host.spec["caps"] = {"deploy": {"high": value, "max": "4G"}}
+    with pytest.raises(ValueError) as refused:
+        _ = validated(HOST_CONFIG, host.document)
+    reason = "Input should be a valid string" if isinstance(value, int) else SIZE_REFUSAL
+    assert str(refused.value) == f"deploy.caps.deploy.high: {reason}"
+
+
+@pytest.mark.parametrize(("high", "accepted"), [("3G", False), ("2049M", False), ("2147483649", False),
+                                                ("2G", True), ("2048M", True), ("2097152K", True)])
+def test_a_cap_with_high_above_max_is_refused_across_suffixes(
+        tmp_path: Path, high: str, accepted: bool) -> None:
+    """Compared as bytes, so a mix of suffixes is neither refused nor passed by its spelling."""
+    host = Host(tmp_path)
+    host.spec["caps"] = {"beat": {"high": high, "max": "2G"}}
+    if accepted:
+        assert f"MemoryHigh={high}\nMemoryMax=2G\n" in deploy.units(host.config)[deploy.BEAT]
+    else:
+        with pytest.raises(ValueError, match=r"^deploy\.caps\.beat: a unit's memory cap has high above max$"):
+            _ = validated(HOST_CONFIG, host.document)
+
+
+@pytest.mark.parametrize("directive", ["MemoryHigh", "MemoryMax"])
+def test_a_worker_cap_also_set_in_the_service_map_is_refused(tmp_path: Path, directive: str) -> None:
+    """Two homes for the worker's cap: the unit would load whichever line systemd reads last."""
+    host = Host(tmp_path)
+    host.spec["service"] = {**host.spec["service"], directive: "4G"}
+    # Release A: the map alone still loads, so a configuration not yet moved to caps renders.
+    assert f"{directive}=4G" in deploy.units(host.config)[deploy.WORKER]
+    host.spec["caps"] = {"worker": CAPS["worker"]}
+    with pytest.raises(ValueError, match=rf"^deploy: caps\.worker and service both set {directive}$"):
+        _ = validated(HOST_CONFIG, host.document)
+    host.spec["caps"] = {"deploy": CAPS["deploy"]}  # only the worker has a service map
+    assert f"{directive}=4G" in deploy.units(host.config)[deploy.WORKER]

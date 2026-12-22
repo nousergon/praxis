@@ -334,6 +334,9 @@
       "additionalProperties": false,
       "description": "How `praxis deploy` installs this host: the one definition of the worker's identity, the\nrelease root (`releases/`, `venvs/`, `current`, `previous`, `activation.json`)\nand the units rendered from them.",
       "properties": {
+        "caps": {
+          "$ref": "#/$defs/UnitCaps"
+        },
         "group": {
           "minLength": 1,
           "title": "Group",
@@ -1066,6 +1069,45 @@
         "start_hour"
       ],
       "title": "SweepDaySettings",
+      "type": "object"
+    },
+    "UnitCap": {
+      "additionalProperties": false,
+      "description": "One unit's memory bounds: `high` throttles and reclaims (`MemoryHigh=`), `max` is the hard\nlimit past which the kernel kills it (`MemoryMax=`).",
+      "properties": {
+        "high": {
+          "pattern": "^(?:([1-9][0-9]*)([KMGT]?))(?![\\s\\S])",
+          "title": "High",
+          "type": "string"
+        },
+        "max": {
+          "pattern": "^(?:([1-9][0-9]*)([KMGT]?))(?![\\s\\S])",
+          "title": "Max",
+          "type": "string"
+        }
+      },
+      "required": [
+        "high",
+        "max"
+      ],
+      "title": "UnitCap",
+      "type": "object"
+    },
+    "UnitCaps": {
+      "additionalProperties": false,
+      "description": "The memory caps rendered into each unit `praxis deploy` installs; a unit without one renders\nnone.",
+      "properties": {
+        "beat": {
+          "$ref": "#/$defs/UnitCap"
+        },
+        "deploy": {
+          "$ref": "#/$defs/UnitCap"
+        },
+        "worker": {
+          "$ref": "#/$defs/UnitCap"
+        }
+      },
+      "title": "UnitCaps",
       "type": "object"
     },
     "WorkPolicySpec": {
