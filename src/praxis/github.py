@@ -456,18 +456,16 @@ def pull_state(transport: Transport, *, repo: str, number: int,
         return "closed"
     if state != "open":
         return "unknown"
-    queue = _merge_queue(transport, repo, number)
-    return "unknown" if queue == "unknown" else "ejected" if queue == "removed" else "open"
+    return "ejected" if _merge_queue(transport, repo, number) == "removed" else "open"
 
 
 def _merge_queue(transport: Transport, repo: str, number: int) -> str:
     """Where an open pull request stands with the branch's merge queue, from its timeline: `queued`
-    (the last queue event is an addition), `removed` (a removal), `never`, or `unknown`."""
-    try:  # Every page: a long-lived pull request's queue events can sit past the first 100.
-        events = [event for event in _pages(transport, f"/repos/{repo}/issues/{number}/timeline")
-                  if _is_dict(event)]
-    except GitHubError:
-        return "unknown"
+    (the last queue event is an addition), `removed` (a removal) or `never`."""
+    # Every page: a long-lived pull request's queue events can sit past the first 100. A failed or
+    # malformed read raises, so the item waits for the next pass rather than reading as unknown.
+    events = [event for event in _pages(transport, f"/repos/{repo}/issues/{number}/timeline")
+              if _is_dict(event)]
 
     def latest(name: str) -> str:
         return max((str(event.get("created_at") or "") for event in events

@@ -3827,3 +3827,21 @@ def test_a_merge_queue_entry_past_the_first_timeline_page_is_still_read() -> Non
         return {"state": "open", "head": {"sha": "b" * 40}}
 
     assert pull_state(transport, repo="example/project", number=7) == "ejected"
+
+
+@pytest.mark.parametrize("failure", ["raises", "malformed"])
+def test_an_unreadable_timeline_raises_so_the_item_retries_instead_of_parking(failure: str) -> None:
+    """Codex on #163 round 5: a transient timeline failure read as `unknown`, which parks the
+    item (`merge_unknown`) where no later pass reconciles it. A failed or malformed read raises,
+    so the ledger keeps the item at pending_merge and reads GitHub again (`RECONCILE_RETRY`)."""
+    from praxis.github import pull_state
+
+    def transport(method: str, path: str, body: object) -> object:
+        if "/timeline" in path:
+            if failure == "raises":
+                raise GitHubError("HTTP 503", 503)
+            return {"message": "Server Error"}
+        return {"state": "open", "head": {"sha": "b" * 40}}
+
+    with pytest.raises(GitHubError):
+        pull_state(transport, repo="example/project", number=7)
