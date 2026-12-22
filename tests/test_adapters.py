@@ -3810,3 +3810,20 @@ def test_required_status_and_check_run_pages_keep_the_expected_producer() -> Non
     assert red_checks(send, repo="example/project", sha="b" * 40,
                       required={RequiredCheck("trusted", 7), RequiredCheck("late-check", 7),
                                 RequiredCheck("legacy", None)}) == ["late-check", "legacy"]
+
+
+def test_a_merge_queue_entry_past_the_first_timeline_page_is_still_read() -> None:
+    """A pull request with more than 100 timeline events kept its merge-queue addition on a later
+    page; reading only the first page saw no queue and could mark a queued pull request superseded
+    while the queue could still land it. Every page is read."""
+    from praxis.github import pull_state
+
+    noise = [{"event": "commented", "created_at": "2026-01-01T00:00:00Z"}] * 100
+    pages = {1: noise, 2: [{"event": "removed_from_merge_queue", "created_at": "2026-01-01T00:05:00Z"}]}
+
+    def transport(method: str, path: str, body: object) -> object:
+        if "/timeline" in path:
+            return pages.get(int(path.rsplit("page=", 1)[1]), [])
+        return {"state": "open", "head": {"sha": "b" * 40}}
+
+    assert pull_state(transport, repo="example/project", number=7) == "ejected"

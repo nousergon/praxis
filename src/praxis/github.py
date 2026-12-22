@@ -463,10 +463,11 @@ def pull_state(transport: Transport, *, repo: str, number: int,
 def _merge_queue(transport: Transport, repo: str, number: int) -> str:
     """Where an open pull request stands with the branch's merge queue, from its timeline: `queued`
     (the last queue event is an addition), `removed` (a removal), `never`, or `unknown`."""
-    timeline = transport("GET", f"/repos/{repo}/issues/{number}/timeline?per_page=100", None)
-    if not _is_list(timeline):
+    try:  # Every page: a long-lived pull request's queue events can sit past the first 100.
+        events = [event for event in _pages(transport, f"/repos/{repo}/issues/{number}/timeline")
+                  if _is_dict(event)]
+    except GitHubError:
         return "unknown"
-    events = [event for event in timeline if _is_dict(event)]
 
     def latest(name: str) -> str:
         return max((str(event.get("created_at") or "") for event in events
