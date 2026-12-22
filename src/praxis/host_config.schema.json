@@ -1078,7 +1078,7 @@
     },
     "SpendLine": {
       "additionalProperties": false,
-      "description": "One model row's monthly dollar line (UTC calendar month) and where its reading is published.\n`provider_billing` reads one object of the provider's billed cents for the month;\n`expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line.",
+      "description": "One model row's monthly dollar line (UTC calendar month) and where its reading is published.\n`provider_billing` reads one object of the provider's billed cents for the month;\n`expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line;\n`own_receipts` reads nothing outside Praxis: valid only where Praxis's own receipts are the whole\nspend on the line, one routed chat row on Praxis's exclusive router credential (`_own_receipts`),\nso no other consumer spends on it and the row's receipts are the whole reading.",
       "properties": {
         "max_age_hours": {
           "exclusiveMinimum": 0,
@@ -1109,7 +1109,8 @@
         "source": {
           "enum": [
             "provider_billing",
-            "expense_rollup"
+            "expense_rollup",
+            "own_receipts"
           ],
           "title": "Source",
           "type": "string"
@@ -1117,7 +1118,6 @@
       },
       "required": [
         "source",
-        "reading",
         "monthly_line_usd",
         "reserve_usd",
         "max_age_hours"

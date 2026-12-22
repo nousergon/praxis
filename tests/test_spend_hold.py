@@ -10,9 +10,11 @@ from test_runner import HEAD, MODELS, Adapters
 from test_runner_ledger import issue
 from test_runner_ledger import ledger as ledger
 
+from praxis.budget import host_meters
 from praxis.ledger import Claim, Ledger
+from praxis.records import BudgetInputs, SpendLine
 from praxis.run import Runner
-from praxis.telemetry import Spool
+from praxis.telemetry import Spool, drain
 
 
 def meter(**changes: object) -> dict[str, Any]:
@@ -240,3 +242,60 @@ def test_a_share_below_one_request_still_lets_one_draft_send(ledger: Ledger) -> 
         grants.append(float(verdict["held_usd"]))
     assert grants == pytest.approx([1.01, 1.01, 0.38])
     assert sum(held(ledger)) == pytest.approx(2.4)  # never more than the line's headroom
+
+
+#: A row's own-receipts dollar line (`budget.own_receipts_meter`): 20 dollars this month.
+OWN_LINE: SpendLine = {"source": "own_receipts", "monthly_line_usd": 20.0, "reserve_usd": 0.0,
+                       "max_age_hours": 1}
+
+
+class Unpublished:
+    """A store holding no published reading: every read is refused."""
+
+    def read(self, url: str) -> bytes:
+        raise FileNotFoundError(url)
+
+    def keys(self, prefix: str) -> list[str]:
+        return []
+
+
+def own_meter(now: datetime) -> dict[str, Any]:
+    """The budget step's meter for the own-receipts line, with nothing published anywhere."""
+    inputs: BudgetInputs = {
+        "pacing": {"pace_cap_percent": 80, "pace_hours": 120, "daily_allowance_points": 7},
+        "plan_usage": "s3://fixture/plan.json",
+        "credit": {"snapshot": "s3://fixture/credit.json", "ceiling_microusd": 1, "period_start_day": 1},
+        "lines": {"own": OWN_LINE}}
+    return {**host_meters(inputs, Unpublished(), now)["own"], "next_call_usd": 0.5}
+
+
+def receipt(spool: Spool, n: int, cost: float) -> None:
+    spool.emit({"call_id": f"{n:032x}", "run_id": "r", "source": "praxis-gemini", "family": "google",
+                "step": "draft", "model": "chat-model", "status": "success",
+                "started_at": datetime.now(UTC).isoformat(), "cost_usd": cost})
+
+
+def test_an_own_receipts_line_stops_its_row_at_the_line(ledger: Ledger, tmp_path: Path) -> None:
+    """With no published reading, the row's own receipts in the period are the whole spend: below the
+    line it runs with the rest as headroom, at the line it stops."""
+    now = datetime.now(UTC)
+    own = own_meter(now)
+    assert own["spent_usd"] == 0.0 and own["observed_at"] == now.isoformat()
+    spool = Spool(tmp_path)
+    receipt(spool, 1, 12.0)
+    drain(ledger, tmp_path)
+    running = ledger.spend(own, source="praxis-gemini", daily_usd=100.0, now=now)
+    assert running["allowed"] is True and running["left_usd"] == pytest.approx(8.0)
+    receipt(spool, 2, 7.75)
+    drain(ledger, tmp_path)
+    stopped = ledger.spend(own, source="praxis-gemini", daily_usd=100.0, now=now)
+    assert (stopped["allowed"], stopped["reason"]) == (False, "period line reached")
+
+
+def test_an_unreadable_trace_table_stops_the_row(ledger: Ledger) -> None:
+    """The row's own spend is read from the trace table; unreadable, it is unknown, never headroom."""
+    now = datetime.now(UTC)
+    own = own_meter(now)
+    ledger.execute("ALTER TABLE nousergon.llm_trace_v1 RENAME TO llm_trace_unreadable")
+    verdict = ledger.spend(own, source="praxis-gemini", daily_usd=100.0, now=now)
+    assert (verdict["allowed"], verdict["reason"]) == (False, "unknown or invalid spend meter")

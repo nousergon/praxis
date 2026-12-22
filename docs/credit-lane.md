@@ -86,6 +86,15 @@ at its budget (`budget_stop`). Any other 429 (a rate limit, the router's cooldow
 its body, is handled as before. A route the router cannot resolve (the router down, its credential
 unreadable) or that Praxis refuses is the runner's: the item returns to ready and the lane holds.
 
+A `spend` row's line (`signals.budget.lines.<meter_key>`) reads a published figure of other
+consumers' spend (`provider_billing` or `expense_rollup`), or, with `source: own_receipts`, none: the
+reading is zero, observed when the budget step runs, and the row's own receipts in the line's UTC
+calendar month (`cost_usd_estimate` in `nousergon.llm_trace_v1`) are its whole spend. Use it only for
+an exclusive credential, where nothing but this row can spend on the line: configuration refuses it
+unless exactly one model row reads the line and that row is a `chat` row on the configured
+`router.credential_secret`. An unreadable trace table stops the row as an unknown meter. The line,
+period, reserve and `daily_usd` are read as for any other line.
+
 A row with a missing or unknown field refuses the whole table; a `spend` row's `daily_usd`, when
 present, must be a positive number. Any missing, stale or malformed meter field stops that model, and the reason is
 recorded in `praxis.sweep_day.budget_metrics.selection`.

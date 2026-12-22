@@ -139,6 +139,43 @@ def test_the_resolver_reads_the_operators_router_registry_never_a_state_root_def
     assert "a router credential is named by an identifier" in capsys.readouterr().err
 
 
+def own_receipts_host(tmp_path: Path, rows: dict[str, dict[str, Any]], router: bool = True) -> Path:
+    """A host whose `own` dollar line reads only Praxis's own receipts, read by `rows`."""
+    line = {"source": "own_receipts", "monthly_line_usd": 20.0, "reserve_usd": 0.0, "max_age_hours": 1}
+    budget = {"pacing": {"pace_cap_percent": 80, "pace_hours": 120, "daily_allowance_points": 7},
+              "plan_usage": f"s3://{FIXTURE}/plan.json",
+              "credit": {"snapshot": f"s3://{FIXTURE}/credit.json", "ceiling_microusd": 1,
+                         "period_start_day": 1},
+              "lines": {"own": line}}
+    adapters: dict[str, object] = {"timeout_seconds": 840}
+    if router:
+        adapters["router"] = {"base_url": "https://router.example.test", "credential_secret": "FIXTURE"}
+    models = {**cast(dict[str, Any], RUNNER["models"]), **rows}
+    return write(tmp_path, {**CONFIG, "signals": {"budget": budget}, "adapters": adapters,
+                            "runner": {**RUNNER, "models": models}})
+
+
+CHAT_ROW = {"family": "h", "transport": "chat", "meter": "spend", "meter_key": "own",
+            "visibility": ["public"], "target": "routed-model", "provider": "litellm", "max_tokens": 8192}
+
+
+@pytest.mark.parametrize(("rows", "router"), [
+    ({"a": CHAT_ROW, "b": CHAT_ROW}, True),
+    ({"a": {**CHAT_ROW, "transport": "credit"}}, True),
+    ({"a": CHAT_ROW}, False),
+    ({}, True),
+])
+def test_own_receipts_on_a_shared_line_or_off_the_routers_credential_is_refused(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], rows: dict[str, dict[str, Any]],
+        router: bool) -> None:
+    """Praxis's own receipts are the whole spend only on a line one routed chat row reads on Praxis's
+    own router credential; on a shared line each row would spend the other's credit unseen."""
+    assert host.main(["--config", str(own_receipts_host(tmp_path, {"a": CHAT_ROW})), "config", "check"]) == 0
+    capsys.readouterr()
+    assert host.main(["--config", str(own_receipts_host(tmp_path, rows, router)), "config", "check"]) == 1
+    assert "own_receipts line own must be the spend line of exactly one chat row" in capsys.readouterr().err
+
+
 def test_config_check_refuses_a_missing_commit_identity(
         tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     config = CONFIG.copy()

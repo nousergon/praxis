@@ -1673,30 +1673,35 @@ class Ledger:
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
                                  uncapped_until=uncapped_until)
         line = sorted({source, *line_sources})
-        with self._cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (",".join(line),))
-            own: list[float] = []
-            holds = 0.0  # The last query's: `source`'s own live holds.
-            for since, sources in ((start, line), (day_start, [source])):
-                cur.execute("""SELECT (SELECT coalesce(sum(coalesce(cost_usd_estimate,%s)),0)
-                      FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s) AS calls,
-                    (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
-                      WHERE hold_source=ANY(%s) AND lease_until>now()) AS holds""",
-                            (bound, sources, since, sources))
-                row = cur.fetchone()
-                holds = float(row["holds"]) if row is not None else 0.0
-                own.append(float(row["calls"]) + holds if row is not None else 0.0)
-            verdict = spend_allowed(meter, own[0], now, own_today=own[1], daily_usd=daily_usd,
-                                    uncapped_until=uncapped_until)
-            if hold is not None and verdict["allowed"] is True:
-                left, most = verdict["left_usd"], meter.get("max_call_usd")
-                # A draft's share is never below one worst-case request: else no slot could ever send.
-                floor = most if type(most) in (int, float) else 0.0
-                held = min(left, max((left + holds) / share, floor) if hold[1] is None else hold[1])
-                cur.execute("""UPDATE praxis.issue_ledger SET hold_source=%s,hold_usd=%s
-                    WHERE claim_token=%s AND holder=%s AND lease_until>now() RETURNING issue""",
-                            (source, 0.0 if verdict["uncapped"] else held, hold[0], ENGINE))
-                verdict["held_usd"] = held if cur.fetchall() else 0.0
+        try:
+            with self._cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (",".join(line),))
+                own: list[float] = []
+                holds = 0.0  # The last query's: `source`'s own live holds.
+                for since, sources in ((start, line), (day_start, [source])):
+                    cur.execute("""SELECT (SELECT coalesce(sum(coalesce(cost_usd_estimate,%s)),0)
+                          FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s) AS calls,
+                        (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
+                          WHERE hold_source=ANY(%s) AND lease_until>now()) AS holds""",
+                                (bound, sources, since, sources))
+                    row = cur.fetchone()
+                    holds = float(row["holds"]) if row is not None else 0.0
+                    own.append(float(row["calls"]) + holds if row is not None else 0.0)
+                verdict = spend_allowed(meter, own[0], now, own_today=own[1], daily_usd=daily_usd,
+                                        uncapped_until=uncapped_until)
+                if hold is not None and verdict["allowed"] is True:
+                    left, most = verdict["left_usd"], meter.get("max_call_usd")
+                    # A draft's share is never below one worst-case request: else no slot could ever send.
+                    floor = most if type(most) in (int, float) else 0.0
+                    held = min(left, max((left + holds) / share, floor) if hold[1] is None else hold[1])
+                    cur.execute("""UPDATE praxis.issue_ledger SET hold_source=%s,hold_usd=%s
+                        WHERE claim_token=%s AND holder=%s AND lease_until>now() RETURNING issue""",
+                                (source, 0.0 if verdict["uncapped"] else held, hold[0], ENGINE))
+                    verdict["held_usd"] = held if cur.fetchall() else 0.0
+        except psycopg2.Error:
+            # The trace table (or its lock) unreadable: the row's own spend is unknown, never headroom.
+            return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
+                                 uncapped_until=uncapped_until)
         return verdict
 
     def release(self, token: str) -> None:
