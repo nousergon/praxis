@@ -53,8 +53,10 @@ COLUMNS = {
     "credit_formerly_refused": BIG, "credit_former_refusals": JSONB, "red_line_drafts": BIG,
     "red_line_outcomes": JSONB, "lint_violations": BIG, "typing_violations": BIG, "cost_gate_findings": BIG,
     "intake_defaults": JSONB, "claim_to_landing_p50_s": FLOAT, "output_limit_hits": JSONB,
-    "stale_needs_fix": BIG, "family": JSONB, "alert_intake": JSONB,
+    "stale_needs_fix": BIG, "pending_unread_max_s": BIG, "family": JSONB, "alert_intake": JSONB,
 }
+#: Columns that keep the day's largest reading rather than the last pass's.
+DAY_MAX = frozenset({"pending_unread_max_s"})
 #: Stamped by `record`, or copied from the engine's daily record (`runner_metrics`).
 DERIVED = {"metrics_at": "timestamptz", "package_lines": BIG}
 SCHEMA = "".join(f"ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS {name} {kind};\n" for name, kind in (
@@ -125,6 +127,14 @@ QUERIES = {
     "pending": """SELECT repo||'#'||issue item, coalesce((SELECT max((h->>'at')::timestamptz)
           FROM jsonb_array_elements(history) h WHERE h->>'stage'='pending_merge'), updated_at) entered
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge' ORDER BY 2 LIMIT 1""",
+    #: Reaction latency: the longest any pull request at pending_merge has gone without GitHub
+    #: answering a claim pass's read (`Ledger.settle_merges` stamps `answered`; a failed read stamps
+    #: only its attempt), since it last entered the stage if never answered. A red check or a merge
+    #: is acted on no later than this after GitHub reports it.
+    "unread": """SELECT coalesce(max(extract(epoch FROM %s - coalesce((receipt->>'answered')::timestamptz,
+          (SELECT max((h->>'at')::timestamptz) FROM jsonb_array_elements(history) h
+            WHERE h->>'stage'='pending_merge'), updated_at))), 0) seconds
+        FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'""",
     #: The same, among Praxis's own pull requests handed to GitHub's auto-merge (no red line, no
     #: adoption): these merge with no person, so a long wait is a stuck merge, not a review.
     "pending_armed": """SELECT repo||'#'||issue item, coalesce((SELECT max((h->>'at')::timestamptz)
@@ -296,6 +306,8 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         if pending := rows(query, ENGINE):
             out[name] = minutes(now, pending[0]["entered"])
             detail[name] = f"Oldest {pending[0]['item']}, since {pending[0]['entered']}."
+    # A read stamped after this pass's instant is no wait at all.
+    out["pending_unread_seconds"] = max(0, round(cast(float, rows("unread", now, ENGINE)[0]["seconds"])))
     busy = rows("files_busy", ENGINE)
     out["files_busy"] = len({r["item"] for r in busy})
     if busy:
@@ -455,6 +467,7 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
         "red_line_outcomes": found["red_lines"],
         "output_limit_hits": found["output_limit_hits"], "intake_defaults": found["intake_defaults"],
         "stale_needs_fix": stale if type(stale) is int else None,
+        "pending_unread_max_s": found["pending_unread_seconds"],
         "family": {"families": found["families"], "budget_used_pct": found["budget_used_pct"]},
         "alert_intake": found.get("alert_intake")}
     columns = [f"praxis_{name}" for name in COLUMNS]
@@ -464,7 +477,8 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
             VALUES (%s,%s,'open',now(),now(),{",".join(["%s"] * len(columns))})
             ON CONFLICT (day) DO UPDATE SET praxis_metrics_at=now(),
               praxis_package_lines=(praxis.sweep_day.runner_metrics->>'package_lines')::bigint,
-              {",".join(f"{c}=EXCLUDED.{c}" for c in columns)}""",
+              {",".join(f"{c}=GREATEST(praxis.sweep_day.{c},EXCLUDED.{c})" if c.removeprefix("praxis_")
+                        in DAY_MAX else f"{c}=EXCLUDED.{c}" for c in columns)}""",
         (day, ledger.calendar.bounds(day)[0], *(
             None if values.get(name) is None else json.dumps(values[name], default=str) if kind == JSONB
             else values[name] for name, kind in COLUMNS.items())))

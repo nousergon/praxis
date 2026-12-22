@@ -341,8 +341,10 @@ def later() -> datetime:
 
 
 def requeue(ledger: Ledger, keys: list[tuple[str, int]], **kwargs: Any) -> int:
-    """`requeue_outcomes` at the test's current instant, counting the rows moved to ready."""
-    return ledger.requeue_outcomes(keys, now=kwargs.pop("now", datetime.now(UTC)),
+    """`requeue_outcomes` as an intake pass calls it, cut off at its own instant (by default the
+    test's current one), counting the rows moved to ready."""
+    now = kwargs.pop("now", datetime.now(UTC))
+    return ledger.requeue_outcomes(keys, now=now, before=kwargs.pop("before", now),
                                    environment=kwargs.pop("environment", ""), **kwargs).ready
 
 
@@ -419,13 +421,17 @@ def test_spec_blocked_refresh_rolls_back_if_the_ready_transition_fails(ledger: L
     assert row["stage"] == "needs_fix" and row["specification"] == current.specification()
 
 
-def test_a_failure_in_the_current_sweep_day_waits_for_the_next_day_to_requeue(ledger: Ledger) -> None:
-    # 2026-12-07: a same-day requeue left 14 of 34 claims in ready, counted unresolved.
+def test_a_retry_failure_is_requeued_by_the_next_pass_not_held_to_the_next_sweep_day(ledger: Ledger) -> None:
+    """2026-12-22: a draft refused at 19:01Z was re-claimed at 19:30Z. A retry is requeued by the
+    first pass after it was written, whatever the sweep day; one written during the pass (after its
+    cutoff) waits for the next pass."""
     ledger.admit(issue())
+    cutoff = datetime.now(UTC)
     ledger.advance(_must_claim(ledger), "needs_fix", reason="draft: ValueError")
-    assert requeue(ledger, [("example/project", 1)], reason="retry") == 0
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=cutoff) == 0
     assert ledger.get("example/project", 1)["stage"] == "needs_fix"
-    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+    assert requeue(ledger, [("example/project", 1)], reason="retry") == 1
+    assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
 CHECKS_FAILURE = "draft refused before push: draft checks red: tests red | failing: test_total"

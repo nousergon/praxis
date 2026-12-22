@@ -114,6 +114,11 @@ UNCERTAIN = {"land": LANDING_UNCERTAIN,
 #: A land step opens pull requests, so the adapter must also answer `state`: without it every item
 #: would wait at `pending_merge` with no signal. Refused at startup, never left waiting.
 NO_STATE_STEP = "land opens pull requests but no state step settles them"
+#: A claim pass reads a pending pull request only when no pass read it within this many seconds.
+#: Serve wakes every idle slot while pull requests wait (`host.tick`); without this each woken slot
+#: would read every one of them, so GitHub calls grew with the slot count. Below serve's in-flight
+#: cadence (`records.Cadence`), so each of its passes still reads each pull request once.
+READ_AGAIN_SECONDS = 30
 
 
 def source_lines(paths: list[Path]) -> int:
@@ -1233,12 +1238,13 @@ class Runner:
                 raise ReplacementRefused(record)
         return filed.model_dump(mode="json")
 
-    def reconcile(self, inspect: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, int]:
+    def reconcile(self, inspect: Callable[[dict[str, Any]], dict[str, Any]] | None = None, *,
+                  read_again_seconds: float = 0) -> dict[str, int]:
         """Settle every landing from the operator's `state` step: first each landing parked as
         uncertain that recorded its intent, found again by branch (`Ledger.resolve_landings`); then
-        each pull request waiting at `pending_merge`, where merged lands it, a closed or ejected
-        pull request is needs_fix and an unknown state is a refusal. Absent the step, nothing is
-        settled and the items keep waiting."""
+        each pull request waiting at `pending_merge` not read within `read_again_seconds`, where
+        merged lands it, a closed or ejected pull request is needs_fix and an unknown state is a
+        refusal. Absent the step, nothing is settled and the items keep waiting."""
         if "state" not in getattr(self.adapters, "commands", {}):
             return {}
 
@@ -1250,7 +1256,7 @@ class Runner:
             return self.adapters.invoke("state", payload)
 
         resolved = self.ledger.resolve_landings(find)
-        settled = self.ledger.settle_merges(inspect or native_state)
+        settled = self.ledger.settle_merges(inspect or native_state, read_again_seconds=read_again_seconds)
         return {**settled, **{f"landing_{key}": count for key, count in resolved.items()}}
 
     def open_redesign(self, repo: str, issue: int, epoch: int) -> int:
@@ -1267,7 +1273,7 @@ class Runner:
         return replacement
 
     def once(self) -> str:
-        self.reconcile()
+        self.reconcile(read_again_seconds=READ_AGAIN_SECONDS)
         self.ledger.open_redesign(self.open_redesign)
         picked = self.pick()
         if isinstance(picked, str):
@@ -1303,7 +1309,7 @@ class Runner:
             self.release(claim, outcome)
         if outcome == "needs_fix":
             self.ledger.open_redesign(self.open_redesign, token=claim.token)
-        if outcome == "pending_merge" and self.reconcile():
+        if outcome == "pending_merge" and self.reconcile(read_again_seconds=READ_AGAIN_SECONDS):
             row = self.ledger.get(claim.repo, claim.issue)
             if row["stage"] in ("landed", "needs_fix"):
                 outcome = str(row["stage"])

@@ -421,6 +421,25 @@ def test_only_an_unambiguous_clean_status_refusal_merges_now(
     assert not [call for call in github.calls if call[0] == "PUT"]
 
 
+@pytest.mark.parametrize("github", [
+    # Green under classic protection, handed to auto-merge and merged now: the most calls.
+    FakeGitHub(state="open", rules=(), classic=("checks",), runs=(("checks", "success"),),
+               mergeable_now=True),
+    FakeGitHub(state="open", rules=(), classic=("checks",), auto_merge_on=True,
+               runs=(("checks", "failure"),)),  # red: auto-merge turned off
+    FakeGitHub(state="open", auto_merge_on=True, runs=()),  # checks pending
+], ids=["green", "red", "pending"])
+def test_a_pending_pull_request_read_makes_at_most_the_calls_serve_budgets(
+        repository: Repository, github: FakeGitHub) -> None:
+    """Serve stretches its in-flight cadence by `host.PULL_READ_CALLS` per pull request awaiting
+    GitHub; a read that grew past it would spend the installation's rate limit unbudgeted."""
+    from praxis import host
+    adapter, _, _ = repository
+    adapter.github = github
+    adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True, "head": "b" * 40})
+    assert 0 < len(github.calls) <= host.PULL_READ_CALLS
+
+
 def test_the_state_step_reads_the_pull_request_once(repository: Repository) -> None:
     adapter, _, _ = repository
     github = FakeGitHub(state="open")

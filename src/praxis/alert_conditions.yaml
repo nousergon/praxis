@@ -112,6 +112,13 @@ pending-merge-armed-stuck:
   action: A Praxis pull request handed to auto-merge has waited 6 h. Open the oldest one and read its
     failing or missing required check; if the failure is outside the change, fix the base, then update
     its branch; if it is the change's own, close it and requeue the item for a redraft.
+pending-unread:
+  metric: pending_unread_seconds
+  above: 2700
+  dedup_minutes: 360
+  action: A pull request awaiting GitHub has gone 45 min without a claim pass reading it, so its red
+    check or merge is not acted on. Check that serve is passing (praxis-pass log lines) and that some
+    drafting lane has a running slot to wake.
 praxis-stalled:
   metric: stall_minutes
   at_least: 180

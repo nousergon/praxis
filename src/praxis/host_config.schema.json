@@ -279,6 +279,25 @@
       "title": "BudgetInputs",
       "type": "object"
     },
+    "Cadence": {
+      "additionalProperties": false,
+      "description": "How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are\nthe defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one\nwas just requeued, serve passes every `in_flight_seconds`, stretched so those passes' GitHub\ncalls stay under `github_calls_per_hour`; an idle queue keeps the idle tick. The floor is twice\nthe claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads each pull\nrequest; the ceiling is the idle tick, which every pass falls back to.",
+      "properties": {
+        "github_calls_per_hour": {
+          "minimum": 1,
+          "title": "Github Calls Per Hour",
+          "type": "integer"
+        },
+        "in_flight_seconds": {
+          "maximum": 1800,
+          "minimum": 60,
+          "title": "In Flight Seconds",
+          "type": "integer"
+        }
+      },
+      "title": "Cadence",
+      "type": "object"
+    },
     "CommitIdentity": {
       "additionalProperties": false,
       "description": "The display name and GitHub noreply email Git uses for commits on this host.",
@@ -1184,6 +1203,9 @@
   "properties": {
     "adapters": {
       "$ref": "#/$defs/AdapterSettings"
+    },
+    "cadence": {
+      "$ref": "#/$defs/Cadence"
     },
     "commit_identity": {
       "$ref": "#/$defs/CommitIdentity"

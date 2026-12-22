@@ -124,8 +124,9 @@ def test_release_golden(ledger: Ledger, repository: Repository) -> None:
             assert isinstance(entry["evidence"]["seconds"], (int, float))
             entry["evidence"]["seconds"] = "<duration>"
     receipt = row["receipt"]
-    assert datetime.fromisoformat(receipt["inspected"]).tzinfo is not None
-    receipt["inspected"] = "<time>"
+    for stamp in ("inspected", "answered"):
+        assert datetime.fromisoformat(receipt[stamp]).tzinfo is not None
+        receipt[stamp] = "<time>"
     actual = {"stage": row["stage"], "history": history, "receipt": receipt,
               "reviewed_sha": row["reviewed_sha"]}
     normalized = json.dumps(actual).replace(head, "<head>").replace(base, "<base>")
