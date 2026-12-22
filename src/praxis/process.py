@@ -494,10 +494,17 @@ def work(cycle: Callable[[], str | Rested], *, lane: str, stop: Callable[[], boo
          wait: Callable[[float | None], object], clear: Callable[[], None],
          log: Callable[[str, dict[str, object]], None], clock: Callable[[], float] = time) -> None:
     """One worker slot: run a claim pass, then the next at once when it carried work, or rest per
-    `PAUSES`, and at least until GitHub's retry time when the pass names one. `clear` runs before
-    each pass, so a wake sent during a pass ends the rest after it. A failed pass records a summary
-    and logs a masked traceback."""
+    `PAUSES`. `clear` runs before each pass, so a wake sent during a pass ends the rest after it.
+    A pass that names GitHub's retry time sets a deadline no wake ends: until it, the slot only waits
+    (a wake re-arms the wait), so no pass calls GitHub before GitHub said to; only `stop` ends it
+    sooner. A failed pass records a summary and logs a masked traceback."""
+    deadline: float | None = None
     while not stop():
+        if deadline is not None and (left := deadline - clock()) > 0:
+            clear()
+            wait(left)
+            continue
+        deadline = None
         clear()
         fields: dict[str, object] = {}
         until: float | None = None
@@ -513,6 +520,7 @@ def work(cycle: Callable[[], str | Rested], *, lane: str, stop: Callable[[], boo
         log(outcome, fields)
         rest = PAUSES.get(outcome)
         if until is not None:
+            deadline = until
             rest = max(rest or 0.0, until - clock())
         if outcome in PAUSES or until is not None:
             wait(rest)
