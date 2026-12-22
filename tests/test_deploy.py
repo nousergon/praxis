@@ -263,6 +263,24 @@ def test_a_held_release_stays_held_when_its_configuration_returns(tmp_path: Path
     assert (held / ".held").exists()
 
 
+def test_a_held_release_whose_hold_is_cleared_after_its_venv_was_pruned_is_built_again(
+        tmp_path: Path) -> None:
+    """A held release with its own host lock keeps only its mark once pruned; clearing the hold
+    rebuilds it, never qualifies through a dangling virtualenv link."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.lock, host.fail_once = "b" * 40, b"lock-2", {" health"}
+    assert host.deploy()[0] == "error"
+    held = host.release("b" * 40)
+    host.commit, host.lock = "a" * 40, b"lock-1"
+    assert host.deploy() == ("ok", "0", "a" * 40)
+    assert [entry.name for entry in held.iterdir()] == [".held"]
+    (held / ".held").unlink()
+    host.commit, host.lock = "b" * 40, b"lock-2"
+    assert host.deploy() == ("ok", "1", "b" * 40)
+    assert deploy.complete(host.release("b" * 40))
+
+
 def test_an_unchanged_head_with_a_stopped_or_stalled_worker_reports_failure_not_ok(
         tmp_path: Path) -> None:
     host = Host(tmp_path)

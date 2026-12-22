@@ -260,6 +260,14 @@ def units(config: HostConfigSpec) -> dict[str, str]:
     }
 
 
+def complete(release: Path) -> bool:
+    """Whether `release` holds everything `build` stages: its configuration, its rendered units and
+    a virtualenv link that still resolves (prune removes the venv of a release it keeps only as a
+    held mark)."""
+    return ((release / "config").is_dir() and (release / "systemd").is_dir()
+            and (release / "venv" / "bin").is_dir())
+
+
 def swap(link: Path, target: Path) -> None:
     """Point `link` at `target` atomically and durably: a rename over the old link, then the
     directory synced so the rename survives a power loss."""
@@ -532,9 +540,20 @@ class Deployer:
         root = Path(self.spec["root"])
         keep = {release for release in (linked(root / "current"), linked(root / "previous")) if release}
         for old in (root / "releases").iterdir():
-            held = len(old.name) == DIGEST_LENGTH and (old / ".held").exists()
-            if old not in keep and not held:
-                shutil.rmtree(old)
+            if old in keep:
+                continue
+            if len(old.name) == DIGEST_LENGTH and (old / ".held").exists():
+                # Only the mark is kept: its venv is pruned below, so a release whose hold is
+                # cleared is incomplete and `deploy` builds it again (`complete`).
+                for entry in old.iterdir():
+                    if entry.name == ".held":
+                        continue
+                    if entry.is_symlink() or not entry.is_dir():
+                        entry.unlink()
+                    else:
+                        shutil.rmtree(entry)
+                continue
+            shutil.rmtree(old)
         venvs = {(release / "venv").resolve() for release in keep}
         for old in (root / "venvs").iterdir():
             if old not in venvs:
@@ -561,7 +580,8 @@ class Deployer:
             self.log("release", "held", commit=commit, release=release.name)
             return "error", f"{head} held after a failed activation"
         if (current := linked(root / "current")) != release:
-            if not release.exists():
+            if not complete(release):
+                shutil.rmtree(release, ignore_errors=True)
                 self.build(release, config, pin)
             self.qualify(release)
             record = Activation(release, current, linked(root / "previous"),
