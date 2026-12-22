@@ -974,6 +974,34 @@ def test_a_merged_pull_request_lands_the_item_only_after_github_reports_it(ledge
                           (row["claim_token"],))[0]["outcome"] == "landed"
 
 
+def test_a_head_githubs_update_branch_made_is_recorded_and_the_item_keeps_waiting(ledger: Ledger) -> None:
+    """2026-12-22: an own pull request updated from its base gets a new head (GitHub's merge
+    commit), and a ledger pinned to the old one read it unknown on every pass. A followed head the
+    state step returns becomes the receipt's head; the wait, its age and its history are kept, and
+    the next pass is given the new head. An unknown answer's head is never recorded."""
+    old, new = "a" * 40, "c" * 40
+    ledger.admit(issue(1))
+    claim = _must_claim(ledger)
+    ledger.advance(claim, "drafted", head=old)
+    ledger.advance(claim, "reviewed", head=old)
+    ledger.pending_merge(claim, head=old, pull=7, receipt={"repo": "example/project", "head": old})
+    before = ledger.get("example/project", 1)
+    assert ledger.settle_merges(lambda _receipt: {"state": "unknown", "head": "d" * 40})["unknown"] == 1
+    ledger.execute("UPDATE praxis.issue_ledger SET stage='pending_merge' WHERE issue=1 RETURNING issue")
+    seen: list[str] = []
+
+    def inspect(receipt: dict[str, Any]) -> dict[str, Any]:
+        seen.append(receipt["head"])
+        return {"state": "open", "head": new}
+
+    assert ledger.settle_merges(inspect)["open"] == 1
+    ledger.settle_merges(inspect)
+    row = ledger.get("example/project", 1)
+    assert seen == [old, new] and row["stage"] == "pending_merge" and row["receipt"]["head"] == new
+    assert [(move["from"], move["to"]) for move in row["receipt"]["followed"]] == [(old, new)]
+    assert row["history"][: len(before["history"])] == before["history"]
+
+
 def test_long_waiting_merges_never_starve_a_newer_one_of_its_handoff(ledger: Ledger) -> None:
     """The merge handoff runs only on the rows a pass reads, oldest wait first, so a full page of
     long waits kept every newer landing unread (2026-12-19 review): the least recently read go

@@ -1226,6 +1226,10 @@ class Ledger:
                     state, why = "retry", type(exc).__name__
                     if re.fullmatch(r"HTTP [1-5][0-9]{2}", str(exc)):
                         why = str(exc)
+                followed = status.get("head")
+                if (not adoption and state not in ("unknown", "retry") and isinstance(followed, str)
+                        and SHA.fullmatch(followed) and followed != receipt.get("head")):
+                    self._follow_head(row, str(receipt.get("head")), followed)
                 if adoption and state == "adopt_refreshed":
                     head = status.get("head")
                     if isinstance(head, str) and SHA.fullmatch(head) and head != adoption["head"]:
@@ -1274,6 +1278,20 @@ class Ledger:
                 why = f"pull request state unknown: {why or state}"
                 counts["unknown"] += self._settle_merge(row, "needs_fix", why, "unknown")
         return counts
+
+    def _follow_head(self, row: dict[str, Any], previous: str, head: str) -> None:
+        """Record the head GitHub's update-branch made (`github.updated_head`) as the pull request's
+        head, with the move in the receipt's `followed` list. The item keeps waiting, and the
+        wait's age, its history and its run are left alone. A receipt whose head is no longer
+        `previous` was changed by another pass and is left as it is."""
+        self._execute("""
+            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('head',%s::text,
+              'followed',coalesce(receipt->'followed','[]'::jsonb) || jsonb_build_array(
+                jsonb_build_object('from',%s::text,'to',%s::text,'at',now())))
+            WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
+              AND receipt->>'head'=%s
+            RETURNING issue""", (head, previous, head, row["repo"], row["issue"], ENGINE,
+                                 row["claim_token"], previous))
 
     def _inspected(self, row: dict[str, Any]) -> None:
         """Stamp a waiting pull request as read this pass, so the next pass reads the least recently

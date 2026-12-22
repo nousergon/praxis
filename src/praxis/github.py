@@ -551,23 +551,78 @@ def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
         return {"state": "adopt_conflicted"} if conflicted else {}
     if before_update is not None:
         before_update(head)
+    new_head = update_branch(transport, repo=repo, number=adoption["pull"], head=head)
+    if new_head is None:
+        return {"state": "open"}
+    if new_head == head:
+        return {"state": "adopt_conflicted"}
+    if before_update is not None:
+        before_update(new_head)
+    return {"state": "adopt_refreshed", "head": new_head}
+
+
+def update_branch(transport: Transport, *, repo: str, number: int, head: str) -> str | None:
+    """Ask GitHub to merge the base into a pull request's branch: its update-branch operation pinned
+    to `head` (`expected_head_sha`), so a head pushed after the caller's read is never updated;
+    GitHub refuses that with 422. None when GitHub accepted (202: it merges asynchronously, so the
+    new head is read on a later pass). After a 422, the head a fresh read shows: `head` itself when
+    GitHub did not update it, another when the head had moved. A 422 whose fresh read names no
+    head raises."""
     try:
-        transport("PUT", f"/repos/{repo}/pulls/{adoption['pull']}/update-branch",
-                  {"expected_head_sha": head})
+        transport("PUT", f"/repos/{repo}/pulls/{number}/update-branch", {"expected_head_sha": head})
     except GitHubError as exc:
         if exc.status != 422:
             raise
-        current = transport("GET", f"/repos/{repo}/pulls/{adoption['pull']}", None)
+        current = transport("GET", f"/repos/{repo}/pulls/{number}", None)
         moved = current.get("head") if _is_dict(current) else None
         new_head = moved.get("sha") if _is_dict(moved) else None
         if not isinstance(new_head, str) or not SHA.fullmatch(new_head):
             raise GitHubError("HTTP 422", 422) from None
-        if new_head == head:
-            return {"state": "adopt_conflicted"}
-        if before_update is not None:
-            before_update(new_head)
-        return {"state": "adopt_refreshed", "head": new_head}
-    return {"state": "open"}
+        return new_head
+    return None
+
+
+def update_behind(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
+                  head: str) -> bool:
+    """Update a Praxis pull request that waits `behind` its base (2026-12-22: one sat armed for
+    auto-merge for hours behind a base that requires up-to-date branches, its required check red
+    for a cause since fixed on the base; GitHub's auto-merge never updates a branch, and with no
+    new push nothing re-ran). Only an open, non-draft pull request at its recorded `head` whose
+    `mergeable_state` is `behind` is updated, through `update_branch`. True when the head will move
+    or has moved (GitHub accepted, or a 422's fresh read shows another head): the caller then makes
+    no terminal decision from the old head's checks, and the next pass reads the new head. False
+    when nothing was asked, or GitHub refused and the head did not move: a real conflict reads
+    `dirty` and `supersede_conflict` owns it, while a stale `behind` read also answers 422, so the
+    caller grades the head as it is."""
+    source = pull.get("head")
+    if (pull.get("state") != "open" or pull.get("draft") is not False
+            or pull.get("mergeable_state") != "behind"
+            or not _is_dict(source) or source.get("sha") != head):
+        return False
+    return update_branch(transport, repo=repo, number=number, head=head) != head
+
+
+def update_parent(transport: Transport, *, repo: str, pull: dict[str, Any], head: str) -> str | None:
+    """The base commit GitHub's update-branch merged, when the pull request's head moved from the
+    recorded `head` by a commit shaped like that merge: exactly two parents, `head` first, then a
+    commit the base branch contains. None otherwise. The shape is provenance only: the caller
+    proves the content (`adapters.update_merge_refusal`) before following the head."""
+    source, target = pull.get("head"), pull.get("base")
+    new = source.get("sha") if _is_dict(source) else None
+    base = target.get("ref") if _is_dict(target) else None
+    if (not isinstance(new, str) or not SHA.fullmatch(new) or new == head
+            or not isinstance(base, str) or not base):
+        return None
+    commit = transport("GET", f"/repos/{repo}/commits/{new}", None)
+    parents = commit.get("parents") if _is_dict(commit) else None
+    shas = [row.get("sha") for row in parents if _is_dict(row)] if _is_list(parents) else []
+    if len(shas) != 2 or shas[0] != head or not isinstance(shas[1], str) or not SHA.fullmatch(shas[1]):
+        return None
+    spec = urllib.parse.quote(f"{shas[1]}...{base}", safe="/.")
+    compared = transport("GET", f"/repos/{repo}/compare/{spec}", None)
+    if not _is_dict(compared) or compared.get("status") not in ("ahead", "identical"):
+        return None
+    return shas[1]
 
 
 #: The longest found-done comment Praxis posts (GitHub's own limit is 65,536 characters).

@@ -209,6 +209,32 @@ def test_an_engine_with_nothing_ready_pages_the_stall_from_its_last_landing(ledg
     assert detail["stall_minutes"].startswith("Nothing is ready")
 
 
+@pytest.mark.parametrize(("receipt", "armed"), [
+    ({"auto_merge": True}, True), ({"auto_merge": False}, False),
+    ({"auto_merge": True, "reviewed_red_line": True}, False)])
+def test_an_armed_pull_request_stuck_at_pending_merge_pages_after_six_hours(
+        ledger: Ledger, receipt: dict[str, Any], armed: bool) -> None:
+    """2026-12-22: an own pull request handed to auto-merge sat at pending_merge for over five hours
+    behind its base and nothing paged: the only pending-merge alarm waits three days, sized for
+    red lines that wait on a person. The armed age is its own signal, paged at six hours."""
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue(1))
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=7, receipt={"repo": "example/project", **receipt})
+    found, detail = metrics.facts(ledger, datetime.now(UTC) + timedelta(hours=6), {}, {})
+    assert 359 <= cast(int, found["pending_merge_oldest_minutes"]) <= 361
+    paged = keys(default_conditions(), found)
+    if armed:
+        assert 359 <= cast(int, found["pending_merge_armed_oldest_minutes"]) <= 361
+        assert detail["pending_merge_armed_oldest_minutes"].startswith("Oldest example/project#1, since")
+        assert "pending-merge-armed-stuck" in paged
+    else:
+        assert found["pending_merge_armed_oldest_minutes"] == 0 and "pending-merge-armed-stuck" not in paged
+
+
 def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(ledger: Ledger) -> None:
     """Work ready for four hours with no landing pages the stall from the ledger alone (no state
     carried between ticks), the sweep day's columns are written, and the page names the alert."""

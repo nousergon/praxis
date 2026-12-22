@@ -292,6 +292,24 @@ list in Praxis's configuration. A branch that requires none is refused as unknow
 handed to auto-merge, since GitHub would merge it unchecked. A read that raised answered nothing: the item keeps waiting with
 `reconcile retry: <error class>` as its reason and the next pass reads GitHub again, so an
 outcome is always read, never inferred from a failed read.
+GitHub's auto-merge never updates a branch. So when an own pull request that was handed to
+auto-merge (no red line, no adoption) waits `behind` a base that requires up-to-date branches,
+the state step updates it. It uses GitHub's update-branch, pinned to the recorded head
+(`github.update_behind`, the same `update_branch` call adoption uses), and it does this before
+any terminal decision based on the old head's checks. That old head's red check may come from a
+cause the base has since fixed. A red line is never updated or followed, because its approval
+is tied to its exact head. The moved head is followed only when it is GitHub's merge
+(`adapters.follow_update`), which is checked in two ways:
+
+- Provenance: the commit has exactly two parents, the first is the recorded head, and the base
+  contains the second (`github.update_parent`).
+- Content: in the repository's checkout, `git merge-tree --write-tree` (Git 2.38 or later)
+  merges the two parents cleanly into exactly the moved head's tree.
+
+The ledger records a followed head as the receipt's `head` (the move kept in `followed`), and the
+item keeps waiting. Any other moved head stays unknown, with its reason. An own pull request
+handed to auto-merge that waits 6 hours pages `pending-merge-armed-stuck`
+(`pending_merge_armed_oldest_minutes`); any wait of 3 days pages `pending-merge-stuck`.
 Configure the draft command with workspace sandboxing and without network/production credentials.
 The reviewer uses the API key named by key_env and returns pass/findings with a reason.
 A review is only an input to the deterministic gates, never permission to widen authority.

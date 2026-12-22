@@ -92,6 +92,13 @@ pending-merge-stuck:
   dedup_minutes: 360
   action: Open the oldest pull request. If it merged, read the tracker close retry lines in the praxis
     service journal and fix the close; otherwise unblock or close the pull request.
+pending-merge-armed-stuck:
+  metric: pending_merge_armed_oldest_minutes
+  at_least: 360
+  dedup_minutes: 360
+  action: A Praxis pull request handed to auto-merge has waited 6 h. Open the oldest one and read its
+    failing or missing required check; if the failure is outside the change, fix the base, then update
+    its branch; if it is the change's own, close it and requeue the item for a redraft.
 praxis-stalled:
   metric: stall_minutes
   at_least: 180

@@ -96,6 +96,12 @@ class FakeGitHub:
         self.on_disable = ""
         #: Whether the merge queue holds the open pull request (its timeline's last queue event).
         self.queued = True
+        #: GitHub's `mergeable_state`; update-branch's answer (accepted, or 422 refused); commits by
+        #: SHA; and three-dot comparisons by their `base...head` spec.
+        self.mergeable_state: str | None = None
+        self.update_refused = False
+        self.commits: dict[str, object] = {}
+        self.compares: dict[str, object] = {}
 
     def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
         self.calls.append((method, path, body))
@@ -135,6 +141,14 @@ class FakeGitHub:
                 "autoMergeRequest": {"enabledAt": "2026-01-01T00:00:00Z"}}}}}
         if method == "PUT" and path == f"/repos/example/project/pulls/{self.PULL}/merge-async":
             return {"status": "enqueued"}
+        if method == "PUT" and path == f"/repos/example/project/pulls/{self.PULL}/update-branch":
+            if self.update_refused:
+                raise GitHubError("HTTP 422", 422)
+            return {"message": "Updating pull request branch."}
+        if method == "GET" and path.startswith("/repos/example/project/commits/") and "/" not in path[31:]:
+            return self.commits.get(path.rsplit("/", 1)[1], {})
+        if method == "GET" and path.startswith("/repos/example/project/compare/"):
+            return self.compares.get(path.rsplit("/compare/", 1)[1], {})
         if method == "GET" and "/timeline" in path:
             if not self.queued and self.state != "ejected":
                 return []
@@ -156,7 +170,7 @@ class FakeGitHub:
         if method == "GET" and "/pulls/" in path:
             merged = self.state == "merged"
             return {"state": "closed" if self.state == "closed" else "open", "merged": merged,
-                    "mergeable": self.mergeable,
+                    "mergeable": self.mergeable, "mergeable_state": self.mergeable_state, "draft": False,
                     "merged_at": "2026-01-01T00:02:00Z" if merged else None, "node_id": "PR_node7",
                     "auto_merge": self.auto_merge, "head": {"sha": self.head}, "base": {"ref": "main"}}
         return {}
@@ -289,3 +303,38 @@ def public_only(adapter: GitAdapters) -> dict[str, Any]:
     p = payload()
     p["specification"] = {**p["specification"], "target_repo": "example/project"}
     return p
+
+
+def update_merge(remote: Path, work: Path, variant: str = "true") -> tuple[str, str, str]:
+    """A reviewed head `H`, the base commit `U` GitHub's update-branch merges into it, and the
+    moved head `M` pushed as the pull request's head (`refs/pull/7/head`), with `U` as the remote's
+    `main`. Both sides change `shared.txt` (different lines) and each adds a file of its own.
+    `variant`: `true` is the real merge; `both_sides` gives the path both sides changed other
+    content than the merge; `dropped` keeps the reviewed tree, dropping the base's own changes."""
+    subprocess.run(["git", "clone", "-q", str(remote), str(work)], check=True, capture_output=True)
+    git(work, "config", "user.email", "test@example.invalid")
+    git(work, "config", "user.name", "Test")
+    git(work, "checkout", "-q", "-B", "main", "origin/main")
+    (work / "shared.txt").write_text("1\n2\n3\n4\n5\n")
+    git(work, "add", ".")
+    git(work, "commit", "-qm", "fork point")
+    git(work, "checkout", "-q", "-b", "feature")
+    (work / "shared.txt").write_text("one\n2\n3\n4\n5\n")
+    (work / "change.py").write_text("x = 1\n")
+    git(work, "add", ".")
+    git(work, "commit", "-qm", "change")
+    head = git(work, "rev-parse", "HEAD")
+    git(work, "checkout", "-q", "main")
+    (work / "shared.txt").write_text("1\n2\n3\n4\nfive\n")
+    (work / "base.py").write_text("y = 1\n")
+    git(work, "add", ".")
+    git(work, "commit", "-qm", "base")
+    upstream = git(work, "rev-parse", "HEAD")
+    git(work, "checkout", "-q", "feature")
+    git(work, "merge", "-q", "--no-edit", *(["-s", "ours"] if variant == "dropped" else []), upstream)
+    if variant == "both_sides":
+        (work / "shared.txt").write_text("one\n2\nslipped in\n4\nfive\n")
+        git(work, "commit", "-q", "--amend", "--no-edit", "-a")
+    moved = git(work, "rev-parse", "HEAD")
+    git(work, "push", "-q", "origin", f"{upstream}:refs/heads/main", f"{moved}:refs/pull/7/head")
+    return head, upstream, moved
