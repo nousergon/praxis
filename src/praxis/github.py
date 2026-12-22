@@ -21,8 +21,12 @@ from praxis.records import COMPLEXITIES, REPO, SHA, Complexity, FiledIssue, File
 #: The public GitHub REST endpoint. A private deployment may name another one in its config.
 API = "https://api.github.com"
 #: A pull request's merge state as the ledger acts on it. `open` is still waiting; `checks_red` (a
-#: required check failed) and `unknown` are refusals, never a landing.
-PullState = Literal["merged", "closed", "ejected", "checks_red", "open", "unknown"]
+#: required check failed) and `unknown` are refusals, never a landing; `conflicted` was closed as
+#: superseded because it could not take its base (`conflicted`).
+PullState = Literal["merged", "closed", "ejected", "checks_red", "conflicted", "open", "unknown"]
+#: The comment that closes a pull request which conflicts with its base, and marks it as closed by
+#: Praxis, so a pass whose answer was lost after the close still reads it as conflicted.
+SUPERSEDED = "superseded: merge_conflicted"
 #: One GitHub call: method, path, optional JSON body; the decoded JSON answer or an empty mapping.
 Transport = Callable[[str, str, dict[str, Any] | None], object]
 
@@ -463,6 +467,24 @@ def pull_state(transport: Transport, *, repo: str, number: int,
 
     removed, added = latest("removed_from_merge_queue"), latest("added_to_merge_queue")
     return "ejected" if removed and removed >= added else "open"
+
+
+def conflicted(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
+               state: PullState) -> bool:
+    """Whether a Praxis pull request conflicts with its base, closing it if so. An open one GitHub
+    reports unmergeable (`mergeable` false or `mergeable_state` dirty; null is not yet computed, so
+    it waits) can never merge and must not merge beside its redraft: it is commented `SUPERSEDED`
+    and closed, its branch kept. A closed one carrying that comment was closed here by a pass whose
+    answer was lost. Read before the required checks, which say nothing about a conflict."""
+    if state == "open":
+        if pull.get("mergeable") is not False and pull.get("mergeable_state") != "dirty":
+            return False
+        transport("POST", f"/repos/{repo}/issues/{number}/comments", {"body": SUPERSEDED})
+        transport("PATCH", f"/repos/{repo}/pulls/{number}", {"state": "closed"})
+        return True
+    return state == "closed" and any(
+        _is_dict(comment) and comment.get("body") == SUPERSEDED
+        for comment in _pages(transport, f"/repos/{repo}/issues/{number}/comments"))
 
 
 def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],

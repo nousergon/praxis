@@ -8,7 +8,7 @@ from typing import Any, cast
 import pytest
 
 from praxis import policy
-from praxis.github import GitHubError
+from praxis.github import SUPERSEDED, GitHubError
 
 REPO = "example/ops"
 
@@ -99,8 +99,17 @@ class FakeGitHub:
         self.body, self.armed = "", False
         self.contexts = ["ci"]
         self.conclusion = "success"
+        self.mergeable_state: str | None = None
+        self.comments: list[object] = []
+        self.closed = False
 
     def __call__(self, method: str, path: str, body: object) -> Any:
+        if method == "POST" and path == f"/repos/{REPO}/issues/7/comments":
+            self.comments.append(body)
+            return body
+        if method == "PATCH" and path == f"/repos/{REPO}/pulls/7":
+            self.closed = body == {"state": "closed"}
+            return body
         if path.startswith(f"/repos/{REPO}/pulls?state=all"):
             return []
         if method == "POST" and path == f"/repos/{REPO}/pulls":
@@ -111,6 +120,7 @@ class FakeGitHub:
             return [{"name": "complexity:low"}]
         if path == f"/repos/{REPO}/pulls/7":
             return {"number": 7, "node_id": "N", "state": "open", "head": {"sha": self.head},
+                    "mergeable_state": self.mergeable_state,
                     "base": {"ref": "main"}, "auto_merge": {} if self.armed else None}
         if path.startswith(f"/repos/{REPO}/rules/branches/main?"):
             return [{"type": "required_status_checks", "parameters": {
@@ -156,6 +166,20 @@ def test_a_queue_landing_writes_its_red_line_trailer_and_enables_auto_merge_once
     gh.head = "e" * 40
     assert policy.state(gh, {**payload(base, head), **receipt}) == {
         "state": "ejected", "reason": "pull request no longer matches the recorded head"}
+
+
+def test_the_queue_state_step_closes_a_pull_request_conflicting_with_its_base_as_superseded(
+        setup: tuple[Path, Path, str]) -> None:
+    """A queue route's pull request whose base now conflicts with it (`mergeable_state` dirty) is
+    never read as open with green checks: it is closed with `SUPERSEDED` and reads conflicted."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    item = payload(base, head)
+    receipt = policy.land(local_policy(redline), gh, item, root=root, message="Implement x")
+    gh.mergeable_state = "dirty"
+    assert policy.state(gh, {**item, **receipt}) == {"state": "conflicted"}
+    assert gh.comments == [{"body": SUPERSEDED}] and gh.closed
 
 
 def test_queue_refuses_unprotected_landing_and_disarms_when_its_required_check_fails(

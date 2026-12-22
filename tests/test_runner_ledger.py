@@ -15,6 +15,8 @@ import pytest
 
 from praxis import issue_spec
 from praxis.ledger import (
+    CLAIM_LOCK,
+    CLAIM_LOCK_KEY,
     ENGINE,
     Claim,
     Issue,
@@ -23,6 +25,7 @@ from praxis.ledger import (
     ReasonCode,
     action,
     code,
+    retry_spent,
 )
 from praxis.records import (
     COMPLEXITIES,
@@ -69,8 +72,13 @@ def issue(
     target_repo: str = "",
     defaults: Sequence[str] = (),
     marks: tuple[str, ...] = (),
+    files: Sequence[str] | None = None,
 ) -> Issue:
-    return Issue(repo="example/project", issue=number, files=["src/example.py"],
+    """One admissible issue. Each number declares its own file unless `files` says otherwise, so
+    items in flight together never overlap (`IN_FLIGHT_OVER`) unless a test means them to."""
+    declared = list(files) if files is not None else [
+        "src/example.py" if number == 1 else f"src/example_{number}.py"]
+    return Issue(repo="example/project", issue=number, files=declared,
                  checks=["python -m pytest"], acceptance=["Returns the expected result"],
                  visibility="public", complexity=complexity, priority=priority,
                  target_repo=target_repo, defaults=tuple(defaults), marks=marks)
@@ -1027,6 +1035,106 @@ def test_a_state_steps_refusal_reason_is_kept_on_the_row(ledger: Ledger) -> None
     assert row["reason"] == "pull request state unknown: recovered without its classification"
 
 
+def test_claim_skips_an_item_whose_files_overlap_one_in_flight_until_it_lands(ledger: Ledger) -> None:
+    """2026-12-22: three items that each created tests/test_store.py were claimed at once; one
+    merged and the other two pull requests could never merge. An item whose Files overlap an item in
+    flight in its repository waits ready, spending no attempt, until that item settles."""
+    ledger.admit(issue(1, files=["tests/test_store.py"], priority=1))
+    ledger.admit(issue(2, files=["src/b.py", "tests/test_store.py"], priority=2))
+    ledger.admit(issue(3, priority=3))
+    claim = _must_claim(ledger)
+    assert claim.issue == 1
+    assert _must_claim(ledger).issue == 3
+    assert ledger.claim(60) is None
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=7, receipt={"repo": "example/project", "url": "u"})
+    assert ledger.claim(60) is None
+    assert ledger.settle_merges(lambda _receipt: {"state": "merged"})["merged"] == 1
+    assert _must_claim(ledger).issue == 2
+    assert [h["stage"] for h in ledger.get("example/project", 2)["history"]] == ["ready", "claimed"]
+
+
+def test_an_item_declaring_no_files_overlaps_every_item_of_its_repository(ledger: Ledger) -> None:
+    """An item with no Files bounds no edit surface, so it is never in flight beside another item
+    of its target repository, in either direction; another repository's item is unaffected."""
+    ledger.admit(issue(1, files=[], priority=1))
+    ledger.admit(issue(2, priority=2))
+    ledger.admit(issue(3, priority=3, target_repo="example/other"))
+    assert _must_claim(ledger).issue == 1
+    assert _must_claim(ledger).issue == 3
+    assert ledger.claim(60) is None
+
+
+def test_a_claim_waiting_on_the_claim_lock_sees_the_first_claims_files_in_flight(ledger: Ledger) -> None:
+    """Two lanes claiming at once each saw the other's overlapping item still ready. The claim lock
+    is its own statement before the claim, so the claim's snapshot is taken after the claim it
+    waited on committed (inside the claim statement, the snapshot would predate the wait)."""
+    assert DSN
+    ledger.admit(issue(1, files=["tests/test_store.py"], priority=1))
+    ledger.admit(issue(2, files=["tests/test_store.py"], priority=2))
+    first = psycopg2.connect(DSN)
+    try:
+        with first.cursor() as cur:
+            cur.execute(CLAIM_LOCK, (CLAIM_LOCK_KEY,))
+            cur.execute("""UPDATE praxis.issue_ledger SET stage='claimed',holder='first',claim_token='first',
+                lease_until=now()+interval '1 minute' WHERE issue=1""")
+        with ThreadPoolExecutor(1) as pool:
+            second = pool.submit(ledger.claim, 60, lane="second")
+            deadline = datetime.now(UTC) + timedelta(seconds=10)
+            while not ledger.execute("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted"):
+                assert datetime.now(UTC) < deadline, "the second claim never waited on the claim lock"
+            first.commit()
+            assert second.result(timeout=30) is None
+    finally:
+        first.close()
+
+
+def conflict_once(ledger: Ledger, lane: str) -> dict[str, Any]:
+    """Claim item 1 on `lane`, carry it to `pending_merge`, and settle it as GitHub's conflict."""
+    claim = _must_claim(ledger, lane=lane)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=7,
+                         receipt={"repo": "example/project", "url": "https://github.example/pull/7"})
+    assert ledger.settle_merges(lambda _receipt: {"state": "conflicted"})["conflicted"] == 1
+    return ledger.get("example/project", 1)
+
+
+@pytest.mark.reason("merge_conflicted")
+def test_merge_conflicted_a_pull_request_closed_as_superseded_is_redrafted_without_spending_an_attempt(
+        ledger: Ledger) -> None:
+    """2026-12-22: green pull requests that conflicted with main sat at pending_merge for a person.
+    The state step closes such a pull request; the item settles needs_fix with the closure recorded,
+    and the requeue sends it back to be drafted on the current base. Main moved under a sound draft,
+    so the first conflict spends no attempt and the same lane may draft it again."""
+    ledger.admit(issue())
+    row = conflict_once(ledger, "codex")
+    assert row["stage"] == "needs_fix" and row["reason"].startswith("merge_conflicted: ")
+    entry = row["history"][-1]
+    assert (entry["reason_code"], entry["closed"], entry["pull"]) == ("merge_conflicted", True, 7)
+    assert not retry_spent(row["history"])
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+    assert _must_claim(ledger, lane="codex").issue == 1
+
+
+def test_a_repeated_merge_conflict_is_counted_so_the_attempt_cap_stops_it(ledger: Ledger) -> None:
+    """An item whose pull request keeps conflicting must not be redrafted forever: the second
+    conflict is counted, and the attempt cap stops the item for an agent."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    conflict_once(ledger, "a")
+    assert requeue(ledger, keys, reason="retry", before=later()) == 1
+    assert conflict_once(ledger, "b")["history"][-1]["reason_code"] == "draft_failed"
+    assert requeue(ledger, keys, reason="retry", before=later()) == 1
+    conflict_once(ledger, "c")
+    assert requeue(ledger, keys, reason="retry", before=later()) == 0
+    reason = ledger.get("example/project", 1)["reason"]
+    assert reason.startswith("to_agent: fix (draft_failed): merge_conflicted")
+
+
 @pytest.mark.reason("merge_closed")
 def test_merge_closed_a_pull_request_closed_unmerged_is_needs_fix_for_a_person(ledger: Ledger) -> None:
     waiting(ledger)
@@ -1161,7 +1269,7 @@ def legacy(number: int, stage: str, *, holder: str = "", lease: str = "NULL", en
 
 
 def tracked(number: int) -> Issue:
-    return Issue("tracker", number, ["src/example.py"], ["pytest"], ["Works"], "private", "mid",
+    return Issue("tracker", number, [f"src/example_{number}.py"], ["pytest"], ["Works"], "private", "mid",
                  priority=2, target_repo="example/code")
 
 
@@ -1218,7 +1326,8 @@ def test_a_lane_that_declines_a_mark_never_claims_a_marked_or_unmarked_item(ledg
     lanes, and an item admitted before marking says nothing about itself, so it is not claimed."""
     ledger.execute("INSERT INTO praxis.issue_ledger (repo,issue,stage,engine,specification,priority) "
                    "VALUES ('example/project',3,'ready','praxis-run',%s,0)",
-                   (psycopg2.extras.Json({"complexity": "low", "visibility": "public"}),))
+                   (psycopg2.extras.Json({"complexity": "low", "visibility": "public",
+                                          "files": ["src/unmarked.py"]}),))
     ledger.admit(issue(1, marks=("red_line",), priority=1))
     ledger.admit(issue(2, priority=2))
     claim = ledger.claim(60, lane="declining", declined=("red_line",))

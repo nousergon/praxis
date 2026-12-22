@@ -24,6 +24,7 @@ from praxis.budget import Meter
 from praxis.ledger import (
     AGENT_JOB_FAILED,
     ENGINE,
+    IN_FLIGHT_OVER,
     PROPOSAL_REFUSED,
     REASONS,
     SPEND_LINE_STOPPED,
@@ -124,6 +125,15 @@ QUERIES = {
     "pending": """SELECT repo||'#'||issue item, coalesce((SELECT max((h->>'at')::timestamptz)
           FROM jsonb_array_elements(history) h WHERE h->>'stage'='pending_merge'), updated_at) entered
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge' ORDER BY 2 LIMIT 1""",
+    #: Each ready item `Ledger.claim` skips because an item in flight declares one of its Files (or
+    #: either declares none), with that blocker, its stage and when it entered that stage.
+    "files_busy": """SELECT c.repo||'#'||c.issue item, f.repo||'#'||f.issue blocker, f.stage,
+          coalesce((SELECT max((h->>'at')::timestamptz) FROM jsonb_array_elements(f.history) h
+            WHERE h->>'stage'=f.stage), f.updated_at) entered
+        FROM praxis.issue_ledger c JOIN praxis.issue_ledger f
+          ON """ + IN_FLIGHT_OVER.format(o="f", c="c") + """
+        WHERE c.engine=%s AND c.stage='ready' AND c.holder='' AND c.lease_until IS NULL
+        ORDER BY entered,item,blocker""",
     "runner": """SELECT day, runner_metrics FROM praxis.sweep_day WHERE day<=%s
         AND runner_metrics IS NOT NULL ORDER BY day DESC LIMIT 1""",
     "line_spend": """SELECT coalesce(sum(cost_usd_estimate),0) usd,
@@ -268,6 +278,12 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         out["pending_merge_oldest_minutes"] = minutes(now, pending[0]["entered"])
         item, entered = pending[0]["item"], pending[0]["entered"]
         detail["pending_merge_oldest_minutes"] = f"Oldest {item}, since {entered}."
+    busy = rows("files_busy", ENGINE)
+    out["files_busy"] = len({r["item"] for r in busy})
+    if busy:
+        detail["files_busy"] = "; ".join(
+            f"{r['item']} waits on {r['blocker']} ({r['stage']}, {minutes(now, r['entered'])} min)"
+            for r in busy[:5]) + "."
     runner = rows("runner", day)
     # Yesterday's daily record stands in only over the rollover, before a pass writes today's.
     rollover = now - start < timedelta(minutes=CADENCE_MINUTES * 3 // 2)
