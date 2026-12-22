@@ -175,8 +175,7 @@ def test_own_receipts_on_a_shared_line_or_off_the_routers_credential_is_refused(
         router: bool) -> None:
     """Praxis's own receipts are the whole spend only on a line one routed chat row reads on Praxis's
     own router credential; on a shared line each row would spend the other's credit unseen."""
-    assert host.main(["--config", str(own_receipts_host(tmp_path, {"a": CHAT_ROW})), "config", "check"]) == 0
-    capsys.readouterr()
+    host.load(own_receipts_host(tmp_path, {"a": CHAT_ROW}))
     assert host.main(["--config", str(own_receipts_host(tmp_path, rows, router)), "config", "check"]) == 1
     assert "own_receipts line own must be the spend line of exactly one chat row" in capsys.readouterr().err
 
