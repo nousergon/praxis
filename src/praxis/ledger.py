@@ -1259,6 +1259,7 @@ class Ledger:
                     status = inspect({**receipt, "repo": repo, "pull": pull, "adopt": adoption,
                                       "item": {"repo": row["repo"], "issue": row["issue"]}})
                     state, why = str(status.get("state", "")), str(status.get("reason") or "")
+                    self._answered(row)
                     if adoption and state == "merged" and status.get("head") != adoption["head"]:
                         state, why = "unknown", "merge did not verify the adopted head"
                 except Exception as exc:  # noqa: BLE001 - an unanswered read waits, never landed or parked.
@@ -1344,6 +1345,16 @@ class Ledger:
               AND (receipt->>'inspected' IS NULL
                    OR (receipt->>'inspected')::timestamptz <= now() - make_interval(secs => %s))
             RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"], read_again_seconds)))
+
+    def _answered(self, row: dict[str, Any]) -> None:
+        """Stamp a waiting pull request as answered by GitHub (`receipt.answered`). `inspected` is
+        the attempt, stamped before the call to limit concurrent reads; only this one says its state
+        was read, so a failed read (a 503, a rate limit, a timeout) never reads as a fresh one in the
+        reaction latency (`metrics` `pending_unread_seconds`)."""
+        self._execute("""
+            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('answered',now())
+            WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
+            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
     def _record_merge_wait(self, row: dict[str, Any], reason: str) -> None:
         """Keep a transient reconciliation problem visible without resetting the wait's age."""

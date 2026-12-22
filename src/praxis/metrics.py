@@ -127,11 +127,14 @@ QUERIES = {
     "pending": """SELECT repo||'#'||issue item, coalesce((SELECT max((h->>'at')::timestamptz)
           FROM jsonb_array_elements(history) h WHERE h->>'stage'='pending_merge'), updated_at) entered
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge' ORDER BY 2 LIMIT 1""",
-    #: Reaction latency: the longest any pull request at pending_merge has gone unread by a claim
-    #: pass (`Ledger.settle_merges` stamps each read), since it entered the stage if never read. A
-    #: red check or a merge is acted on no later than this after GitHub reports it.
-    "unread": """SELECT coalesce(max(extract(epoch FROM %s - coalesce((receipt->>'inspected')::timestamptz,
-          updated_at))), 0) seconds FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'""",
+    #: Reaction latency: the longest any pull request at pending_merge has gone without GitHub
+    #: answering a claim pass's read (`Ledger.settle_merges` stamps `answered`; a failed read stamps
+    #: only its attempt), since it last entered the stage if never answered. A red check or a merge
+    #: is acted on no later than this after GitHub reports it.
+    "unread": """SELECT coalesce(max(extract(epoch FROM %s - coalesce((receipt->>'answered')::timestamptz,
+          (SELECT max((h->>'at')::timestamptz) FROM jsonb_array_elements(history) h
+            WHERE h->>'stage'='pending_merge'), updated_at))), 0) seconds
+        FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'""",
     #: The same, among Praxis's own pull requests handed to GitHub's auto-merge (no red line, no
     #: adoption): these merge with no person, so a long wait is a stuck merge, not a review.
     "pending_armed": """SELECT repo||'#'||issue item, coalesce((SELECT max((h->>'at')::timestamptz)

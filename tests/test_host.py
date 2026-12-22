@@ -470,27 +470,41 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
 
 
 class SimulatedClock:
-    """`host.time` with simulated seconds passing `scale` times faster than real ones, so the serve
-    loop's real cadence (its idle tick and in-flight passes) runs in a fraction of a second."""
+    """`host.time` on simulated seconds that pass only when the serve loop rests, `step` seconds a
+    rest (`SimulatedStop`), so the loop's real cadence runs deterministically, whatever the wall
+    clock or the machine's load."""
 
-    def __init__(self, scale: float) -> None:
-        self.scale, self.real = scale, time.time()
+    def __init__(self, step: float, start: float = 1_800_000_007.0) -> None:
+        self.step, self.start, self.now = step, start, start
 
     def time(self) -> float:
-        return self.real + (time.time() - self.real) * self.scale
+        return self.now
 
     @staticmethod
     def sleep(seconds: float) -> None:
-        time.sleep(seconds)
+        pass
 
 
-def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, *, scale: float,
+class SimulatedStop:
+    """`host.STOP`: each rest advances `clock` by its step; set once the clock reaches `end`."""
+
+    def __init__(self, clock: SimulatedClock, end: float) -> None:
+        self.clock, self.end = clock, end
+
+    def is_set(self) -> bool:
+        return self.clock.now >= self.end
+
+    def wait(self, _seconds: float) -> bool:
+        self.clock.now += self.clock.step
+        return self.is_set()
+
+
+def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, clock: SimulatedClock, *,
                     span: float, slot: Callable[[float], None] | None = None) -> list[tuple[float, bool]]:
     """Run the real serve loop and tick over `span` simulated seconds against `ledger`, with intake
     admitting nothing, and return each pass's simulated time and whether it ran the tick steps. A
     woken slot runs `slot` at the simulated time it was woken."""
     path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
-    clock = SimulatedClock(scale)
     passes: list[tuple[float, bool]] = []
     tick = host.tick
 
@@ -504,8 +518,11 @@ def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Led
             if sig == signal.SIGUSR1 and slot is not None:
                 slot(clock.time())
 
+    def spawn(_slot: int, _lane: str) -> FakeSlot:
+        return WokenSlot()
+
     monkeypatch.setattr(host, "time", clock)
-    monkeypatch.setattr(host, "LOOP_SECONDS", 5 / scale)  # five simulated seconds a loop
+    monkeypatch.setattr(host, "STOP", SimulatedStop(clock, clock.now + span))
     monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host, "tick", recorded)
@@ -513,20 +530,7 @@ def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Led
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    def spawn(_slot: int, _lane: str) -> FakeSlot:
-        return WokenSlot()
-
-    thread = threading.Thread(target=host.serve, args=(path,), kwargs={"spawn": spawn})
-    end = clock.time() + span
-    thread.start()
-    try:
-        while clock.time() < end and thread.is_alive():
-            time.sleep(0.005)
-    finally:
-        host.STOP.set()
-        thread.join(10)
-        host.STOP.clear()
-    assert not thread.is_alive()
+    assert host.serve(path, spawn=cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)) == 0
     return passes
 
 
@@ -537,24 +541,25 @@ def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes
     request awaits GitHub, serve passes every `IN_FLIGHT_SECONDS` and wakes the slots, whose pass
     reads it (`Runner.reconcile`); the red check is needs_fix, for the next pass to requeue."""
     waiting(ledger)
-    scale = 200.0
-    red_at = SimulatedClock(scale).time() + 300  # the checks go red five simulated minutes in
+    clock = SimulatedClock(step=5)  # the serve loop rests five simulated seconds
+    red_at = clock.now + 300  # the checks go red five simulated minutes in
     read: list[tuple[float, str]] = []
 
     def slot_pass(now: float) -> None:
         state = "checks_red" if now >= red_at else "open"
-        # A real slot reads at most once per `run.READ_AGAIN_SECONDS` of real time; the simulated
-        # minutes here pass in milliseconds, so that dedup is proven on its own below.
+        # A real slot reads at most once per `run.READ_AGAIN_SECONDS` of the ledger's own clock; the
+        # simulated minutes here pass in milliseconds, so that limit is proven on its own below.
         ledger.settle_merges(lambda _receipt: {"state": state, "reason": "required checks red: tests"},
                              read_again_seconds=0)
         read.append((now, state))
 
-    passes = serve_simulated(tmp_path, monkeypatch, ledger, scale=scale, span=540, slot=slot_pass)
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=540, slot=slot_pass)
     first_red = next(at for at, state in read if state == "checks_red")
-    assert first_red - red_at <= 120
+    assert first_red - red_at <= host.IN_FLIGHT_SECONDS + clock.step
     assert ledger.get("example/project", 1)["stage"] == "needs_fix"
     between = [at for at, steps in passes if not steps]
-    assert between and all(later - earlier <= 120 for earlier, later in itertools.pairwise(
+    limit = host.IN_FLIGHT_SECONDS + clock.step  # a pass falls due between two rests
+    assert between and all(later - earlier <= limit for earlier, later in itertools.pairwise(
         [at for at, _ in passes if at <= first_red]))
     # Once nothing is in flight (the pass after the read counts none) the passes between ticks stop.
     assert len([at for at, steps in passes if not steps and at > first_red]) <= 1
@@ -564,7 +569,8 @@ def test_an_idle_queue_is_not_polled_faster_than_the_idle_tick(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
     """Nothing in flight: serve passes only on its idle tick's grid, running the tick steps each
     time, so a scale-to-zero ledger sleeps between ticks and GitHub sees no extra reads."""
-    passes = serve_simulated(tmp_path, monkeypatch, ledger, scale=20000.0, span=3 * host.TICK_SECONDS)
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, SimulatedClock(step=60),
+                             span=3 * host.TICK_SECONDS)
     assert passes and all(steps for _, steps in passes)
     # The start, then one pass per boundary of the 30-minute grid: never two in one grid period.
     assert 3 <= len(passes) <= 4

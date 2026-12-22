@@ -235,6 +235,37 @@ def test_an_armed_pull_request_stuck_at_pending_merge_pages_after_six_hours(
         assert found["pending_merge_armed_oldest_minutes"] == 0 and "pending-merge-armed-stuck" not in paged
 
 
+def test_a_failed_pull_request_read_does_not_clear_pending_unread(ledger: Ledger) -> None:
+    """Review of bd13177: the read stamp was written before GitHub was asked, so a 503, a rate limit
+    or a timeout read as a fresh answer and cleared `pending-unread` while the pull request's state
+    was still unknown, again on every failed retry. Only an answered read resets the latency."""
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue(1))
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=7, receipt={"repo": "example/project"})
+    ledger.execute("""UPDATE praxis.issue_ledger SET updated_at=now()-interval '46 minutes',
+        history=(SELECT jsonb_agg(jsonb_set(h,'{at}',to_jsonb(now()-interval '46 minutes')))
+                 FROM jsonb_array_elements(history) h)""")
+    assert "pending-unread" in keys(default_conditions(), metrics.facts(ledger, datetime.now(UTC), {}, {})[0])
+
+    def unavailable(_receipt: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("HTTP 503")
+
+    for _ in range(2):  # every failed retry, not only the first
+        ledger.settle_merges(unavailable)
+        found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
+        assert cast(int, found["pending_unread_seconds"]) >= 46 * 60 - 1
+        assert "pending-unread" in keys(default_conditions(), found)
+    assert ledger.get("example/project", 1)["stage"] == "pending_merge"
+    ledger.settle_merges(lambda _receipt: {"state": "open"})
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert cast(int, found["pending_unread_seconds"]) <= 1
+    assert "pending-unread" not in keys(default_conditions(), found)
+
+
 def test_the_reaction_latency_is_how_long_a_pending_pull_request_went_unread_and_the_day_keeps_its_worst(
         ledger: Ledger) -> None:
     """2026-12-22: a red check sat unread for 27 minutes and nothing measured it. The pass reports
