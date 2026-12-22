@@ -800,6 +800,9 @@ class Interfaces(TypedDict):
     """What another installer puts on the host and Praxis only calls: named here, checked by
     qualification, never installed or imported by Praxis."""
     gate_toolchain: HostPath
+    #: The model registry file the router itself runs from, passed to its resolver, so Praxis
+    #: resolves exactly the router's rows. Its one home: no path under `state_root` stands in for it.
+    router_registry: HostPath
     #: systemd units another installer runs that the worker needs active (e.g. the egress proxy).
     services: NotRequired[list[Text]]
 
@@ -1261,6 +1264,24 @@ class RunnerSettings(TypedDict):
     work_policy: NotRequired[WorkPolicy]
 
 
+#: The SSM parameter that holds a secret: its name, never its value.
+ParameterName = Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
+#: A router's OpenAI-compatible base address: HTTPS, or plain HTTP only to this host's loopback, so
+#: the router key never crosses a network in the clear.
+RouterUrl = Annotated[str, _Pattern(
+    rf"^(?:https://[^{BLANKS}/?#@]+|http://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?)"
+    rf"(?:/[^{BLANKS}?#]*)?{END}", "a router address is https, or http to this host's loopback")]
+
+
+@with_config(CLOSED)
+class RouterSettings(TypedDict):
+    """The router a routed `chat` target is called through (`chat.Router`): its OpenAI-compatible
+    base address, which the router's own resolved route must name, and where Praxis's own router key
+    is kept. The key is read from SSM when a client is built, never written to configuration."""
+    base_url: RouterUrl
+    key_parameter: ParameterName
+
+
 @with_config(CLOSED)
 class AdapterSettings(TypedDict):
     """The native adapters' settings (`adapters.GitAdapters`), closed like the runner's."""
@@ -1270,6 +1291,7 @@ class AdapterSettings(TypedDict):
     gate_concurrency: NotRequired[Positive]
     gate_permit_wait_seconds: NotRequired[Positive]
     router_context: NotRequired[Text]
+    router: NotRequired[RouterSettings]
     credit: NotRequired[Settings]
 
 
@@ -1295,7 +1317,7 @@ class HostConfigSpec(TypedDict):
     tracker: FullRepo
     github_api: NotRequired[Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]]
     #: The SSM parameter that holds the ledger DSN: its name, never its value.
-    dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
+    dsn_parameter: ParameterName
     #: The GitHub App identity. Its grants are derived (`app_grants`), never written.
     github_app: AppIdentity
     commit_identity: CommitIdentity

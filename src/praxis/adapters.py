@@ -27,7 +27,7 @@ from nousergon_lib.agent_heartbeat import log
 from pydantic import ValidationError
 
 from praxis import github
-from praxis.chat import MAX_BODY_BYTES, ChatClient
+from praxis.chat import MAX_BODY_BYTES, ChatClient, Router
 from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE, SpendShareClosed
 from praxis.github import (
@@ -71,6 +71,7 @@ from praxis.process import (
     helper_program,
     locked,
     masked,
+    refusal_name,
     release_tools,
     reserve,
     run_step,
@@ -106,6 +107,7 @@ from praxis.records import (
     validated,
 )
 from praxis.run import unproven
+from praxis.store import parameter
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, OutputForm, cli_rows, cli_text, envelope, verdict_refusal
 from praxis.work_policy import load as load_work_policy
@@ -868,6 +870,8 @@ class GitAdapters:
         self.gate_reason_code: GateReasonCode | None = None
         #: The GitHub transport, built from the operator's config on first use; a test replaces it.
         self.github: GitHubTransport | None = None
+        #: The SSM reader of the router key (`store.parameter`); a test replaces it.
+        self.parameter: Callable[[str, str], str] = parameter
 
     def command(self, argv: list[str], cwd: Path, text: str = "", *,
                 environment: dict[str, str] | None = None, timeout: float | None = None,
@@ -933,9 +937,12 @@ class GitAdapters:
                                    *(["--thinking", level] if level else [])]))
         raw_left = (payload or {}).get("spend_left_usd")
         left = raw_left.get(name) if _is_dict(raw_left) else None
+        settings = self.config.get("router")
+        at = None if not _is_dict(settings) else Router(
+            settings["base_url"], lambda: self.parameter(settings["region"], settings["key_parameter"]))
         return ChatClient(route, provider=spec["provider"], source=source, family=family,
                           max_tokens=spec["max_tokens"], timeout=self.timeout, emit=emit,
-                          left_usd=left, thinking=level, deadline=deadline)
+                          left_usd=left, thinking=level, deadline=deadline, router=at)
 
     def native_call(self, name: str, tree: Path, prompt: str, payload: dict[str, Any],
                     step: str, timeout: float | None = None) -> tuple[str, dict[str, Any]]:
@@ -1870,7 +1877,7 @@ class GitAdapters:
                         else:
                             result.setdefault("credit", {})[name] = {"allowed": client.admitted()}
                     except Exception as exc:  # noqa: BLE001 - recorded as a refusal, never headroom.
-                        result.setdefault("unavailable", {})[name] = type(exc).__name__
+                        result.setdefault("unavailable", {})[name] = refusal_name(exc)
                 case "spend":
                     try:
                         client = self.client(name)
@@ -1885,7 +1892,7 @@ class GitAdapters:
                             meter.update(next_call_usd=client.bound_usd(0),
                                          max_call_usd=client.bound_usd(MAX_BODY_BYTES))
                     except Exception as exc:  # noqa: BLE001 - recorded as a refusal, never headroom.
-                        result.setdefault("unavailable", {})[name] = type(exc).__name__
+                        result.setdefault("unavailable", {})[name] = refusal_name(exc)
                 case _:
                     assert_never(meter_kind)
         return result

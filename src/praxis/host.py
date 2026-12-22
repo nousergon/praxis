@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, cast
 from urllib.parse import quote
 
 import yaml
@@ -83,7 +83,7 @@ from praxis.records import (
     validated,
 )
 from praxis.run import LandingCallbacks, LandingRoute, draft_order, run_with_landing, runner
-from praxis.store import S3
+from praxis.store import S3, Parameters, parameter
 from praxis.sweep_day import SweepCalendar
 
 #: The environment variable that carries the ledger DSN to the runner; the host resolves its value
@@ -355,8 +355,10 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "worktrees": str(root / "worktrees"),
         "trace_spool": str(root / "trace-spool"),
         "gate_runs_spool": str(root / GATE_RUNS),
-        "router_registry": str(root / "model-registry.yaml"),
+        "router_registry": interfaces["router_registry"],
         "gate_toolchain": interfaces["gate_toolchain"],
+        **({"router": {**config["adapters"]["router"], "region": config["region"]}}
+           if "router" in config["adapters"] else {}),
         "github": {"tracker_repo": config["tracker"], "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API)},
         **{key: argv for key, argv in rendered.items() if " " not in key},
@@ -431,16 +433,10 @@ def aws(service: str, region: str) -> object:
     return boto3.client(service, region_name=region)
 
 
-class Parameters(Protocol):
-    def get_parameter(self, *, Name: str, WithDecryption: bool) -> dict[str, Any]: ...
-
-
 def dsn(config: HostConfigSpec, ssm: Parameters | None = None) -> str:
     """The ledger DSN, read from the configured SSM parameter. A pooled endpoint is refused: the
     ledger's prepared statements and advisory locks need a direct session."""
-    if ssm is None:
-        ssm = cast(Parameters, aws("ssm", config["region"]))
-    value = str(ssm.get_parameter(Name=config["dsn_parameter"], WithDecryption=True)["Parameter"]["Value"])
+    value = parameter(config["region"], config["dsn_parameter"], ssm)
     if "-pooler." in value:
         raise Refusal("the ledger DSN names a pooled endpoint; configure the direct endpoint")
     return value
@@ -843,6 +839,8 @@ def qualify(config: HostConfigSpec, path: Path, *,
                               else need.is_file() and os.access(need, os.X_OK)))
     if not Path(interfaces["gate_toolchain"]).is_dir():
         missing.append("gate_toolchain")
+    if not Path(interfaces["router_registry"]).is_file():
+        missing.append("router_registry")
     for repo in config["routes"]:  # the identity `checkout` established, re-read as the worker
         try:
             adapters.verify_checkout(checkout_path(config, repo), checkout_url(repo),

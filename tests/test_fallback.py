@@ -391,7 +391,7 @@ def test_gemini_route_must_be_direct_loopback_egress_with_prices() -> None:
     for changes in bad_changes:
         with pytest.raises(ValueError):
             route_config({**route, **changes}, "gemini")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="router did not resolve a direct loopback egress route"):
         route_config(route, "another-provider")
 
 

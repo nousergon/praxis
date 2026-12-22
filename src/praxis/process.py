@@ -79,6 +79,11 @@ class Refusal(ValueError):
 
 #: The longest refusal message a failure summary forwards.
 REFUSAL_CHARS = 200
+
+
+def refusal_name(exc: BaseException) -> str:
+    """What a recorded refusal names: a `Refusal`'s own fixed message, else only the error's class."""
+    return str(exc)[:REFUSAL_CHARS] if isinstance(exc, Refusal) and str(exc) else type(exc).__name__
 #: The largest stdout any child may write: a larger one is refused by its size, never cut.
 STDOUT_BYTES = 1024 * 1024
 #: Programs whose failed stderr tail a failure summary forwards: Praxis's own tools, never a model CLI.

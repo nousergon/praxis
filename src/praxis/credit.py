@@ -36,7 +36,7 @@ def loopback(route: dict[str, Any], expected: dict[str, str]) -> str:
             or address.fragment or address.path not in ("", "/")
             or any(not isinstance(route.get(k), str) or not route[k] or any(c.isspace() for c in route[k])
                    for k in ("deployment_id", "upstream_host"))):
-        raise ValueError("router did not resolve a direct loopback egress route")
+        raise Refusal("router did not resolve a direct loopback egress route")
     return str(raw_url).rstrip("/")
 
 

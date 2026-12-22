@@ -14,7 +14,8 @@ operator-owned settings:
 | Setting | Contract |
 | --- | --- |
 | `router_context` | Resolver execution context |
-| `router_registry` | Local registry path passed only to the resolver |
+| `interfaces.router_registry` | The host configuration's absolute path to the registry file the router itself runs from, passed only to the resolver; qualification refuses a path that is not a file. There is no default |
+| `router.base_url`, `router.key_parameter` | Optional, for a routed `chat` target: the router's OpenAI-compatible base address (HTTPS, or HTTP to this host's loopback) and the SSM parameter that holds Praxis's own router key, read when a client is built |
 | `trace_spool` | Durable writable directory shared by adapters and runner |
 | `credit.reserve_microusd` | Nonnegative retained credit reserve |
 | `credit.max_tokens` | The Messages API's required output parameter: the model's own maximum, not a spend line |
@@ -65,7 +66,7 @@ code. Adding a model is a row plus its name in an order, and nothing else:
 | Field | Contract |
 | --- | --- |
 | `family` | Review independence: a reviewer is never the drafter's family |
-| `transport` | `cli` (a configured agent command), `credit` (Messages wire with custodial credit admission), `chat` (OpenAI chat wire through a router-resolved loopback egress route) |
+| `transport` | `cli` (a configured agent command), `credit` (Messages wire with custodial credit admission), `chat` (OpenAI chat wire through the route the router resolves: a direct loopback egress route, or a target the router serves itself (`litellm_proxy`), called at `router.base_url` with Praxis's router key; any other route, an address other than the configured router, or no key is refused by name) |
 | `draft` | Complexities the model may draft; empty means review only |
 | `visibility` | `public`, `private` or both: what the model may see, drafting or reviewing |
 | `decline` | Item marks the model never drafts (e.g. `red_line`); it claims only an item whose `marks` the operator's intake wrote and that names none of them, so an unmarked item is not its work |
@@ -74,6 +75,11 @@ code. Adding a model is a row plus its name in an order, and nothing else:
 | `target`, `provider`, `max_tokens` | `credit` and `chat`: the router name, the provider the route must name, and the output parameter |
 | `uncapped_until` | `spend`, optional: an ISO time with a zone. Before it, neither dollar line (the period line nor `daily_usd`) stops the model and a step holds no headroom; every call is still priced and recorded, and an unknown, stale or malformed meter still stops it. At it, both lines apply again with no edit, so a trial without a cap ends on its own |
 | `thinking` | `chat`, optional: a thinking level the target model declares in the router's registry (for example `low`). The router checks it and returns the request fields it sends; a route that does not echo the level refuses the client |
+
+A routed `chat` call is priced from the registry prices the route carries and recorded on its
+receipt like any `chat` call. The router's HTTP 429 with error code `credit_balance_exhausted` is the
+provider credit spent: like a payment refusal, the item returns to ready uncounted and the lane stops
+at its budget (`budget_stop`); any other 429 or 5xx is handled as before.
 
 A row with a missing or unknown field refuses the whole table; a `spend` row's `daily_usd`, when
 present, must be a positive number. Any missing, stale or malformed meter field stops that model, and the reason is
