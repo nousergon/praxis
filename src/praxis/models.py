@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, get_args
 from uuid import uuid4
@@ -62,12 +62,22 @@ def marks(value: object) -> bool:
             and len(value) == len(set(value)))
 
 
+def takes(row: Mapping[str, Any], complexity: str | None, visibility: str, marks: Sequence[str]) -> bool:
+    """Pure. Whether a lane `row` may take an item of this complexity (None: any, as a reviewer),
+    visibility and marks: `ledger.lane_takes`, the claim's SQL rule, for a caller holding one item's
+    facts rather than a ledger row (`run.chains`, `run.review_chain`). `tests/test_drafting_chain.py`
+    holds the two to the same answers over every complexity, visibility and mark set."""
+    return ((complexity is None or complexity in row["draft"]) and visibility in row["visibility"]
+            and set(row.get("decline", ())).isdisjoint(marks))
+
+
 def _scope(spec: Mapping[object, object]) -> LaneScope | None:
     """The row's lane scope as the record a work policy lane is validated by, or None."""
     try:
         return LANE_SCOPE.validate_python({"draft": spec.get("draft", []),
                                            "visibility": spec.get("visibility"),
-                                           "decline": spec.get("decline", [])})
+                                           "decline": spec.get("decline", []),
+                                           "review_first": spec.get("review_first", [])})
     except ValidationError:
         return None
 
@@ -107,7 +117,8 @@ def check(name: str, spec: object, scope: LaneScope | None = None) -> dict[str, 
     ]
     if any(problems):
         raise ValueError(f"model {name}: invalid or incomplete row")
-    return {"draft": [], "decline": [], "prompt": "stdin", "output": "events", "meter_key": name,
+    return {"draft": [], "decline": [], "review_first": [], "prompt": "stdin", "output": "events",
+            "meter_key": name,
             **{str(k): v for k, v in spec.items()}}
 
 

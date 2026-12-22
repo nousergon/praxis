@@ -31,6 +31,7 @@ from praxis.records import (
     ROUTE_SETTINGS,
     AppIdentity,
     CommitIdentity,
+    Mark,
     Route,
     app_grants,
     declared_conditions,
@@ -1397,3 +1398,20 @@ def test_health_fails_naming_the_repo_whose_configured_credential_helper_does_no
     del record["credential_helpers"]  # a record that never checked is unknown, never healthy
     host.serve_record(config).write_text(json.dumps(record))
     assert not host.health(config, now=written["at"], ready=True)["healthy"]
+
+
+def test_intake_reads_generated_files_from_the_one_issue_spec_setting(tmp_path: Path) -> None:
+    """Generated files are named once, in the runner's `issue_spec`: intake leaves them out of an
+    item's files before its marks from that same setting, so a baseline listed there never marks an
+    item over the tool cap and no second intake list can drift from it."""
+    note = "generated: fix the typing in the listed files"
+    runner = {**RUNNER, "issue_spec": {"generated_files": {".basedpyright/baseline.json": note}}}
+    config = host.load(write(tmp_path, {**CONFIG, "runner": runner}))
+    def unmarked(_repo: str, _files: list[str], _title: str, _body: str, _labels: list[str]) -> list[Mark]:
+        return []
+
+    built = host.intake_config(config, classify=unmarked)
+    assert built.generated_files == {".basedpyright/baseline.json": note}
+    with pytest.raises(ValueError):  # the closed intake schema refuses a second home
+        host.load(write(tmp_path, {**CONFIG, "intake": {**cast(dict[str, object], CONFIG["intake"]),
+                                                        "generated_files": {"x": note}}}))

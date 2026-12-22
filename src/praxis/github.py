@@ -7,6 +7,7 @@ import binascii
 import http.client
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,7 +17,16 @@ from typing import Any, Literal, NamedTuple, TypeGuard, cast
 from nousergon_lib.review_policy import COMPLEXITY_LABEL_PREFIX, complexity_of
 
 from praxis import issue_spec
-from praxis.records import COMPLEXITIES, REPO, SHA, Complexity, FiledIssue, FileReceipt, Replacement
+from praxis.records import (
+    COMPLEXITIES,
+    REPO,
+    SHA,
+    Complexity,
+    FiledIssue,
+    FileReceipt,
+    GitHubOutage,
+    Replacement,
+)
 
 #: The public GitHub REST endpoint. A private deployment may name another one in its config.
 API = "https://api.github.com"
@@ -31,13 +41,47 @@ SUPERSEDED = "superseded: merge_conflicted"
 Transport = Callable[[str, str, dict[str, Any] | None], object]
 
 
+#: The longest wait a GitHub retry time may set: a backstop against a malformed header, never
+#: reached by GitHub's own limits, whose windows reset within the hour.
+RETRY_CAP_SECONDS = 3600
+
+
 class GitHubError(RuntimeError):
     """A GitHub call failed. Only its status or error class is recorded, never the response body;
-    `status` is the HTTP status when GitHub answered with one."""
+    `status` is the HTTP status when GitHub answered with one. `throttled` is a rate limit as GitHub
+    documents it (429, or 403 with `retry-after` or `x-ratelimit-remaining: 0`), and `retry_at`
+    (epoch seconds) when it said to call again."""
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(self, message: str, status: int | None = None, *, throttled: bool = False,
+                 retry_at: float | None = None) -> None:
         super().__init__(message)
         self.status = status
+        self.throttled = throttled
+        self.retry_at = retry_at
+
+    @property
+    def outage(self) -> GitHubOutage | None:
+        """GitHub's own failure, a rate limit or a server error, or None: the one decision that a
+        GitHub call failed for no reason of the request's (`process.runner_fault`). A validation
+        refusal (422) or a 403 without rate-limit headers (a permission) is the request's."""
+        if self.status is None or not (self.throttled or self.status >= 500):
+            return None
+        return GitHubOutage(status=self.status, throttled=self.throttled, retry_at=self.retry_at)
+
+
+def http_error(code: int, headers: Mapping[str, str], now: float) -> GitHubError:
+    """Pure. A GitHub HTTP error answer as `GitHubError`, read from its status and headers alone:
+    GitHub's documented rate-limit signals (`retry-after` seconds, else `x-ratelimit-remaining: 0`
+    and the `x-ratelimit-reset` epoch), the retry time bounded by `RETRY_CAP_SECONDS`."""
+    def whole(name: str) -> int | None:
+        value = str(headers.get(name) or "").strip()
+        return int(value) if value.isdigit() else None
+    retry, remaining, reset = whole("retry-after"), whole("x-ratelimit-remaining"), whole("x-ratelimit-reset")
+    throttled = code == 429 or (code == 403 and (retry is not None or remaining == 0))
+    at = (now + retry if retry is not None
+          else float(reset) if reset is not None and (throttled or code >= 500) and remaining == 0 else None)
+    return GitHubError(f"HTTP {code}", code, throttled=throttled,
+                       retry_at=None if at is None else min(at, now + RETRY_CAP_SECONDS))
 
 
 def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
@@ -68,7 +112,8 @@ def http_transport(token: str, api: str = API) -> Transport:
                 raw = response.read()
             return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
-            raise GitHubError(f"HTTP {exc.code}", exc.code) from None
+            headers = {key.lower(): value for key, value in (exc.headers or {}).items()}
+            raise http_error(exc.code, headers, time.time()) from None
         except urllib.error.URLError as exc:
             raise GitHubError(type(exc.reason).__name__) from None
         except (OSError, ValueError, http.client.HTTPException) as exc:

@@ -597,6 +597,29 @@
       "title": "Interfaces",
       "type": "object"
     },
+    "IssueSpecSettings": {
+      "additionalProperties": false,
+      "description": "How issue bodies are read. `generated_files` maps repository-relative path patterns of\ngenerated files (`PurePosixPath.match`) to the note a drafter reads instead of editing one, for\nfiles the target repository does not mark linguist-generated; intake leaves them out of an\nitem before its marks are computed. `preparer_heading` is the heading of a prepared body.",
+      "properties": {
+        "generated_files": {
+          "patternProperties": {
+            "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Generated Files",
+          "type": "object"
+        },
+        "preparer_heading": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Preparer Heading",
+          "type": "string"
+        }
+      },
+      "title": "IssueSpecSettings",
+      "type": "object"
+    },
     "JsonValue": {},
     "LaneRule": {
       "additionalProperties": false,
@@ -628,6 +651,15 @@
           "minLength": 1,
           "title": "Lane",
           "type": "string"
+        },
+        "review_first": {
+          "items": {
+            "pattern": "^(?:[a-z][a-z0-9_-]{0,31})(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Review First",
+          "type": "array",
+          "uniqueItems": true
         },
         "visibility": {
           "items": {
@@ -946,14 +978,7 @@
           "type": "integer"
         },
         "issue_spec": {
-          "additionalProperties": {
-            "$ref": "#/$defs/JsonValue"
-          },
-          "propertyNames": {
-            "minLength": 1
-          },
-          "title": "Issue Spec",
-          "type": "object"
+          "$ref": "#/$defs/IssueSpecSettings"
         },
         "lease_seconds": {
           "minimum": 1,

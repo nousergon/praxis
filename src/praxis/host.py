@@ -45,7 +45,7 @@ from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import safe_load_unique
 
-from praxis import adapters, alerts, deploy, github, intake, metrics, policy, records, sandbox
+from praxis import adapters, alerts, deploy, github, intake, metrics, policy, records, sandbox, work_policy
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
 from praxis.gate import exit_status, judge
@@ -82,7 +82,16 @@ from praxis.records import (
     schema,
     validated,
 )
-from praxis.run import LandingCallbacks, LandingRoute, draft_order, run_with_landing, runner
+from praxis.run import (
+    LandingCallbacks,
+    LandingRoute,
+    draft_order,
+    drafting_rows,
+    eligible_drafters,
+    run_with_landing,
+    runner,
+    validate_order,
+)
 from praxis.store import S3, Parameters, parameter
 from praxis.sweep_day import SweepCalendar
 
@@ -540,6 +549,17 @@ def environment(config: HostConfigSpec) -> str:
     return digest.hexdigest()[:16]
 
 
+def intake_drafters(config: HostConfigSpec, now: datetime, *,
+                    reviewed: bool) -> tuple[dict[str, list[str]], ...]:
+    """Every configured drafter's rows (`run.drafting_rows`), as the runner reads the configuration
+    (its work policy applied): with `reviewed`, paired with the configured reviewers as `pick` claims;
+    else its own rows. What intake judges an item against."""
+    document = work_policy.load(dict(config["runner"]))
+    models = table(document.get("models"))
+    reviewers = validate_order(document.get("review"), "review", models) if reviewed else None
+    return drafting_rows(models, eligible_drafters(document, now, models), reviewers)
+
+
 def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake.Config:
     settings = config["intake"]
     frozen = settings.get("frozen_list")
@@ -554,7 +574,10 @@ def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake
         frozen_adoption_note=settings.get("frozen_adoption_note", ""),
         max_issue_size=settings.get("max_issue_size", intake.DEFAULT_MAX_ISSUE_SIZE),
         base_refs={repo: f"refs/remotes/origin/{route.get('base', 'main')}"
-                   for repo, route in config["routes"].items()}, classify=classify)
+                   for repo, route in config["routes"].items()}, classify=classify,
+        claimable=intake_drafters(config, datetime.now(UTC), reviewed=True),
+        drafters=intake_drafters(config, datetime.now(UTC), reviewed=False),
+        generated_files=config["runner"].get("issue_spec", {}).get("generated_files", {}))
 
 
 def drafts(document: dict[str, Any], lane: str) -> bool:
@@ -938,9 +961,9 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     return 0
 
 
-def cycle(path: Path, lane: str) -> str:
+def cycle(path: Path, lane: str) -> str | tuple[str, float]:
     """One claim pass on `lane` through the runner, with the configuration re-read; its outcome
-    from the pass's typed report (`records.CycleReport`)."""
+    from the pass's typed report (`records.CycleReport`), with GitHub's retry time when it named one."""
     config = load(path)
     runtime_path = publish(config, path)
     if not drafts(json.loads(runtime_path.read_text()), lane):
@@ -949,7 +972,8 @@ def cycle(path: Path, lane: str) -> str:
     report.parent.mkdir(parents=True, exist_ok=True)
     run_with_landing(lambda _document: bind(config),
                      ["--config", str(runtime_path), "--lane", lane, "--result-file", str(report)])
-    return CycleReport.model_validate_json(report.read_text()).result
+    answer = CycleReport.model_validate_json(report.read_text())
+    return answer.result if answer.retry_at is None else (answer.result, answer.retry_at)
 
 
 def work_slot(path: Path, lane: str, slot: int) -> int:

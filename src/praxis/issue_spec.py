@@ -272,13 +272,9 @@ def specification(
         acceptance = [prose or ("Satisfy the issue's declared checks." if prepared else "")]
 
     files = file_paths(_entries(prepared.get("Files", "")))
-    patterns = generated_files or {}
-    generated = {
-        path: [note for pattern, note in patterns.items() if PurePosixPath(path).match(pattern)]
-        for path in files
-    }
-    editable = [path for path in files if not generated[path]]
-    acceptance += dict.fromkeys(note for notes in generated.values() for note in notes)
+    notes = generated(files, generated_files or {})
+    editable = [path for path in files if not notes[path]]
+    acceptance += dict.fromkeys(note for found in notes.values() for note in found)
     checks = _checks(prepared)
     defaults: list[str] = []
     if record_defaults:
@@ -297,6 +293,14 @@ def specification(
         acceptance=acceptance,
         defaults=tuple(defaults),
     ).validate()
+
+
+def generated(files: list[str], patterns: Mapping[str, str]) -> dict[str, list[str]]:
+    """Each file's notes from the generated-file `patterns` it matches (`PurePosixPath.match`):
+    a file with any is generated, so a drafter reads the note instead of editing it. The one home of
+    that match, for parsed specifications and intake alike."""
+    return {path: [note for pattern, note in patterns.items() if PurePosixPath(path).match(pattern)]
+            for path in files}
 
 
 def file_paths(text: str) -> list[str]:

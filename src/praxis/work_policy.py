@@ -43,7 +43,7 @@ def load(config: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("work policy lane has no config row")
         rows[name] = raw_row
         scopes[name] = {"draft": rule["draft"], "visibility": rule["visibility"],
-                        "decline": rule.get("decline", [])}
+                        "decline": rule.get("decline", []), "review_first": rule.get("review_first", [])}
     raw_agents: object = config.get("agent_lanes")
     agent_lanes = [name for name in raw_agents if name in rows] if _is_str_list(raw_agents) else []
     # A policy supersedes the old orders, including a dated drafting override.

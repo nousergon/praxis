@@ -69,7 +69,8 @@ code. Adding a model is a row plus its name in an order, and nothing else:
 | `transport` | `cli` (a configured agent command), `credit` (Messages wire with custodial credit admission), `chat` (OpenAI chat wire through the route the router resolves: a direct loopback egress route, or a target the router serves itself (`litellm_proxy`), called at `router.base_url` with Praxis's router key; any other route, an address other than the configured router, or no key is refused by name) |
 | `draft` | Complexities the model may draft; empty means review only |
 | `visibility` | `public`, `private` or both: what the model may see, drafting or reviewing |
-| `decline` | Item marks the model never drafts (e.g. `red_line`); it claims only an item whose `marks` the operator's intake wrote and that names none of them, so an unmarked item is not its work |
+| `decline` | Item marks the model never drafts or reviews (e.g. `red_line`); it claims only an item whose `marks` the operator's intake wrote and that names none of them, so an unmarked item is not its work. A reviewer ignores `over_tool_cap`: it reads the diff, not whole files |
+| `review_first` | Item marks this model is the first reviewer of (e.g. `red_line`), ahead of the reversed drafting order |
 | `meter` | `pace` (usage meter with a daily allowance, read from `meter_key`), `credit` (proxy admission), `spend` (dollar line per period from `meter_key`, spent by every `spend` row with that `meter_key` together, plus `daily_usd`, this model's own daily line; without it the daily line is the period line over the period's days) |
 | `draft_argv`, `review_argv`, `prompt`, `output` | `cli`: the commands, the prompt on `stdin` or as the last `arg`, and an `events` stream or one `result` object |
 | `target`, `provider`, `max_tokens` | `credit` and `chat`: the router name, the provider the route must name, and the output parameter |
@@ -85,9 +86,18 @@ A row with a missing or unknown field refuses the whole table; a `spend` row's `
 present, must be a positive number. Any missing, stale or malformed meter field stops that model, and the reason is
 recorded in `praxis.sweep_day.budget_metrics.selection`.
 
-`draft` and `review` are ordered lists of table names. Each run takes the first allowed drafter
-that can claim an item. When review is required, both models must be allowed to see the item
-and Praxis asks its eligible opposite-family reviewers in order. A reviewer whose call fails (a usage refusal, an outage)
+`draft` and `review` are ordered lists of table names. `draft` is the drafting chain: an item
+goes to the first model in it whose row may take the item (its complexity, visibility and marks,
+with a reviewer of another family that may review it, unless it lands on checks alone), and walks
+on to the next when that model declines it, drafted its last counted failure, is stopped by its
+budget, or has no worker slot; the claim's history entry names each model it passed (`passed`).
+So a later model listing the same complexities takes only what the earlier ones cannot. When review
+is required (a complexity the shared policy reviews, or any `red_line` or `unclassified` item),
+Praxis asks the reviewers in the chain's reverse order: any model whose `review_first` names one of
+the item's marks, then `draft` reversed, then the rest of `review`, skipping the drafter's family,
+a model that cannot see the item and a model that declines one of its marks (`run.chains` returns
+both chains for an item). Intake refuses an item no model in the chain may ever take
+(`no_drafter`) or none may review (`no_reviewer`), counted and paged by the `undraftable` condition. A reviewer whose call fails (a usage refusal, an outage)
 is replaced by the next one; a verdict is never asked of a second reviewer.
 `praxis.runs.reviewer` records who reviewed each item.
 

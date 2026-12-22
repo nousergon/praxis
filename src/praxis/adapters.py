@@ -68,6 +68,7 @@ from praxis.process import (
     credential_event,
     failure_summary,
     failure_tail,
+    github_outage,
     helper_program,
     locked,
     masked,
@@ -1235,9 +1236,11 @@ class GitAdapters:
                         + summary}
             if not runner_fault(exc):
                 raise
+            outage = github_outage(exc)
             return {"drafted": False, "pushed": False, "unclaim": True, "setup": self.at,
                     "family": self.models[payload["lane"]]["family"],
-                    "reason": f"{RUNNER_FAILED}{self.at}: {summary}"}
+                    "reason": f"{RUNNER_FAILED}{self.at}: {summary}",
+                    **({"retry_at": outage.retry_at} if outage is not None and outage.retry_at else {})}
 
     def drafting(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.cutoff, self.at = self.deadline, "fetch"
