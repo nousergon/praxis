@@ -807,4 +807,18 @@ def test_the_stop_notice_lists_whole_findings_and_never_cuts_one() -> None:
     assert omitted > 0 and f"({omitted} more findings omitted)" in comment
     assert "That case is corr" not in comment
     review = comment.split("The review rounds' findings:\n\n", 1)[1].split("\n\n" + intake.STOP_ACTION)[0]
-    assert len(review) <= REVIEW_TEXT_CHARS + 40
+    assert len(review) <= REVIEW_TEXT_CHARS
+
+
+def test_the_omitted_findings_note_never_takes_the_text_past_its_cap() -> None:
+    """Codex review of praxis#193: the "(N more findings omitted)" note was added after the cap was
+    spent, so a notice could run past it. The note is counted within the cap, at every cap."""
+    from praxis.ledger import bounded_rounds
+    rounds = [("Round 1, a:", [f"- `src/a.py:{n}`: " + "y" * (n % 17 + 20) for n in range(40)]),
+              ("Round 2, b:", [f"- `src/b.py:{n}`: " + "z" * (n % 13 + 30) for n in range(40)])]
+    for limit in range(40, 3000, 7):
+        text = bounded_rounds(rounds, limit)
+        assert len(text) <= limit, limit
+        assert text.endswith("omitted)")
+        whole = {unit for _, units in rounds for unit in units}
+        assert all(line in whole for line in text.split("\n") if line.startswith("- "))

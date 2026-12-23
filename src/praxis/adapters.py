@@ -1642,7 +1642,7 @@ class GitAdapters:
         """Whether a findings verdict locates at least one finding's line in a file the diff changed
         (`base...head`) or present at the head: a defect is in the code under review, never in a path
         the reviewer invented."""
-        paths = {line.path for finding in verdict.findings if (line := finding.line) is not None}
+        paths = {line.path for finding in verdict.findings for line in finding.lines}
         changed: set[str] = set(self.names(tree, "diff", "--no-renames", "--name-only", f"{base}...{head}")) \
             if isinstance(base, str) and SHA.fullmatch(base) and base != head else set()
         return bool(paths & changed) or any(self.present(tree, head, path) for path in sorted(paths))

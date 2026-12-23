@@ -377,8 +377,11 @@ def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str,
 
 
 def review_result(result: dict[str, Any], head: str) -> Refused | None:
-    """Validate the adapter's whole result at the requested head, under the same findings contract
-    the adapter answered by (a findings verdict on code locates a concrete finding)."""
+    """Validate the adapter's whole result at the requested head. The findings rule has one home,
+    `records.ReviewVerdict`; this is its second use at a second boundary, not a second check: the
+    adapter step is a child process or an operator's command (`CommandAdapters`), so its result is
+    untrusted input here whatever the adapter validated. Only what needs the repository (a cited
+    path changed or present at the head) is checked in the adapter alone (`GitAdapters.cited`)."""
     try:
         if "invalid_verdict" in result:
             return Refused.model_validate(result["invalid_verdict"])

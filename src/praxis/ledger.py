@@ -325,16 +325,16 @@ REVIEW_TEXT_CHARS = 4000
 
 
 def finding_text(finding: object) -> str:
-    """Pure. One review finding in its structured form, masked (`process.masked`): its first located
-    line as `file:line`, its message, then what triggers it and the wrong result; "" for no finding."""
+    """Pure. One review finding in its structured form, masked (`process.masked`): each located line
+    as `file:line`, its message, then what triggers it and the wrong result; "" for no finding."""
     if not _is_dict(finding):
         return ""
     located = finding.get("locations")
     lines = [loc for loc in (cast(list[object], located) if isinstance(located, list) else [])
              if _is_dict(loc) and _nonempty_str(loc.get("path"))
              and type(loc.get("startLine")) is int and loc["startLine"] >= 1]
-    where = f"{lines[0]['path']}:{lines[0]['startLine']}" if lines else "no line given"
-    parts = [f"- `{where}`" + (f": {finding['message']}" if _nonempty_str(finding.get("message")) else "")]
+    where = ", ".join(f"`{loc['path']}:{loc['startLine']}`" for loc in lines) or "`no line given`"
+    parts = [f"- {where}" + (f": {finding['message']}" if _nonempty_str(finding.get("message")) else "")]
     parts += [f"  - {label}: {finding[key]}" for key, label in (("trigger", "trigger"),
                                                                ("wrong_result", "wrong result"))
               if _nonempty_str(finding.get(key))]
@@ -358,19 +358,26 @@ def round_units(failure: object) -> list[str]:
 
 
 def bounded_rounds(rounds: list[tuple[str, list[str]]], limit: int = REVIEW_TEXT_CHARS) -> str:
-    """Pure. Review rounds as text within `limit`: whole units only, never one cut, filled from the
-    newest round back, and how many units were left out. Each round is `(heading, units)`."""
+    """Pure. Review rounds as text of at most `limit` characters: whole units only, never one cut,
+    filled from the newest round back, and how many units were left out, its note counted within the
+    limit. Each round is `(heading, units)`. A unit costs its length and a separator, a heading its
+    length and two: never less than the joined text takes."""
+    total = sum(len(units) for _, units in rounds)
+    cost = sum(len(unit) + 1 for _, units in rounds for unit in units) + sum(
+        len(heading) + 2 for heading, units in rounds if heading and units)
+    # Room for the note only when something must be left out; its count is at most `total`.
+    budget = limit if cost <= limit else limit - len(f"\n\n({total} more findings omitted)")
     kept: list[tuple[str, list[str]]] = []
     size = omitted = 0
     for heading, units in reversed(rounds):
         taken: list[str] = []
         for unit in units:
-            cost = len(unit) + 1 + (0 if taken or not heading else len(heading) + 2)
-            if size + cost > limit:
+            step = len(unit) + 1 + (0 if taken or not heading else len(heading) + 2)
+            if size + step > budget:
                 omitted += 1
                 continue
             taken.append(unit)
-            size += cost
+            size += step
         if taken:
             kept.append((heading, taken))
     text = "\n\n".join("\n".join(([heading] if heading else []) + units) for heading, units in reversed(kept))

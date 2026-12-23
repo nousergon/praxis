@@ -401,6 +401,36 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     assert "no finding locates a line" in invalid["invalid_verdict"]["detail"]
 
 
+def test_a_finding_whose_second_location_is_concrete_counts(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex review of praxis#193: only a finding's first line was checked against the tree, so a
+    finding citing a generated copy where the failure shows, then the changed line that causes it,
+    was refused as unlocated and a later PASS could land a known defect. Every line counts."""
+    adapter, _, _ = repository
+    p = payload()
+    p.update(adapter.invoke("draft", p))
+    from test_credit import ANSWER, client
+    finding = {"ruleId": None, "message": "the old value is read", "trigger": "reading the file",
+               "wrong_result": "the old value", "locations": [
+                   {"path": "build/generated.txt", "startLine": 4, "endLine": 4},
+                   {"path": "example.txt", "startLine": 1, "endLine": 1}]}
+    answer = {"head": None, "verdict": "findings", "reason": "r", "findings": [finding]}
+    api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]})
+
+    def get_client(_name: str, _payload: dict[str, Any] | None = None) -> CreditClient:
+        return api
+
+    monkeypatch.setattr(adapter, "client", get_client)
+    adapter.config["review"] = {"max_tokens": 1000}
+    p["reviewer"] = "claude-api"
+    result = adapter.invoke("review", p)
+    assert "invalid_verdict" not in result and result["verdict"] == "findings"
+    assert result["findings"] == [{k: v for k, v in finding.items() if k != "ruleId"}]
+    assert result["locations"] == [{"path": "example.txt", "startLine": 1, "endLine": 1}]
+
+
 def test_a_codex_reviewer_is_given_the_shipped_verdict_schema(
     repository: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:

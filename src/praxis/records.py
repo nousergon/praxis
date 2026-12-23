@@ -349,9 +349,11 @@ class Finding(BaseModel):
     wrong_result: Text = Field(description="What goes wrong when it is triggered.")
 
     @property
-    def line(self) -> Location | None:
-        """The first location naming a line (startLine 1 or more), or None: the finding's file:line."""
-        return next((location for location in self.locations if location.startLine >= 1), None)
+    def lines(self) -> list[Location]:
+        """Every location naming a line (startLine 1 or more): where the finding is concrete. A
+        finding may cite several, such as a generated copy where the failure shows and the source
+        line that causes it; any one of them makes it concrete."""
+        return [location for location in self.locations if location.startLine >= 1]
 
     @staticmethod
     def wire_fields(schema: dict[str, Any]) -> None:
@@ -384,7 +386,7 @@ class ReviewVerdict(BaseModel):
         # defect spent a review round on a sound draft. A failing review of code names at least one
         # concrete defect, at a file and line; a proposal is text, so its findings have no line.
         if (self.verdict == "findings" and context.get("proposal") is not True
-                and not any(finding.line for finding in self.findings)):
+                and not any(finding.lines for finding in self.findings)):
             raise PydanticCustomError("unlocated_findings",
                                       "a findings verdict locates at least one finding at a file and line")
         expected = context.get("head")
