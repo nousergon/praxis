@@ -64,12 +64,12 @@ TIMERS = (TIMER, BEAT_TIMER)
 #: The signals each run publishes, owned here; an operator's registry row and alarm are checked
 #: against `contract` (`praxis deploy --contract`). A restart waits for the worker to drain, so a
 #: healthy deploy can run past the timer's five minutes; the envelope is stale only past
-#: `INTERVAL_MINUTES`. `METRIC` is sent only for a run that ends with the head observed live, and
-#: `STARTED` beside it, 1 when that run had to start a worker it found inactive and 0 otherwise.
+#: `INTERVAL_MINUTES`. `METRIC` is sent only for a run that ends with the head observed live. A run
+#: that had to start a worker it found inactive says so once, as the envelope's `worker_started`
+#: finding.
 CHECK_ID: Final = "praxis_deploy"
 INTERVAL_MINUTES: Final = 90
 METRIC: Final = "praxis_deploy_ok"
-STARTED: Final = "praxis_deploy_worker_started"
 #: The worker's `ActiveState` values a steady run starts it from: stopped, or stopped by a failure.
 STOPPED: Final = frozenset({"inactive", "failed"})
 
@@ -84,7 +84,6 @@ class Contract(TypedDict):
     envelope: str
     interval_minutes: int
     metric: ContractMetric
-    started: ContractMetric
 
 
 def contract(namespace: str) -> Contract:
@@ -92,8 +91,7 @@ def contract(namespace: str) -> Contract:
     `namespace` is the host's `heartbeat_metric.namespace`."""
     from nousergon_lib.fleet_check_result import RESEARCH_BUCKET, key_for
     return {"component_id": CHECK_ID, "envelope": f"s3://{RESEARCH_BUCKET}/{key_for(CHECK_ID)}",
-            "interval_minutes": INTERVAL_MINUTES, "metric": {"namespace": namespace, "name": METRIC},
-            "started": {"namespace": namespace, "name": STARTED}}
+            "interval_minutes": INTERVAL_MINUTES, "metric": {"namespace": namespace, "name": METRIC}}
 
 
 def alarm_mismatches(alarm: dict[str, Any], declared: Contract) -> list[str]:
@@ -204,9 +202,8 @@ def run_command(argv: Sequence[str]) -> str:
 def publisher(config: HostConfigSpec) -> Publish:
     """The run's signals, as `contract` names them: the check envelope the console renders (a
     started worker is its `worker_started` finding), and, for a run that ends with main running, one
-    `METRIC` datapoint and one `STARTED` datapoint in the heartbeat namespace. An off-host alarm on
-    `METRIC`'s absence pages for a deploy that fails or stops running, even with the host down; one
-    on `STARTED`'s sum counts the workers a deploy had to start."""
+    `METRIC` datapoint in the heartbeat namespace. An off-host alarm on that metric's absence pages
+    for a deploy that fails or stops running, even with the host down."""
     def publish(status: str, summary: str, started: str | None) -> None:
         from nousergon_lib.fleet_check_result import emit_result  # pyright: ignore[reportUnknownVariableType]
         findings = [] if started is None else [{"key": "worker_started", "detail": started}]
@@ -216,8 +213,7 @@ def publisher(config: HostConfigSpec) -> Publish:
             boto3: Any = importlib.import_module("boto3")
             boto3.client("cloudwatch", region_name=config["region"]).put_metric_data(
                 Namespace=config["heartbeat_metric"]["namespace"],
-                MetricData=[{"MetricName": METRIC, "Value": 1, "Unit": "Count"},
-                            {"MetricName": STARTED, "Value": int(started is not None), "Unit": "Count"}])
+                MetricData=[{"MetricName": METRIC, "Value": 1, "Unit": "Count"}])
     return publish
 
 

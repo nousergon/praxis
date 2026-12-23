@@ -772,8 +772,8 @@ def test_the_contract_names_exactly_what_a_run_publishes(
     assert envelope["cadence_minutes"] == declared["interval_minutes"]
     data = metric["MetricData"]
     named = [{"namespace": metric["Namespace"], "name": datum["MetricName"]} for datum in data]
-    assert named == [declared["metric"], declared["started"]]
-    assert [datum["Value"] for datum in metric["MetricData"]] == [1, 1]
+    assert named == [declared["metric"]]
+    assert [datum["Value"] for datum in metric["MetricData"]] == [1]
     assert envelope["findings"] == [{"key": "worker_started", "detail": "inactive"}]
 
 
