@@ -1,10 +1,13 @@
 """The landing gate on its host: one document, its exit status, the host permits and the run record."""
+import hashlib
 import json
 import multiprocessing
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from typing import Any, cast
 
@@ -102,6 +105,8 @@ def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, install: int = 0
     (bin_dir / "uv").chmod(0o755)
     (bin_dir / "ruff").symlink_to(Path(sys.executable).parent / "ruff")
     tools = {"uv": bin_dir / "uv", "ruff": bin_dir / "ruff"}
+    monkeypatch.delenv("UV_DEFAULT_INDEX", raising=False)
+    monkeypatch.delenv("UV_INDEX_URL", raising=False)
     command: list[str] = []
     monkeypatch.setattr(gate, "release_tools", lambda: (tools, command))
     return log
@@ -186,9 +191,10 @@ def test_a_draft_that_passes_the_repos_own_checks_proceeds(
     assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 0
     assert emitted(capsys)["steps"] == ["publication", "tests"]
     venv, install = calls(log)
-    assert venv[:4] == ["venv", "--quiet", "--python", "3.12"]
-    assert install[:4] == ["pip", "install", "--quiet", "--no-build"]
-    assert install[-4:] == ["pyproject.toml", "--extra", "dev", "setuptools>=40.8.0"]
+    assert venv[:5] == ["venv", "--quiet", "--no-config", "--python", "3.12"]
+    assert install[:5] == ["pip", "install", "--quiet", "--no-config", "--no-build"]
+    assert install[5:7] == ["--default-index", gate.PYPI]
+    assert install[-2:] == ["pytest", "setuptools>=40.8.0"]
     log.unlink()
     git(repo, "checkout", "-q", "--detach", base)
     (repo / "README.md").write_text("calc\n")
@@ -333,6 +339,118 @@ def test_a_draft_cannot_loosen_the_ruff_configuration_that_judges_it(
     git(repo, "commit", "-qm", "nested")
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
     assert "sub/ruff.toml" in emitted(capsys)["detail"]
+
+
+@needs_bwrap
+def test_a_drafted_test_cannot_connect_to_a_listener_on_the_host(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A service on the host's loopback (the router, a proxy) is reachable from the host; from the
+    sandbox, which has no network namespace of the host's, it is not."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+        socket.create_connection(("127.0.0.1", port), timeout=3).close()  # reachable without isolation
+        document = planted(tmp_path, monkeypatch, capsys, (
+            "import socket\n\n\ndef test_listener():\n    try:\n"
+            f"        socket.create_connection(('127.0.0.1', {port}), timeout=3).close()\n"
+            "    except OSError as exc:\n"
+            "        raise AssertionError(f'listener unreachable {exc}') from exc\n"
+            "    raise AssertionError('listener reached')\n"))
+    assert "listener unreachable" in document["detail"] and "listener reached" not in document["detail"]
+
+
+def test_a_config_only_or_deleting_draft_cannot_loosen_the_ruff_configuration(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A draft that changed only ruff's configuration, or deleted it, was green: deleted files were
+    left out and the configuration was compared only when a Python file changed."""
+    loosened = PYPROJECT.replace("line-length = 300", 'line-length = 300\nextend-exclude = ["calc.py"]')
+    repo, base = fixture_repo(tmp_path, {**CALC_REPO, "ruff.toml": "line-length = 300\n"},
+                              {"pyproject.toml": loosened})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["ruff configuration"] and "pyproject.toml" in document["detail"]
+    git(repo, "checkout", "-q", "--detach", base)
+    git(repo, "rm", "-q", "ruff.toml")
+    git(repo, "commit", "-qm", "delete")
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    assert "ruff.toml" in emitted(capsys)["detail"]
+
+
+def test_dependency_data_is_fetched_only_when_it_is_requirement_data_pinned_over_https(
+        tmp_path: Path) -> None:
+    """The networked phase runs on draft-written dependency data: only PEP 508 specifiers are
+    accepted, a URL only over https with a `#sha256=` pin its bytes must match, and nothing fetched
+    is executed there."""
+    archive = source_archive(tmp_path, "srcdep", 'dependencies = ["idna>=3"]\n')
+    pin = hashlib.sha256(archive.read_bytes()).hexdigest()
+    url = "https://archives.example.invalid/srcdep-0.tar.gz"
+    fetched: list[str] = []
+
+    def get(address: str) -> bytes:
+        fetched.append(address)
+        return archive.read_bytes()
+
+    project: dict[str, object] = {
+        "project": {"name": "calc", "dependencies": [f"srcdep[x] @ {url}#sha256={pin}", "six"],
+                    "optional-dependencies": {"dev": ["calc[more]"], "more": ["pytest"]}},
+        "build-system": {"requires": ["hatchling"]}}
+    index, archives = gate.fetch_plan(project, tmp_path / "sources", get)
+    assert sorted(index) == ["hatchling", "idna>=3", "pytest", "setuptools>=61", "six"]
+    assert [a.name for a in archives] == ["srcdep-0.tar.gz"] and fetched == [url]
+    for bad in ("evil @ http://archives.example.invalid/e.tar.gz#sha256=" + pin,
+                f"evil @ {url}", "not a requirement !!"):
+        with pytest.raises(gate.DependencyRefused):
+            gate.fetch_plan({"project": {"name": "calc"}, "build-system": {"requires": [bad]}}, tmp_path, get)
+    with pytest.raises(gate.DependencyRefused, match="does not match"):
+        gate.fetch_plan({"project": {"name": "calc", "dependencies": [f"srcdep @ {url}#sha256={'0' * 64}"]}},
+                        tmp_path, get)
+
+
+def source_archive(tmp_path: Path, name: str, extra: str = "") -> Path:
+    """A source-only distribution: an sdist laid out as `name-0/` with static metadata."""
+    root = tmp_path / "archive" / f"{name}-0"
+    (root / name).mkdir(parents=True)
+    (root / "pyproject.toml").write_text(
+        f'[project]\nname = "{name}"\nversion = "0"\n{extra}'
+        '[build-system]\nrequires = ["setuptools>=61"]\nbuild-backend = "setuptools.build_meta"\n')
+    (root / name / "__init__.py").write_text("VALUE = 3\n")
+    path = tmp_path / f"{name}-0.tar.gz"
+    with tarfile.open(path, "w:gz") as archive:
+        archive.add(root, arcname=root.name)
+    return path
+
+
+@needs_bwrap
+def test_a_draft_whose_dependency_is_only_a_source_archive_installs_and_its_tests_run(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Praxis's own route pins a source archive: with wheels only, uv refused it and every Python
+    draft there was held. The archive is fetched and checked outside, then built offline inside the
+    sandbox. Real uv against the package index for the wheels (the build backend and pytest)."""
+    archive = source_archive(tmp_path, "srcdep")
+    pin = hashlib.sha256(archive.read_bytes()).hexdigest()
+    url = "https://archives.example.invalid/srcdep-0.tar.gz"
+    pyproject = (f'[project]\nname = "calc"\nversion = "0"\ndependencies = ["srcdep @ {url}#sha256={pin}"]\n'
+                 '[project.optional-dependencies]\ndev = ["pytest"]\n'
+                 '[build-system]\nrequires = ["setuptools>=61"]\nbuild-backend = "setuptools.build_meta"\n'
+                 '[tool.setuptools]\npy-modules = ["calc"]\n[tool.ruff]\nline-length = 300\n')
+    repo, base = fixture_repo(tmp_path, {**CALC_REPO, "pyproject.toml": pyproject},
+                              {"test_calc.py": TEST_CALC + "\n\ndef test_srcdep():\n"
+                               "    from srcdep import VALUE\n\n    assert VALUE == 3\n"})
+    monkeypatch.delenv("UV_DEFAULT_INDEX", raising=False)
+    monkeypatch.delenv("UV_INDEX_URL", raising=False)
+    tools = {"uv": Path(sys.executable).parent / "uv", "ruff": Path(sys.executable).parent / "ruff"}
+    command: list[str] = []
+    monkeypatch.setattr(gate, "release_tools", lambda: (tools, command))
+
+    def fetch(address: str) -> bytes:
+        return archive.read_bytes() if address == url else b""
+
+    monkeypatch.setattr(gate, "fetch", fetch)
+    monkeypatch.chdir(repo)
+    status = run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base)
+    document = emitted(capsys)
+    assert (status, document.get("steps")) == (0, ["tests"]), document
 
 
 def test_permit_wait_expired_gate_never_starts_and_spools_no_run(

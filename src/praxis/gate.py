@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import fcntl
+import hashlib
+import http.client
 import json
 import os
 import re
@@ -11,16 +13,22 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
+import urllib.error
 import urllib.parse
-from collections.abc import Callable, Generator, Sequence
+import urllib.request
+import zipfile
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic, sleep
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import IO, TYPE_CHECKING, Protocol, cast
 
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
 from pydantic import TypeAdapter, ValidationError
 
 from praxis import publication, sandbox
@@ -326,10 +334,13 @@ BWRAP = "bwrap"
 #: into /usr); home, the state root and every other draft are absent.
 SYSTEM_DIRS = ("/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/lib32")
 #: The whole environment of a sandboxed command, beside its virtualenv's: no variable of the worker's
-#: reaches it, and uv inside is offline with a cache of its own on the sandbox's tmpfs.
+#: reaches it, and uv inside is offline with a cache of its own on the sandbox's tmpfs. The checkout's
+#: Git metadata is not mounted, so a version read from Git (setuptools-scm, hatch-vcs) takes the
+#: standard override.
 SANDBOX_ENVIRONMENT = {"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0",
                        "PIP_NO_INDEX": "1", "UV_OFFLINE": "1", "UV_NO_CONFIG": "1",
-                       "UV_CACHE_DIR": "/tmp/uv-cache", "UV_LINK_MODE": "copy"}
+                       "UV_CACHE_DIR": "/tmp/uv-cache", "UV_LINK_MODE": "copy",
+                       "SETUPTOOLS_SCM_PRETEND_VERSION": "0.0.0"}
 #: Bubblewrap's `--json-status-fd` stream: one JSON object per event, the last naming the command's
 #: `exit-code` once the command it started has exited (none when bubblewrap itself failed).
 BWRAP_STATUS: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
@@ -419,6 +430,135 @@ def ruff_config_changed(base: str, changed: Sequence[str]) -> list[str]:
         Path(path).name == "pyproject.toml" and ruff_table(base, path) != ruff_table("HEAD", path))]
 
 
+#: How many links `GateRunner.readable` follows from a virtualenv's interpreter to its installation.
+MAX_LINKS = 8
+#: The index the networked install uses when the operator's environment names none.
+PYPI = "https://pypi.org/simple"
+#: A backstop on one downloaded source archive (the largest routed dependency is under 1 MiB).
+MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
+#: A source archive's pin: PEP 508 direct references carry it as the URL's fragment.
+PIN = re.compile(r"sha256=([0-9a-f]{64})")
+
+
+class DependencyRefused(ValueError):
+    """Dependency data in the draft the gate will not fetch: not a PEP 508 requirement, or a URL
+    that is not https and pinned by `#sha256=`. A finding for the writer, never the runner's."""
+
+
+class _HttpsOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str,
+                         headers: http.client.HTTPMessage, newurl: str) -> urllib.request.Request | None:
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise urllib.error.URLError(f"redirect to a non-https URL refused: {code}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url: str) -> bytes:
+    """A pinned source archive's bytes over https, following only https redirects, through the
+    host's proxy. Nothing it fetches is executed here; the caller checks its pin."""
+    opener = urllib.request.build_opener(_HttpsOnly())
+    with opener.open(url, timeout=INSTALL_SECONDS) as response:
+        return cast(bytes, response.read(MAX_ARCHIVE_BYTES + 1))
+
+
+def requirement(text: object) -> Requirement:
+    """Pure. One dependency as PEP 508 data: a requirement specifier, a URL only https and pinned."""
+    try:
+        req = Requirement(str(text))
+    except InvalidRequirement as exc:
+        raise DependencyRefused(f"not a requirement specifier: {str(text)[:200]!r}") from exc
+    if req.url is not None:
+        parts = urllib.parse.urlsplit(req.url)
+        if parts.scheme != "https" or not PIN.fullmatch(parts.fragment):
+            raise DependencyRefused(f"{req.name}: a URL dependency must be https and pinned by #sha256=")
+    return req
+
+
+def static_requirements(project: Json, extras: Iterable[str], where: str) -> list[Requirement]:
+    """Pure. A `[project]` table's dependencies and the named extras', a self-reference's extras
+    expanded, as requirements. Dependencies declared dynamically cannot be read without running the
+    project's code: the runner's refusal."""
+    dynamic = [str(d) for d in cast(list[object], project.get("dynamic") or [])]
+    if "dependencies" in dynamic or "optional-dependencies" in dynamic:
+        raise GateCouldNotRun(f"{where} declares its dependencies dynamically; they cannot be read without "
+                              "running its code", "gate_step_failed", step="tests")
+    name = canonicalize_name(str(project.get("name", "")))
+    optional = {canonicalize_name(key): cast(list[object], value) for key, value in
+                cast(Json, project.get("optional-dependencies") or {}).items()}
+    texts = list(cast(list[object], project.get("dependencies") or []))
+    wanted, seen, found, i = [canonicalize_name(e) for e in extras], set[str](), list[Requirement](), 0
+    while wanted or i < len(texts):
+        if wanted:
+            if (extra := wanted.pop()) not in seen:
+                seen.add(extra)
+                texts += optional.get(extra, [])
+            continue
+        req = requirement(texts[i])
+        i += 1
+        if canonicalize_name(req.name) == name and req.url is None:
+            wanted += [canonicalize_name(e) for e in req.extras]
+        else:
+            found.append(req)
+    return found
+
+
+def archive_metadata(path: Path) -> Json:
+    """The `pyproject.toml` at the top of a source archive (a tar or zip, as an sdist or a forge's
+    archive lays it out), read as data. An archive without one has no static metadata to read."""
+    try:
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as archive:
+                names = [n for n in archive.namelist() if n.count("/") == 1 and n.endswith("/pyproject.toml")]
+                text = archive.read(names[0]) if names else b""
+        else:
+            with tarfile.open(path) as archive:
+                members = [m for m in archive.getmembers()
+                           if m.isfile() and m.name.count("/") == 1 and m.name.endswith("/pyproject.toml")]
+                handle = archive.extractfile(members[0]) if members else None
+                text = handle.read() if handle else b""
+        return tomllib.loads(text.decode())
+    except (OSError, tarfile.TarError, zipfile.BadZipFile, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise GateCouldNotRun(f"source archive {path.name} could not be read: {type(exc).__name__}",
+                              "gate_step_failed", step="tests") from exc
+
+
+def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes]) -> tuple[list[str], list[Path]]:
+    """What the draft's environment needs, fetched without executing anything: the index
+    requirements uv installs as wheels (the draft's dependencies, its `dev` extra, its build
+    backend, and each archive's own), and each pinned source archive downloaded into `sources` and
+    checked against its pin, read for its static metadata and walked in turn."""
+    build = cast(Json, project.get("build-system") or {}).get("requires", ["setuptools>=40.8.0"])
+    pending = [*static_requirements(cast(Json, project.get("project") or {}), ["dev"], "the draft"),
+               *map(requirement, cast(list[object], build))]
+    index: dict[str, str] = {}
+    archives: dict[str, Path] = {}
+    while pending:
+        req = pending.pop(0)
+        key = canonicalize_name(req.name)
+        if req.url is None:
+            index.setdefault(str(req), key)
+            continue
+        if key in archives or (req.marker is not None and not req.marker.evaluate({"extra": ""})):
+            continue
+        parts = urllib.parse.urlsplit(req.url)
+        pin = cast(re.Match[str], PIN.fullmatch(parts.fragment))[1]
+        try:
+            body = get(urllib.parse.urlunsplit(parts._replace(fragment="")))
+        except (OSError, ValueError) as exc:
+            raise GateCouldNotRun(f"source archive for {req.name} could not be fetched: {type(exc).__name__}",
+                                  "gate_step_failed", step="tests") from exc
+        if len(body) > MAX_ARCHIVE_BYTES or hashlib.sha256(body).hexdigest() != pin:
+            raise DependencyRefused(f"{req.name}: the source archive does not match its #sha256= pin")
+        sources.mkdir(parents=True, exist_ok=True)
+        archives[key] = sources / (Path(parts.path).name or f"{key}.tar.gz")
+        archives[key].write_bytes(body)
+        metadata = archive_metadata(archives[key])
+        pending += static_requirements(cast(Json, metadata.get("project") or {}), req.extras, req.name)
+        pending += map(requirement, cast(list[object], cast(Json, metadata.get("build-system") or {})
+                                         .get("requires", ["setuptools>=40.8.0"])))
+    return [text for text, key in index.items() if key not in archives], list(archives.values())
+
+
 @dataclass
 class GateRunner:
     """Execute a repository's gate. Its `tests` step runs the repository's own checks on the draft
@@ -429,6 +569,7 @@ class GateRunner:
     uv: Path
     ruff: Path
     changed_paths: ChangedPaths = field(default=changed_paths)
+    fetch: Callable[[str], bytes] = field(default=lambda url: fetch(url))
 
     def refuse_runtime_download(self, name: str, text: str) -> None:
         if url := runtime_download_url(text):
@@ -449,14 +590,16 @@ class GateRunner:
         """Run the selected checks in gate order and report the first finding. `tests` runs, over
         the draft's changed Python files, ruff where the repository configures it at its trusted base
         and pytest on the tests they touch (`touched_tests`); a draft that changes neither runs
-        nothing, and one that changes ruff's configuration is red."""
+        nothing, and one that changes or deletes ruff's configuration is red, whatever else it
+        changes."""
         if patterns and (found := publication_findings(diff(base, "HEAD", "--no-ext-diff", "-U0"), patterns)):
             return red("publication", "an added line carries a private deployment fact", found[:5])
-        changed = self.changed_paths(base, "HEAD", diff_filter="d") if "tests" in wanted else []
-        python = [path for path in changed if path.endswith(".py")]
-        if python:
+        changed = self.changed_paths(base, "HEAD") if "tests" in wanted else []
+        python = [path for path in changed if path.endswith(".py") and Path(path).is_file()]
+        config = [path for path in changed if Path(path).name in {*RUFF_CONFIG_FILES, "pyproject.toml"}]
+        if python or config:
             repository = declared(base)
-            if repository.ruff and (loosened := ruff_config_changed(base, changed)):
+            if repository.ruff and (loosened := ruff_config_changed(base, config)):
                 return red("tests", "the draft changes the ruff configuration that judges it; lint runs "
                            "under the base's configuration, so revert: " + ", ".join(loosened),
                            ["ruff configuration"])
@@ -468,35 +611,44 @@ class GateRunner:
 
     def readable(self, interpreter: Path) -> list[Path]:
         """What a sandboxed command reads beyond the system directories: the release (its uv and
-        ruff) and the installation the virtualenv's interpreter links to."""
-        paths = {Path(sys.prefix).resolve(), self.uv.resolve(), self.ruff.resolve(),
-                 interpreter.resolve().parent.parent}
+        ruff) and each installation on the virtualenv interpreter's chain of links."""
+        paths = {Path(sys.prefix).resolve(), self.uv.resolve(), self.ruff.resolve()}
+        link = interpreter
+        for _ in range(MAX_LINKS):
+            if not link.is_symlink():
+                break
+            link = link.parent / os.readlink(link)
+            paths.add(link.parent.parent)
+        paths.add(interpreter.resolve().parent.parent)
         return sorted(p for p in paths if not any(p.is_relative_to(d) for d in SYSTEM_DIRS))
 
     def install(self, venv: Path, python: str) -> Path:
         """The draft installed into a new virtualenv at `venv` on the declared `python` ("" for uv's
-        choice); returns its interpreter. Its dependencies (the `dev` extra included) and build
-        backend are installed outside the sandbox from wheels only (`--no-build`), from the static
-        `pyproject.toml`, so no code of the draft or its dependencies runs where the network is;
-        the draft is then built and installed offline inside it. Fails closed as the runner's."""
-        tree = Path.cwd()
+        choice); returns its interpreter. Outside the sandbox, with the index and a fixed resolver
+        configuration (`--no-config`, the operator's index), only what executes nothing: wheels for
+        every index requirement (`--no-build`), and each pinned source archive downloaded and
+        hash-checked (`fetch_plan`). Inside it, offline, the archives and the draft are built and
+        installed. Dependency data the gate will not fetch raises `DependencyRefused`; anything else
+        that fails is the runner's."""
         try:
-            project = tomllib.loads((tree / "pyproject.toml").read_text())
+            project = tomllib.loads((Path.cwd() / "pyproject.toml").read_text())
         except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
             raise GateCouldNotRun("the draft has no readable pyproject.toml to install", "gate_step_failed",
                                   step="tests") from exc
-        build = cast(Json, project.get("build-system") or {}).get("requires", ["setuptools>=40.8.0"])
-        extras = cast(Json, cast(Json, project.get("project") or {}).get("optional-dependencies") or {})
+        index, archives = fetch_plan(project, venv.parent / "sources", self.fetch)
         env = {**child_environment(INDEX_ENVIRONMENT), "UV_CACHE_DIR": str(self.cache / "uv"),
                "UV_PYTHON_INSTALL_DIR": str(self.cache / "python")}
+        default_index = os.environ.get("UV_DEFAULT_INDEX") or os.environ.get("UV_INDEX_URL") or PYPI
         interpreter = venv / "bin" / "python"
-        for argv in ([str(self.uv), "venv", "--quiet", *(["--python", python] if python else []), str(venv)],
-                     [str(self.uv), "pip", "install", "--quiet", "--no-build", "--python", str(interpreter),
-                      "-r", "pyproject.toml", *(["--extra", "dev"] if "dev" in extras else []),
-                      *[str(r) for r in cast(list[object], build)]]):
+        outside = [[str(self.uv), "venv", "--quiet", "--no-config", *(["--python", python] if python else []),
+                    str(venv)]]
+        if index:
+            outside.append([str(self.uv), "pip", "install", "--quiet", "--no-config", "--no-build",
+                            "--default-index", default_index, "--python", str(interpreter), *index])
+        for argv in outside:
             try:
                 made = subprocess.run(argv, capture_output=True, text=True, timeout=INSTALL_SECONDS,
-                                      check=False, env=env)
+                                      check=False, env=env, cwd=self.cache)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise GateCouldNotRun(f"the draft's environment could not be installed: {type(exc).__name__}",
                                       "gate_step_failed", step="tests") from exc
@@ -505,7 +657,7 @@ class GateRunner:
                 raise GateCouldNotRun(f"the draft's environment could not be installed: {why}",
                                       "gate_step_failed", step="tests")
         build_offline = [str(self.uv.resolve()), "pip", "install", "--quiet", "--offline", "--no-deps",
-                         "--no-build-isolation", "--python", str(interpreter), "."]
+                         "--no-build-isolation", "--python", str(interpreter), *map(str, archives), "."]
         self.inside(venv, interpreter, build_offline, timeout=INSTALL_SECONDS,
                     name="the draft could not be built offline", environment_only=True)
         return interpreter
@@ -518,8 +670,10 @@ class GateRunner:
         env = {**SANDBOX_ENVIRONMENT, "VIRTUAL_ENV": str(venv),
                "PATH": f"{interpreter.parent}:/usr/local/bin:/usr/bin:/bin"}
         try:
+            sources = venv.parent / "sources"  # the fetched source archives (`fetch_plan`)
+            readable = [*self.readable(interpreter), *([sources] if sources.is_dir() else [])]
             ran = run_sandboxed(argv, timeout=timeout, cwd=Path.cwd(), writable=[Path.cwd(), venv],
-                                readable=self.readable(interpreter), env=env)
+                                readable=readable, env=env)
         except subprocess.TimeoutExpired as exc:
             raise GateCouldNotRun(f"{name} did not finish in {timeout}s", "gate_step_failed",
                                   step="tests") from exc
@@ -536,8 +690,11 @@ class GateRunner:
         passes."""
         self.cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="venv-", dir=self.cache) as directory:
-            venv = Path(directory)
-            interpreter = self.install(venv, python)
+            venv = Path(directory) / "venv"
+            try:
+                interpreter = self.install(venv, python)
+            except DependencyRefused as exc:
+                return red("tests", str(exc), ["dependency data"])
             own = interpreter.parent / "ruff"
             ruff = own if own.is_file() else self.ruff.resolve()
             runs = ([("ruff check", [str(ruff), "check", "--no-cache",
