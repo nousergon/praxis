@@ -642,7 +642,9 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert job is not None and job.job and job.rejected == (record,)
 
 
-@pytest.mark.parametrize("code", get_args(VerdictRefusal))
+#: A route no reviewer could reach is the runner's, held uncounted instead
+#: (`test_chat_routed.test_an_item_whose_model_route_was_unreachable_returns_to_ready_without_a_failure`).
+@pytest.mark.parametrize("code", sorted(set(get_args(VerdictRefusal)) - {"route_unavailable"}))
 def test_an_answer_that_is_no_verdict_is_counted_once_on_its_day(ledger: Ledger, code: str) -> None:
     """Each way a reviewer call yields no verdict (`records.VerdictRefusal`, decided only in
     `adapters.GitAdapters.ask`) moves to the next reviewer and is counted by its code; with none
@@ -1523,6 +1525,45 @@ def test_an_agent_lane_files_a_reviewed_split_and_the_item_ends_refiled(ledger: 
     assert (row["stage"], row["reviewed_sha"]) == ("refiled", BASE)
     assert [item["issue"] for item in row["receipt"]["issues"]] == [7, 8]
     assert ledger.get("example/project", 2)["stage"] == "ready"
+
+
+@pytest.mark.parametrize("failure", ["route_unavailable", "github_outage"])
+def test_an_agent_job_hit_by_a_runner_fault_keeps_its_instruction_and_is_never_parked(
+    ledger: Ledger, failure: str,
+) -> None:
+    """2026-12-23 review: a split or rewrite job's review (`Runner.settle`) with every reviewer's
+    route unreachable was held at the claim boundary, but its reason took the agent-job prefix, which
+    the ledger parks for a person; returned as a plain item instead, a split job would be drafted
+    whole. A runner fault held there (an unreachable route, a GitHub outage) returns the claim
+    through `Ledger.unclaim`, the one path for every job kind and plain item: the job keeps its own
+    instruction for the next agent lane, and the fault is counted as the runner's, never the item's."""
+    from praxis.github import GitHubError
+    from praxis.ledger import AGENT_JOB_FAILED, RUNNER_FAILED
+
+    class Unreachable(JobAdapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft" and failure == "github_outage":
+                raise GitHubError("HTTP 503", 503)
+            if step == "review" and failure == "route_unavailable":
+                return {"head": payload["head"], "family": "anthropic", "invalid_verdict": {
+                    "code": "route_unavailable", "detail": "model route unreachable: ConnectionRefusedError"}}
+            return super().invoke(step, payload)
+
+    job = stop_for_an_agent(ledger)
+    outcome = Runner(ledger, Unreachable(), lease_seconds=60, models=MODELS, agents=["codex"],
+                     admission=READY).once()
+    row = ledger.get("example/project", 1)
+    assert outcome == "setup_hold", row["reason"]
+    assert (row["stage"], row["reason"], row["holder"]) == ("needs_fix", job, "")
+    assert not row["chain_error"] and not row["reason"].startswith(AGENT_JOB_FAILED)
+    fault = row["history"][-1]["reason"]
+    step = "review" if failure == "route_unavailable" else "draft"
+    assert fault.startswith(f"{RUNNER_FAILED}{step}: ")
+    claim = ledger.claim(60, lane="codex", complexities=(), jobs=COMPLEXITIES)
+    # The job, its instruction intact; only the item's own earlier failure; the fault the runner's.
+    assert claim is not None and claim.job == job
+    assert claim.failures == ("draft response hit the output token limit",)
+    assert claim.runner_faults == (fault,)
 
 
 def test_an_agent_job_claimed_under_a_review_waiver_records_review_required(ledger: Ledger) -> None:

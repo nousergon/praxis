@@ -61,6 +61,7 @@ from praxis.process import (
     UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
     Refusal,
+    RouteUnavailable,
     child_environment,
     credential_failure,
     failure_summary,
@@ -895,6 +896,10 @@ class Runner:
                 review.update(seconds=time.monotonic() - started, reviewer=reviewer,
                               failed_reviewers=failures, **({"invalid_verdicts": invalid} if invalid else {}))
                 return review
+        if failures and invalid.get("route_unavailable") == len(failures):
+            # No reviewer's model route could be reached: the runner's, never the draft's
+            # (`process.runner_fault`). The claim boundary holds the item uncounted.
+            raise RouteUnavailable("no reviewer's model route was reachable")
         raise ReviewUnavailable(failures, invalid)
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
@@ -1416,15 +1421,23 @@ class Runner:
             # GitHub's own failure says nothing about the item: it is held uncounted like a setup
             # failure, never fed to a drafter, and the lane rests until GitHub's retry time. A landing
             # GitHub may have half done (a server error while opening its pull request) stays uncertain.
-            held = outage is not None and (self.step not in UNCERTAIN or outage.throttled)
+            # A model route no reviewer could reach (`RouteUnavailable`) is held the same way.
+            held = ((outage is not None and (self.step not in UNCERTAIN or outage.throttled))
+                    or isinstance(exc, RouteUnavailable))
             reason, evidence = ((f"{RUNNER_FAILED}{self.step}: {failure_summary(exc)}", None) if held
                                 else chain_error(self.step, exc))
             if held:
                 outcome = "setup_hold"
                 self.retry_at = outage.retry_at if outage is not None else None
             try:
-                self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=not held,
-                                    evidence=evidence)
+                if held:
+                    # The one return of a runner fault (`Ledger.unclaim`), as for a setup hold: a plain
+                    # item to ready, an agent job to needs_fix with its own instruction, the fault in
+                    # history where the runner-fault count reads it, never a counted failure.
+                    self.ledger.unclaim(claim, reason=reason)
+                else:
+                    self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True,
+                                        evidence=evidence)
             except LostLease:
                 self.ledger.recover()
                 outcome = "lease_lost"

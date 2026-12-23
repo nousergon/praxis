@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 from test_runner import MODELS, Adapters
-from test_runner_ledger import READY, issue, later, requeue
+from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.github import RETRY_CAP_SECONDS, GitHubError, http_error
@@ -65,7 +65,7 @@ def test_a_github_rate_limit_is_a_runner_fault_never_fed_to_a_drafter(
     assert run.retry_at == error.retry_at
     row = ledger.get("example/project", 1)
     assert row["reason"].startswith(f"{RUNNER_FAILED}{step}: GitHubError status=") and not row["chain_error"]
-    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+    assert row["stage"] == "ready"  # Returned at once (`Ledger.unclaim`), no requeue needed.
     claim = ledger.claim(60, lane="claude-api")
     assert claim is not None and claim.failures == () and claim.runner_faults == (row["reason"],)
 

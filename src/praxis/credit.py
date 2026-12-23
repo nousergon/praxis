@@ -65,7 +65,20 @@ def read(request: urllib.request.Request | str, timeout: float) -> dict[str, Any
 
 def _read(request: urllib.request.Request | str, timeout: float) -> dict[str, Any]:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    with opener.open(request, timeout=timeout) as response:
+    try:
+        response = opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise  # The route answered: the caller classifies its status.
+    except (urllib.error.URLError, ConnectionError) as exc:
+        # A route that could not be reached at all (refused, reset before any response, no name, no
+        # route) is the runner's, never the item's (`process.runner_fault`): the egress proxy stopped
+        # between the route's resolution and this call. A timeout stays the caller's deadline. Named
+        # by the socket error's class alone, never the address.
+        cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(cause, OSError) and not isinstance(cause, TimeoutError):
+            raise RouteUnavailable(f"model route unreachable: {type(cause).__name__}") from None
+        raise
+    with response:
         data = response.read(1024 * 1024 + 1)
     if len(data) > 1024 * 1024:
         raise ValueError("response too large")

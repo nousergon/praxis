@@ -399,8 +399,11 @@ class ReviewVerdict(BaseModel):
 #: Why a reviewer call yielded no verdict (`adapters.GitAdapters.ask`, the one place each is decided):
 #: the agent command failed (a CLI that rejects its output schema exits here), the transport's
 #: envelope was malformed (no completed answer, a reply of the wrong shape), the answer broke the
-#: findings contract, or it named another head. The runner counts each (`invalid_verdicts`).
-VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head"]
+#: findings contract, or it named another head; or the reviewer's model route could not be resolved
+#: or reached (`process.RouteUnavailable`, the runner's: when no reviewer was reachable the item is
+#: held uncounted, `run.Runner.review`). The runner counts each (`invalid_verdicts`).
+VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head",
+                         "route_unavailable"]
 
 
 class Refused(BaseModel):
