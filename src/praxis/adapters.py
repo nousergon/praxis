@@ -1614,8 +1614,11 @@ class GitAdapters:
                     reply, usage, model = result, result["usage"], result["model"]
                 case _:
                     assert_never(transport)
-        except (CommandFailed, RouteUnavailable) as exc:
-            # A reviewer whose command or route failed yields no verdict; the next one is asked.
+        except RouteUnavailable as exc:
+            # The runner's, never the draft's: the next reviewer is asked (`run.Runner.review`).
+            return Refused(code="route_unavailable", detail=failure_tail(str(exc))), usage, model
+        except CommandFailed as exc:
+            # A reviewer whose command failed yields no verdict; the next one is asked.
             return Refused(code="command_failed", detail=failure_tail(str(exc))), usage, model
         form: OutputForm = spec["output"] if transport == "cli" else "result"
         try:

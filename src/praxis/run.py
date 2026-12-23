@@ -61,6 +61,7 @@ from praxis.process import (
     UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
     Refusal,
+    RouteUnavailable,
     child_environment,
     credential_failure,
     failure_summary,
@@ -869,6 +870,10 @@ class Runner:
                 review.update(seconds=time.monotonic() - started, reviewer=reviewer,
                               failed_reviewers=failures, **({"invalid_verdicts": invalid} if invalid else {}))
                 return review
+        if failures and invalid.get("route_unavailable") == len(failures):
+            # No reviewer's model route could be reached: the runner's, never the draft's
+            # (`process.runner_fault`). The claim boundary holds the item uncounted.
+            raise RouteUnavailable("no reviewer's model route was reachable")
         raise ReviewUnavailable(failures, invalid)
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
@@ -1390,7 +1395,9 @@ class Runner:
             # GitHub's own failure says nothing about the item: it is held uncounted like a setup
             # failure, never fed to a drafter, and the lane rests until GitHub's retry time. A landing
             # GitHub may have half done (a server error while opening its pull request) stays uncertain.
-            held = outage is not None and (self.step not in UNCERTAIN or outage.throttled)
+            # A model route no reviewer could reach (`RouteUnavailable`) is held the same way.
+            held = ((outage is not None and (self.step not in UNCERTAIN or outage.throttled))
+                    or isinstance(exc, RouteUnavailable))
             reason, evidence = ((f"{RUNNER_FAILED}{self.step}: {failure_summary(exc)}", None) if held
                                 else chain_error(self.step, exc))
             if held:

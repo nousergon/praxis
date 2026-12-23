@@ -352,7 +352,8 @@ def runner_fault(exc: BaseException) -> bool:
     A push the remote refused for its content (`REMOTE_REJECTED`) is the draft's; a credential the
     helper refused or could not mint keeps its own codes (`credential_failure`); a provider's
     URLError is the model call's, never the runner's; a GitHub validation or permission refusal is
-    the request's. A model route the router could not resolve (`RouteUnavailable`) is the runner's.
+    the request's. A model route the router could not resolve, or that could not be reached at all
+    (`RouteUnavailable`, raised at the transport, `credit.read`), is the runner's.
     Decided by where it failed, never by model text."""
     if github_outage(exc) is not None or isinstance(exc, RouteUnavailable):
         return True

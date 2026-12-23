@@ -1,8 +1,10 @@
 """A `chat` row whose target the router serves itself: resolved with the operator's router address and
 credential, called there with Praxis's own router key, its spent provider credit a budget stop, and
 its route refused by name as the runner's own failure, never the item's."""
+import http.client
 import io
 import json
+import socket
 import urllib.error
 import urllib.request
 from email.message import Message
@@ -15,14 +17,16 @@ import pytest
 from adapter_support import Repository, git, payload
 from adapter_support import repository as repository
 from test_adapters_draft import Replay
-from test_runner import MODELS
-from test_runner_ledger import READY, issue
+from test_runner import MODELS, Adapters
+from test_runner_ledger import READY, issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import RESOLVER_CREDENTIAL_ENV, RESOLVER_URL_ENV, GitAdapters
 from praxis.chat import CREDIT_EXHAUSTED, ROUTED
+from praxis.credit import CreditClosed
 from praxis.ledger import RUNNER_FAILED, Ledger
-from praxis.process import CommandFailed, RouteUnavailable
+from praxis.process import CommandFailed, RouteUnavailable, runner_fault
+from praxis.records import Refused
 from praxis.run import Runner
 
 #: The operator's router address and credential name, as its configuration names them.
@@ -76,9 +80,10 @@ def routed(adapter: GitAdapters, monkeypatch: pytest.MonkeyPatch, route: dict[st
 
 
 def answering(monkeypatch: pytest.MonkeyPatch, sent: list[urllib.request.Request],
-              status: int | None = None, body: object = None) -> None:
-    """The network: each request recorded; answered with a finished chat reply, or refused `status`
-    with `body` (bytes as they are, anything else as JSON)."""
+              status: int | None = None, body: object = None, raising: BaseException | None = None) -> None:
+    """The network: each request recorded; answered with a finished chat reply, refused `status`
+    with `body` (bytes as they are, anything else as JSON), or failing with `raising` before any
+    response."""
     class Response:
         def __enter__(self) -> Self:
             return self
@@ -97,6 +102,8 @@ def answering(monkeypatch: pytest.MonkeyPatch, sent: list[urllib.request.Request
         def open(request: urllib.request.Request, timeout: float) -> Response:
             del timeout
             sent.append(request)
+            if raising is not None:
+                raise raising
             if status is not None:
                 raw = body if isinstance(body, bytes) else json.dumps(body).encode()
                 raise urllib.error.HTTPError(request.full_url, status, "refused", Message(), io.BytesIO(raw))
@@ -254,3 +261,122 @@ def test_an_unresolvable_routed_target_is_refused_with_its_reason(
         adapter.client(LANE)
     assert adapter.invoke("budget", {"models": [LANE]})["unavailable"][LANE].startswith(reason)
     assert sent == []
+
+
+#: How a stopped egress proxy or an unreachable route fails before any response: urllib wraps a
+#: connect failure in URLError; a reset after the request was written surfaces bare.
+REFUSED = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+UNREACHABLE: list[BaseException] = [
+    REFUSED, urllib.error.URLError(socket.gaierror(-2, "Name or service not known")),
+    urllib.error.URLError(OSError(113, "No route to host")),
+]
+RESETS: list[BaseException] = [
+    urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer")),
+    ConnectionResetError(104, "Connection reset by peer"),
+    http.client.RemoteDisconnected("Remote end closed connection without response"),
+]
+
+
+def unreachable_send(adapter: GitAdapters, monkeypatch: pytest.MonkeyPatch,
+                     failure: BaseException) -> RouteUnavailable:
+    routed(adapter, monkeypatch, ROUTE)
+    sent: list[urllib.request.Request] = []
+    answering(monkeypatch, sent, raising=failure)
+    client = adapter.client(LANE, {"spend_left_usd": {LANE: 1.0}})
+    with pytest.raises(RouteUnavailable) as raised:
+        client.send([{"role": "user", "content": "x"}], run_id="r", step="draft")
+    assert len(sent) == 1 and runner_fault(raised.value)
+    # Named by the socket error's class alone: never the route's address or host.
+    assert str(raised.value).startswith("model route unreachable: ")
+    assert "router.example.test" not in str(raised.value) and BASE not in str(raised.value)
+    return raised.value
+
+
+@pytest.mark.parametrize("failure", UNREACHABLE, ids=lambda e: type(e.reason).__name__)
+def test_a_refused_connection_to_the_model_route_is_a_runner_fault(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, failure: urllib.error.URLError,
+) -> None:
+    """2026-12-23 review: the egress proxy stopped between the route's resolution and the model call,
+    and the refused connection's URLError was counted against the item as a chain error. A route
+    that cannot be reached at all is the runner's (`RouteUnavailable`), decided at the transport."""
+    adapter, _, _ = repository
+    raised = unreachable_send(adapter, monkeypatch, failure)
+    assert str(raised) == f"model route unreachable: {type(failure.reason).__name__}"
+
+
+@pytest.mark.parametrize("failure", RESETS, ids=lambda e: type(e).__name__)
+def test_a_reset_connection_before_any_response_is_a_runner_fault(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, failure: BaseException,
+) -> None:
+    adapter, _, _ = repository
+    unreachable_send(adapter, monkeypatch, failure)
+
+
+def test_an_item_whose_model_route_was_unreachable_returns_to_ready_without_a_failure(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger,
+) -> None:
+    """End to end through the claim boundary: a draft whose route refused the connection holds the
+    lane and returns the item to ready uncounted; a review whose every reviewer's route was
+    unreachable does the same, never a finding nor a counted `review_unavailable`."""
+    adapter, _, remote = repository
+    routed(adapter, monkeypatch, ROUTE)
+    answering(monkeypatch, [], raising=REFUSED)
+    result = draft(adapter)
+    assert result["unclaim"] is True and result["setup"] == "draft"
+    assert result["reason"] == (RUNNER_FAILED
+                                + "draft: Refusal: model route unreachable: ConnectionRefusedError")
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+    ledger.admit(issue(complexity="mid"))  # Reviewed before it may land.
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS,
+                  admission=READY).once() == "setup_hold"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
+
+    # The review: the reviewer's call through the same transport yields `route_unavailable`.
+    refused, _, _ = adapter.ask(LANE, repository[1], "review", {
+        "claim": "review-test", "spend_left_usd": {LANE: 1.0}}, "a" * 40)
+    assert isinstance(refused, Refused) and refused.code == "route_unavailable"
+
+    class Unreachable(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "review":
+                return {"head": payload["head"], "family": "anthropic",
+                        "invalid_verdict": refused.model_dump()}
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Unreachable(), lease_seconds=60, models=MODELS,
+                  admission=READY).once() == "setup_hold"
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == RUNNER_FAILED + "review: Refusal: no reviewer's model route was reachable"
+    assert row["chain_error"] is False and row["history"][-1].get("reason_code") != "review_unavailable"
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+    claim = ledger.claim(60)
+    assert claim is not None and not claim.failures and not claim.review_failures
+    assert len(claim.runner_faults) == 2
+
+
+@pytest.mark.parametrize("status", [HTTPStatus.BAD_REQUEST, HTTPStatus.PAYMENT_REQUIRED,
+                                    HTTPStatus.TOO_MANY_REQUESTS, HTTPStatus.INTERNAL_SERVER_ERROR,
+                                    HTTPStatus.BAD_GATEWAY])
+def test_an_http_error_from_the_provider_is_still_classified_as_before(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    """A route that answered is no unreachable route: an HTTP error keeps its own handling (402 a
+    closed credit, any other status the HTTPError itself, the model call's), and a timeout stays
+    the caller's deadline, never a runner fault."""
+    adapter, _, _ = repository
+    routed(adapter, monkeypatch, ROUTE)
+    answering(monkeypatch, [], status, {"error": {"message": "refused"}})
+    client = adapter.client(LANE, {"spend_left_usd": {LANE: 1.0}})
+    expected = CreditClosed if status == HTTPStatus.PAYMENT_REQUIRED else urllib.error.HTTPError
+    with pytest.raises(expected) as raised:
+        client.send([{"role": "user", "content": "x"}], run_id="r", step="draft")
+    error = raised.value
+    assert not isinstance(error, RouteUnavailable) and not runner_fault(error)
+    assert isinstance(error, CreditClosed) or (
+        isinstance(error, urllib.error.HTTPError) and error.code == status)
+    answering(monkeypatch, [], raising=urllib.error.URLError(TimeoutError("timed out")))
+    with pytest.raises(urllib.error.URLError) as timed_out:
+        adapter.client(LANE, {"spend_left_usd": {LANE: 1.0}}).send(
+            [{"role": "user", "content": "x"}], run_id="r", step="draft")
+    assert isinstance(timed_out.value.reason, TimeoutError) and not runner_fault(timed_out.value)
