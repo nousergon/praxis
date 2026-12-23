@@ -1404,10 +1404,14 @@ class Runner:
                 outcome = "setup_hold"
                 self.retry_at = outage.retry_at if outage is not None else None
             try:
-                # A held runner fault is never the agent job's failure either: no job prefix, so the
-                # ledger never parks a split or rewrite job for a person on it.
-                self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=not held,
-                                    evidence=evidence, job_failure=not held)
+                if held:
+                    # The one return of a runner fault (`Ledger.unclaim`), as for a setup hold: a plain
+                    # item to ready, an agent job to needs_fix with its own instruction, the fault in
+                    # history where the runner-fault count reads it, never a counted failure.
+                    self.ledger.unclaim(claim, reason=reason)
+                else:
+                    self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True,
+                                        evidence=evidence)
             except LostLease:
                 self.ledger.recover()
                 outcome = "lease_lost"

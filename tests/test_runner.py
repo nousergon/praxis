@@ -1523,13 +1523,15 @@ def test_an_agent_lane_files_a_reviewed_split_and_the_item_ends_refiled(ledger: 
 
 
 @pytest.mark.parametrize("failure", ["route_unavailable", "github_outage"])
-def test_an_agent_job_whose_review_hit_a_runner_fault_returns_to_ready_not_parked(
+def test_an_agent_job_hit_by_a_runner_fault_keeps_its_instruction_and_is_never_parked(
     ledger: Ledger, failure: str,
 ) -> None:
     """2026-12-23 review: a split or rewrite job's review (`Runner.settle`) with every reviewer's
     route unreachable was held at the claim boundary, but its reason took the agent-job prefix, which
-    the ledger parks for a person. A runner fault held there (an unreachable route, a GitHub rate
-    limit) never takes the prefix, for any job: the item returns to ready uncounted."""
+    the ledger parks for a person; returned as a plain item instead, a split job would be drafted
+    whole. A runner fault held there (an unreachable route, a GitHub outage) returns the claim
+    through `Ledger.unclaim`, the one path for every job kind and plain item: the job keeps its own
+    instruction for the next agent lane, and the fault is counted as the runner's, never the item's."""
     from praxis.github import GitHubError
     from praxis.ledger import AGENT_JOB_FAILED, RUNNER_FAILED
 
@@ -1542,20 +1544,21 @@ def test_an_agent_job_whose_review_hit_a_runner_fault_returns_to_ready_not_parke
                     "code": "route_unavailable", "detail": "model route unreachable: ConnectionRefusedError"}}
             return super().invoke(step, payload)
 
-    stop_for_an_agent(ledger)
+    job = stop_for_an_agent(ledger)
     outcome = Runner(ledger, Unreachable(), lease_seconds=60, models=MODELS, agents=["codex"],
                      admission=READY).once()
     row = ledger.get("example/project", 1)
     assert outcome == "setup_hold", row["reason"]
+    assert (row["stage"], row["reason"], row["holder"]) == ("needs_fix", job, "")
+    assert not row["chain_error"] and not row["reason"].startswith(AGENT_JOB_FAILED)
+    fault = row["history"][-1]["reason"]
     step = "review" if failure == "route_unavailable" else "draft"
-    assert row["reason"].startswith(f"{RUNNER_FAILED}{step}: ") and not row["chain_error"]
-    assert not row["reason"].startswith(AGENT_JOB_FAILED)
-    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
-    assert ledger.get("example/project", 1)["stage"] == "ready"
-    claim = ledger.claim(60, lane="claude-api", item="example/project#1")
-    # Only the item's own earlier failure: the held runner fault added none.
-    assert claim is not None and claim.failures == ("draft response hit the output token limit",)
-    assert claim.runner_faults == (row["reason"],)
+    assert fault.startswith(f"{RUNNER_FAILED}{step}: ")
+    claim = ledger.claim(60, lane="codex", complexities=(), jobs=COMPLEXITIES)
+    # The job, its instruction intact; only the item's own earlier failure; the fault the runner's.
+    assert claim is not None and claim.job == job
+    assert claim.failures == ("draft response hit the output token limit",)
+    assert claim.runner_faults == (fault,)
 
 
 def test_an_agent_job_claimed_under_a_review_waiver_records_review_required(ledger: Ledger) -> None:

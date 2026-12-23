@@ -1309,9 +1309,11 @@ class Ledger:
             raise LostLease("claim lost, expired, or transition/head mismatch")
 
     def unclaim(self, claim: Claim, *, reason: str) -> None:
-        """Return a claim that drafted nothing back where it was claimed from: the budget closed
-        before any call was sent. Not a failure, so it never counts toward the requeue-once rule. An
-        agent job goes back to needs_fix with its `TO_AGENT` reason, for the next agent lane."""
+        """Return a claim back where it was claimed from, from any active stage: the budget closed
+        before any call was sent, or the runner itself failed (`process.runner_fault`, `reason` a
+        `SETUP_FAILURE`, which history keeps for the runner-fault count). Not a failure, so it never
+        counts toward the requeue-once rule. An agent job goes back to needs_fix with its `TO_AGENT`
+        reason, for the next agent lane."""
         if not reason.strip():
             raise ValueError("unclaim requires a reason")
         stage, why = ("needs_fix", claim.job) if claim.job else ("ready", reason)
@@ -1321,11 +1323,11 @@ class Ledger:
               history=history || jsonb_build_array(jsonb_build_object(
                 'stage',%s,'at',now(),'reason',%s,'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
-              AND lease_until>now() AND stage='claimed'
+              AND lease_until>now() AND stage=ANY(%s)
             RETURNING issue""", (stage, why, bool(claim.job), stage, reason, claim.repo, claim.issue, ENGINE,
-                                 claim.token, ENGINE))
+                                 claim.token, ENGINE, list(ACTIVE)))
         if not rows:
-            raise LostLease("claim lost, expired, or already past drafting")
+            raise LostLease("claim lost, expired, or already settled")
 
     def pending_merge(self, claim: Claim, *, head: str, pull: int, receipt: dict[str, Any],
                       evidence: dict[str, Any] | None = None) -> None:

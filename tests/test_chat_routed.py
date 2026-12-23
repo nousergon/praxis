@@ -18,7 +18,7 @@ from adapter_support import Repository, git, payload
 from adapter_support import repository as repository
 from test_adapters_draft import Replay
 from test_runner import MODELS, Adapters
-from test_runner_ledger import READY, issue, later, requeue
+from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import RESOLVER_CREDENTIAL_ENV, RESOLVER_URL_ENV, GitAdapters
@@ -349,7 +349,7 @@ def test_an_item_whose_model_route_was_unreachable_returns_to_ready_without_a_fa
     row = ledger.get("example/project", 1)
     assert row["reason"] == RUNNER_FAILED + "review: Refusal: no reviewer's model route was reachable"
     assert row["chain_error"] is False and row["history"][-1].get("reason_code") != "review_unavailable"
-    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+    assert row["stage"] == "ready"
     claim = ledger.claim(60)
     assert claim is not None and not claim.failures and not claim.review_failures
     assert len(claim.runner_faults) == 2
