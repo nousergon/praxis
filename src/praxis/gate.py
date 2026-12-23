@@ -20,9 +20,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path
 from time import monotonic, sleep
 from typing import IO, TYPE_CHECKING, Protocol, cast
@@ -81,14 +83,22 @@ def touched_tests(
     return sorted(t for t in tests if not roots or t.startswith(roots))
 
 
+#: Where basedpyright keeps the errors a repository has accepted, unless its configuration says.
+DEFAULT_BASELINE = ".basedpyright/baseline.json"
+
+
 @dataclass(frozen=True)
 class Declared:
     """What a repository declares at its trusted base that the `tests` step reads (`declared`): whether
-    it configures ruff (`[tool.ruff]`, `ruff.toml` or `.ruff.toml`), and the Python it type-checks for
-    (`[tool.basedpyright] pythonVersion`, "" for uv's own choice from `requires-python`)."""
+    it configures ruff (`[tool.ruff]`, `ruff.toml` or `.ruff.toml`), the Python it type-checks for
+    (`[tool.basedpyright] pythonVersion`, "" for uv's own choice from `requires-python`), and its
+    basedpyright configuration (`[tool.basedpyright]`, None when it type-checks with none) with the
+    baseline file that configuration names."""
 
     ruff: bool
     python: str
+    types: Json | None = None
+    baseline: str = DEFAULT_BASELINE
 
 
 def declared(base: str) -> Declared:
@@ -102,10 +112,32 @@ def declared(base: str) -> Declared:
             "the repository declares no readable pyproject.toml to install its tests from",
             "gate_step_failed", step="tests") from exc
     tool = cast(Json, project.get("tool") or {})
-    files = subprocess.run(["git", "ls-tree", "--name-only", base, "--", "ruff.toml", ".ruff.toml"],
+    files = subprocess.run(["git", "ls-tree", "--name-only", base, "--", *RUFF_CONFIG_FILES],
                            capture_output=True, text=True, check=True, timeout=60).stdout.split()
-    python = cast(Json, tool.get("basedpyright") or {}).get("pythonVersion")
-    return Declared(ruff="ruff" in tool or bool(files), python=python if isinstance(python, str) else "")
+    types = cast(Json, tool["basedpyright"]) if isinstance(tool.get("basedpyright"), dict) else None
+    python = (types or {}).get("pythonVersion")
+    baseline = (types or {}).get("baselineFile")
+    return Declared(ruff="ruff" in tool or bool(files), python=python if isinstance(python, str) else "",
+                    types=types, baseline=baseline if isinstance(baseline, str) else DEFAULT_BASELINE)
+
+
+def type_checked(paths: Sequence[str], config: Json) -> list[str]:
+    """Pure. The paths a basedpyright configuration checks: under one of its `include` entries
+    (default the whole repository) and matching none of its `exclude` patterns (a `**/` prefix
+    matches at any depth), as its own run over the project would."""
+    include = [str(i).rstrip("/") for i in cast(list[object], config.get("include") or ["."])]
+    exclude = [str(e).rstrip("/") for e in cast(list[object], config.get("exclude") or [])]
+
+    def under(path: str, entry: str) -> bool:
+        return entry in (".", "") or path == entry or path.startswith(entry + "/") or fnmatch(path, entry)
+
+    def excluded(path: str, pattern: str) -> bool:
+        tail = pattern.removeprefix("**/")
+        parts = Path(path).parts
+        spans = ("/".join(parts[i:j]) for i in range(len(parts)) for j in range(i + 1, len(parts) + 1))
+        return under(path, pattern) or (tail != pattern and any(fnmatch(span, tail) for span in spans))
+    return [p for p in paths
+            if any(under(p, i) for i in include) and not any(excluded(p, e) for e in exclude)]
 
 
 def publication_findings(diff: str, patterns: dict[str, str]) -> list[str]:
@@ -344,8 +376,11 @@ SANDBOX_ENVIRONMENT = {"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "GIT
 #: Bubblewrap's `--json-status-fd` stream: one JSON object per event, the last naming the command's
 #: `exit-code` once the command it started has exited (none when bubblewrap itself failed).
 BWRAP_STATUS: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
-#: A draft may not change the lint that judges it: the files that carry ruff's configuration.
+#: A draft may not change the configuration that judges it: the files that carry ruff's.
 RUFF_CONFIG_FILES = frozenset({"ruff.toml", ".ruff.toml"})
+#: ... and the type checker's: its own file, its `pyproject.toml` tables, and its baseline by default.
+TYPE_CONFIG_FILES = frozenset({"pyrightconfig.json"})
+TYPE_TABLES = ("basedpyright", "pyright")
 
 
 def sandboxed(argv: Sequence[str], *, cwd: Path, writable: Sequence[Path], readable: Sequence[Path],
@@ -413,25 +448,62 @@ def run_sandboxed(argv: list[str], *, timeout: int, cwd: Path, writable: Sequenc
     return subprocess.CompletedProcess(argv, codes[-1], result.stdout, result.stderr), before, after
 
 
-def ruff_config_changed(base: str, changed: Sequence[str]) -> list[str]:
-    """The changed files that carry ruff configuration the draft altered: any `ruff.toml` or
-    `.ruff.toml`, and any `pyproject.toml` whose `[tool.ruff]` differs from the base's. Lint is
-    judged by the trusted base's configuration, so a draft cannot loosen what judges it."""
-    def ruff_table(rev: str, path: str) -> object:
+def judging_config_changed(base: str, changed: Sequence[str], repository: Declared) -> list[str]:
+    """The changed files (deleted ones included) that alter the configuration judging the draft:
+    for ruff, any `ruff.toml` or `.ruff.toml` and a `pyproject.toml` whose `[tool.ruff]` differs from
+    the base's; for basedpyright, a `pyrightconfig.json`, a `pyproject.toml` whose `[tool.basedpyright]`
+    or `[tool.pyright]` differs, and a baseline that grew for any (file, rule) (one that only shrinks
+    records errors the draft fixed, as the repository's CI asks). The trusted base's configuration
+    judges, so a draft cannot loosen what judges it."""
+    typed = repository.types is not None
+    tables = (["ruff"] if repository.ruff else []) + (list(TYPE_TABLES) if typed else [])
+    files = (RUFF_CONFIG_FILES if repository.ruff else frozenset[str]()) | (
+        TYPE_CONFIG_FILES if typed else frozenset[str]())
+
+    def table(rev: str, path: str, name: str) -> object:
         try:
-            text = command(["git", "show", f"{rev}:{path}"])
-        except subprocess.CalledProcessError:
-            return None
-        try:
-            return cast(Json, tomllib.loads(text).get("tool") or {}).get("ruff")
+            return cast(Json, tomllib.loads(shown(rev, path)).get("tool") or {}).get(name)
         except tomllib.TOMLDecodeError:
             return "invalid"
-    return [path for path in changed if Path(path).name in RUFF_CONFIG_FILES or (
-        Path(path).name == "pyproject.toml" and ruff_table(base, path) != ruff_table("HEAD", path))]
+    return [path for path in changed if Path(path).name in files
+            or (Path(path).name == "pyproject.toml" and any(table(base, path, t) != table("HEAD", path, t)
+                                                         for t in tables))
+            or (typed and path == repository.baseline
+                and baseline_grew(shown(base, path), shown("HEAD", path)))]
+
+
+def shown(rev: str, path: str) -> str:
+    """A file's text at `rev`, "" where it does not exist."""
+    try:
+        return command(["git", "show", f"{rev}:{path}"])
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def baseline_grew(before: str, after: str) -> bool:
+    """Pure. Whether a basedpyright baseline (`{"files": {path: [{"code": ...}]}}`) records more of
+    any (file, rule) after than before. An unreadable baseline counts as grown: it judges nothing."""
+    def counts(text: str) -> Counter[tuple[str, str]] | None:
+        if not text.strip():
+            return Counter()
+        try:
+            files = cast(Json, json.loads(text)).get("files")
+        except (ValueError, AttributeError):
+            return None
+        if not isinstance(files, dict):
+            return None
+        return Counter((str(path), str(cast(Json, e).get("code")))
+                       for path, errors in cast(Json, files).items()
+                       for e in cast(list[object], errors if isinstance(errors, list) else [])
+                       if isinstance(e, dict))
+    old, new = counts(before), counts(after)
+    return new is None or old is None or any(n > old[k] for k, n in new.items())
 
 
 #: How many links `GateRunner.readable` follows from a virtualenv's interpreter to its installation.
 MAX_LINKS = 8
+#: The extras the draft is installed with when its route names none.
+DEFAULT_EXTRAS = ("dev",)
 #: The index the networked install uses when the operator's environment names none.
 PYPI = "https://pypi.org/simple"
 #: A backstop on one downloaded source archive (the largest routed dependency is under 1 MiB).
@@ -522,13 +594,14 @@ def archive_metadata(path: Path) -> Json:
                               "gate_step_failed", step="tests") from exc
 
 
-def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes]) -> tuple[list[str], list[Path]]:
+def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes],
+               extras: Sequence[str] = ("dev",)) -> tuple[list[str], list[Path]]:
     """What the draft's environment needs, fetched without executing anything: the index
     requirements uv installs as wheels (the draft's dependencies, its `dev` extra, its build
     backend, and each archive's own), and each pinned source archive downloaded into `sources` and
     checked against its pin, read for its static metadata and walked in turn."""
     build = cast(Json, project.get("build-system") or {}).get("requires", ["setuptools>=40.8.0"])
-    pending = [*static_requirements(cast(Json, project.get("project") or {}), ["dev"], "the draft"),
+    pending = [*static_requirements(cast(Json, project.get("project") or {}), extras, "the draft"),
                *map(requirement, cast(list[object], build))]
     index: dict[str, str] = {}
     archives: dict[str, Path] = {}
@@ -566,8 +639,7 @@ class GateRunner:
     any Python it fetches under `cache`."""
 
     cache: Path
-    uv: Path
-    ruff: Path
+    tools: dict[str, Path]
     changed_paths: ChangedPaths = field(default=changed_paths)
     fetch: Callable[[str], bytes] = field(default=lambda url: fetch(url))
 
@@ -586,33 +658,38 @@ class GateRunner:
         wanted: Sequence[str],
         roots: tuple[str, ...],
         patterns: dict[str, str],
+        extras: Sequence[str] = (),
     ) -> Json:
-        """Run the selected checks in gate order and report the first finding. `tests` runs, over
-        the draft's changed Python files, ruff where the repository configures it at its trusted base
-        and pytest on the tests they touch (`touched_tests`); a draft that changes neither runs
-        nothing, and one that changes or deletes ruff's configuration is red, whatever else it
-        changes."""
+        """Run the selected checks in gate order and report the first red step. `tests` runs, over
+        the draft's changed Python files, each check the repository configures at its trusted base:
+        ruff, basedpyright on the files its configuration includes, and pytest on the tests they
+        touch (`touched_tests`), in an environment with the route's `extras` (default `dev`); a
+        draft that changes no Python runs none, and one that changes or deletes the configuration
+        that judges it is red, whatever else it changes."""
         if patterns and (found := publication_findings(diff(base, "HEAD", "--no-ext-diff", "-U0"), patterns)):
             return red("publication", "an added line carries a private deployment fact", found[:5])
         changed = self.changed_paths(base, "HEAD") if "tests" in wanted else []
         python = [path for path in changed if path.endswith(".py") and Path(path).is_file()]
-        config = [path for path in changed if Path(path).name in {*RUFF_CONFIG_FILES, "pyproject.toml"}]
+        config = [path for path in changed if Path(path).name in {*RUFF_CONFIG_FILES, *TYPE_CONFIG_FILES,
+                                                                  "pyproject.toml", "baseline.json"}]
         if python or config:
             repository = declared(base)
-            if repository.ruff and (loosened := ruff_config_changed(base, config)):
-                return red("tests", "the draft changes the ruff configuration that judges it; lint runs "
-                           "under the base's configuration, so revert: " + ", ".join(loosened),
-                           ["ruff configuration"])
+            if loosened := judging_config_changed(base, changed, repository):
+                return red("tests", "the draft changes the configuration that judges it (ruff, "
+                           "basedpyright or its baseline); the base's configuration judges, so revert: "
+                           + ", ".join(loosened), ["judging configuration"])
             lint = python if repository.ruff else []
+            typed = type_checked(python, repository.types) if repository.types is not None else []
             tests = touched_tests(python, lambda path: Path(path).is_file(), roots)
-            if (lint or tests) and (found := self.checks(repository.python, lint, tests)):
+            if (lint or typed or tests) and (found := self.checks(
+                    repository, lint, typed, tests, extras or DEFAULT_EXTRAS)):
                 return found
         return passed([s for s in ("publication", "credentials", "tests") if s in wanted])
 
     def readable(self, interpreter: Path) -> list[Path]:
-        """What a sandboxed command reads beyond the system directories: the release (its uv and
-        ruff) and each installation on the virtualenv interpreter's chain of links."""
-        paths = {Path(sys.prefix).resolve(), self.uv.resolve(), self.ruff.resolve()}
+        """What a sandboxed command reads beyond the system directories: the release (its tools)
+        and each installation on the virtualenv interpreter's chain of links."""
+        paths = {Path(sys.prefix).resolve(), *(tool.resolve() for tool in self.tools.values())}
         link = interpreter
         for _ in range(MAX_LINKS):
             if not link.is_symlink():
@@ -622,7 +699,7 @@ class GateRunner:
         paths.add(interpreter.resolve().parent.parent)
         return sorted(p for p in paths if not any(p.is_relative_to(d) for d in SYSTEM_DIRS))
 
-    def install(self, venv: Path, python: str) -> Path:
+    def install(self, venv: Path, python: str, extras: Sequence[str] = DEFAULT_EXTRAS) -> Path:
         """The draft installed into a new virtualenv at `venv` on the declared `python` ("" for uv's
         choice); returns its interpreter. Outside the sandbox, with the index and a fixed resolver
         configuration (`--no-config`, the operator's index), only what executes nothing: wheels for
@@ -635,15 +712,16 @@ class GateRunner:
         except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
             raise GateCouldNotRun("the draft has no readable pyproject.toml to install", "gate_step_failed",
                                   step="tests") from exc
-        index, archives = fetch_plan(project, venv.parent / "sources", self.fetch)
+        index, archives = fetch_plan(project, venv.parent / "sources", self.fetch, extras)
         env = {**child_environment(INDEX_ENVIRONMENT), "UV_CACHE_DIR": str(self.cache / "uv"),
                "UV_PYTHON_INSTALL_DIR": str(self.cache / "python")}
         default_index = os.environ.get("UV_DEFAULT_INDEX") or os.environ.get("UV_INDEX_URL") or PYPI
         interpreter = venv / "bin" / "python"
-        outside = [[str(self.uv), "venv", "--quiet", "--no-config", *(["--python", python] if python else []),
+        uv = self.tools["uv"]
+        outside = [[str(uv), "venv", "--quiet", "--no-config", *(["--python", python] if python else []),
                     str(venv)]]
         if index:
-            outside.append([str(self.uv), "pip", "install", "--quiet", "--no-config", "--no-build",
+            outside.append([str(uv), "pip", "install", "--quiet", "--no-config", "--no-build",
                             "--default-index", default_index, "--python", str(interpreter), *index])
         for argv in outside:
             try:
@@ -656,7 +734,7 @@ class GateRunner:
                 why = failure_tail(made.stderr + made.stdout)
                 raise GateCouldNotRun(f"the draft's environment could not be installed: {why}",
                                       "gate_step_failed", step="tests")
-        build_offline = [str(self.uv.resolve()), "pip", "install", "--quiet", "--offline", "--no-deps",
+        build_offline = [str(uv.resolve()), "pip", "install", "--quiet", "--offline", "--no-deps",
                          "--no-build-isolation", "--python", str(interpreter), *map(str, archives), "."]
         self.inside(venv, interpreter, build_offline, timeout=INSTALL_SECONDS,
                     name="the draft could not be built offline", environment_only=True)
@@ -682,25 +760,37 @@ class GateRunner:
                                   "gate_step_failed", step="tests")
         return ran
 
-    def checks(self, python: str, lint: list[str], tests: list[str]) -> Json | None:
-        """The repository's own checks on the draft, sandboxed in its own environment (`install`):
-        `ruff check` on `lint` (the environment's ruff when the `dev` extra installs one, else the
-        release's), then pytest on `tests`, collection errors included. The first red one is the
-        step's red document, its masked output tail for the writer to repair; None when every one
-        passes."""
+    def checks(self, repository: Declared, lint: list[str], typed: list[str], tests: list[str],
+               extras: Sequence[str]) -> Json | None:
+        """The repository's own checks on the draft, sandboxed in its own environment (`install`,
+        with `extras`): `ruff check` on `lint`, basedpyright on `typed` under the repository's
+        configuration and the draft's baseline (copied out of the checkout, so a run never rewrites
+        it), then pytest on `tests`, collection errors included. Each tool is the environment's when
+        its extras install one, else the release's pin. Every red check is in the step's one red
+        document, each with its masked output tail, so the writer repairs them in one turn; None
+        when every one passes."""
         self.cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="venv-", dir=self.cache) as directory:
             venv = Path(directory) / "venv"
             try:
-                interpreter = self.install(venv, python)
+                interpreter = self.install(venv, repository.python, extras)
             except DependencyRefused as exc:
                 return red("tests", str(exc), ["dependency data"])
-            own = interpreter.parent / "ruff"
-            ruff = own if own.is_file() else self.ruff.resolve()
-            runs = ([("ruff check", [str(ruff), "check", "--no-cache",
-                                     "--force-exclude", *lint])] if lint else []) + (
+
+            def tool(name: str) -> str:
+                own = interpreter.parent / name
+                return str(own if own.is_file() else self.tools[name].resolve())
+            baseline = Path.cwd() / repository.baseline
+            if typed and baseline.is_file():
+                shutil.copyfile(baseline, venv / "baseline.json")
+            runs = ([("ruff check", [tool("ruff"), "check", "--no-cache", "--force-exclude", *lint])]
+                    if lint else []) + (
+                [("basedpyright", [tool("basedpyright"), "--pythonpath", str(interpreter),
+                                   *(["--baselinefile", str(venv / "baseline.json")] if baseline.is_file()
+                                     else []), *typed])] if typed else []) + (
                 [("pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
                              "--continue-on-collection-errors", *tests])] if tests else [])
+            found: list[tuple[str, str]] = []
             for check, argv in runs:
                 result, oom_before, oom_after = self.inside(venv, interpreter, argv, timeout=CHECK_SECONDS,
                                                             name=check)
@@ -708,10 +798,14 @@ class GateRunner:
                 if result.returncode:
                     self.refuse_runtime_download("tests", output)
                 if result.returncode == 1:
-                    return red("tests", masked(output)[-RED_OUTPUT_CHARS:], [check])
-                if result.returncode:
+                    found.append((check, masked(output)))
+                elif result.returncode:
                     raise could_not_run("tests", result, oom_before, oom_after)
-        return None
+        if not found:
+            return None
+        share = RED_OUTPUT_CHARS // len(found)
+        return red("tests", "\n".join(f"== {check} ==\n{output[-share:]}" for check, output in found),
+                   [check for check, _ in found])
 
 
 class PermitWaitExpired(RuntimeError):
@@ -871,6 +965,7 @@ def steps(settings: GateHost, base: str) -> Json:
         {name: publication.PATTERNS[name] for name in publication.CREDENTIALS} if "credentials" in wanted
         else {})
     tools, _ = release_tools()
-    return GateRunner(Path(settings.cache), tools["uv"], tools["ruff"]).run(
-        base, wanted=wanted, roots=tuple(gate.get("test_roots", [])), patterns=patterns)
+    return GateRunner(Path(settings.cache), tools).run(
+        base, wanted=wanted, roots=tuple(gate.get("test_roots", [])), patterns=patterns,
+        extras=gate.get("extras", DEFAULT_EXTRAS))
 

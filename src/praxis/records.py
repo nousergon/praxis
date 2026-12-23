@@ -779,12 +779,18 @@ RootPath = Annotated[str, _Pattern(rf"^(?=[\s\S]*/{END})" + RELATIVE_PATH[1:],
                                    "test roots must be repository-relative directories ending in /")]
 
 
+#: A package extra's name, as PEP 685 normalises it.
+Extra = Annotated[str, _Pattern(r"^[a-z0-9]+(?:[-_.][a-z0-9]+)*" + END, "extras are normalised names")]
+
+
 @with_config(CLOSED)
 class RouteGate(TypedDict):
-    """A route's landing gate (`gate.host`), run on this host: its steps in gate order and the test
-    roots CI collects."""
+    """A route's landing gate (`gate.host`), run on this host: its steps in gate order, the test
+    roots CI collects, and the extras the draft is installed with (default `dev`): the ones the
+    repository's own CI installs, so its checks see the same environment."""
     steps: Annotated[list[GateStep], UNIQUE, Field(min_length=1)]
     test_roots: NotRequired[list[RootPath]]
+    extras: NotRequired[Annotated[list[Extra], UNIQUE, Field(min_length=1)]]
 
 
 @with_config(CLOSED)

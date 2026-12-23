@@ -870,8 +870,18 @@
     },
     "RouteGate": {
       "additionalProperties": false,
-      "description": "A route's landing gate (`gate.host`), run on this host: its steps in gate order and the test\nroots CI collects.",
+      "description": "A route's landing gate (`gate.host`), run on this host: its steps in gate order, the test\nroots CI collects, and the extras the draft is installed with (default `dev`): the ones the\nrepository's own CI installs, so its checks see the same environment.",
       "properties": {
+        "extras": {
+          "items": {
+            "pattern": "^[a-z0-9]+(?:[-_.][a-z0-9]+)*(?![\\s\\S])",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Extras",
+          "type": "array",
+          "uniqueItems": true
+        },
         "steps": {
           "items": {
             "enum": [

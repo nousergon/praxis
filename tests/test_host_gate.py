@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from adapter_support import Repository
+from adapter_support import GREEN_DOCUMENT, Repository, payload
 from adapter_support import repository as repository
 from test_host import CONFIG, FakeMetrics, run_slot, served, write
 from test_runner_ledger import DSN, READY
@@ -45,6 +45,7 @@ def fixture_repo(tmp_path: Path, base: dict[str, str], head: dict[str, str]) -> 
     repo.mkdir()
     git(repo, "init", "-q")
     for name, text in base.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(text)
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "base")
@@ -69,7 +70,8 @@ def run_gate(tmp_path: Path, repo: str, route_gate: dict[str, Any], base: str, *
 
 #: A repository's own declarations: a dev extra, ruff configured, and the Python it type-checks for.
 PYPROJECT = ('[project]\nname = "calc"\nversion = "0"\n[project.optional-dependencies]\ndev = ["pytest"]\n'
-             '[tool.ruff]\nline-length = 300\n[tool.basedpyright]\npythonVersion = "3.12"\n')
+             '[tool.ruff]\nline-length = 300\n[tool.basedpyright]\npythonVersion = "3.12"\n'
+             'typeCheckingMode = "standard"\n')
 #: Each test that runs the `tests` step runs draft code under the host's bubblewrap.
 needs_bwrap = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap is not installed")
 CALC = "def add(a, b):\n    return a + b\n"
@@ -79,9 +81,10 @@ CALC_REPO = {"pyproject.toml": PYPROJECT, "calc.py": CALC, "test_calc.py": TEST_
 
 def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, install: int = 0,
             python: str = f'exec {sys.executable} "$@"') -> Path:
-    """The release's uv and ruff (`process.release_tools`): a uv whose `venv` makes an environment
-    running `python`, whose online `pip install` exits `install`, and which logs each call made
-    outside the sandbox (inside, the log is not mounted); the real ruff. Returns the log."""
+    """The release's uv, ruff and basedpyright (`process.release_tools`): a uv whose `venv` makes
+    an environment running `python`, whose online `pip install` exits `install`, and which logs each
+    call made outside the sandbox (inside, the log is not mounted); the real ruff and basedpyright.
+    Returns the log."""
     bin_dir = tmp_path / "release"
     bin_dir.mkdir()
     log = tmp_path / "uv.log"
@@ -103,8 +106,9 @@ def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, install: int = 0
         "    print('error: Failed to fetch: https://pypi.example.invalid/simple/calc/', file=sys.stderr)\n"
         f"sys.exit({install})\n")
     (bin_dir / "uv").chmod(0o755)
-    (bin_dir / "ruff").symlink_to(Path(sys.executable).parent / "ruff")
-    tools = {"uv": bin_dir / "uv", "ruff": bin_dir / "ruff"}
+    for tool in ("ruff", "basedpyright"):
+        (bin_dir / tool).symlink_to(Path(sys.executable).parent / tool)
+    tools = {"uv": bin_dir / "uv", "ruff": bin_dir / "ruff", "basedpyright": bin_dir / "basedpyright"}
     monkeypatch.delenv("UV_DEFAULT_INDEX", raising=False)
     monkeypatch.delenv("UV_INDEX_URL", raising=False)
     command: list[str] = []
@@ -330,7 +334,7 @@ def test_a_draft_cannot_loosen_the_ruff_configuration_that_judges_it(
     monkeypatch.chdir(repo)
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
     document = emitted(capsys)
-    assert document["failing"] == ["ruff configuration"] and "pyproject.toml" in document["detail"]
+    assert document["failing"] == ["judging configuration"] and "pyproject.toml" in document["detail"]
     git(repo, "checkout", "-q", "--detach", base)
     (repo / "sub").mkdir()
     (repo / "sub" / "ruff.toml").write_text('[lint]\nignore = ["F401"]\n')
@@ -369,12 +373,136 @@ def test_a_config_only_or_deleting_draft_cannot_loosen_the_ruff_configuration(
     monkeypatch.chdir(repo)
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
     document = emitted(capsys)
-    assert document["failing"] == ["ruff configuration"] and "pyproject.toml" in document["detail"]
+    assert document["failing"] == ["judging configuration"] and "pyproject.toml" in document["detail"]
     git(repo, "checkout", "-q", "--detach", base)
     git(repo, "rm", "-q", "ruff.toml")
     git(repo, "commit", "-qm", "delete")
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
     assert "ruff.toml" in emitted(capsys)["detail"]
+
+
+#: A module with a type error basedpyright reports (`reportAssignmentType`) and ruff and pytest pass.
+MISTYPED = 'TOTAL: int = "three"\n'
+
+
+def baselined(tmp_path: Path, files: dict[str, str]) -> str:
+    """The baseline basedpyright writes for a repository of `files` (`--writebaseline`), as the
+    repository's own CI records the errors it accepts."""
+    where = tmp_path / "baselined"
+    where.mkdir()
+    for name, text in files.items():
+        (where / name).write_text(text)
+    subprocess.run([str(Path(sys.executable).parent / "basedpyright"), "--writebaseline"], cwd=where,
+                   capture_output=True, text=True, timeout=300)
+    return (where / gate.DEFAULT_BASELINE).read_text()
+
+
+@needs_bwrap
+def test_a_draft_with_a_new_type_error_is_sent_back_to_its_writer_before_review(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        repository: Repository) -> None:
+    """Drafts reached pull requests that failed the repository's required basedpyright job, and each
+    spent a review round before any check ran. The gate now runs the repository's own type checker
+    with its fast checks, every red check in one document, and the draft step gives that document to
+    the same writer to repair before the draft is pushed or reviewed."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"total.py": MISTYPED,
+                                                    "calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 1
+    out = capsys.readouterr().out
+    document = json.loads(out)
+    assert (document["failed_step"], document["failing"]) == ("tests", ["basedpyright", "pytest"])
+    assert "reportAssignmentType" in document["detail"] and "assert -1 == 3" in document["detail"]
+
+    adapter, _, remote = repository
+    prompts = tmp_path / "prompts"
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; fixed = Path('example.txt').read_text() == 'fixed'; "
+        f"print({GREEN_DOCUMENT!r} if fixed else {out.strip()!r}); sys.exit(not fixed)"]
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
+        f"Path({str(prompts)!r}).open('a').write(prompt + '\\0'); "
+        "Path('example.txt').write_text('fixed' if 'gate is red on them' in prompt else 'after\\n')"]
+
+    def reviewed(_payload: dict[str, Any]) -> dict[str, Any]:
+        pytest.fail("a draft reached review from the draft step")
+    monkeypatch.setattr(adapter, "review", reviewed)
+    p = payload()
+    result = adapter.invoke("draft", p)
+    first, second = prompts.read_text().split("\0")[:2]
+    told = second.split(adapters.SEND_BACK)
+    assert adapters.SEND_BACK not in first and told[1].startswith("tests red | failing: basedpyright")
+    assert "reportAssignmentType" in told[1]
+    assert "reason" not in result and git(remote, "show", result["head"] + ":example.txt") == "fixed"
+
+
+@needs_bwrap
+def test_a_type_error_already_in_the_repositorys_baseline_is_not_a_finding(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The repository's CI accepts the errors its basedpyright baseline records and fails only on new
+    ones: a draft touching a file with a recorded error is green, and one adding another is red."""
+    files = {**CALC_REPO, "total.py": MISTYPED}
+    repo, base = fixture_repo(tmp_path, {**files, gate.DEFAULT_BASELINE: baselined(tmp_path, files)},
+                              {"total.py": MISTYPED + "\n\ndef double(n: int) -> int:\n    return 2 * n\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 0, capsys.readouterr().out
+    assert emitted(capsys)["outcome"] == "green"
+    assert not git(repo, "status", "--porcelain")
+    (repo / "total.py").write_text(MISTYPED + 'OTHER: int = "four"\n')
+    git(repo, "commit", "-qam", "another")
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["basedpyright"] and "Literal['four']" in document["detail"]
+
+
+def test_a_draft_that_edits_the_type_checker_configuration_or_grows_its_baseline_is_red(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A draft could switch off or baseline the type error it adds: the base's basedpyright
+    configuration and baseline judge it. A changed `[tool.basedpyright]`, a `pyrightconfig.json`, or
+    a baseline that records more errors is red; a baseline that only shrinks records fixed errors."""
+    files = {**CALC_REPO, "total.py": MISTYPED}
+    baseline = baselined(tmp_path, files)
+    repo, base = fixture_repo(tmp_path, {**files, gate.DEFAULT_BASELINE: baseline},
+                              {"pyproject.toml": PYPROJECT.replace('"standard"', '"off"')})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["judging configuration"] and "pyproject.toml" in document["detail"]
+    grown = json.loads(baseline)
+    grown["files"]["./calc.py"] = grown["files"]["./total.py"]
+    for name, text in (("pyrightconfig.json", "{}\n"), (gate.DEFAULT_BASELINE, json.dumps(grown))):
+        git(repo, "checkout", "-q", "--detach", base)
+        (repo / name).write_text(text)
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", name)
+        assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+        document = emitted(capsys)
+        assert document["failing"] == ["judging configuration"] and name in document["detail"]
+    assert not gate.baseline_grew(baseline, json.dumps({"files": {}}))
+    assert gate.baseline_grew(baseline, "not json")
+
+
+@needs_bwrap
+def test_a_routes_extras_are_installed_with_the_draft(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The draft was installed with its `dev` extra only, so a check needing another extra the
+    repository's CI installs (a stub package, an optional backend) failed in the gate and not in
+    CI. The route names the extras its CI installs."""
+    project = PYPROJECT.replace('dev = ["pytest"]\n', 'dev = ["pytest"]\ntyping = ["types-pyyaml"]\n')
+    repo, base = fixture_repo(tmp_path, {**CALC_REPO, "pyproject.toml": project},
+                              {"calc.py": "def add(a, b):\n    return b + a\n"})
+    log = release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"], "extras": ["dev", "typing"]}, base) == 0
+    capsys.readouterr()
+    assert {"pytest", "types-pyyaml"} <= set(calls(log)[1])
+    log.unlink()
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"], "extras": ["typing"]}, base) == 0
+    install = calls(log)[1]
+    assert "types-pyyaml" in install and "pytest" not in install
 
 
 def test_dependency_data_is_fetched_only_when_it_is_requirement_data_pinned_over_https(

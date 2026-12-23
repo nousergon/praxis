@@ -252,8 +252,8 @@ GITHUB_STEPS = frozenset({"land", "state", "file", "redesign"})
 
 
 def release_tools() -> tuple[dict[str, Path], list[str]]:
-    """The release's own executables (the measures' tools, and the landing gate's uv and ruff) and
-    router argv, from the running interpreter's venv.
+    """The release's own executables (the measures' tools, and the landing gate's uv, ruff and
+    basedpyright) and router argv, from the running interpreter's venv.
 
     Keep the interpreter path as invoked: resolving its symlink can leave the venv.
     """
