@@ -75,7 +75,8 @@ uvx --from "git+https://github.com/nousergon/praxis@v$version" praxis \
 It needs the host configuration, `GH_TOKEN`, and Git credentials that can read the target repository,
 which it clones unless `--checkouts` names a folder of clones. It writes nothing to GitHub. Exit
 status: 0 admitted; 1 refused, with the code and the offending line; 2 it could not be checked, which
-says nothing about the text. The version above is the one the host runs, so both give one answer.
+says nothing about the text. `praxis issue form` prints the GitHub issue form for the same
+contract, and `--check FILE` fails when a repository's copy differs. The version above is the one the host runs, so both give one answer.
 
 ## Development
 

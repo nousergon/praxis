@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from test_host import CONFIG, write
 from test_intake import BODY, git
 
@@ -87,3 +88,26 @@ def test_clones_the_caller_already_has_are_used_and_brought_up_to_date(
     clone_from(monkeypatch, "file:///nowhere")
     body = BODY.replace("Repo: project", "Repo: app").replace("src/app.py", "src/new.py")
     assert answer(config, body, capsys, "--checkouts", str(clones))[0] == 0
+
+
+def test_an_issue_written_in_the_generated_form_is_admitted_and_a_stale_form_fails(
+        config: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """GitHub renders a form's answers under level-three headings: with a parser that reads only level
+    two, every issue written in the form was refused. A form edited by hand no longer matches."""
+    assert host.main(["--config", str(config), "issue", "form"]) == 0
+    text = capsys.readouterr().out
+    answers = {"Repo": "example/app", "Goal": "Handle an empty file.", "Files": "- `src/app.py`",
+               "Checks": "- `pytest -q`", "Acceptance": "- An empty file returns no rows.",
+               "Required base files": "_No response_"}
+    fields = yaml.safe_load(text)["body"]
+    assert [entry["attributes"]["label"] for entry in fields] == list(answers)
+    assert fields[0]["attributes"]["options"] == sorted(CONFIG["routes"])  # pyright: ignore[reportArgumentType]
+    written = "\n\n".join(f"### {label}\n\n{answers[label]}" for label in answers)
+    status, said = answer(config, written, capsys)
+    assert status == 0 and json.loads(said)["files"] == ["src/app.py"], said
+
+    form = tmp_path / "form.yml"
+    form.write_text(text)
+    assert host.main(["--config", str(config), "issue", "form", "--check", str(form)]) == 0
+    form.write_text(text.replace("Goal", "Aim"))
+    assert host.main(["--config", str(config), "issue", "form", "--check", str(form)]) == 1
