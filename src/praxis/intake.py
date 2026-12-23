@@ -14,14 +14,15 @@ from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import Any, cast
 
+from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.review_policy import COMPLEXITY_LABEL_PREFIX
 from pydantic import ValidationError
 
 from praxis import github, issue_spec
 from praxis.credit_tools import over_cap
-from praxis.ledger import AdmissionReason, Ledger
+from praxis.ledger import AdmissionReason, Ledger, last_review
 from praxis.ledger import retry_spent as retry_spent
-from praxis.process import locked
+from praxis.process import locked, masked
 from praxis.records import COMPLEXITIES, KEY, REPO, Complexity, Issue, Mark, ReplacementRefused
 
 REQUEUE_REASON = "requeued at once after a failed attempt, with its failure note; issue still ready"
@@ -36,9 +37,21 @@ DEFAULT_MAX_ISSUE_SIZE = 10
 #: Counts each item no configured drafter may ever claim, by `<item> <reason> <complexity>
 #: marks=<marks>`, so the `undraftable` condition pages each with what keeps every lane from it.
 UNDRAFTABLE = "undraftable"
+#: Each stop announced this pass on its tracker issue, or still to announce, by `<item> <code>`, so the
+#: `item-stopped` condition pages each once with why (`notify_stops`).
+STOPPED = "stopped"
+STOP_NOTICE_FAILED = "stop notice failed"
+#: What a person does after a stop: Praxis takes the issue again only once it is admitted again.
+STOP_ACTION = "Praxis stopped on this item; rewrite or split the issue and relabel."
+#: The longest stop reason a notice quotes.
+STOP_REASON_CHARS = 1500
 #: Every base ref names an `origin` remote-tracking branch, so intake can fetch it.
 ORIGIN_REFS = "refs/remotes/origin/"
 BASE_FETCH_SECONDS = 120
+#: Source files by suffix: a new one calls code its writer must read first (`validate_contract`).
+CODE_SUFFIXES = frozenset({".py", ".pyi", ".ts", ".tsx", ".js", ".mjs", ".sh", ".go", ".rs", ".java", ".rb"})
+#: The longest offending line a refusal names.
+DETAIL_CHARS = 300
 
 
 @dataclass(frozen=True)
@@ -90,6 +103,9 @@ class Config:
     #: Repository-relative path patterns of generated files, each with the note a drafter reads
     #: instead of editing one (`issue_spec.generated`), beside the files Git marks linguist-generated.
     generated_files: Mapping[str, str] = field(default_factory=dict[str, str], kw_only=True)
+    #: Repositories besides an item's target whose code every writer can read
+    #: (`issue_spec.foreign_repository`).
+    readable_repos: frozenset[str] = field(default=frozenset(), kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.max_issue_size) is not int or self.max_issue_size < 1:
@@ -188,28 +204,43 @@ def repo_generated(root: Path, paths: list[str]) -> list[str]:
 
 
 class ContractRefused(ValueError):
-    """An issue could not enter ready under the admission contract."""
+    """An issue could not enter ready under the admission contract: its code, and the issue's
+    offending line or file when one is the reason."""
 
     code: AdmissionReason
+    detail: str
 
-    def __init__(self, code: AdmissionReason) -> None:
+    def __init__(self, code: AdmissionReason, detail: str = "") -> None:
         super().__init__(code)
-        self.code = code
+        self.code, self.detail = code, " ".join(detail.split())[:DETAIL_CHARS]
+
+    @property
+    def reason(self) -> str:
+        """The withdrawn row's reason (`Ledger.withdraw`): the code, then what refused it."""
+        return f"{self.code}: {self.detail}" if self.detail else self.code
 
 
 def validate_contract(
     form: dict[str, object], config: Config, base_paths: Callable[[str], frozenset[str]],
 ) -> tuple[issue_spec.IssueContract, list[str]]:
+    """The admitted contract and its edit surface, or the refusal. Beside the form's own fields: each
+    declared file and each required base file exists at the base unless created, and an item whose
+    every declared file is created, one of them code (`CODE_SUFFIXES`), names the base files its writer
+    reads (`issue_base_inputs_missing`):
+    a writer reads only its declared files and the repository's instructions (`credit_tools.execute`),
+    so with nothing to read it cannot learn the code its new files call (2026-12-23: two items whose
+    files all were new ended spec_blocked from both writers asking to read the modules they call)."""
     try:
         contract = issue_spec.IssueContract.model_validate(form)
     except ValidationError as error:
         fields = {entry["loc"][0] for entry in error.errors(include_input=False) if entry["loc"]}
         code: AdmissionReason = "issue_checks_missing" if fields == {"checks"} else "issue_required_field"
-        raise ContractRefused(code) from None
+        raise ContractRefused(code, ", ".join(sorted(map(str, fields)))) from None
     if contract.size.effective > config.max_issue_size:
         raise ContractRefused("issue_size_exceeded")
     paths = base_paths(contract.repo)
     surface: dict[str, None] = {}
+    reads_base = False
     for file in contract.files:
         matches: set[str]
         if "*" in file.path:
@@ -219,11 +250,34 @@ def validate_contract(
         else:
             matches = {file.path} if file.path in paths else set()
         if not matches:
-            raise ContractRefused("issue_file_missing_at_base")
+            raise ContractRefused("issue_file_missing_at_base", file.path)
+        reads_base = reads_base or bool(matches & paths)
         surface.update(dict.fromkeys(sorted(matches)))
     if len(surface) > config.max_issue_size:
         raise ContractRefused("issue_size_exceeded")
+    if missing := next((path for path in contract.inputs if path not in paths), None):
+        raise ContractRefused("issue_file_missing_at_base", missing)
+    if not reads_base and not contract.inputs and any(
+            PurePosixPath(file.path).suffix in CODE_SUFFIXES for file in contract.files):
+        raise ContractRefused("issue_base_inputs_missing", "Files: " + ", ".join(
+            f"{file.path} (create)" for file in contract.files))
     return contract, list(surface)
+
+
+def reachable(body: str, repo: str, config: Config) -> None:
+    """Refuse an issue whose work its writer cannot reach from the pull request: one that names a
+    repository the writer cannot read (`issue_spec.foreign_repository`: neither the target nor a
+    configured readable repository), or whose acceptance needs a result outside the pull request
+    (`issue_spec.acceptance_outside_pull_request`). Both are read from the issue text by fixed rules,
+    before any writer starts (2026-12-23: two items ended spec_blocked from both writers within
+    minutes: one was told to port a module from another repository, one needed a reader that lives
+    in another)."""
+    known = {*config.checkouts, *config.excluded_targets, config.tracker}
+    if named := issue_spec.foreign_repository(body, target=repo, readable=config.readable_repos,
+                                              repo_org=config.repo_org, known=known):
+        raise ContractRefused("issue_foreign_repository", f"{named[0]}: {named[1]}")
+    if line := issue_spec.acceptance_outside_pull_request(body):
+        raise ContractRefused("issue_acceptance_outside_pull_request", line)
 
 
 def base_ref(config: Config, repo: str) -> str:
@@ -299,6 +353,7 @@ def intake_row(
         if name in {configured.rsplit("/", 1)[-1] for configured in config.checkouts}:
             return f"Repo checkout missing: {name}"
         return f"Repo not targetable: {name}"
+    reachable(body, repo, config)
     contract, files = validate_contract(
         issue_spec.issue_form(body, repo), config,
         base_paths or (lambda target: git_base_paths(config, target)),
@@ -460,6 +515,7 @@ def intake(
         except ContractRefused as refusal:
             candidate = refusal.code
             contract_refusals[refusal.code] += 1
+            refused[key] = refusal.reason
         except (OSError, subprocess.SubprocessError):
             candidate = "target checkout unreadable"
         except ReplacementRefused:
@@ -468,7 +524,7 @@ def intake(
             candidate = "invalid specification"
         if isinstance(candidate, str):
             counts[candidate] += 1
-            refused[key] = candidate
+            refused.setdefault(key, candidate)
             continue
         keys.append(key)
         if candidate.replacement is None:
@@ -499,7 +555,43 @@ def intake(
     counts[STALE_NEEDS_FIX] = ledger.stale_needs_fix(
         before=now - config.stale_after, environment=environment, now=now, tracker_key=config.tracker_key,
     )
-    return {**counts, UNDRAFTABLE: undraftable}
+    stopped, failed = notify_stops(config, ledger, transport)
+    if failed:
+        counts[STOP_NOTICE_FAILED] = failed
+    return {**counts, UNDRAFTABLE: undraftable, STOPPED: stopped}
+
+
+def stop_comment(row: Mapping[str, Any]) -> str:
+    """The one comment a stop posts on its tracker issue (`notify_stops`): its code, its reason and,
+    for a review, the newest failed round's findings (`ledger.last_review`), masked and cut, then what
+    a person does next, and a marker naming the stop so a retry finds it posted."""
+    reason = masked(str(row["reason"]).removeprefix("withdrawn: "))
+    reason = reason if len(reason) <= STOP_REASON_CHARS else reason[:STOP_REASON_CHARS - 3] + "..."
+    review = last_review(row["history"]) if row["code"] != "issue_foreign_repository" else ""
+    return (f"Praxis stopped on this item: `{row['code']}`.\n\n> " + reason.replace("\n", "\n> ")
+            + (f"\n\nThe last review's findings:\n\n{review}" if review else "")
+            + f"\n\n{STOP_ACTION}\n\n<!-- praxis-stop:{row['marker']} -->")
+
+
+def notify_stops(config: Config, ledger: Ledger, transport: github.Transport) -> tuple[dict[str, int], int]:
+    """Say once on each tracker issue why Praxis stopped on it (`Ledger.stops`: an intake refusal of
+    its text, or a needs_fix with no retry left), through the tracker transport, and record it
+    (`Ledger.noticed`). Returns each stop announced or still to announce, by `<item> <code>`, which
+    pages the `item-stopped` condition at once (`host.tick`), and how many posts failed: a failed post
+    is retried on the next pass, so its stop stays in the map and its alert still pages."""
+    stopped: dict[str, int] = {}
+    failed = 0
+    for row in ledger.stops(config.tracker_key):
+        stopped[f"{row['repo']}#{row['issue']} {row['code']}"] = 1
+        try:
+            github.comment_once(transport, config.tracker, int(row["issue"]), stop_comment(row))
+        except Exception as exc:  # noqa: BLE001 - the next pass retries; the alert pages meanwhile.
+            failed += 1
+            log(f"{row['repo']}#{row['issue']}", "stop_notice", f"retry:{type(exc).__name__}",
+                "praxis-intake")
+            continue
+        ledger.noticed(row["repo"], int(row["issue"]), str(row["marker"]))
+    return stopped, failed
 
 
 def infra_retry_class(reason: str, classes: Mapping[str, re.Pattern[str]]) -> str | None:

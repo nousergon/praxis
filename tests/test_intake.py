@@ -5,16 +5,16 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from test_runner_ledger import ledger as ledger
 
-from praxis import github, intake, issue_spec
+from praxis import github, intake, issue_spec, metrics, records
 from praxis.credit_tools import FILE_CAP_BYTES
 from praxis.ledger import ENGINE, AdmissionReason, Ledger
-from praxis.records import Acceptance, Issue, ProposedIssue, Replacement
+from praxis.records import Acceptance, Issue, MetricsSpec, ProposedIssue, Replacement
 
 TRACKER = "example/tracker"
 TARGET = "example/project"
@@ -80,7 +80,7 @@ def row(config: intake.Config, issue: dict[str, Any]) -> Issue | str:
     return intake.intake_row(issue, config, dict(config.checkouts), (), (), {})
 
 
-def fail(ledger: Ledger, number: int, reason: str, history: list[dict[str, str]] | None = None) -> None:
+def fail(ledger: Ledger, number: int, reason: str, history: list[dict[str, Any]] | None = None) -> None:
     ledger.execute("""
         UPDATE praxis.issue_ledger SET stage='needs_fix',reason=%s,since=%s,history=%s::jsonb
         WHERE repo='tracker' AND issue=%s
@@ -383,7 +383,10 @@ def test_contract_refuses_before_classification_and_counts_each_refusal(
     config = replace(config, classify=classify)
     for _ in range(2):
         assert run(config, ledger, listing(ready(body=body)))[code] == 1
-    assert ledger.execute("SELECT issue FROM praxis.issue_ledger") == []
+    # Never admitted, yet the issue rests withdrawn with its code, never a silent skip.
+    (refused,) = ledger.execute("SELECT stage, history FROM praxis.issue_ledger")
+    assert refused["stage"] == "withdrawn"
+    assert [entry.get("reason_code") for entry in refused["history"]] == [code]
     day = ledger.calendar.day(NOW)
     assert ledger.daily(day)["intake_contract_refusals"] == {code: 2}
     assert ledger.publish_daily(day, package_lines=0, agent_lanes=())[
@@ -492,7 +495,7 @@ def test_an_item_no_reviewer_may_take_is_refused_with_its_reason(
     counts = run(config, ledger, listing(ready()))
     assert counts["no_reviewer"] == 1
     assert counts[intake.UNDRAFTABLE] == {"tracker#1 no_reviewer mid marks=none": 1}
-    assert ledger.execute("SELECT issue FROM praxis.issue_ledger") == []
+    assert ledger.get("tracker", 1)["history"][-1]["reason_code"] == "no_reviewer"
 
 
 def test_an_item_is_judged_at_its_publication_verdict_not_before_it(
@@ -546,3 +549,165 @@ def test_an_item_no_lane_may_take_pages_naming_the_item_and_its_mark() -> None:
     assert [row["key"] for row in metrics.evaluate(rule, found, {}, "link")] == [f"undraftable:{subject}"]
     assert metrics.evaluate(rule, {"intake.undraftable": {}}, {}, "link") == []
     assert [row["key"] for row in metrics.evaluate(rule, {}, {}, "link")] == ["undraftable-unmeasured"]
+
+
+def refusal(ledger: Ledger, number: int = 1) -> tuple[str | None, str]:
+    """The code and reason an issue rests withdrawn with."""
+    found = ledger.get("tracker", number)
+    assert found["stage"] == "withdrawn"
+    return found["history"][-1].get("reason_code"), found["reason"]
+
+
+@pytest.mark.reason("issue_foreign_repository")
+@pytest.mark.parametrize("line", [
+    "Port `check()` from example/other/scripts/check.py.",
+    "Port it from https://github.com/someone/library/blob/main/x.py.",
+    "Mirror the reader in `tracker/scripts/read.py`.",
+])
+def test_an_issue_that_needs_a_repository_the_writer_cannot_read_is_refused_before_drafting(
+    config: intake.Config, ledger: Ledger, line: str,
+) -> None:
+    """2026-12-23: a writer was told to port code from a repository it cannot read and stopped
+    spec_blocked; another needed a reader that lives in another repository. Both writers spent a
+    round on each. Intake refuses such an issue, naming the line, before any writer starts."""
+    counts = run(config, ledger, listing(ready(body=BODY + "\n\n" + line)))
+    assert counts["issue_foreign_repository"] == 1 and "admitted" not in counts
+    code, reason = refusal(ledger)
+    assert code == "issue_foreign_repository" and line.rstrip(".") in reason
+
+
+@pytest.mark.parametrize("line", [
+    "See example/other#3 and https://github.com/example/other/issues/4 for context.",
+    "Read `src/project/app.py` and example/project/src/app.py.",
+    "Port the parser from example/shared/parse.py.",
+])
+def test_issue_references_the_target_and_readable_repositories_do_not_refuse_an_issue(
+    config: intake.Config, ledger: Ledger, line: str,
+) -> None:
+    """A false refusal costs a rewrite: an issue or pull request link names context, not code, and
+    the target and every configured readable repository are the writer's to read."""
+    config = replace(config, readable_repos=frozenset({"example/shared"}))
+    body = BODY.replace("Repo: project", "Repo: project\nBlocked by: example/other#2") + "\n\n" + line
+    assert run(config, ledger, listing(ready(body=body)))["admitted"] == 1
+
+
+@pytest.mark.reason("issue_acceptance_outside_pull_request")
+@pytest.mark.parametrize("acceptance", [
+    "After merge, the nightly job writes the report.",
+    "The dashboard shows the figure in production.",
+    "Works as described.\n\nDone when the next scheduled run records a row.",
+])
+def test_an_issue_whose_acceptance_needs_a_production_change_is_refused(
+    config: intake.Config, ledger: Ledger, acceptance: str,
+) -> None:
+    """A pull request's landing gate can prove only what the pull request holds: an acceptance met
+    after a merge, a deploy or a later run can never be met by a draft."""
+    body = BODY.replace("Works as described.", acceptance)
+    counts = run(config, ledger, listing(ready(body=body)))
+    assert counts["issue_acceptance_outside_pull_request"] == 1
+    code, reason = refusal(ledger)
+    assert code == "issue_acceptance_outside_pull_request" and acceptance.splitlines()[-1] in reason
+
+
+def test_background_about_production_does_not_refuse_an_issue(config: intake.Config, ledger: Ledger) -> None:
+    body = "In production the report is late.\n\n" + BODY
+    assert run(config, ledger, listing(ready(body=body)))["admitted"] == 1
+
+
+@pytest.mark.reason("issue_base_inputs_missing")
+def test_an_issue_whose_new_code_has_no_base_files_to_read_is_refused_before_drafting(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """2026-12-23: two items whose declared files were all new ended spec_blocked from both writers,
+    asking to read the modules their code calls: a writer reads only its declared files. Such an
+    item must name its Required base files, which its writer may then read and never change."""
+    created = BODY.replace("- `src/app.py`", "- `src/new.py` (create)")
+    counts = run(config, ledger, listing(ready(body=created)))
+    assert counts["issue_base_inputs_missing"] == 1
+    code, reason = refusal(ledger)
+    assert code == "issue_base_inputs_missing" and "src/new.py (create)" in reason
+    named = created + "\n\n### Required base files\n- `src/source.py`\n"
+    assert run(config, ledger, listing(ready(body=named)))["admitted"] == 1
+    assert ledger.get("tracker", 1)["specification"]["inputs"] == ["src/source.py"]
+    absent = named.replace("src/source.py", "src/absent.py")
+    assert run(config, ledger, listing(ready(2, absent)))["issue_file_missing_at_base"] == 1
+    docs = BODY.replace("- `src/app.py`", "- `docs/new.md` (create)")
+    assert run(config, ledger, listing(ready(3, docs)))["admitted"] == 1
+
+
+def test_every_ready_issue_intake_does_not_claim_rests_withdrawn_with_its_reason(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """2026-12-23: a ready issue with no checks was refused every pass and only counted, so nothing
+    said why it was never claimed. Each one rests withdrawn with its reason; a new reason replaces the
+    old one, and an issue admitted later leaves it."""
+    no_checks = BODY.replace("- `pytest -q`", "")
+    run(config, ledger, listing(ready(1, no_checks), ready(2, BODY, "gate:external")))
+    assert refusal(ledger, 1)[0] == "issue_checks_missing"
+    assert refusal(ledger, 2) == (None, "withdrawn: gated")
+    run(config, ledger, listing(ready(1, BODY.replace("src/app.py", "src/absent.py"))))
+    assert refusal(ledger, 1) == ("issue_file_missing_at_base",
+                                  "withdrawn: issue_file_missing_at_base: src/absent.py")
+    run(config, ledger, listing(ready(1)))
+    assert ledger.get("tracker", 1)["stage"] == "ready"
+
+
+def tracker(*issues: dict[str, Any]) -> tuple[github.Transport, list[str]]:
+    """A ready listing that also lists and takes comments on the tracker's issues."""
+    posted: list[str] = []
+    read = listing(*issues)
+
+    def request(method: str, path: str, data: object) -> object:
+        if "/comments" in path:
+            if method == "POST":
+                assert isinstance(data, dict)
+                posted.append(str(cast(dict[str, object], data)["body"]))
+                return {"html_url": "https://example.invalid/c"}
+            return [{"body": body} for body in posted]
+        return read(method, path, None)
+    return request, posted
+
+
+def test_an_item_that_stops_with_no_retry_left_alerts_once_and_says_why_on_the_issue(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """2026-12-23: four of five items stopped (spec_blocked from every writer, review rounds spent)
+    and nothing said so for an hour. The stop is announced once on its tracker issue, with its code,
+    its reason and the last review's findings, masked, and pages once; a pass after says nothing."""
+    run(config, ledger, listing(ready()))
+    secret = "token=ghp_" + "a1B2" * 8
+    findings = {"verdict": "findings", "reviewer_reason": f"The parser drops rows ({secret}).",
+                "findings": [{"ruleId": None, "message": "Empty input raises.",
+                              "locations": [{"path": "src/app.py", "startLine": 3, "endLine": 3}]}]}
+    reason = "review_rounds_exhausted: review did not pass at the exact head"
+    fail(ledger, 1, reason, [{"stage": "needs_fix", "at": "2029-12-31T23:00:00+00:00", "reason": reason,
+                              "reason_code": "review_rounds_exhausted",
+                              "evidence": {"review_failure": findings}}])
+    transport, posted = tracker(ready())
+    counts = run(config, ledger, transport)
+    assert counts[intake.STOPPED] == {"tracker#1 review_rounds_exhausted": 1}
+    (comment,) = posted
+    assert "`review_rounds_exhausted`" in comment and reason in comment
+    assert "src/app.py:3: Empty input raises." in comment and intake.STOP_ACTION in comment
+    assert "ghp_" not in comment and "[REDACTED]" in comment
+    assert run(config, ledger, transport)[intake.STOPPED] == {} and len(posted) == 1
+    sent: list[dict[str, object]] = []
+
+    def publish(message: str, **fields: object) -> None:
+        sent.append({"message": message, **fields})
+    spec = cast(MetricsSpec, {"source": "praxis", "component": "praxis", "page": "p",
+                              "link": "https://example.invalid"})
+    paged = metrics.page_now(spec, records.default_conditions(),
+                             {"intake.stopped": counts[intake.STOPPED]}, publish)
+    assert [row["key"] for row in paged] == ["praxis:item-stopped:tracker#1 review_rounds_exhausted"]
+    assert [s["dedup_key"] for s in sent] == [row["key"] for row in paged]
+
+
+def test_a_failed_notice_is_retried_and_its_stop_still_pages(config: intake.Config, ledger: Ledger) -> None:
+    run(config, ledger, listing(ready(body=BODY.replace("- `pytest -q`", ""))))
+    counts = run(config, ledger, listing(ready(body=BODY.replace("- `pytest -q`", ""))))
+    assert counts[intake.STOPPED] == {"tracker#1 issue_checks_missing": 1}
+    assert counts[intake.STOP_NOTICE_FAILED] == 1
+    transport, posted = tracker()
+    assert run(config, ledger, transport)[intake.STOPPED] == {"tracker#1 issue_checks_missing": 1}
+    assert len(posted) == 1 and "`issue_checks_missing`" in posted[0]

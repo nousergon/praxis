@@ -1689,7 +1689,7 @@ def test_stale_needs_fix_judges_eligibility_at_the_instant_requeue_used(ledger: 
     expired = now + timedelta(minutes=2)  # the backoff ends between requeue and a fresh-clock scan
     assert requeue(ledger, keys, reason="retry", before=later(), environment="pin-a", now=now) == 0
     assert ledger.get(*keys[0])["hold"]["code"] == "gate_could_not_run"
-    assert ledger.withdraw({("example/project", 2): "no Repo line"}, environment="pin-a", now=now) == 0
+    assert ledger.withdraw({("example/project", 1): "no Repo line"}, environment="pin-a", now=now) == 0
     assert ledger.stale_needs_fix(before=later(), environment="pin-a", now=now) == 0
     # The same row, judged at an instant after its backoff, is what a pass that skipped it sees.
     assert ledger.stale_needs_fix(before=later(), environment="pin-a", now=expired) == 1

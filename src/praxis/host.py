@@ -625,7 +625,8 @@ def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake
                    for repo, route in config["routes"].items()}, classify=classify,
         claimable=intake_drafters(config, datetime.now(UTC), reviewed=True),
         drafters=intake_drafters(config, datetime.now(UTC), reviewed=False),
-        generated_files=config["runner"].get("issue_spec", {}).get("generated_files", {}))
+        generated_files=config["runner"].get("issue_spec", {}).get("generated_files", {}),
+        readable_repos=frozenset(settings.get("readable_repos", ())))
 
 
 def drafts(document: dict[str, Any], lane: str) -> bool:
@@ -693,6 +694,12 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
     def admit() -> dict[str, Any]:
         counts = intake.intake(intake_config(config, classify), ledger, tracker_transport(config),
                                environment=environment(config))
+        measured = config.get("signals", {}).get("metrics")
+        if counts.get(intake.STOPPED) and measured is not None:
+            # A stop pages at once, not on the idle tick's measurement pass: the same condition, its
+            # same dedup key, so the pass's own reading of it never pages twice.
+            metrics.page_now(measured, declared_conditions(config.get("signals", {})),
+                             {f"intake.{intake.STOPPED}": counts[intake.STOPPED]}, alert_transport())
         flight = ledger.in_flight()
         counts = {**counts, **flight}
         ready = any(counts.get(name) for name in READY_COUNTS) or bool(flight["awaiting_github"])

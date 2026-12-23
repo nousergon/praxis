@@ -90,6 +90,20 @@ undraftable:
   unmeasured_action: Intake did not judge the tracker listing this tick (an error, an unreadable
     tracker or frozen path list); read the praxis-tick intake log line and restore it, since until
     then an issue no drafter may take cannot page.
+item-stopped:
+  metric: intake.stopped
+  each: true
+  above: 0
+  dedup_minutes: 1440
+  action: 'Praxis stopped on this item with no retry left and posts one comment on its tracker issue
+    saying why (the code, the writer''s or reviewer''s reason and the last review''s findings; a
+    `stop notice failed` count in the intake log line means the post is being retried). Rewrite or
+    split the issue and relabel it, or close it. issue_*: intake refused the issue''s own text before
+    any writer started; agent_job_failed or review_rounds_exhausted: its drafts and the agent job after
+    them failed.'
+  unmeasured_action: Intake did not judge the tracker listing this tick (an error, an unreadable
+    tracker or frozen path list); read the praxis-tick intake log line and restore it, since until
+    then a stopped item cannot page.
 unclaimable-agent-jobs:
   metric: runner.unclaimable_agent_jobs
   above: 0

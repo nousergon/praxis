@@ -264,6 +264,10 @@ class Issue:
     adopt: Adoption | None = None
     #: The tracker marker travels through intake and is stored only in the ledger key column.
     replacement: str | None = None
+    #: Base files a drafter reads but never changes: the issue's `Required base files`
+    #: (`issue_spec.required_base_files`). A writer otherwise reads only `files` and the
+    #: repository's instructions (`credit_tools.execute`).
+    inputs: Sequence[RelativePath] = ()
 
     @classmethod
     def from_refile(cls, repo: str, issue: int, key: str) -> Issue:
@@ -277,6 +281,9 @@ class Issue:
         del values["replacement"]
         if self.adopt is None:
             del values["adopt"]
+        if not self.inputs:
+            # An item with no base inputs keeps the specification it was stored with.
+            del values["inputs"]
         return values
 
     def validate(self) -> Issue:
@@ -628,7 +635,8 @@ class Replacement(BaseModel):
         policy = self.policy or ReplacementPolicy()
         return Issue(repo=repo, issue=issue, target_repo="" if self.repo == repo else self.repo,
                      visibility=policy.visibility, complexity=policy.complexity,
-                     priority=policy.priority, marks=policy.marks, **self.specification())
+                     priority=policy.priority, marks=policy.marks, inputs=list(self.issue.inputs),
+                     **self.specification())
 
 
 class FiledIssue(BaseModel):
@@ -993,7 +1001,7 @@ METRICS: dict[str, Metric] = {
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
     "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
-    "intake.undraftable": Metric("numbers"),
+    "intake.undraftable": Metric("numbers"), "intake.stopped": Metric("numbers"),
     "alert_intake.status": Metric("text", "alerts"), "alert_intake.window.current": Metric("flag", "alerts"),
     "alert_intake.refused": Metric("numbers", "alerts"),
     "alert_intake.open_per_key_max": Metric("number", "alerts"),
@@ -1259,6 +1267,9 @@ class IntakeSettings(TypedDict):
     frozen_list: NotRequired[RelativePath]
     frozen_adoption_note: NotRequired[Text]
     max_issue_size: NotRequired[Positive]
+    #: Repositories besides an issue's target whose code every writer can read, so an issue may name
+    #: them (`issue_spec.foreign_repository`); every other repository an issue names refuses it.
+    readable_repos: NotRequired[list[FullRepo]]
 
 
 @with_config(CLOSED)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, cast
 
@@ -85,6 +85,8 @@ class IssueContract(BaseModel):
     checks: Annotated[list[Text], Field(min_length=1)]
     acceptance: Annotated[list[Text], Field(min_length=1)]
     size: IssueSize
+    #: The base files a drafter reads and never changes (`required_base_files`).
+    inputs: list[RelativePath] = []
 
     @model_validator(mode="after")
     def consistent_surface(self) -> IssueContract:
@@ -95,7 +97,8 @@ class IssueContract(BaseModel):
 
     def ledger_item(self, tracker_key: str, number: int, complexity: Complexity, files: list[str]) -> Issue:
         return Issue(repo=tracker_key, issue=number, target_repo=self.repo, complexity=complexity,
-                     files=files, checks=self.checks, acceptance=self.acceptance, visibility="private")
+                     files=files, checks=self.checks, acceptance=self.acceptance, visibility="private",
+                     inputs=self.inputs)
 
 
 def _checks(prepared: dict[str, str]) -> list[str]:
@@ -133,7 +136,7 @@ def issue_form(body: str, repo: str) -> dict[str, object]:
         # Keep malformed declarations for Pydantic to refuse, including duplicate Size lines.
         estimate = int(value) if len(sizes) == 1 and re.fullmatch(r"[0-9]{1,9}", value) else sizes
     return {"repo": repo, "files": files, "checks": _checks(prepared), "acceptance": acceptance,
-            "size": {"file_count": len(files), "estimate": estimate}}
+            "size": {"file_count": len(files), "estimate": estimate}, "inputs": required_base_files(body)}
 
 
 
@@ -143,7 +146,93 @@ def replacement_form(record: Replacement) -> dict[str, object]:
     created = set(record.created_files or ())
     files = [{"path": path, "create": path in created} for path in spec["files"]]
     return {"repo": record.repo, "files": files, "checks": spec["checks"],
-            "acceptance": spec["acceptance"], "size": {"file_count": len(files)}}
+            "acceptance": spec["acceptance"], "size": {"file_count": len(files)},
+            "inputs": list(record.issue.inputs)}
+
+
+#: The heading of the base files a drafter reads but never changes, at any heading level or as a bold
+#: label: the form an agent's reviewed rewrite renders (`records.Replacement.acceptance`).
+BASE_FILES_HEADING = re.compile(r"^[ \t]*(?:#{1,6}[ \t]*|\*\*)Required base files\b[^\n]*$", re.I | re.M)
+NEXT_HEADING = re.compile(r"^[ \t]*(?:#{1,6}[ \t]|\*\*[^*\n]+\*\*:?[ \t]*$)", re.M)
+
+
+def required_base_files(body: str) -> list[str]:
+    """The paths listed under the issue's `Required base files` heading, up to the next heading;
+    [] when it has none. Comments and code blocks are not read (`_metadata_text`)."""
+    text = _metadata_text(body.replace("\r\n", "\n"))
+    found: list[str] = []
+    for heading in BASE_FILES_HEADING.finditer(text):
+        rest = text[heading.end():]
+        end = NEXT_HEADING.search(rest)
+        found += file_paths(rest[:end.start()] if end else rest)
+    return list(dict.fromkeys(found))
+
+
+#: A repository an issue's text names. A GitHub address of a repository other than an issue,
+#: pull request or discussion page (those name context, not code); an `<organization>/<name>`
+#: reference in the tracker's own organization that is not an issue reference (`#<n>`); or a known
+#: repository's short name leading a path (`<name>/<path>`, as in "port from <name>/scripts/x.py").
+GITHUB_URL = re.compile(r"https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(/[a-z]+)?")
+CONTEXT_PAGES = frozenset({"/issues", "/pull", "/pulls", "/discussions"})
+#: Lines that name a repository for a reason other than reading its code: the Repo line and the
+#: Blocked-by line.
+NAMING_LINES = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?:Repo|Blocked[- ]by)\b", re.I)
+#: An acceptance line whose result only exists outside the pull request: after it merges, deploys or
+#: is released, in production, live, or on a later scheduled run. A pull request's landing gate can
+#: prove none of these, so no draft can meet it. Matched case-insensitively, whole words.
+OUTSIDE_PULL_REQUEST = re.compile(
+    r"(?i)\b(?:after (?:the |this |it |its )?(?:pr |pull request |change )?(?:is |has been |was )?"
+    r"(?:merg|deploy|releas|roll(?:ed)? ?out|ship)\w*"
+    r"|post-(?:merge|deploy\w*|release)"
+    r"|once (?:the |this |it )?(?:pr |pull request |change )?(?:is |has been )?"
+    r"(?:merged|deployed|released|shipped|live)\b"
+    r"|(?:is|are|been|was|were|gets?) deployed\b"
+    r"|(?:in|on|against|to) (?:the )?production\b"
+    r"|production (?:run|deploy\w*|change|data|traffic|environment|host)s?\b"
+    r"|(?:goes|go|is|are|went|be) live\b"
+    r"|live (?:run|data|traffic|system|environment|account|service|host)s?\b"
+    r"|next (?:scheduled |nightly |daily |production )?run\b)")
+DONE_LINE = re.compile(r"(?i)\bdone (?:means|when)\b")
+
+
+def _lines(text: str) -> Iterator[str]:
+    yield from (" ".join(line.split()) for line in text.splitlines() if line.strip())
+
+
+def foreign_repository(body: str, *, target: str, readable: Collection[str], repo_org: str,
+                       known: Collection[str]) -> tuple[str, str] | None:
+    """The first repository other than `target` and the `readable` ones that the issue names (see
+    `GITHUB_URL`), with the line that names it, or None. A writer reads only the target's checkout,
+    so code it is told to port or call from elsewhere is out of its reach. `known` holds the full
+    names of the operator's repositories, whose short names lead a path. Comments, code blocks, and
+    the Repo and Blocked-by lines are not read."""
+    allowed = {name.lower() for repo in (target, *readable) for name in (repo, repo.rsplit("/", 1)[-1])}
+    short = sorted({repo.rsplit("/", 1)[-1].lower() for repo in known} - allowed, key=len, reverse=True)
+    pathed = (re.compile(r"(?<![\w./-])(" + "|".join(map(re.escape, short)) + r")/[\w.*-]", re.I)
+              if short else None)
+    org = re.compile(r"(?<![\w./-])" + re.escape(repo_org) + r"/([A-Za-z0-9_.-]+)", re.I)
+    for line in _lines(_metadata_text(body)):
+        if NAMING_LINES.match(line):
+            continue
+        named = [f"{m[1]}/{m[2].removesuffix('.git')}" for m in GITHUB_URL.finditer(line)
+                 if m[3] not in CONTEXT_PAGES]
+        named += [f"{repo_org}/{m[1].rstrip('.')}" for m in org.finditer(line)
+                  if not line[m.end():].startswith("#")]
+        named += [m[1] for m in pathed.finditer(line)] if pathed else []
+        for repo in named:
+            if repo.lower() not in allowed and repo.rsplit("/", 1)[-1].lower() not in allowed:
+                return repo, line
+    return None
+
+
+def acceptance_outside_pull_request(body: str) -> str | None:
+    """The first acceptance line that needs something outside the pull request (`OUTSIDE_PULL_REQUEST`),
+    or None. Read are the declared Acceptance section and every line saying what done means or when it
+    is done; background prose may talk about production without making it the result."""
+    prepared, context = _sections(body)
+    lines = [*_lines(_metadata_text(prepared.get("Acceptance", ""))),
+             *(line for line in _lines(_metadata_text("".join(context))) if DONE_LINE.search(line))]
+    return next((line for line in lines if OUTSIDE_PULL_REQUEST.search(line)), None)
 
 
 UNCLASSIFIED_MARK = "unclassified"
