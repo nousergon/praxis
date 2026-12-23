@@ -449,7 +449,8 @@ def meets(rule: AlertCondition, value: object) -> bool:
 
 
 def page(name: str, subject: str, rule: AlertCondition, link: str, what: str, action: str) -> Row:
-    return {"key": f"{name}:{subject}" if subject else name, "window": rule["dedup_minutes"],
+    return {"key": f"{name}:{subject}" if subject else name, "condition": name,
+            "window": rule["dedup_minutes"],
             "message": f"Praxis: {name}{' ' + subject if subject else ''}: {what} {action} See {link}"}
 
 
@@ -476,9 +477,11 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
 
 
 def send(spec: MetricsSpec, fired: list[Row], publish: Publish) -> None:
+    """Page each fired row under its own condition's source, `<spec source>:<condition>`, so an alert
+    sorter can route one condition apart from the rest; the dedup key is unchanged."""
     for row in fired:
-        publish(str(row["message"]), severity=SEVERITY, source=spec["source"], dedup_key=str(row["key"]),
-                dedup_window_min=int(row["window"]))
+        publish(str(row["message"]), severity=SEVERITY, source=f"{spec['source']}:{row['condition']}",
+                dedup_key=str(row["key"]), dedup_window_min=int(row["window"]))
 
 
 def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
