@@ -92,6 +92,9 @@ def test_an_issue_written_in_the_generated_form_is_admitted_and_a_stale_form_fai
     written = "\n\n".join(f"### {label}\n\n{answers[label]}" for label in answers)
     status, said = answer(config, written, capsys)
     assert status == 0 and json.loads(said)["files"] == ["src/app.py"], said
+    # An answer is free Markdown: its own headings and bold labels end no field.
+    for at, more in (("- An empty", "### Expected behavior\n\n"), ("Handle an", "**Files:** the parser. ")):
+        assert answer(config, written.replace(at, more + at), capsys)[0] == 0
     # A private repository's form lets a required field through empty.
     for label in ("Files", "Checks", "Acceptance"):
         status, said = answer(config, written.replace(answers[label], "_No response_"), capsys)

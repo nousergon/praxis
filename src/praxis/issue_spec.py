@@ -33,9 +33,12 @@ ISSUE_CONTEXT = "Issue context:\n"
 # extensions that do not change where a block starts.
 MARKDOWN = MarkdownIt("commonmark").enable("table")
 SECTIONS = ("Files", "Checks", "Acceptance")
+BASE_FILES = "Required base files"
+#: The fields of the GitHub issue form, in its order (`issue_template`).
+FORM_FIELDS = ("Repo", "Goal", *SECTIONS, BASE_FILES)
+#: What GitHub writes for a form field left empty.
+NO_ANSWER = "_No response_"
 CODE = ("fence", "code_block")
-#: What GitHub writes for a form field left empty: no answer, so the section is empty.
-NO_ANSWER = re.compile(r"^_No response_[ \t]*$", re.M)
 ISSUE_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
 # The source text of a bold label at the start of a line, its colon, and the spaces after it.
 LABEL = re.compile(r"[ \t]*\*\*[^*\n]+?\*\*:?[ \t]*")
@@ -158,7 +161,7 @@ FORM_NAME = "Work for Praxis"
 def issue_template(repositories: Sequence[str]) -> str:
     """GitHub's issue form (`.github/ISSUE_TEMPLATE/*.yml`) for the contract: its headings are the ones
     the parser reads and its help is the contract's own field descriptions. GitHub renders each answer
-    under a level-three heading, which `_sections` reads."""
+    under a level-three heading, which `_form_headings` reads."""
     def field(kind: str, label: str, help_text: str | None, *, required: bool = True,
               **attributes: object) -> dict[str, object]:
         shown = {"description": help_text} if help_text else {}
@@ -192,7 +195,6 @@ def replacement_form(record: Replacement) -> dict[str, object]:
 
 #: The heading of the base files a drafter reads but never changes, at any heading level or as a bold
 #: label: the form an agent's reviewed rewrite renders (`records.Replacement.acceptance`).
-BASE_FILES = "Required base files"
 BASE_FILES_HEADING = re.compile(rf"^[ \t]*(?:#{{1,6}}[ \t]*|\*\*){BASE_FILES}\b[^\n]*$", re.I | re.M)
 NEXT_HEADING = re.compile(r"^[ \t]*(?:#{1,6}[ \t]|\*\*[^*\n]+\*\*:?[ \t]*$)", re.M)
 
@@ -366,6 +368,17 @@ def _headings(body: str, tag: str = "h2") -> Iterator[tuple[int, int, str, bool]
                 yield starts[line], starts[line] + label.end(), children[at + 1].content.strip(), False
 
 
+def _form_headings(body: str) -> list[tuple[int, int, str, bool]]:
+    """The field headings of an issue written in the GitHub form, or none for any other body. The form
+    renders every field, in order, so only the next field's own label ends an answer: an answer is free
+    Markdown and may hold headings and bold labels itself."""
+    found: list[tuple[int, int, str, bool]] = []
+    for heading in _headings(body, "h3"):
+        if len(found) < len(FORM_FIELDS) and heading[3] and heading[2] == FORM_FIELDS[len(found)]:
+            found.append(heading)
+    return found if len(found) == len(FORM_FIELDS) else []
+
+
 def _entries(text: str) -> str:
     """Treat each nonblank line of a code block in a Files or Checks entry like inline code."""
     lines = text.split("\n")
@@ -380,20 +393,16 @@ def _entries(text: str) -> str:
 def _sections(body: str, preparer_heading: str | None = None) -> tuple[dict[str, str], list[str]]:
     """Split a body into its prepared sections and the surrounding prose, in order."""
     # CommonMark line endings, so that block line numbers index these lines.
-    body = NO_ANSWER.sub("", ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n")))
-    headings = list(_headings(body))
-    if not any(title.removesuffix(":") in SECTIONS for _, _, title, _ in headings):
-        # GitHub's issue form renders each answer under a level-three heading (`issue_template`).
-        answers = list(_headings(body, "h3"))
-        if any(title.removesuffix(":") in SECTIONS for _, _, title, _ in answers):
-            headings = answers
+    body = ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
+    headings = _form_headings(body) or list(_headings(body))
     context = [body[:headings[0][0]] if headings else body]
     prepared: dict[str, str] = {}
     for index, (start, content, title, is_heading) in enumerate(headings):
         end = headings[index + 1][0] if index + 1 < len(headings) else len(body)
         name = title.removesuffix(":")
         if name in SECTIONS:
-            prepared.setdefault(name, body[content:end].strip())
+            text = body[content:end].strip()
+            prepared.setdefault(name, "" if text == NO_ANSWER else text)
         elif preparer_heading and is_heading and name.startswith(preparer_heading):
             context.append(body[content:end])
         else:
