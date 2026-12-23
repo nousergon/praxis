@@ -8,15 +8,18 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from adapter_support import Repository
+from adapter_support import repository as repository
 from test_host import CONFIG, FakeMetrics, run_slot, served, write
 from test_runner_ledger import DSN, READY
 from test_runner_ledger import ledger as ledger
 from test_spend_hold import MODELS
 
-from praxis import gate, host, sandbox
+from praxis import adapters, gate, host, sandbox
+from praxis import ledger as ledger_module
 from praxis.ledger import Ledger
-from praxis.process import GATE_NOT_STARTED, GATE_STARTED
-from praxis.records import HOST_CONFIG
+from praxis.process import GATE_NOT_STARTED, GATE_STARTED, CommandFailed, GateCouldNotRun, failure_summary
+from praxis.records import HOST_CONFIG, GateVerdict
 from praxis.run import Runner
 
 #: The operator's run record columns (`test_gate_runs`).
@@ -55,17 +58,49 @@ def run_gate(tmp_path: Path, repo: str, route_gate: dict[str, Any], base: str, *
     config.update(state_root=str(tmp_path / "state"), publication_patterns={"bucket name": "private-bucket"})
     config["routes"][repo]["gate"] = route_gate
     config["adapters"].update(adapters)
-    config["interfaces"]["gate_toolchain"] = str(tmp_path / "tools")
     path = write(tmp_path, config)
     hook = host.hooks(host.load(path), host.hook(path))[f"{repo} check"]
     return host.main([a.replace("{base}", base) for a in hook[3:]])
 
 
-def toolchain(tmp_path: Path, python_exit: int) -> None:
-    tools = tmp_path / "tools"
-    tools.mkdir()
-    (tools / "python").write_text(f"#!{sys.executable}\nimport sys; print('ran'); sys.exit({python_exit})\n")
-    (tools / "python").chmod(0o755)
+#: A repository's own declarations: ruff configured, and the Python it type-checks for.
+PYPROJECT = ('[project]\nname = "calc"\nversion = "0"\n[tool.ruff]\nline-length = 100\n'
+             '[tool.basedpyright]\npythonVersion = "3.12"\n')
+CALC = "def add(a, b):\n    return a + b\n"
+TEST_CALC = "from calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n"
+CALC_REPO = {"pyproject.toml": PYPROJECT, "calc.py": CALC, "test_calc.py": TEST_CALC}
+
+
+def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, install: int = 0,
+            python: str = f'exec {sys.executable} "$@"') -> Path:
+    """The release's uv and ruff (`process.release_tools`): a uv whose `venv` makes an environment
+    running `python`, whose `pip install` exits `install`, and which logs each call; the real ruff.
+    Returns the log."""
+    bin_dir = tmp_path / "release"
+    bin_dir.mkdir()
+    log = tmp_path / "uv.log"
+    (bin_dir / "uv").write_text(
+        f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+        f"Path({str(log)!r}).open('a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if sys.argv[1] == 'venv':\n"
+        "    python = Path(sys.argv[-1]) / 'bin' / 'python'\n"
+        "    python.parent.mkdir(parents=True)\n"
+        f"    python.write_text('#!/bin/sh\\n' + {python!r} + '\\n')\n"
+        "    python.chmod(0o755)\n"
+        "    sys.exit(0)\n"
+        f"if {install}:\n"
+        "    print('error: Failed to fetch: https://pypi.example.invalid/simple/calc/', file=sys.stderr)\n"
+        f"sys.exit({install})\n")
+    (bin_dir / "uv").chmod(0o755)
+    (bin_dir / "ruff").symlink_to(Path(sys.executable).parent / "ruff")
+    tools = {"uv": bin_dir / "uv", "ruff": bin_dir / "ruff"}
+    command: list[str] = []
+    monkeypatch.setattr(gate, "release_tools", lambda: (tools, command))
+    return log
+
+
+def calls(log: Path) -> list[list[str]]:
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
 def emitted(capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
@@ -78,24 +113,99 @@ def spooled(tmp_path: Path) -> list[dict[str, Any]]:
     return [json.loads(p.read_text()) for p in sorted((tmp_path / "state" / host.GATE_RUNS).glob("*.json"))]
 
 
+def test_a_draft_that_fails_the_repos_own_tests_is_repaired_before_its_pull_request(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Drafts landed as pull requests whose CI then failed on pytest or ruff: the host gate ran no
+    route's `tests`. It now runs the repository's own fast checks on the draft, installed from the
+    draft's own pyproject, so a red check is a red gate whose finding carries the failing output, and
+    the drafter gets it back to repair (`draft checks red` is `checks_red`, another draft)."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 1
+    out = capsys.readouterr().out
+    document = json.loads(out)
+    assert (document["failed_step"], document["failing"]) == ("tests", ["pytest"])
+    assert "assert -1 == 3" in document["detail"] and "FAILED test_calc.py::test_add" in document["detail"]
+    verdict = adapters.gate_document(out, 1)
+    assert isinstance(verdict, GateVerdict)
+    told = adapters.red_detail(CommandFailed("praxis", 1, ""), verdict)
+    assert told.startswith("tests red | failing: pytest") and "assert -1 == 3" in told
+    assert ledger_module.action("draft checks red: " + told, 1) == (ledger_module.RETRY, "checks_red")
+    (repo / "calc.py").write_text("import os\n\n\n" + CALC)
+    git(repo, "commit", "-qam", "lint")
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["ruff check"] and "F401" in document["detail"]
+
+
+def test_a_gate_environment_failure_holds_the_item_uncounted(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        repository: Repository) -> None:
+    """An environment the gate cannot install (or a check that overruns) says nothing about the draft:
+    the gate could not run, never red, so the item is held and backs off uncounted, and no finding
+    reaches the drafter."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch, install=1)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 2
+    out = capsys.readouterr().out
+    document = json.loads(out)
+    assert (document["could_not_run"], document["reason_code"]) == ("tests", "gate_step_failed")
+    assert "environment could not be installed" in document["reason"]
+    assert "Failed to fetch" in document["reason"]
+    adapter, checkout, _ = repository
+    route = {"check": [sys.executable, "-c", f"import sys; print({out.strip()!r}); sys.exit(2)"]}
+    with pytest.raises(GateCouldNotRun) as held:
+        adapter.gate(route, base, "0" * 40, checkout)
+    reason = f"check: {failure_summary(held.value)}"
+    assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
+    assert not ledger_module.retry_spent([{"stage": "needs_fix", "reason": reason}] * 3)
+    assert [row["verdict"] for row in spooled(tmp_path)] == ["no-verdict"]
+
+
+def test_a_draft_that_passes_the_repos_own_checks_proceeds(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A draft its repository's checks pass is green: installed editable with its `dev` extra on the
+    Python the repository declares, linted and tested, and nothing more. A draft that changes no
+    Python installs nothing."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return b + a\n"})
+    log = release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 0
+    assert emitted(capsys)["steps"] == ["publication", "tests"]
+    venv, install = calls(log)
+    assert venv[:4] == ["venv", "--quiet", "--python", "3.12"]
+    assert install[:2] == ["pip", "install"] and install[-2:] == ["--editable", ".[dev]"]
+    log.unlink()
+    git(repo, "checkout", "-q", "--detach", base)
+    (repo / "README.md").write_text("calc\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "docs")
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 0
+    assert not calls(log)
+
+
 def test_a_gate_that_cannot_run_is_never_red_and_every_run_spools_its_test_gate_runs_row(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """A red test is exit 1 with a red document; a test step that crashes is exit 2 with a
     could_not_run document naming the step, never red. Each run spools the operator's row."""
-    repo, base = fixture_repo(tmp_path, {"test_a.py": "def test_a():\n    assert False\n"},
-                              {"test_a.py": "def test_a():\n    assert 1 == 2\n"})
-    toolchain(tmp_path, 1)
+    repo, base = fixture_repo(tmp_path, {"pyproject.toml": PYPROJECT,
+                                         "test_a.py": "def test_a():\n    assert sum([1]) == 1\n"},
+                              {"test_a.py": "def test_a():\n    assert sum([1]) == 2\n"})
+    release(tmp_path, monkeypatch)
     monkeypatch.chdir(repo)
     assert run_gate(tmp_path, "example/ops", {"steps": ["tests"]}, base) == 1
     assert emitted(capsys)["failed_step"] == "tests"
-    (tmp_path / "tools" / "python").write_text(f"#!{sys.executable}\nimport sys; sys.exit(4)\n")
+    (tmp_path / "release").rename(tmp_path / "old-release")
+    release(tmp_path, monkeypatch, python="exit 4")
     assert run_gate(tmp_path, "example/ops", {"steps": ["tests"]}, base) == 2
     document = emitted(capsys)
     assert document["could_not_run"] == "tests" and document["reason_code"] == "gate_step_failed"
     red, unjudged = sorted(spooled(tmp_path), key=lambda row: row["verdict"])[::-1]
     assert set(red) == set(COLUMNS) and red["environment"] == "praxis" and red["placement"] == "box"
     assert (red["repo"], red["commit_sha"], red["base_sha"]) == ("ops", git(repo, "rev-parse", "HEAD"), base)
-    assert red["verdict"] == "red" and red["failing"] == ["tests"] and red["queue_seconds"] == 0.0
+    assert red["verdict"] == "red" and red["failing"] == ["pytest"] and red["queue_seconds"] == 0.0
     assert unjudged["verdict"] == "no-verdict" and unjudged["harness"].startswith("gate_step_failed: tests:")
 
 

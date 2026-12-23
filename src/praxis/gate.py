@@ -10,6 +10,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import tomllib
 import urllib.parse
 from collections.abc import Callable, Generator, Sequence
@@ -22,7 +23,15 @@ from typing import TYPE_CHECKING, Protocol, cast
 from pydantic import ValidationError
 
 from praxis import publication, sandbox
-from praxis.process import GATE_NOT_STARTED, GATE_STARTED, failure_summary
+from praxis.process import (
+    GATE_NOT_STARTED,
+    GATE_STARTED,
+    child_environment,
+    failure_summary,
+    failure_tail,
+    masked,
+    release_tools,
+)
 from praxis.records import GATE_DOCUMENT, GateHost
 
 if TYPE_CHECKING:
@@ -44,16 +53,15 @@ def command(argv: list[str]) -> str:
     return subprocess.run(argv, capture_output=True, text=True, check=True, timeout=60).stdout.strip()
 
 
-def gate_steps(
-    changed: list[str], exists: Callable[[str], bool], tools: Path, roots: tuple[str, ...] = ()
-) -> list[tuple[str, list[str]]]:
-    """Pure. The touched-file gate: every changed test module and the existing `test_<module>.py`
+def touched_tests(
+    changed: list[str], exists: Callable[[str], bool], roots: tuple[str, ...] = ()
+) -> list[str]:
+    """Pure. The tests a draft touches: every changed test module and the existing `test_<module>.py`
     beside, or under tests/ for, each changed module.
 
     `roots` restricts discovery to the directories collected by the repository's CI."""
-    python = [path for path in changed if path.endswith(".py")]
     tests: set[str] = set()
-    for path in python:
+    for path in (p for p in changed if p.endswith(".py")):
         name = Path(path)
         if name.name.startswith("test_"):
             tests.add(path)
@@ -61,18 +69,34 @@ def gate_steps(
             tests.update(
                 t for t in (str(name.with_name("test_" + name.name)), f"tests/test_{name.name}") if exists(t)
             )
-    if roots:
-        tests = {t for t in tests if t.startswith(roots)}
-    return (
-        [
-            (
-                "tests",
-                [str(tools / "python"), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *sorted(tests)],
-            )
-        ]
-        if tests
-        else []
-    )
+    return sorted(t for t in tests if not roots or t.startswith(roots))
+
+
+@dataclass(frozen=True)
+class Declared:
+    """What a repository declares at its trusted base that the `tests` step reads (`declared`): whether
+    it configures ruff (`[tool.ruff]`, `ruff.toml` or `.ruff.toml`), and the Python it type-checks for
+    (`[tool.basedpyright] pythonVersion`, "" for uv's own choice from `requires-python`)."""
+
+    ruff: bool
+    python: str
+
+
+def declared(base: str) -> Declared:
+    """The repository's own declarations at `base` (`Declared`). A repository with no
+    `pyproject.toml` declares nothing to install from, so its tests cannot run: a refusal."""
+    try:
+        text = command(["git", "show", f"{base}:pyproject.toml"])
+        project = tomllib.loads(text)
+    except (OSError, subprocess.SubprocessError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise GateCouldNotRun(
+            "the repository declares no readable pyproject.toml to install its tests from",
+            "gate_step_failed", step="tests") from exc
+    tool = cast(Json, project.get("tool") or {})
+    files = subprocess.run(["git", "ls-tree", "--name-only", base, "--", "ruff.toml", ".ruff.toml"],
+                           capture_output=True, text=True, check=True, timeout=60).stdout.split()
+    python = cast(Json, tool.get("basedpyright") or {}).get("pythonVersion")
+    return Declared(ruff="ruff" in tool or bool(files), python=python if isinstance(python, str) else "")
 
 
 def publication_findings(diff: str, patterns: dict[str, str]) -> list[str]:
@@ -156,7 +180,8 @@ def could_not_run(
     (a signal by name) and the first line naming a cause, which survive any tail of the message. A
     memory kill also carries its own reason code, gate_out_of_memory. When the kernel OOM counter
     could not be read, classification falls back to the exit status alone and the log line says so."""
-    lines = [" ".join(line.split()) for line in (result.stdout + result.stderr).splitlines() if line.strip()]
+    output = masked(result.stdout + result.stderr)
+    lines = [" ".join(line.split()) for line in output.splitlines() if line.strip()]
     code = result.returncode
     status = (
         f"signal {signal.Signals(-code).name}"
@@ -216,39 +241,6 @@ def no_verdict(step: str, reason: str, reason_code: GateReasonCode) -> Json:
         "reason": reason,
         "reason_code": reason_code,
     }
-
-
-def require_gate_python(python: Path, base: str) -> None:
-    """Check the test interpreter against the Python minor declared at the gate's trusted base."""
-    try:
-        text = command(["git", "show", f"{base}:pyproject.toml"])
-    except subprocess.CalledProcessError:
-        return
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        raise GateCouldNotRun(
-            "could not read the declared test interpreter", "gate_step_failed", step="tests"
-        ) from exc
-    try:
-        tool = cast(Json, tomllib.loads(text).get("tool") or {})
-    except tomllib.TOMLDecodeError as exc:
-        raise GateCouldNotRun("invalid base Python configuration", "gate_step_failed", step="tests") from exc
-    declared = cast(Json, tool.get("basedpyright") or {}).get("pythonVersion")
-    if not isinstance(declared, str):
-        return
-    try:
-        actual = command([str(python), "-c", 'import sys; print("%d.%d" % sys.version_info[:2])'])
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise GateCouldNotRun(
-            f"expected Python {declared}; interpreter unavailable",
-            "gate_python_version_mismatch",
-            step="tests",
-        ) from exc
-    if actual != declared:
-        raise GateCouldNotRun(
-            f"expected Python {declared}; toolchain has {actual}",
-            "gate_python_version_mismatch",
-            step="tests",
-        )
 
 
 def diff(base: str, head: str, *options: str, pathspecs: Sequence[str] = ()) -> str:
@@ -314,11 +306,28 @@ def runtime_download_url(text: str) -> str:
     return ""
 
 
+#: The `tests` step's bounds, in seconds: each command creating the draft's environment, and each
+#: check run in it. One that overruns, like an environment that cannot be created, is the runner's
+#: fault: the gate could not run, never a finding against the draft.
+INSTALL_SECONDS, CHECK_SECONDS = 600, 600
+#: What uv reads to reach the package index the host allows (its proxy, CA bundle and index); the
+#: checks themselves get none of it and run offline.
+INDEX_ENVIRONMENT = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
+                     "SSL_CERT_FILE", "SSL_CERT_DIR", "UV_DEFAULT_INDEX", "UV_INDEX", "UV_INDEX_URL",
+                     "UV_NATIVE_TLS")
+#: The tail of a red check's output the writer gets back to repair, masked (`process.masked`).
+RED_OUTPUT_CHARS = 4000
+
+
 @dataclass
 class GateRunner:
-    """Execute a repository's gate with the host's toolchain."""
+    """Execute a repository's gate. Its `tests` step runs the repository's own checks on the draft
+    (`checks`), in a virtualenv of its own that `uv` installs the draft into, from the draft's own
+    `pyproject.toml` and its `dev` extra, with uv's cache and any Python it fetches under `cache`."""
 
-    tools: Path
+    cache: Path
+    uv: Path
+    ruff: Path
     changed_paths: ChangedPaths = field(default=changed_paths)
 
     def refuse_runtime_download(self, name: str, text: str) -> None:
@@ -337,27 +346,74 @@ class GateRunner:
         roots: tuple[str, ...],
         patterns: dict[str, str],
     ) -> Json:
-        """Run the selected checks in gate order and report the first finding."""
+        """Run the selected checks in gate order and report the first finding. `tests` runs, over
+        the draft's changed Python files, ruff where the repository configures it at its trusted base
+        and pytest on the tests they touch (`touched_tests`); a draft that changes neither runs
+        nothing."""
         if patterns and (found := publication_findings(diff(base, "HEAD", "--no-ext-diff", "-U0"), patterns)):
             return red("publication", "an added line carries a private deployment fact", found[:5])
-        changed = self.changed_paths(base, "HEAD", diff_filter="d") if "tests" in wanted else []
-        steps = [
-            step
-            for step in gate_steps(changed, lambda path: Path(path).is_file(), self.tools, roots)
-            if step[0] in wanted
-        ]
-        for name, argv in steps:
-            require_gate_python(Path(argv[0]), base)
-            result, oom_before, oom_after = run_gate_step(
-                argv, timeout=600, cwd=None, env={**os.environ, "PIP_NO_INDEX": "1", "UV_OFFLINE": "1"}
-            )
-            if result.returncode:
-                self.refuse_runtime_download(name, result.stdout + result.stderr)
-            if result.returncode == 1:
-                return red(name, (result.stdout + result.stderr)[-4000:])
-            if result.returncode:
-                raise could_not_run(name, result, oom_before, oom_after)
+        changed = [path for path in self.changed_paths(base, "HEAD", diff_filter="d")
+                   if path.endswith(".py")] if "tests" in wanted else []
+        if changed:
+            repository = declared(base)
+            lint = changed if repository.ruff else []
+            tests = touched_tests(changed, lambda path: Path(path).is_file(), roots)
+            if (lint or tests) and (found := self.checks(repository.python, lint, tests)):
+                return found
         return passed([s for s in ("publication", "credentials", "tests") if s in wanted])
+
+    def install(self, venv: Path, python: str) -> Path:
+        """The draft installed, editable with its `dev` extra, into a new virtualenv at `venv` on the
+        declared `python` ("" for uv's choice); returns its interpreter. Fails closed as the
+        runner's: an environment that cannot be made is a gate that could not run."""
+        env = {**child_environment(INDEX_ENVIRONMENT), "UV_CACHE_DIR": str(self.cache / "uv"),
+               "UV_PYTHON_INSTALL_DIR": str(self.cache / "python")}
+        interpreter = venv / "bin" / "python"
+        for argv in ([str(self.uv), "venv", "--quiet", *(["--python", python] if python else []), str(venv)],
+                     [str(self.uv), "pip", "install", "--quiet", "--python", str(interpreter),
+                      "--editable", ".[dev]"]):
+            try:
+                made = subprocess.run(argv, capture_output=True, text=True, timeout=INSTALL_SECONDS,
+                                      check=False, env=env)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise GateCouldNotRun(f"the draft's environment could not be installed: {type(exc).__name__}",
+                                      "gate_step_failed", step="tests") from exc
+            if made.returncode:
+                why = failure_tail(made.stderr + made.stdout)
+                raise GateCouldNotRun(f"the draft's environment could not be installed: {why}",
+                                      "gate_step_failed", step="tests")
+        return interpreter
+
+    def checks(self, python: str, lint: list[str], tests: list[str]) -> Json | None:
+        """The repository's own checks on the draft in its own environment (`install`): `ruff check`
+        on `lint` (the environment's ruff when the `dev` extra installs one, else the release's),
+        then pytest on `tests`, collection errors included. The first red one is the step's red
+        document, its masked output tail for the writer to repair; None when every one passes."""
+        self.cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="venv-", dir=self.cache) as directory:
+            interpreter = self.install(Path(directory), python)
+            ruff = interpreter.parent / "ruff"
+            env = {**child_environment(), "VIRTUAL_ENV": directory, "PIP_NO_INDEX": "1", "UV_OFFLINE": "1",
+                   "PATH": os.pathsep.join((str(interpreter.parent), os.environ.get("PATH", os.defpath)))}
+            runs = ([("ruff check", [str(ruff if ruff.is_file() else self.ruff), "check", "--no-cache",
+                                     "--force-exclude", *lint])] if lint else []) + (
+                [("pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
+                             "--continue-on-collection-errors", *tests])] if tests else [])
+            for check, argv in runs:
+                try:
+                    result, oom_before, oom_after = run_gate_step(
+                        argv, timeout=CHECK_SECONDS, cwd=None, env=env)
+                except subprocess.TimeoutExpired as exc:
+                    raise GateCouldNotRun(f"{check} did not finish in {CHECK_SECONDS}s", "gate_step_failed",
+                                          step="tests") from exc
+                output = result.stdout + result.stderr
+                if result.returncode:
+                    self.refuse_runtime_download("tests", output)
+                if result.returncode == 1:
+                    return red("tests", masked(output)[-RED_OUTPUT_CHARS:], [check])
+                if result.returncode:
+                    raise could_not_run("tests", result, oom_before, oom_after)
+        return None
 
 
 class PermitWaitExpired(RuntimeError):
@@ -507,14 +563,16 @@ def spool(document: Json, settings: GateHost, *, head: str, base: str, seconds: 
 
 
 def steps(settings: GateHost, base: str) -> Json:
-    """The route gate's steps under the host's toolchain. `publication` checks every added line against
-    the generic and the operator's patterns; a private repository's `credentials` only against the
-    generic credential patterns (`publication.CREDENTIALS`), since deployment facts belong there."""
+    """The route gate's steps, with the release's own uv and ruff. `publication` checks every added
+    line against the generic and the operator's patterns; a private repository's `credentials` only
+    against the generic credential patterns (`publication.CREDENTIALS`), since deployment facts
+    belong there."""
     gate = settings.gate
     wanted = gate["steps"]
     patterns = publication.operator_patterns(settings.patterns) if "publication" in wanted else (
         {name: publication.PATTERNS[name] for name in publication.CREDENTIALS} if "credentials" in wanted
         else {})
-    return GateRunner(Path(settings.toolchain)).run(
+    tools, _ = release_tools()
+    return GateRunner(Path(settings.cache), tools["uv"], tools["ruff"]).run(
         base, wanted=wanted, roots=tuple(gate.get("test_roots", [])), patterns=patterns)
 

@@ -576,11 +576,6 @@
       "additionalProperties": false,
       "description": "What another installer puts on the host and Praxis only calls: named here, checked by\nqualification, never installed or imported by Praxis.",
       "properties": {
-        "gate_toolchain": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Gate Toolchain",
-          "type": "string"
-        },
         "router_registry": {
           "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
           "title": "Router Registry",
@@ -596,7 +591,6 @@
         }
       },
       "required": [
-        "gate_toolchain",
         "router_registry"
       ],
       "title": "Interfaces",
