@@ -358,9 +358,10 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     located: dict[str, Any] = {"ruleId": "correctness",
                                "message": "example.txt:1 holds the old value; other.txt:9 too",
                                "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1},
-                                             {"path": "other.txt", "startLine": 9, "endLine": 9}]}
+                                             {"path": "other.txt", "startLine": 9, "endLine": 9}],
+                               "trigger": "reading the file", "wrong_result": "the old value"}
     prose: dict[str, Any] = {"message": "see example.txt:2 and example.txt",
-                             "locations": []}
+                             "locations": [], "trigger": "t", "wrong_result": "w"}
     answer = {"head": None, "verdict": "findings", "reason": "example.txt:1 is wrong",
               "findings": [located, prose]}
     verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
@@ -376,8 +377,8 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     result = adapter.invoke("review", p)
     assert result["locations"] == [{"path": "example.txt", "startLine": 1, "endLine": 1}]
     assert result["dropped"] == {"not_changed": 1}
-    # One home: history keeps the findings' messages; their locations only in the filtered record.
-    assert result["findings"] == [{**located, "locations": []}, prose]
+    # History keeps each finding as the reviewer gave it; the record keeps the filtered locations.
+    assert result["findings"] == [located, prose]
     body = calls[0][1]
     assert body is not None
     assert body["tools"][0]["input_schema"] == REVIEW_VERDICT_SCHEMA
@@ -389,6 +390,15 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     assert "verdict" not in invalid and "locations" not in invalid
     assert invalid["invalid_verdict"]["code"] == "contract_refused"
     assert invalid["invalid_verdict"]["detail"].startswith("review verdict refused: findings[0]")
+    # A findings verdict whose only line is in a path neither changed nor at the head names no
+    # defect in the code under review: no verdict.
+    invented = {**answer, "findings": [{**located, "locations": [
+        {"path": "invented.py", "startLine": 4, "endLine": 4}]}]}
+    api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": invented}]})
+    invalid = adapter.invoke("review", p)
+    assert "verdict" not in invalid and invalid["invalid_verdict"]["code"] == "contract_refused"
+    assert "no finding locates a line" in invalid["invalid_verdict"]["detail"]
 
 
 def test_a_codex_reviewer_is_given_the_shipped_verdict_schema(

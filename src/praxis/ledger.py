@@ -319,36 +319,87 @@ CODED = ("(CASE WHEN split_part({why},': ',1)=ANY(ARRAY[" + ",".join(f"'{r}'" fo
          + "]) THEN jsonb_build_object('reason_code',split_part({why},': ',1)) ELSE '{{}}'::jsonb END)")
 
 
-#: The longest review text a stop notice or the console's run row carries (`review_text`).
-REVIEW_TEXT_CHARS = 2000
+#: The longest review text a stop notice or the console's run row carries (`review_text`): past it,
+#: whole findings are dropped, newest round kept first, and the text says how many.
+REVIEW_TEXT_CHARS = 4000
+
+
+def finding_text(finding: object) -> str:
+    """Pure. One review finding in its structured form, masked (`process.masked`): its first located
+    line as `file:line`, its message, then what triggers it and the wrong result; "" for no finding."""
+    if not _is_dict(finding):
+        return ""
+    located = finding.get("locations")
+    lines = [loc for loc in (cast(list[object], located) if isinstance(located, list) else [])
+             if _is_dict(loc) and _nonempty_str(loc.get("path"))
+             and type(loc.get("startLine")) is int and loc["startLine"] >= 1]
+    where = f"{lines[0]['path']}:{lines[0]['startLine']}" if lines else "no line given"
+    parts = [f"- `{where}`" + (f": {finding['message']}" if _nonempty_str(finding.get("message")) else "")]
+    parts += [f"  - {label}: {finding[key]}" for key, label in (("trigger", "trigger"),
+                                                               ("wrong_result", "wrong result"))
+              if _nonempty_str(finding.get(key))]
+    return masked("\n".join(parts))
+
+
+def round_units(failure: object) -> list[str]:
+    """Pure. A failed review round's evidence (`review_failure`, written by `run.Runner.refuse_review`)
+    as whole units an operator reads: each finding (`finding_text`), else the reviewer's reason (an
+    unclear issue), else that no reviewer gave a verdict."""
+    if not _is_dict(failure):
+        return []
+    findings = failure.get("findings")
+    units = [text for f in (cast(list[object], findings) if isinstance(findings, list) else [])
+             if (text := finding_text(f))]
+    if units:
+        return units
+    if _nonempty_str(failure.get("reviewer_reason")):
+        return [masked(f"- {failure['reviewer_reason']}")]
+    return ["- no reviewer gave a verdict"] if failure.get("failed_reviewers") else []
+
+
+def bounded_rounds(rounds: list[tuple[str, list[str]]], limit: int = REVIEW_TEXT_CHARS) -> str:
+    """Pure. Review rounds as text within `limit`: whole units only, never one cut, filled from the
+    newest round back, and how many units were left out. Each round is `(heading, units)`."""
+    kept: list[tuple[str, list[str]]] = []
+    size = omitted = 0
+    for heading, units in reversed(rounds):
+        taken: list[str] = []
+        for unit in units:
+            cost = len(unit) + 1 + (0 if taken or not heading else len(heading) + 2)
+            if size + cost > limit:
+                omitted += 1
+                continue
+            taken.append(unit)
+            size += cost
+        if taken:
+            kept.append((heading, taken))
+    text = "\n\n".join("\n".join(([heading] if heading else []) + units) for heading, units in reversed(kept))
+    note = f"({omitted} more finding{'s' if omitted != 1 else ''} omitted)" if omitted else ""
+    return "\n\n".join(part for part in (text, note) if part)
 
 
 def review_text(failure: object) -> str:
-    """Pure. A failed review round's evidence (`review_failure`, written by `run.Runner.refuse_review`)
-    as text an operator reads: the reviewer's reason, then each finding with its first location,
-    credentials masked (`process.masked`) before it is cut to `REVIEW_TEXT_CHARS`; "" for no evidence.
-    The one rendering, for the tracker's stop notice and the console's run rows alike."""
-    if not _is_dict(failure):
-        return ""
-    lines = [str(failure["reviewer_reason"])] if _nonempty_str(failure.get("reviewer_reason")) else []
-    findings = failure.get("findings")
-    for finding in cast(list[object], findings) if isinstance(findings, list) else []:
-        if not _is_dict(finding) or not _nonempty_str(finding.get("message")):
-            continue
-        located = finding.get("locations")
-        first = cast(list[object], located)[0] if isinstance(located, list) and located else None
-        where = (f"{first.get('path')}:{first.get('startLine')}: " if _is_dict(first) and first.get("path")
-                 else "")
-        lines.append(f"- {where}{finding['message']}")
-    text = masked("\n".join(lines))
-    return text if len(text) <= REVIEW_TEXT_CHARS else text[:REVIEW_TEXT_CHARS - 3] + "..."
+    """Pure. One failed review round's findings (`round_units`, `bounded_rounds`): the console's run
+    row; "" for no evidence."""
+    return bounded_rounds([("", round_units(failure))])
 
 
-def last_review(history: object) -> str:
-    """Pure. The newest failed review round's text in an item's history (`review_text`), or ""."""
+def reviews_text(history: object) -> str:
+    """Pure. Every failed review round of an item's current review budget (since its last redesign,
+    as `REVIEW_EPOCH` counts them) with its whole findings (`bounded_rounds`): the tracker's stop
+    notice; "" for none."""
     entries = cast(list[object], history) if isinstance(history, list) else []
-    return next((text for h in reversed(entries) if _is_dict(h) and _is_dict(h.get("evidence"))
-                 and (text := review_text(h["evidence"].get("review_failure")))), "")
+    epoch = max((n for n, h in enumerate(entries) if _is_dict(h) and h.get("stage") == "ready"
+                 and "redesign_issue" in h), default=-1)
+    rounds: list[tuple[str, list[str]]] = []
+    for h in entries[epoch + 1:]:
+        if not (_is_dict(h) and h.get("stage") == "needs_fix" and _is_dict(h.get("evidence"))):
+            continue
+        evidence = h["evidence"]
+        if units := round_units(evidence.get("review_failure")):
+            by = f", {evidence['reviewer']}" if _nonempty_str(evidence.get("reviewer")) else ""
+            rounds.append((f"Round {len(rounds) + 1}{by}:", units))
+    return bounded_rounds(rounds)
 
 
 def retry_spent(history: object) -> bool:

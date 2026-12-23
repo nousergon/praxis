@@ -337,10 +337,21 @@ class Location(BaseModel):
 
 
 class Finding(BaseModel):
-    """A review finding in SARIF form, with an optional reporting identifier."""
+    """One concrete defect a review found, in SARIF form: where it is, what triggers it and the
+    wrong result it gives, with an optional reporting identifier. A point checked and found correct
+    is not a finding."""
     ruleId: str | None = None
     message: Text
-    locations: list[Location]
+    locations: list[Location] = Field(description=(
+        "Where the defect is: each a path changed in the diff or present at the head, and its "
+        "lines; a finding is concrete only with a location whose startLine is 1 or more."))
+    trigger: Text = Field(description="The input or state that triggers the defect.")
+    wrong_result: Text = Field(description="What goes wrong when it is triggered.")
+
+    @property
+    def line(self) -> Location | None:
+        """The first location naming a line (startLine 1 or more), or None: the finding's file:line."""
+        return next((location for location in self.locations if location.startLine >= 1), None)
 
     @staticmethod
     def wire_fields(schema: dict[str, Any]) -> None:
@@ -369,6 +380,13 @@ class ReviewVerdict(BaseModel):
         if self.verdict == "findings" and not self.findings:
             raise ValueError("a findings verdict gives at least one finding")
         context: dict[str, object] = info.context or {}
+        # 2026-12-23: a findings verdict that argued each suspected point was correct and named no
+        # defect spent a review round on a sound draft. A failing review of code names at least one
+        # concrete defect, at a file and line; a proposal is text, so its findings have no line.
+        if (self.verdict == "findings" and context.get("proposal") is not True
+                and not any(finding.line for finding in self.findings)):
+            raise PydanticCustomError("unlocated_findings",
+                                      "a findings verdict locates at least one finding at a file and line")
         expected = context.get("head")
         if expected is None or (self.head != expected and
                                 not (self.head is None and context.get("head_bound") is True)):

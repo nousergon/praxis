@@ -585,7 +585,9 @@ def reviewer_rubric(rendered: str) -> str:
 #: the verdict: only a failure by the rule is a finding.
 RUBRIC = ("\n" + reviewer_rubric(review_rubric.render()) + "\n\nGive a finding only for a failure by "
           "the pass/fail rule above; when there is none, the verdict is pass and any notes go in the "
-          "reason.\n")
+          "reason. A finding is one concrete defect: the file and line where it is, the input or state "
+          "that triggers it and the wrong result it gives; a point you checked and found correct is not "
+          "a finding.\n")
 
 
 def no_change_line(answer: str) -> tuple[str, str]:
@@ -1552,7 +1554,7 @@ class GitAdapters:
         answer = ("Answer only by calling the verdict tool. " if transport == "credit" else
                   "Your whole answer is one JSON object, nothing before or after it, matching this JSON "
                   "Schema, naming the exact head; give each finding the changed lines it concerns as "
-                  "locations: "
+                  "locations, what triggers it and the wrong result: "
                   + json.dumps(VERDICT_TOOL["input_schema"], separators=(",", ":")) + " ")
         prompt = (FOUND_DONE_REVIEW + answer + f"\nHead: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
@@ -1575,11 +1577,12 @@ class GitAdapters:
             # reviewer and counts it by code (`Runner.review`, `invalid_verdicts`).
             return {**called, "invalid_verdict": answer.model_dump()}
         self.pinned(payload)
-        # History keeps the findings' messages for display; their locations live only in the
-        # refused draft's record, filtered once (`located`, then `run.refused_draft`).
+        # History keeps each finding whole, as the reviewer located it, for the stop notice and the
+        # console (`ledger.review_text`); the refused draft's record keeps the locations filtered to
+        # the changed paths for the next drafter (`located`, then `run.refused_draft`).
         result = {**called, "verdict": answer.verdict, "reason": answer.reason,
-                  "findings": [finding.model_copy(update={"locations": []}).model_dump(
-                      mode="json", exclude_none=True) for finding in answer.findings]}
+                  "findings": [finding.model_dump(mode="json", exclude_none=True)
+                               for finding in answer.findings]}
         return {**result, **self.located(tree, base, payload["head"],
                                          [loc for finding in answer.findings for loc in finding.locations])}
 
@@ -1622,12 +1625,35 @@ class GitAdapters:
             text = envelope(transport, reply, form)
         except ValueError as exc:
             return Refused(code="malformed_envelope", detail=failure_tail(str(exc))), usage, model
+        proposal = bool(payload.get("proposal"))
         try:
             verdict = ReviewVerdict.model_validate_json(
-                text, context={"head": head, "head_bound": transport == "credit"})
+                text, context={"head": head, "head_bound": transport == "credit", "proposal": proposal})
         except ValidationError as exc:
             return verdict_refusal(exc), usage, model
+        if verdict.verdict == "findings" and not proposal and not self.cited(tree, payload.get("base"), head,
+                                                                            verdict):
+            unlocated = ("review verdict refused: no finding locates a line of a file changed or present "
+                         "at the head")
+            return Refused(code="contract_refused", detail=failure_tail(unlocated)), usage, model
         return verdict, usage, model
+
+    def cited(self, tree: Path, base: object, head: str, verdict: ReviewVerdict) -> bool:
+        """Whether a findings verdict locates at least one finding's line in a file the diff changed
+        (`base...head`) or present at the head: a defect is in the code under review, never in a path
+        the reviewer invented."""
+        paths = {line.path for finding in verdict.findings if (line := finding.line) is not None}
+        changed: set[str] = set(self.names(tree, "diff", "--no-renames", "--name-only", f"{base}...{head}")) \
+            if isinstance(base, str) and SHA.fullmatch(base) and base != head else set()
+        return bool(paths & changed) or any(self.present(tree, head, path) for path in sorted(paths))
+
+    def present(self, tree: Path, head: str, path: str) -> bool:
+        """Whether `path` names a file at `head`."""
+        try:
+            self.git(tree, "cat-file", "-e", f"{head}:{path}")
+        except CommandFailed:
+            return False
+        return True
 
     def authority(self, payload: dict[str, Any], tree: Path) -> tuple[str | None, object]:
         """The authority check on this exact head (the operator's `policy_command`, `policy.policy`):

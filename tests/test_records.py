@@ -102,14 +102,15 @@ def test_the_wire_schema_is_the_shape_and_the_record_keeps_every_value_constrain
         "pattern": {"title": "Pattern", "type": "string"}}
     location: dict[str, Any] = {"path": "a.py", "startLine": 1, "endLine": 1}
     good: dict[str, Any] = {"head": HEAD, "verdict": "findings", "reason": "r",
-                            "findings": [{"message": "m", "locations": [location]}]}
+                            "findings": [{"message": "m", "trigger": "t", "wrong_result": "w",
+                                          "locations": [location]}]}
     ReviewVerdict.model_validate_json(json.dumps(good), context={"head": HEAD})
     refused: list[dict[str, Any]] = [
         {**good, "head": "A" * 40}, {**good, "head": HEAD + "\n"}, {**good, "reason": " \u3000"},
-        {**good, "findings": [{"message": "\t", "locations": []}]},
-        {**good, "findings": [{"message": "m", "locations": [{**location, "path": "/a.py"}]}]},
-        {**good, "findings": [{"message": "m", "locations": [{**location, "path": "a/../../b"}]}]},
-        {**good, "findings": [{"message": "m", "locations": [{**location, "startLine": -1}]}]}]
+        {**good, "findings": [{**good["findings"][0], "message": "\t"}]},
+        {**good, "findings": [{**good["findings"][0], "locations": [{**location, "path": "/a.py"}]}]},
+        {**good, "findings": [{**good["findings"][0], "locations": [{**location, "path": "a/../../b"}]}]},
+        {**good, "findings": [{**good["findings"][0], "locations": [{**location, "startLine": -1}]}]}]
     for bad in refused:
         with pytest.raises(ValidationError):
             ReviewVerdict.model_validate_json(json.dumps(bad), context={"head": HEAD})
@@ -198,7 +199,7 @@ VALID: dict[str, dict[str, Any]] = {
         "draft": ["a"], "review": ["a"]},
     "review_verdict.schema.json": {
         "head": HEAD, "verdict": "findings", "reason": "r",
-        "findings": [{"ruleId": "one_home", "message": "m",
+        "findings": [{"ruleId": "one_home", "message": "m", "trigger": "t", "wrong_result": "w",
                       "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}]},
     "run_report.schema.json": {
         "kind": "canary", "canary": "landed", "ok": True,

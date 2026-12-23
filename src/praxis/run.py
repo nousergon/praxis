@@ -19,7 +19,7 @@ from functools import partial
 from itertools import combinations
 from pathlib import Path
 from select import select as select_fds
-from typing import Any, Literal, NamedTuple, Protocol, TypeGuard, TypeVar, assert_never, get_args
+from typing import Any, Literal, NamedTuple, Protocol, TypeGuard, TypeVar, assert_never, cast, get_args
 
 import psycopg2
 from nousergon_lib.agent_heartbeat import log
@@ -377,16 +377,32 @@ def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str,
 
 
 def review_result(result: dict[str, Any], head: str) -> Refused | None:
-    """Validate the adapter's whole result at the requested head."""
+    """Validate the adapter's whole result at the requested head, under the same findings contract
+    the adapter answered by (a findings verdict on code locates a concrete finding)."""
     try:
         if "invalid_verdict" in result:
             return Refused.model_validate(result["invalid_verdict"])
-        answer = ReviewStepResult.model_validate(result, context={"head": head})
+        answer = ReviewStepResult.model_validate(
+            result, context={"head": head, "proposal": result.get("proposal_checked") is True})
     except ValidationError as exc:
         return verdict_refusal(exc)
     del result["reason"]
     result["reviewer_reason"] = answer.reason
     return None
+
+
+#: How a review step's log line names its verdict (`review_label`).
+VERDICT_LABELS: dict[str, str] = {"pass": "pass", "findings": "fail", "unclear": "unclear"}
+
+
+def review_label(reviewer: str, result: dict[str, Any], refused: Refused | None) -> str:
+    """Pure. A review step's log label: the reviewing lane, its verdict (pass, fail, unclear, or
+    invalid with the refusal's code) and how many findings it gave."""
+    findings = result.get("findings")
+    count = len(cast(list[object], findings)) if refused is None and isinstance(findings, list) else 0
+    verdict = (f"invalid:{refused.code}" if refused is not None
+               else VERDICT_LABELS.get(str(result.get("verdict")), "unknown"))
+    return f"lane={reviewer} verdict={verdict} findings={count}"
 
 
 def unproven(found: dict[str, Any], base: str, check: dict[str, Any] | None = None) -> DoneRefusal | None:
@@ -818,6 +834,13 @@ class Runner:
             raise
         else:
             outcome = "ok"
+            if step == "review":
+                # The one validation of a review step's answer: an answer that is no verdict rides
+                # on as `invalid_verdict`, and the runner asks the next reviewer (`Runner.review`).
+                if (refused := review_result(result, payload["head"])) is not None:
+                    result = {"invalid_verdict": refused.model_dump()}
+                label = review_label(str(payload.get("reviewer", "")), result, refused)
+                return result
             why = result.get("reason") if _is_dict(result) and result.get("pushed") is False else None
             if why is not None and result.get("unclaim") is True:
                 label = "setup_failed" if result.get("setup") else "budget_stop"
@@ -858,8 +881,8 @@ class Runner:
                 failures.append(f"{reviewer}: " + (str(exc) if isinstance(exc, CommandFailed)
                                                    else type(exc).__name__))
             else:
-                refused = review_result(review, payload["head"])
-                if refused is not None:
+                if "invalid_verdict" in review:  # Validated once, by `invoke`.
+                    refused = Refused.model_validate(review["invalid_verdict"])
                     # No verdict to keep (`adapters.GitAdapters.ask`, the one place each is decided,
                     # or the command adapter contract): the next reviewer is asked, and the
                     # refusal is counted by its code.
