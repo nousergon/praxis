@@ -149,6 +149,14 @@ pending-unread:
   action: A pull request awaiting GitHub has gone 45 min without a claim pass reading it, so its red
     check or merge is not acted on. Check that serve is passing (praxis-pass log lines) and that some
     drafting lane has a running slot to wake.
+files-busy-stuck:
+  metric: files_busy_oldest_minutes
+  at_least: 360
+  dedup_minutes: 360
+  action: A ready item has waited 6 h behind an item in flight that writes one of its files; the
+    message names each waiting item, its blocker, the blocker's stage and pull request, and the shared
+    paths. Land, fix or close the blocker's pull request, or requeue or retire the blocker; if both
+    items must change the same file, sequence the issues with a Blocked-by line.
 praxis-stalled:
   metric: stall_minutes
   at_least: 180

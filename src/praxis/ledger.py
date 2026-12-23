@@ -282,7 +282,9 @@ LANDING_UNCERTAIN = "; landing uncertain; reconcile remote before retry"
 #: pull request may be open), and the two declare a common path. An item that declares no Files
 #: bounds no edit surface, so it overlaps every item of its repository (2026-12-22: three items that
 #: each created one test file were drafted at once and two of their pull requests could never merge).
-#: `claim` skips a ready item with such a blocker; `files_busy` reports each one it skips.
+#: Only the files an item may write count (`files`): its read-only base files (`inputs`, the
+#: issue's Required base files) never make it busy nor block another.
+#: `claim` skips a ready item with such a blocker; `Ledger.hold_busy` records it on the item.
 IN_FLIGHT_OVER = """({o}.engine={c}.engine AND ({o}.repo,{o}.issue)<>({c}.repo,{c}.issue)
       AND ({o}.stage IN ('claimed','drafted','reviewed','pending_merge')
            OR {o}.stage='needs_fix' AND strpos({o}.reason,'""" + LANDING_UNCERTAIN + """')>0)
@@ -296,6 +298,8 @@ IN_FLIGHT_OVER = """({o}.engine={c}.engine AND ({o}.repo,{o}.issue)<>({c}.repo,{
 #: transaction: under READ COMMITTED the claim statement then takes its snapshot after the previous
 #: claim committed, so two claims never both see the other's overlapping item as not in flight.
 CLAIM_LOCK = "SELECT pg_advisory_xact_lock(hashtext(%s))"
+#: The hold code of a ready item waiting behind an item in flight over its files (`Ledger.hold_busy`).
+FILES_BUSY = "files_busy"
 CLAIM_LOCK_KEY = "praxis.claim:" + ENGINE
 
 
@@ -1436,6 +1440,38 @@ class Ledger:
               AND (stage IN ('claimed','drafted','reviewed','pending_merge')
                    OR stage='needs_fix' AND strpos(reason,%s)>0)""", (ENGINE, LANDING_UNCERTAIN))[0]
         return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"])}
+
+    def hold_busy(self) -> int:
+        """Record on each ready item that `claim` skips for an item in flight over its files
+        (`IN_FLIGHT_OVER`) why it waits, as its `hold`: code `files_busy`, the blocking item, its
+        stage, its pull request, the paths both write (none when either declares no Files) and since
+        when it has waited behind that blocker. Clear the hold of every other row. The one home of a
+        busy item's wait, which the console and the `files-busy-stuck` alarm read (2026-12-23: a
+        skipped item said nothing about why it waited). Returns the items held."""
+        with self._cursor() as cur:
+            cur.execute("""
+                WITH busy AS (
+                  SELECT DISTINCT ON (c.repo,c.issue) c.repo,c.issue,f.repo||'#'||f.issue AS blocker,
+                    f.stage,coalesce(f.pull,(f.receipt->>'pull')::int) AS pull,
+                    to_jsonb(ARRAY(SELECT p FROM jsonb_array_elements_text(
+                      coalesce(c.specification->'files','[]'::jsonb)) p
+                      WHERE coalesce(f.specification->'files','[]'::jsonb) ? p)) AS paths
+                  FROM praxis.issue_ledger c JOIN praxis.issue_ledger f ON """
+                + IN_FLIGHT_OVER.format(o="f", c="c") + """
+                  WHERE c.engine=%s AND c.stage='ready' AND c.holder='' AND c.lease_until IS NULL
+                  ORDER BY c.repo,c.issue,f.repo,f.issue)
+                UPDATE praxis.issue_ledger l SET hold=jsonb_build_object('code',%s,'blocker',b.blocker,
+                  'stage',b.stage,'pull',b.pull,'paths',b.paths,'since',CASE
+                    WHEN l.hold->>'code'=%s AND l.hold->>'blocker'=b.blocker THEN l.hold->'since'
+                    ELSE to_jsonb(now()) END)
+                FROM busy b WHERE (l.repo,l.issue)=(b.repo,b.issue) RETURNING l.repo,l.issue""",
+                        (ENGINE, FILES_BUSY, FILES_BUSY))
+            held = [(r["repo"], r["issue"]) for r in cur.fetchall()]
+            cur.execute("""UPDATE praxis.issue_ledger SET hold='{}'::jsonb
+                WHERE engine=%s AND hold->>'code'=%s AND (repo,issue) NOT IN (
+                  SELECT * FROM unnest(%s::text[], %s::int[]))""",
+                        (ENGINE, FILES_BUSY, [k[0] for k in held], [k[1] for k in held]))
+            return len(held)
 
     def pending(self, limit: int = 100) -> list[dict[str, Any]]:
         """Each item waiting at `pending_merge`, least recently read first: its repo, issue, pull

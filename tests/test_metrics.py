@@ -9,6 +9,7 @@ import subprocess
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -187,14 +188,37 @@ class Store:
 
 def test_files_busy_names_each_waiting_item_its_blocker_and_the_blockers_age(ledger: Ledger) -> None:
     """A ready item held back by an overlapping one in flight (`Ledger.claim`) is not a wait nobody
-    can see: the pass counts it and names its blocker, the blocker's stage and its age there."""
+    can see: its hold names its blocker, the blocker's stage and the shared paths (`hold_busy`), the
+    pass counts it, and a wait past 6 h pages `files-busy-stuck`; a blocker that leaves releases it."""
     ledger.execute(metrics.SCHEMA)
     ledger.admit(issue(1, files=["tests/test_store.py"], priority=1))
-    ledger.admit(issue(2, files=["tests/test_store.py"], priority=2))
-    _must_claim(ledger)
+    ledger.admit(issue(2, files=["tests/test_store.py", "src/other.py"], priority=2))
+    claim = _must_claim(ledger)
+    assert ledger.hold_busy() == 1
+    hold = ledger.get("example/project", 2)["hold"]
+    assert {k: hold[k] for k in ("code", "blocker", "stage", "paths")} == {
+        "code": "files_busy", "blocker": "example/project#1", "stage": "claimed",
+        "paths": ["tests/test_store.py"]}
+    assert ledger.hold_busy() == 1 and ledger.get("example/project", 2)["hold"]["since"] == hold["since"]
     found, detail = metrics.facts(ledger, datetime.now(UTC) + timedelta(minutes=3), {}, {})
-    assert found["files_busy"] == 1
-    assert detail["files_busy"] == "example/project#2 waits on example/project#1 (claimed, 3 min)."
+    assert found["files_busy"] == 1 and found["files_busy_oldest_minutes"] == 3
+    assert detail["files_busy"] == ("example/project#2 waits on example/project#1 (claimed, "
+                                    "tests/test_store.py) for 3 min.")
+    later, _ = metrics.facts(ledger, datetime.now(UTC) + timedelta(hours=6, minutes=1), {}, {})
+    conditions = {"files-busy-stuck": default_conditions()["files-busy-stuck"]}
+    assert [r["key"] for r in metrics.evaluate(conditions, later, {}, LINK)] == ["files-busy-stuck"]
+    assert metrics.evaluate(conditions, found, {}, LINK) == []
+    ledger.unclaim(claim, reason="released")
+    assert ledger.hold_busy() == 0 and ledger.get("example/project", 2)["hold"] == {}
+
+
+def test_an_item_whose_only_overlap_is_a_required_base_file_is_claimed(ledger: Ledger) -> None:
+    """A read-only base file (`Issue.inputs`) is never written, so an item in flight that writes it
+    does not block an item that only reads it, nor the other way round."""
+    ledger.admit(issue(1, files=["src/base.py"], priority=1))
+    ledger.admit(replace(issue(2, files=["src/new.py"], priority=2), inputs=["src/base.py"]))
+    assert {_must_claim(ledger).issue, _must_claim(ledger).issue} == {1, 2}
+    assert ledger.hold_busy() == 0
 
 
 def test_an_engine_with_nothing_ready_pages_the_stall_from_its_last_landing(ledger: Ledger) -> None:

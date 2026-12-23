@@ -40,6 +40,8 @@ UNDRAFTABLE = "undraftable"
 #: Each stop announced this pass on its tracker issue, or still to announce, by `<item> <code>`, so the
 #: `item-stopped` condition pages each once with why (`notify_stops`).
 STOPPED = "stopped"
+#: Ready items waiting behind an item in flight over their files, each with its hold (`Ledger.hold_busy`).
+FILES_BUSY_COUNT = "files busy"
 #: Comments and pages of stops that failed this pass; each is retried alone on the next.
 STOP_NOTICE_FAILED = "stop notice failed"
 #: What a person does after a stop: Praxis takes the issue again only once it is admitted again.
@@ -563,6 +565,7 @@ def intake(
     counts[STALE_NEEDS_FIX] = ledger.stale_needs_fix(
         before=now - config.stale_after, environment=environment, now=now, tracker_key=config.tracker_key,
     )
+    counts[FILES_BUSY_COUNT] = ledger.hold_busy()
     stopped, failed = notify_stops(config, ledger, transport)
     if failed:
         counts[STOP_NOTICE_FAILED] = failed

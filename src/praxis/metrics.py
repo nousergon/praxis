@@ -25,8 +25,8 @@ from praxis.github import UNAPPROVED_MERGE
 from praxis.ledger import (
     AGENT_JOB_FAILED,
     ENGINE,
+    FILES_BUSY,
     HOLD_UNCONFIRMED,
-    IN_FLIGHT_OVER,
     PROPOSAL_REFUSED,
     REASONS,
     SPEND_LINE_STOPPED,
@@ -152,15 +152,12 @@ QUERIES = {
     #: Items parked because GitHub merged a pull request Praxis held for a person (`github.hold`).
     "unapproved_merges": """SELECT repo||'#'||issue item FROM praxis.issue_ledger
         WHERE engine=%s AND stage='needs_fix' AND starts_with(reason,%s) ORDER BY repo,issue""",
-    #: Each ready item `Ledger.claim` skips because an item in flight declares one of its Files (or
-    #: either declares none), with that blocker, its stage and when it entered that stage.
-    "files_busy": """SELECT c.repo||'#'||c.issue item, f.repo||'#'||f.issue blocker, f.stage,
-          coalesce((SELECT max((h->>'at')::timestamptz) FROM jsonb_array_elements(f.history) h
-            WHERE h->>'stage'=f.stage), f.updated_at) entered
-        FROM praxis.issue_ledger c JOIN praxis.issue_ledger f
-          ON """ + IN_FLIGHT_OVER.format(o="f", c="c") + """
-        WHERE c.engine=%s AND c.stage='ready' AND c.holder='' AND c.lease_until IS NULL
-        ORDER BY entered,item,blocker""",
+    #: Each ready item `Ledger.claim` skips because an item in flight writes one of its Files (or
+    #: either declares none), as `Ledger.hold_busy` recorded it on the item: its one home.
+    "files_busy": """SELECT repo||'#'||issue item, hold->>'blocker' blocker, hold->>'stage' stage,
+          hold->>'pull' pull, hold->'paths' paths, hold->>'since' since
+        FROM praxis.issue_ledger WHERE engine=%s AND stage='ready' AND hold->>'code'=%s
+        ORDER BY since,item""",
     "runner": """SELECT day, runner_metrics FROM praxis.sweep_day WHERE day<=%s
         AND runner_metrics IS NOT NULL ORDER BY day DESC LIMIT 1""",
     "line_spend": """SELECT coalesce(sum(cost_usd_estimate),0) usd,
@@ -330,12 +327,16 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         detail["unapproved_merges"] = ", ".join(r["item"] for r in merged[:5]) + "."
     # A read stamped after this pass's instant is no wait at all.
     out["pending_unread_seconds"] = max(0, round(cast(float, rows("unread", now, ENGINE)[0]["seconds"])))
-    busy = rows("files_busy", ENGINE)
-    out["files_busy"] = len({r["item"] for r in busy})
+    busy = rows("files_busy", ENGINE, FILES_BUSY)
+    out["files_busy"] = len(busy)
+    # How long the longest wait behind a busy file has lasted, so a wait no merge ends pages.
+    out["files_busy_oldest_minutes"] = minutes(now, busy[0]["since"]) if busy else 0
     if busy:
-        detail["files_busy"] = "; ".join(
-            f"{r['item']} waits on {r['blocker']} ({r['stage']}, {minutes(now, r['entered'])} min)"
-            for r in busy[:5]) + "."
+        detail["files_busy"] = detail["files_busy_oldest_minutes"] = "; ".join(
+            f"{r['item']} waits on {r['blocker']} ({r['stage']}"
+            + (f", pull request #{r['pull']}" if r["pull"] else "")
+            + f", {', '.join(cast(list[str], r['paths'])) or 'no Files declared'}) for "
+            f"{minutes(now, r['since'])} min" for r in busy[:5]) + "."
     runner = rows("runner", day)
     # Yesterday's daily record stands in only over the rollover, before a pass writes today's.
     rollover = now - start < timedelta(minutes=CADENCE_MINUTES * 3 // 2)
