@@ -58,6 +58,9 @@ FILES_BUSY_COUNT = "files busy"
 STOP_NOTICE_FAILED = "stop notice failed"
 #: What a person does after a stop: Praxis takes the issue again only once it is admitted again.
 STOP_ACTION = "Praxis stopped on this item; rewrite or split the issue and relabel."
+#: Each issue this pass did not admit, by `<tracker key>#<number> <code>`, so the intake log line
+#: names the issue it refused, never its text (`ContractRefused.code`, or `judge`'s string reason).
+REFUSED = "refused"
 #: The longest stop reason a notice quotes.
 STOP_REASON_CHARS = 1500
 #: Every base ref names an `origin` remote-tracking branch, so intake can fetch it.
@@ -612,10 +615,12 @@ def intake(
     keys: list[tuple[str, int]] = []
     fresh: dict[tuple[str, int], dict[str, Any]] = {}
     refused: dict[tuple[str, int], str] = {}
+    refusals: dict[str, int] = {}
     undraftable: dict[str, int] = {}
     for issue in issues:
         key = (config.tracker_key, issue["number"])
         written = ""
+        code = ""
         try:
             candidate = judge(issue, config, ledger, targets, open_blockers, released, frozen, base_paths,
                               undraftable)
@@ -626,9 +631,15 @@ def intake(
             if isinstance(error, ContractRefused):
                 contract_refusals[error.code] += 1
                 refused[key] = error.reason
+                code = error.code
+            else:
+                code = candidate
         if isinstance(candidate, str):
             counts[candidate] += 1
             refused.setdefault(key, candidate)
+            code = code or candidate
+        if code:
+            refusals[f"{config.tracker_key}#{issue['number']} {code}"] += 1
             continue
         keys.append(key)
         if candidate.replacement is None:
@@ -663,7 +674,7 @@ def intake(
     stopped, failed = notify_stops(config, ledger, transport)
     if failed:
         counts[STOP_NOTICE_FAILED] = failed
-    return {**counts, UNDRAFTABLE: undraftable, STOPPED: stopped}
+    return {**counts, UNDRAFTABLE: undraftable, STOPPED: stopped, REFUSED: refusals}
 
 
 def stop_comment(row: Mapping[str, Any]) -> str:

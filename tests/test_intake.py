@@ -592,6 +592,41 @@ def test_issue_references_the_target_and_readable_repositories_do_not_refuse_an_
     assert run(config, ledger, listing(ready(body=body)))["admitted"] == 1
 
 
+def test_a_refused_issue_is_named_with_its_code_in_the_intake_report(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """The journal line said only that something was refused, never which issue: the report names it
+    by its code, and the counts by reason stay as the console reads them."""
+    no_checks = BODY.replace("- `pytest -q`", "")
+    counts = run(config, ledger, listing(ready(1, no_checks)))
+    assert counts[intake.REFUSED] == {"tracker#1 issue_checks_missing": 1}
+    assert counts["issue_checks_missing"] == 1 and "admitted" not in counts
+
+
+def test_the_refusal_report_never_carries_the_issue_text(config: intake.Config, ledger: Ledger) -> None:
+    """The refusal's detail quotes the offending line of the issue, which a log line must not carry:
+    the code names it, never the reason."""
+    line = "Port `check()` from https://github.com/someone/library/blob/main/x.py."
+    counts = run(config, ledger, listing(ready(body=BODY + "\n\n" + line)))
+    assert counts[intake.REFUSED] == {"tracker#1 issue_foreign_repository": 1}
+    (key,) = counts[intake.REFUSED]
+    assert key.endswith(" issue_foreign_repository")
+    assert "library" not in key and "x.py" not in key and "https" not in key
+
+
+def test_an_admitted_issue_is_not_listed_as_refused(config: intake.Config, ledger: Ledger) -> None:
+    """Only issues refused this pass are listed: an admitted, refreshed or already-held one is not."""
+    no_checks = BODY.replace("- `pytest -q`", "")
+    counts = run(config, ledger, listing(ready(1, no_checks), ready(2)))
+    assert counts[intake.REFUSED] == {"tracker#1 issue_checks_missing": 1}
+    assert counts["admitted"] == 1
+    counts = run(config, ledger, listing(ready(1, no_checks), ready(2)))
+    assert counts[intake.REFUSED] == {"tracker#1 issue_checks_missing": 1}
+    assert counts["already in ledger"] == 1
+    assert run(config, ledger, listing(ready(2)))[intake.REFUSED] == {}
+    assert run(config, ledger, listing(ready(1)))[intake.REFUSED] == {}
+
+
 def test_a_failed_base_fetch_does_not_hide_a_refusal_the_text_alone_decides(
     config: intake.Config, ledger: Ledger,
 ) -> None:
