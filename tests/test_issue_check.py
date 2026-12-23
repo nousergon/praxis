@@ -92,6 +92,10 @@ def test_an_issue_written_in_the_generated_form_is_admitted_and_a_stale_form_fai
     written = "\n\n".join(f"### {label}\n\n{answers[label]}" for label in answers)
     status, said = answer(config, written, capsys)
     assert status == 0 and json.loads(said)["files"] == ["src/app.py"], said
+    # A private repository's form lets a required field through empty.
+    for label in ("Files", "Checks", "Acceptance"):
+        status, said = answer(config, written.replace(answers[label], "_No response_"), capsys)
+        assert status == 1, (label, said)
 
     form = tmp_path / "form.yml"
     form.write_text(text)

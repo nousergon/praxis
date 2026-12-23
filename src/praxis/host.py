@@ -1254,7 +1254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.check is None:
             sys.stdout.write(form)
             return 0
-        if args.check.is_file() and args.check.read_text(encoding="utf-8") == form:
+        if args.check.is_file() and args.check.read_bytes() == form.encode():
             return 0
         print(f"{args.check} is not the current form; write it with `praxis issue form`", file=sys.stderr)
         return 1

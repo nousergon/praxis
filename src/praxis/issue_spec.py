@@ -34,6 +34,8 @@ ISSUE_CONTEXT = "Issue context:\n"
 MARKDOWN = MarkdownIt("commonmark").enable("table")
 SECTIONS = ("Files", "Checks", "Acceptance")
 CODE = ("fence", "code_block")
+#: What GitHub writes for a form field left empty: no answer, so the section is empty.
+NO_ANSWER = re.compile(r"^_No response_[ \t]*$", re.M)
 ISSUE_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
 # The source text of a bold label at the start of a line, its colon, and the spaces after it.
 LABEL = re.compile(r"[ \t]*\*\*[^*\n]+?\*\*:?[ \t]*")
@@ -375,7 +377,7 @@ def _entries(text: str) -> str:
 def _sections(body: str, preparer_heading: str | None = None) -> tuple[dict[str, str], list[str]]:
     """Split a body into its prepared sections and the surrounding prose, in order."""
     # CommonMark line endings, so that block line numbers index these lines.
-    body = ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
+    body = NO_ANSWER.sub("", ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n")))
     headings = list(_headings(body))
     if not any(title.removesuffix(":") in SECTIONS for _, _, title, _ in headings):
         # GitHub's issue form renders each answer under a level-three heading (`issue_template`).
