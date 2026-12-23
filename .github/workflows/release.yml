@@ -24,11 +24,11 @@ jobs:
         env:
           PROTECTED_REF: ${{ github.ref_protected }}
         run: test "$GITHUB_REF" = refs/heads/main && test "$PROTECTED_REF" = true
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Verify exact main CI and download its tested wheel
@@ -58,7 +58,7 @@ jobs:
           review=$(python -m praxis.release_review "$GITHUB_REPOSITORY" "$GITHUB_SHA" verify)
           echo "$review"
           echo "evidence=$review" >> "$GITHUB_OUTPUT"
-      - uses: actions/attest@v4
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: |
             candidate/${{ steps.candidate.outputs.wheel }}
