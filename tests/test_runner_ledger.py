@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import psycopg2
@@ -35,11 +36,24 @@ from praxis.records import (
     Replacement,
     ReplacementRefused,
 )
+from praxis.run import Admission as run_admission
 
 if TYPE_CHECKING:
     from praxis.run import Runner
 
 DSN: str | None = os.environ.get("PRAXIS_TEST_DSN")
+
+
+def _ready_issue(number: int) -> dict[str, Any]:
+    """A fixture tracker issue: open, labelled ready, and replacement-shaped, so its target is the
+    row's own (`issue_spec.claim_refusal`)."""
+    return {"number": number, "state": "open", "labels": [{"name": "ready"}],
+            "body": issue_spec.REFILE_PREFIX + " -->"}
+
+
+#: The admission of a runner whose rows are fixtures: every issue reads open and ready, and the
+#: operator's commands land (`run.Admission`, which every `Runner` requires).
+READY = run_admission(tracker="example/tracker", ready_label="ready", routable=None, read_issue=_ready_issue)
 
 
 @pytest.fixture
@@ -122,7 +136,7 @@ def policy_runner(ledger: Ledger, *, policy: bool = True) -> Runner:
     }
     config = load({"models": MODELS, "work_policy": work_policy})
     return Runner(ledger, Adapters(), lease_seconds=60, models=config["models"],
-                  reviewers=config["review"], work_policy=work_policy if policy else None)
+                  reviewers=config["review"], work_policy=work_policy if policy else None, admission=READY)
 
 
 def test_install_adds_policy_columns_without_replacing_existing_runs(ledger: Ledger) -> None:
@@ -502,7 +516,7 @@ def two_drafter_runner(ledger: Ledger, *, gated: bool, decline: tuple[str, ...] 
     models = {**MODELS, "claude-api": {**MODELS["claude-api"], "decline": list(decline)}}
     return Runner(ledger, Gated() if gated else Adapters(), lease_seconds=60, models=models,
                   drafters=["codex", "claude-api"] if gated else ["codex"], reviewers=["claude-api"],
-                  configured=configured or ["codex", "claude-api"])
+                  configured=configured or ["codex", "claude-api"], admission=READY)
 
 
 def _fail_once_on_codex(ledger: Ledger, item: Issue) -> None:
@@ -1075,7 +1089,7 @@ def test_the_state_step_gets_the_row_it_settles_with_its_tracker_item(ledger: Le
             return super().invoke(step, payload)
 
     adapters = Recording()
-    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS).reconcile()["open"] == 1
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY).reconcile()["open"] == 1
     asked = [payload for effect in adapters.effects
              if isinstance(effect, tuple) and effect[0] == "state"
              for payload in [cast(dict[str, Any], effect[1])]]
@@ -1771,7 +1785,7 @@ def test_adopt_refreshed_requires_a_new_review_at_the_new_head(ledger: Ledger) -
             return super().invoke(step, payload)
 
     runner = Runner(ledger, Adopted(), lease_seconds=60, models=MODELS,
-                    drafters=["claude-api"], reviewers=["codex", "claude-api"])
+                    drafters=["claude-api"], reviewers=["codex", "claude-api"], admission=READY)
     assert runner.once() == "pending_merge"
     assert runner.reconcile(lambda _: {"state": "adopt_refreshed", "head": second})["adopt_refreshed"] == 1
     row = ledger.get(item.repo, item.issue)
@@ -2095,3 +2109,55 @@ def test_a_row_of_a_former_tracker_is_never_claimed_by_the_chain_or_a_requeue(le
     assert ledger.stale_needs_fix(before=later(), environment="", now=later()) == 1
     run, _ = admitting_runner(ledger, lambda _number: tracker_issue(), agents=["codex"])
     assert run.pick() == "idle"
+
+
+@pytest.mark.parametrize("token", [False, True], ids=["no_token", "token"])
+def test_a_runner_without_a_tracker_reader_never_claims(
+    ledger: Ledger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: bool,
+) -> None:
+    """praxis#184 review: the canary entry point (`praxis-run --canary`) built its runner with no
+    landing callbacks, so no tracker reader, and its pass drafted a closed issue's row. Every runner
+    the factory builds reads the tracker through the runtime document's token; with none it holds
+    the claim uncounted, naming why, and never drafts."""
+    import argparse
+
+    from test_runner import MODELS, Adapters
+
+    from praxis import run
+
+    ledger.admit(keyed())
+    config = {"dsn_env": "PRAXIS_TEST_DSN", "command_timeout_seconds": 5, "lease_seconds": 80,
+              "sweep_day": {"timezone_name": "UTC", "start_hour": 0}, "models": MODELS,
+              "draft": ["codex"], "review": ["claude-api"],
+              "native": {"github": {"tracker_repo": TRACKER, "ready_label": "ready",
+                                    "token_env": "EXAMPLE_TRACKER_TOKEN", "api": "https://tracker.invalid"},
+                         "routes": {ROUTED: {"base": "main", "target": "main", "check": ["gate"]}}}}
+    monkeypatch.setenv("PRAXIS_TEST_DSN", ledger.dsn)
+    read: list[str] = []
+    if token:
+        monkeypatch.setenv("EXAMPLE_TRACKER_TOKEN", "synthetic")
+
+        def transport(_token: str, *, api: str) -> object:
+            def answer(method: str, path: str, _body: object) -> object:
+                read.append(f"{method} {api}{path}")
+                return tracker_issue(state="closed")
+            return answer
+
+        monkeypatch.setattr(run, "http_transport", transport)
+    else:
+        monkeypatch.delenv("EXAMPLE_TRACKER_TOKEN", raising=False)
+    args = argparse.Namespace(config=tmp_path / "runtime.json", lane=None, canary="codex",
+                              item="tracker#1", probe=None)
+    canary = run.runner(config, args)
+    adapters = Adapters()
+    canary.adapters = adapters
+    outcome = canary.once()
+    assert "draft" not in adapters.effects
+    row = ledger.get("tracker", 1)
+    if token:
+        assert read == ["GET https://tracker.invalid/repos/example/tracker/issues/1"]
+        assert outcome == "idle" and row["stage"] == "withdrawn"
+        assert row["history"][-1]["reason_code"] == "issue_not_ready"
+    else:
+        assert outcome == "setup_hold" and row["stage"] == "ready"
+        assert "no tracker reader: no tracker token" in canary.reason

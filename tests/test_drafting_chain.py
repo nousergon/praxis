@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from test_runner import Adapters
-from test_runner_ledger import CHECKS_FAILURE, issue, later, requeue
+from test_runner_ledger import CHECKS_FAILURE, READY, issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
 from praxis import issue_spec
@@ -37,7 +37,7 @@ REVIEWERS = ["claude", "codex", "cheap"]
 
 def lane(ledger: Ledger, name: str, slots: dict[str, int] | None = None) -> Runner:
     return Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, drafters=[name],
-                  reviewers=REVIEWERS, configured=ORDER, draft_slots=slots or {})
+                  reviewers=REVIEWERS, configured=ORDER, draft_slots=slots or {}, admission=READY)
 
 
 def mid(*marks: str) -> Any:

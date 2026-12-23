@@ -27,7 +27,7 @@ from nousergon_lib.review_policy import review_required
 from pydantic import ValidationError
 
 from praxis import issue_spec, sandbox
-from praxis.github import GitHubError, Transport, close_landed, read_issue
+from praxis.github import API, GitHubError, Transport, close_landed, http_transport, read_issue
 from praxis.issue_spec import OVER_TOOL_CAP_MARK, RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.ledger import (
     CHECKS_REFUSED,
@@ -60,6 +60,7 @@ from praxis.process import (
     STEP_END,
     UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
+    Refusal,
     child_environment,
     credential_failure,
     failure_summary,
@@ -157,14 +158,12 @@ class LandingRoute:
 
 @dataclass(frozen=True)
 class LandingCallbacks:
-    """Credential and route callbacks supplied by the runner's operator. `ready_label` is the label
-    intake admits by; with it, every claim re-reads its tracker issue (`Admission`)."""
+    """Credential and route callbacks supplied by the runner's operator."""
 
     github_token: Callable[[str, dict[str, Any]], str]
     tracker_repo: str
     tracker_transport: Transport
     routes: Mapping[str, LandingRoute] = field(default_factory=dict[str, LandingRoute])
-    ready_label: str = ""
 
 
 #: A tracker answer that the issue is not there: deleted (410), or gone from the tracker (404).
@@ -177,18 +176,31 @@ class ClaimHeld(Exception):
     """A claim's tracker issue could not be read: the item went back uncounted and the lane holds."""
 
 
+def no_reader(why: str) -> Callable[[int], dict[str, Any]]:
+    """A tracker reader that cannot read: every claim through it is held uncounted, naming `why`
+    (`Runner.admitted`). Never a reader that answers ready."""
+    def refuse(_number: int) -> dict[str, Any]:
+        raise Refusal(f"no tracker reader: {why}")
+    return refuse
+
+
 @dataclass(frozen=True)
 class Admission:
     """What every claim re-checks before its item may be drafted (2026-12-22: in two minutes, nine
     drafts of long-closed issues from stale ready rows, seven of them for a repository with no
     landing route). `routable` are the repositories with a landing route (`issue_spec.landing_route`),
-    None where the operator's own commands land; `read_issue` reads the configured tracker's issue,
-    None where no intake label is configured."""
+    None where the operator's own commands land; `read_issue` reads the configured tracker's issue.
+    Every runner has one (`Runner`, `runner`): one that cannot read (`no_reader`) holds every claim,
+    so no runner claims an issue it has not read."""
 
     tracker: str
     ready_label: str
     routable: frozenset[str] | None
-    read_issue: Callable[[int], dict[str, Any]] | None
+    read_issue: Callable[[int], dict[str, Any]]
+
+    def __post_init__(self) -> None:
+        if not self.ready_label.strip():
+            raise ValueError("an admission needs the ready label intake admits by")
 
     def refusal(self, number: int, target: str) -> tuple[issue_spec.ClaimRefusal, str] | None:
         """Why the item of tracker issue `number`, targeting `target`, may not be drafted, or None:
@@ -198,8 +210,6 @@ class Admission:
         (`host.unclaimable`) both decide by it."""
         if self.routable is not None and target not in self.routable:
             return "no_landing_route", target
-        if self.read_issue is None:
-            return None
         try:
             issue = self.read_issue(number)
         except GitHubError as exc:
@@ -626,7 +636,7 @@ class Runner:
                  configured: list[str] | None = None,
                  review_round_limit: int = DEFAULT_REVIEW_ROUND_LIMIT,
                  draft_slots: Mapping[str, int] | None = None, tracker_key: str | None = None,
-                 admission: Admission | None = None) -> None:
+                 admission: Admission) -> None:
         if type(review_round_limit) is not int or review_round_limit < 1:
             raise ValueError("review_round_limit must be a positive integer")
         self.review_round_limit = review_round_limit
@@ -671,7 +681,9 @@ class Runner:
         self.policy_sha: str | None = None
         #: The configured tracker's ledger key (`issue_spec.tracker_key`): only its rows are claimed.
         self.tracker_key = tracker_key
-        #: What each claim re-checks before a draft (`claim`); None claims as the ledger picks.
+        #: What each claim re-checks before a draft (`admitted`): required, so no runner claims
+        #: unread (praxis#184 review: a canary runner built without a tracker reader drafted a closed
+        #: issue's row).
         self.admission = admission
 
     def run_row(self, claim: Claim, step: str, *, terminal: bool = False, reason: str = "",
@@ -1034,7 +1046,7 @@ class Runner:
         (`ClaimHeld`), as GitHub's own failures hold every step. An adopted pull request is the
         operator's route, never re-read here."""
         while (claim := take()) is not None:
-            if self.admission is None or "adopt" in claim.specification:
+            if "adopt" in claim.specification:
                 return claim
             try:
                 refused = self.admission.refusal(
@@ -1484,15 +1496,7 @@ def runner(
     settings: object = native.get("github")
     named: object = settings.get("tracker_repo") if _is_dict(settings) else None
     tracker = named if isinstance(named, str) else landing.tracker_repo if landing is not None else None
-    admission = None
-    if "native" in config and isinstance(tracker, str):
-        routes = native.get("routes")
-        reader = landing.tracker_transport if landing is not None and landing.ready_label else None
-        admission = Admission(
-            tracker=tracker, ready_label=landing.ready_label if landing is not None else "",
-            routable=(frozenset(repo for repo, route in routes.items() if issue_spec.landing_route(route))
-                      if _is_dict(routes) else None),
-            read_issue=None if reader is None else lambda number: read_issue(reader, tracker, number))
+    admission = admission_of(native, tracker, landing)
     spool = config.get("native", {}).get("trace_spool")
     gate_runs = config.get("native", {}).get("gate_runs_spool")
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
@@ -1509,6 +1513,41 @@ def runner(
                   draft_slots=config.get("slots") or {},
                   tracker_key=issue_spec.tracker_key(tracker) if isinstance(tracker, str) else None,
                   admission=admission)
+
+
+UNLABELLED = "unlabelled"
+
+
+def admission_of(native: Mapping[str, Any], tracker: str | None,
+                 landing: LandingCallbacks | None) -> Admission:
+    """The runner's `Admission` from the runtime document's `native` settings, whatever entry point
+    builds the runner (the host's worker, `praxis-run`, a canary): the configured tracker and its
+    ready label (`github.tracker_repo`, `github.ready_label`), the routes that can land, and a reader
+    through the operator's tracker transport, else through the token the native adapters read
+    (`github.token_env`). Whatever is missing makes a reader that holds every claim, naming it."""
+    settings: object = native.get("github")
+    github: Mapping[str, Any] = settings if _is_dict(settings) else {}
+    label: object = github.get("ready_label")
+    routes: object = native.get("routes")
+    token_env: object = github.get("token_env")
+    api: object = github.get("api")
+    reader = no_reader("no tracker configured")
+    if isinstance(tracker, str):
+        named = tracker
+        if landing is not None:
+            transport = landing.tracker_transport
+            reader = partial(read_issue, transport, named)
+        elif isinstance(token_env, str) and os.environ.get(token_env):
+            transport = http_transport(os.environ[token_env],
+                                       api=api if isinstance(api, str) and api else API)
+            reader = partial(read_issue, transport, named)
+        else:
+            reader = no_reader("no tracker token in the configured environment")
+    if not isinstance(label, str) or not label.strip():
+        label, reader = UNLABELLED, no_reader("no ready label configured")
+    routable = (frozenset(repo for repo, route in routes.items() if issue_spec.landing_route(route))
+                if _is_dict(routes) else None)
+    return Admission(tracker=tracker or "", ready_label=label, routable=routable, read_issue=reader)
 
 
 def publisher(native: dict[str, Any]) -> Callable[[dict[str, Any]], tuple[str, str]] | None:

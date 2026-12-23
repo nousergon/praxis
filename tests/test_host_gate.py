@@ -9,7 +9,7 @@ from typing import Any, cast
 
 import pytest
 from test_host import CONFIG, FakeMetrics, run_slot, served, write
-from test_runner_ledger import DSN
+from test_runner_ledger import DSN, READY
 from test_runner_ledger import ledger as ledger
 from test_spend_hold import MODELS
 
@@ -178,7 +178,7 @@ def test_a_spooled_gate_run_is_stored_once_and_a_store_failure_never_stops_the_r
     """The gate has no database credential: the runner stores its spooled rows before each claim.
     A store that fails (here, no table) is logged and leaves the file for the next claim."""
     runner = Runner(ledger, cast(Any, object()), lease_seconds=60, models=MODELS, drafters=["codex"],
-                    reviewers=["gemini"], gate_runs=tmp_path)
+                    reviewers=["gemini"], gate_runs=tmp_path, admission=READY)
     record = gate.run_record({"outcome": "red", "failed_step": "lint", "failing": ["Lint"], "detail": ""},
                              repo="example/app", head="1" * 40, base="0" * 40, seconds=3.04,
                              queue_seconds=None, placement="box")
@@ -214,7 +214,7 @@ def test_an_invalid_run_record_is_quarantined_and_never_hides_the_records_after_
     for name, text in (("2-truncated.json", '{"run_id": "x"'), ("2-wrong-shape.json", '{"run_id": "y"}')):
         (spool / name).write_text(text)
     runner = Runner(ledger, cast(Any, object()), lease_seconds=60, models=MODELS, drafters=["codex"],
-                    reviewers=["gemini"], gate_runs=spool)
+                    reviewers=["gemini"], gate_runs=spool, admission=READY)
     runner.store_gate_runs()
     stored = ledger.execute("SELECT commit_sha FROM test_gate_runs ORDER BY commit_sha")
     assert [row["commit_sha"] for row in stored] == ["1" * 40, "3" * 40]

@@ -27,7 +27,7 @@ from adapter_support import no_gate as _no_gate
 from adapter_support import repository as repository
 from adapter_support import stub_client as _stub_client
 from test_runner import MODELS, Adapters
-from test_runner_ledger import issue, later, requeue
+from test_runner_ledger import READY, issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import (
@@ -504,7 +504,7 @@ def test_a_push_failing_for_a_runner_fault_is_a_setup_hold_never_fed_to_the_next
             return dict(result) if step == "draft" else super().invoke(step, payload)
 
     ledger.admit(issue())
-    run = Runner(ledger, Pushless(), lease_seconds=60, models=MODELS)
+    run = Runner(ledger, Pushless(), lease_seconds=60, models=MODELS, admission=READY)
     assert run.once() == "setup_hold" and run.reason == result["reason"]
     row = ledger.get("example/project", 1)
     assert row["stage"] == "ready" and not [h for h in row["history"] if h["stage"] == "needs_fix"]
@@ -631,7 +631,8 @@ def test_a_draft_refused_before_its_first_call_is_unclaimed_not_needs_fix(
     # Its own reason, never "credit closed": the provider refused nothing.
     assert result["unclaim"] is True and result["reason"] == SPEND_SHARE_WAIT
     ledger.admit(issue())
-    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS).once() == "budget_stop"
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS,
+                  admission=READY).once() == "budget_stop"
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
     assert _spend_stops(ledger) == {"codex:spend_share_wait": 1}
@@ -646,7 +647,8 @@ def test_a_draft_stopped_at_the_line_after_calls_is_uncounted(
     result = _spend_line_draft(repository, monkeypatch, [WRITE])
     assert result["reason"] == SPEND_LINE_STOP and "unclaim" not in result
     ledger.admit(issue())
-    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS,
+                  admission=READY).once() == "needs_fix"
     assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "spend_line_stopped"
     assert _spend_stops(ledger) == {"codex:spend_line_stopped": 1}
     keys = [("example/project", 1)]
@@ -990,7 +992,7 @@ def test_drafter_deadline_is_counted_on_every_session(
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
     ledger.admit(issue())
-    runner = Runner(ledger, adapter, lease_seconds=60, models=MODELS)
+    runner = Runner(ledger, adapter, lease_seconds=60, models=MODELS, admission=READY)
     claim = ledger.claim(60)
     assert claim is not None and len(claim.failures) == 0
     recorded = runner.refused(claim, "draft", result)

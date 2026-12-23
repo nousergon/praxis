@@ -384,7 +384,8 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "gate_runs_spool": str(root / GATE_RUNS),
         "router_registry": interfaces["router_registry"],
         "gate_toolchain": interfaces["gate_toolchain"],
-        "github": {"tracker_repo": config["tracker"], "token_env": TOKEN_ENV,
+        "github": {"tracker_repo": config["tracker"], "ready_label": config["intake"]["ready_label"],
+                   "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API),
                    "login": github_login(config["commit_identity"])},
         **{key: argv for key, argv in rendered.items() if " " not in key},
@@ -499,8 +500,7 @@ def bind(config: HostConfigSpec) -> LandingCallbacks:
         return token(config, PUSH_MODE, str(payload["repo"]))
 
     return LandingCallbacks(github_token=step_token, tracker_repo=config["tracker"],
-                            tracker_transport=tracker_transport(config), routes=queue_routes(config),
-                            ready_label=config["intake"]["ready_label"])
+                            tracker_transport=tracker_transport(config), routes=queue_routes(config))
 
 
 def repo_transport(config: HostConfigSpec, repo: str) -> github.Transport:
