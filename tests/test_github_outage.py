@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 from test_runner import MODELS, Adapters
-from test_runner_ledger import issue, later, requeue
+from test_runner_ledger import READY, issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
 from praxis.github import RETRY_CAP_SECONDS, GitHubError, http_error
@@ -47,7 +47,7 @@ def outage_runner(ledger: Ledger, failing: str, error: GitHubError) -> Runner:
                 raise error
             return super().invoke(step, payload)
 
-    return Runner(ledger, Limited(), lease_seconds=60, models=MODELS)
+    return Runner(ledger, Limited(), lease_seconds=60, models=MODELS, admission=READY)
 
 
 @pytest.mark.parametrize(("step", "error"), [

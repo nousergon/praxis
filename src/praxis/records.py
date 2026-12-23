@@ -913,6 +913,10 @@ class AlertIntakeSpec(TypedDict):
     exceptions: Annotated[list[AlertKey], Field(default_factory=list[AlertKey])]
     #: False reports what the pass would file, reopen and close, and writes nothing.
     apply: bool
+    #: The repository the condition issues live on, when not the host's `tracker`. Their keys are
+    #: read from the issues there, so moving the work tracker without this files every firing
+    #: condition again on the new one; naming the old one keeps them.
+    tracker: NotRequired[FullRepo]
 
 
 def _prefixes(spec: AlertIntakeSpec) -> AlertIntakeSpec:
@@ -1439,6 +1443,11 @@ TRACKER_PERMISSIONS = {"issues": "write"}
 DEPLOY_PERMISSIONS = {"contents": "read"}
 
 
+def alert_tracker(config: HostConfigSpec) -> str:
+    """Where the alert intake files its condition issues: its own `tracker`, else the host's."""
+    return config.get("signals", {}).get("alerts", {}).get("tracker") or config["tracker"]
+
+
 def app_grants(config: HostConfigSpec) -> CredentialConfig:
     """The App credential configuration, derived once from the validated host: the push mode may
     mint only for the routed repositories, the tracker mode only for the tracker, and the deploy
@@ -1447,7 +1456,8 @@ def app_grants(config: HostConfigSpec) -> CredentialConfig:
     modes = {PUSH_MODE: {"permissions": PUSH_PERMISSIONS,
                          "repositories": [repo.split("/")[1] for repo in config["routes"]]},
              TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
-                            "repositories": [config["tracker"].split("/")[1]]}}
+                            "repositories": list(dict.fromkeys(
+                                repo.split("/")[1] for repo in (config["tracker"], alert_tracker(config))))}}
     if "deploy" in config:
         source = config["deploy"]["source"]["repository"]
         modes[DEPLOY_MODE] = {"permissions": DEPLOY_PERMISSIONS, "repositories": [source.split("/")[1]]}

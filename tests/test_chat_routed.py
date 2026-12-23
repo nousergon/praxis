@@ -16,7 +16,7 @@ from adapter_support import Repository, git, payload
 from adapter_support import repository as repository
 from test_adapters_draft import Replay
 from test_runner import MODELS
-from test_runner_ledger import issue
+from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import RESOLVER_CREDENTIAL_ENV, RESOLVER_URL_ENV, GitAdapters
@@ -158,7 +158,8 @@ def test_an_exhausted_provider_credit_stops_the_lane_and_never_counts_against_th
     assert result["reason"].startswith("credit closed: HTTP 429")
     assert git(remote, "branch", "--list", "praxis/*") == ""
     ledger.admit(issue())
-    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS).once() == "budget_stop"
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS,
+                  admission=READY).once() == "budget_stop"
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
     claim = ledger.claim(60)
@@ -215,7 +216,8 @@ def test_a_resolver_that_cannot_reach_the_router_holds_the_lane_and_never_fails_
     assert result["reason"].startswith(
         RUNNER_FAILED + "draft: Refusal: router could not resolve the chat target")
     ledger.admit(issue())
-    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS).once() == "setup_hold"
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS,
+                  admission=READY).once() == "setup_hold"
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
     claim = ledger.claim(60)

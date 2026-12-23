@@ -15,7 +15,7 @@ from adapter_support import stub_client as _stub_client
 from nousergon_lib import review_rubric
 from pydantic import ValidationError
 from test_runner import HEAD, MODELS, Adapters
-from test_runner_ledger import issue
+from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import (
@@ -175,7 +175,8 @@ def submit_verdict(
             replies["review"] = {"family": "anthropic", **answer}
             commands = {step: [sys.executable, "-c", f"print({json.dumps(result)!r})"]
                         for step, result in replies.items()}
-            runner = Runner(store, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS)
+            runner = Runner(store, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS,
+                            admission=READY)
             assert runner.once() == "needs_fix"
             row = store.get(item.repo, item.issue)
             assert row["reviewed_sha"] == ""

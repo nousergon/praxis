@@ -263,10 +263,11 @@ def intake_row(
 ) -> Issue | str:
     """Build a candidate specification or return the reason the issue cannot enter ready."""
     labels = _labels(issue)
-    if "pull_request" in issue or issue.get("state") != "open" or config.ready_label not in labels:
-        return "not an open ready issue"
-    if any(label.startswith("gate:") for label in labels):
+    state = issue_spec.readiness(issue, config.ready_label)
+    if state == "gated":
         return "gated"
+    if state != "ready":
+        return "not an open ready issue"
     number: int = issue["number"]
     body = str(issue.get("body") or "")
     blockers = issue_spec.blockers(body, tracker_key=config.tracker_key)
@@ -496,7 +497,7 @@ def intake(
         counts["withdrawn"] = withdrawn
     ledger.count_contract_refusals(contract_refusals, now=now)
     counts[STALE_NEEDS_FIX] = ledger.stale_needs_fix(
-        before=now - config.stale_after, environment=environment, now=now,
+        before=now - config.stale_after, environment=environment, now=now, tracker_key=config.tracker_key,
     )
     return {**counts, UNDRAFTABLE: undraftable}
 

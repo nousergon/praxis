@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 from test_runner import HEAD, MODELS, Adapters
-from test_runner_ledger import issue
+from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.budget import host_meters
@@ -103,7 +103,7 @@ class Gemini(Adapters):
 
 def slot(ledger: Ledger, adapters: Adapters, *, trace_spool: Path | None = None) -> Runner:
     return Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"], reviewers=["gemini"],
-                  trace_spool=trace_spool)
+                  trace_spool=trace_spool, admission=READY)
 
 
 def test_two_worker_slots_reviewing_with_one_dollar_line_split_its_headroom(ledger: Ledger) -> None:
@@ -185,7 +185,7 @@ def test_an_uncapped_row_reviews_with_unbounded_headroom_and_no_hold(ledger: Led
     models = {**MODELS, "gemini": {**MODELS["gemini"],
                                    "uncapped_until": (datetime.now(UTC) + timedelta(days=1)).isoformat()}}
     runner = Runner(ledger, adapters, lease_seconds=60, models=models, drafters=["codex"],
-                    reviewers=["gemini"])
+                    reviewers=["gemini"], admission=READY)
     assert runner.once() == "landed"
     # The review holds min(unbounded headroom, its 3.00 request bound) in-process; the ledger holds nothing.
     assert adapters.left == {"gemini": pytest.approx(3.0)} and held(ledger) == [0.0]
@@ -194,7 +194,7 @@ def test_an_uncapped_row_reviews_with_unbounded_headroom_and_no_hold(ledger: Led
 def drafting_slot(ledger: Ledger, **changes: object) -> Runner:
     """A worker slot of a model configured with three draft slots, admitted on its dollar line."""
     runner = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, drafters=["codex"],
-                    reviewers=["gemini"], draft_slots={"gemini": 3})
+                    reviewers=["gemini"], draft_slots={"gemini": 3}, admission=READY)
     runner.meters["gemini"] = (meter(**changes), datetime.now(UTC))
     return runner
 

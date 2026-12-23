@@ -6,7 +6,7 @@ from typing import Any, ClassVar
 
 import pytest
 from test_runner import HEAD, MODELS, Adapters
-from test_runner_ledger import issue
+from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.budget import spend_allowed
@@ -79,7 +79,7 @@ def run(
 ) -> str:
     return Runner(
         ledger, pool, lease_seconds=60, models=models if models is not None else MODELS,
-        drafters=list(drafters), reviewers=list(reviewers), review_waiver=review_waiver,
+        drafters=list(drafters), reviewers=list(reviewers), review_waiver=review_waiver, admission=READY
     ).once()
 
 
@@ -367,7 +367,7 @@ def test_off_expired_or_malformed_waiver_means_review_first(ledger: Ledger, waiv
     ledger.admit(issue(complexity="mid"))
     pool = Pool(stopped={"codex", "gemini"})
     runner = Runner(ledger, pool, lease_seconds=60, models=MODELS,
-                    drafters=["claude-api"], reviewers=["codex", "gemini"])
+                    drafters=["claude-api"], reviewers=["codex", "gemini"], admission=READY)
     object.__setattr__(runner, "review_waiver", waiver)
     assert runner.once() == "budget_stop"
     assert "draft" not in pool.effects
@@ -457,7 +457,7 @@ def test_two_rows_of_one_family_overspend_their_shared_period_line(ledger: Ledge
         (call_id,trace_id,span_id,started_at,callsite,family,cost_usd_estimate,record)
         VALUES ('a','t','a',now(),'praxis-gemini','google',8.2,'{}')""")
     runner = Runner(ledger, Pool(), lease_seconds=60, models=models, drafters=["codex"],
-                    reviewers=["gemini-mid"])
+                    reviewers=["gemini-mid"], admission=READY)
     assert runner.line_sources("gemini-mid") == ("praxis-gemini", "praxis-gemini-mid")
     # 10.00 line - 0.90 other readers - 8.20 by the other row - 0.50 next call < 0.50 reserve.
     refusals = runner.refusals({"models": {"gemini": gemini_meter(spent_usd=0.9)}},

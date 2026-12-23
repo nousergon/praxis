@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from itertools import combinations
 from pathlib import Path
 from select import select as select_fds
@@ -26,7 +27,7 @@ from nousergon_lib.review_policy import review_required
 from pydantic import ValidationError
 
 from praxis import issue_spec, sandbox
-from praxis.github import Transport, close_landed
+from praxis.github import API, GitHubError, Transport, close_landed, http_transport, read_issue
 from praxis.issue_spec import OVER_TOOL_CAP_MARK, RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.ledger import (
     CHECKS_REFUSED,
@@ -42,6 +43,7 @@ from praxis.ledger import (
     RUNNER_FAILED,
     RUNNER_SPEC_BLOCKED,
     SHA,
+    WITHDRAWN,
     Claim,
     Issue,
     Ledger,
@@ -58,6 +60,7 @@ from praxis.process import (
     STEP_END,
     UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
+    Refusal,
     child_environment,
     credential_failure,
     failure_summary,
@@ -161,6 +164,60 @@ class LandingCallbacks:
     tracker_repo: str
     tracker_transport: Transport
     routes: Mapping[str, LandingRoute] = field(default_factory=dict[str, LandingRoute])
+
+
+#: A tracker answer that the issue is not there: deleted (410), or gone from the tracker (404).
+ISSUE_GONE = (404, 410)
+#: Leads the uncounted hold of a claim whose tracker issue could not be read (`Runner.claim`).
+ISSUE_UNREAD = "setup failed before a model call: claim: issue state unreadable: "
+
+
+class ClaimHeld(Exception):
+    """A claim's tracker issue could not be read: the item went back uncounted and the lane holds."""
+
+
+def no_reader(why: str) -> Callable[[int], dict[str, Any]]:
+    """A tracker reader that cannot read: every claim through it is held uncounted, naming `why`
+    (`Runner.admitted`). Never a reader that answers ready."""
+    def refuse(_number: int) -> dict[str, Any]:
+        raise Refusal(f"no tracker reader: {why}")
+    return refuse
+
+
+@dataclass(frozen=True)
+class Admission:
+    """What every claim re-checks before its item may be drafted (2026-12-22: in two minutes, nine
+    drafts of long-closed issues from stale ready rows, seven of them for a repository with no
+    landing route). `routable` are the repositories with a landing route (`issue_spec.landing_route`),
+    None where the operator's own commands land; `read_issue` reads the configured tracker's issue.
+    Every runner has one (`Runner`, `runner`): one that cannot read (`no_reader`) holds every claim,
+    so no runner claims an issue it has not read."""
+
+    tracker: str
+    ready_label: str
+    routable: frozenset[str] | None
+    read_issue: Callable[[int], dict[str, Any]]
+
+    def __post_init__(self) -> None:
+        if not self.ready_label.strip():
+            raise ValueError("an admission needs the ready label intake admits by")
+
+    def refusal(self, number: int, target: str) -> tuple[issue_spec.ClaimRefusal, str] | None:
+        """Why the item of tracker issue `number`, targeting `target`, may not be drafted, or None:
+        no landing route for its target, else its issue as `issue_spec.claim_refusal` reads it. A
+        tracker that answers the issue is gone is a refusal; any other failed read raises, and
+        unknown is never claimable. The claim (`Runner.admitted`) and the operator's report
+        (`host.unclaimable`) both decide by it."""
+        if self.routable is not None and target not in self.routable:
+            return "no_landing_route", target
+        try:
+            issue = self.read_issue(number)
+        except GitHubError as exc:
+            if exc.status in ISSUE_GONE:
+                return "issue_not_ready", f"HTTP {exc.status}"
+            raise
+        return issue_spec.claim_refusal(issue, target=target, ready_label=self.ready_label,
+                                        repo_org=self.tracker.split("/", 1)[0])
 
 
 def capture_stderr(proc: subprocess.Popen[bytes], timeout: int) -> bytes:
@@ -578,7 +635,8 @@ class Runner:
                  agents: list[str] | None = None, work_policy: dict[str, Any] | None = None,
                  configured: list[str] | None = None,
                  review_round_limit: int = DEFAULT_REVIEW_ROUND_LIMIT,
-                 draft_slots: Mapping[str, int] | None = None) -> None:
+                 draft_slots: Mapping[str, int] | None = None, tracker_key: str | None = None,
+                 admission: Admission) -> None:
         if type(review_round_limit) is not int or review_round_limit < 1:
             raise ValueError("review_round_limit must be a positive integer")
         self.review_round_limit = review_round_limit
@@ -621,6 +679,12 @@ class Runner:
         self.publish = publish
         self.work_policy = work_policy
         self.policy_sha: str | None = None
+        #: The configured tracker's ledger key (`issue_spec.tracker_key`): only its rows are claimed.
+        self.tracker_key = tracker_key
+        #: What each claim re-checks before a draft (`admitted`): required, so no runner claims
+        #: unread (praxis#184 review: a canary runner built without a tracker reader drafted a closed
+        #: issue's row).
+        self.admission = admission
 
     def run_row(self, claim: Claim, step: str, *, terminal: bool = False, reason: str = "",
                 reviewer: str = "") -> None:
@@ -912,10 +976,11 @@ class Runner:
         eligible = [r for r in self.reviewers if refusals.get(r, "not evaluated") is None]
         families = {v: [self.models[r]["family"] for r in eligible if v in seen[r]]
                     for v in ("public", "private")}
-        if (eligible or rule[0]) and (adopted := self.ledger.claim(
-                self.lease_seconds, lane=self.lane, item=self.item, adopt_reviewers=families,
+        if (eligible or rule[0]) and (adopted := self.admitted(partial(
+                self.ledger.claim, self.lease_seconds, tracker_key=self.tracker_key, lane=self.lane,
+                item=self.item, adopt_reviewers=families,
                 adopt_review_free=rule[0],
-                author_families=tuple(sorted({model["family"] for model in self.models.values()})))):
+                author_families=tuple(sorted({model["family"] for model in self.models.values()}))))):
             family = adopted.specification["adopt"]["author_family"]
             self.draft_family = family
             reviewers = [r for r in eligible if adopted.visibility in seen[r]
@@ -944,12 +1009,12 @@ class Runner:
                 *[(tuple(row["draft"]), (), tuple(row["visibility"]), tuple(row["decline"]))
                   for row in drafting_rows(self.models, [drafter], reviewers, rule)]]
             claim = next((c for complexities, lane_jobs, visibilities, marks in filters
-                          if (c := self.ledger.claim(self.lease_seconds, complexities=complexities,
-                                                     lane=drafter, visibilities=visibilities,
-                                                     item=self.item, jobs=lane_jobs, declined=marks,
-                                                     others=self.alternates(drafter),
-                                                     retry_own=same_drafter, before=before,
-                                                     passed=passed))
+                          if (c := self.admitted(partial(
+                              self.ledger.claim, self.lease_seconds, tracker_key=self.tracker_key,
+                              complexities=complexities, lane=drafter, visibilities=visibilities,
+                              item=self.item, jobs=lane_jobs, declined=marks,
+                              others=self.alternates(drafter), retry_own=same_drafter, before=before,
+                              passed=passed)))
                           is not None), None)
             if claim is not None:
                 selection["same_drafter_retry"] = same_drafter
@@ -971,6 +1036,36 @@ class Runner:
         self.claimed_at = ""
         self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver
+
+    def admitted(self, take: Callable[[], Claim | None]) -> Claim | None:
+        """The first item `take` (`Ledger.claim` under this runner's tracker key) claims that may be
+        drafted now, each claimed item re-checked first
+        (`Admission.refusal`): one no lane may draft now (its issue not ready, its target changed or
+        unrouted) is retired with its reason code (`Ledger.retire`), never drafted nor counted, and
+        the next is claimed. A tracker read that fails puts the item back uncounted and holds the lane
+        (`ClaimHeld`), as GitHub's own failures hold every step. An adopted pull request is the
+        operator's route, never re-read here."""
+        while (claim := take()) is not None:
+            if "adopt" in claim.specification:
+                return claim
+            try:
+                refused = self.admission.refusal(
+                    claim.issue, str(claim.specification.get("target_repo") or claim.repo))
+            except Exception as exc:  # noqa: BLE001 - unknown is never claimable: an uncounted hold.
+                reason = ISSUE_UNREAD + failure_summary(exc)
+                outage = github_outage(exc)
+                self.retry_at = outage.retry_at if outage is not None else None
+                self.ledger.unclaim(claim, reason=reason)
+                self.run_row(claim, "setup_hold", terminal=True, reason=reason)
+                raise ClaimHeld(reason) from None
+            if refused is None:
+                return claim
+            reason_code, why = refused
+            self.ledger.retire(claim, reason_code, why)
+            self.run_row(claim, WITHDRAWN, terminal=True, reason=f"{reason_code}: {why}")
+            log(claim.token, "claim", f"withdrawn {reason_code} {claim.repo}#{claim.issue}",
+                "praxis-" + self.lane)
+        return None
 
     def claim_filters(self, drafter: str, reviewers: list[str]) -> list[Filter]:
         """No I/O. `claim_filters` for this runner's models and agent lanes."""
@@ -1274,8 +1369,12 @@ class Runner:
 
     def once(self) -> str:
         self.reconcile(read_again_seconds=READ_AGAIN_SECONDS)
-        self.ledger.open_redesign(self.open_redesign)
-        picked = self.pick()
+        self.ledger.open_redesign(self.open_redesign, tracker_key=self.tracker_key)
+        try:
+            picked = self.pick()
+        except ClaimHeld as held:
+            self.reason = str(held)
+            return "setup_hold"
         if isinstance(picked, str):
             return picked
         claim = picked[0]
@@ -1308,7 +1407,7 @@ class Runner:
             self.reason = reason
             self.release(claim, outcome)
         if outcome == "needs_fix":
-            self.ledger.open_redesign(self.open_redesign, token=claim.token)
+            self.ledger.open_redesign(self.open_redesign, token=claim.token, tracker_key=self.tracker_key)
         if outcome == "pending_merge" and self.reconcile(read_again_seconds=READ_AGAIN_SECONDS):
             row = self.ledger.get(claim.repo, claim.issue)
             if row["stage"] in ("landed", "needs_fix"):
@@ -1393,6 +1492,11 @@ def runner(
             raise ValueError("agent lanes need native close_command and github.tracker_repo")
     now = datetime.now(UTC)
     drafters, reviewers = roles(config, models, args, draft_order(config, now, models))
+    native: dict[str, Any] = config.get("native") or {}
+    settings: object = native.get("github")
+    named: object = settings.get("tracker_repo") if _is_dict(settings) else None
+    tracker = named if isinstance(named, str) else landing.tracker_repo if landing is not None else None
+    admission = admission_of(native, tracker, landing)
     spool = config.get("native", {}).get("trace_spool")
     gate_runs = config.get("native", {}).get("gate_runs_spool")
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
@@ -1406,7 +1510,44 @@ def runner(
                   work_policy=config.get("work_policy"),
                   configured=eligible_drafters(config, now, models),
                   review_round_limit=config.get("review_round_limit", DEFAULT_REVIEW_ROUND_LIMIT),
-                  draft_slots=config.get("slots") or {})
+                  draft_slots=config.get("slots") or {},
+                  tracker_key=issue_spec.tracker_key(tracker) if isinstance(tracker, str) else None,
+                  admission=admission)
+
+
+UNLABELLED = "unlabelled"
+
+
+def admission_of(native: Mapping[str, Any], tracker: str | None,
+                 landing: LandingCallbacks | None) -> Admission:
+    """The runner's `Admission` from the runtime document's `native` settings, whatever entry point
+    builds the runner (the host's worker, `praxis-run`, a canary): the configured tracker and its
+    ready label (`github.tracker_repo`, `github.ready_label`), the routes that can land, and a reader
+    through the operator's tracker transport, else through the token the native adapters read
+    (`github.token_env`). Whatever is missing makes a reader that holds every claim, naming it."""
+    settings: object = native.get("github")
+    github: Mapping[str, Any] = settings if _is_dict(settings) else {}
+    label: object = github.get("ready_label")
+    routes: object = native.get("routes")
+    token_env: object = github.get("token_env")
+    api: object = github.get("api")
+    reader = no_reader("no tracker configured")
+    if isinstance(tracker, str):
+        named = tracker
+        if landing is not None:
+            transport = landing.tracker_transport
+            reader = partial(read_issue, transport, named)
+        elif isinstance(token_env, str) and os.environ.get(token_env):
+            transport = http_transport(os.environ[token_env],
+                                       api=api if isinstance(api, str) and api else API)
+            reader = partial(read_issue, transport, named)
+        else:
+            reader = no_reader("no tracker token in the configured environment")
+    if not isinstance(label, str) or not label.strip():
+        label, reader = UNLABELLED, no_reader("no ready label configured")
+    routable = (frozenset(repo for repo, route in routes.items() if issue_spec.landing_route(route))
+                if _is_dict(routes) else None)
+    return Admission(tracker=tracker or "", ready_label=label, routable=routable, read_issue=reader)
 
 
 def publisher(native: dict[str, Any]) -> Callable[[dict[str, Any]], tuple[str, str]] | None:

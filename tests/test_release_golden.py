@@ -10,7 +10,7 @@ import pytest
 from adapter_support import FakeGitHub, Repository, git
 from adapter_support import repository as repository
 from test_runner import Adapters
-from test_runner_ledger import issue
+from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.ledger import Ledger
@@ -97,7 +97,7 @@ def test_release_golden(ledger: Ledger, repository: Repository) -> None:
             return adapter.invoke(step, payload)
 
     runner = Runner(ledger, NativeSteps(), lease_seconds=60,
-                    models=adapter.models, reviewers=["fixture-reviewer"])
+                    models=adapter.models, reviewers=["fixture-reviewer"], admission=READY)
     item = replace(issue(complexity="mid"), files=["example.txt"], checks=["example content"],
                    acceptance=["File has the new value"])
     assert ledger.admit(item)

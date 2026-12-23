@@ -1,4 +1,5 @@
 """The operator's host configuration: one file, every host path and hook derived from it."""
+import argparse
 import base64
 import io
 import itertools
@@ -13,6 +14,8 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -270,7 +273,7 @@ def close_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
         calls.append(f"{method} {route}")
         return {"number": 7, "state": "closed"}
 
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     request = {"repo": "tracker", "issue": 7, "comment": "done"}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
     return calls
@@ -382,7 +385,7 @@ def alert_intake_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[
     def transport(_method: str, _route: str, _body: object = None) -> object:
         return []
 
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     return store.reads
 
 
@@ -571,7 +574,7 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", intake)
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
@@ -639,7 +642,7 @@ def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Led
     monkeypatch.setattr(host, "tick", recorded)
     monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     assert host.serve(path, spawn=cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)) == 0
     return passes
@@ -986,7 +989,7 @@ def test_an_unreadable_red_line_policy_fails_every_intake_tick_and_the_host_goes
     def repo_transport(config: host.HostConfigSpec, repo: str) -> host.github.Transport:
         return send
 
-    def tracker_transport(config: host.HostConfigSpec) -> host.github.Transport:
+    def tracker_transport(config: host.HostConfigSpec, repo: str | None = None) -> host.github.Transport:
         return send
 
     def intake(config: host.intake.Config, *args: object, **kwargs: object) -> dict[str, int]:
@@ -1309,7 +1312,7 @@ def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unrea
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
     report = host.tick(host.load(path), document, {}, {})
     assert report["outcome"] == "ok" and report["alert_intake"]["status"] == "error"
@@ -1460,6 +1463,51 @@ def test_a_stale_absolute_credential_helper_is_rewritten_before_serves_first_rec
     assert host.health(config, now=written["at"], ready=True)["healthy"]
 
 
+def test_a_slow_first_tick_never_hides_the_new_generation_from_the_deployer(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-22: serve wrote its first record only after its first tick, whose alert intake alone
+    ran for minutes; the deployer read the record at `health_seconds`, still saw the previous
+    generation's pid and held the release. The record is written once the workers start, before
+    any tick, so `health --ready` judges this generation while the tick still runs."""
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
+    config = host.load(path)
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "heal_helpers", lambda _config: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    ticking, release = threading.Event(), threading.Event()
+
+    def blocked_tick(*_args: object, **_kwargs: object) -> dict[str, object]:
+        ticking.set()
+        release.wait(20)
+        return {"outcome": "ok", "admitted": 0}
+
+    def spawn(slot: int, lane: str) -> FakeSlot:
+        # A started worker writes its slot record at once (`work_slot`); this one runs in-process.
+        host.slot_record(config, slot=slot, lane=lane, serve=os.getpid(), pid=os.getpid(), passed=False,
+                         now=time.time())
+        return FakeSlot()
+
+    monkeypatch.setattr(host, "tick", blocked_tick)
+    serving = threading.Thread(target=host.serve, args=(path,), kwargs={"spawn": spawn})
+    serving.start()
+    try:
+        assert ticking.wait(10), "the first tick never started"
+        state: dict[str, Any] = {}
+        deadline = time.monotonic() + 3
+        while not state.get("healthy") and time.monotonic() < deadline:
+            state = host.health(config, ready=True)
+            time.sleep(0.01)
+        assert not release.is_set()  # the first tick is still running
+        assert state["healthy"] and state["pid"] == os.getpid() and state["started"]
+        assert state["progress_at"] is None  # readiness, not progress: no tick has finished
+    finally:
+        release.set()
+        host.STOP.set()
+        serving.join(10)
+        host.STOP.clear()
+    assert not serving.is_alive()
+
+
 def test_health_fails_naming_the_repo_whose_configured_credential_helper_does_not_resolve(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Health once checked the helper beside the running interpreter, not the one checkouts were
@@ -1503,3 +1551,76 @@ def test_intake_reads_generated_files_from_the_one_issue_spec_setting(tmp_path: 
     with pytest.raises(ValueError):  # the closed intake schema refuses a second home
         host.load(write(tmp_path, {**CONFIG, "intake": {**cast(dict[str, object], CONFIG["intake"]),
                                                         "generated_files": {"x": note}}}))
+
+
+def test_the_unclaimable_report_counts_rows_a_claim_would_retire_writing_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """The operator's read-only count, before a round, of the rows a claim would retire (the claim's
+    own rule, `run.Admission`) or never take (a former tracker's), by why, stage, repository and
+    issue, bounded for pasting."""
+    from test_runner_ledger import issue as item
+
+    def admitted(number: int, *, key: str = "tracker", target: str = "example/app") -> None:
+        ledger.admit(replace(item(number), repo=key, target_repo=target))
+
+    admitted(1)  # open and ready: claimable
+    admitted(2)  # closed
+    admitted(3)  # open, its ready label gone
+    admitted(4, target="example/ops")  # a route without a landing gate
+    admitted(5, key="former")  # a former tracker's row
+    answers: dict[int, tuple[str, list[str]]] = {
+        1: ("open", ["ready"]), 2: ("closed", ["ready"]), 3: ("open", [])}
+
+    def tracker(method: str, path: str, body: object) -> object:
+        assert method == "GET", "the report writes nothing"
+        if "?" in path:
+            return [{"number": 1, "state": "open", "labels": [{"name": "ready"}], "body": "Repo: app\n"}]
+        number = int(path.rsplit("/", 1)[1])
+        state, labels = answers[number]
+        return {"number": number, "state": state, "labels": [{"name": n} for n in labels],
+                "body": "Repo: app\n"}
+
+    monkeypatch.setattr(host, "dsn", lambda _config: ledger.dsn)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: tracker)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    path = write(tmp_path, CONFIG)
+    before = ledger.execute("SELECT repo,issue,stage,updated_at FROM praxis.issue_ledger ORDER BY 1,2")
+    report = host.unclaimable(host.load(path), path)
+    assert ledger.execute(
+        "SELECT repo,issue,stage,updated_at FROM praxis.issue_ledger ORDER BY 1,2") == before
+    assert (report["tracker"], report["rows"], report["unclaimable"]) == ("tracker", 5, 4)
+    reasons = report["reasons"]
+    assert {why: group["issues"] for why, group in reasons.items()} == {
+        "closed": [2], "unlabelled": [3], "no_landing_route": [4], "other_tracker": ["former#5"]}
+    assert reasons["no_landing_route"]["repos"] == {"example/ops": 1}
+    assert reasons["closed"]["stages"] == {"ready": 1}
+    assert len(json.dumps(report)) < host.REPORT_CHARS
+
+
+@pytest.mark.parametrize("own", [None, "example/alerts"], ids=["host_tracker", "own_tracker"])
+def test_moving_the_work_tracker_never_refiles_every_firing_alert(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: str | None) -> None:
+    """The alert intake keys its condition issues by the markers on the issues it lists, so moving
+    the host's `tracker` would file every firing condition again on the new one. An alert intake
+    that names its own tracker keeps listing, filing and closing there, with a token for it."""
+    alerts_spec = {**SIGNALS["alerts"], **({"tracker": own} if own else {})}
+    config = host.load(write(tmp_path, {**CONFIG, "signals": {**SIGNALS, "alerts": alerts_spec}}))
+    where = own or "example/tracker"
+    minted: list[tuple[str, str]] = []
+    listed: list[str] = []
+
+    def token(_config: host.HostConfigSpec, mode: str, repo: str) -> str:
+        minted.append((mode, repo))
+        return "test-token"
+
+    def intake(spec: object, *, tracker: host.github.IssueTracker, **_kwargs: object) -> dict[str, Any]:
+        listed.append(tracker.repo)
+        return {}
+
+    monkeypatch.setattr(host, "token", token)
+    monkeypatch.setattr(host, "S3", lambda _region: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.alerts, "intake", intake)
+    moment = host.Tick(datetime.now(UTC), cast(Ledger, None), {})
+    host.alert_intake_step(config, argparse.Namespace(tick=moment))
+    assert listed == [where] and minted == [(host.TRACKER_MODE, where)]
+    grants = app_grants(config).model_dump(exclude_none=True)["modes"][host.TRACKER_MODE]["repositories"]
+    assert grants == (["tracker", "alerts"] if own else ["tracker"])

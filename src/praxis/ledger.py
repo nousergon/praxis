@@ -16,6 +16,7 @@ from psycopg2.extras import Json, RealDictCursor
 from pydantic import ValidationError
 
 from praxis.github import UNAPPROVED_MERGE, HoldUnconfirmed
+from praxis.issue_spec import ClaimRefusal
 from praxis.models import marks, words
 from praxis.process import REMOTE_REJECTED
 from praxis.records import (
@@ -42,7 +43,7 @@ AdmissionReason = Literal[
     "base_fetch_failed", "no_drafter", "no_reviewer",
 ]
 ReasonCode = Literal[
-    AdmissionReason,
+    AdmissionReason, ClaimRefusal,
     "adopt_stopped", "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
     "issue_unclear", "found_done_refused", "claimed_done_gate_red", "done_unproven", "spec_blocked",
     "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_rounds_exhausted",
@@ -989,7 +990,7 @@ class Ledger:
               author_families: tuple[str, ...] = (),
               others: tuple[Mapping[str, Any], ...] = (), retry_own: bool = False,
               before: tuple[Mapping[str, Any], ...] = (),
-              passed: Mapping[str, str] | None = None) -> Claim | None:
+              passed: Mapping[str, str] | None = None, tracker_key: str | None = None) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
         item whose specification lists its marks and names none of them: an item admitted before
         marking says nothing about itself, so it waits for intake to refresh it (fail closed).
@@ -1017,7 +1018,12 @@ class Ledger:
 
         `Claim.job` is the branch the pick matched, never a reading of the reason text: the only
         needs_fix rows the pick admits are `agent_job` rows, so a ready row is never a job, whatever
-        reason a requeue left on it."""
+        reason a requeue left on it.
+
+        With `tracker_key` (`issue_spec.tracker_key` of the configured tracker), only that tracker's
+        rows are claimed, ready and agent job alike: a row admitted under a former tracker stays as
+        history and is never drafted. An adopted pull request is keyed by its own repository, so it
+        is not filtered."""
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
             raise ValueError("invalid lease duration")
         if not (complexities or jobs) or not {*complexities, *jobs} <= set(COMPLEXITIES):
@@ -1065,6 +1071,7 @@ class Ledger:
                      AND coalesce(h.specification->>'target_repo',h.repo)
                        =coalesce(c.specification->>'target_repo',c.repo))<%s
                 AND (%s::text IS NULL OR repo||'#'||issue=%s)
+                AND (%s::text IS NULL OR specification ? 'adopt' OR repo=%s)
                 AND NOT (stage='ready' AND EXISTS (SELECT 1 FROM praxis.issue_ledger f WHERE """
                 + IN_FLIGHT_OVER.format(o="f", c="c") + """))
               ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1) p
@@ -1083,6 +1090,7 @@ class Ledger:
              lane, retry_own, rows,
              *own(complexities), ahead, *COUNTED, *own(jobs), adopting, list(author_families),
              list(adopt_review_free), Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
+             tracker_key, tracker_key,
              *COUNTED, SETUP_FAILURE, token, lane, "praxis-" + lane)
         with self._cursor() as cur:
             cur.execute(CLAIM_LOCK, (CLAIM_LOCK_KEY,))
@@ -1093,6 +1101,40 @@ class Ledger:
                      rows[0]["job"], tuple(rows[0]["rejected"]),
                      tuple(rows[0]["review_failures"]),
                      tuple(str(r) for r in rows[0]["runner_faults"])) if rows else None
+
+    def retire(self, claim: Claim, reason_code: ClaimRefusal, why: str) -> None:
+        """Rest a claimed item no lane may draft now (`run.Admission`) as withdrawn, with its reason
+        code: never drafted and never a failure, like `withdraw`. `admit` returns it to where it was
+        claimed from once intake admits the issue again, an agent job (`Claim.job`) to needs_fix with
+        its `TO_AGENT` reason."""
+        if not why.strip():
+            raise ValueError("retire requires a reason")
+        reason = f"withdrawn: {reason_code}: {why}"
+        left = "needs_fix" if claim.job else "ready"
+        rows = self._execute("""
+            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',lease_until=NULL,
+              updated_at=now(),since=now(),history=history || jsonb_build_array(jsonb_build_object(
+                'stage',%s,'at',now(),'reason',%s,'reason_code',%s,'from',%s,'run',claim_token)
+                || CASE WHEN %s THEN jsonb_build_object('held_reason',%s::text) ELSE '{}'::jsonb END)
+            WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
+              AND lease_until>now() AND stage='claimed'
+            RETURNING issue""", (WITHDRAWN, reason, WITHDRAWN, reason, reason_code, left, bool(claim.job),
+                                 claim.job, claim.repo, claim.issue, ENGINE, claim.token, ENGINE))
+        if not rows:
+            raise LostLease("claim lost, expired, or already past drafting")
+
+    def claimable_rows(self) -> list[dict[str, Any]]:
+        """Read only, in a read-only transaction: every unleased row a claim or a requeue may act on
+        (ready, needs_fix), with its tracker key, target repository and stage, for the operator's
+        report of rows no lane may draft (`host.unclaimable`)."""
+        with self._cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("""
+                SELECT repo,issue,stage,coalesce(nullif(specification->>'target_repo',''),repo) AS target,
+                  specification ? 'adopt' AS adopted
+                FROM praxis.issue_ledger WHERE engine=%s AND stage IN ('ready','needs_fix')
+                  AND holder='' AND lease_until IS NULL ORDER BY repo,issue""", (ENGINE,))
+            return [dict(row) for row in cur.fetchall()]
 
     def assert_owned(self, claim: Claim) -> None:
         rows = self._execute("""
@@ -1465,16 +1507,18 @@ class Ledger:
               AND reason IS DISTINCT FROM %s
             """, (reason, row["repo"], row["issue"], ENGINE, row["claim_token"], reason))
 
-    def open_redesign(self, open_issue: Callable[[str, int, int], int], *, token: str = "") -> None:
-        """Deliver one recorded redesign request. Serialize delivery and keep failed requests pending."""
+    def open_redesign(self, open_issue: Callable[[str, int, int], int], *, token: str = "",
+                      tracker_key: str | None = None) -> None:
+        """Deliver one recorded redesign request. Serialize delivery and keep failed requests pending.
+        With `tracker_key`, only that tracker's: a former tracker's request is history (`claim`)."""
         with self._cursor() as cursor:
             cursor.execute("""
                 SELECT repo,issue,""" + REVIEW_EPOCH + """ AS epoch FROM praxis.issue_ledger
                 WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
                   AND history->-1->>'reason_code'=%s AND NOT history->-1->'evidence' ? 'redesign_issue'
-                  AND (%s='' OR claim_token=%s)
+                  AND (%s='' OR claim_token=%s) AND (%s::text IS NULL OR repo=%s)
                 ORDER BY updated_at,repo,issue LIMIT 1 FOR UPDATE SKIP LOCKED
-                """, (ENGINE, REVIEW_EXHAUSTED, token, token))
+                """, (ENGINE, REVIEW_EXHAUSTED, token, token, tracker_key, tracker_key))
             row = cursor.fetchone()
             if row is None:
                 return
@@ -1911,7 +1955,8 @@ class Ledger:
                                                     'from','needs_fix','held_reason',s.was))""",
                                  [(row, reason) for row in rows], before, cursor=cursor))
 
-    def stale_needs_fix(self, *, before: datetime, environment: str, now: datetime) -> int:
+    def stale_needs_fix(self, *, before: datetime, environment: str, now: datetime,
+                        tracker_key: str | None = None) -> int:
         """This engine's unleased needs_fix rows failed before `before` that `requeue` would send
         back to ready now: `_classified`, the one eligibility decision `requeue_outcomes` and
         `withdraw` use, over every row, with no active hold, in the requeue bucket. `environment` has
@@ -1925,9 +1970,13 @@ class Ledger:
         `now` has no default either: it is the instant the same intake pass gave `requeue_outcomes`
         and `withdraw`, so eligibility is judged at one instant. With a fresh clock, a row whose
         backoff expired between requeue (held) and this scan counted as skipped though no pass had
-        seen it eligible (PR 3057 review)."""
+        seen it eligible (PR 3057 review).
+
+        With `tracker_key`, only that tracker's rows count: a former tracker's row is never requeued
+        (intake requeues only its own tracker's keys), so it is history, never a stalled requeue."""
         return sum(not hold and requeue_bucket(then) == "requeue"
-                   for _, then, _, hold in self._classified(None, before, environment, now))
+                   for row, then, _, hold in self._classified(None, before, environment, now)
+                   if tracker_key is None or row["repo"] == tracker_key or row["adopted"])
 
     def _classified(self, keys: list[tuple[str, int]] | None, before: datetime, environment: str,
                     now: datetime,
