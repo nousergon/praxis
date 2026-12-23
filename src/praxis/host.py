@@ -84,11 +84,13 @@ from praxis.process import (
 from praxis.process import credential_helper as helper_value
 from praxis.records import (
     HOST_CONFIG,
+    PINNED_CONFIG,
     PUSH_MODE,
     ROUTE_SETTINGS,
     SCHEMAS,
     TRACKER_MODE,
     CycleReport,
+    DeployRelease,
     GateHost,
     HostConfigSpec,
     app_grants,
@@ -166,14 +168,28 @@ WAKE = threading.Event()
 def load(path: Path) -> HostConfigSpec:
     """The validated host configuration at `path` (YAML or JSON), or a ValueError naming each
     failed field. A key the record does not declare, or one a mapping repeats, refuses the file.
-    The one reader of the host configuration file."""
+    The one reader of the host configuration file, beside `pin`."""
+    return validated(HOST_CONFIG, parsed(path))
+
+
+def pin(path: Path) -> DeployRelease:
+    """The Praxis pin (`deploy.release`) of the host configuration at `path`, or a ValueError naming
+    each failed field. The running deployer reads a fetched configuration only through this: the
+    pin's own fields are strict, and any other key, known to this release or not, is ignored
+    (`records.PinnedConfig`), so a newer or older release's configuration never blocks the deploy
+    that installs it. The candidate release validates the whole file (`config check`, `qualify`)."""
+    return validated(PINNED_CONFIG, parsed(path))["deploy"]["release"]
+
+
+def parsed(path: Path) -> object:
+    """The YAML or JSON document at `path`; a repeated key, or any parse failure, is one fixed
+    refusal that never quotes the file (`unreadable`)."""
     try:
-        value = safe_load_unique(path.read_text(encoding="utf-8"))
+        return safe_load_unique(path.read_text(encoding="utf-8"))
     except OSError:
         raise
     except Exception as error:  # noqa: BLE001 - every parse or construct failure is one fixed refusal
         raise ValueError(unreadable(error)) from None
-    return validated(HOST_CONFIG, value)
 
 
 def unreadable(error: Exception) -> str:

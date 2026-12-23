@@ -918,3 +918,57 @@ def test_a_worker_cap_also_set_in_the_service_map_is_refused(tmp_path: Path, dir
         _ = validated(HOST_CONFIG, host.document)
     host.spec["caps"] = {"deploy": CAPS["deploy"]}  # only the worker has a service map
     assert f"{directive}=4G" in deploy.units(host.config)[deploy.WORKER]
+
+
+def fetched(fake: Host, document: dict[str, Any]) -> deploy.Deployer:
+    """A deployer of the running configuration whose fetched checkout holds `document`."""
+    path = fake.checkout / "praxis/config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = path.write_text(yaml.safe_dump(document))
+    return fake.deployer()
+
+
+def test_an_older_deployer_reads_the_pin_of_a_config_with_keys_it_does_not_know(tmp_path: Path) -> None:
+    """The deployer is the running release; the configuration it fetches may be written for a newer
+    one. A key this release does not know, at the top level, nested in another section or beside the
+    pin in `deploy`, never blocks the deploy that would install the release that knows it."""
+    fake = Host(tmp_path)
+    document = fake.document
+    deploy_section = cast(dict[str, Any], document["deploy"])
+    newer = {**document, "a_section_from_a_newer_release": {"required": True},
+             "interfaces": {**cast(dict[str, Any], document["interfaces"]),
+                            "a_nested_key_from_a_newer_release": "x"},
+             "deploy": {**deploy_section, "a_deploy_key_from_a_newer_release": 1}}
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        _ = HOST_CONFIG.validate_python(newer)  # this release's full schema refuses the file
+    config, pin = fetched(fake, newer).source()
+    assert config == fake.checkout / "praxis/config.yaml"
+    assert pin == deploy_section["release"]
+    # A revert is the mirror: a newer deployer fetching a configuration that lacks a key it requires.
+    older = {key: value for key, value in document.items() if key != "interfaces"}
+    with pytest.raises(ValueError, match="Field required"):
+        _ = HOST_CONFIG.validate_python(older)
+    assert fetched(fake, older).source()[1] == deploy_section["release"]
+
+
+@pytest.mark.parametrize("malformed", ["lock not hex", "version not a version", "unknown pin key",
+                                       "pin missing", "no deploy section"])
+def test_a_malformed_pin_is_still_refused(tmp_path: Path, malformed: str) -> None:
+    """Only keys outside the pin are ignored: the pin itself keeps its closed, strict shape."""
+    fake = Host(tmp_path)
+    document = fake.document
+    section = cast(dict[str, Any], document["deploy"])
+    release = cast(dict[str, Any], section["release"])
+    match malformed:
+        case "lock not hex":
+            section["release"] = {**release, "lock_sha256": "z" * 64}
+        case "version not a version":
+            section["release"] = {**release, "version": 1.0}
+        case "unknown pin key":
+            section["release"] = {**release, "channel": "beta"}
+        case "pin missing":
+            del section["release"]
+        case _:
+            del document["deploy"]
+    with pytest.raises(ValueError, match="deploy"):
+        _ = fetched(fake, document).source()
