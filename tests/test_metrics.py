@@ -127,6 +127,27 @@ def test_an_unmeasured_or_misshapen_fact_pages_its_condition_unmeasured_never_qu
         "intake-failed", "stranded"]
 
 
+def test_each_condition_pages_under_its_own_source() -> None:
+    """Every condition paged under the one configured source, so the alert sorter saw item-stopped,
+    code faults and budget pages as one class and could not route them apart. Each page now carries
+    `<source>:<condition>`, an unmeasured one its `-unmeasured` name, and the dedup key is unchanged."""
+    conditions = declared({
+        "stall-1h": {"metric": "stall_minutes", "at_least": 60},
+        "budget-80": {"metric": "budget_used_pct", "each": True, "at_least": 80},
+        "intake-failed": {"metric": "alert_intake.status", "equals": "error"}})
+    sent: list[tuple[str, str]] = []
+
+    def publish(message: str, **fields: object) -> None:
+        sent.append((str(fields["source"]), str(fields["dedup_key"])))
+
+    metrics.page_now(SPEC, conditions, {"stall_minutes": 61, "budget_used_pct": {"a": 90.0},
+                                        "alert_intake.status": 1}, publish)
+    assert sorted(sent) == [
+        ("producer:budget-80", "producer:budget-80:a"),
+        ("producer:intake-failed-unmeasured", "producer:intake-failed-unmeasured"),
+        ("producer:stall-1h", "producer:stall-1h")]
+
+
 def test_a_parked_agent_job_pages_its_inner_code_when_declared_else_agent_job_failed() -> None:
     conditions = declared({
         "spec_blocked": {"metric": "needs_fix_24h", "match": "^(agent_job_failed:)?spec_blocked$",
