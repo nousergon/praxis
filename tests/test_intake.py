@@ -9,13 +9,15 @@ from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from test_runner_ledger import ledger as ledger
+import test_runner_ledger
 
 from praxis import github, intake, issue_spec, metrics, records
 from praxis.credit_tools import FILE_CAP_BYTES
 from praxis.ledger import ENGINE, AdmissionReason, Ledger
 from praxis.process import Refusal
 from praxis.records import Acceptance, Issue, Mark, MetricsSpec, ProposedIssue, Replacement
+
+ledger = test_runner_ledger.ledger
 
 TRACKER = "example/tracker"
 TARGET = "example/project"
@@ -204,6 +206,40 @@ def test_one_invalid_specification_cannot_starve_later_admissions_or_immediate_r
     assert counts["issue_checks_missing"] == counts["admitted"] == counts["requeued"] == 1
     assert ledger.get("tracker", 2)["specification"]["checks"] == ["pytest -q"]
     assert ledger.get("tracker", 3)["stage"] == "ready"
+
+
+def test_a_refused_issue_is_named_with_its_code_in_the_intake_report(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    counts = run(config, ledger, listing(ready(body=BODY.replace("- `pytest -q`", ""))))
+    assert counts[intake.REFUSED] == {"tracker#1 issue_checks_missing": 1}
+    assert counts["issue_checks_missing"] == 1
+
+
+def test_the_refusal_report_never_carries_the_issue_text(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    line = "Mirror the reader in `tracker/scripts/read.py`."
+    counts = run(config, ledger, listing(ready(body=BODY + "\n\n" + line)))
+    assert counts[intake.REFUSED] == {"tracker#1 issue_foreign_repository": 1}
+    assert line in ledger.get("tracker", 1)["reason"]
+    assert "tracker/scripts/read.py" not in json.dumps(counts[intake.REFUSED])
+    assert counts["issue_foreign_repository"] == 1
+
+
+def test_an_admitted_issue_is_not_listed_as_refused(config: intake.Config, ledger: Ledger) -> None:
+    counts = run(config, ledger, listing(ready(1), ready(2, BODY.replace("- `pytest -q`", ""))))
+    assert counts[intake.REFUSED] == {"tracker#2 issue_checks_missing": 1}
+    assert counts["admitted"] == counts["issue_checks_missing"] == 1
+    assert run(config, ledger, listing(ready(1)))[intake.REFUSED] == {}
+
+
+def test_string_refusals_are_named_without_changing_their_counts(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    counts = run(config, ledger, listing(ready(1, BODY, "gate:external")))
+    assert counts[intake.REFUSED] == {"tracker#1 gated": 1}
+    assert counts["gated"] == 1
 
 
 def test_classifier_receives_target_text_labels_and_files_and_refreshes_marks(

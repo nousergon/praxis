@@ -52,6 +52,8 @@ UNDRAFTABLE = "undraftable"
 #: Each stop announced this pass on its tracker issue, or still to announce, by `<item> <code>`, so the
 #: `item-stopped` condition pages each once with why (`notify_stops`).
 STOPPED = "stopped"
+#: Each issue this pass did not admit, by `<tracker key>#<number> <code>`, so the intake log line names it.
+REFUSED = "refused"
 #: Ready items waiting behind an item in flight over their files, each with its hold (`Ledger.hold_busy`).
 FILES_BUSY_COUNT = "files busy"
 #: Comments and pages of stops that failed this pass; each is retried alone on the next.
@@ -612,6 +614,7 @@ def intake(
     keys: list[tuple[str, int]] = []
     fresh: dict[tuple[str, int], dict[str, Any]] = {}
     refused: dict[tuple[str, int], str] = {}
+    refusals: dict[str, int] = {}
     undraftable: dict[str, int] = {}
     for issue in issues:
         key = (config.tracker_key, issue["number"])
@@ -629,6 +632,7 @@ def intake(
         if isinstance(candidate, str):
             counts[candidate] += 1
             refused.setdefault(key, candidate)
+            refusals[f"{config.tracker_key}#{issue['number']} {candidate}"] = 1
             continue
         keys.append(key)
         if candidate.replacement is None:
@@ -663,7 +667,7 @@ def intake(
     stopped, failed = notify_stops(config, ledger, transport)
     if failed:
         counts[STOP_NOTICE_FAILED] = failed
-    return {**counts, UNDRAFTABLE: undraftable, STOPPED: stopped}
+    return {**counts, UNDRAFTABLE: undraftable, STOPPED: stopped, REFUSED: refusals}
 
 
 def stop_comment(row: Mapping[str, Any]) -> str:
