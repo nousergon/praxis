@@ -1,11 +1,12 @@
 """Ordered drafter and reviewer lists: first allowed wins, never same family, unknown stops."""
+import json
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
 import pytest
-from test_runner import HEAD, MODELS, Adapters
+from test_runner import FINDING, HEAD, MODELS, Adapters
 from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
@@ -114,7 +115,7 @@ def test_codex_usage_refusal_mid_item_moves_to_gemini(ledger: Ledger) -> None:
 def test_findings_are_never_reshopped_to_another_reviewer(ledger: Ledger) -> None:
     ledger.admit(issue(complexity="mid"))
     pool = Pool()
-    pool.verdict, pool.findings = "findings", [{"message": "a blocking finding", "locations": []}]
+    pool.verdict, pool.findings = "findings", [{**FINDING, "message": "a blocking finding"}]
     assert run(ledger, pool) == "needs_fix"
     assert pool.reviews == ["codex"]
 
@@ -479,3 +480,48 @@ def test_two_rows_of_one_family_overspend_their_shared_period_line(ledger: Ledge
     after = ledger.spend(gemini_meter(spent_usd=0.0), source="praxis-gemini-mid", daily_usd=20.0,
                          now=datetime.now(UTC), line_sources=runner.line_sources("gemini-mid"))
     assert after["allowed"] is False and after["reason"] == "period line reached"
+
+
+class Vague(Pool):
+    """2026-12-23: the first reviewer (codex) answers a findings verdict that names no concrete defect:
+    it argued each suspected point was correct. `findings` is what the second (gemini) answers."""
+
+    def __init__(self, verdict: str = "pass", findings: list[dict[str, Any]] | None = None) -> None:
+        super().__init__()
+        self.second = (verdict, findings or [])
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        result = super().invoke(step, payload)
+        if step != "review":
+            return result
+        if payload["reviewer"] == "codex":
+            return {**result, "verdict": "findings", "findings": [{
+                "message": "One real failure found. That case is correct; that is the intended behaviour",
+                "trigger": "none", "wrong_result": "none", "locations": []}]}
+        return {**result, "verdict": self.second[0], "findings": self.second[1]}
+
+
+def test_a_fail_verdict_without_a_concrete_finding_is_invalid_and_uses_no_round(ledger: Ledger) -> None:
+    """2026-12-23: a findings verdict with no finding at a file and line spent a review round on a
+    sound draft. It is no verdict (`contract_refused`): the next reviewer is asked, and it is counted
+    with the invalid verdicts, never as a round."""
+    ledger.admit(issue(complexity="mid"))
+    assert run(ledger, Vague()) == "landed"
+    row = ledger.get("example/project", 1)
+    reviewed = next(h for h in row["history"] if h["stage"] == "reviewed")["evidence"]
+    assert reviewed["reviewer"] == "gemini" and reviewed["invalid_verdicts"] == {"contract_refused": 1}
+    assert reviewed["failed_reviewers"][0].startswith(
+        "codex: contract_refused: review verdict refused: a findings verdict locates")
+    assert not any("review_failure" in (h.get("evidence") or {}) for h in row["history"])
+
+
+def test_the_review_log_line_names_the_lane_the_verdict_and_the_finding_count(
+    ledger: Ledger, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """2026-12-23: the review step's log line named neither the reviewer nor what it answered."""
+    ledger.admit(issue(complexity="mid"))
+    assert run(ledger, Vague("findings", [FINDING, FINDING])) == "needs_fix"
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    assert [line["outcome"] for line in lines if line["step"] == "review example/project#1"] == [
+        "ok lane=codex verdict=invalid:contract_refused findings=0",
+        "ok lane=gemini verdict=fail findings=2"]

@@ -337,10 +337,23 @@ class Location(BaseModel):
 
 
 class Finding(BaseModel):
-    """A review finding in SARIF form, with an optional reporting identifier."""
+    """One concrete defect a review found, in SARIF form: where it is, what triggers it and the
+    wrong result it gives, with an optional reporting identifier. A point checked and found correct
+    is not a finding."""
     ruleId: str | None = None
     message: Text
-    locations: list[Location]
+    locations: list[Location] = Field(description=(
+        "Where the defect is: each a path changed in the diff or present at the head, and its "
+        "lines; a finding is concrete only with a location whose startLine is 1 or more."))
+    trigger: Text = Field(description="The input or state that triggers the defect.")
+    wrong_result: Text = Field(description="What goes wrong when it is triggered.")
+
+    @property
+    def lines(self) -> list[Location]:
+        """Every location naming a line (startLine 1 or more): where the finding is concrete. A
+        finding may cite several, such as a generated copy where the failure shows and the source
+        line that causes it; any one of them makes it concrete."""
+        return [location for location in self.locations if location.startLine >= 1]
 
     @staticmethod
     def wire_fields(schema: dict[str, Any]) -> None:
@@ -369,6 +382,13 @@ class ReviewVerdict(BaseModel):
         if self.verdict == "findings" and not self.findings:
             raise ValueError("a findings verdict gives at least one finding")
         context: dict[str, object] = info.context or {}
+        # 2026-12-23: a findings verdict that argued each suspected point was correct and named no
+        # defect spent a review round on a sound draft. A failing review of code names at least one
+        # concrete defect, at a file and line; a proposal is text, so its findings have no line.
+        if (self.verdict == "findings" and context.get("proposal") is not True
+                and not any(finding.lines for finding in self.findings)):
+            raise PydanticCustomError("unlocated_findings",
+                                      "a findings verdict locates at least one finding at a file and line")
         expected = context.get("head")
         if expected is None or (self.head != expected and
                                 not (self.head is None and context.get("head_bound") is True)):
@@ -379,8 +399,11 @@ class ReviewVerdict(BaseModel):
 #: Why a reviewer call yielded no verdict (`adapters.GitAdapters.ask`, the one place each is decided):
 #: the agent command failed (a CLI that rejects its output schema exits here), the transport's
 #: envelope was malformed (no completed answer, a reply of the wrong shape), the answer broke the
-#: findings contract, or it named another head. The runner counts each (`invalid_verdicts`).
-VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head"]
+#: findings contract, or it named another head; or the reviewer's model route could not be resolved
+#: or reached (`process.RouteUnavailable`, the runner's: when no reviewer was reachable the item is
+#: held uncounted, `run.Runner.review`). The runner counts each (`invalid_verdicts`).
+VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head",
+                         "route_unavailable"]
 
 
 class Refused(BaseModel):

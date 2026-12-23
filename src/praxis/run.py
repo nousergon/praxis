@@ -19,7 +19,7 @@ from functools import partial
 from itertools import combinations
 from pathlib import Path
 from select import select as select_fds
-from typing import Any, Literal, NamedTuple, Protocol, TypeGuard, TypeVar, assert_never, get_args
+from typing import Any, Literal, NamedTuple, Protocol, TypeGuard, TypeVar, assert_never, cast, get_args
 
 import psycopg2
 from nousergon_lib.agent_heartbeat import log
@@ -61,6 +61,7 @@ from praxis.process import (
     UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
     Refusal,
+    RouteUnavailable,
     child_environment,
     credential_failure,
     failure_summary,
@@ -377,16 +378,35 @@ def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str,
 
 
 def review_result(result: dict[str, Any], head: str) -> Refused | None:
-    """Validate the adapter's whole result at the requested head."""
+    """Validate the adapter's whole result at the requested head. The findings rule has one home,
+    `records.ReviewVerdict`; this is its second use at a second boundary, not a second check: the
+    adapter step is a child process or an operator's command (`CommandAdapters`), so its result is
+    untrusted input here whatever the adapter validated. Only what needs the repository (a cited
+    path changed or present at the head) is checked in the adapter alone (`GitAdapters.cited`)."""
     try:
         if "invalid_verdict" in result:
             return Refused.model_validate(result["invalid_verdict"])
-        answer = ReviewStepResult.model_validate(result, context={"head": head})
+        answer = ReviewStepResult.model_validate(
+            result, context={"head": head, "proposal": result.get("proposal_checked") is True})
     except ValidationError as exc:
         return verdict_refusal(exc)
     del result["reason"]
     result["reviewer_reason"] = answer.reason
     return None
+
+
+#: How a review step's log line names its verdict (`review_label`).
+VERDICT_LABELS: dict[str, str] = {"pass": "pass", "findings": "fail", "unclear": "unclear"}
+
+
+def review_label(reviewer: str, result: dict[str, Any], refused: Refused | None) -> str:
+    """Pure. A review step's log label: the reviewing lane, its verdict (pass, fail, unclear, or
+    invalid with the refusal's code) and how many findings it gave."""
+    findings = result.get("findings")
+    count = len(cast(list[object], findings)) if refused is None and isinstance(findings, list) else 0
+    verdict = (f"invalid:{refused.code}" if refused is not None
+               else VERDICT_LABELS.get(str(result.get("verdict")), "unknown"))
+    return f"lane={reviewer} verdict={verdict} findings={count}"
 
 
 def unproven(found: dict[str, Any], base: str, check: dict[str, Any] | None = None) -> DoneRefusal | None:
@@ -818,6 +838,13 @@ class Runner:
             raise
         else:
             outcome = "ok"
+            if step == "review":
+                # The one validation of a review step's answer: an answer that is no verdict rides
+                # on as `invalid_verdict`, and the runner asks the next reviewer (`Runner.review`).
+                if (refused := review_result(result, payload["head"])) is not None:
+                    result = {"invalid_verdict": refused.model_dump()}
+                label = review_label(str(payload.get("reviewer", "")), result, refused)
+                return result
             why = result.get("reason") if _is_dict(result) and result.get("pushed") is False else None
             if why is not None and result.get("unclaim") is True:
                 label = "setup_failed" if result.get("setup") else "budget_stop"
@@ -858,8 +885,8 @@ class Runner:
                 failures.append(f"{reviewer}: " + (str(exc) if isinstance(exc, CommandFailed)
                                                    else type(exc).__name__))
             else:
-                refused = review_result(review, payload["head"])
-                if refused is not None:
+                if "invalid_verdict" in review:  # Validated once, by `invoke`.
+                    refused = Refused.model_validate(review["invalid_verdict"])
                     # No verdict to keep (`adapters.GitAdapters.ask`, the one place each is decided,
                     # or the command adapter contract): the next reviewer is asked, and the
                     # refusal is counted by its code.
@@ -869,6 +896,10 @@ class Runner:
                 review.update(seconds=time.monotonic() - started, reviewer=reviewer,
                               failed_reviewers=failures, **({"invalid_verdicts": invalid} if invalid else {}))
                 return review
+        if failures and invalid.get("route_unavailable") == len(failures):
+            # No reviewer's model route could be reached: the runner's, never the draft's
+            # (`process.runner_fault`). The claim boundary holds the item uncounted.
+            raise RouteUnavailable("no reviewer's model route was reachable")
         raise ReviewUnavailable(failures, invalid)
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
@@ -1390,15 +1421,23 @@ class Runner:
             # GitHub's own failure says nothing about the item: it is held uncounted like a setup
             # failure, never fed to a drafter, and the lane rests until GitHub's retry time. A landing
             # GitHub may have half done (a server error while opening its pull request) stays uncertain.
-            held = outage is not None and (self.step not in UNCERTAIN or outage.throttled)
+            # A model route no reviewer could reach (`RouteUnavailable`) is held the same way.
+            held = ((outage is not None and (self.step not in UNCERTAIN or outage.throttled))
+                    or isinstance(exc, RouteUnavailable))
             reason, evidence = ((f"{RUNNER_FAILED}{self.step}: {failure_summary(exc)}", None) if held
                                 else chain_error(self.step, exc))
             if held:
                 outcome = "setup_hold"
                 self.retry_at = outage.retry_at if outage is not None else None
             try:
-                self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=not held,
-                                    evidence=evidence)
+                if held:
+                    # The one return of a runner fault (`Ledger.unclaim`), as for a setup hold: a plain
+                    # item to ready, an agent job to needs_fix with its own instruction, the fault in
+                    # history where the runner-fault count reads it, never a counted failure.
+                    self.ledger.unclaim(claim, reason=reason)
+                else:
+                    self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True,
+                                        evidence=evidence)
             except LostLease:
                 self.ledger.recover()
                 outcome = "lease_lost"

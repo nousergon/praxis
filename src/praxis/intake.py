@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from praxis import github, issue_spec
 from praxis.credit_tools import over_cap
-from praxis.ledger import AdmissionReason, Ledger, last_review
+from praxis.ledger import AdmissionReason, Ledger, reviews_text
 from praxis.ledger import retry_spent as retry_spent
 from praxis.models import takes
 from praxis.process import Refusal, locked, masked
@@ -668,13 +668,13 @@ def intake(
 
 def stop_comment(row: Mapping[str, Any]) -> str:
     """The one comment a stop posts on its tracker issue (`notify_stops`): its code, its reason and,
-    for a review, the newest failed round's findings (`ledger.last_review`), masked and cut, then what
-    a person does next, and a marker naming the stop so a retry finds it posted."""
+    for a review, each failed round's whole findings (`ledger.reviews_text`), masked, then what a
+    person does next, and a marker naming the stop so a retry finds it posted."""
     reason = masked(str(row["reason"]).removeprefix("withdrawn: "))
     reason = reason if len(reason) <= STOP_REASON_CHARS else reason[:STOP_REASON_CHARS - 3] + "..."
-    review = last_review(row["history"]) if row["code"] != "issue_foreign_repository" else ""
+    review = reviews_text(row["history"]) if row["code"] != "issue_foreign_repository" else ""
     return (f"Praxis stopped on this item: `{row['code']}`.\n\n> " + reason.replace("\n", "\n> ")
-            + (f"\n\nThe last review's findings:\n\n{review}" if review else "")
+            + (f"\n\nThe review rounds' findings:\n\n{review}" if review else "")
             + f"\n\n{STOP_ACTION}\n\n<!-- praxis-stop:{row['marker']} -->")
 
 
