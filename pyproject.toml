@@ -16,6 +16,9 @@ dependencies = [
     "pydantic>=2.11,<3", "markdown-it-py>=4,<5", "PyYAML>=6,<7", "packaging>=24",
 ]
 
+[project.urls]
+Repository = "https://github.com/nousergon/praxis"
+
 [project.scripts]
 praxis-run = "praxis.run:main"
 praxis = "praxis.host:main"

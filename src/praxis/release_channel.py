@@ -3,24 +3,40 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import re
 import subprocess
 import time
+from email.message import Message
 from email.parser import BytesParser
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from zipfile import ZipFile
 
 MANIFEST = "praxis-wheel.json"
-#: Where releases are served, and the host lock each one publishes beside its wheel: every transitive
-#: pin of the `host` extra with its hashes (CI compiles them into `HOST_DEPS`), then the wheel itself.
-RELEASES = "https://github.com/nousergon/praxis/releases/download"
 HOST_LOCK = "praxis-host.lock"
 HOST_DEPS = "host-deps.txt"
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.post[0-9]+)?")
 FIRST_ANCHOR = "praxis-version/0.0.1"
 FIRST_ANCHOR_COMMIT = "28a27740ce4fc3117d7c9bca57cfe64ef6fb8f3e"
+
+
+#: Where releases are served, and the host lock each one publishes beside its wheel: every transitive
+#: pin of the `host` extra with its hashes (CI compiles them into `HOST_DEPS`), then the wheel itself.
+def releases(metadata: Message) -> str:
+    repositories = [value.strip() for header in metadata.get_all("Project-URL", [])
+                    for label, _, value in [header.partition(",")]
+                    if label.strip() == "Repository"]
+    if len(repositories) != 1 or not re.fullmatch(
+        r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repositories[0],
+    ):
+        raise ValueError("the wheel declares no GitHub Repository URL")
+    return repositories[0] + "/releases/download"
+
+
+def installed_releases() -> str:
+    return releases(cast(Message, importlib.metadata.metadata("praxis-sweep")))
 
 
 def ensure_version_anchor() -> None:
@@ -93,7 +109,7 @@ def wait_for_ci(repo: str, sha: str) -> tuple[int, int]:
     raise ValueError("timed out waiting for main CI at the exact source SHA")
 
 
-def wheel_binding(directory: Path, sha: str) -> dict[str, str]:
+def wheel_metadata(directory: Path) -> tuple[Path, Message]:
     wheels = list(directory.glob("*.whl"))
     if len(wheels) != 1:
         raise ValueError("expected exactly one tested wheel")
@@ -101,6 +117,11 @@ def wheel_binding(directory: Path, sha: str) -> dict[str, str]:
     with ZipFile(wheel) as archive:
         metadata, = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
         headers = BytesParser().parsebytes(archive.read(metadata), headersonly=True)
+    return wheel, headers
+
+
+def wheel_binding(directory: Path, sha: str) -> dict[str, str]:
+    wheel, headers = wheel_metadata(directory)
     version = headers["Version"]
     if (headers["Name"] != "praxis-sweep" or not version or not VERSION.fullmatch(version)
             or version.split(".post", 1)[0] == "0.0.0"
@@ -121,8 +142,10 @@ def verify_binding(directory: Path, sha: str) -> dict[str, str]:
 def host_lock(directory: Path, sha: str) -> None:
     """Write `HOST_LOCK`: the compiled dependencies, then the tested wheel at its release URL."""
     wheel = verify_binding(directory, sha)
+    _, headers = wheel_metadata(directory)
+    root = releases(headers)
     deps = (directory / HOST_DEPS).read_text(encoding="utf-8")
-    line = (f"praxis-sweep @ {RELEASES}/v{wheel['version']}/{wheel['wheel']} \\\n"
+    line = (f"praxis-sweep @ {root}/v{wheel['version']}/{wheel['wheel']} \\\n"
             f"    --hash=sha256:{wheel['sha256']}\n")
     _ = (directory / HOST_LOCK).write_text(deps.rstrip("\n") + "\n" + line, encoding="utf-8")
 
