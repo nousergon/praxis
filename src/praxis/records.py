@@ -1222,6 +1222,25 @@ class Deploy(TypedDict):
     caps: NotRequired[Caps]
 
 
+#: The one part of a fetched host configuration the running deployer reads: its own fields' rules
+#: are strict, every other key is ignored. A newer release may add or require keys this release does
+#: not know; refusing them here would leave no configuration both releases accept, so a pin could
+#: never deploy itself and a revert would deadlock the same way. The candidate release's own
+#: `config check` and `qualify` validate the whole file before it can activate.
+PIN_READ = ConfigDict(extra="ignore", strict=True)
+
+
+@with_config(PIN_READ)
+class PinnedDeploy(TypedDict):
+    release: DeployRelease
+
+
+@with_config(PIN_READ)
+class PinnedConfig(TypedDict):
+    """A host configuration as the running deployer reads it: `deploy.release` and nothing else."""
+    deploy: PinnedDeploy
+
+
 def _deploy(spec: Deploy) -> Deploy:
     clash = sorted(set(CAP_DIRECTIVES.values()) & spec.get("service", {}).keys())
     if clash and "worker" in spec.get("caps", {}):
@@ -1501,6 +1520,7 @@ REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
 GATE_DOCUMENT: TypeAdapter[GateVerdict | GatePassed | GateNoVerdict] = TypeAdapter(GateDocument)
 RUN_REPORT: TypeAdapter[ProbeReport | CanaryReport | CycleReport] = TypeAdapter(RunReport)
 HOST_CONFIG: TypeAdapter[HostConfigSpec] = TypeAdapter(HostConfig)
+PINNED_CONFIG: TypeAdapter[PinnedConfig] = TypeAdapter(PinnedConfig)
 SIGNALS: TypeAdapter[Signals] = TypeAdapter(Signals)
 
 

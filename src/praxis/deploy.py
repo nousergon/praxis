@@ -18,6 +18,12 @@ is pruned until it is closed. Settling only restores a consistent host and never
 run then reconciles to the head it fetched, and reports success in one place only, for a worker
 observed live on exactly that head's release. Each step writes one JSON line naming the commit
 fetched and the release digest; each run publishes the signals `contract` names.
+
+The deployer is the running release, and the configuration it fetches may be written for a newer
+or older one. So it reads one thing from that file, the pin (`deploy.release`, `host.pin`), and
+ignores every other key: a field outside the pin never blocks a deploy. The candidate release
+validates the whole file as the worker (`config check`, `qualify`) before it can activate, where an
+unknown key is still a refusal.
 """
 from __future__ import annotations
 
@@ -434,11 +440,13 @@ class Deployer:
         return self.run(["git", "-C", repo, "rev-parse", "HEAD"])
 
     def source(self) -> tuple[Path, Release]:
-        """The fetched configuration file and the Praxis pin it declares: what a release is built from."""
+        """The fetched configuration file and the Praxis pin it declares: what a release is built from.
+        Only the pin is read from it (`host.pin`); where it is, and every other fact this run uses,
+        comes from the running configuration."""
         from praxis import host
         source = self.spec["source"]
         config = Path(source["checkout"]) / source["config"]
-        return config, section(host.load(config))["release"]
+        return config, host.pin(config)
 
     def build(self, release: Path, config: Path, pin: Release) -> None:
         """Stage the release from the checkout and render its units with its own Praxis."""
