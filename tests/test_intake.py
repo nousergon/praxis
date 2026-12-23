@@ -715,7 +715,8 @@ def paging(config: intake.Config, sent: list[str], *, fails: list[bool] | None =
 def stop_for_review(ledger: Ledger) -> str:
     secret = "token=ghp_" + "a1B2" * 8
     findings = {"verdict": "findings", "reviewer_reason": f"The parser drops rows ({secret}).",
-                "findings": [{"ruleId": None, "message": "Empty input raises.",
+                "findings": [{"ruleId": None, "message": "Empty input raises.", "trigger": "an empty file",
+                              "wrong_result": f"a ValueError naming {secret}",
                               "locations": [{"path": "src/app.py", "startLine": 3, "endLine": 3}]}]}
     reason = "review_rounds_exhausted: review did not pass at the exact head"
     fail(ledger, 1, reason, [{"stage": "needs_fix", "at": "2029-12-31T23:00:00+00:00", "reason": reason,
@@ -739,7 +740,8 @@ def test_an_item_that_stops_with_no_retry_left_alerts_once_and_says_why_on_the_i
     assert counts[intake.STOPPED] == {"tracker#1 review_rounds_exhausted": 1}
     (comment,) = posted
     assert "`review_rounds_exhausted`" in comment and reason in comment
-    assert "src/app.py:3: Empty input raises." in comment and intake.STOP_ACTION in comment
+    assert "- `src/app.py:3`: Empty input raises.\n  - trigger: an empty file" in comment
+    assert intake.STOP_ACTION in comment
     assert "ghp_" not in comment and "[REDACTED]" in comment
     assert sent == ["praxis:item-stopped:tracker#1 review_rounds_exhausted"]
     assert run(config, ledger, transport)[intake.STOPPED] == {} and len(posted) == 1 and len(sent) == 1
@@ -772,3 +774,51 @@ def test_a_failed_notice_is_retried_and_its_stop_still_pages(config: intake.Conf
     transport, posted = tracker()
     assert run(config, ledger, transport)[intake.STOPPED] == {"tracker#1 issue_checks_missing": 1}
     assert len(posted) == 1 and "`issue_checks_missing`" in posted[0]
+
+
+def test_the_stop_notice_lists_whole_findings_and_never_cuts_one() -> None:
+    """2026-12-23: a review_rounds_exhausted notice carried only the last review, as free text cut
+    mid-sentence. It lists each round's findings in their structured form (file:line, trigger, wrong
+    result); past its length cap it drops whole findings, keeping the newest round first, and says
+    how many it left out."""
+    from praxis.ledger import REVIEW_TEXT_CHARS
+
+    def finding(n: int) -> dict[str, Any]:
+        return {"ruleId": None, "message": f"finding {n} " + "x" * 120, "trigger": f"input {n}",
+                "wrong_result": f"result {n} is wrong",
+                "locations": [{"path": f"src/m{n}.py", "startLine": n, "endLine": n}]}
+
+    def round_of(numbers: range, reviewer: str) -> dict[str, Any]:
+        return {"stage": "needs_fix", "reason_code": "review_findings", "evidence": {
+            "reviewer": reviewer, "review_failure": {
+                "verdict": "findings", "reviewer_reason": "One real failure found. That case is corr",
+                "findings": [finding(n) for n in numbers]}}}
+
+    history = [round_of(range(1, 3), "gemini"), round_of(range(3, 60), "claude-api")]
+    comment = intake.stop_comment({"reason": "review_rounds_exhausted: review did not pass",
+                                   "code": "review_rounds_exhausted", "history": history, "marker": "m"})
+    whole = [f"- `src/m{n}.py:{n}`: finding {n} {'x' * 120}\n  - trigger: input {n}\n"
+             f"  - wrong result: result {n} is wrong" for n in range(1, 60)]
+    shown = [text for text in whole if text in comment]
+    # Never a part of a finding: each finding's file:line appears only with the finding whole.
+    assert all((f"`src/m{n}.py:{n}`" in comment) == (whole[n - 1] in comment) for n in range(1, 60))
+    assert whole[2] in comment and "Round 2, claude-api:" in comment
+    omitted = len(whole) - len(shown)
+    assert omitted > 0 and f"({omitted} more findings omitted)" in comment
+    assert "That case is corr" not in comment
+    review = comment.split("The review rounds' findings:\n\n", 1)[1].split("\n\n" + intake.STOP_ACTION)[0]
+    assert len(review) <= REVIEW_TEXT_CHARS
+
+
+def test_the_omitted_findings_note_never_takes_the_text_past_its_cap() -> None:
+    """Codex review of praxis#193: the "(N more findings omitted)" note was added after the cap was
+    spent, so a notice could run past it. The note is counted within the cap, at every cap."""
+    from praxis.ledger import bounded_rounds
+    rounds = [("Round 1, a:", [f"- `src/a.py:{n}`: " + "y" * (n % 17 + 20) for n in range(40)]),
+              ("Round 2, b:", [f"- `src/b.py:{n}`: " + "z" * (n % 13 + 30) for n in range(40)])]
+    for limit in range(40, 3000, 7):
+        text = bounded_rounds(rounds, limit)
+        assert len(text) <= limit, limit
+        assert text.endswith("omitted)")
+        whole = {unit for _, units in rounds for unit in units}
+        assert all(line in whole for line in text.split("\n") if line.startswith("- "))
