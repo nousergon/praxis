@@ -625,6 +625,22 @@ def test_a_folder_of_the_target_named_like_another_repository_is_its_own(
     assert counts.get("issue_foreign_repository", 0) == int(not admitted)
 
 
+@pytest.mark.parametrize(("line", "admitted"), [
+    ("The new file holds the settings.", True),
+    ("Mirror the reader in `tracker/scripts/read.py`.", False),
+])
+def test_declaring_a_new_file_does_not_make_the_code_to_port_the_targets_own(
+    config: intake.Config, ledger: Ledger, line: str, admitted: bool,
+) -> None:
+    """A new product folder may have a repository's name, so its declaration is no refusal. Prose that
+    names the same path is judged by the base alone: it may be the other repository's file."""
+    body = BODY.replace("- `src/app.py`", "- `src/app.py`\n- `tracker/scripts/read.py` (create)")
+    assert body != BODY
+    counts = run(config, ledger, listing(ready(body=body + "\n\n" + line)))
+    assert counts.get("admitted", 0) == int(admitted)
+    assert counts.get("issue_foreign_repository", 0) == int(not admitted)
+
+
 @pytest.mark.parametrize(("body", "labels"), [
     (BODY, ()),
     (BODY, ("complexity:high",)),
