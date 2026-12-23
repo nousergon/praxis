@@ -584,11 +584,6 @@
       "additionalProperties": false,
       "description": "What another installer puts on the host and Praxis only calls: named here, checked by\nqualification, never installed or imported by Praxis.",
       "properties": {
-        "gate_toolchain": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Gate Toolchain",
-          "type": "string"
-        },
         "router_registry": {
           "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
           "title": "Router Registry",
@@ -604,7 +599,6 @@
         }
       },
       "required": [
-        "gate_toolchain",
         "router_registry"
       ],
       "title": "Interfaces",
@@ -884,8 +878,18 @@
     },
     "RouteGate": {
       "additionalProperties": false,
-      "description": "A route's landing gate (`gate.host`), run on this host: its steps in gate order and the test\nroots CI collects.",
+      "description": "A route's landing gate (`gate.host`), run on this host: its steps in gate order, the test\nroots CI collects, and the extras the draft is installed with (default `dev`): the ones the\nrepository's own CI installs, so its checks see the same environment.",
       "properties": {
+        "extras": {
+          "items": {
+            "pattern": "^[a-z0-9]+(?:[-_.][a-z0-9]+)*(?![\\s\\S])",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Extras",
+          "type": "array",
+          "uniqueItems": true
+        },
         "steps": {
           "items": {
             "enum": [

@@ -170,12 +170,6 @@ spot-worker-unavailable:
   above: 0
   dedup_minutes: 360
   action: Use the reported boot or worker phase or EC2 state reason to restore the off-box gate.
-gate_python_version_mismatch:
-  metric: chain_24h
-  match: ^gate_python_version_mismatch$
-  above: 0
-  dedup_minutes: 360
-  action: Provision the gate toolchain on the target repository's declared Python minor.
 gate-document-refused:
   metric: chain_24h
   match: ^(verdict_missing|verdict_invalid|verdict_exit_mismatch)$
@@ -201,13 +195,15 @@ gate-runtime-download:
   match: ^gate_runtime_download$
   above: 0
   dedup_minutes: 360
-  action: Provision the dependency in the gate toolchain before running offline.
+  action: Declare the dependency in the target repository's dev extra, so the gate installs it before
+    its checks run offline.
 gate-execution-failed:
   metric: chain_24h
   match: ^(gate_execution_failed|gate_step_failed)$
   above: 0
   dedup_minutes: 360
-  action: Read the failed step and its diagnostic in the ledger, then restore the gate toolchain or route.
+  action: Read the failed step and its diagnostic in the ledger, then restore the host's package index
+    reach, the gate cache or the route.
 adapter-value-error:
   metric: chain_24h
   match: 'adapter command failed: python exited 1: ValueError'

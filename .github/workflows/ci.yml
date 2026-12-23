@@ -47,6 +47,14 @@ jobs:
           python src/praxis/release_channel.py record-wheel dist "$GITHUB_SHA"
           wheel=(dist/*.whl)
           python -m pip install "${wheel[0]}[dev]"
+      - name: Install bubblewrap, the landing gate's sandbox
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends bubblewrap
+          # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor; a host runs bwrap
+          # with them allowed, so the sandbox tests do too. The probe proves it before any test.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --unshare-all --die-with-parent --ro-bind / / true
       - run: ruff check .
       - run: basedpyright
       - name: Golden runner proof

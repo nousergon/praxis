@@ -28,7 +28,6 @@
                 "gate_execution_failed",
                 "gate_out_of_memory",
                 "gate_permit_wait_expired",
-                "gate_python_version_mismatch",
                 "gate_runtime_download",
                 "gate_step_failed",
                 "spot_worker_unavailable"

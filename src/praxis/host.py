@@ -62,7 +62,7 @@ from praxis import (
 )
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
-from praxis.gate import exit_status, judge
+from praxis.gate import exit_status, judge, sandbox_refusal
 from praxis.ledger import Ledger
 from praxis.models import table
 from praxis.process import (
@@ -123,7 +123,7 @@ TOKEN_ENV = "PRAXIS_GITHUB_TOKEN"
 CONFIG_ENV = "PRAXIS_CONFIG"
 #: Directories under `state_root` the landing gate shares with the runner: its run spool (the
 #: runner stores it) and its host permits.
-GATE_RUNS, GATE_PERMITS = "gate-runs", "gate-permits"
+GATE_RUNS, GATE_PERMITS, GATE_CACHE = "gate-runs", "gate-permits", "gate-cache"
 #: The tick: intake, and the wake of idle slots it leaves work for. Longer than the ledger
 #: database's idle suspend, so between ticks nothing keeps it awake.
 TICK_SECONDS = 1800
@@ -399,7 +399,6 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "trace_spool": str(root / "trace-spool"),
         "gate_runs_spool": str(root / GATE_RUNS),
         "router_registry": interfaces["router_registry"],
-        "gate_toolchain": interfaces["gate_toolchain"],
         "github": {"tracker_repo": config["tracker"], "ready_label": config["intake"]["ready_label"],
                    "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API),
@@ -443,7 +442,7 @@ def gate_host(config: HostConfigSpec, repo: str) -> GateHost:
     if "gate_permit_wait_seconds" in adapters:
         settings["permit_wait_seconds"] = adapters["gate_permit_wait_seconds"]
     return GateHost.model_validate({
-        "repo": repo, "gate": gate, "toolchain": config["interfaces"]["gate_toolchain"],
+        "repo": repo, "gate": gate, "cache": str(root / GATE_CACHE),
         "permits": str(root / GATE_PERMITS), "spool": str(root / GATE_RUNS),
         "patterns": config.get("publication_patterns", {}), **settings})
 
@@ -898,8 +897,9 @@ def qualify(config: HostConfigSpec, path: Path, *,
             is_active: Callable[[str], bool] = active) -> dict[str, Any]:
     """Whether this installation can run, without a model call or a database write: the
     configuration validates and every rendered hook dispatches; the running release's tools and
-    the host interfaces are usable (each program an executable regular file, the gate toolchain a
-    directory, each declared service active); every routed checkout is a Git work tree with the
+    the host interfaces are usable (each program an executable regular file, the router
+    registry a file, each declared service active, and, when a route runs `tests`, bubblewrap able
+    to create its namespaces as this identity); every routed checkout is a Git work tree with the
     configured commit identity; and the red-line policy for each routed target reads at its base.
     Programs are checked with access(2) as the identity running this command, so the deploy runs it
     as the worker."""
@@ -919,8 +919,6 @@ def qualify(config: HostConfigSpec, path: Path, *,
     missing += sorted(name for name, need in executables.items()
                       if not (shutil.which(str(need)) if len(need.parts) == 1
                               else need.is_file() and os.access(need, os.X_OK)))
-    if not Path(interfaces["gate_toolchain"]).is_dir():
-        missing.append("gate_toolchain")
     if not Path(interfaces["router_registry"]).is_file():
         missing.append("router_registry")
     for repo in config["routes"]:  # the identity `checkout` established, re-read as the worker
@@ -930,6 +928,10 @@ def qualify(config: HostConfigSpec, path: Path, *,
         except Refusal as exc:
             missing.append(f"checkout {repo}: {exc}")
     missing += [f"service {unit}" for unit in interfaces.get("services", []) if not is_active(unit)]
+    # A route's `tests` step runs draft code only under bubblewrap, a system package: proven here.
+    if any("tests" in route.get("gate", {}).get("steps", []) for route in config["routes"].values()) and (
+            why := sandbox_refusal()):
+        missing.append(f"sandbox: {why}")
     if not missing:
         for repo in config["routes"]:
             try:

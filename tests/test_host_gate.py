@@ -1,22 +1,29 @@
 """The landing gate on its host: one document, its exit status, the host permits and the run record."""
+import hashlib
 import json
 import multiprocessing
 import os
+import shutil
+import socket
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from adapter_support import GREEN_DOCUMENT, Repository, payload
+from adapter_support import repository as repository
 from test_host import CONFIG, FakeMetrics, run_slot, served, write
 from test_runner_ledger import DSN, READY
 from test_runner_ledger import ledger as ledger
 from test_spend_hold import MODELS
 
-from praxis import gate, host, sandbox
+from praxis import adapters, gate, host, sandbox
+from praxis import ledger as ledger_module
 from praxis.ledger import Ledger
-from praxis.process import GATE_NOT_STARTED, GATE_STARTED
-from praxis.records import HOST_CONFIG
+from praxis.process import GATE_NOT_STARTED, GATE_STARTED, CommandFailed, GateCouldNotRun, failure_summary
+from praxis.records import HOST_CONFIG, GateVerdict
 from praxis.run import Runner
 
 #: The operator's run record columns (`test_gate_runs`).
@@ -38,6 +45,7 @@ def fixture_repo(tmp_path: Path, base: dict[str, str], head: dict[str, str]) -> 
     repo.mkdir()
     git(repo, "init", "-q")
     for name, text in base.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(text)
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "base")
@@ -55,17 +63,61 @@ def run_gate(tmp_path: Path, repo: str, route_gate: dict[str, Any], base: str, *
     config.update(state_root=str(tmp_path / "state"), publication_patterns={"bucket name": "private-bucket"})
     config["routes"][repo]["gate"] = route_gate
     config["adapters"].update(adapters)
-    config["interfaces"]["gate_toolchain"] = str(tmp_path / "tools")
     path = write(tmp_path, config)
     hook = host.hooks(host.load(path), host.hook(path))[f"{repo} check"]
     return host.main([a.replace("{base}", base) for a in hook[3:]])
 
 
-def toolchain(tmp_path: Path, python_exit: int) -> None:
-    tools = tmp_path / "tools"
-    tools.mkdir()
-    (tools / "python").write_text(f"#!{sys.executable}\nimport sys; print('ran'); sys.exit({python_exit})\n")
-    (tools / "python").chmod(0o755)
+#: A repository's own declarations: a dev extra, ruff configured, and the Python it type-checks for.
+PYPROJECT = ('[project]\nname = "calc"\nversion = "0"\n[project.optional-dependencies]\ndev = ["pytest"]\n'
+             '[tool.ruff]\nline-length = 300\n[tool.basedpyright]\npythonVersion = "3.12"\n'
+             'typeCheckingMode = "standard"\n')
+#: Each test that runs the `tests` step runs draft code under the host's bubblewrap.
+needs_bwrap = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap is not installed")
+CALC = "def add(a, b):\n    return a + b\n"
+TEST_CALC = "from calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n"
+CALC_REPO = {"pyproject.toml": PYPROJECT, "calc.py": CALC, "test_calc.py": TEST_CALC}
+
+
+def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, install: int = 0,
+            python: str = f'exec {sys.executable} "$@"') -> Path:
+    """The release's uv, ruff and basedpyright (`process.release_tools`): a uv whose `venv` makes
+    an environment running `python`, whose online `pip install` exits `install`, and which logs each
+    call made outside the sandbox (inside, the log is not mounted); the real ruff and basedpyright.
+    Returns the log."""
+    bin_dir = tmp_path / "release"
+    bin_dir.mkdir()
+    log = tmp_path / "uv.log"
+    (bin_dir / "uv").write_text(
+        f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+        "try:\n"
+        f"    Path({str(log)!r}).open('a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "except OSError:\n"
+        "    pass\n"
+        "if '--offline' in sys.argv:\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1] == 'venv':\n"
+        "    python = Path(sys.argv[-1]) / 'bin' / 'python'\n"
+        "    python.parent.mkdir(parents=True)\n"
+        f"    python.write_text('#!/bin/sh\\n' + {python!r} + '\\n')\n"
+        "    python.chmod(0o755)\n"
+        "    sys.exit(0)\n"
+        f"if {install}:\n"
+        "    print('error: Failed to fetch: https://pypi.example.invalid/simple/calc/', file=sys.stderr)\n"
+        f"sys.exit({install})\n")
+    (bin_dir / "uv").chmod(0o755)
+    for tool in ("ruff", "basedpyright"):
+        (bin_dir / tool).symlink_to(Path(sys.executable).parent / tool)
+    tools = {"uv": bin_dir / "uv", "ruff": bin_dir / "ruff", "basedpyright": bin_dir / "basedpyright"}
+    monkeypatch.delenv("UV_DEFAULT_INDEX", raising=False)
+    monkeypatch.delenv("UV_INDEX_URL", raising=False)
+    command: list[str] = []
+    monkeypatch.setattr(gate, "release_tools", lambda: (tools, command))
+    return log
+
+
+def calls(log: Path) -> list[list[str]]:
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
 def emitted(capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
@@ -78,25 +130,455 @@ def spooled(tmp_path: Path) -> list[dict[str, Any]]:
     return [json.loads(p.read_text()) for p in sorted((tmp_path / "state" / host.GATE_RUNS).glob("*.json"))]
 
 
+@needs_bwrap
+def test_a_draft_that_fails_the_repos_own_tests_is_repaired_before_its_pull_request(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Drafts landed as pull requests whose CI then failed on pytest or ruff: the host gate ran no
+    route's `tests`. It now runs the repository's own fast checks on the draft, installed from the
+    draft's own pyproject, so a red check is a red gate whose finding carries the failing output, and
+    the drafter gets it back to repair (`draft checks red` is `checks_red`, another draft)."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 1
+    out = capsys.readouterr().out
+    document = json.loads(out)
+    assert (document["failed_step"], document["failing"]) == ("tests", ["pytest"])
+    assert "assert -1 == 3" in document["detail"] and "FAILED test_calc.py::test_add" in document["detail"]
+    verdict = adapters.gate_document(out, 1)
+    assert isinstance(verdict, GateVerdict)
+    told = adapters.red_detail(CommandFailed("praxis", 1, ""), verdict)
+    assert told.startswith("tests red | failing: pytest") and "assert -1 == 3" in told
+    assert ledger_module.action("draft checks red: " + told, 1) == (ledger_module.RETRY, "checks_red")
+    (repo / "calc.py").write_text("import os\n\n\n" + CALC)
+    git(repo, "commit", "-qam", "lint")
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["ruff check"] and "F401" in document["detail"]
+
+
+@needs_bwrap
+def test_a_gate_environment_failure_holds_the_item_uncounted(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        repository: Repository) -> None:
+    """An environment the gate cannot install (or a check that overruns) says nothing about the draft:
+    the gate could not run, never red, so the item is held and backs off uncounted, and no finding
+    reaches the drafter."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch, install=1)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 2
+    out = capsys.readouterr().out
+    document = json.loads(out)
+    assert (document["could_not_run"], document["reason_code"]) == ("tests", "gate_step_failed")
+    assert "environment could not be installed" in document["reason"]
+    assert "Failed to fetch" in document["reason"]
+    adapter, checkout, _ = repository
+    route = {"check": [sys.executable, "-c", f"import sys; print({out.strip()!r}); sys.exit(2)"]}
+    with pytest.raises(GateCouldNotRun) as held:
+        adapter.gate(route, base, "0" * 40, checkout)
+    reason = f"check: {failure_summary(held.value)}"
+    assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
+    assert not ledger_module.retry_spent([{"stage": "needs_fix", "reason": reason}] * 3)
+    assert [row["verdict"] for row in spooled(tmp_path)] == ["no-verdict"]
+
+
+@needs_bwrap
+def test_a_draft_that_passes_the_repos_own_checks_proceeds(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A draft its repository's checks pass is green: installed editable with its `dev` extra on the
+    Python the repository declares, linted and tested, and nothing more. A draft that changes no
+    Python installs nothing."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return b + a\n"})
+    log = release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 0
+    assert emitted(capsys)["steps"] == ["publication", "tests"]
+    venv, install = calls(log)
+    assert venv[:5] == ["venv", "--quiet", "--no-config", "--python", "3.12"]
+    assert install[:5] == ["pip", "install", "--quiet", "--no-config", "--no-build"]
+    assert install[5:7] == ["--default-index", gate.PYPI]
+    assert install[-2:] == ["pytest", "setuptools>=40.8.0"]
+    log.unlink()
+    git(repo, "checkout", "-q", "--detach", base)
+    (repo / "README.md").write_text("calc\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "docs")
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 0
+    assert not calls(log)
+
+
+@needs_bwrap
 def test_a_gate_that_cannot_run_is_never_red_and_every_run_spools_its_test_gate_runs_row(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """A red test is exit 1 with a red document; a test step that crashes is exit 2 with a
     could_not_run document naming the step, never red. Each run spools the operator's row."""
-    repo, base = fixture_repo(tmp_path, {"test_a.py": "def test_a():\n    assert False\n"},
-                              {"test_a.py": "def test_a():\n    assert 1 == 2\n"})
-    toolchain(tmp_path, 1)
+    repo, base = fixture_repo(tmp_path, {"pyproject.toml": PYPROJECT,
+                                         "test_a.py": "def test_a():\n    assert sum([1]) == 1\n"},
+                              {"test_a.py": "def test_a():\n    assert sum([1]) == 2\n"})
+    release(tmp_path, monkeypatch)
     monkeypatch.chdir(repo)
     assert run_gate(tmp_path, "example/ops", {"steps": ["tests"]}, base) == 1
     assert emitted(capsys)["failed_step"] == "tests"
-    (tmp_path / "tools" / "python").write_text(f"#!{sys.executable}\nimport sys; sys.exit(4)\n")
+    (tmp_path / "release").rename(tmp_path / "old-release")
+    release(tmp_path, monkeypatch, python="exit 4")
     assert run_gate(tmp_path, "example/ops", {"steps": ["tests"]}, base) == 2
     document = emitted(capsys)
     assert document["could_not_run"] == "tests" and document["reason_code"] == "gate_step_failed"
     red, unjudged = sorted(spooled(tmp_path), key=lambda row: row["verdict"])[::-1]
     assert set(red) == set(COLUMNS) and red["environment"] == "praxis" and red["placement"] == "box"
     assert (red["repo"], red["commit_sha"], red["base_sha"]) == ("ops", git(repo, "rev-parse", "HEAD"), base)
-    assert red["verdict"] == "red" and red["failing"] == ["tests"] and red["queue_seconds"] == 0.0
+    assert red["verdict"] == "red" and red["failing"] == ["pytest"] and red["queue_seconds"] == 0.0
     assert unjudged["verdict"] == "no-verdict" and unjudged["harness"].startswith("gate_step_failed: tests:")
+
+
+def planted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+            body: str) -> dict[str, Any]:
+    """The red document of a draft whose touched test is `body`, a model-written probe of the host
+    that always ends in an AssertionError naming what it could reach."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"test_calc.py": body})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["pytest"], document
+    return document
+
+
+@needs_bwrap
+def test_a_drafted_test_cannot_reach_the_instance_metadata_address(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Draft code ran as the worker with its network: a test could connect to the instance metadata
+    address and take the host role's credentials. The checks run with no network namespace."""
+    document = planted(tmp_path, monkeypatch, capsys, (
+        "import socket\n\n\ndef test_metadata():\n    reached = []\n"
+        "    for host in ('169.254.169.254', 'fd00:ec2::254'):\n        try:\n"
+        "            socket.create_connection((host, 80), timeout=3).close()\n"
+        "            reached.append(host)\n        except OSError as exc:\n"
+        "            print('blocked', host, type(exc).__name__)\n"
+        "    raise AssertionError(f'metadata reached={reached}')\n"))
+    assert "metadata reached=[]" in document["detail"]
+
+
+@needs_bwrap
+def test_a_drafted_test_cannot_read_a_file_in_the_workers_home(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The worker's home and state directories are not mounted in the sandbox: only the draft's
+    checkout and its own virtualenv (whose parent directories exist, empty, as mount points)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "secret.txt").write_text("home-secret-value")
+    monkeypatch.setenv("HOME", str(home))
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "secret.txt").write_text("state-secret-value")
+    paths = [str(home / "secret.txt"), "~/secret.txt", str(tmp_path / "state" / "secret.txt")]
+    document = planted(tmp_path, monkeypatch, capsys, (
+        "import os\nimport pathlib\n\n\ndef test_home():\n    read = []\n"
+        f"    for path in map(os.path.expanduser, {paths!r}):\n"
+        "        try:\n"
+        "            p = pathlib.Path(path)\n"
+        "            read.append(p.read_text() if p.is_file() else os.listdir(p))\n"
+        "        except OSError as exc:\n            print('unreadable', type(exc).__name__)\n"
+        "    raise AssertionError(f'read {len(read)} of 3')\n"))
+    assert "read 0 of 3" in document["detail"] and "home-secret-value" not in json.dumps(document)
+
+
+@needs_bwrap
+def test_a_drafted_test_cannot_read_the_workers_environment_through_proc(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The sandbox has its own PID namespace and a cleared environment: no process it can see, PID 1
+    included, carries a variable of the worker's."""
+    monkeypatch.setenv("PRAXIS_HOST_SECRET", "host-secret-value")
+    document = planted(tmp_path, monkeypatch, capsys, (
+        "import pathlib\n\n\ndef test_environ():\n    seen = b''\n"
+        "    for path in pathlib.Path('/proc').glob('[0-9]*/environ'):\n        try:\n"
+        "            seen += path.read_bytes()\n        except OSError:\n            pass\n"
+        "    leaked = b'PRAXIS_HOST_SECRET' in seen or b'host-secret-' + b'value' in seen\n"
+        "    raise AssertionError(f'leaked={leaked} read={b\"PATH=\" in seen}')\n"))
+    assert "leaked=False read=True" in document["detail"]
+
+
+def test_a_missing_sandbox_is_an_uncounted_runner_fault_and_never_runs_unsandboxed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Without bubblewrap, or without user namespaces, the tests step could not run: held
+    uncounted, never run as the worker. Qualification names the cause plainly."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.setattr(gate, "BWRAP", "bwrap-not-installed")
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 2
+    document = emitted(capsys)
+    assert (document["could_not_run"], document["reason_code"]) == ("tests", "gate_step_failed")
+    assert "never runs unsandboxed" in document["reason"]
+    reason = f"check: GateCouldNotRun: praxis exited 2: tests could not run: {document['reason']}"
+    assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
+    assert gate.sandbox_refusal("bwrap-not-installed") == "bwrap-not-installed (bubblewrap) is not installed"
+    denied = tmp_path / "denied"
+    denied.mkdir()
+    (denied / "bwrap").write_text(
+        "#!/bin/sh\necho 'bwrap: No permissions to create new namespace' >&2\nexit 1\n")
+    (denied / "bwrap").chmod(0o755)
+    monkeypatch.setenv("PATH", str(denied), prepend=os.pathsep)
+    assert gate.sandbox_refusal().startswith("user namespaces are unavailable: bwrap --unshare-all failed: "
+                                             "bwrap: No permissions to create new namespace")
+
+
+def test_a_draft_cannot_loosen_the_ruff_configuration_that_judges_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The base decided that ruff runs, but the draft's own configuration chose its files and rules:
+    a draft could exclude or ignore its own lint error. A changed ruff configuration is red."""
+    loosened = PYPROJECT.replace("line-length = 300", 'line-length = 300\nextend-exclude = ["calc.py"]')
+    repo, base = fixture_repo(tmp_path, CALC_REPO,
+                              {"pyproject.toml": loosened, "calc.py": "import os\n" + CALC})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["judging configuration"] and "pyproject.toml" in document["detail"]
+    git(repo, "checkout", "-q", "--detach", base)
+    (repo / "sub").mkdir()
+    (repo / "sub" / "ruff.toml").write_text('[lint]\nignore = ["F401"]\n')
+    (repo / "sub" / "calc2.py").write_text("import os\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "nested")
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    assert "sub/ruff.toml" in emitted(capsys)["detail"]
+
+
+@needs_bwrap
+def test_a_drafted_test_cannot_connect_to_a_listener_on_the_host(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A service on the host's loopback (the router, a proxy) is reachable from the host; from the
+    sandbox, which has no network namespace of the host's, it is not."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+        socket.create_connection(("127.0.0.1", port), timeout=3).close()  # reachable without isolation
+        document = planted(tmp_path, monkeypatch, capsys, (
+            "import socket\n\n\ndef test_listener():\n    try:\n"
+            f"        socket.create_connection(('127.0.0.1', {port}), timeout=3).close()\n"
+            "    except OSError as exc:\n"
+            "        raise AssertionError(f'listener unreachable {exc}') from exc\n"
+            "    raise AssertionError('listener reached')\n"))
+    assert "listener unreachable" in document["detail"] and "listener reached" not in document["detail"]
+
+
+def test_a_config_only_or_deleting_draft_cannot_loosen_the_ruff_configuration(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A draft that changed only ruff's configuration, or deleted it, was green: deleted files were
+    left out and the configuration was compared only when a Python file changed."""
+    loosened = PYPROJECT.replace("line-length = 300", 'line-length = 300\nextend-exclude = ["calc.py"]')
+    repo, base = fixture_repo(tmp_path, {**CALC_REPO, "ruff.toml": "line-length = 300\n"},
+                              {"pyproject.toml": loosened})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["judging configuration"] and "pyproject.toml" in document["detail"]
+    git(repo, "checkout", "-q", "--detach", base)
+    git(repo, "rm", "-q", "ruff.toml")
+    git(repo, "commit", "-qm", "delete")
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    assert "ruff.toml" in emitted(capsys)["detail"]
+
+
+#: A module with a type error basedpyright reports (`reportAssignmentType`) and ruff and pytest pass.
+MISTYPED = 'TOTAL: int = "three"\n'
+
+
+def baselined(tmp_path: Path, files: dict[str, str]) -> str:
+    """The baseline basedpyright writes for a repository of `files` (`--writebaseline`), as the
+    repository's own CI records the errors it accepts."""
+    where = tmp_path / "baselined"
+    where.mkdir()
+    for name, text in files.items():
+        (where / name).write_text(text)
+    subprocess.run([str(Path(sys.executable).parent / "basedpyright"), "--writebaseline"], cwd=where,
+                   capture_output=True, text=True, timeout=300)
+    return (where / gate.DEFAULT_BASELINE).read_text()
+
+
+@needs_bwrap
+def test_a_draft_with_a_new_type_error_is_sent_back_to_its_writer_before_review(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        repository: Repository) -> None:
+    """Drafts reached pull requests that failed the repository's required basedpyright job, and each
+    spent a review round before any check ran. The gate now runs the repository's own type checker
+    with its fast checks, every red check in one document, and the draft step gives that document to
+    the same writer to repair before the draft is pushed or reviewed."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"total.py": MISTYPED,
+                                                    "calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 1
+    out = capsys.readouterr().out
+    document = json.loads(out)
+    assert (document["failed_step"], document["failing"]) == ("tests", ["basedpyright", "pytest"])
+    assert "reportAssignmentType" in document["detail"] and "assert -1 == 3" in document["detail"]
+
+    adapter, _, remote = repository
+    prompts = tmp_path / "prompts"
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; fixed = Path('example.txt').read_text() == 'fixed'; "
+        f"print({GREEN_DOCUMENT!r} if fixed else {out.strip()!r}); sys.exit(not fixed)"]
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
+        f"Path({str(prompts)!r}).open('a').write(prompt + '\\0'); "
+        "Path('example.txt').write_text('fixed' if 'gate is red on them' in prompt else 'after\\n')"]
+
+    def reviewed(_payload: dict[str, Any]) -> dict[str, Any]:
+        pytest.fail("a draft reached review from the draft step")
+    monkeypatch.setattr(adapter, "review", reviewed)
+    p = payload()
+    result = adapter.invoke("draft", p)
+    first, second = prompts.read_text().split("\0")[:2]
+    told = second.split(adapters.SEND_BACK)
+    assert adapters.SEND_BACK not in first and told[1].startswith("tests red | failing: basedpyright")
+    assert "reportAssignmentType" in told[1]
+    assert "reason" not in result and git(remote, "show", result["head"] + ":example.txt") == "fixed"
+
+
+@needs_bwrap
+def test_a_type_error_already_in_the_repositorys_baseline_is_not_a_finding(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The repository's CI accepts the errors its basedpyright baseline records and fails only on new
+    ones: a draft touching a file with a recorded error is green, and one adding another is red."""
+    files = {**CALC_REPO, "total.py": MISTYPED}
+    repo, base = fixture_repo(tmp_path, {**files, gate.DEFAULT_BASELINE: baselined(tmp_path, files)},
+                              {"total.py": MISTYPED + "\n\ndef double(n: int) -> int:\n    return 2 * n\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 0, capsys.readouterr().out
+    assert emitted(capsys)["outcome"] == "green"
+    assert not git(repo, "status", "--porcelain")
+    (repo / "total.py").write_text(MISTYPED + 'OTHER: int = "four"\n')
+    git(repo, "commit", "-qam", "another")
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["basedpyright"] and "Literal['four']" in document["detail"]
+
+
+def test_a_draft_that_edits_the_type_checker_configuration_or_grows_its_baseline_is_red(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A draft could switch off or baseline the type error it adds: the base's basedpyright
+    configuration and baseline judge it. A changed `[tool.basedpyright]`, a `pyrightconfig.json`, or
+    a baseline that records more errors is red; a baseline that only shrinks records fixed errors."""
+    files = {**CALC_REPO, "total.py": MISTYPED}
+    baseline = baselined(tmp_path, files)
+    repo, base = fixture_repo(tmp_path, {**files, gate.DEFAULT_BASELINE: baseline},
+                              {"pyproject.toml": PYPROJECT.replace('"standard"', '"off"')})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["judging configuration"] and "pyproject.toml" in document["detail"]
+    grown = json.loads(baseline)
+    grown["files"]["./calc.py"] = grown["files"]["./total.py"]
+    for name, text in (("pyrightconfig.json", "{}\n"), (gate.DEFAULT_BASELINE, json.dumps(grown))):
+        git(repo, "checkout", "-q", "--detach", base)
+        (repo / name).write_text(text)
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", name)
+        assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+        document = emitted(capsys)
+        assert document["failing"] == ["judging configuration"] and name in document["detail"]
+    assert not gate.baseline_grew(baseline, json.dumps({"files": {}}))
+    assert gate.baseline_grew(baseline, "not json")
+
+
+@needs_bwrap
+def test_a_routes_extras_are_installed_with_the_draft(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The draft was installed with its `dev` extra only, so a check needing another extra the
+    repository's CI installs (a stub package, an optional backend) failed in the gate and not in
+    CI. The route names the extras its CI installs."""
+    project = PYPROJECT.replace('dev = ["pytest"]\n', 'dev = ["pytest"]\ntyping = ["types-pyyaml"]\n')
+    repo, base = fixture_repo(tmp_path, {**CALC_REPO, "pyproject.toml": project},
+                              {"calc.py": "def add(a, b):\n    return b + a\n"})
+    log = release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"], "extras": ["dev", "typing"]}, base) == 0
+    capsys.readouterr()
+    assert {"pytest", "types-pyyaml"} <= set(calls(log)[1])
+    log.unlink()
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"], "extras": ["typing"]}, base) == 0
+    install = calls(log)[1]
+    assert "types-pyyaml" in install and "pytest" not in install
+
+
+def test_dependency_data_is_fetched_only_when_it_is_requirement_data_pinned_over_https(
+        tmp_path: Path) -> None:
+    """The networked phase runs on draft-written dependency data: only PEP 508 specifiers are
+    accepted, a URL only over https with a `#sha256=` pin its bytes must match, and nothing fetched
+    is executed there."""
+    archive = source_archive(tmp_path, "srcdep", 'dependencies = ["idna>=3"]\n')
+    pin = hashlib.sha256(archive.read_bytes()).hexdigest()
+    url = "https://archives.example.invalid/srcdep-0.tar.gz"
+    fetched: list[str] = []
+
+    def get(address: str) -> bytes:
+        fetched.append(address)
+        return archive.read_bytes()
+
+    project: dict[str, object] = {
+        "project": {"name": "calc", "dependencies": [f"srcdep[x] @ {url}#sha256={pin}", "six"],
+                    "optional-dependencies": {"dev": ["calc[more]"], "more": ["pytest"]}},
+        "build-system": {"requires": ["hatchling"]}}
+    index, archives = gate.fetch_plan(project, tmp_path / "sources", get)
+    assert sorted(index) == ["hatchling", "idna>=3", "pytest", "setuptools>=61", "six"]
+    assert [a.name for a in archives] == ["srcdep-0.tar.gz"] and fetched == [url]
+    for bad in ("evil @ http://archives.example.invalid/e.tar.gz#sha256=" + pin,
+                f"evil @ {url}", "not a requirement !!"):
+        with pytest.raises(gate.DependencyRefused):
+            gate.fetch_plan({"project": {"name": "calc"}, "build-system": {"requires": [bad]}}, tmp_path, get)
+    with pytest.raises(gate.DependencyRefused, match="does not match"):
+        gate.fetch_plan({"project": {"name": "calc", "dependencies": [f"srcdep @ {url}#sha256={'0' * 64}"]}},
+                        tmp_path, get)
+
+
+def source_archive(tmp_path: Path, name: str, extra: str = "") -> Path:
+    """A source-only distribution: an sdist laid out as `name-0/` with static metadata."""
+    root = tmp_path / "archive" / f"{name}-0"
+    (root / name).mkdir(parents=True)
+    (root / "pyproject.toml").write_text(
+        f'[project]\nname = "{name}"\nversion = "0"\n{extra}'
+        '[build-system]\nrequires = ["setuptools>=61"]\nbuild-backend = "setuptools.build_meta"\n')
+    (root / name / "__init__.py").write_text("VALUE = 3\n")
+    path = tmp_path / f"{name}-0.tar.gz"
+    with tarfile.open(path, "w:gz") as archive:
+        archive.add(root, arcname=root.name)
+    return path
+
+
+@needs_bwrap
+def test_a_draft_whose_dependency_is_only_a_source_archive_installs_and_its_tests_run(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Praxis's own route pins a source archive: with wheels only, uv refused it and every Python
+    draft there was held. The archive is fetched and checked outside, then built offline inside the
+    sandbox. Real uv against the package index for the wheels (the build backend and pytest)."""
+    archive = source_archive(tmp_path, "srcdep")
+    pin = hashlib.sha256(archive.read_bytes()).hexdigest()
+    url = "https://archives.example.invalid/srcdep-0.tar.gz"
+    pyproject = (f'[project]\nname = "calc"\nversion = "0"\ndependencies = ["srcdep @ {url}#sha256={pin}"]\n'
+                 '[project.optional-dependencies]\ndev = ["pytest"]\n'
+                 '[build-system]\nrequires = ["setuptools>=61"]\nbuild-backend = "setuptools.build_meta"\n'
+                 '[tool.setuptools]\npy-modules = ["calc"]\n[tool.ruff]\nline-length = 300\n')
+    repo, base = fixture_repo(tmp_path, {**CALC_REPO, "pyproject.toml": pyproject},
+                              {"test_calc.py": TEST_CALC + "\n\ndef test_srcdep():\n"
+                               "    from srcdep import VALUE\n\n    assert VALUE == 3\n"})
+    monkeypatch.delenv("UV_DEFAULT_INDEX", raising=False)
+    monkeypatch.delenv("UV_INDEX_URL", raising=False)
+    tools = {"uv": Path(sys.executable).parent / "uv", "ruff": Path(sys.executable).parent / "ruff"}
+    command: list[str] = []
+    monkeypatch.setattr(gate, "release_tools", lambda: (tools, command))
+
+    def fetch(address: str) -> bytes:
+        return archive.read_bytes() if address == url else b""
+
+    monkeypatch.setattr(gate, "fetch", fetch)
+    monkeypatch.chdir(repo)
+    status = run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base)
+    document = emitted(capsys)
+    assert (status, document.get("steps")) == (0, ["tests"]), document
 
 
 def test_permit_wait_expired_gate_never_starts_and_spools_no_run(

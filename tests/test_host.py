@@ -64,7 +64,7 @@ CONFIG: dict[str, object] = {
     "heartbeat_destination": f"s3://{FIXTURE}/heartbeat/",
     "heartbeat_metric": {"namespace": f"{FIXTURE}/Infra", "name": "praxis_heartbeat"},
     "intake": {"ready_label": "ready", "priority_labels": ["P0", "P1"], "stale_after_hours": 48},
-    "interfaces": {"gate_toolchain": "/srv/toolchain/bin", "router_registry": "/srv/router/registry.yaml"},
+    "interfaces": {"router_registry": "/srv/router/registry.yaml"},
     "routes": {"example/app": {"public": True, "gate": {"steps": ["publication"]}},
                "example/ops": {"base": "develop", "queue": True}},
     "excluded": {"example/trading": "propose-only"},
@@ -134,7 +134,7 @@ def test_the_resolver_reads_the_operators_router_registry_never_a_state_root_def
     native = host.runtime(host.load(path), ["praxis"])["native"]
     assert native["router_registry"] == INTERFACES["router_registry"]
     assert native["router"] == router
-    missing = write(tmp_path, {**CONFIG, "interfaces": {"gate_toolchain": "/srv/toolchain/bin"}})
+    missing = write(tmp_path, {**CONFIG, "interfaces": {"services": []}})
     assert host.main(["--config", str(missing), "config", "check"]) == 1
     assert "interfaces.router_registry: Field required" in capsys.readouterr().err
     remote = write(tmp_path, {**CONFIG, "adapters": {"timeout_seconds": 840, "router": {
@@ -1120,12 +1120,20 @@ def test_one_stalled_slot_among_passing_ones_or_another_lanes_record_makes_the_h
 
 def test_qualify_names_each_missing_interface_and_checkout(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An incomplete installation fails here, not mid-item."""
+    """An incomplete installation fails here, not mid-item: a route running `tests` needs bubblewrap
+    able to create user namespaces as this identity."""
     monkeypatch.setattr(sys, "executable", str(tmp_path / "bin" / "python"))
+    monkeypatch.setattr(host, "sandbox_refusal", lambda: "user namespaces are unavailable: denied")
     path = write(tmp_path, CONFIG)
     answer = host.qualify(host.load(path), path)
     assert answer["qualified"] is False
-    assert {"gate_toolchain", "router_registry", "measure_tools.ruff"} <= set(answer["missing"])
+    assert {"router_registry", "measure_tools.ruff", "measure_tools.uv"} <= set(answer["missing"])
+    assert not [m for m in answer["missing"] if m.startswith("sandbox")]
+    tested = json.loads(json.dumps(CONFIG))
+    tested["routes"]["example/app"]["gate"]["steps"].append("tests")
+    path = write(tmp_path, tested)
+    refused = host.qualify(host.load(path), path)["missing"]
+    assert "sandbox: user namespaces are unavailable: denied" in refused
     assert "checkout example/app: configured checkout is not a readable repository" in answer["missing"]
 
 
@@ -1139,7 +1147,7 @@ def repository(root: Path, origin: str) -> Path:
 def release_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     bin_dir = tmp_path / "venvs" / "lock" / "bin"
     bin_dir.mkdir(parents=True)
-    for name in ("ruff", "basedpyright", "python", "git-credential-github-app"):
+    for name in ("ruff", "basedpyright", "python", "uv", "git-credential-github-app"):
         (bin_dir / name).touch(mode=0o755)
     monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
     return bin_dir
@@ -1165,8 +1173,7 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
         subprocess.run(["git", "-C", str(checkout_root), "config", f"user.{field}", value], check=True)
     path = write(release / "config", {**CONFIG, "state_root": str(tmp_path), "runner": runner,
                                      "routes": {repo: {}},
-                                     "interfaces": {"gate_toolchain": str(tmp_path),
-                                                    "router_registry": str(registry)}})
+                                     "interfaces": {"router_registry": str(registry)}})
     def policy_ready(_config: host.HostConfigSpec, _repo: str) -> None:
         pass
 
@@ -1247,8 +1254,8 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
         tmp_path: Path, release_bin: Path) -> None:
     """The box platform another installer owns (an agent CLI, the egress proxy) and the landing
     inputs fail the deploy's qualification instead of the first item that needs them. A program
-    that is present but not executable, or a toolchain that is a file, is as unusable as a missing
-    one: existence alone would qualify an installation whose first item then fails."""
+    that is present but not executable, or a registry that is a directory, is as unusable as a
+    missing one: existence alone would qualify an installation whose first item then fails."""
     root = tmp_path / "state"
     tools = tmp_path / "tools"
     tools.mkdir()
@@ -1265,21 +1272,19 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
     agent = {"draft_argv": [str(tools / "agent")], "review_argv": [str(tools / "agent")]}
     models = {"m": {**runner["models"]["m"], **agent, "review_argv": [str(tmp_path / "gone")]},
               "r": {**runner["models"]["r"], **agent, "review_argv": [str(tools / "unusable")]}}
-    interfaces = {"gate_toolchain": str(release_bin / "ruff"), "router_registry": str(registry),
+    interfaces = {"router_registry": str(registry),
                   "services": ["proxy.service"]}
     config = {**CONFIG, "state_root": str(root), "runner": {**runner, "models": models},
               "interfaces": interfaces}
     path = write(tmp_path, config)
     answer = host.qualify(host.load(path), path, is_active=lambda unit: False)
-    assert answer["missing"] == ["model m.review_argv", "model r.review_argv", "gate_toolchain",
-                                 "router_registry",
+    assert answer["missing"] == ["model m.review_argv", "model r.review_argv", "router_registry",
                                  "checkout example/ops: configured checkout has a different origin",
                                  "service proxy.service"]
     subprocess.run(["git", "-C", str(root / "repos" / "ops"), "remote", "set-url", "origin",
                     host.checkout_url("example/ops")], check=True)
     for row in models.values():
         row["review_argv"] = [str(tools / "agent")]
-    interfaces["gate_toolchain"] = str(tools)
     registry.rmdir()
     registry.write_text("")
     answer = host.qualify(host.load(write(tmp_path, config)), path, is_active=lambda unit: True)

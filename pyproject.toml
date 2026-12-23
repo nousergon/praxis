@@ -13,7 +13,7 @@ dependencies = [
     "psycopg2-binary>=2.9",
     # The host lock requires a hashable download for the exact library commit.
     "nousergon-lib[github-app] @ https://github.com/nousergon/nousergon-lib/archive/be2b1ba33873a67d32f192e58922489ede2a4c9b.tar.gz#sha256=c142c1d9dd72e856c163bc816120f92fa675b8c146668b1c15e952dd5ea9b07f",
-    "pydantic>=2.11,<3", "markdown-it-py>=4,<5", "PyYAML>=6,<7",
+    "pydantic>=2.11,<3", "markdown-it-py>=4,<5", "PyYAML>=6,<7", "packaging>=24",
 ]
 
 [project.scripts]
@@ -21,11 +21,11 @@ praxis-run = "praxis.run:main"
 praxis = "praxis.host:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6", "basedpyright>=1.40,<2", "jsonschema>=4.18", "types-PyYAML>=6,<7"]
+dev = ["pytest>=8", "ruff>=0.6", "basedpyright>=1.40,<2", "jsonschema>=4.18", "types-PyYAML>=6,<7", "uv==0.11.32"]
 postgres = ["psycopg2-binary>=2.9"]
-# What a host runs beside the worker: the router, the metric client and the measure tools at the
+# What a host runs beside the worker: the router, the metric client, the measure tools and the gate's uv at the
 # fleet's CI pins. CI compiles it, with every transitive pin hashed, into the release's host lock.
-host = ["krepis>=0.59.153", "boto3>=1.34,<2", "ruff==0.14.14", "basedpyright==1.40.2"]
+host = ["krepis>=0.59.153", "boto3>=1.34,<2", "ruff==0.14.14", "basedpyright==1.40.2", "uv==0.11.32"]
 
 [tool.hatch.version]
 source = "vcs"

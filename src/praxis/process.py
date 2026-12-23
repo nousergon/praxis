@@ -252,12 +252,13 @@ GITHUB_STEPS = frozenset({"land", "state", "file", "redesign"})
 
 
 def release_tools() -> tuple[dict[str, Path], list[str]]:
-    """The release's measure executables and router argv, from the running interpreter's venv.
+    """The release's own executables (the measures' tools, and the landing gate's uv, ruff and
+    basedpyright) and router argv, from the running interpreter's venv.
 
     Keep the interpreter path as invoked: resolving its symlink can leave the venv.
     """
     bin_dir = Path(sys.executable).parent
-    return {name: bin_dir / name for name in ("ruff", "basedpyright", "python")}, [
+    return {name: bin_dir / name for name in ("ruff", "basedpyright", "python", "uv")}, [
         sys.executable, "-m", "krepis.router",
     ]
 

@@ -424,7 +424,6 @@ GateReasonCode = Literal[
     "gate_execution_failed",
     "gate_out_of_memory",
     "gate_permit_wait_expired",
-    "gate_python_version_mismatch",
     "gate_runtime_download",
     "gate_step_failed",
     "spot_worker_unavailable",
@@ -775,22 +774,31 @@ ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer", "policy_file"
 
 #: The steps a route's landing gate runs on this host (`gate.GateRunner`), each one that no CI run can
 #: stand in for: `publication` and `credentials` scan the draft before it is pushed, since a pushed
-#: fact or secret is already public or exposed when CI sees it, and `tests` runs the touched tests
-#: before a push (the drafter's own loop) and a done claim's cited tests, which open no pull request
-#: for CI to run on. What CI runs is graded by the target branch's own required checks
-#: (`github.required_checks`), never a list here.
+#: fact or secret is already public or exposed when CI sees it, and `tests` runs the repository's own
+#: fast checks on the draft before a push, so a draft its CI would refuse goes back to its writer
+#: (the drafter's own loop) instead of becoming a red pull request, and on a done claim, which opens
+#: no pull request for CI to run on: ruff where the repository configures it, over the changed Python
+#: files, and pytest over the tests they touch, in a virtualenv installed from the draft's own
+#: `pyproject.toml`, every draft-written line under bubblewrap (`gate.GateRunner`). What CI runs is
+#: graded by the target branch's own required checks (`github.required_checks`), never a list here.
 GateStep = Literal["publication", "credentials", "tests"]
 #: A directory prefix in the repository: it ends in `/`, since `tests` would also select `tests_old/`.
 RootPath = Annotated[str, _Pattern(rf"^(?=[\s\S]*/{END})" + RELATIVE_PATH[1:],
                                    "test roots must be repository-relative directories ending in /")]
 
 
+#: A package extra's name, as PEP 685 normalises it.
+Extra = Annotated[str, _Pattern(r"^[a-z0-9]+(?:[-_.][a-z0-9]+)*" + END, "extras are normalised names")]
+
+
 @with_config(CLOSED)
 class RouteGate(TypedDict):
-    """A route's landing gate (`gate.host`), run on this host: its steps in gate order and the test
-    roots CI collects."""
+    """A route's landing gate (`gate.host`), run on this host: its steps in gate order, the test
+    roots CI collects, and the extras the draft is installed with (default `dev`): the ones the
+    repository's own CI installs, so its checks see the same environment."""
     steps: Annotated[list[GateStep], UNIQUE, Field(min_length=1)]
     test_roots: NotRequired[list[RootPath]]
+    extras: NotRequired[Annotated[list[Extra], UNIQUE, Field(min_length=1)]]
 
 
 @with_config(CLOSED)
@@ -825,7 +833,6 @@ class AppIdentity(TypedDict):
 class Interfaces(TypedDict):
     """What another installer puts on the host and Praxis only calls: named here, checked by
     qualification, never installed or imported by Praxis."""
-    gate_toolchain: HostPath
     #: The model registry file the router itself runs from, passed to its resolver, so Praxis
     #: resolves exactly the router's rows. Its one home: no path under `state_root` stands in for it.
     router_registry: HostPath
@@ -1496,14 +1503,15 @@ def app_grants(config: HostConfigSpec) -> CredentialConfig:
 
 class GateHost(BaseModel):
     """What one routed repository's landing gate reads on its host (`gate.host`), derived from the
-    host configuration (`host.gate_host`): the route's gate, the shared toolchain, the host-wide
-    permits, the run spool and the operator's publication patterns. The permit count and wait are
-    backstops: two concurrent gates and seven minutes held every normal run on the shared host
-    (2026-12-11, 60 run records); past them a gate refuses as never started."""
+    host configuration (`host.gate_host`): the route's gate, the `tests` step's cache (uv's package
+    cache, any Python it fetches, and each draft's virtualenv), the host-wide permits, the run
+    spool and the operator's publication patterns. The permit count and wait are backstops: two
+    concurrent gates and seven minutes held every normal run on the shared host (2026-12-11, 60 run
+    records); past them a gate refuses as never started."""
     model_config = CLOSED
     repo: FullRepo
     gate: RouteGate
-    toolchain: HostPath
+    cache: HostPath
     permits: HostPath
     spool: HostPath
     patterns: dict[Text, Text] = Field(default_factory=dict[str, str])

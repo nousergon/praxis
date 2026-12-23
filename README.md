@@ -53,6 +53,14 @@ decides, from recorded facts only.
 | `docs/` | Notes on each part: [the issue ledger lease](docs/ledger.md) |
 | `scripts/` | Repository checks run in CI |
 
+## Host requirements
+
+A host runs the release's hash-locked virtualenv (the `host` extra) and, for any route whose
+landing gate runs `tests`, the system package **bubblewrap** (`bwrap`; every flag Praxis uses
+exists in 0.10) with unprivileged user namespaces available to the worker. Every line a draft
+wrote runs inside it, with no network and nothing of the worker's home, state or environment;
+`praxis qualify` refuses a host where `bwrap --unshare-all` cannot run.
+
 ## Development
 
 ```bash
