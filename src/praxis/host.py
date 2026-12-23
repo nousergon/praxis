@@ -62,7 +62,7 @@ from praxis import (
 )
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
-from praxis.gate import exit_status, judge
+from praxis.gate import exit_status, judge, sandbox_refusal
 from praxis.ledger import Ledger
 from praxis.models import table
 from praxis.process import (
@@ -888,7 +888,8 @@ def qualify(config: HostConfigSpec, path: Path, *,
     """Whether this installation can run, without a model call or a database write: the
     configuration validates and every rendered hook dispatches; the running release's tools and
     the host interfaces are usable (each program an executable regular file, the router
-    registry a file, each declared service active); every routed checkout is a Git work tree with the
+    registry a file, each declared service active, and, when a route runs `tests`, bubblewrap able
+    to create its namespaces as this identity); every routed checkout is a Git work tree with the
     configured commit identity; and the red-line policy for each routed target reads at its base.
     Programs are checked with access(2) as the identity running this command, so the deploy runs it
     as the worker."""
@@ -917,6 +918,10 @@ def qualify(config: HostConfigSpec, path: Path, *,
         except Refusal as exc:
             missing.append(f"checkout {repo}: {exc}")
     missing += [f"service {unit}" for unit in interfaces.get("services", []) if not is_active(unit)]
+    # A route's `tests` step runs draft code only under bubblewrap, a system package: proven here.
+    if any("tests" in route.get("gate", {}).get("steps", []) for route in config["routes"].values()) and (
+            why := sandbox_refusal()):
+        missing.append(f"sandbox: {why}")
     if not missing:
         for repo in config["routes"]:
             try:

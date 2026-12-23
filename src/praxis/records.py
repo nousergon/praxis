@@ -771,8 +771,8 @@ ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer", "policy_file"
 #: (the drafter's own loop) instead of becoming a red pull request, and on a done claim, which opens
 #: no pull request for CI to run on: ruff where the repository configures it, over the changed Python
 #: files, and pytest over the tests they touch, in a virtualenv installed from the draft's own
-#: `pyproject.toml` (`gate.GateRunner`). What CI runs is graded by the target branch's own required
-#: checks (`github.required_checks`), never a list here.
+#: `pyproject.toml`, every draft-written line under bubblewrap (`gate.GateRunner`). What CI runs is
+#: graded by the target branch's own required checks (`github.required_checks`), never a list here.
 GateStep = Literal["publication", "credentials", "tests"]
 #: A directory prefix in the repository: it ends in `/`, since `tests` would also select `tests_old/`.
 RootPath = Annotated[str, _Pattern(rf"^(?=[\s\S]*/{END})" + RELATIVE_PATH[1:],

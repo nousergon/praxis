@@ -2,6 +2,7 @@
 import json
 import multiprocessing
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -63,9 +64,11 @@ def run_gate(tmp_path: Path, repo: str, route_gate: dict[str, Any], base: str, *
     return host.main([a.replace("{base}", base) for a in hook[3:]])
 
 
-#: A repository's own declarations: ruff configured, and the Python it type-checks for.
-PYPROJECT = ('[project]\nname = "calc"\nversion = "0"\n[tool.ruff]\nline-length = 100\n'
-             '[tool.basedpyright]\npythonVersion = "3.12"\n')
+#: A repository's own declarations: a dev extra, ruff configured, and the Python it type-checks for.
+PYPROJECT = ('[project]\nname = "calc"\nversion = "0"\n[project.optional-dependencies]\ndev = ["pytest"]\n'
+             '[tool.ruff]\nline-length = 300\n[tool.basedpyright]\npythonVersion = "3.12"\n')
+#: Each test that runs the `tests` step runs draft code under the host's bubblewrap.
+needs_bwrap = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap is not installed")
 CALC = "def add(a, b):\n    return a + b\n"
 TEST_CALC = "from calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n"
 CALC_REPO = {"pyproject.toml": PYPROJECT, "calc.py": CALC, "test_calc.py": TEST_CALC}
@@ -74,14 +77,19 @@ CALC_REPO = {"pyproject.toml": PYPROJECT, "calc.py": CALC, "test_calc.py": TEST_
 def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, install: int = 0,
             python: str = f'exec {sys.executable} "$@"') -> Path:
     """The release's uv and ruff (`process.release_tools`): a uv whose `venv` makes an environment
-    running `python`, whose `pip install` exits `install`, and which logs each call; the real ruff.
-    Returns the log."""
+    running `python`, whose online `pip install` exits `install`, and which logs each call made
+    outside the sandbox (inside, the log is not mounted); the real ruff. Returns the log."""
     bin_dir = tmp_path / "release"
     bin_dir.mkdir()
     log = tmp_path / "uv.log"
     (bin_dir / "uv").write_text(
         f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
-        f"Path({str(log)!r}).open('a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "try:\n"
+        f"    Path({str(log)!r}).open('a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "except OSError:\n"
+        "    pass\n"
+        "if '--offline' in sys.argv:\n"
+        "    sys.exit(0)\n"
         "if sys.argv[1] == 'venv':\n"
         "    python = Path(sys.argv[-1]) / 'bin' / 'python'\n"
         "    python.parent.mkdir(parents=True)\n"
@@ -113,6 +121,7 @@ def spooled(tmp_path: Path) -> list[dict[str, Any]]:
     return [json.loads(p.read_text()) for p in sorted((tmp_path / "state" / host.GATE_RUNS).glob("*.json"))]
 
 
+@needs_bwrap
 def test_a_draft_that_fails_the_repos_own_tests_is_repaired_before_its_pull_request(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """Drafts landed as pull requests whose CI then failed on pytest or ruff: the host gate ran no
@@ -139,6 +148,7 @@ def test_a_draft_that_fails_the_repos_own_tests_is_repaired_before_its_pull_requ
     assert document["failing"] == ["ruff check"] and "F401" in document["detail"]
 
 
+@needs_bwrap
 def test_a_gate_environment_failure_holds_the_item_uncounted(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
         repository: Repository) -> None:
@@ -164,6 +174,7 @@ def test_a_gate_environment_failure_holds_the_item_uncounted(
     assert [row["verdict"] for row in spooled(tmp_path)] == ["no-verdict"]
 
 
+@needs_bwrap
 def test_a_draft_that_passes_the_repos_own_checks_proceeds(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """A draft its repository's checks pass is green: installed editable with its `dev` extra on the
@@ -176,7 +187,8 @@ def test_a_draft_that_passes_the_repos_own_checks_proceeds(
     assert emitted(capsys)["steps"] == ["publication", "tests"]
     venv, install = calls(log)
     assert venv[:4] == ["venv", "--quiet", "--python", "3.12"]
-    assert install[:2] == ["pip", "install"] and install[-2:] == ["--editable", ".[dev]"]
+    assert install[:4] == ["pip", "install", "--quiet", "--no-build"]
+    assert install[-4:] == ["pyproject.toml", "--extra", "dev", "setuptools>=40.8.0"]
     log.unlink()
     git(repo, "checkout", "-q", "--detach", base)
     (repo / "README.md").write_text("calc\n")
@@ -186,6 +198,7 @@ def test_a_draft_that_passes_the_repos_own_checks_proceeds(
     assert not calls(log)
 
 
+@needs_bwrap
 def test_a_gate_that_cannot_run_is_never_red_and_every_run_spools_its_test_gate_runs_row(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """A red test is exit 1 with a red document; a test step that crashes is exit 2 with a
@@ -207,6 +220,119 @@ def test_a_gate_that_cannot_run_is_never_red_and_every_run_spools_its_test_gate_
     assert (red["repo"], red["commit_sha"], red["base_sha"]) == ("ops", git(repo, "rev-parse", "HEAD"), base)
     assert red["verdict"] == "red" and red["failing"] == ["pytest"] and red["queue_seconds"] == 0.0
     assert unjudged["verdict"] == "no-verdict" and unjudged["harness"].startswith("gate_step_failed: tests:")
+
+
+def planted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+            body: str) -> dict[str, Any]:
+    """The red document of a draft whose touched test is `body`, a model-written probe of the host
+    that always ends in an AssertionError naming what it could reach."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"test_calc.py": body})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["pytest"], document
+    return document
+
+
+@needs_bwrap
+def test_a_drafted_test_cannot_reach_the_instance_metadata_address(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Draft code ran as the worker with its network: a test could connect to the instance metadata
+    address and take the host role's credentials. The checks run with no network namespace."""
+    document = planted(tmp_path, monkeypatch, capsys, (
+        "import socket\n\n\ndef test_metadata():\n    reached = []\n"
+        "    for host in ('169.254.169.254', 'fd00:ec2::254'):\n        try:\n"
+        "            socket.create_connection((host, 80), timeout=3).close()\n"
+        "            reached.append(host)\n        except OSError as exc:\n"
+        "            print('blocked', host, type(exc).__name__)\n"
+        "    raise AssertionError(f'metadata reached={reached}')\n"))
+    assert "metadata reached=[]" in document["detail"]
+
+
+@needs_bwrap
+def test_a_drafted_test_cannot_read_a_file_in_the_workers_home(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The worker's home and state directories are not mounted in the sandbox: only the draft's
+    checkout and its own virtualenv (whose parent directories exist, empty, as mount points)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "secret.txt").write_text("home-secret-value")
+    monkeypatch.setenv("HOME", str(home))
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "secret.txt").write_text("state-secret-value")
+    paths = [str(home / "secret.txt"), "~/secret.txt", str(tmp_path / "state" / "secret.txt")]
+    document = planted(tmp_path, monkeypatch, capsys, (
+        "import os\nimport pathlib\n\n\ndef test_home():\n    read = []\n"
+        f"    for path in map(os.path.expanduser, {paths!r}):\n"
+        "        try:\n"
+        "            p = pathlib.Path(path)\n"
+        "            read.append(p.read_text() if p.is_file() else os.listdir(p))\n"
+        "        except OSError as exc:\n            print('unreadable', type(exc).__name__)\n"
+        "    raise AssertionError(f'read {len(read)} of 3')\n"))
+    assert "read 0 of 3" in document["detail"] and "home-secret-value" not in json.dumps(document)
+
+
+@needs_bwrap
+def test_a_drafted_test_cannot_read_the_workers_environment_through_proc(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The sandbox has its own PID namespace and a cleared environment: no process it can see, PID 1
+    included, carries a variable of the worker's."""
+    monkeypatch.setenv("PRAXIS_HOST_SECRET", "host-secret-value")
+    document = planted(tmp_path, monkeypatch, capsys, (
+        "import pathlib\n\n\ndef test_environ():\n    seen = b''\n"
+        "    for path in pathlib.Path('/proc').glob('[0-9]*/environ'):\n        try:\n"
+        "            seen += path.read_bytes()\n        except OSError:\n            pass\n"
+        "    leaked = b'PRAXIS_HOST_SECRET' in seen or b'host-secret-' + b'value' in seen\n"
+        "    raise AssertionError(f'leaked={leaked} read={b\"PATH=\" in seen}')\n"))
+    assert "leaked=False read=True" in document["detail"]
+
+
+def test_a_missing_sandbox_is_an_uncounted_runner_fault_and_never_runs_unsandboxed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Without bubblewrap, or without user namespaces, the tests step could not run: held
+    uncounted, never run as the worker. Qualification names the cause plainly."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.setattr(gate, "BWRAP", "bwrap-not-installed")
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 2
+    document = emitted(capsys)
+    assert (document["could_not_run"], document["reason_code"]) == ("tests", "gate_step_failed")
+    assert "never runs unsandboxed" in document["reason"]
+    reason = f"check: GateCouldNotRun: praxis exited 2: tests could not run: {document['reason']}"
+    assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
+    assert gate.sandbox_refusal("bwrap-not-installed") == "bwrap-not-installed (bubblewrap) is not installed"
+    denied = tmp_path / "denied"
+    denied.mkdir()
+    (denied / "bwrap").write_text(
+        "#!/bin/sh\necho 'bwrap: No permissions to create new namespace' >&2\nexit 1\n")
+    (denied / "bwrap").chmod(0o755)
+    monkeypatch.setenv("PATH", str(denied), prepend=os.pathsep)
+    assert gate.sandbox_refusal().startswith("user namespaces are unavailable: bwrap --unshare-all failed: "
+                                             "bwrap: No permissions to create new namespace")
+
+
+def test_a_draft_cannot_loosen_the_ruff_configuration_that_judges_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The base decided that ruff runs, but the draft's own configuration chose its files and rules:
+    a draft could exclude or ignore its own lint error. A changed ruff configuration is red."""
+    loosened = PYPROJECT.replace("line-length = 300", 'line-length = 300\nextend-exclude = ["calc.py"]')
+    repo, base = fixture_repo(tmp_path, CALC_REPO,
+                              {"pyproject.toml": loosened, "calc.py": "import os\n" + CALC})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["ruff configuration"] and "pyproject.toml" in document["detail"]
+    git(repo, "checkout", "-q", "--detach", base)
+    (repo / "sub").mkdir()
+    (repo / "sub" / "ruff.toml").write_text('[lint]\nignore = ["F401"]\n')
+    (repo / "sub" / "calc2.py").write_text("import os\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "nested")
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    assert "sub/ruff.toml" in emitted(capsys)["detail"]
 
 
 def test_permit_wait_expired_gate_never_starts_and_spools_no_run(

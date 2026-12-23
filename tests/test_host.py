@@ -1120,12 +1120,20 @@ def test_one_stalled_slot_among_passing_ones_or_another_lanes_record_makes_the_h
 
 def test_qualify_names_each_missing_interface_and_checkout(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An incomplete installation fails here, not mid-item."""
+    """An incomplete installation fails here, not mid-item: a route running `tests` needs bubblewrap
+    able to create user namespaces as this identity."""
     monkeypatch.setattr(sys, "executable", str(tmp_path / "bin" / "python"))
+    monkeypatch.setattr(host, "sandbox_refusal", lambda: "user namespaces are unavailable: denied")
     path = write(tmp_path, CONFIG)
     answer = host.qualify(host.load(path), path)
     assert answer["qualified"] is False
     assert {"router_registry", "measure_tools.ruff", "measure_tools.uv"} <= set(answer["missing"])
+    assert not [m for m in answer["missing"] if m.startswith("sandbox")]
+    tested = json.loads(json.dumps(CONFIG))
+    tested["routes"]["example/app"]["gate"]["steps"].append("tests")
+    path = write(tmp_path, tested)
+    refused = host.qualify(host.load(path), path)["missing"]
+    assert "sandbox: user namespaces are unavailable: denied" in refused
     assert "checkout example/app: configured checkout is not a readable repository" in answer["missing"]
 
 

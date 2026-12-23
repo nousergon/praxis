@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Protocol, cast
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from praxis import publication, sandbox
 from praxis.process import (
@@ -32,7 +33,7 @@ from praxis.process import (
     masked,
     release_tools,
 )
-from praxis.records import GATE_DOCUMENT, GateHost
+from praxis.records import GATE_DOCUMENT, GateHost, json_sequence
 
 if TYPE_CHECKING:
     from praxis.records import GateReasonCode
@@ -310,20 +311,119 @@ def runtime_download_url(text: str) -> str:
 #: check run in it. One that overruns, like an environment that cannot be created, is the runner's
 #: fault: the gate could not run, never a finding against the draft.
 INSTALL_SECONDS, CHECK_SECONDS = 600, 600
-#: What uv reads to reach the package index the host allows (its proxy, CA bundle and index); the
-#: checks themselves get none of it and run offline.
+#: What uv reads to reach the package index the host allows (its proxy, CA bundle and index), in the
+#: one step that runs no code from the draft or its dependencies (`GateRunner.install`).
 INDEX_ENVIRONMENT = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
                      "SSL_CERT_FILE", "SSL_CERT_DIR", "UV_DEFAULT_INDEX", "UV_INDEX", "UV_INDEX_URL",
                      "UV_NATIVE_TLS")
 #: The tail of a red check's output the writer gets back to repair, masked (`process.masked`).
 RED_OUTPUT_CHARS = 4000
+#: The sandbox every draft-written line runs in: bubblewrap, the host's system package (every flag
+#: used here exists in 0.10), never a guard of our own. Missing, or unable to make its namespaces,
+#: the step could not run; it never runs unsandboxed.
+BWRAP = "bwrap"
+#: The host directories a sandboxed command sees, read only (a merged-/usr host links /bin and /lib
+#: into /usr); home, the state root and every other draft are absent.
+SYSTEM_DIRS = ("/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/lib32")
+#: The whole environment of a sandboxed command, beside its virtualenv's: no variable of the worker's
+#: reaches it, and uv inside is offline with a cache of its own on the sandbox's tmpfs.
+SANDBOX_ENVIRONMENT = {"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0",
+                       "PIP_NO_INDEX": "1", "UV_OFFLINE": "1", "UV_NO_CONFIG": "1",
+                       "UV_CACHE_DIR": "/tmp/uv-cache", "UV_LINK_MODE": "copy"}
+#: Bubblewrap's `--json-status-fd` stream: one JSON object per event, the last naming the command's
+#: `exit-code` once the command it started has exited (none when bubblewrap itself failed).
+BWRAP_STATUS: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
+#: A draft may not change the lint that judges it: the files that carry ruff's configuration.
+RUFF_CONFIG_FILES = frozenset({"ruff.toml", ".ruff.toml"})
+
+
+def sandboxed(argv: Sequence[str], *, cwd: Path, writable: Sequence[Path], readable: Sequence[Path],
+              env: dict[str, str], status_fd: int, bwrap: str = BWRAP) -> list[str]:
+    """Pure. `argv` under bubblewrap: every namespace unshared (no network, its own PID, IPC and UTS
+    namespaces), killed with its parent, in a new session, with a cleared environment set to `env`;
+    the system directories, `readable` and a fresh /proc and /dev read only beside a tmpfs /tmp,
+    and only `writable` writable. Bubblewrap writes the command's exit status to `status_fd`."""
+    args = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+            "--json-status-fd", str(status_fd)]
+    for directory in SYSTEM_DIRS:
+        args += ["--ro-bind-try", directory, directory]
+    args += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    for path in readable:
+        args += ["--ro-bind", str(path), str(path)]
+    for path in writable:
+        args += ["--bind", str(path), str(path)]
+    for key, value in sorted(env.items()):
+        args += ["--setenv", key, value]
+    return [*args, "--chdir", str(cwd), "--", *argv]
+
+
+def sandbox_refusal(bwrap: str = BWRAP) -> str:
+    """Why this host cannot sandbox the `tests` step, or "": bubblewrap is not installed, or cannot
+    create user namespaces for this identity (as under a hardened unit). `praxis qualify` reads it."""
+    if shutil.which(bwrap) is None:
+        return f"{bwrap} (bubblewrap) is not installed"
+    try:
+        probe = subprocess.run([bwrap, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", "true"],
+                               capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"{bwrap} could not run: {type(exc).__name__}"
+    return ("" if probe.returncode == 0 else
+            f"user namespaces are unavailable: {bwrap} --unshare-all failed: {failure_tail(probe.stderr)}")
+
+
+def run_sandboxed(argv: list[str], *, timeout: int, cwd: Path, writable: Sequence[Path],
+                  readable: Sequence[Path], env: dict[str, str],
+                  ) -> tuple[subprocess.CompletedProcess[str], int | None, int | None]:
+    """`argv` in the sandbox (`sandboxed`), between reads of the oom_kill counter, as
+    `run_gate_step`. Only a status bubblewrap reports for the command it started is the command's:
+    bubblewrap's own failure (it exits 1 too) is the runner's, raised, never red."""
+    bwrap = shutil.which(BWRAP)
+    if bwrap is None:
+        raise GateCouldNotRun(f"{BWRAP} (bubblewrap) is not installed; the tests step never runs unsandboxed",
+                              "gate_step_failed", step="tests")
+    read, write = os.pipe()
+    try:
+        command = sandboxed(argv, cwd=cwd, writable=writable, readable=readable, env=env,
+                            status_fd=write, bwrap=bwrap)
+        before = oom_kill_count()
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False,
+                                    env={"PATH": os.environ.get("PATH", os.defpath)}, pass_fds=(write,))
+        finally:
+            os.close(write)
+        after = oom_kill_count()
+        status = os.read(read, 65536).decode(errors="replace")
+    finally:
+        os.close(read)
+    codes = [event["exit-code"] for event in json_sequence(status, BWRAP_STATUS)[0] if "exit-code" in event]
+    if not codes or not isinstance(codes[-1], int):
+        raise GateCouldNotRun("the sandbox could not start the step: " + failure_tail(result.stderr),
+                              "gate_step_failed", step="tests")
+    return subprocess.CompletedProcess(argv, codes[-1], result.stdout, result.stderr), before, after
+
+
+def ruff_config_changed(base: str, changed: Sequence[str]) -> list[str]:
+    """The changed files that carry ruff configuration the draft altered: any `ruff.toml` or
+    `.ruff.toml`, and any `pyproject.toml` whose `[tool.ruff]` differs from the base's. Lint is
+    judged by the trusted base's configuration, so a draft cannot loosen what judges it."""
+    def ruff_table(rev: str, path: str) -> object:
+        try:
+            text = command(["git", "show", f"{rev}:{path}"])
+        except subprocess.CalledProcessError:
+            return None
+        try:
+            return cast(Json, tomllib.loads(text).get("tool") or {}).get("ruff")
+        except tomllib.TOMLDecodeError:
+            return "invalid"
+    return [path for path in changed if Path(path).name in RUFF_CONFIG_FILES or (
+        Path(path).name == "pyproject.toml" and ruff_table(base, path) != ruff_table("HEAD", path))]
 
 
 @dataclass
 class GateRunner:
     """Execute a repository's gate. Its `tests` step runs the repository's own checks on the draft
-    (`checks`), in a virtualenv of its own that `uv` installs the draft into, from the draft's own
-    `pyproject.toml` and its `dev` extra, with uv's cache and any Python it fetches under `cache`."""
+    (`checks`) in a bubblewrap sandbox, in a virtualenv of its own (`install`), with uv's cache and
+    any Python it fetches under `cache`."""
 
     cache: Path
     uv: Path
@@ -349,29 +449,51 @@ class GateRunner:
         """Run the selected checks in gate order and report the first finding. `tests` runs, over
         the draft's changed Python files, ruff where the repository configures it at its trusted base
         and pytest on the tests they touch (`touched_tests`); a draft that changes neither runs
-        nothing."""
+        nothing, and one that changes ruff's configuration is red."""
         if patterns and (found := publication_findings(diff(base, "HEAD", "--no-ext-diff", "-U0"), patterns)):
             return red("publication", "an added line carries a private deployment fact", found[:5])
-        changed = [path for path in self.changed_paths(base, "HEAD", diff_filter="d")
-                   if path.endswith(".py")] if "tests" in wanted else []
-        if changed:
+        changed = self.changed_paths(base, "HEAD", diff_filter="d") if "tests" in wanted else []
+        python = [path for path in changed if path.endswith(".py")]
+        if python:
             repository = declared(base)
-            lint = changed if repository.ruff else []
-            tests = touched_tests(changed, lambda path: Path(path).is_file(), roots)
+            if repository.ruff and (loosened := ruff_config_changed(base, changed)):
+                return red("tests", "the draft changes the ruff configuration that judges it; lint runs "
+                           "under the base's configuration, so revert: " + ", ".join(loosened),
+                           ["ruff configuration"])
+            lint = python if repository.ruff else []
+            tests = touched_tests(python, lambda path: Path(path).is_file(), roots)
             if (lint or tests) and (found := self.checks(repository.python, lint, tests)):
                 return found
         return passed([s for s in ("publication", "credentials", "tests") if s in wanted])
 
+    def readable(self, interpreter: Path) -> list[Path]:
+        """What a sandboxed command reads beyond the system directories: the release (its uv and
+        ruff) and the installation the virtualenv's interpreter links to."""
+        paths = {Path(sys.prefix).resolve(), self.uv.resolve(), self.ruff.resolve(),
+                 interpreter.resolve().parent.parent}
+        return sorted(p for p in paths if not any(p.is_relative_to(d) for d in SYSTEM_DIRS))
+
     def install(self, venv: Path, python: str) -> Path:
-        """The draft installed, editable with its `dev` extra, into a new virtualenv at `venv` on the
-        declared `python` ("" for uv's choice); returns its interpreter. Fails closed as the
-        runner's: an environment that cannot be made is a gate that could not run."""
+        """The draft installed into a new virtualenv at `venv` on the declared `python` ("" for uv's
+        choice); returns its interpreter. Its dependencies (the `dev` extra included) and build
+        backend are installed outside the sandbox from wheels only (`--no-build`), from the static
+        `pyproject.toml`, so no code of the draft or its dependencies runs where the network is;
+        the draft is then built and installed offline inside it. Fails closed as the runner's."""
+        tree = Path.cwd()
+        try:
+            project = tomllib.loads((tree / "pyproject.toml").read_text())
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+            raise GateCouldNotRun("the draft has no readable pyproject.toml to install", "gate_step_failed",
+                                  step="tests") from exc
+        build = cast(Json, project.get("build-system") or {}).get("requires", ["setuptools>=40.8.0"])
+        extras = cast(Json, cast(Json, project.get("project") or {}).get("optional-dependencies") or {})
         env = {**child_environment(INDEX_ENVIRONMENT), "UV_CACHE_DIR": str(self.cache / "uv"),
                "UV_PYTHON_INSTALL_DIR": str(self.cache / "python")}
         interpreter = venv / "bin" / "python"
         for argv in ([str(self.uv), "venv", "--quiet", *(["--python", python] if python else []), str(venv)],
-                     [str(self.uv), "pip", "install", "--quiet", "--python", str(interpreter),
-                      "--editable", ".[dev]"]):
+                     [str(self.uv), "pip", "install", "--quiet", "--no-build", "--python", str(interpreter),
+                      "-r", "pyproject.toml", *(["--extra", "dev"] if "dev" in extras else []),
+                      *[str(r) for r in cast(list[object], build)]]):
             try:
                 made = subprocess.run(argv, capture_output=True, text=True, timeout=INSTALL_SECONDS,
                                       check=False, env=env)
@@ -382,30 +504,49 @@ class GateRunner:
                 why = failure_tail(made.stderr + made.stdout)
                 raise GateCouldNotRun(f"the draft's environment could not be installed: {why}",
                                       "gate_step_failed", step="tests")
+        build_offline = [str(self.uv.resolve()), "pip", "install", "--quiet", "--offline", "--no-deps",
+                         "--no-build-isolation", "--python", str(interpreter), "."]
+        self.inside(venv, interpreter, build_offline, timeout=INSTALL_SECONDS,
+                    name="the draft could not be built offline", environment_only=True)
         return interpreter
 
+    def inside(self, venv: Path, interpreter: Path, argv: list[str], *, timeout: int, name: str,
+               environment_only: bool = False,
+               ) -> tuple[subprocess.CompletedProcess[str], int | None, int | None]:
+        """`argv` in the sandbox with only the draft's checkout and its virtualenv writable. When
+        `environment_only`, any failure is an environment failure; else the caller judges it."""
+        env = {**SANDBOX_ENVIRONMENT, "VIRTUAL_ENV": str(venv),
+               "PATH": f"{interpreter.parent}:/usr/local/bin:/usr/bin:/bin"}
+        try:
+            ran = run_sandboxed(argv, timeout=timeout, cwd=Path.cwd(), writable=[Path.cwd(), venv],
+                                readable=self.readable(interpreter), env=env)
+        except subprocess.TimeoutExpired as exc:
+            raise GateCouldNotRun(f"{name} did not finish in {timeout}s", "gate_step_failed",
+                                  step="tests") from exc
+        if environment_only and ran[0].returncode:
+            raise GateCouldNotRun(f"{name}: " + failure_tail(ran[0].stderr + ran[0].stdout),
+                                  "gate_step_failed", step="tests")
+        return ran
+
     def checks(self, python: str, lint: list[str], tests: list[str]) -> Json | None:
-        """The repository's own checks on the draft in its own environment (`install`): `ruff check`
-        on `lint` (the environment's ruff when the `dev` extra installs one, else the release's),
-        then pytest on `tests`, collection errors included. The first red one is the step's red
-        document, its masked output tail for the writer to repair; None when every one passes."""
+        """The repository's own checks on the draft, sandboxed in its own environment (`install`):
+        `ruff check` on `lint` (the environment's ruff when the `dev` extra installs one, else the
+        release's), then pytest on `tests`, collection errors included. The first red one is the
+        step's red document, its masked output tail for the writer to repair; None when every one
+        passes."""
         self.cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="venv-", dir=self.cache) as directory:
-            interpreter = self.install(Path(directory), python)
-            ruff = interpreter.parent / "ruff"
-            env = {**child_environment(), "VIRTUAL_ENV": directory, "PIP_NO_INDEX": "1", "UV_OFFLINE": "1",
-                   "PATH": os.pathsep.join((str(interpreter.parent), os.environ.get("PATH", os.defpath)))}
-            runs = ([("ruff check", [str(ruff if ruff.is_file() else self.ruff), "check", "--no-cache",
+            venv = Path(directory)
+            interpreter = self.install(venv, python)
+            own = interpreter.parent / "ruff"
+            ruff = own if own.is_file() else self.ruff.resolve()
+            runs = ([("ruff check", [str(ruff), "check", "--no-cache",
                                      "--force-exclude", *lint])] if lint else []) + (
                 [("pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
                              "--continue-on-collection-errors", *tests])] if tests else [])
             for check, argv in runs:
-                try:
-                    result, oom_before, oom_after = run_gate_step(
-                        argv, timeout=CHECK_SECONDS, cwd=None, env=env)
-                except subprocess.TimeoutExpired as exc:
-                    raise GateCouldNotRun(f"{check} did not finish in {CHECK_SECONDS}s", "gate_step_failed",
-                                          step="tests") from exc
+                result, oom_before, oom_after = self.inside(venv, interpreter, argv, timeout=CHECK_SECONDS,
+                                                            name=check)
                 output = result.stdout + result.stderr
                 if result.returncode:
                     self.refuse_runtime_download("tests", output)
