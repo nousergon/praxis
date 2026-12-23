@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 from collections.abc import Collection, Iterator, Mapping
+from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, cast
 
@@ -140,6 +141,11 @@ def issue_form(body: str, repo: str) -> dict[str, object]:
 
 
 
+def declared_paths(form: Mapping[str, object]) -> list[str]:
+    """The file paths a form declares (`issue_form`)."""
+    return [str(file["path"]) for file in cast(list[dict[str, object]], form["files"])]
+
+
 def replacement_form(record: Replacement) -> dict[str, object]:
     """Project the immutable replacement rather than its editable tracker rendering."""
     spec = record.specification()
@@ -203,16 +209,25 @@ def _lines(text: str) -> Iterator[str]:
     yield from (" ".join(line.split()) for line in text.splitlines() if line.strip())
 
 
+def _holds(own: Collection[str], path: str) -> bool:
+    """Whether a repository with the files `own` holds `path`: a file, a glob over its files, a folder,
+    or a new name in a folder it has."""
+    folder = path.rstrip("/").rpartition("/")[0] + "/"
+    return any(found == path or found.startswith(folder) or fnmatchcase(found, path) for found in own)
+
+
 def foreign_repository(body: str, *, target: str, readable: Collection[str], repo_org: str,
-                       known: Collection[str]) -> tuple[str, str] | None:
+                       known: Collection[str], own: Collection[str]) -> tuple[str, str] | None:
     """The first repository other than `target` and the `readable` ones that the issue names (see
     `GITHUB_URL`), with the line that names it, or None. A writer reads only the target's checkout,
     so code it is told to port or call from elsewhere is out of its reach. `known` holds the full
-    names of the operator's repositories, whose short names lead a path. Comments, code blocks, and
+    names of the operator's repositories, whose short names lead a path. `own` holds the target's files:
+    a path among them is its own, though its folder has a repository's name (2026-12-23: an issue
+    naming a config folder of its own repository was refused). Comments, code blocks, and
     the Repo and Blocked-by lines are not read."""
     allowed = {name.lower() for repo in (target, *readable) for name in (repo, repo.rsplit("/", 1)[-1])}
     short = sorted({repo.rsplit("/", 1)[-1].lower() for repo in known} - allowed, key=len, reverse=True)
-    pathed = (re.compile(r"(?<![\w./-])(" + "|".join(map(re.escape, short)) + r")/[\w.*-]", re.I)
+    pathed = (re.compile(r"(?<![\w./-])(" + "|".join(map(re.escape, short)) + r")/[\w.*-][\w./*-]*", re.I)
               if short else None)
     org = re.compile(r"(?<![\w./-])" + re.escape(repo_org) + r"/([A-Za-z0-9_.-]+)", re.I)
     for line in _lines(_metadata_text(body)):
@@ -222,7 +237,8 @@ def foreign_repository(body: str, *, target: str, readable: Collection[str], rep
                  if m[3] not in CONTEXT_PAGES]
         named += [f"{repo_org}/{m[1].rstrip('.')}" for m in org.finditer(line)
                   if not line[m.end():].startswith("#")]
-        named += [m[1] for m in pathed.finditer(line)] if pathed else []
+        named += ([m[1] for m in pathed.finditer(line) if not _holds(own, m[0].rstrip("."))]
+                  if pathed else [])
         for repo in named:
             if repo.lower() not in allowed and repo.rsplit("/", 1)[-1].lower() not in allowed:
                 return repo, line

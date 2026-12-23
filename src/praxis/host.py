@@ -119,6 +119,8 @@ from praxis.sweep_day import SweepCalendar
 DSN_ENV = "PRAXIS_DSN"
 #: The environment variable that carries the GitHub token to the runner's GitHub steps.
 TOKEN_ENV = "PRAXIS_GITHUB_TOKEN"
+#: The environment variables a person's or a workflow's own GitHub token is read from (`issue check`).
+CALLER_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN")
 #: The environment variable naming the host configuration when `--config` is not given.
 CONFIG_ENV = "PRAXIS_CONFIG"
 #: Directories under `state_root` the landing gate shares with the runner: its run spool (the
@@ -522,11 +524,15 @@ def repo_transport(config: HostConfigSpec, repo: str) -> github.Transport:
     return github.http_transport(token(config, PUSH_MODE, repo), api=config.get("github_api", github.API))
 
 
-def redline_policy(config: HostConfigSpec) -> policy.PolicyReader:
+#: Opens a routed repository's GitHub transport: `repo_transport`'s App token, or a caller's own.
+Connect = Callable[[HostConfigSpec, str], github.Transport]
+
+
+def redline_policy(config: HostConfigSpec, connect: Connect | None = None) -> policy.PolicyReader:
     def read(repo: str, base: str) -> policy.RedLinePolicy:
         route = config["routes"][repo]
         try:
-            transport = repo_transport(config, repo)
+            transport = (connect or repo_transport)(config, repo)
         except Exception as exc:  # noqa: BLE001 - unavailable App grants fail closed as policy inputs.
             reason = f"red-line policy transport unavailable ({type(exc).__name__})"
             raise policy.Unavailable(reason) from None
@@ -535,11 +541,11 @@ def redline_policy(config: HostConfigSpec) -> policy.PolicyReader:
     return read
 
 
-def branch_policy(config: HostConfigSpec, repo: str) -> policy.RedLinePolicy:
+def branch_policy(config: HostConfigSpec, repo: str, connect: Connect | None = None) -> policy.RedLinePolicy:
     """Resolve a route's current base once for work that has no pull request yet."""
     branch = config["routes"][repo].get("base", "main")
     try:
-        transport = repo_transport(config, repo)
+        transport = (connect or repo_transport)(config, repo)
         answer = transport("GET", f"/repos/{repo}/branches/{quote(branch, safe='')}", None)
     except Exception as exc:  # noqa: BLE001 - an unreadable branch must refuse before drafting.
         reason = f"red-line target base unavailable ({type(exc).__name__})"
@@ -550,7 +556,7 @@ def branch_policy(config: HostConfigSpec, repo: str) -> policy.RedLinePolicy:
     if not isinstance(base, str) or not records.SHA.fullmatch(base):
         problem = "invalid revision"
         raise policy.Unavailable(f"red-line target base unavailable ({problem})")
-    return redline_policy(config)(repo, base)
+    return redline_policy(config, connect)(repo, base)
 
 
 def authorize(config: HostConfigSpec, payload: dict[str, Any]) -> dict[str, Any]:
@@ -626,6 +632,31 @@ def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake
         drafters=intake_drafters(config, datetime.now(UTC), reviewed=False),
         generated_files=config["runner"].get("issue_spec", {}).get("generated_files", {}),
         readable_repos=frozenset(settings.get("readable_repos", ())))
+
+
+def issue_check(config: HostConfigSpec, body: str, *, title: str, labels: Sequence[str],
+                checkouts: Path | None) -> dict[str, Any]:
+    """Whether intake would admit an issue with this text (`intake.check`), for whoever is about to file
+    it. It needs no host: the repository the issue names is read from `checkouts` (its clones, by name)
+    or cloned with the caller's own Git credentials, and its red-line policy with the caller's
+    GitHub token (`CALLER_TOKENS`)."""
+    token = next((value for name in CALLER_TOKENS if (value := os.environ.get(name))), None)
+    if token is None:
+        raise Refusal(f"set {' or '.join(CALLER_TOKENS)}: the red-line policy is read from GitHub")
+    transport = github.http_transport(token, api=config.get("github_api", github.API))
+    classify = policy.issue_classifier(
+        lambda repo: branch_policy(config, repo, lambda _config, _repo: transport))
+    with tempfile.TemporaryDirectory() as scratch:
+        root = checkouts or Path(scratch)
+        settings = intake_config(config, classify)
+        settings = replace(settings, checkouts={repo: root / repo.split("/")[1] for repo in config["routes"]})
+        named = issue_spec.repo_lines(body, repo_org=settings.repo_org)
+        for repo, path in settings.checkouts.items():
+            if named == {path.name} and not path.exists():
+                subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--branch",
+                                config["routes"][repo].get("base", "main"), checkout_url(repo), str(path)],
+                               check=True, capture_output=True, timeout=intake.BASE_FETCH_SECONDS)
+        return intake.check(settings, body, title=title, labels=labels)
 
 
 def drafts(document: dict[str, Any], lane: str) -> bool:
@@ -1152,6 +1183,12 @@ def command_parser() -> argparse.ArgumentParser:
     steps = parser.add_subparsers(dest="step", required=True)
     config_step = steps.add_parser("config", help="validate, render or describe the host configuration")
     config_step.add_argument("action", choices=("check", "render", "schema"))
+    issue_step = steps.add_parser("issue", help="whether intake would admit an issue, before it is filed")
+    issue_step.add_argument("action", choices=("check",))
+    issue_step.add_argument("body", type=Path, help="the issue's text, or - for standard input")
+    issue_step.add_argument("--title", default="")
+    issue_step.add_argument("--label", action="append", default=[], help="a label it will carry; repeatable")
+    issue_step.add_argument("--checkouts", type=Path, help="clones of the routed repositories, by name")
     steps.add_parser("serve", help="the always-on service: worker slots, the intake tick and the beat")
     work_step = steps.add_parser("work", help="one worker slot (started by serve)")
     work_step.add_argument("--lane", required=True)
@@ -1212,6 +1249,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         # One home for the region: every AWS client here and in each child reads it from this.
         region = load(path)["region"]
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = region
+    if args.step == "issue":
+        try:
+            body = sys.stdin.read() if str(args.body) == "-" else args.body.read_text(encoding="utf-8")
+            result = issue_check(load(path), body, title=args.title, labels=args.label,
+                                 checkouts=args.checkouts)
+        except Exception as exc:  # noqa: BLE001 - no answer is not a refusal: it has its own status.
+            print(json.dumps({"step": args.step, "error": failure_summary(exc)}), file=sys.stderr)
+            return 2
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["accepted"] else 1
     if args.step == "deploy" and args.contract:
         return deploy.describe(load(path)["heartbeat_metric"]["namespace"], args.alarm)
     if args.step == "deploy":

@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.review_policy import COMPLEXITY_LABEL_PREFIX
@@ -22,8 +22,20 @@ from praxis import github, issue_spec
 from praxis.credit_tools import over_cap
 from praxis.ledger import AdmissionReason, Ledger, last_review
 from praxis.ledger import retry_spent as retry_spent
-from praxis.process import locked, masked
-from praxis.records import COMPLEXITIES, KEY, REPO, Complexity, Issue, Mark, ReplacementRefused
+from praxis.models import takes
+from praxis.process import Refusal, locked, masked
+from praxis.records import (
+    COMPLEXITIES,
+    KEY,
+    REPO,
+    VISIBILITIES,
+    Complexity,
+    Issue,
+    Mark,
+    Replacement,
+    ReplacementRefusal,
+    ReplacementRefused,
+)
 
 REQUEUE_REASON = "requeued at once after a failed attempt, with its failure note; issue still ready"
 STALE_NEEDS_FIX = "stale needs_fix"
@@ -274,17 +286,18 @@ def validate_contract(
     return contract, list(surface)
 
 
-def reachable(body: str, repo: str, config: Config) -> None:
+def reachable(body: str, repo: str, config: Config, own: Collection[str]) -> None:
     """Refuse an issue whose work its writer cannot reach from the pull request: one that names a
     repository the writer cannot read (`issue_spec.foreign_repository`: neither the target nor a
     configured readable repository), or whose acceptance needs a result outside the pull request
-    (`issue_spec.acceptance_outside_pull_request`). Both are read from the issue text by fixed rules,
+    (`issue_spec.acceptance_outside_pull_request`). `own` holds the target's files, declared ones
+    included. Both are read from the issue text by fixed rules,
     before any writer starts (2026-12-23: two items ended spec_blocked from both writers within
     minutes: one was told to port a module from another repository, one needed a reader that lives
     in another)."""
     known = {*config.checkouts, *config.excluded_targets, config.tracker}
     if named := issue_spec.foreign_repository(body, target=repo, readable=config.readable_repos,
-                                              repo_org=config.repo_org, known=known):
+                                              repo_org=config.repo_org, known=known, own=own):
         raise ContractRefused("issue_foreign_repository", f"{named[0]}: {named[1]}")
     if line := issue_spec.acceptance_outside_pull_request(body):
         raise ContractRefused("issue_acceptance_outside_pull_request", line)
@@ -363,11 +376,12 @@ def intake_row(
         if name in {configured.rsplit("/", 1)[-1] for configured in config.checkouts}:
             return f"Repo checkout missing: {name}"
         return f"Repo not targetable: {name}"
-    reachable(body, repo, config)
-    contract, files = validate_contract(
-        issue_spec.issue_form(body, repo), config,
-        base_paths or (lambda target: git_base_paths(config, target)), cited=issue_spec.cited_paths(body),
-    )
+    def read(target: str) -> frozenset[str]:
+        return base_paths(target) if base_paths else git_base_paths(config, target)
+
+    form = issue_spec.issue_form(body, repo)
+    reachable(body, repo, config, read(repo) | set(issue_spec.declared_paths(form)))
+    contract, files = validate_contract(form, config, read, cited=issue_spec.cited_paths(body))
     candidate = contract.ledger_item(config.tracker_key, number, complexity, files)
     if config.unpushable and any(path.startswith(config.unpushable) for path in candidate.files):
         return "workflow files: the runner cannot push them"
@@ -401,8 +415,31 @@ def intake_row(
     return replace(candidate, defaults=defaults, priority=priority)
 
 
+class Stored(Protocol):
+    """What admission asks of stored state: `Ledger` for a pass, `Unstored` for an issue not filed yet."""
+
+    def replacements(self, keys: list[str], /) -> Mapping[str, Replacement | ReplacementRefusal]: ...
+
+    def undraftable(self, issue: Issue, drafters: Sequence[Mapping[str, Any]], /,
+                    ) -> dict[str, Any] | None: ...
+
+
+class Unstored:
+    """No ledger: no replacement record exists, and no publication verdict, so an item is undraftable
+    only when no row takes it at either visibility (`Ledger.undraftable` reads a missing verdict the
+    same way, by the same rule: `models.takes`)."""
+
+    def replacements(self, keys: list[str], /) -> dict[str, Replacement | ReplacementRefusal]:
+        return dict.fromkeys(keys, "record_missing")
+
+    def undraftable(self, issue: Issue, drafters: Sequence[Mapping[str, Any]], /) -> dict[str, Any] | None:
+        taken = any(takes(row, issue.complexity, visibility, issue.marks)
+                    for row in drafters for visibility in VISIBILITIES)
+        return None if taken else issue.specification()
+
+
 def _classify(
-    candidate: Issue, issue: Mapping[str, Any], config: Config, ledger: Ledger,
+    candidate: Issue, issue: Mapping[str, Any], config: Config, ledger: Stored,
     targets: Mapping[str, Path], frozen: Mapping[str, frozenset[str]],
     base_paths: Callable[[str], frozenset[str]],
 ) -> Issue | str:
@@ -438,7 +475,7 @@ def _classify(
     return replace(candidate, marks=marks)
 
 
-def claimable(candidate: Issue, config: Config, ledger: Ledger, undraftable: dict[str, int]) -> None:
+def claimable(candidate: Issue, config: Config, ledger: Stored, undraftable: dict[str, int]) -> None:
     """Refuse an item no configured lane may ever claim (`Ledger.undraftable`), recording it in
     `undraftable` by `<item> <reason> <complexity> marks=<marks>`: `no_drafter` when no drafter's own
     row takes it, else `no_reviewer` (a drafter may, but no reviewer of another family may see it at
@@ -452,6 +489,88 @@ def claimable(candidate: Issue, config: Config, ledger: Ledger, undraftable: dic
     marks = ",".join(stranded.get("marks") or []) or "none"
     undraftable[f"{candidate.repo}#{candidate.issue} {why} {stranded.get('complexity')} marks={marks}"] = 1
     raise ContractRefused(why)
+
+
+def judge(
+    issue: Mapping[str, Any], config: Config, ledger: Stored, targets: dict[str, Path],
+    open_blockers: Collection[int], released: Collection[int], frozen: Mapping[str, frozenset[str]],
+    base_paths: Callable[[str], frozenset[str]], undraftable: dict[str, int],
+) -> Issue | str:
+    """THE admission answer for one issue, for a pass (`intake`) and for an issue not filed yet
+    (`check`): the item to admit, or why not, as a reason or a raised error (`refused_as`)."""
+    candidate = intake_row(issue, config, targets, open_blockers, released, frozen, base_paths)
+    if isinstance(candidate, Issue):
+        candidate = _classify(candidate, issue, config, ledger, targets, frozen, base_paths)
+    if isinstance(candidate, Issue):
+        claimable(candidate, config, ledger, undraftable)
+    return candidate
+
+
+UNREADABLE_CHECKOUT = "target checkout unreadable"
+#: The refusals that say nothing about the issue: its repository could not be read.
+NOT_THE_ISSUE = frozenset({UNREADABLE_CHECKOUT, "base_fetch_failed"})
+
+
+def refused_as(error: OSError | subprocess.SubprocessError | ValueError) -> str:
+    """The refusal an error raised while judging or admitting one issue counts as."""
+    if isinstance(error, ContractRefused):
+        return error.code
+    if isinstance(error, (OSError, subprocess.SubprocessError)):
+        return UNREADABLE_CHECKOUT
+    if isinstance(error, ReplacementRefused):
+        return "invalid replacement specification"
+    return "invalid specification"
+
+
+def _frozen(config: Config, targets: Mapping[str, Path]) -> dict[str, frozenset[str]]:
+    listed = config.frozen_list
+    return {} if listed is None else {repo: frozen_paths(root, listed) for repo, root in targets.items()}
+
+
+def _base_reader(config: Config) -> Callable[[str], frozenset[str]]:
+    """Each repository's base paths, fetched once per pass; a failed fetch refuses that repository's
+    issues this pass rather than reading a stale base."""
+    trees: dict[str, frozenset[str] | None] = {}
+
+    def base_paths(repo: str) -> frozenset[str]:
+        if repo not in trees:
+            try:
+                fetch_base(config, repo)
+            except (OSError, subprocess.SubprocessError):
+                trees[repo] = None
+            else:
+                trees[repo] = git_base_paths(config, repo)
+        tree = trees[repo]
+        if tree is None:
+            raise ContractRefused("base_fetch_failed")
+        return tree
+
+    return base_paths
+
+
+def check(config: Config, body: str, *, title: str = "", labels: Sequence[str] = ()) -> dict[str, Any]:
+    """What a pass would answer for an issue with this text and these labels once it is labelled
+    ready (`judge`), before anyone files it. An open blocker only delays an issue, so the answer names
+    the blockers and judges the rest. Raises `Refusal` when the repository could not be read."""
+    issue = {"number": 1, "state": "open", "title": title, "body": body,
+             "labels": [{"name": name} for name in (config.ready_label, *labels)]}
+    targets = {repo: root for repo, root in config.checkouts.items() if (root / ".git").exists()}
+    detail = ""
+    try:
+        found = judge(issue, config, Unstored(), targets, (), (), _frozen(config, targets),
+                      _base_reader(config), {})
+        if isinstance(found, Issue):
+            found = found.validate()
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        found = refused_as(error)
+        detail = error.detail if isinstance(error, ContractRefused) else ""
+    if isinstance(found, str):
+        if found in NOT_THE_ISSUE:
+            raise Refusal(f"the issue could not be checked: {found}")
+        return {"accepted": False, "code": found, "detail": detail}
+    return {"accepted": True, "repo": found.target_repo, "complexity": found.complexity,
+            "marks": list(found.marks), "files": list(found.files),
+            "blocked_by": sorted(issue_spec.blockers(body, tracker_key=config.tracker_key))}
 
 
 def refresh_held(ledger: Ledger, fresh: Mapping[tuple[str, int], dict[str, Any]]) -> int:
@@ -476,8 +595,7 @@ def intake(
 
     targets = {repo: root for repo, root in config.checkouts.items() if (root / ".git").exists()}
     try:
-        frozen = ({repo: frozen_paths(root, config.frozen_list) for repo, root in targets.items()}
-                  if config.frozen_list is not None else {})
+        frozen = _frozen(config, targets)
     except (OSError, UnicodeError):
         return {"frozen path list unreadable": 1}
 
@@ -491,23 +609,7 @@ def intake(
                      if n in ready or issue_open(transport, config.tracker, n)}
     counts: Counter[str] = Counter()
     contract_refusals: Counter[AdmissionReason] = Counter()
-    # One fetch per repository per pass; a failed fetch refuses that repository's issues this pass
-    # rather than reading a stale base.
-    trees: dict[str, frozenset[str] | None] = {}
-
-    def base_paths(repo: str) -> frozenset[str]:
-        if repo not in trees:
-            try:
-                fetch_base(config, repo)
-            except (OSError, subprocess.SubprocessError):
-                trees[repo] = None
-            else:
-                trees[repo] = git_base_paths(config, repo)
-        tree = trees[repo]
-        if tree is None:
-            raise ContractRefused("base_fetch_failed")
-        return tree
-
+    base_paths = _base_reader(config)
     keys: list[tuple[str, int]] = []
     fresh: dict[tuple[str, int], dict[str, Any]] = {}
     refused: dict[tuple[str, int], str] = {}
@@ -516,22 +618,15 @@ def intake(
         key = (config.tracker_key, issue["number"])
         written = ""
         try:
-            candidate = intake_row(issue, config, targets, open_blockers, released, frozen, base_paths)
+            candidate = judge(issue, config, ledger, targets, open_blockers, released, frozen, base_paths,
+                              undraftable)
             if isinstance(candidate, Issue):
-                candidate = _classify(candidate, issue, config, ledger, targets, frozen, base_paths)
-            if isinstance(candidate, Issue):
-                claimable(candidate, config, ledger, undraftable)
                 written = ledger.admit(candidate, adopt_ready=True)
-        except ContractRefused as refusal:
-            candidate = refusal.code
-            contract_refusals[refusal.code] += 1
-            refused[key] = refusal.reason
-        except (OSError, subprocess.SubprocessError):
-            candidate = "target checkout unreadable"
-        except ReplacementRefused:
-            candidate = "invalid replacement specification"
-        except ValueError:
-            candidate = "invalid specification"
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            candidate = refused_as(error)
+            if isinstance(error, ContractRefused):
+                contract_refusals[error.code] += 1
+                refused[key] = error.reason
         if isinstance(candidate, str):
             counts[candidate] += 1
             refused.setdefault(key, candidate)
