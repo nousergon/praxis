@@ -14,7 +14,8 @@ from test_runner_ledger import ledger as ledger
 from praxis import github, intake, issue_spec, metrics, records
 from praxis.credit_tools import FILE_CAP_BYTES
 from praxis.ledger import ENGINE, AdmissionReason, Ledger
-from praxis.records import Acceptance, Issue, MetricsSpec, ProposedIssue, Replacement
+from praxis.process import Refusal
+from praxis.records import Acceptance, Issue, Mark, MetricsSpec, ProposedIssue, Replacement
 
 TRACKER = "example/tracker"
 TARGET = "example/project"
@@ -589,6 +590,100 @@ def test_issue_references_the_target_and_readable_repositories_do_not_refuse_an_
     config = replace(config, readable_repos=frozenset({"example/shared"}))
     body = BODY.replace("Repo: project", "Repo: project\nBlocked by: example/other#2") + "\n\n" + line
     assert run(config, ledger, listing(ready(body=body)))["admitted"] == 1
+
+
+def test_a_failed_base_fetch_does_not_hide_a_refusal_the_text_alone_decides(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """Else one failed fetch would change the reason of a withdrawn issue and back, and post its stop
+    notice again each time."""
+    git(config.checkouts[TARGET], "remote", "set-url", "origin", "file:///nowhere")
+    line = "Port `check()` from https://github.com/someone/library/blob/main/x.py."
+    assert run(config, ledger, listing(ready(body=BODY + "\n\n" + line)))["issue_foreign_repository"] == 1
+
+
+@pytest.mark.parametrize(("line", "admitted"), [
+    ("`tracker/edge/config.yaml` keeps its name.", True),
+    ("Every `tracker/*/config.yaml`, and tracker/edge.", True),
+    ("Leave tracker/edge/other.yaml out: open work adds it.", True),
+    ("Mirror the reader in `tracker/scripts/read.py`.", False),
+])
+def test_a_folder_of_the_target_named_like_another_repository_is_its_own(
+    config: intake.Config, ledger: Ledger, line: str, admitted: bool,
+) -> None:
+    """2026-12-23: a configuration repository keeps one folder per product, named like the product's
+    repository, and an issue naming its own files there was refused as needing that repository. A
+    path in a folder the target does not have is still the other repository's."""
+    root = config.checkouts[TARGET]
+    (root / "tracker/edge").mkdir(parents=True)
+    (root / "tracker/edge/config.yaml").touch()
+    git(root, "add", "tracker")
+    git(root, "commit", "-qm", "product folder")
+    git(root, "push", "-q", "origin", "main")
+    counts = run(config, ledger, listing(ready(body=BODY + "\n\n" + line)))
+    assert counts.get("admitted", 0) == int(admitted)
+    assert counts.get("issue_foreign_repository", 0) == int(not admitted)
+
+
+@pytest.mark.parametrize(("line", "admitted"), [
+    ("The new file holds the settings.", True),
+    ("Mirror the reader in `tracker/scripts/read.py`.", False),
+])
+def test_declaring_a_new_file_does_not_make_the_code_to_port_the_targets_own(
+    config: intake.Config, ledger: Ledger, line: str, admitted: bool,
+) -> None:
+    """A new product folder may have a repository's name, so its declaration is no refusal. Prose that
+    names the same path is judged by the base alone: it may be the other repository's file."""
+    body = BODY.replace("- `src/app.py`", "- `src/app.py`\n- `tracker/scripts/read.py` (create)")
+    assert body != BODY
+    counts = run(config, ledger, listing(ready(body=body + "\n\n" + line)))
+    assert counts.get("admitted", 0) == int(admitted)
+    assert counts.get("issue_foreign_repository", 0) == int(not admitted)
+
+
+@pytest.mark.parametrize(("body", "labels"), [
+    (BODY, ()),
+    (BODY, ("complexity:high",)),
+    (BODY, ("gate:external",)),
+    (BODY.replace("- `pytest -q`", ""), ()),
+    (BODY.replace("src/app.py", "src/absent.py"), ()),
+    (BODY.replace("Works as described.", "After merge, the nightly job writes the report."), ()),
+    (BODY + "\n\nMirror the reader in `tracker/scripts/read.py`.", ()),
+    (BODY.replace("Repo: project", "Repo: elsewhere"), ()),
+    (BODY.replace("Works as described.", "Red line."), ()),
+    (issue_spec.refile_marker(9, "a" * 64), ()),
+])
+def test_the_check_before_filing_gives_the_answer_the_pass_gives(
+    config: intake.Config, ledger: Ledger, body: str, labels: tuple[str, ...],
+) -> None:
+    """A filer that asks first must never be told yes about an issue the pass then refuses, or no
+    about one it admits: both answers, code and detail included, come from `intake.judge`."""
+    def classify(_repo: str, _files: list[str], _title: str, text: str, _labels: list[str]) -> list[Mark]:
+        return [issue_spec.RED_LINE_MARK] if "Red line." in text else []
+
+    config = replace(config, classify=classify, claimable=(CHEAP, HIGH), drafters=(CHEAP, HIGH))
+    answer = intake.check(config, body, labels=labels)
+    run(config, ledger, listing(ready(1, body, *labels)))
+    found = ledger.get("tracker", 1)
+    assert answer["accepted"] is (found["stage"] == "ready")
+    if answer["accepted"]:
+        assert (answer["complexity"], answer["files"], answer["marks"]) == tuple(
+            found["specification"][name] for name in ("complexity", "files", "marks"))
+    else:
+        said = f"{answer['code']}: {answer['detail']}" if answer["detail"] else answer["code"]
+        assert found["reason"] == f"withdrawn: {said}"
+
+
+def test_the_check_names_open_work_an_issue_waits_for_and_does_not_refuse_it(config: intake.Config) -> None:
+    answer = intake.check(config, BODY + "\n\nBlocked by: #7")
+    assert answer["accepted"] is True and answer["blocked_by"] == [7]
+
+
+def test_an_unreadable_repository_is_no_answer_about_the_issue(config: intake.Config, tmp_path: Path) -> None:
+    """A filer rewrites a refused issue; a fetch that failed says nothing about its text."""
+    git(tmp_path, "remote", "set-url", "origin", str(tmp_path / "absent.git"))
+    with pytest.raises(Refusal, match="the issue could not be checked: base_fetch_failed"):
+        intake.check(config, BODY)
 
 
 @pytest.mark.reason("issue_acceptance_outside_pull_request")

@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
+from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, cast
 
@@ -203,29 +204,49 @@ def _lines(text: str) -> Iterator[str]:
     yield from (" ".join(line.split()) for line in text.splitlines() if line.strip())
 
 
+def _holds(own: Collection[str], path: str) -> bool:
+    """Whether a repository with the files `own` holds `path`: a file, a glob over its files, a folder,
+    or a new name in a folder it has."""
+    folder = path.rstrip("/").rpartition("/")[0] + "/"
+    return any(found == path or found.startswith(folder) or fnmatchcase(found, path) for found in own)
+
+
 def foreign_repository(body: str, *, target: str, readable: Collection[str], repo_org: str,
-                       known: Collection[str]) -> tuple[str, str] | None:
+                       known: Collection[str],
+                       own: Callable[[], Collection[str]]) -> tuple[str, str] | None:
     """The first repository other than `target` and the `readable` ones that the issue names (see
     `GITHUB_URL`), with the line that names it, or None. A writer reads only the target's checkout,
     so code it is told to port or call from elsewhere is out of its reach. `known` holds the full
-    names of the operator's repositories, whose short names lead a path. Comments, code blocks, and
-    the Repo and Blocked-by lines are not read."""
+    names of the operator's repositories, whose short names lead a path. Such a path is the target's own
+    when its base has it (`own` reads the base's files), as in a repository with a folder per product
+    named like the product's repository (2026-12-23: an issue naming its own files there was refused),
+    or when it is a declared file named in Files or Checks. A declared file proves nothing elsewhere:
+    prose may name the same path as the code to port. Everything the text alone decides is decided
+    before `own` is called, so a failed read never hides it. Comments, code blocks, and the Repo and
+    Blocked-by lines are not read."""
     allowed = {name.lower() for repo in (target, *readable) for name in (repo, repo.rsplit("/", 1)[-1])}
-    short = sorted({repo.rsplit("/", 1)[-1].lower() for repo in known} - allowed, key=len, reverse=True)
-    pathed = (re.compile(r"(?<![\w./-])(" + "|".join(map(re.escape, short)) + r")/[\w.*-]", re.I)
-              if short else None)
     org = re.compile(r"(?<![\w./-])" + re.escape(repo_org) + r"/([A-Za-z0-9_.-]+)", re.I)
-    for line in _lines(_metadata_text(body)):
-        if NAMING_LINES.match(line):
-            continue
+    lines = [line for line in _lines(_metadata_text(body)) if not NAMING_LINES.match(line)]
+    for line in lines:
         named = [f"{m[1]}/{m[2].removesuffix('.git')}" for m in GITHUB_URL.finditer(line)
                  if m[3] not in CONTEXT_PAGES]
         named += [f"{repo_org}/{m[1].rstrip('.')}" for m in org.finditer(line)
                   if not line[m.end():].startswith("#")]
-        named += [m[1] for m in pathed.finditer(line)] if pathed else []
         for repo in named:
             if repo.lower() not in allowed and repo.rsplit("/", 1)[-1].lower() not in allowed:
                 return repo, line
+    short = sorted({repo.rsplit("/", 1)[-1].lower() for repo in known} - allowed, key=len, reverse=True)
+    if not short:
+        return None
+    pathed = re.compile(r"(?<![\w./-])(" + "|".join(map(re.escape, short)) + r")/[\w.*-][\w./*-]*", re.I)
+    prepared, _ = _sections(body)
+    declared = set(file_paths(_entries(prepared.get("Files", ""))))
+    declaring = {line for name in ("Files", "Checks") for line in _lines(prepared.get(name, ""))}
+    for line in lines:
+        for match in pathed.finditer(line):
+            path = match[0].rstrip(".")
+            if not (line in declaring and path in declared) and not _holds(own(), path):
+                return match[1], line
     return None
 
 
