@@ -25,14 +25,15 @@ from praxis.github import UNAPPROVED_MERGE
 from praxis.ledger import (
     AGENT_JOB_FAILED,
     ENGINE,
+    FILES_BUSY,
     HOLD_UNCONFIRMED,
-    IN_FLIGHT_OVER,
     PROPOSAL_REFUSED,
     REASONS,
     SPEND_LINE_STOPPED,
     SPEND_SHARE_WAIT,
     Ledger,
     code,
+    review_text,
 )
 from praxis.records import METRICS, AlertCondition, MetricsSpec
 from praxis.sweep_day import run_headline
@@ -151,15 +152,12 @@ QUERIES = {
     #: Items parked because GitHub merged a pull request Praxis held for a person (`github.hold`).
     "unapproved_merges": """SELECT repo||'#'||issue item FROM praxis.issue_ledger
         WHERE engine=%s AND stage='needs_fix' AND starts_with(reason,%s) ORDER BY repo,issue""",
-    #: Each ready item `Ledger.claim` skips because an item in flight declares one of its Files (or
-    #: either declares none), with that blocker, its stage and when it entered that stage.
-    "files_busy": """SELECT c.repo||'#'||c.issue item, f.repo||'#'||f.issue blocker, f.stage,
-          coalesce((SELECT max((h->>'at')::timestamptz) FROM jsonb_array_elements(f.history) h
-            WHERE h->>'stage'=f.stage), f.updated_at) entered
-        FROM praxis.issue_ledger c JOIN praxis.issue_ledger f
-          ON """ + IN_FLIGHT_OVER.format(o="f", c="c") + """
-        WHERE c.engine=%s AND c.stage='ready' AND c.holder='' AND c.lease_until IS NULL
-        ORDER BY entered,item,blocker""",
+    #: Each ready item `Ledger.claim` skips because an item in flight writes one of its Files (or
+    #: either declares none), as `Ledger.hold_busy` recorded it on the item: its one home.
+    "files_busy": """SELECT repo||'#'||issue item, hold->>'blocker' blocker, hold->>'stage' stage,
+          hold->>'pull' pull, hold->'paths' paths, hold->>'since' since
+        FROM praxis.issue_ledger WHERE engine=%s AND stage='ready' AND hold->>'code'=%s
+        ORDER BY since,item""",
     "runner": """SELECT day, runner_metrics FROM praxis.sweep_day WHERE day<=%s
         AND runner_metrics IS NOT NULL ORDER BY day DESC LIMIT 1""",
     "line_spend": """SELECT coalesce(sum(cost_usd_estimate),0) usd,
@@ -177,8 +175,12 @@ PAGE_QUERIES = {
         ORDER BY day DESC LIMIT 14""",
     "run": """SELECT run_id, repo||'#'||issue AS item, lane, family, outcome, reason, turns, tokens_out,
         max_turn_tokens_out, max_request_tokens, cost_usd, call_count, red_line, lint_violations,
-        typing_violations, cost_gate_findings, started_at, ended_at FROM praxis.runs
-        WHERE kind='issue' AND source LIKE 'praxis-%%' ORDER BY started_at DESC LIMIT 60""",
+        typing_violations, cost_gate_findings, started_at, ended_at,
+        (SELECT h->'evidence'->'review_failure' FROM praxis.issue_ledger l, jsonb_array_elements(l.history) h
+          WHERE l.repo=r.repo AND l.issue=r.issue AND h->>'run'=r.run_id
+            AND h->'evidence' ? 'review_failure' LIMIT 1) review_failure
+        FROM praxis.runs r WHERE kind='issue' AND source LIKE 'praxis-%%'
+        ORDER BY started_at DESC LIMIT 60""",
     "policy": """SELECT * FROM praxis.model_policy WHERE policy_sha=(SELECT policy_sha
         FROM praxis.model_policy GROUP BY policy_sha ORDER BY max(written_at) DESC, policy_sha DESC LIMIT 1)
         ORDER BY model, visibility, complexity""",
@@ -325,12 +327,16 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         detail["unapproved_merges"] = ", ".join(r["item"] for r in merged[:5]) + "."
     # A read stamped after this pass's instant is no wait at all.
     out["pending_unread_seconds"] = max(0, round(cast(float, rows("unread", now, ENGINE)[0]["seconds"])))
-    busy = rows("files_busy", ENGINE)
-    out["files_busy"] = len({r["item"] for r in busy})
+    busy = rows("files_busy", ENGINE, FILES_BUSY)
+    out["files_busy"] = len(busy)
+    # How long the longest wait behind a busy file has lasted, so a wait no merge ends pages.
+    out["files_busy_oldest_minutes"] = minutes(now, busy[0]["since"]) if busy else 0
     if busy:
-        detail["files_busy"] = "; ".join(
-            f"{r['item']} waits on {r['blocker']} ({r['stage']}, {minutes(now, r['entered'])} min)"
-            for r in busy[:5]) + "."
+        detail["files_busy"] = detail["files_busy_oldest_minutes"] = "; ".join(
+            f"{r['item']} waits on {r['blocker']} ({r['stage']}"
+            + (f", pull request #{r['pull']}" if r["pull"] else "")
+            + f", {', '.join(cast(list[str], r['paths'])) or 'no Files declared'}) for "
+            f"{minutes(now, r['since'])} min" for r in busy[:5]) + "."
     runner = rows("runner", day)
     # Yesterday's daily record stands in only over the rollover, before a pass writes today's.
     rollover = now - start < timedelta(minutes=CADENCE_MINUTES * 3 // 2)
@@ -464,11 +470,28 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
     fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
              for row in evaluate(conditions, found, detail, spec["link"], expected_meters=expected_meters)]
     record(ledger, now, found)
+    send(spec, fired, publish)
+    write(spec["page"], json.dumps(page_record(ledger, spec, now, found, fired), default=str).encode())
+    return {"conditions": len(fired), "alerts": [row["key"] for row in fired]}
+
+
+def send(spec: MetricsSpec, fired: list[Row], publish: Publish) -> None:
     for row in fired:
         publish(str(row["message"]), severity=SEVERITY, source=spec["source"], dedup_key=str(row["key"]),
                 dedup_window_min=int(row["window"]))
-    write(spec["page"], json.dumps(page_record(ledger, spec, now, found, fired), default=str).encode())
-    return {"conditions": len(fired), "alerts": [row["key"] for row in fired]}
+
+
+def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
+             publish: Publish) -> list[Row]:
+    """Page at once each declared condition on a fact in `found` that it meets, between measurement
+    passes (`host.tick`: a stop as intake records it). Only conditions on these facts are judged, so
+    none of the rest reads as unmeasured; the keys are the measurement pass's, so a page is never sent
+    twice in its window. Returns what was paged."""
+    judged = {name: rule for name, rule in conditions.items() if rule["metric"] in found}
+    fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
+             for row in evaluate(judged, found, {}, spec["link"])]
+    send(spec, fired, publish)
+    return fired
 
 
 def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
@@ -525,7 +548,12 @@ def page_record(ledger: Ledger, spec: MetricsSpec, now: datetime, found: Mapping
              "basis": "budget meter"} for name, pct in sorted(used.items())]
     out += [{"key": f"family:{name}", "table": "family", "family": name, **r}
             for name, r in sorted(cast(dict[str, Row], found["families"]).items())]
-    out += [{"key": f"run:{r['run_id']}", "table": "run", **r} for r in rows("run")]
+    # A refused review's findings ride its run row (`ledger.review_text`), so the reason a review
+    # stopped an item is on the console, not only its refused head.
+    out += [{"key": f"run:{r['run_id']}", "table": "run",
+             **{k: cell(v) for k, v in r.items() if k != "review_failure"},
+             "review_findings": review_text(r["review_failure"])}
+            for r in ledger.execute(PAGE_QUERIES["run"])]
     out += [{"key": f"alert:{c['key']}", "table": "alert", "alert": c["key"], "message": c["message"]}
             for c in fired]
     out += policy_rows(lambda name: ledger.execute(PAGE_QUERIES[name]), now)

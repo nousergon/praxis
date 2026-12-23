@@ -8,7 +8,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, Literal, TypeGuard, assert_never, cast
+from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
 from uuid import uuid4
 
 import psycopg2
@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from praxis.github import UNAPPROVED_MERGE, HoldUnconfirmed
 from praxis.issue_spec import ClaimRefusal
 from praxis.models import marks, words
-from praxis.process import REMOTE_REJECTED
+from praxis.process import REMOTE_REJECTED, masked
 from praxis.records import (
     COMPLEXITIES,
     DONE_REFUSAL,
@@ -40,8 +40,10 @@ from praxis.sweep_day import SweepCalendar
 
 AdmissionReason = Literal[
     "issue_required_field", "issue_file_missing_at_base", "issue_checks_missing", "issue_size_exceeded",
-    "base_fetch_failed", "no_drafter", "no_reviewer",
+    "base_fetch_failed", "no_drafter", "no_reviewer", "issue_foreign_repository",
+    "issue_acceptance_outside_pull_request", "issue_base_inputs_missing",
 ]
+ADMISSION_REASONS: tuple[AdmissionReason, ...] = get_args(AdmissionReason)
 ReasonCode = Literal[
     AdmissionReason, ClaimRefusal,
     "adopt_stopped", "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
@@ -203,6 +205,20 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     UNAPPROVED_MERGE: (r"^" + UNAPPROVED_MERGE + r": ", PARK),
 }
 OTHER: ReasonCode = "draft_failed"
+#: The stops only a rewrite or split of the issue resolves, so Praxis says why on the issue once and
+#: pages once (`Ledger.stops`, `intake.notify_stops`): an intake refusal of the issue's own text, and
+#: a needs_fix with no retry left, an agent job that failed (its rewrite, split or fix after the item's
+#: drafts, a spec_blocked from every writer among them) or review rounds spent. Every other park waits
+#: on external effects or the operator's configuration, each with its own alarm. 2026-12-23: four of
+#: five items of a round stopped this way and nothing said so for an hour.
+ISSUE_STOPS: tuple[ReasonCode, ...] = (
+    "issue_required_field", "issue_file_missing_at_base", "issue_checks_missing", "issue_size_exceeded",
+    "issue_foreign_repository", "issue_acceptance_outside_pull_request", "issue_base_inputs_missing",
+    "agent_job_failed", REVIEW_EXHAUSTED,
+)
+#: A stop older than this is not announced: it predates the notice, or its notice kept failing for a
+#: day while its alert paged.
+STOP_NOTICE_WINDOW = timedelta(days=1)
 #: Uncounted codes whose cause lies outside the item the first time (a spend line, a base that moved)
 #: but in the item when it recurs: a repeat is recorded as `OTHER` (`repeat_code`), so it is counted.
 COUNTED_ON_REPEAT: tuple[ReasonCode, ...] = (SPEND_LINE_STOPPED, MERGE_CONFLICTED)
@@ -266,7 +282,9 @@ LANDING_UNCERTAIN = "; landing uncertain; reconcile remote before retry"
 #: pull request may be open), and the two declare a common path. An item that declares no Files
 #: bounds no edit surface, so it overlaps every item of its repository (2026-12-22: three items that
 #: each created one test file were drafted at once and two of their pull requests could never merge).
-#: `claim` skips a ready item with such a blocker; `files_busy` reports each one it skips.
+#: Only the files an item may write count (`files`): its read-only base files (`inputs`, the
+#: issue's Required base files) never make it busy nor block another.
+#: `claim` skips a ready item with such a blocker; `Ledger.hold_busy` records it on the item.
 IN_FLIGHT_OVER = """({o}.engine={c}.engine AND ({o}.repo,{o}.issue)<>({c}.repo,{c}.issue)
       AND ({o}.stage IN ('claimed','drafted','reviewed','pending_merge')
            OR {o}.stage='needs_fix' AND strpos({o}.reason,'""" + LANDING_UNCERTAIN + """')>0)
@@ -280,6 +298,8 @@ IN_FLIGHT_OVER = """({o}.engine={c}.engine AND ({o}.repo,{o}.issue)<>({c}.repo,{
 #: transaction: under READ COMMITTED the claim statement then takes its snapshot after the previous
 #: claim committed, so two claims never both see the other's overlapping item as not in flight.
 CLAIM_LOCK = "SELECT pg_advisory_xact_lock(hashtext(%s))"
+#: The hold code of a ready item waiting behind an item in flight over its files (`Ledger.hold_busy`).
+FILES_BUSY = "files_busy"
 CLAIM_LOCK_KEY = "praxis.claim:" + ENGINE
 
 
@@ -290,6 +310,45 @@ RUN_WAITS_FOR_MERGE = """observed AS (
               UPDATE praxis.runs SET doing='pending_merge',last_seen=now(),updated_at=now(),
                 outcome='pending_merge',ended_at=now(),reason=''
               WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)"""
+
+
+#: SQL: the `reason_code` a withdrawal's history entry records, from intake's reason `{why}`, which
+#: leads with its code when it has one (`intake.ContractRefused.reason`): each withdrawal records it,
+#: so a count, an alarm or a notice reads the code rather than parsing the reason.
+CODED = ("(CASE WHEN split_part({why},': ',1)=ANY(ARRAY[" + ",".join(f"'{r}'" for r in ADMISSION_REASONS)
+         + "]) THEN jsonb_build_object('reason_code',split_part({why},': ',1)) ELSE '{{}}'::jsonb END)")
+
+
+#: The longest review text a stop notice or the console's run row carries (`review_text`).
+REVIEW_TEXT_CHARS = 2000
+
+
+def review_text(failure: object) -> str:
+    """Pure. A failed review round's evidence (`review_failure`, written by `run.Runner.refuse_review`)
+    as text an operator reads: the reviewer's reason, then each finding with its first location,
+    credentials masked (`process.masked`) before it is cut to `REVIEW_TEXT_CHARS`; "" for no evidence.
+    The one rendering, for the tracker's stop notice and the console's run rows alike."""
+    if not _is_dict(failure):
+        return ""
+    lines = [str(failure["reviewer_reason"])] if _nonempty_str(failure.get("reviewer_reason")) else []
+    findings = failure.get("findings")
+    for finding in cast(list[object], findings) if isinstance(findings, list) else []:
+        if not _is_dict(finding) or not _nonempty_str(finding.get("message")):
+            continue
+        located = finding.get("locations")
+        first = cast(list[object], located)[0] if isinstance(located, list) and located else None
+        where = (f"{first.get('path')}:{first.get('startLine')}: " if _is_dict(first) and first.get("path")
+                 else "")
+        lines.append(f"- {where}{finding['message']}")
+    text = masked("\n".join(lines))
+    return text if len(text) <= REVIEW_TEXT_CHARS else text[:REVIEW_TEXT_CHARS - 3] + "..."
+
+
+def last_review(history: object) -> str:
+    """Pure. The newest failed review round's text in an item's history (`review_text`), or ""."""
+    entries = cast(list[object], history) if isinstance(history, list) else []
+    return next((text for h in reversed(entries) if _is_dict(h) and _is_dict(h.get("evidence"))
+                 and (text := review_text(h["evidence"].get("review_failure")))), "")
 
 
 def retry_spent(history: object) -> bool:
@@ -526,6 +585,8 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS publication jsonb NOT N
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS pull integer;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS replacement text;
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_notice text;
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_paged text;
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
@@ -837,24 +898,73 @@ class Ledger:
             raise ValueError("withdraw requires a reason for each item")
         keys = list(refused)
         before = before or self.calendar.bounds(self.calendar.day(now))[0]
+        rows = ([k[0] for k in keys], [k[1] for k in keys], [refused[k] for k in keys])
         ready = self._execute("""
             UPDATE praxis.issue_ledger AS l SET stage=%s,reason='withdrawn: '||r.why,updated_at=now(),
               since=now(),history=l.history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason','withdrawn: '||r.why,'from','ready'))
+                'stage',%s,'at',now(),'reason','withdrawn: '||r.why,'from','ready') || """ + CODED.format(
+                why="r.why") + """)
             FROM unnest(%s::text[], %s::int[], %s::text[]) AS r(repo,issue,why)
             WHERE l.repo=r.repo AND l.issue=r.issue AND l.engine=%s AND l.stage='ready'
               AND l.holder='' AND l.lease_until IS NULL
-            RETURNING l.issue""", (WITHDRAWN, WITHDRAWN, [k[0] for k in keys], [k[1] for k in keys],
-                                   [refused[k] for k in keys], ENGINE))
+            RETURNING l.issue""", (WITHDRAWN, WITHDRAWN, *rows, ENGINE))
         failed = self._rewrite("""SET stage='""" + WITHDRAWN + """',reason='withdrawn: '||s.why,
               updated_at=now(),since=now(),history=l.history || jsonb_build_array(jsonb_build_object(
                 'stage','""" + WITHDRAWN + """','at',now(),'reason','withdrawn: '||s.why,'from','needs_fix',
-                'held_reason',s.was))""",
+                'held_reason',s.was) || """ + CODED.format(why="s.why") + """)""",
             [(r, refused[(r["repo"], r["issue"])]) for r, then, _, hold in
              self._classified(keys, before, environment, now)
              if not hold and requeue_bucket(then) == "requeue"],
             before)
-        return len(ready) + len(failed)
+        # A withdrawn row refused again for another reason records it: its notice is about the issue
+        # as it now reads. The stage it left and the failure it held are kept for `admit`.
+        again = self._execute("""
+            UPDATE praxis.issue_ledger AS l SET reason='withdrawn: '||r.why,updated_at=now(),
+              history=l.history || jsonb_build_array((l.history->-1) - 'reason_code' || jsonb_build_object(
+                'at',now(),'reason','withdrawn: '||r.why) || """ + CODED.format(why="r.why") + """)
+            FROM unnest(%s::text[], %s::int[], %s::text[]) AS r(repo,issue,why)
+            WHERE l.repo=r.repo AND l.issue=r.issue AND l.engine=%s AND l.stage=%s
+              AND l.reason<>'withdrawn: '||r.why AND l.holder='' AND l.lease_until IS NULL
+            RETURNING l.issue""", (*rows, ENGINE, WITHDRAWN))
+        # A ready issue intake never admitted rests withdrawn too, so every ready issue it does not
+        # claim has its reason on the ledger (2026-12-23: an issue with no checks was refused every
+        # pass, counted and never named, so nothing said why it sat unclaimed).
+        new = self._execute("""
+            INSERT INTO praxis.issue_ledger
+              (repo,issue,stage,lane,owner,reason,since,updated_at,engine,history)
+            SELECT r.repo,r.issue,%s,%s,%s,'withdrawn: '||r.why,now(),now(),%s,jsonb_build_array(
+              jsonb_build_object('stage',%s,'at',now(),'reason','withdrawn: '||r.why,'from','intake') || """
+            + CODED.format(why="r.why") + """)
+            FROM unnest(%s::text[], %s::int[], %s::text[]) AS r(repo,issue,why)
+            ON CONFLICT (repo,issue) DO NOTHING RETURNING issue""",
+            (WITHDRAWN, ENGINE, ENGINE, ENGINE, WITHDRAWN, *rows))
+        return len(ready) + len(failed) + len(again) + len(new)
+
+    def stops(self, tracker_key: str) -> list[dict[str, Any]]:
+        """This tracker's unleased rows whose newest entry is an `ISSUE_STOPS` stop whose comment or
+        page is still to send (`stop_notice`, `stop_paged`: each the time of the entry it was sent
+        for), written within `STOP_NOTICE_WINDOW`: each with its code, reason, the entry's time
+        (`marker`), whether its comment (`commented`) and its page (`paged`) went out, and its
+        history, oldest first. Comment and page are recorded apart, so a failure of either retries
+        that one alone."""
+        return self._execute("""
+            SELECT repo,issue,stage,reason,history->-1->>'reason_code' AS code,
+              history->-1->>'at' AS marker,history,
+              stop_notice IS NOT DISTINCT FROM history->-1->>'at' AS commented,
+              stop_paged IS NOT DISTINCT FROM history->-1->>'at' AS paged FROM praxis.issue_ledger
+            WHERE engine=%s AND repo=%s AND stage IN ('needs_fix',%s) AND holder='' AND lease_until IS NULL
+              AND history->-1->>'stage'=stage AND history->-1->>'reason_code'=ANY(%s)
+              AND updated_at>=now()-%s AND (stop_notice IS DISTINCT FROM history->-1->>'at'
+                OR stop_paged IS DISTINCT FROM history->-1->>'at')
+            ORDER BY repo,issue""", (ENGINE, tracker_key, WITHDRAWN, list(ISSUE_STOPS), STOP_NOTICE_WINDOW))
+
+    def noticed(self, repo: str, issue: int, marker: str, *, paged: bool = False) -> None:
+        """Record that the stop made at `marker` was commented on its issue, or with `paged` paged,
+        unless a newer entry replaced it."""
+        column = "stop_paged" if paged else "stop_notice"
+        self._execute("UPDATE praxis.issue_ledger SET " + column + """=%s
+            WHERE repo=%s AND issue=%s AND engine=%s AND history->-1->>'at'=%s""",
+                      (marker, repo, issue, ENGINE, marker))
 
     def adopt_frozen(self, issue: Issue, *, note: str) -> str | None:
         """Adopt an old-engine row frozen at any non-terminal stage into ``ready``.
@@ -1330,6 +1440,38 @@ class Ledger:
               AND (stage IN ('claimed','drafted','reviewed','pending_merge')
                    OR stage='needs_fix' AND strpos(reason,%s)>0)""", (ENGINE, LANDING_UNCERTAIN))[0]
         return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"])}
+
+    def hold_busy(self) -> int:
+        """Record on each ready item that `claim` skips for an item in flight over its files
+        (`IN_FLIGHT_OVER`) why it waits, as its `hold`: code `files_busy`, the blocking item, its
+        stage, its pull request, the paths both write (none when either declares no Files) and since
+        when it has waited behind that blocker. Clear the hold of every other row. The one home of a
+        busy item's wait, which the console and the `files-busy-stuck` alarm read (2026-12-23: a
+        skipped item said nothing about why it waited). Returns the items held."""
+        with self._cursor() as cur:
+            cur.execute("""
+                WITH busy AS (
+                  SELECT DISTINCT ON (c.repo,c.issue) c.repo,c.issue,f.repo||'#'||f.issue AS blocker,
+                    f.stage,coalesce(f.pull,(f.receipt->>'pull')::int) AS pull,
+                    to_jsonb(ARRAY(SELECT p FROM jsonb_array_elements_text(
+                      coalesce(c.specification->'files','[]'::jsonb)) p
+                      WHERE coalesce(f.specification->'files','[]'::jsonb) ? p)) AS paths
+                  FROM praxis.issue_ledger c JOIN praxis.issue_ledger f ON """
+                + IN_FLIGHT_OVER.format(o="f", c="c") + """
+                  WHERE c.engine=%s AND c.stage='ready' AND c.holder='' AND c.lease_until IS NULL
+                  ORDER BY c.repo,c.issue,f.repo,f.issue)
+                UPDATE praxis.issue_ledger l SET hold=jsonb_build_object('code',%s,'blocker',b.blocker,
+                  'stage',b.stage,'pull',b.pull,'paths',b.paths,'since',CASE
+                    WHEN l.hold->>'code'=%s AND l.hold->>'blocker'=b.blocker THEN l.hold->'since'
+                    ELSE to_jsonb(now()) END)
+                FROM busy b WHERE (l.repo,l.issue)=(b.repo,b.issue) RETURNING l.repo,l.issue""",
+                        (ENGINE, FILES_BUSY, FILES_BUSY))
+            held = [(r["repo"], r["issue"]) for r in cur.fetchall()]
+            cur.execute("""UPDATE praxis.issue_ledger SET hold='{}'::jsonb
+                WHERE engine=%s AND hold->>'code'=%s AND (repo,issue) NOT IN (
+                  SELECT * FROM unnest(%s::text[], %s::int[]))""",
+                        (ENGINE, FILES_BUSY, [k[0] for k in held], [k[1] for k in held]))
+            return len(held)
 
     def pending(self, limit: int = 100) -> list[dict[str, Any]]:
         """Each item waiting at `pending_merge`, least recently read first: its repo, issue, pull
