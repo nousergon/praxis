@@ -16,8 +16,11 @@ finds one first settles it, finishing that activation from it or, once `to` is h
 to `from` (or removing a first install), attempting every restore step even when one fails; nothing
 is pruned until it is closed. Settling only restores a consistent host and never ends the run: the
 run then reconciles to the head it fetched, and reports success in one place only, for a worker
-observed live on exactly that head's release. Each step writes one JSON line naming the commit
-fetched and the release digest; each run publishes the signals `contract` names.
+observed live on exactly that head's release. A run with nothing to activate whose worker is
+inactive or failed (a stop job, such as one a `Requires=` dependency's restart propagates, is never
+undone by `Restart=`) starts it once and proves it healthy as an activation does. Each step writes
+one JSON line naming the commit fetched and the release digest; each run publishes the signals
+`contract` names, a started worker included.
 
 The deployer is the running release, and the configuration it fetches may be written for a newer
 or older one. So it reads one thing from that file, the pin (`deploy.release`, `host.pin`), and
@@ -61,10 +64,14 @@ TIMERS = (TIMER, BEAT_TIMER)
 #: The signals each run publishes, owned here; an operator's registry row and alarm are checked
 #: against `contract` (`praxis deploy --contract`). A restart waits for the worker to drain, so a
 #: healthy deploy can run past the timer's five minutes; the envelope is stale only past
-#: `INTERVAL_MINUTES`. `METRIC` is sent only for a run that ends with the head observed live.
+#: `INTERVAL_MINUTES`. `METRIC` is sent only for a run that ends with the head observed live. A run
+#: that had to start a worker it found inactive says so once, as the envelope's `worker_started`
+#: finding.
 CHECK_ID: Final = "praxis_deploy"
 INTERVAL_MINUTES: Final = 90
 METRIC: Final = "praxis_deploy_ok"
+#: The worker's `ActiveState` values a steady run starts it from: stopped, or stopped by a failure.
+STOPPED: Final = frozenset({"inactive", "failed"})
 
 
 class ContractMetric(TypedDict):
@@ -180,7 +187,8 @@ LOCK_WAIT_SECONDS: Final = 3600.0
 BUSY: Final = 75
 
 Run = Callable[[Sequence[str]], str]
-Publish = Callable[[str, str], None]
+#: Publish a run's status, summary and the reason it started an inactive worker (None: it did not).
+Publish = Callable[[str, str, str | None], None]
 
 
 def run_command(argv: Sequence[str]) -> str:
@@ -192,14 +200,15 @@ def run_command(argv: Sequence[str]) -> str:
 
 
 def publisher(config: HostConfigSpec) -> Publish:
-    """The run's two signals, as `contract` names them: the check envelope the console renders, and,
-    for a run that ends with main running, one `METRIC` datapoint in the heartbeat namespace. An
-    off-host alarm on that metric's absence pages for a deploy that fails or stops running, even
-    with the host down."""
-    def publish(status: str, summary: str) -> None:
+    """The run's signals, as `contract` names them: the check envelope the console renders (a
+    started worker is its `worker_started` finding), and, for a run that ends with main running, one
+    `METRIC` datapoint in the heartbeat namespace. An off-host alarm on that metric's absence pages
+    for a deploy that fails or stops running, even with the host down."""
+    def publish(status: str, summary: str, started: str | None) -> None:
         from nousergon_lib.fleet_check_result import emit_result  # pyright: ignore[reportUnknownVariableType]
+        findings = [] if started is None else [{"key": "worker_started", "detail": started}]
         _ = emit_result(check_id=CHECK_ID, label="Praxis deploy", status=status, summary=summary,
-                        cadence_minutes=INTERVAL_MINUTES)
+                        cadence_minutes=INTERVAL_MINUTES, findings=findings)
         if status == "ok":
             boto3: Any = importlib.import_module("boto3")
             boto3.client("cloudwatch", region_name=config["region"]).put_metric_data(
@@ -373,6 +382,8 @@ class Deployer:
     #: The directory of the running Praxis's scripts: the credential helper that fetches comes from it.
     bin: Path = field(default_factory=lambda: Path(sys.executable).parent)
     run_id: str = field(default_factory=lambda: "praxis-deploy:" + time.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    #: Why this run started the worker (its `ActiveState`), or None when it started none.
+    started: str | None = field(default=None, init=False)
 
     @property
     def spec(self) -> Deploy:
@@ -572,7 +583,9 @@ class Deployer:
     def deploy(self) -> tuple[str, str]:
         """One reconciliation to the fetched head: the envelope status and summary. An open
         activation record is settled first; it never ends the run, which then reconciles to the
-        head. The one `ok` is returned only for the worker observed live on the head's release."""
+        head. With nothing to activate, an inactive or failed worker is started (`started`) and
+        proven healthy. The one `ok` is returned only for the worker observed live on the head's
+        release."""
         commit = self.fetch()
         root = Path(self.spec["root"])
         if (open_record := Activation.read(root)) is not None:
@@ -602,6 +615,14 @@ class Deployer:
             if not self.settle(record):
                 return "error", f"{head} failed activation and is held" + (
                     "; rollback incomplete" if Activation.read(root) is not None else "")
+        elif (state := self.run(["systemctl", "show", WORKER, "-p", "ActiveState", "--value"])) in STOPPED:
+            # Nothing to activate, yet the worker is down: a stop job (a `Requires=` dependency
+            # restarted, an operator's stop) that `Restart=` never undoes. Started once, then held
+            # to the activation's health proof; a failed unit's cause stays in its journal.
+            _ = self.run(["systemctl", "start", WORKER])
+            self.started = state
+            self.log("worker", "started", commit=commit, release=release.name, reason=state)
+            self.health(release)
         # The head's release, its worker live: the only success. The envelope names the version
         # that release's own Praxis reports, so the console shows which release is live.
         _, version = self.live(release)
@@ -657,5 +678,5 @@ def main(config: HostConfigSpec, *, render: Path | None, publish: Publish | None
             deployer.log("deploy", "failed", reason=failure_summary(failure))
             summary = f"deploy failed: {type(failure).__name__}"
         finally:
-            (publish or publisher(config))(status, summary)
+            (publish or publisher(config))(status, summary, deployer.started)
     return 0 if status == "ok" else 1

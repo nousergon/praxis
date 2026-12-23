@@ -61,6 +61,8 @@ class Host:
         self.fail: set[str] = set()
         self.fail_once: set[str] = set()
         self.stopped = False
+        #: The worker unit's `ActiveState` until something starts it; None is active.
+        self.down: str | None = None
         self.unhealthy = False  # the slot's worker is not running
         self.passed_at: float | None = None  # the slot's last completed pass; None is a fresh host
         self.pids = iter([MAIN] * 100)
@@ -110,8 +112,11 @@ class Host:
             assert deploy.main(host.load(Path(argv[2])), render=Path(argv[-1])) == 0
         elif line == "systemctl daemon-reload":  # systemd loads what the links name now
             self.loads.append(self.linked_caps())
-        elif line == f"systemctl restart {deploy.WORKER}":  # serve resolves its file once, at start
+        elif line in {f"systemctl restart {deploy.WORKER}", f"systemctl start {deploy.WORKER}"}:
+            self.down = None  # serve resolves its file once, at start
             self.running = os.path.realpath(self.root / "current/config/config.yaml")
+        elif "ActiveState" in argv:
+            return self.down or "active"
         elif "MainPID" in argv:
             main = next(self.pids)
             self.serve(OTHER if self.stale else main)
@@ -168,10 +173,15 @@ class Host:
 
     def published(self) -> list[str]:
         """Run `praxis deploy` once; the statuses it published."""
-        statuses: list[str] = []
-        _ = deploy.main(self.config, render=None, publish=lambda status, _: statuses.append(status),
-                        deployer=self.deployer())
-        return statuses
+        return [status for status, _ in self.signals()]
+
+    def signals(self) -> list[tuple[str, str | None]]:
+        """Run `praxis deploy` once; each status it published with the reason it started the worker."""
+        self.calls.clear()
+        sent: list[tuple[str, str | None]] = []
+        _ = deploy.main(self.config, render=None, deployer=self.deployer(),
+                        publish=lambda status, _, started: sent.append((status, started)))
+        return sent
 
 
 def test_first_install_then_an_unchanged_head_restarts_nothing(tmp_path: Path) -> None:
@@ -226,7 +236,7 @@ def test_the_status_record_names_the_running_release(
             return json.dumps(state)
         fake.run = unversioned
     summaries: list[str] = []
-    assert deploy.main(fake.config, render=None, publish=lambda _, summary: summaries.append(summary),
+    assert deploy.main(fake.config, render=None, publish=lambda _, summary, __: summaries.append(summary),
                        deployer=fake.deployer()) == 0
     assert summaries == [f"{fake.commit[:12]} (release {fake.release(fake.commit).name[:12]}) "
                          f"running praxis-sweep {named}"]
@@ -323,6 +333,52 @@ def test_an_unchanged_head_with_a_stopped_or_stalled_worker_reports_failure_not_
     assert host.published() == ["error"]
 
 
+@pytest.mark.parametrize("state", sorted(deploy.STOPPED))
+def test_a_steady_deploy_starts_a_worker_a_dependency_stop_left_inactive(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], state: str) -> None:
+    """A `Requires=` dependency's restart stops the worker and `Restart=` never undoes a stop job:
+    the run with nothing to activate starts it, proves it healthy, and publishes that it did."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.down = state
+    _ = capsys.readouterr()
+    assert host.signals() == [("ok", state)]
+    assert host.calls.count(f"systemctl start {deploy.WORKER}") == 1
+    assert f"systemctl restart {deploy.WORKER}" not in host.calls
+    logged = map(json.loads, capsys.readouterr().out.splitlines())
+    started = [line for line in logged if line["step"] == "worker"]
+    assert [(line["outcome"], line["reason"]) for line in started] == [("started", state)]
+    assert host.signals() == [("ok", None)]  # running again: the next run starts nothing
+
+
+def test_a_steady_deploy_that_starts_the_worker_still_fails_when_it_does_not_come_up_healthy(
+        tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.down, host.unhealthy = "inactive", True
+    assert host.signals() == [("error", "inactive")]
+    assert host.calls.count(f"systemctl start {deploy.WORKER}") == 1
+
+
+def test_a_steady_deploy_with_an_active_worker_starts_nothing(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    for state in ("active", "activating", "deactivating"):
+        host.down = None if state == "active" else state
+        _ = host.signals()
+        assert f"systemctl start {deploy.WORKER}" not in host.calls
+
+
+def test_an_activation_of_a_new_release_is_unchanged_by_the_revive(tmp_path: Path) -> None:
+    """An activation restarts the worker whatever its state; the steady path's start never runs."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.down = "b" * 40, "inactive"
+    assert host.signals() == [("ok", None)]
+    assert host.calls.count(f"systemctl restart {deploy.WORKER}") == 1
+    assert not any("ActiveState" in line or line == f"systemctl start {deploy.WORKER}" for line in host.calls)
+
+
 def test_a_fresh_host_with_no_completed_pass_deploys_while_progress_health_still_fails(
         tmp_path: Path) -> None:
     """Deploy waits for readiness, not progress: a first install has no completed pass, and gating it
@@ -349,11 +405,11 @@ def test_of_two_concurrent_deploys_exactly_one_activates_and_the_other_exits_bus
     published: list[str] = []
     results: list[int] = []
     runner = threading.Thread(target=lambda: results.append(deploy.main(
-        fake.config, render=None, publish=lambda status, _: published.append(status), deployer=first)))
+        fake.config, render=None, publish=lambda status, _, __: published.append(status), deployer=first)))
     runner.start()
     assert inside.wait(10)
     calls = len(fake.calls)
-    second = deploy.main(fake.config, render=None, publish=lambda status, _: published.append(status),
+    second = deploy.main(fake.config, render=None, publish=lambda status, _, __: published.append(status),
                          deployer=fake.deployer(), lock_wait=0)
     assert len(fake.calls) == calls  # the second run touched nothing
     release.set()
@@ -568,14 +624,14 @@ def test_deploy_installs_ledger_schema_before_swap(tmp_path: Path, monkeypatch: 
     deployer = machine.deployer()
     deployer.run = run
     statuses: list[str] = []
-    assert deploy.main(machine.config, render=None, publish=lambda status, _: statuses.append(status),
+    assert deploy.main(machine.config, render=None, publish=lambda status, _, __: statuses.append(status),
                        deployer=deployer) == 0
     first = machine.commit
     assert installs == [None] and Host.built_from(current) == first
 
     machine.commit, fail = "b" * 40, True
     machine.calls.clear()
-    assert deploy.main(machine.config, render=None, publish=lambda status, _: statuses.append(status),
+    assert deploy.main(machine.config, render=None, publish=lambda status, _, __: statuses.append(status),
                        deployer=deployer) == 1
     assert installs == [None, first]
     assert statuses == ["ok", "error"]
@@ -707,15 +763,18 @@ def test_the_contract_names_exactly_what_a_run_publishes(
         return Boto3()
     monkeypatch.setattr(deploy.importlib, "import_module", import_module)
     monkeypatch.setattr(fleet_check_result, "emit", emit)
-    deploy.publisher(host.config)("ok", "deployed")
+    deploy.publisher(host.config)("ok", "deployed", "inactive")
     envelope, metric = sent
     declared = deploy.contract(host.config["heartbeat_metric"]["namespace"])
     bucket, key = fleet_check_result.RESEARCH_BUCKET, fleet_check_result.key_for(envelope["check_id"])
     assert declared["envelope"] == f"s3://{bucket}/{key}"
     assert envelope["check_id"] == declared["component_id"]
     assert envelope["cadence_minutes"] == declared["interval_minutes"]
-    named = {"namespace": metric["Namespace"], "name": metric["MetricData"][0]["MetricName"]}
-    assert declared["metric"] == named
+    data = metric["MetricData"]
+    named = [{"namespace": metric["Namespace"], "name": datum["MetricName"]} for datum in data]
+    assert named == [declared["metric"]]
+    assert [datum["Value"] for datum in metric["MetricData"]] == [1]
+    assert envelope["findings"] == [{"key": "worker_started", "detail": "inactive"}]
 
 
 #: A missing-data alarm on the deploy metric, as an operator's alarm definition states it.
