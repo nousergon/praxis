@@ -231,12 +231,14 @@ class Step:
     run: Callable[[HostConfigSpec, argparse.Namespace], dict[str, Any]]
     arguments: tuple[str, ...] = ()
     help: str = ""
+    #: Optional repeatable options the command parses and no hook renders (`--name`: help).
+    options: tuple[tuple[str, str], ...] = ()
     #: The command's exit status for the step's printed result (the gate's verdict is its status).
     status: Callable[[dict[str, Any]], int] = lambda _result: 0
 
 
 def gate_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
-    return judge(gate_host(config, args.repo), args.base)
+    return judge(gate_host(config, args.repo), args.base, args.reproduce)
 
 
 @dataclass(frozen=True)
@@ -318,7 +320,8 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
 STEPS: dict[str, Step] = {
     "close": Step("close_command", "host", close_step, help="close one tracker issue found done (stdin)"),
     "gate": Step("check", "route", gate_step, ("--repo", "{repo}", "--base", "{base}"),
-                 help="the route's landing gate on the draft worktree (cwd)", status=exit_status),
+                 help="the route's landing gate on the draft worktree (cwd)", status=exit_status,
+                 options=(("--reproduce", "only run this pytest node, for a review finding; repeatable"),)),
     "budget": Step("budget_command", "host", budget_step,
                    help="every budget meter the runner reads (the budget adapter's hook)"),
     "alert_intake": Step("alert_intake", "tick", alert_intake_step),
@@ -1213,6 +1216,8 @@ def command_parser() -> argparse.ArgumentParser:
                 hooked.add_argument(argument, required=True)
             elif index == 0 or not step.arguments[index - 1].startswith("--"):
                 hooked.add_argument(f"argument{index}")
+        for option, text in step.options:
+            hooked.add_argument(option, action="append", default=[], help=text)
     return parser
 
 

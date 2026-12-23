@@ -643,8 +643,11 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
 
 
 #: A route no reviewer could reach is the runner's, held uncounted instead
-#: (`test_chat_routed.test_an_item_whose_model_route_was_unreachable_returns_to_ready_without_a_failure`).
-@pytest.mark.parametrize("code", sorted(set(get_args(VerdictRefusal)) - {"route_unavailable"}))
+#: (`test_chat_routed.test_an_item_whose_model_route_was_unreachable_returns_to_ready_without_a_failure`),
+#: as is a reproduction the gate's sandbox could not run
+#: (`test_a_sandbox_fault_while_reproducing_is_a_runner_fault`).
+@pytest.mark.parametrize("code", sorted(set(get_args(VerdictRefusal))
+                                        - {"route_unavailable", "reproduction_could_not_run"}))
 def test_an_answer_that_is_no_verdict_is_counted_once_on_its_day(ledger: Ledger, code: str) -> None:
     """Each way a reviewer call yields no verdict (`records.VerdictRefusal`, decided only in
     `adapters.GitAdapters.ask`) moves to the next reviewer and is counted by its code; with none

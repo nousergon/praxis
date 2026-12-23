@@ -315,7 +315,8 @@ def gate_item(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
                     "commit", "-q", "--allow-empty", "-m", "draft"], check=True)
     monkeypatch.chdir(worktree)
 
-    def steps(_settings: object, base: str) -> dict[str, object]:
+    def steps(_settings: object, base: str, reproduce: object) -> dict[str, object]:
+        assert reproduce == []
         calls.append(base)
         return gate.passed(["publication"])
 

@@ -515,6 +515,78 @@ def test_a_fail_verdict_without_a_concrete_finding_is_invalid_and_uses_no_round(
     assert not any("review_failure" in (h.get("evidence") or {}) for h in row["history"])
 
 
+#: A finding whose named test passed at the head (`adapters.GitAdapters.refuted`).
+REFUTED: dict[str, Any] = {**FINDING, "reproduce": "tests/test_example.py::test_total"}
+
+
+class Refuting(Pool):
+    """The first reviewer's (codex) verdict is refuted by its own named test, or its reproduction
+    could not run (`fault`); the second (gemini) answers `verdict`. The draft's gate ran a test module
+    green, which each reviewer is given."""
+
+    def __init__(self, verdict: str = "pass", fault: bool = False) -> None:
+        super().__init__()
+        self.verdict_given, self.fault = verdict, fault
+        self.asked: list[tuple[str, object]] = []
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        result = super().invoke(step, payload)
+        if step == "draft":
+            return {**result, "gated_tests": ["tests/test_example.py"]}
+        if step != "review":
+            return result
+        self.asked.append((payload["reviewer"], payload["gated_tests"]))
+        if payload["reviewer"] == "codex":
+            refused = ({"code": "reproduction_could_not_run", "detail": "the landing gate did not start"}
+                       if self.fault else {"code": "refuted", "refuted": [REFUTED], "detail":
+                                           "review verdict refuted: tests/test_example.py::test_total"})
+            return {"head": payload["head"], "family": result["family"], "invalid_verdict": refused}
+        findings = [FINDING] if self.verdict_given == "findings" else []
+        return {**result, "verdict": self.verdict_given, "findings": findings}
+
+
+@pytest.mark.parametrize("verdict", ["pass", "findings"])
+def test_a_verdict_with_a_refuted_finding_is_invalid_even_if_other_findings_stand(
+        ledger: Ledger, verdict: str) -> None:
+    """2026-12-23: a review said a test failed when the gate had run it green at that head, and the
+    item spent its last review round on it. A verdict any of whose named tests does not fail is no
+    verdict (`refuted`): it uses no review round and never becomes a pass by dropping the finding; the
+    next allowed reviewer decides at the same head, given the draft's gate record. The refuted findings
+    stay in the history, whole, and the day's report counts the verdict under `invalid_verdicts`."""
+    ledger.admit(issue(complexity="mid"))
+    pool = Refuting(verdict)
+    outcome = run(ledger, pool)
+    row = ledger.get("example/project", 1)
+    assert pool.asked == [("codex", ["tests/test_example.py"]), ("gemini", ["tests/test_example.py"])]
+    assert row["history"][2]["evidence"]["gated_tests"] == ["tests/test_example.py"]
+    if verdict == "pass":
+        evidence = next(h for h in row["history"] if h["stage"] == "reviewed")["evidence"]
+        assert outcome == "landed" and evidence["reviewer"] == "gemini"
+        assert not any("review_failure" in (h.get("evidence") or {}) for h in row["history"])
+    else:
+        evidence = row["history"][-1]["evidence"]
+        assert outcome == "needs_fix" and evidence["review_failure"]["findings"] == [FINDING]
+    assert evidence["refuted"] == [REFUTED] and evidence["invalid_verdicts"] == {"refuted": 1}
+    assert ledger.daily(datetime.now(UTC).date())["refused_drafts"]["invalid_verdicts"] == {"refuted": 1}
+
+
+def test_a_sandbox_fault_while_reproducing_is_a_runner_fault(ledger: Ledger) -> None:
+    """A reproduction the landing gate's sandbox could not run proves nothing about the finding or
+    the draft: it is the runner's (`process.RunnerUnavailable`), so the item goes back to ready
+    uncounted and the lane holds; no other reviewer is asked on a sandbox that cannot check findings."""
+    from praxis.ledger import RUNNER_FAILED
+    ledger.admit(issue(complexity="mid"))
+    pool = Refuting(fault=True)
+    assert run(ledger, pool) == "setup_hold"
+    row = ledger.get("example/project", 1)
+    assert [name for name, _ in pool.asked] == ["codex"]
+    assert (row["stage"], row["chain_error"]) == ("ready", False)
+    assert row["history"][-1]["reason"].startswith(f"{RUNNER_FAILED}review: Refusal: a review finding")
+    claim = ledger.claim(60, complexities=("mid",), lane="claude-api", visibilities=("public", "private"))
+    assert claim is not None and not claim.failures and not claim.review_failures
+    assert len(claim.runner_faults) == 1
+
+
 def test_the_review_log_line_names_the_lane_the_verdict_and_the_finding_count(
     ledger: Ledger, capsys: pytest.CaptureFixture[str],
 ) -> None:

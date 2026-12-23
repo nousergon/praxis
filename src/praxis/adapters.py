@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from importlib import resources
@@ -863,7 +863,9 @@ class GitAdapters:
         #: Where the draft stands (fetch, draft, commit, push): a runner failure's stage (`draft`).
         self.at = ""
         #: Each drafted tree's gate run: what is red ("" when green), and its document's refusal code.
-        self.verdicts: dict[str, tuple[str, GateRefusal | None, GateReasonCode | None]] = {}
+        self.verdicts: dict[str, tuple[str, GateRefusal | None, GateReasonCode | None, list[str]]] = {}
+        #: The test modules the draft's last green gate ran green (`draft_checks`), for its review.
+        self.gated_tests: list[str] = []
         #: The refusal code of the gate run `draft_checks` last returned, if its document proved none.
         self.gate_refusal: GateRefusal | None = None
         self.gate_reason_code: GateReasonCode | None = None
@@ -1122,11 +1124,12 @@ class GitAdapters:
         return repo, tree
 
     def gate(self, route: dict[str, Any], base: str, head: str, tree: Path,
-             report: Path | None = None,
-             ) -> tuple[CommandFailed, GateVerdict | tuple[GateRefusal, str]] | None:
-        """The route's landing gate on `head`, the one command both the drafter and the check step
-        run, judged by its exit status AND its stdout document (`gate_document`), which must agree.
-        None only for exit 0 with a green document. Exit 1 is red: the failure and its red document,
+             report: Path | None = None, reproduce: Sequence[str] = (),
+             ) -> tuple[CommandFailed, GateVerdict | tuple[GateRefusal, str]] | GatePassed:
+        """The route's landing gate on `head`, the one command the drafter, the check step and a
+        review's reproduction (`reproduce`: only those pytest nodes, `--reproduce` each) run, judged
+        by its exit status AND its stdout document (`gate_document`), which must agree. The green
+        document only for exit 0 with a green document. Exit 1 is red: the failure and its red document,
         or why the document was refused, by reason code (it stays red). Anything else raises
         GateCouldNotRun, a chain error carrying the refusal's reason code (`records.GateRefusal`) as
         its typed `gate_refusal`, whose detail leads with that refusal or the could_not_run
@@ -1137,6 +1140,7 @@ class GitAdapters:
         (`ran`): `report`, else the null device."""
         argv = [str(a).replace("{head}", head).replace("{base}", base)
                 .replace("{report_log}", str(report) if report else os.devnull) for a in route["check"]]
+        argv += [argument for node in reproduce for argument in ("--reproduce", node)]
         try:
             output = self.command(argv, tree, timeout=self.timeout, deadline=self.deadline)
             failed = CommandFailed(Path(argv[0]).name, 0, "")
@@ -1151,7 +1155,7 @@ class GitAdapters:
             output, failed = exc.output, exc
         document = gate_document(output, failed.returncode)
         if isinstance(document, GatePassed):
-            return None  # Exit 0: `gate_document` returns a green document for no other status.
+            return document  # Exit 0: `gate_document` returns a green document for no other status.
         if isinstance(document, GateVerdict):
             return failed, document  # Exit 1, likewise.
         refused: GateRefusal | None = None
@@ -1188,22 +1192,23 @@ class GitAdapters:
         """The landing gate on the draft as it stands, run by the runner: "" when green, else what is
         red, its first line naming the red checks, then the gate's masked output for the drafter.
         One run per distinct tree: a finish after a green run_checks reuses its verdict. A red
-        document refused by reason code leaves that code in `gate_refusal`."""
+        document refused by reason code leaves that code in `gate_refusal`; a green one leaves the
+        test modules it ran green in `gated_tests`."""
         self.commit_draft(tree, base, payload, route)
         key = self.git(tree, "rev-parse", "HEAD^{tree}")
         if key not in self.verdicts:
             try:
                 red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree)
                 self.verdicts[key] = (
+                    ("", None, None, red.tests) if isinstance(red, GatePassed) else
                     (f"{red_detail(*red)}\n{masked(red[0].output)[-RED_CHARS:]}\n{red[0].detail}",
-                     None if isinstance(red[1], GateVerdict) else red[1][0], None)
-                    if red else ("", None, None))
+                     None if isinstance(red[1], GateVerdict) else red[1][0], None, []))
             except subprocess.TimeoutExpired:
                 self.verdicts[key] = (
-                    "the landing gate did not finish before the draft step deadline", None, None)
+                    "the landing gate did not finish before the draft step deadline", None, None, [])
             except GateNotStarted as exc:
-                self.verdicts[key] = (str(exc), None, exc.reason_code)
-        red, self.gate_refusal, self.gate_reason_code = self.verdicts[key]
+                self.verdicts[key] = (str(exc), None, exc.reason_code, [])
+        red, self.gate_refusal, self.gate_reason_code, self.gated_tests = self.verdicts[key]
         return red
 
     def adopt(self, payload: dict[str, Any], adoption: dict[str, Any]) -> dict[str, Any]:
@@ -1400,7 +1405,8 @@ class GitAdapters:
             # nothing about the item, which goes back to ready while the lane holds.
             return {"drafted": False, "pushed": False, "unclaim": True, "setup": "push", "family": family,
                     "reason": f"setup failed at the draft push: credential_helper: {unrunnable}"}
-        return {"head": head, "base": base, "branch": branch, "target": target, "family": family}
+        return {"head": head, "base": base, "branch": branch, "target": target, "family": family,
+                "gated_tests": self.gated_tests}
 
     def done_evidence(self, tree: Path, base: str, claim: DoneClaim) -> tuple[dict[str, Any], str]:
         """Deterministic. A done claim (`records.DoneClaim`) checked at the base itself: its locations
@@ -1570,6 +1576,8 @@ class GitAdapters:
         if why := self.unreadable(name, payload["specification"], prompt):
             raise Refusal(f"a public-only model may not read this issue: {why}")
         answer, usage, model = self.ask(name, tree, prompt, payload, payload["head"])
+        if isinstance(answer, ReviewVerdict) and not offer:
+            answer = self.refuted(payload, tree, answer) or answer
         called = {"head": payload["head"], "family": family, "usage": usage, "model": model,
                   "proposal_checked": bool(offer)}
         if isinstance(answer, Refused):
@@ -1640,6 +1648,37 @@ class GitAdapters:
                          "at the head")
             return Refused(code="contract_refused", detail=failure_tail(unlocated)), usage, model
         return verdict, usage, model
+
+    def refuted(self, payload: dict[str, Any], tree: Path, verdict: ReviewVerdict) -> Refused | None:
+        """A verdict any of whose named tests (`records.Finding.reproduce`) does not fail at the head,
+        as no verdict (`refuted`, with the findings disproved): a refuted finding never counts, and
+        never turns a verdict into a pass, so another reviewer decides. The draft's green gate at this
+        head already ran every test in its touched modules green (`gated_tests`), so a node in one is
+        refuted without a rerun; the rest run in the gate's own sandbox (`gate`, `--reproduce`). A
+        reproduction that could not run, or whose red document proves nothing, is the runner's."""
+        nodes = sorted({finding.reproduce for finding in verdict.findings if finding.reproduce is not None})
+        given: object = payload.get("gated_tests")
+        green = {path for path in given if isinstance(path, str)} if _is_list(given) else set[str]()
+        rerun = [node for node in nodes if node.split("::", 1)[0] not in green]
+        failing: set[str] = set()
+        if rerun:
+            try:
+                red = self.gate(self.route(payload)[0], payload["base"], payload["head"], tree,
+                                reproduce=rerun)
+            except (CommandFailed, GateNotStarted, subprocess.TimeoutExpired, OSError) as exc:
+                return Refused(code="reproduction_could_not_run", detail=failure_tail(failure_summary(exc)))
+            if not isinstance(red, GatePassed):
+                if not isinstance(red[1], GateVerdict):
+                    return Refused(code="reproduction_could_not_run",
+                                   detail=failure_tail("{}: {}".format(*red[1])))
+                failing = set(red[1].failing)
+        refuted = [finding for finding in verdict.findings
+                   if finding.reproduce is not None and finding.reproduce not in failing]
+        if not refuted:
+            return None
+        passing = sorted({finding.reproduce for finding in refuted if finding.reproduce is not None})
+        return Refused(code="refuted", refuted=refuted, detail=failure_tail(
+            "review verdict refuted: its named tests do not fail at the head: " + ", ".join(passing)))
 
     def cited(self, tree: Path, base: object, head: str, verdict: ReviewVerdict) -> bool:
         """Whether a findings verdict locates at least one finding's line in a file the diff changed
@@ -1722,7 +1761,7 @@ class GitAdapters:
         with tempfile.TemporaryDirectory() as scratch:
             report = Path(scratch) / "report-log.jsonl"
             try:
-                red = self.gate(self.route(payload)[0], since, head, tree, report=report)
+                gated = self.gate(self.route(payload)[0], since, head, tree, report=report)
             except GateNotStarted as exc:
                 return {"head": payload["head"], "passed": False, "reason_code": "gate_could_not_run",
                         "detail": str(exc), "measures": measures,
@@ -1731,8 +1770,8 @@ class GitAdapters:
         self.pinned(payload)
         if why := self.done_base_moved(payload, repo):
             return {"head": payload["head"], "passed": False, "detail": why, "measures": measures}
-        if red:
-            failed, verdict = red
+        if not isinstance(gated, GatePassed):
+            failed, verdict = gated
             parsed = isinstance(verdict, GateVerdict)
             located = self.located(tree, since, head,
                                    verdict.locations if parsed else [], invalid=not parsed)

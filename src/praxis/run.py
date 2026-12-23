@@ -62,6 +62,7 @@ from praxis.process import (
     CommandFailed,
     Refusal,
     RouteUnavailable,
+    RunnerUnavailable,
     child_environment,
     credential_failure,
     failure_summary,
@@ -133,12 +134,15 @@ def source_lines(paths: list[Path]) -> int:
 
 class ReviewUnavailable(RuntimeError):
     """Every allowed reviewer failed; the item waits with each reviewer's reason, and the count of
-    calls that yielded no verdict by reason code (`invalid_verdicts`), recorded with the chain error."""
+    calls that yielded no verdict by reason code (`invalid_verdicts`) and the findings their tests
+    refuted (`refuted`), recorded with the chain error."""
 
-    def __init__(self, failures: list[str], invalid_verdicts: dict[str, int]) -> None:
+    def __init__(self, failures: list[str], invalid_verdicts: dict[str, int],
+                 refuted: list[dict[str, Any]] | None = None) -> None:
         super().__init__("review could not produce a verdict")
         self.failures = failures
         self.invalid_verdicts = invalid_verdicts
+        self.refuted = refuted or []
 
 
 class Adapters(Protocol):
@@ -361,7 +365,8 @@ def chain_error(step: str, exc: BaseException) -> tuple[str, dict[str, Any] | No
         evidence["credential_failure"] = credential.model_dump()
     reason += UNCERTAIN.get(step, "")
     if isinstance(exc, ReviewUnavailable):
-        evidence |= {"invalid_verdicts": exc.invalid_verdicts, "failed_reviewers": exc.failures}
+        evidence |= {"invalid_verdicts": exc.invalid_verdicts, "failed_reviewers": exc.failures,
+                     **({"refuted": exc.refuted} if exc.refuted else {})}
     elif isinstance(exc, CommandFailed):
         evidence |= {**({"gate_refusal": exc.gate_refusal} if exc.gate_refusal else {}),
                      **({"gate_reason_code": exc.reason_code} if exc.reason_code else {})}
@@ -401,12 +406,13 @@ VERDICT_LABELS: dict[str, str] = {"pass": "pass", "findings": "fail", "unclear":
 
 def review_label(reviewer: str, result: dict[str, Any], refused: Refused | None) -> str:
     """Pure. A review step's log label: the reviewing lane, its verdict (pass, fail, unclear, or
-    invalid with the refusal's code) and how many findings it gave."""
+    invalid with the refusal's code), how many findings it gave and how many its tests refuted."""
     findings = result.get("findings")
     count = len(cast(list[object], findings)) if refused is None and isinstance(findings, list) else 0
     verdict = (f"invalid:{refused.code}" if refused is not None
                else VERDICT_LABELS.get(str(result.get("verdict")), "unknown"))
-    return f"lane={reviewer} verdict={verdict} findings={count}"
+    refuted = f" refuted={len(refused.refuted)}" if refused is not None and refused.refuted else ""
+    return f"lane={reviewer} verdict={verdict} findings={count}{refuted}"
 
 
 def unproven(found: dict[str, Any], base: str, check: dict[str, Any] | None = None) -> DoneRefusal | None:
@@ -870,10 +876,14 @@ class Runner:
                 "complexity": claim.specification["complexity"], "drafter": self.lane}
 
     def review(self, claim: Claim, payload: dict[str, Any], reviewers: list[str]) -> dict[str, Any]:
-        """The first listed reviewer that answers. A failed call (a usage refusal, an outage)
-        moves to the next allowed opposite-family reviewer; a verdict is never re-asked."""
+        """The first listed reviewer that answers. A failed call (a usage refusal, an outage), or a
+        verdict its own named tests refuted, moves to the next allowed opposite-family reviewer at the
+        same head, using no review round; a verdict is never re-asked. Refuted findings ride on, whole,
+        as `refuted`. A reproduction the gate's sandbox could not run is the runner's: the item is
+        held uncounted, never judged on an unchecked finding."""
         failures: list[str] = []
         invalid: dict[str, int] = {}
+        refuted: list[dict[str, Any]] = []
         for reviewer in reviewers:
             self.review_family = self.models[reviewer]["family"]
             started = time.monotonic()
@@ -890,17 +900,22 @@ class Runner:
                     # No verdict to keep (`adapters.GitAdapters.ask`, the one place each is decided,
                     # or the command adapter contract): the next reviewer is asked, and the
                     # refusal is counted by its code.
+                    if refused.code == "reproduction_could_not_run":
+                        raise RunnerUnavailable(f"a review finding could not be reproduced: {refused.detail}")
                     failures.append(f"{reviewer}: {refused.code}: {refused.detail}")
                     invalid[refused.code] = invalid.get(refused.code, 0) + 1
+                    refuted += [finding.model_dump(mode="json", exclude_none=True)
+                                for finding in refused.refuted]
                     continue
                 review.update(seconds=time.monotonic() - started, reviewer=reviewer,
-                              failed_reviewers=failures, **({"invalid_verdicts": invalid} if invalid else {}))
+                              failed_reviewers=failures, **({"invalid_verdicts": invalid} if invalid else {}),
+                              **({"refuted": refuted} if refuted else {}))
                 return review
         if failures and invalid.get("route_unavailable") == len(failures):
             # No reviewer's model route could be reached: the runner's, never the draft's
             # (`process.runner_fault`). The claim boundary holds the item uncounted.
             raise RouteUnavailable("no reviewer's model route was reachable")
-        raise ReviewUnavailable(failures, invalid)
+        raise ReviewUnavailable(failures, invalid, refuted)
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
         """One step of a held claim: its run row, the lease check, then the adapter."""
@@ -1222,7 +1237,8 @@ class Runner:
             # An agent job splits, rewrites or closes the issue; it never lands a draft of its own.
             return "needs_fix", self.fail(claim, draft, reason="an agent job may not push a draft")
         head, branch = drafted(draft, self.draft_family)
-        payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
+        payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"),
+                       gated_tests=draft.get("gated_tests") or [])
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
         # Shared policy or a dated drafter waiver: land on checks alone, recorded as waived, never as
         # a pass. A waiver never reaches a red line: a waived draft's exact range is checked first,
@@ -1236,7 +1252,8 @@ class Runner:
             review = self.waived_review(claim, head) if waiver else self.review(claim, payload, reviewers)
         except ReviewUnavailable as exc:
             written = refused_draft({"invalid_verdicts": exc.invalid_verdicts,
-                                     "failed_reviewers": exc.failures}, head, branch)
+                                     "failed_reviewers": exc.failures,
+                                     **({"refuted": exc.refuted} if exc.refuted else {})}, head, branch)
             return "needs_fix", self.refuse_review(
                 claim, written, str(exc), "review_unavailable")
         if (review.get("family") != self.review_family
@@ -1421,9 +1438,10 @@ class Runner:
             # GitHub's own failure says nothing about the item: it is held uncounted like a setup
             # failure, never fed to a drafter, and the lane rests until GitHub's retry time. A landing
             # GitHub may have half done (a server error while opening its pull request) stays uncertain.
-            # A model route no reviewer could reach (`RouteUnavailable`) is held the same way.
+            # A model route no reviewer could reach (`RouteUnavailable`), or any other part of the
+            # runner that could not run (`RunnerUnavailable`), is held the same way.
             held = ((outage is not None and (self.step not in UNCERTAIN or outage.throttled))
-                    or isinstance(exc, RouteUnavailable))
+                    or isinstance(exc, RunnerUnavailable))
             reason, evidence = ((f"{RUNNER_FAILED}{self.step}: {failure_summary(exc)}", None) if held
                                 else chain_error(self.step, exc))
             if held:

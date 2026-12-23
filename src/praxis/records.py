@@ -336,6 +336,19 @@ class Location(BaseModel):
         return self
 
 
+#: The most tests one verdict may name to reproduce its findings (`Finding.reproduce`), each run
+#: under the landing gate's per-check time limit (`adapters.GitAdapters.refuted`).
+MAX_REPRODUCE = 5
+
+
+def is_test_code(path: str) -> bool:
+    """Pure. Whether a repository path is test code, as pytest lays it out: under a top-level
+    `tests/`, or a `test_*.py`, `*_test.py` or `conftest.py` module anywhere."""
+    name = path.rsplit("/", 1)[-1]
+    return (path.startswith("tests/") or name == "conftest.py"
+            or (name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))))
+
+
 class Finding(BaseModel):
     """One concrete defect a review found, in SARIF form: where it is, what triggers it and the
     wrong result it gives, with an optional reporting identifier. A point checked and found correct
@@ -347,6 +360,12 @@ class Finding(BaseModel):
         "lines; a finding is concrete only with a location whose startLine is 1 or more."))
     trigger: Text = Field(description="The input or state that triggers the defect.")
     wrong_result: Text = Field(description="What goes wrong when it is triggered.")
+    #: 2026-12-23: a finding that a test fails, false at a head where the gate had run that test
+    #: green, spent an item's last review round. A failing test is checked, never taken on trust:
+    #: Praxis runs this node at the head, and a node that passes or does not exist refutes it.
+    reproduce: NodeId | None = Field(default=None, description=(
+        "When the wrong result is a failing test or check, the pytest node id that fails at this "
+        "head; required when a location is test code."))
 
     @property
     def lines(self) -> list[Location]:
@@ -358,8 +377,9 @@ class Finding(BaseModel):
     @staticmethod
     def wire_fields(schema: dict[str, Any]) -> None:
         # Strict structured outputs represent an optional value as required and nullable.
-        schema["properties"]["ruleId"].pop("default", None)
-        schema["required"].append("ruleId")
+        for optional in ("ruleId", "reproduce"):
+            schema["properties"][optional].pop("default", None)
+            schema["required"].append(optional)
 
     model_config: ClassVar[ConfigDict] = {**CONTRACT, "json_schema_extra": wire_fields}
 
@@ -389,6 +409,14 @@ class ReviewVerdict(BaseModel):
                 and not any(finding.lines for finding in self.findings)):
             raise PydanticCustomError("unlocated_findings",
                                       "a findings verdict locates at least one finding at a file and line")
+        if any(finding.reproduce is None and any(is_test_code(place.path) for place in finding.locations)
+               for finding in self.findings):
+            raise PydanticCustomError("unreproducible_findings",
+                                      "a finding located in test code names the test that fails (reproduce)")
+        if len({finding.reproduce for finding in self.findings} - {None}) > MAX_REPRODUCE:
+            raise PydanticCustomError("unreproducible_findings",
+                                      "a verdict names at most {most} tests to reproduce",
+                                      {"most": MAX_REPRODUCE})
         expected = context.get("head")
         if expected is None or (self.head != expected and
                                 not (self.head is None and context.get("head_bound") is True)):
@@ -401,16 +429,22 @@ class ReviewVerdict(BaseModel):
 #: envelope was malformed (no completed answer, a reply of the wrong shape), the answer broke the
 #: findings contract, or it named another head; or the reviewer's model route could not be resolved
 #: or reached (`process.RouteUnavailable`, the runner's: when no reviewer was reachable the item is
-#: held uncounted, `run.Runner.review`). The runner counts each (`invalid_verdicts`).
+#: held uncounted, `run.Runner.review`). A verdict whose named test (`Finding.reproduce`) passes or
+#: does not exist at the head is `refuted`: a refuted finding never turns a verdict into a pass, so
+#: the whole verdict is none and another reviewer decides. A reproduction the landing gate's sandbox
+#: could not run is the runner's (`reproduction_could_not_run`: the item is held uncounted).
+#: The runner counts each (`invalid_verdicts`).
 VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head",
-                         "route_unavailable"]
+                         "route_unavailable", "refuted", "reproduction_could_not_run"]
 
 
 class Refused(BaseModel):
-    """A reviewer call that yielded no verdict: its reason code and masked detail."""
+    """A reviewer call that yielded no verdict: its reason code and masked detail, and for a
+    `refuted` verdict the findings its tests disproved, whole."""
     model_config = CONTRACT
     code: VerdictRefusal
     detail: str
+    refuted: list[Finding] = []
 
 
 
@@ -433,6 +467,8 @@ class GatePassed(BaseModel):
     model_config = CONTRACT
     outcome: Literal["green"]
     steps: Annotated[list[Text], Field(min_length=1)]
+    #: The test modules the `tests` step ran green at this head: every test in them passed there.
+    tests: list[RelativePath] = []
     properties: dict[str, object] = {}
 
 

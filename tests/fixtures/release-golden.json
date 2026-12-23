@@ -16,6 +16,7 @@
         "base": "<base>",
         "branch": "praxis/<claim>",
         "family": "openai",
+        "gated_tests": [],
         "head": "<head>",
         "seconds": "<duration>",
         "target": "stage"
