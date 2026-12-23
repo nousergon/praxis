@@ -592,6 +592,16 @@ def test_issue_references_the_target_and_readable_repositories_do_not_refuse_an_
     assert run(config, ledger, listing(ready(body=body)))["admitted"] == 1
 
 
+def test_a_failed_base_fetch_does_not_hide_a_refusal_the_text_alone_decides(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """Else one failed fetch would change the reason of a withdrawn issue and back, and post its stop
+    notice again each time."""
+    git(config.checkouts[TARGET], "remote", "set-url", "origin", "file:///nowhere")
+    line = "Port `check()` from https://github.com/someone/library/blob/main/x.py."
+    assert run(config, ledger, listing(ready(body=BODY + "\n\n" + line)))["issue_foreign_repository"] == 1
+
+
 @pytest.mark.parametrize(("line", "admitted"), [
     ("`tracker/edge/config.yaml` keeps its name.", True),
     ("Every `tracker/*/config.yaml`, and tracker/edge.", True),
