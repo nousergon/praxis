@@ -634,25 +634,23 @@ def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake
         readable_repos=frozenset(settings.get("readable_repos", ())))
 
 
-def issue_check(config: HostConfigSpec, body: str, *, title: str, labels: Sequence[str],
-                checkouts: Path | None) -> dict[str, Any]:
+def issue_check(config: HostConfigSpec, body: str, *, title: str, labels: Sequence[str]) -> dict[str, Any]:
     """Whether intake would admit an issue with this text (`intake.check`), for whoever is about to file
-    it. It needs no host: the repository the issue names is read from `checkouts` (its clones, by name)
-    or cloned with the caller's own Git credentials, and its red-line policy with the caller's
-    GitHub token (`CALLER_TOKENS`)."""
+    it. It needs no host: the repository the issue names is cloned with the caller's own Git credentials,
+    and its red-line policy read with the caller's GitHub token (`CALLER_TOKENS`)."""
     token = next((value for name in CALLER_TOKENS if (value := os.environ.get(name))), None)
     if token is None:
-        raise Refusal(f"set {' or '.join(CALLER_TOKENS)}: the red-line policy is read from GitHub")
+        raise Refusal(f"the red-line policy is read from GitHub, so set {' or '.join(CALLER_TOKENS)}")
     transport = github.http_transport(token, api=config.get("github_api", github.API))
     classify = policy.issue_classifier(
         lambda repo: branch_policy(config, repo, lambda _config, _repo: transport))
     with tempfile.TemporaryDirectory() as scratch:
-        root = checkouts or Path(scratch)
         settings = intake_config(config, classify)
-        settings = replace(settings, checkouts={repo: root / repo.split("/")[1] for repo in config["routes"]})
+        settings = replace(settings, checkouts={repo: Path(scratch, repo.split("/")[1])
+                                                for repo in config["routes"]})
         named = issue_spec.repo_lines(body, repo_org=settings.repo_org)
         for repo, path in settings.checkouts.items():
-            if named == {path.name} and not path.exists():
+            if named == {path.name}:
                 subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--branch",
                                 config["routes"][repo].get("base", "main"), checkout_url(repo), str(path)],
                                check=True, capture_output=True, timeout=intake.BASE_FETCH_SECONDS)
@@ -1188,7 +1186,6 @@ def command_parser() -> argparse.ArgumentParser:
     issue_step.add_argument("body", type=Path, help="the issue's text, or - for standard input")
     issue_step.add_argument("--title", default="")
     issue_step.add_argument("--label", action="append", default=[], help="a label it will carry; repeatable")
-    issue_step.add_argument("--checkouts", type=Path, help="clones of the routed repositories, by name")
     steps.add_parser("serve", help="the always-on service: worker slots, the intake tick and the beat")
     work_step = steps.add_parser("work", help="one worker slot (started by serve)")
     work_step.add_argument("--lane", required=True)
@@ -1252,8 +1249,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.step == "issue":
         try:
             body = sys.stdin.read() if str(args.body) == "-" else args.body.read_text(encoding="utf-8")
-            result = issue_check(load(path), body, title=args.title, labels=args.label,
-                                 checkouts=args.checkouts)
+            result = issue_check(load(path), body, title=args.title, labels=args.label)
         except Exception as exc:  # noqa: BLE001 - no answer is not a refusal: it has its own status.
             print(json.dumps({"step": args.step, "error": failure_summary(exc)}), file=sys.stderr)
             return 2

@@ -286,15 +286,14 @@ def validate_contract(
     return contract, list(surface)
 
 
-def reachable(body: str, repo: str, config: Config, own: Collection[str]) -> None:
+def reachable(body: str, repo: str, config: Config, own: Callable[[], Collection[str]]) -> None:
     """Refuse an issue whose work its writer cannot reach from the pull request: one that names a
     repository the writer cannot read (`issue_spec.foreign_repository`: neither the target nor a
     configured readable repository), or whose acceptance needs a result outside the pull request
-    (`issue_spec.acceptance_outside_pull_request`). `own` holds the target's files, declared ones
-    included. Both are read from the issue text by fixed rules,
-    before any writer starts (2026-12-23: two items ended spec_blocked from both writers within
-    minutes: one was told to port a module from another repository, one needed a reader that lives
-    in another)."""
+    (`issue_spec.acceptance_outside_pull_request`). `own` reads the target's files, declared ones
+    included. Both are read from the issue text by fixed rules, before any writer starts (2026-12-23:
+    two items ended spec_blocked from both writers within minutes: one was told to port a module from
+    another repository, one needed a reader that lives in another)."""
     known = {*config.checkouts, *config.excluded_targets, config.tracker}
     if named := issue_spec.foreign_repository(body, target=repo, readable=config.readable_repos,
                                               repo_org=config.repo_org, known=known, own=own):
@@ -380,7 +379,7 @@ def intake_row(
         return base_paths(target) if base_paths else git_base_paths(config, target)
 
     form = issue_spec.issue_form(body, repo)
-    reachable(body, repo, config, read(repo) | set(issue_spec.declared_paths(form)))
+    reachable(body, repo, config, lambda: read(repo) | set(issue_spec.declared_paths(form)))
     contract, files = validate_contract(form, config, read, cited=issue_spec.cited_paths(body))
     candidate = contract.ledger_item(config.tracker_key, number, complexity, files)
     if config.unpushable and any(path.startswith(config.unpushable) for path in candidate.files):

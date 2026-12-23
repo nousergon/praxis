@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, cast
@@ -217,11 +217,13 @@ def _holds(own: Collection[str], path: str) -> bool:
 
 
 def foreign_repository(body: str, *, target: str, readable: Collection[str], repo_org: str,
-                       known: Collection[str], own: Collection[str]) -> tuple[str, str] | None:
+                       known: Collection[str],
+                       own: Callable[[], Collection[str]]) -> tuple[str, str] | None:
     """The first repository other than `target` and the `readable` ones that the issue names (see
     `GITHUB_URL`), with the line that names it, or None. A writer reads only the target's checkout,
     so code it is told to port or call from elsewhere is out of its reach. `known` holds the full
-    names of the operator's repositories, whose short names lead a path. `own` holds the target's files:
+    names of the operator's repositories, whose short names lead a path. `own` reads the target's files,
+    and only when a path needs it, so a failed read never hides a refusal the text alone decides:
     a path among them is its own, though its folder has a repository's name (2026-12-23: an issue
     naming a config folder of its own repository was refused). Comments, code blocks, and
     the Repo and Blocked-by lines are not read."""
@@ -237,7 +239,7 @@ def foreign_repository(body: str, *, target: str, readable: Collection[str], rep
                  if m[3] not in CONTEXT_PAGES]
         named += [f"{repo_org}/{m[1].rstrip('.')}" for m in org.finditer(line)
                   if not line[m.end():].startswith("#")]
-        named += ([m[1] for m in pathed.finditer(line) if not _holds(own, m[0].rstrip("."))]
+        named += ([m[1] for m in pathed.finditer(line) if not _holds(own(), m[0].rstrip("."))]
                   if pathed else [])
         for repo in named:
             if repo.lower() not in allowed and repo.rsplit("/", 1)[-1].lower() not in allowed:

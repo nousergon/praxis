@@ -1,6 +1,5 @@
 """`praxis issue check`: the admission answer for an issue nobody has filed yet, on any machine."""
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -73,17 +72,5 @@ def test_a_filer_without_a_host_gets_yes_no_or_no_answer_each_with_its_status(
     monkeypatch.delenv("GH_TOKEN")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     status, text = answer(config, good, capsys)
-    assert status == 2 and "GH_TOKEN" in text
-
-
-def test_clones_the_caller_already_has_are_used_and_brought_up_to_date(
-        config: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    clones = tmp_path / "clones"
-    subprocess.run(["git", "clone", "-q", (tmp_path / "origin").as_uri(), str(clones / "app")], check=True)
-    (tmp_path / "origin/src/new.py").touch()
-    git(tmp_path / "origin", "add", "src/new.py")
-    git(tmp_path / "origin", "commit", "-qm", "new")
-    clone_from(monkeypatch, "file:///nowhere")
-    body = BODY.replace("Repo: project", "Repo: app").replace("src/app.py", "src/new.py")
-    assert answer(config, body, capsys, "--checkouts", str(clones))[0] == 0
+    assert status == 2
+    assert "the red-line policy is read from GitHub, so set GH_TOKEN or GITHUB_TOKEN" in text
