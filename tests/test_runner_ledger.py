@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import inspect
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -1970,7 +1970,8 @@ def tracker_issue(*, state: str = "open", labels: Sequence[str] = ("ready",),
             "body": f"Repo: {repo}\n"}
 
 
-def admitting_runner(ledger: Ledger, read: Any, *, routable: Sequence[str] = (ROUTED,),
+def admitting_runner(ledger: Ledger, read: Callable[[int], dict[str, Any]], *,
+                     routable: Sequence[str] = (ROUTED,),
                      agents: list[str] | None = None) -> tuple[Runner, Any]:
     """A runner whose claims re-read the tracker through `read` (`run.Admission`), and its fake steps."""
     from test_runner import MODELS, Adapters

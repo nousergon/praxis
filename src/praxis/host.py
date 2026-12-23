@@ -249,9 +249,7 @@ def alert_intake_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[
         log(run, name, outcome, "praxis-serve")
 
     where = records.alert_tracker(config)
-    transport = github.http_transport(token(config, TRACKER_MODE, where),
-                                      api=config.get("github_api", github.API))
-    tracker = github.IssueTracker(transport, where, spec["label"])
+    tracker = github.IssueTracker(tracker_transport(config, where), where, spec["label"])
     return alerts.intake(spec, store=S3(config["region"]), tracker=tracker, routable=routable,
                          emit=emit, now=moment.now)
 
@@ -486,8 +484,9 @@ def token(config: HostConfigSpec, mode: str, repo: str) -> str:
     return mode_token(app_grants(config), mode, repo.split("/")[1])
 
 
-def tracker_transport(config: HostConfigSpec) -> github.Transport:
-    return github.http_transport(token(config, TRACKER_MODE, config["tracker"]),
+def tracker_transport(config: HostConfigSpec, repo: str | None = None) -> github.Transport:
+    """A tracker-mode transport for the host's tracker, or for `repo` (the alert intake's own)."""
+    return github.http_transport(token(config, TRACKER_MODE, repo or config["tracker"]),
                                  api=config.get("github_api", github.API))
 
 

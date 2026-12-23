@@ -273,7 +273,7 @@ def close_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
         calls.append(f"{method} {route}")
         return {"number": 7, "state": "closed"}
 
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     request = {"repo": "tracker", "issue": 7, "comment": "done"}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
     return calls
@@ -385,7 +385,7 @@ def alert_intake_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[
     def transport(_method: str, _route: str, _body: object = None) -> object:
         return []
 
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     return store.reads
 
 
@@ -574,7 +574,7 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", intake)
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
@@ -642,7 +642,7 @@ def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Led
     monkeypatch.setattr(host, "tick", recorded)
     monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     assert host.serve(path, spawn=cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)) == 0
     return passes
@@ -989,7 +989,7 @@ def test_an_unreadable_red_line_policy_fails_every_intake_tick_and_the_host_goes
     def repo_transport(config: host.HostConfigSpec, repo: str) -> host.github.Transport:
         return send
 
-    def tracker_transport(config: host.HostConfigSpec) -> host.github.Transport:
+    def tracker_transport(config: host.HostConfigSpec, repo: str | None = None) -> host.github.Transport:
         return send
 
     def intake(config: host.intake.Config, *args: object, **kwargs: object) -> dict[str, int]:
@@ -1312,7 +1312,7 @@ def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unrea
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
     report = host.tick(host.load(path), document, {}, {})
     assert report["outcome"] == "ok" and report["alert_intake"]["status"] == "error"
@@ -1568,7 +1568,8 @@ def test_the_unclaimable_report_counts_rows_a_claim_would_retire_writing_nothing
     admitted(3)  # open, its ready label gone
     admitted(4, target="example/ops")  # a route without a landing gate
     admitted(5, key="former")  # a former tracker's row
-    answers = {1: ("open", ["ready"]), 2: ("closed", ["ready"]), 3: ("open", [])}
+    answers: dict[int, tuple[str, list[str]]] = {
+        1: ("open", ["ready"]), 2: ("closed", ["ready"]), 3: ("open", [])}
 
     def tracker(method: str, path: str, body: object) -> object:
         assert method == "GET", "the report writes nothing"
@@ -1580,7 +1581,7 @@ def test_the_unclaimable_report_counts_rows_a_claim_would_retire_writing_nothing
                 "body": "Repo: app\n"}
 
     monkeypatch.setattr(host, "dsn", lambda _config: ledger.dsn)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: tracker)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: tracker)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     path = write(tmp_path, CONFIG)
     before = ledger.execute("SELECT repo,issue,stage,updated_at FROM praxis.issue_ledger ORDER BY 1,2")
     report = host.unclaimable(host.load(path), path)
