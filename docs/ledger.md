@@ -14,7 +14,17 @@ Stages are ready, claimed, drafted, reviewed, pending_merge, needs_fix, landed, 
 and withdrawn.
 Tracker intake validates the [issue admission contract](decisions/2026-12-20-issue-admission-contract.md)
 before classification or enqueueing. The sweep-day report counts contract refusals under
-`intake_contract_refusals`.
+`intake_contract_refusals`. Every ready issue intake does not admit rests `withdrawn` with its
+reason, a contract refusal's history entry with its `reason_code`, including an issue that never had a
+row, so no ready issue is skipped silently. Intake refuses, by fixed rules before any writer starts,
+an issue that names a repository its writer cannot read (`issue_foreign_repository`), whose acceptance
+needs a result outside the pull request (`issue_acceptance_outside_pull_request`), or whose declared
+files are all new while it cites base code it does not list under `Required base files`
+(`issue_base_inputs_missing`); the rules
+are `issue_spec.foreign_repository`, `issue_spec.acceptance_outside_pull_request` and
+`intake.validate_contract`. A stop only a rewrite resolves (`ledger.ISSUE_STOPS`: those refusals, an
+agent job that failed, review rounds spent) is announced once on its tracker issue and pages
+`item-stopped` at once (`intake.notify_stops`, recorded in `stop_notice`).
 The operator must establish that the issue is open, dependency-free and authorized before admission.
 Admission returns what it wrote: `admitted`, `adopted`, `refreshed`, or nothing. It overwrites
 only an unleased ready row: an explicit `adopt_ready=True` call may adopt a legacy row only while

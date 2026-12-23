@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol, TypeGuard
 
@@ -110,19 +110,21 @@ def compact(messages: list[dict[str, Any]]) -> int:
     return elided
 
 
-def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], checks: Callable[[], str]) -> str:
+def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], checks: Callable[[], str],
+            inputs: Sequence[str] = ()) -> str:
     if name == "run_checks" and args == {}:
         return checks() or GREEN
     shapes = {"read_file": {"path"}, "write_file": {"path", "content"}, "edit_file": {"path", "old", "new"}}
     if set(args) != shapes.get(name):
         raise ToolRefused("unsupported tool or arguments")
     path = args["path"]
-    readable = set(files) | {"AGENTS.md", "README.md", "pyproject.toml"}
+    # The issue's required base files are read, never written (`records.Issue.inputs`).
+    readable = set(files) | set(inputs) | {"AGENTS.md", "README.md", "pyproject.toml"}
     # No declared files: any worktree path; the route's gate is the bound.
     if (not isinstance(path, str) or (files and path not in (readable if name == "read_file" else set(files)))
             or Path(path).is_absolute() or any(p in ("..", ".git") for p in Path(path).parts)):
-        raise ToolRefused("tool path outside declared files (read_file also reads AGENTS.md, README.md, "
-                          "pyproject.toml)")
+        raise ToolRefused("tool path outside declared files (read_file also reads the required base "
+                          "files, AGENTS.md, README.md, pyproject.toml)")
     root = tree.resolve()
     candidate = root / path
     if any(p.is_symlink() for p in (candidate, *candidate.parents) if p != root and p.is_relative_to(root)):
@@ -228,7 +230,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         outputs: list[dict[str, Any]] = []
         for call in calls:
             try:
-                output = execute(call["name"], call["input"], tree, payload["specification"]["files"], checks)
+                output = execute(call["name"], call["input"], tree, payload["specification"]["files"], checks,
+                                 payload["specification"].get("inputs") or ())
                 failed = False
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 # A rule's refusal says which rule; any other error is its name only, never host diagnostics.

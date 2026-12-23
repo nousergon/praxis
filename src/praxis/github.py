@@ -844,6 +844,17 @@ def _posted_comment(transport: Transport, path: str, comment: str) -> dict[str, 
     raise GitHubError(f"the tracker issue lists more than {COMMENT_PAGE * COMMENT_PAGES_MAX} comments")
 
 
+def comment_once(transport: Transport, tracker: str, number: int, comment: str) -> None:
+    """Post `comment` on tracker issue `number` unless that exact comment is already there
+    (`_posted_comment`), so a retry after a lost answer never posts it twice."""
+    if _tracker_issue(tracker, tracker, number) is None or not comment.strip() or (
+            len(comment) > CLOSE_COMMENT_CHARS):
+        raise ValueError("a comment names one tracker issue and is bounded")
+    path = f"/repos/{tracker}/issues/{number}"
+    if _posted_comment(transport, path, comment) is None:
+        transport("POST", f"{path}/comments", {"body": comment})
+
+
 def read_issue(transport: Transport, tracker: str, number: int) -> dict[str, Any]:
     """Read one tracker issue from GitHub."""
     issue = transport("GET", f"/repos/{tracker}/issues/{number}", None)
