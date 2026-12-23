@@ -609,6 +609,27 @@ def test_an_issue_whose_acceptance_needs_a_production_change_is_refused(
     assert code == "issue_acceptance_outside_pull_request" and acceptance.splitlines()[-1] in reason
 
 
+@pytest.mark.parametrize("acceptance", [
+    "`pytest -q` passes.\n\n### Implementation\n- `src/app.py`: rerun the test after the production change.",
+    "Works as described.\n\nDone means the production code returns the row.",
+    "The fix lands in the production code path; `pytest -q` passes.",
+])
+def test_an_acceptance_about_production_code_is_admitted(
+    config: intake.Config, ledger: Ledger, acceptance: str,
+) -> None:
+    """Codex review of PR 187: a fully local acceptance was refused because its nested Implementation
+    section said to rerun a test "after the production change", the repository's production code.
+    Only the Acceptance section's own lines and each Done line are read, and production code or a
+    change to it is what a pull request holds."""
+    body = BODY.replace("Works as described.", acceptance)
+    assert run(config, ledger, listing(ready(body=body)))["admitted"] == 1
+
+
+def test_an_acceptance_verified_in_production_is_refused(config: intake.Config, ledger: Ledger) -> None:
+    body = BODY.replace("Works as described.", "The fix is verified in production.")
+    assert run(config, ledger, listing(ready(body=body)))["issue_acceptance_outside_pull_request"] == 1
+
+
 def test_background_about_production_does_not_refuse_an_issue(config: intake.Config, ledger: Ledger) -> None:
     body = "In production the report is late.\n\n" + BODY
     assert run(config, ledger, listing(ready(body=body)))["admitted"] == 1
@@ -620,19 +641,23 @@ def test_an_issue_whose_new_code_has_no_base_files_to_read_is_refused_before_dra
 ) -> None:
     """2026-12-23: two items whose declared files were all new ended spec_blocked from both writers,
     asking to read the modules their code calls: a writer reads only its declared files. Such an
-    item must name its Required base files, which its writer may then read and never change."""
-    created = BODY.replace("- `src/app.py`", "- `src/new.py` (create)")
+    item that cites base code must list it under Required base files, which its writer may then read
+    and never change. A self-contained new module citing no base code is admitted (one landed)."""
+    created = BODY.replace("- `src/app.py`", "- `src/new.py` (create)").replace(
+        "Works as described.", "Calls `parse()` from `src/source.py`.")
     counts = run(config, ledger, listing(ready(body=created)))
     assert counts["issue_base_inputs_missing"] == 1
     code, reason = refusal(ledger)
-    assert code == "issue_base_inputs_missing" and "src/new.py (create)" in reason
+    assert code == "issue_base_inputs_missing" and "src/source.py" in reason
     named = created + "\n\n### Required base files\n- `src/source.py`\n"
     assert run(config, ledger, listing(ready(body=named)))["admitted"] == 1
     assert ledger.get("tracker", 1)["specification"]["inputs"] == ["src/source.py"]
-    absent = named.replace("src/source.py", "src/absent.py")
+    absent = named.replace("- `src/source.py`", "- `src/absent.py`")
     assert run(config, ledger, listing(ready(2, absent)))["issue_file_missing_at_base"] == 1
-    docs = BODY.replace("- `src/app.py`", "- `docs/new.md` (create)")
-    assert run(config, ledger, listing(ready(3, docs)))["admitted"] == 1
+    alone = BODY.replace("- `src/app.py`", "- `src/new.py` (create)")
+    assert run(config, ledger, listing(ready(3, alone)))["admitted"] == 1
+    edits = BODY.replace("Works as described.", "Calls `parse()` from `src/source.py`.")
+    assert run(config, ledger, listing(ready(4, edits)))["admitted"] == 1
 
 
 def test_every_ready_issue_intake_does_not_claim_rests_withdrawn_with_its_reason(
@@ -668,13 +693,26 @@ def tracker(*issues: dict[str, Any]) -> tuple[github.Transport, list[str]]:
     return request, posted
 
 
-def test_an_item_that_stops_with_no_retry_left_alerts_once_and_says_why_on_the_issue(
-    config: intake.Config, ledger: Ledger,
-) -> None:
-    """2026-12-23: four of five items stopped (spec_blocked from every writer, review rounds spent)
-    and nothing said so for an hour. The stop is announced once on its tracker issue, with its code,
-    its reason and the last review's findings, masked, and pages once; a pass after says nothing."""
-    run(config, ledger, listing(ready()))
+SPEC = cast(MetricsSpec, {"source": "praxis", "component": "praxis", "page": "p",
+                          "link": "https://example.invalid"})
+
+
+def paging(config: intake.Config, sent: list[str], *, fails: list[bool] | None = None) -> intake.Config:
+    """`config` paging each stop through the packaged `item-stopped` condition into `sent`, raising
+    first while `fails` holds an entry."""
+    def publish(message: str, **fields: object) -> None:
+        if fails:
+            fails.pop()
+            raise ConnectionError("alert transport down")
+        sent.append(str(fields["dedup_key"]))
+
+    def page(stopped: Mapping[str, int]) -> object:
+        return metrics.page_now(SPEC, records.default_conditions(), {"intake.stopped": dict(stopped)},
+                                publish)
+    return replace(config, page=page)
+
+
+def stop_for_review(ledger: Ledger) -> str:
     secret = "token=ghp_" + "a1B2" * 8
     findings = {"verdict": "findings", "reviewer_reason": f"The parser drops rows ({secret}).",
                 "findings": [{"ruleId": None, "message": "Empty input raises.",
@@ -683,6 +721,19 @@ def test_an_item_that_stops_with_no_retry_left_alerts_once_and_says_why_on_the_i
     fail(ledger, 1, reason, [{"stage": "needs_fix", "at": "2029-12-31T23:00:00+00:00", "reason": reason,
                               "reason_code": "review_rounds_exhausted",
                               "evidence": {"review_failure": findings}}])
+    return reason
+
+
+def test_an_item_that_stops_with_no_retry_left_alerts_once_and_says_why_on_the_issue(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """2026-12-23: four of five items stopped (spec_blocked from every writer, review rounds spent)
+    and nothing said so for an hour. The stop is announced once on its tracker issue, with its code,
+    its reason and the last review's findings, masked, and pages once; a pass after says nothing."""
+    sent: list[str] = []
+    config = paging(config, sent)
+    run(config, ledger, listing(ready()))
+    reason = stop_for_review(ledger)
     transport, posted = tracker(ready())
     counts = run(config, ledger, transport)
     assert counts[intake.STOPPED] == {"tracker#1 review_rounds_exhausted": 1}
@@ -690,17 +741,27 @@ def test_an_item_that_stops_with_no_retry_left_alerts_once_and_says_why_on_the_i
     assert "`review_rounds_exhausted`" in comment and reason in comment
     assert "src/app.py:3: Empty input raises." in comment and intake.STOP_ACTION in comment
     assert "ghp_" not in comment and "[REDACTED]" in comment
-    assert run(config, ledger, transport)[intake.STOPPED] == {} and len(posted) == 1
-    sent: list[dict[str, object]] = []
+    assert sent == ["praxis:item-stopped:tracker#1 review_rounds_exhausted"]
+    assert run(config, ledger, transport)[intake.STOPPED] == {} and len(posted) == 1 and len(sent) == 1
 
-    def publish(message: str, **fields: object) -> None:
-        sent.append({"message": message, **fields})
-    spec = cast(MetricsSpec, {"source": "praxis", "component": "praxis", "page": "p",
-                              "link": "https://example.invalid"})
-    paged = metrics.page_now(spec, records.default_conditions(),
-                             {"intake.stopped": counts[intake.STOPPED]}, publish)
-    assert [row["key"] for row in paged] == ["praxis:item-stopped:tracker#1 review_rounds_exhausted"]
-    assert [s["dedup_key"] for s in sent] == [row["key"] for row in paged]
+
+def test_an_alert_that_fails_after_its_comment_posted_is_retried_alone(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """Codex review of PR 187: the stop was marked done when its comment posted, before its page was
+    sent, so a page that raised was never retried. Each is recorded apart: the next pass pages again
+    and never comments twice."""
+    sent: list[str] = []
+    config = paging(config, sent, fails=[True])
+    run(config, ledger, listing(ready()))
+    stop_for_review(ledger)
+    transport, posted = tracker(ready())
+    counts = run(config, ledger, transport)
+    assert len(posted) == 1 and sent == [] and counts[intake.STOP_NOTICE_FAILED] == 1
+    counts = run(config, ledger, transport)
+    assert len(posted) == 1 and sent == ["praxis:item-stopped:tracker#1 review_rounds_exhausted"]
+    assert intake.STOP_NOTICE_FAILED not in counts
+    assert run(config, ledger, transport)[intake.STOPPED] == {} and len(sent) == 1
 
 
 def test_a_failed_notice_is_retried_and_its_stop_still_pages(config: intake.Config, ledger: Ledger) -> None:

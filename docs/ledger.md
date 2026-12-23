@@ -19,7 +19,8 @@ reason, a contract refusal's history entry with its `reason_code`, including an 
 row, so no ready issue is skipped silently. Intake refuses, by fixed rules before any writer starts,
 an issue that names a repository its writer cannot read (`issue_foreign_repository`), whose acceptance
 needs a result outside the pull request (`issue_acceptance_outside_pull_request`), or whose declared
-files are all new code with no `Required base files` to read (`issue_base_inputs_missing`); the rules
+files are all new while it cites base code it does not list under `Required base files`
+(`issue_base_inputs_missing`); the rules
 are `issue_spec.foreign_repository`, `issue_spec.acceptance_outside_pull_request` and
 `intake.validate_contract`. A stop only a rewrite resolves (`ledger.ISSUE_STOPS`: those refusals, an
 agent job that failed, review rounds spent) is announced once on its tracker issue and pages

@@ -178,8 +178,11 @@ CONTEXT_PAGES = frozenset({"/issues", "/pull", "/pulls", "/discussions"})
 #: Blocked-by line.
 NAMING_LINES = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?:Repo|Blocked[- ]by)\b", re.I)
 #: An acceptance line whose result only exists outside the pull request: after it merges, deploys or
-#: is released, in production, live, or on a later scheduled run. A pull request's landing gate can
-#: prove none of these, so no draft can meet it. Matched case-insensitively, whole words.
+#: is released, in a deployed environment (in or to production, a production run, its data or
+#: traffic), live, or on a later scheduled run. A pull request's landing gate can prove none of these,
+#: so no draft can meet it. Matched case-insensitively, whole words. "Production" alone is never
+#: enough: the production code, or a production change to it, is what a pull request holds
+#: (2026-12-23: an item was refused for rerunning a test "after the production change").
 OUTSIDE_PULL_REQUEST = re.compile(
     r"(?i)\b(?:after (?:the |this |it |its )?(?:pr |pull request |change )?(?:is |has been |was )?"
     r"(?:merg|deploy|releas|roll(?:ed)? ?out|ship)\w*"
@@ -187,8 +190,9 @@ OUTSIDE_PULL_REQUEST = re.compile(
     r"|once (?:the |this |it )?(?:pr |pull request |change )?(?:is |has been )?"
     r"(?:merged|deployed|released|shipped|live)\b"
     r"|(?:is|are|been|was|were|gets?) deployed\b"
-    r"|(?:in|on|against|to) (?:the )?production\b"
-    r"|production (?:run|deploy\w*|change|data|traffic|environment|host)s?\b"
+    r"|(?:in|on|against|to|into) (?:the )?production\b(?!\s*(?:-\s*)?(?:code|change|module|file|path|source"
+    r"|logic|class|function|tree|repo|implementation)s?\b)"
+    r"|production (?:run|deploy\w*|data|traffic|environment|host|database)s?\b"
     r"|(?:goes|go|is|are|went|be) live\b"
     r"|live (?:run|data|traffic|system|environment|account|service|host)s?\b"
     r"|next (?:scheduled |nightly |daily |production )?run\b)")
@@ -225,12 +229,26 @@ def foreign_repository(body: str, *, target: str, readable: Collection[str], rep
     return None
 
 
+def cited_paths(body: str) -> list[str]:
+    """The backticked tokens the issue's prose cites, outside its Files and Checks sections (what it
+    edits and what it runs), comments and code blocks, in order: the base files a writer is told
+    about (`intake.validate_contract`)."""
+    prepared, context = _sections(body)
+    text = _metadata_text("\n".join([prepared.get("Acceptance", ""), *context]))
+    return list(dict.fromkeys(re.findall(r"`([^`\s]+)`", text)))
+
+
 def acceptance_outside_pull_request(body: str) -> str | None:
     """The first acceptance line that needs something outside the pull request (`OUTSIDE_PULL_REQUEST`),
-    or None. Read are the declared Acceptance section and every line saying what done means or when it
-    is done; background prose may talk about production without making it the result."""
+    or None. Read are the Acceptance section's own lines, up to its first subheading (a nested
+    `### Implementation` says how, not what is accepted), and every line saying what done means or
+    when it is done, that line alone; background prose may talk about production without making it
+    the result."""
     prepared, context = _sections(body)
-    lines = [*_lines(_metadata_text(prepared.get("Acceptance", ""))),
+    accepted = _metadata_text(prepared.get("Acceptance", ""))
+    if nested := NEXT_HEADING.search(accepted):
+        accepted = accepted[:nested.start()]
+    lines = [*_lines(accepted),
              *(line for line in _lines(_metadata_text("".join(context))) if DONE_LINE.search(line))]
     return next((line for line in lines if OUTSIDE_PULL_REQUEST.search(line)), None)
 

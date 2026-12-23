@@ -34,7 +34,7 @@ import traceback
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import redirect_stderr, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
@@ -692,14 +692,17 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
     classify = policy.issue_classifier(current_policy)
 
     def admit() -> dict[str, Any]:
-        counts = intake.intake(intake_config(config, classify), ledger, tracker_transport(config),
-                               environment=environment(config))
         measured = config.get("signals", {}).get("metrics")
-        if counts.get(intake.STOPPED) and measured is not None:
+
+        def page(stopped: Mapping[str, int]) -> object:
             # A stop pages at once, not on the idle tick's measurement pass: the same condition, its
             # same dedup key, so the pass's own reading of it never pages twice.
-            metrics.page_now(measured, declared_conditions(config.get("signals", {})),
-                             {f"intake.{intake.STOPPED}": counts[intake.STOPPED]}, alert_transport())
+            assert measured is not None
+            return metrics.page_now(measured, declared_conditions(config.get("signals", {})),
+                                    {f"intake.{intake.STOPPED}": dict(stopped)}, alert_transport())
+
+        settings = replace(intake_config(config, classify), page=page if measured is not None else None)
+        counts = intake.intake(settings, ledger, tracker_transport(config), environment=environment(config))
         flight = ledger.in_flight()
         counts = {**counts, **flight}
         ready = any(counts.get(name) for name in READY_COUNTS) or bool(flight["awaiting_github"])

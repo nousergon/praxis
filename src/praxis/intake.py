@@ -40,6 +40,7 @@ UNDRAFTABLE = "undraftable"
 #: Each stop announced this pass on its tracker issue, or still to announce, by `<item> <code>`, so the
 #: `item-stopped` condition pages each once with why (`notify_stops`).
 STOPPED = "stopped"
+#: Comments and pages of stops that failed this pass; each is retried alone on the next.
 STOP_NOTICE_FAILED = "stop notice failed"
 #: What a person does after a stop: Praxis takes the issue again only once it is admitted again.
 STOP_ACTION = "Praxis stopped on this item; rewrite or split the issue and relabel."
@@ -106,6 +107,9 @@ class Config:
     #: Repositories besides an item's target whose code every writer can read
     #: (`issue_spec.foreign_repository`).
     readable_repos: frozenset[str] = field(default=frozenset(), kw_only=True)
+    #: Pages each new stop at once, by `<item> <code>` (`notify_stops`; `host.tick` wires the
+    #: `item-stopped` condition). None: no alert transport, so no stop is recorded as paged.
+    page: Callable[[Mapping[str, int]], object] | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.max_issue_size) is not int or self.max_issue_size < 1:
@@ -221,15 +225,18 @@ class ContractRefused(ValueError):
 
 
 def validate_contract(
-    form: dict[str, object], config: Config, base_paths: Callable[[str], frozenset[str]],
+    form: dict[str, object], config: Config, base_paths: Callable[[str], frozenset[str]], *,
+    cited: Sequence[str] = (),
 ) -> tuple[issue_spec.IssueContract, list[str]]:
     """The admitted contract and its edit surface, or the refusal. Beside the form's own fields: each
     declared file and each required base file exists at the base unless created, and an item whose
-    every declared file is created, one of them code (`CODE_SUFFIXES`), names the base files its writer
-    reads (`issue_base_inputs_missing`):
-    a writer reads only its declared files and the repository's instructions (`credit_tools.execute`),
-    so with nothing to read it cannot learn the code its new files call (2026-12-23: two items whose
-    files all were new ended spec_blocked from both writers asking to read the modules they call)."""
+    every declared file is created may not cite (`cited`, `issue_spec.cited_paths`) a base code file
+    (`CODE_SUFFIXES`) it does not list under Required base files (`issue_base_inputs_missing`). A
+    writer reads only its declared files, its required base files and the repository's instructions
+    (`credit_tools.execute`), so with no existing file to read it cannot learn the code it is told to
+    call (2026-12-23: two items whose files all were new ended spec_blocked from both writers asking
+    to read the modules they call). A new self-contained module that cites no base code is admitted:
+    one such item landed."""
     try:
         contract = issue_spec.IssueContract.model_validate(form)
     except ValidationError as error:
@@ -257,10 +264,11 @@ def validate_contract(
         raise ContractRefused("issue_size_exceeded")
     if missing := next((path for path in contract.inputs if path not in paths), None):
         raise ContractRefused("issue_file_missing_at_base", missing)
-    if not reads_base and not contract.inputs and any(
-            PurePosixPath(file.path).suffix in CODE_SUFFIXES for file in contract.files):
-        raise ContractRefused("issue_base_inputs_missing", "Files: " + ", ".join(
-            f"{file.path} (create)" for file in contract.files))
+    readable = {*surface, *contract.inputs}
+    if not reads_base and (unread := next((path for path in cited if path in paths and path not in readable
+                                           and PurePosixPath(path).suffix in CODE_SUFFIXES), None)):
+        raise ContractRefused("issue_base_inputs_missing",
+                              f"{unread}: every declared file is new; list it under Required base files")
     return contract, list(surface)
 
 
@@ -356,7 +364,7 @@ def intake_row(
     reachable(body, repo, config)
     contract, files = validate_contract(
         issue_spec.issue_form(body, repo), config,
-        base_paths or (lambda target: git_base_paths(config, target)),
+        base_paths or (lambda target: git_base_paths(config, target)), cited=issue_spec.cited_paths(body),
     )
     candidate = contract.ledger_item(config.tracker_key, number, complexity, files)
     if config.unpushable and any(path.startswith(config.unpushable) for path in candidate.files):
@@ -575,14 +583,20 @@ def stop_comment(row: Mapping[str, Any]) -> str:
 
 def notify_stops(config: Config, ledger: Ledger, transport: github.Transport) -> tuple[dict[str, int], int]:
     """Say once on each tracker issue why Praxis stopped on it (`Ledger.stops`: an intake refusal of
-    its text, or a needs_fix with no retry left), through the tracker transport, and record it
-    (`Ledger.noticed`). Returns each stop announced or still to announce, by `<item> <code>`, which
-    pages the `item-stopped` condition at once (`host.tick`), and how many posts failed: a failed post
-    is retried on the next pass, so its stop stays in the map and its alert still pages."""
+    its text, or a needs_fix with no retry left), through the tracker transport, and page it at once
+    through `config.page` (the `item-stopped` condition), recording each apart (`Ledger.noticed`), so
+    each is sent once per stop and a failure of either is retried alone on the next pass. Returns each
+    stop whose comment or page was due, by `<item> <code>`, and how many sends failed."""
     stopped: dict[str, int] = {}
+    unpaged: dict[str, dict[str, Any]] = {}
     failed = 0
     for row in ledger.stops(config.tracker_key):
-        stopped[f"{row['repo']}#{row['issue']} {row['code']}"] = 1
+        item = f"{row['repo']}#{row['issue']} {row['code']}"
+        stopped[item] = 1
+        if not row["paged"]:
+            unpaged[item] = row
+        if row["commented"]:
+            continue
         try:
             github.comment_once(transport, config.tracker, int(row["issue"]), stop_comment(row))
         except Exception as exc:  # noqa: BLE001 - the next pass retries; the alert pages meanwhile.
@@ -591,6 +605,15 @@ def notify_stops(config: Config, ledger: Ledger, transport: github.Transport) ->
                 "praxis-intake")
             continue
         ledger.noticed(row["repo"], int(row["issue"]), str(row["marker"]))
+    if unpaged and config.page is not None:
+        try:
+            config.page(dict.fromkeys(unpaged, 1))
+        except Exception as exc:  # noqa: BLE001 - the next pass pages again; the comment stands.
+            failed += 1
+            log(config.tracker_key, "stop_page", f"retry:{type(exc).__name__}", "praxis-intake")
+        else:
+            for row in unpaged.values():
+                ledger.noticed(row["repo"], int(row["issue"]), str(row["marker"]), paged=True)
     return stopped, failed
 
 

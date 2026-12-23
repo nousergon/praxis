@@ -582,6 +582,7 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold jsonb NOT NULL DEF
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS pull integer;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS replacement text;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_notice text;
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_paged text;
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
@@ -936,20 +937,28 @@ class Ledger:
         return len(ready) + len(failed) + len(again) + len(new)
 
     def stops(self, tracker_key: str) -> list[dict[str, Any]]:
-        """This tracker's unleased rows whose newest entry is an `ISSUE_STOPS` stop not yet announced
-        (`stop_notice`, the announced entry's time), written within `STOP_NOTICE_WINDOW`: each with
-        its code, reason, the entry's time (`marker`) and history, oldest first."""
+        """This tracker's unleased rows whose newest entry is an `ISSUE_STOPS` stop whose comment or
+        page is still to send (`stop_notice`, `stop_paged`: each the time of the entry it was sent
+        for), written within `STOP_NOTICE_WINDOW`: each with its code, reason, the entry's time
+        (`marker`), whether its comment (`commented`) and its page (`paged`) went out, and its
+        history, oldest first. Comment and page are recorded apart, so a failure of either retries
+        that one alone."""
         return self._execute("""
             SELECT repo,issue,stage,reason,history->-1->>'reason_code' AS code,
-              history->-1->>'at' AS marker,history FROM praxis.issue_ledger
+              history->-1->>'at' AS marker,history,
+              stop_notice IS NOT DISTINCT FROM history->-1->>'at' AS commented,
+              stop_paged IS NOT DISTINCT FROM history->-1->>'at' AS paged FROM praxis.issue_ledger
             WHERE engine=%s AND repo=%s AND stage IN ('needs_fix',%s) AND holder='' AND lease_until IS NULL
               AND history->-1->>'stage'=stage AND history->-1->>'reason_code'=ANY(%s)
-              AND updated_at>=now()-%s AND stop_notice IS DISTINCT FROM history->-1->>'at'
+              AND updated_at>=now()-%s AND (stop_notice IS DISTINCT FROM history->-1->>'at'
+                OR stop_paged IS DISTINCT FROM history->-1->>'at')
             ORDER BY repo,issue""", (ENGINE, tracker_key, WITHDRAWN, list(ISSUE_STOPS), STOP_NOTICE_WINDOW))
 
-    def noticed(self, repo: str, issue: int, marker: str) -> None:
-        """Record that the stop made at `marker` was announced, unless a newer entry replaced it."""
-        self._execute("""UPDATE praxis.issue_ledger SET stop_notice=%s
+    def noticed(self, repo: str, issue: int, marker: str, *, paged: bool = False) -> None:
+        """Record that the stop made at `marker` was commented on its issue, or with `paged` paged,
+        unless a newer entry replaced it."""
+        column = "stop_paged" if paged else "stop_notice"
+        self._execute("UPDATE praxis.issue_ledger SET " + column + """=%s
             WHERE repo=%s AND issue=%s AND engine=%s AND history->-1->>'at'=%s""",
                       (marker, repo, issue, ENGINE, marker))
 
