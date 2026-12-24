@@ -54,6 +54,7 @@ from praxis import (
     github,
     intake,
     issue_spec,
+    ledger,
     metrics,
     policy,
     records,
@@ -1223,15 +1224,36 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
 REPORT_CHARS = 24_000
 
 
+def stop_reason(row: Mapping[str, Any]) -> str:
+    """Prefer the recorded code; legacy withdrawals have no failure code."""
+    return row.get("code") or ("withdrawn" if row["stage"] == "withdrawn" else ledger.code(row["reason"]))
+
+
+def report_groups(found: Mapping[str, list[dict[str, Any]]], key: str, limit: int) -> dict[str, Any]:
+    """Count each reason's stages and targets, bounding its issue list."""
+    return {why: {"count": len(listed_rows),
+                  "stages": dict(Counter(str(r["stage"]) for r in listed_rows)),
+                  "repos": dict(Counter(str(r["target"]) for r in listed_rows)),
+                  "issues": [r["issue"] if r["repo"] == key else f"{r['repo']}#{r['issue']}"
+                             for r in listed_rows][:limit],
+                  "more": max(0, len(listed_rows) - limit)}
+            for why, listed_rows in sorted(found.items())}
+
+
 def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     """Read only: every unleased ready or needs_fix row a claim would retire (`run.Admission`, the
     rule each claim applies) or never take (a former tracker's), counted by why, ledger stage and
-    target repository, with their issue numbers, in under REPORT_CHARS characters. The ledger is
-    read in a read-only transaction (`Ledger.claimable_rows`); the tracker through its one ready
+    target repository, plus stopped and withdrawn rows by reason code, with their issue numbers,
+    in under REPORT_CHARS characters. The ledger uses read-only transactions
+    (`Ledger.claimable_rows`, `Ledger.stopped_rows`); the tracker through its one ready
     listing, then one read per row not in it, with the tracker token intake already uses. An
     adopted pull request is the operator's route, never re-read."""
     key = issue_spec.tracker_key(config["tracker"])
     rows = Ledger(dsn(config)).claimable_rows()
+    stopped_rows = Ledger(dsn(config)).stopped_rows()
+    stopped: dict[str, list[dict[str, Any]]] = {}
+    for row in stopped_rows:
+        stopped.setdefault(stop_reason(row), []).append(row)
     routes: dict[str, object] = runtime(config, hook(path))["native"]["routes"]
     transport = tracker_transport(config)
     listed = {issue["number"]: issue for issue in github.issues_with_label(
@@ -1261,17 +1283,11 @@ def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
         found.setdefault(why, []).append(row)
 
     def report(limit: int) -> dict[str, Any]:
-        groups = {why: {"count": len(listed_rows),
-                        "stages": dict(Counter(str(r["stage"]) for r in listed_rows)),
-                        "repos": dict(Counter(str(r["target"]) for r in listed_rows)),
-                        "issues": [r["issue"] if r["repo"] == key else f"{r['repo']}#{r['issue']}"
-                                   for r in listed_rows][:limit],
-                        "more": max(0, len(listed_rows) - limit)}
-                  for why, listed_rows in sorted(found.items())}
         return {"tracker": key, "rows": len(rows), "unclaimable": sum(len(v) for v in found.values()),
-                "reasons": groups}
+                "reasons": report_groups(found, key, limit),
+                "stopped": {"rows": len(stopped_rows), "reasons": report_groups(stopped, key, limit)}}
 
-    limit = max((len(v) for v in found.values()), default=0)
+    limit = max((len(v) for v in (*found.values(), *stopped.values())), default=0)
     while len(json.dumps(report(limit), sort_keys=True)) >= REPORT_CHARS and limit:
         limit //= 2
     return report(limit)
@@ -1358,7 +1374,8 @@ def command_parser() -> argparse.ArgumentParser:
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
     steps.add_parser("qualify", help="check this release and install its ledger schema")
     steps.add_parser("unclaimable",
-                     help="count the ready and needs_fix rows a claim would retire (read only)")
+                     help="count rows a claim would retire, plus stopped and withdrawn rows "
+                          "by reason code (read only)")
     deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
     deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
     deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
