@@ -783,3 +783,23 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
     published = json.dumps([sent, journal.out, journal.err, history,
                             {k: v.decode() for k, v in store.files.items()}], default=str)
     assert token not in published and "rejected" not in published and "password" not in published
+
+
+def test_the_day_records_each_measured_roots_largest_entries(ledger: Ledger) -> None:
+    """The state root's one total named no directory, so a growing one could not be found: the day's
+    row keeps each measured root's newest size and largest entries, and the page shows them."""
+    def publish(message: str, **_fields: object) -> None:
+        pass
+    roots = [{"root": "/state", "bytes": 900, "largest": [{"name": "repos", "bytes": 800},
+                                                          {"name": "gate-cache", "bytes": 90}]},
+             {"root": "/home", "bytes": 1000, "largest": [{"name": "state", "bytes": 900}]}]
+    store = Store({})
+    metrics.tick(SPEC, declared({}), ledger, store.write, publish, meters={},
+                 reports={"retention": {"freed_bytes": 0, "state_bytes": 900, "roots": roots}},
+                 now=datetime.now(UTC))
+    day = ledger.execute("SELECT praxis_disk_roots FROM praxis.sweep_day")[0]
+    assert day["praxis_disk_roots"] == roots
+    page = json.loads(store.files[SPEC["page"]])
+    disk = {r["root"]: r for r in page["rows"] if r["table"] == "disk"}
+    assert disk["/state"]["largest"] == "repos=800; gate-cache=90" and disk["/home"]["bytes"] == 1000
+    assert all("disk_roots" not in r for r in page["rows"] if r["table"] == "day")
