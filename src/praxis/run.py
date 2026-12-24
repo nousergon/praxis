@@ -1504,7 +1504,7 @@ class Runner:
     def release(self, claim: Claim, outcome: str) -> None:
         """Remove the claim's worktree whatever its `outcome`, which its log line names with the
         item's reason code. A failed release is logged and never changes the outcome; the host's
-        pruner removes what it leaves."""
+        retention pass (`retention.worktrees`) removes what it leaves once the claim's lease ends."""
         if "release" not in getattr(self.adapters, "commands", {}):
             return
         with suppress(Exception):

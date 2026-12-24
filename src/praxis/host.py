@@ -57,6 +57,7 @@ from praxis import (
     metrics,
     policy,
     records,
+    retention,
     sandbox,
     work_policy,
 )
@@ -313,6 +314,36 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
                         now=moment.now, tracker_key=issue_spec.tracker_key(config["tracker"]))
 
 
+def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
+    """Bound Praxis's own disk use (`retention`): release claim worktrees no live claim holds,
+    prune the landing gate's cache while no gate runs, and age out each configured CLI home's
+    session and log files. Its report is the tick's log line and the measurement pass's facts."""
+    moment = cast(Tick, args.tick)
+    root, kept = Path(config["state_root"]), config.get("retention", {})
+    now, max_age = time.time(), kept.get("max_age_days", retention.MAX_AGE_DAYS) * retention.DAY_SECONDS
+    document = runtime(config, [])
+    native = native_adapters(document)
+    checkouts = [repo for repo in sorted(config["routes"]) if checkout_path(config, repo).is_dir()]
+
+    def release(token: str) -> None:
+        # The tree is in one checkout; each release removes it once and prunes its own metadata.
+        for repo in checkouts:
+            native.invoke("release", {"repo": repo, "claim": token, "run_id": f"praxis-retention:{token}"})
+        if not checkouts:
+            retention.remove(Path(document["native"]["worktrees"]) / token)
+
+    sweep = retention.Sweep()
+    retention.worktrees(sweep, Path(document["native"]["worktrees"]), moment.ledger.leased_tokens,
+                        config["runner"]["lease_seconds"], now, release)
+    slots = config["adapters"].get("gate_concurrency", GateHost.model_fields["concurrency"].default)
+    ran = retention.gate_cache(sweep, root / GATE_CACHE, root / GATE_PERMITS, slots,
+                               day=moment.ledger.calendar.day(moment.now).isoformat(), now=now,
+                               max_age=max_age, binary=release_tools()[0]["uv"],
+                               max_bytes=kept.get("gate_cache_max_bytes", retention.GATE_CACHE_MAX_BYTES))
+    retention.cli_logs(sweep, map(Path, kept.get("cli_homes", [])), now=now, max_age=max_age)
+    return {**sweep.report(root), "gate_cache": "pruned" if ran else "gate running"}
+
+
 #: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and
 #: qualification read only this, so a hook is rendered exactly when this command runs it; a route
 #: step kind is accepted by the closed `records.Route` only once it is registered here
@@ -328,6 +359,7 @@ STEPS: dict[str, Step] = {
     "policy": Step("policy_command", "host", policy_step, help="authorize one exact head (stdin)"),
     "queue": Step("landing_command", "route", queue_step,
                   help="land a queue route's pull request, or read its state (stdin)"),
+    "retention": Step("retention", "tick", retention_step),
     "metrics": Step("metrics", "tick", metrics_step),
 }
 
