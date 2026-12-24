@@ -1539,6 +1539,8 @@ class AdapterSettings(TypedDict):
     found_done_gate: NotRequired[bool]
     gate_concurrency: NotRequired[Positive]
     gate_permit_wait_seconds: NotRequired[Positive]
+    #: The most model calls a tool-loop draft step makes (`credit_tools.CALL_BACKSTOP` when absent).
+    draft_call_backstop: NotRequired[Positive]
     router_context: NotRequired[Text]
     router: NotRequired[RouterSettings]
     credit: NotRequired[Settings]

@@ -834,11 +834,13 @@ def test_a_draft_whose_dependency_is_only_a_source_archive_installs_and_its_test
     assert (status, document.get("steps")) == (0, ["tests"]), document
 
 
-def test_permit_wait_expired_gate_never_starts_and_spools_no_run(
+def test_permit_wait_expired_gate_never_starts_and_spools_its_wait_as_a_could_not_run_row(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """2026-12-11: twelve gates ran at once in one memory budget and timed out. With every host
     permit held a gate waits, then exits GATE_NOT_STARTED (PermitWaitExpired) without its start line,
-    so the runner never charges the queue to the gate's own limit."""
+    so the runner never charges the queue to the gate's own limit. 2026-12-24: such a wait (600 s)
+    left no `test_gate_runs` row, so gate starvation never showed; it spools one, could_not_run
+    with the permit reason, its queue the wait."""
     repo, base = fixture_repo(tmp_path, {"a.txt": "a\n"}, {"a.txt": "b\n"})
     monkeypatch.chdir(repo)
     settings: dict[str, Any] = {"gate_concurrency": 1, "gate_permit_wait_seconds": 1}
@@ -847,7 +849,10 @@ def test_permit_wait_expired_gate_never_starts_and_spools_no_run(
     assert code == GATE_NOT_STARTED
     captured = capsys.readouterr()
     assert GATE_STARTED not in captured.err
-    assert json.loads(captured.out)["reason_code"] == "gate_permit_wait_expired" and not spooled(tmp_path)
+    assert json.loads(captured.out)["reason_code"] == "gate_permit_wait_expired"
+    [row] = spooled(tmp_path)
+    assert (row["verdict"], row["harness"].split(":")[0]) == ("no-verdict", "gate_permit_wait_expired")
+    assert row["queue_seconds"] >= 1
     assert run_gate(tmp_path, "example/ops", {"steps": ["credentials"]}, base, **settings) == 0
     assert capsys.readouterr().err.splitlines()[-1] == GATE_STARTED
     clock = [0.0]

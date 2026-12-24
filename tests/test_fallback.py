@@ -204,7 +204,7 @@ def test_a_provider_reading_adds_only_own_calls_made_after_it_was_fetched(ledger
     meter = gemini_meter(spent_usd=2.0)
     verdict = ledger.spend(meter, source="praxis-gemini", daily_usd=20.0, now=datetime.now(UTC))
     assert verdict["own_spent_usd"] == pytest.approx(1.5)
-    used = metrics.budget_used({"gemini": meter}, lambda name, start, settled: ledger.execute(
+    used, _ = metrics.budget_used({"gemini": meter}, lambda name, start, settled: ledger.execute(
         "SELECT " + OWN_CALLS, own_calls_params(None, [f"praxis-{name}"], start, settled))[0],
         datetime.now(UTC))
     assert used == {"gemini": pytest.approx(35.0)}  # (2.00 billed + 1.50 since) of a 10.00 line
@@ -223,6 +223,30 @@ def test_a_call_running_across_the_billing_poll_is_still_counted(ledger: Ledger)
     verdict = ledger.spend(gemini_meter(spent_usd=2.0), source="praxis-gemini", daily_usd=20.0,
                            now=datetime.now(UTC))
     assert verdict["own_spent_usd"] == pytest.approx(3.0)  # across the poll and unknown; not settled
+
+
+def test_a_killed_call_with_neither_cost_nor_bound_does_not_leave_its_line_unmeasured_all_month(
+        ledger: Ledger) -> None:
+    """2026-12-24: the all-lanes-spent page read unmeasured with every meter fresh. A chat call
+    killed with its step before receipts carried their bound (2026-12-22) left a receipt with no
+    end, cost or bound; an unknown duration never settled, so it blinded its line for the month. No
+    call outlives its step (`process.STEP_SECONDS_MAX`): an older one is the provider reading's, and
+    a recent one names itself on the unmeasured page."""
+    def used() -> tuple[dict[str, float], dict[str, str]]:
+        return metrics.budget_used({"gemini": gemini_meter(spent_usd=2.0)},
+                                   lambda name, start, settled: ledger.execute(
+            "SELECT " + OWN_CALLS, own_calls_params(None, [f"praxis-{name}"], start, settled))[0],
+            datetime.now(UTC))
+    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
+        (call_id,trace_id,span_id,started_at,duration_ms,callsite,family,cost_usd_estimate,record)
+        VALUES ('a','t','a',now()-interval '1 day',NULL,'praxis-gemini','google',NULL,'{}')""")
+    assert used() == ({"gemini": pytest.approx(20.0)}, {})
+    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
+        (call_id,trace_id,span_id,started_at,duration_ms,callsite,family,cost_usd_estimate,record)
+        VALUES ('b','t','b',now()-interval '10 minutes',NULL,'praxis-gemini','google',NULL,'{}')""")
+    readings, unknown = used()
+    assert readings == {}
+    assert unknown["gemini"].startswith("1 own call(s) with neither cost nor bound since ")
 
 
 def test_a_spend_model_stops_at_its_own_daily_line(ledger: Ledger) -> None:

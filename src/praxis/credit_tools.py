@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from time import perf_counter  # A request's seconds, apart from the deadline clock tests replace.
 from typing import Any, Protocol, TypeGuard
 
 from praxis.chat import RequestTooLarge, SpendLineReached
@@ -16,6 +18,71 @@ from praxis.ledger import SPEND_LINE_STOP, SPEND_SHARE_WAIT
 #: says the item did not fit one step for this drafter, so it is a counted `draft_failed` with a
 #: retry by another model, never a chain error retried without bound.
 DEADLINE = "draft step deadline reached"
+#: The most model calls one draft step makes (the adapters' `draft_call_backstop` replaces it): a
+#: runaway backstop, set from measured runs (2026-12-24: landed chat drafts used at most 103; one
+#: that never finished made 572 in 34 minutes at about 25 output tokens a call). Its reason leads
+#: with CALL_BACKSTOP_REASON, a counted draft failure retried by another model.
+CALL_BACKSTOP = 250
+CALL_BACKSTOP_REASON = "draft call backstop reached"
+#: The same tool call with the same arguments this many times in a row ends the draft: it is
+#: repeating itself, never converging.
+REPEAT_BACKSTOP = 5
+REPEATING = "draft repeating itself"
+
+
+@dataclass
+class StepTimes:
+    """Where every second of a draft step went, from its start to its end: setup before the drafter
+    starts, the model's requests (`model`, `calls`), the landing gate on each `run_checks` or finish
+    (`checks`, its host permit wait and its run), every other tool call and loop check by name
+    (`tools`), compaction, and the closing work after the drafter stops; `unaccounted` is the wall
+    time none of them holds. Its `fields` lead the deadline reason and make the step's one log line
+    (`adapters.GitAdapters.draft`), so a draft that ran out of time says whose time it was
+    (2026-12-24: four drafts ran the whole 2100 s step, the reason and journal said nothing more)."""
+
+    setup: float = 0.0
+    model: float = 0.0
+    calls: int = 0
+    checks: int = 0
+    checks_reused: int = 0
+    gate_wait: float = 0.0
+    gate_run: float = 0.0
+    tools: dict[str, float] = field(default_factory=dict[str, float])
+    compaction: float = 0.0
+    close: float = 0.0
+    wall: float = 0.0
+    #: The backstop that stopped the draft (`CALL_BACKSTOP`, `REPEAT_BACKSTOP`), if one did.
+    backstop: str = "none"
+
+    def tool(self, name: str, seconds: float) -> None:
+        self.tools[name] = self.tools.get(name, 0.0) + seconds
+
+    def unaccounted(self) -> float:
+        return self.wall - (self.setup + self.model + self.gate_wait + self.gate_run
+                            + sum(self.tools.values()) + self.compaction + self.close)
+
+    def fields(self) -> str:
+        """`key=value` figures, whole seconds: the reason's and the log line's one format."""
+        parts = [f"setup_s={self.setup:.0f}", f"model_s={self.model:.0f}", f"n_calls={self.calls}",
+                 f"checks_n={self.checks}", f"checks_reused={self.checks_reused}",
+                 f"checks_wait_s={self.gate_wait:.0f}", f"checks_run_s={self.gate_run:.0f}",
+                 f"tools_other_s={sum(self.tools.values()):.0f}",
+                 *(f"{name}_s={seconds:.0f}" for name, seconds in sorted(self.tools.items())),
+                 f"compact_s={self.compaction:.0f}", f"close_s={self.close:.0f}",
+                 f"unaccounted_s={self.unaccounted():.0f}", f"wall_s={self.wall:.0f}",
+                 f"backstop={self.backstop}"]
+        return " ".join(parts)
+
+
+class GateBusy(RuntimeError):
+    """The landing gate never started for the draft (its host's permits stayed taken): `checks`
+    raises it, and the draft stops at once, since another run_checks would only queue again
+    (2026-12-24: a draft's gate waited out its 600 s permit wait, then the model asked again). Not
+    the drafter's failure: the item goes back to ready uncounted, its work kept for the next claim."""
+
+    def __init__(self, waited: float) -> None:
+        super().__init__(f"gate busy: permit wait expired after {waited:.0f}s")
+        self.waited = waited
 
 
 class SpendShareClosed(CreditClosed):
@@ -58,6 +125,7 @@ TOOLS: list[dict[str, Any]] = [
      "input_schema": {"type": "object", "properties": {}, "additionalProperties": False}},
 ]
 
+TOOL_NAMES = frozenset(str(tool["name"]) for tool in TOOLS)
 
 #: The largest file the tool loop reads whole or writes: a turn carries a file complete or not at all.
 FILE_CAP_BYTES = 150_000
@@ -172,9 +240,11 @@ def over_cap(tree: Path, files: list[str]) -> str:
 
 
 def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
-          checks: Callable[[], str], has_changes: Callable[[], bool], deadline: float,
+          checks: Callable[[], str], has_changes: Callable[[], bool],
+          deadline: float | Callable[[], float],
           answer: list[str] | None = None,
-          missing_reason: Callable[[str], str] | None = None) -> str:
+          missing_reason: Callable[[str], str] | None = None,
+          times: StepTimes | None = None, call_backstop: int = CALL_BACKSTOP) -> str:
     """Run the tool loop on ``task``, the same prompt every drafter gets (edit surface, landing
     gate, specification). Returns "" when the model finished with the landing gate green, or why
     the drafting rules turned its output down: a certain non-draft, not a chain error. Endpoint
@@ -184,8 +254,13 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     is red, its first line naming the red checks. A finish is never taken on the model's word:
     the runner runs ``checks`` itself, and a red answer goes back to the model as its next turn.
     No turn or token line: the only spend ceiling is the family's monthly budget (the credit
-    tranche), which fails closed at the router. ``deadline`` (a monotonic time) is the step's own
+    tranche), which fails closed at the router. ``deadline`` (a monotonic time, or a callable that
+    answers it as it stands, since the step grants a gate's permit wait back) is the step's own
     timeout less the runner's closing work; past it, the draft stops with the red checks named.
+    ``call_backstop`` caps the model calls (`CALL_BACKSTOP`), and the same tool call with the same
+    arguments REPEAT_BACKSTOP times in a row ends the draft (`REPEATING`); each names itself in
+    ``times.backstop``. ``times`` gains each request's seconds and count, each other tool call's
+    and loop check's by name, and compaction's; the gate's run and wait are the caller's, who owns ``checks``.
     ``has_changes`` checks the worktree against the base. ``answer`` collects each finish's text.
     When the worktree matches the base, ``missing_reason`` returns "" for a finish that gives a
     reason, or the follow-up prompt to send once."""
@@ -195,8 +270,18 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         "Work only through read_file, edit_file, write_file, delete_file and run_checks. "
         "Read repository instructions, run checks after edits, and finish with a short result.\n" + task}]
     red, asked = "", False
-    while time.monotonic() < deadline:
+    last, repeats = "", 0
+    ends = deadline if callable(deadline) else lambda: deadline
+    spent = times if times is not None else StepTimes()
+    while time.monotonic() < ends():
+        if spent.calls >= call_backstop:
+            spent.backstop = "calls"
+            return f"{CALL_BACKSTOP_REASON}: {spent.calls} model calls without a finish"
+        began = perf_counter()
         compact(messages)
+        spent.compaction += perf_counter() - began
+        sent = perf_counter()
+        spent.calls += 1
         try:
             result = api.send(messages, tools=TOOLS, run_id=payload["run_id"], step="draft")
         except SpendLineReached as exc:
@@ -211,7 +296,9 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         except RequestTooLarge:
             # Compaction keeps only the task and the latest exchange whole: those alone are over the cap.
             return "draft conversation outgrew the chat request cap"
-        if time.monotonic() >= deadline:
+        finally:
+            spent.model += perf_counter() - sent
+        if time.monotonic() >= ends():
             break
         if result["stop_reason"] == "max_tokens":
             return "draft response hit the output token limit"
@@ -223,7 +310,10 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
             said = "\n".join(str(b.get("text", "")) for b in content if b.get("type") == "text")
             if answer is not None:  # The finish's own words: why it changed nothing, when it did not.
                 answer.append(said)
-            if not has_changes():
+            began = perf_counter()
+            changed = has_changes()
+            spent.tool("has_changes", perf_counter() - began)
+            if not changed:
                 ask = "" if asked or missing_reason is None else missing_reason(said)
                 if not ask:
                     return ""  # The gate would only re-test the base.
@@ -241,6 +331,14 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         messages.append({"role": "assistant", "content": content})
         outputs: list[dict[str, Any]] = []
         for call in calls:
+            same = json.dumps([call.get("name"), call.get("input")], sort_keys=True, default=str)
+            repeats = repeats + 1 if same == last else 1
+            last = same
+            if repeats >= REPEAT_BACKSTOP:
+                spent.backstop = "repeat"
+                name = call["name"] if call["name"] in TOOL_NAMES else "unknown_tool"
+                return f"{REPEATING}: {name} called {repeats} times in a row with the same arguments"
+            began = perf_counter()
             try:
                 output = execute(call["name"], call["input"], tree, payload["specification"]["files"], checks,
                                  payload["specification"].get("inputs") or ())
@@ -249,6 +347,10 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
                 # A rule's refusal says which rule; any other error is its name only, never host diagnostics.
                 output, failed = (f"ToolRefused: {exc}" if isinstance(exc, ToolRefused)
                                   else type(exc).__name__), True
+            if call["name"] != "run_checks":  # A gate's wait and run are timed where `checks` runs.
+                # By the tool's name; a name no tool has is the model's text, never logged.
+                spent.tool(call["name"] if call["name"] in TOOL_NAMES else "unknown_tool",
+                           perf_counter() - began)
             if call["name"] == "run_checks" and not failed:
                 red = "" if output == GREEN else output
             outputs.append({"type": "tool_result", "tool_use_id": call["id"],

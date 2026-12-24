@@ -19,7 +19,14 @@ from pydantic import ValidationError
 from praxis.github import UNAPPROVED_MERGE, HoldUnconfirmed
 from praxis.issue_spec import ClaimRefusal
 from praxis.models import marks, words
-from praxis.process import REMOTE_REJECTED, failure_tail, identity_alive, masked, process_identity
+from praxis.process import (
+    REMOTE_REJECTED,
+    STEP_SECONDS_MAX,
+    failure_tail,
+    identity_alive,
+    masked,
+    process_identity,
+)
 from praxis.records import (
     COMPLEXITIES,
     DONE_REFUSAL,
@@ -133,21 +140,28 @@ SPEND_LINE_STOPPED: Literal["spend_line_stopped"] = "spend_line_stopped"
 #: it was admitted at, so the line's spend is unknown (`Ledger.spend`).
 UNBOUNDED_RECEIPT = "an own-receipts line has a receipt with neither its cost nor its admitted bound"
 #: SQL: the own calls of callsites `sources` (a text[]) started at or after a period start that had
-#: not settled by a watermark (`budget.own_calls_since`): finished at or after it, or of unknown
-#: duration (not settled as far as the record says). A call that ran across a provider's billing
-#: poll may sit in the bill and here too: counted twice, which errs high, never low. Counting only
-#: calls started after the poll would drop one that started before it and settled after.
-_OWN_CALL = """callsite=ANY(%s) AND started_at>=%s AND (duration_ms IS NULL
-      OR started_at + duration_ms * interval '1 millisecond'>=%s)"""
+#: not settled by a watermark (`budget.own_calls_since`): finished at or after it, or, of unknown
+#: duration (its step killed mid-call, so its receipt never recorded an end), started within
+#: STEP_SECONDS_MAX of it: no call outlives its step, so an older one ended before the reading.
+#: Such a call from before receipts carried their bound (2026-12-22) had stayed unsettled and
+#: unbounded all month, leaving its line unmeasured (`metrics.budget_used`). A call that ran across
+#: a provider's billing poll may sit in the bill and here too: counted twice, which errs high, never
+#: low. Counting only calls started after the poll would drop one that started before it and settled
+#: after.
+_OWN_CALL = """callsite=ANY(%s) AND started_at>=%s AND started_at + coalesce(
+      duration_ms * interval '1 millisecond', interval '""" + str(STEP_SECONDS_MAX) + """ seconds')>=%s"""
 #: SQL select items: those calls each at its measured cost, else at the bound its receipt recorded
 #: before the call went out, else at the fallback (NULL: left out) (`calls`); and how many carry
-#: neither (`unbounded`). Parameters: `own_calls_params`. The one home of what an own call costs,
-#: for admission (`Ledger.spend`) and the measurement pass's budget reading (`metrics.budget_used`).
+#: neither (`unbounded`), and the earliest of those's start (`unbounded_since`). Parameters:
+#: `own_calls_params`. The one home of what an own call costs, for admission (`Ledger.spend`) and
+#: the measurement pass's budget reading (`metrics.budget_used`).
 OWN_CALLS = """(SELECT coalesce(sum(coalesce(cost_usd_estimate,
       (record #>> '{krepis,cost,bound_usd}')::float8, %s::float8)),0)
     FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """) AS calls,
   (SELECT count(*) FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """
-    AND cost_usd_estimate IS NULL AND record #>> '{krepis,cost,bound_usd}' IS NULL) AS unbounded"""
+    AND cost_usd_estimate IS NULL AND record #>> '{krepis,cost,bound_usd}' IS NULL) AS unbounded,
+  (SELECT min(started_at) FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """
+    AND cost_usd_estimate IS NULL AND record #>> '{krepis,cost,bound_usd}' IS NULL) AS unbounded_since"""
 
 
 def own_calls_params(fallback: float | None, sources: Sequence[str], start: datetime,
@@ -155,7 +169,7 @@ def own_calls_params(fallback: float | None, sources: Sequence[str], start: date
     """Pure. `OWN_CALLS`'s parameters: the unpriced fallback, the callsites, the period start and
     the settle watermark."""
     calls = (list(sources), start, watermark)
-    return (fallback, *calls, *calls)
+    return (fallback, *calls, *calls, *calls)
 #: The unclaim reason of a draft whose held share cannot fit its first request (`credit_tools.draft`):
 #: no call was sent, so the item goes back to ready and the slot waits for the line to free.
 SPEND_SHARE_WAIT = "spend share closed before the first call"
@@ -163,6 +177,9 @@ MERGE_CONFLICTED: Literal["merge_conflicted"] = "merge_conflicted"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
+    #: A drafter out of the draft step's time (`credit_tools.DEADLINE`): counted, another model
+    #: retries. First, so the red gate text and step times its reason carries never reclassify it.
+    "draft_failed": (r"^draft refused before push: draft step deadline reached\b", RETRY),
     #: The GitHub App credential helper refused the token (`run.chain_error`): the grants or the
     #: route configuration are wrong, so every claim would fail the same way until a person fixes them.
     "credential_refused": (r"^[a-z_]+: credential_refused: ", PARK),

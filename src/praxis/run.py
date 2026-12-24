@@ -58,6 +58,8 @@ from praxis.process import (
     GITHUB_STEPS,
     STDOUT_BYTES,
     STEP_END,
+    STEP_GRACE,
+    STEP_SECONDS_MAX,
     UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
     Refusal,
@@ -246,11 +248,35 @@ class Admission:
                                         repo_org=self.tracker.split("/", 1)[0])
 
 
-def capture_stderr(proc: subprocess.Popen[bytes], timeout: int) -> bytes:
-    """Drain the stderr pipe while retaining only the last MiB."""
+#: The adapter child's structured step line (`agent_heartbeat.log`): exactly these keys.
+LOG_KEYS = frozenset({"run_id", "step", "outcome", "source"})
+
+
+def forward_lines(pending: bytearray) -> None:
+    """Write each complete structured step line in `pending` to this process's stderr, as it
+    arrives, and drop the complete lines. A child's lines were kept only for a failure's tail, so
+    on success its per-step times never reached the journal (2026-12-24: four drafts ran the whole
+    step and nobody could say where the time went). Anything else stays in the capture only."""
+    *lines, rest = bytes(pending).split(b"\n")
+    del pending[:]
+    pending.extend(rest[-STDOUT_BYTES:])
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if (_is_dict(record) and frozenset(record) == LOG_KEYS
+                and all(isinstance(v, str) for v in record.values())):
+            print(json.dumps(record), file=sys.stderr, flush=True)
+
+
+def capture_stderr(proc: subprocess.Popen[bytes], timeout: float) -> bytes:
+    """Drain the stderr pipe while retaining only the last MiB, forwarding the child's structured
+    step lines (`forward_lines`)."""
     assert proc.stderr is not None
     deadline = time.monotonic() + timeout
     captured = bytearray()
+    pending = bytearray()
     clipped = False
     while (remaining := deadline - time.monotonic()) > 0:
         if not select_fds([proc.stderr], [], [], min(remaining, 0.1))[0]:
@@ -261,6 +287,8 @@ def capture_stderr(proc: subprocess.Popen[bytes], timeout: int) -> bytes:
         if not chunk:
             break
         captured.extend(chunk)
+        pending.extend(chunk)
+        forward_lines(pending)
         if len(captured) > STDOUT_BYTES:
             del captured[:-STDOUT_BYTES]
             clipped = True
@@ -280,16 +308,21 @@ class CommandAdapters:
     Subprocess groups are killed on timeout so a child cannot continue landing.
     """
     def __init__(self, commands: dict[str, list[str]], timeout_seconds: int, *,
-                 github_token_env: str | None = None, landing: LandingCallbacks | None = None) -> None:
+                 github_token_env: str | None = None, landing: LandingCallbacks | None = None,
+                 draft_grace_seconds: int = 0) -> None:
         required = {"budget", "draft", "review", "check", "land"}
         optional = {"state", "probe", "release", "close", "file", "redesign"}
         if not required <= set(commands) <= required | optional or not all(map(argv, commands.values())):
             raise ValueError("five step argv command lists, and optionally state, probe, release, close "
                              "file and redesign, are required")
-        if not 1 <= timeout_seconds <= 3600:
+        if not 1 <= timeout_seconds <= STEP_SECONDS_MAX:
             raise ValueError("invalid command timeout")
+        if not 0 <= draft_grace_seconds <= STEP_SECONDS_MAX - timeout_seconds:
+            raise ValueError("invalid draft grace")
         self.commands = commands
         self.timeout_seconds = timeout_seconds
+        #: Seconds the draft step's kill waits past its end, for its gate's permit wait (STEP_GRACE).
+        self.draft_grace_seconds = draft_grace_seconds
         self.github_token_env = github_token_env
         self.landing = landing
         self.unclassified_child_failures = 0
@@ -331,6 +364,9 @@ class CommandAdapters:
         env = child_environment(extra)
         # The step's end, set once here: the adapter cuts its children before this kill.
         env[STEP_END] = f"{time.time() + self.timeout_seconds:.3f}"
+        grace = self.draft_grace_seconds if step == "draft" else 0
+        if grace:
+            env[STEP_GRACE] = str(grace)
         if extra and self.landing is not None:
             env[extra[0]] = self.landing.github_token(step, payload)
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as request:
@@ -340,7 +376,7 @@ class CommandAdapters:
                                   stderr=subprocess.PIPE, start_new_session=True,
                                   env=env) as proc:
                 try:
-                    captured = capture_stderr(proc, self.timeout_seconds)
+                    captured = capture_stderr(proc, self.timeout_seconds + grace)
                 finally:
                     # Kill the group on a timeout, and reap any descendant left after a clean exit.
                     with suppress(ProcessLookupError):
@@ -1269,12 +1305,16 @@ class Runner:
         draft["seconds"] = time.monotonic() - started
         if draft.get("unclaim") is True and draft.get("pushed") is False:
             # Nothing was sent to a model: the family's budget closed, or Praxis's own setup (fetch,
-            # worktree) failed. The item goes back to ready; a setup failure holds the lane, since
-            # every claim would fail the same way, and names its step for the operator's alarm.
+            # worktree) failed; or the landing gate never started for the draft (gate busy). The item
+            # goes back to ready; a setup failure holds the lane, since every claim would fail the
+            # same way, and names its step for the operator's alarm.
             reason = str(draft.get("reason") or "credit closed before a call was sent")
             self.ledger.unclaim(claim, reason=reason)
             if type(draft.get("retry_at")) in (int, float):
                 self.retry_at = float(draft["retry_at"])
+            if draft.get("gate_busy") is True:
+                # The gate never started (`credit_tools.GateBusy`): uncounted, its work kept.
+                return "gate_busy", reason
             return ("setup_hold" if draft.get("setup") else "budget_stop"), reason
         if (draft.get("pushed") is False and not claim.job and claim.runner_faults and not claim.failures
                 and not claim.review_failures and code(str(draft.get("reason") or "")) == "spec_blocked"
@@ -1579,6 +1619,19 @@ def waiver(config: dict[str, Any], models: dict[str, dict[str, Any]],
     return config.get("review_waiver")
 
 
+def draft_grace(config: dict[str, Any], timeout: int, lease: int) -> int:
+    """Pure. The draft step's grace (`process.STEP_GRACE`): the native gate's permit wait
+    (`records.GateHost`), cut to what the fixed lease has over its four command timeouts and 60
+    seconds, so a claim never outlives its lease, and to STEP_SECONDS_MAX. None for an operator's
+    own commands, whose gate Praxis does not run."""
+    native = config.get("native")
+    if not _is_dict(native):
+        return 0
+    from praxis.records import GateHost
+    wait = native.get("gate_permit_wait_seconds", GateHost.model_fields["permit_wait_seconds"].default)
+    return max(0, min(int(wait), lease - (4 * timeout + 60), STEP_SECONDS_MAX - timeout))
+
+
 def runner(
     config: dict[str, Any], args: argparse.Namespace, *, landing: LandingCallbacks | None = None,
 ) -> Runner:
@@ -1624,7 +1677,8 @@ def runner(
     spool = config.get("native", {}).get("trace_spool")
     gate_runs = config.get("native", {}).get("gate_runs_spool")
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
-                  CommandAdapters(commands, timeout, github_token_env=token_env, landing=landing),
+                  CommandAdapters(commands, timeout, github_token_env=token_env, landing=landing,
+                                  draft_grace_seconds=draft_grace(config, timeout, lease)),
                   lease_seconds=lease, models=models,
                   trace_spool=Path(spool) if spool else None,
                   gate_runs=Path(gate_runs) if gate_runs else None, drafters=drafters, reviewers=reviewers,
