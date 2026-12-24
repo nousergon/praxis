@@ -788,6 +788,8 @@ class Runner:
                 continue
             meter_kind: Meter = spec["meter"]
             match meter_kind:
+                case "prepaid":
+                    result[name] = None  # The provider refuses at zero (`chat.credit_spent`).
                 case "credit":
                     credit = credits_map.get(name)
                     allowed = _is_dict(credit) and credit.get("allowed") is True

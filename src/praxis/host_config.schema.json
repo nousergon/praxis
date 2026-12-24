@@ -281,7 +281,6 @@
       "required": [
         "pacing",
         "plan_usage",
-        "credit",
         "lines"
       ],
       "title": "BudgetInputs",

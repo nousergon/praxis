@@ -71,6 +71,9 @@ ROUTED = "litellm_proxy"
 #: router's cooldown after another error, `all_deployments_in_cooldown`) is an ordinary limit, the
 #: runner's like a server error (`process.provider_unavailable`).
 CREDIT_EXHAUSTED = frozenset({"credit_balance_exhausted", "insufficient_quota"})
+#: Anthropic refuses a spent balance, or a spent limit set in its console, as a plain HTTP 400 with no
+#: code of its own: only its text says so, which the router passes through.
+CREDIT_EXHAUSTED_TEXT = ("credit balance is too low", "reached your specified api usage limits")
 
 
 @dataclass(frozen=True)
@@ -81,12 +84,19 @@ class Router:
     key: Callable[[], str | None]
 
 
-def router_key(name: str) -> str | None:
-    """The value of the router credential `name`, read by the router's own reader (environment, its
-    secrets file, then SSM under its prefix), the same reader its resolver admitted the route with."""
+def router_key(name: str, base_url: str) -> str | None:
+    """The key `base_url` takes from the holder of the router credential `name`, which the router's own
+    reader reads (environment, its secrets file, then SSM under its prefix), the same reader its
+    resolver admitted the route with. The router's edge takes the credential itself and calls the
+    router with the key made from it; on this host's loopback there is no edge, so that key is sent."""
     router: Any = importlib.import_module("krepis.router")
     value = router.resolve_router_credential(name)
-    return value if isinstance(value, str) else None
+    if not isinstance(value, str) or not value:
+        return None
+    if base_url.startswith("http://"):  # Only ever loopback (`records.RouterUrl`).
+        keys: Any = importlib.import_module("krepis.edge_keys")
+        return str(keys.key_of(value))
+    return value
 
 
 def routed(route: dict[str, Any], router: Router | None) -> tuple[str, dict[str, str]]:
@@ -127,7 +137,17 @@ def route_config(route: dict[str, Any], provider: str, thinking: str | None = No
         if not _is_number(value) or value <= 0:
             raise RouteUnavailable("chat route carries no complete registry price")
         rates[name] = Decimal(str(value))
-    return {"model": route["deployment_id"], "rates": rates, "fields": thinking_fields(route, thinking),
+    written = pricing.get("cost_per_1m_cache_write")
+    if _is_number(written) and written > 0:
+        rates["cache_write"] = Decimal(str(written))
+    fields = thinking_fields(route, thinking)
+    if route.get("supports_prompt_caching") is True:
+        # A model that caches only when asked: each turn of a tool loop reads the one before it.
+        fields["cache_control"] = {"type": "ephemeral"}
+    raw_capabilities = route.get("capabilities")
+    capabilities: dict[str, Any] = raw_capabilities if _is_dict(raw_capabilities) else {}
+    return {"model": route["deployment_id"], "rates": rates, "fields": fields,
+            "forces_tools": capabilities.get("tool_choice") is True, "routed": kind == ROUTED,
             "url": base + "/chat/completions", "headers": headers}
 
 
@@ -177,17 +197,26 @@ def answer(choice: dict[str, Any]) -> dict[str, Any]:
     return {"stop_reason": stop, "content": content}
 
 
-def provider_code(refused: urllib.error.HTTPError) -> object:
-    """The provider's own error code the router passes through (`error.provider_specific_fields.code`),
-    or None for any other body: an HTML page from the edge, a truncated or non-JSON body, another shape.
-    Never the message text."""
+def credit_spent(refused: urllib.error.HTTPError) -> bool:
+    """Whether the provider refused for money: HTTP 402; the provider's own code on a 429, which the
+    router passes through (`error.provider_specific_fields.code`), never the message text; or the text
+    of a 400, for the one provider that has no code for it. Any other body is no: an HTML page from the
+    edge, a truncated or non-JSON body, another shape."""
+    if refused.code == HTTPStatus.PAYMENT_REQUIRED:
+        return True
+    if refused.code not in (HTTPStatus.TOO_MANY_REQUESTS, HTTPStatus.BAD_REQUEST):
+        return False
     try:
         body = json.loads(refused.read(64 * 1024))
     except (OSError, ValueError):
-        return None
-    error = body.get("error") if _is_dict(body) else None
-    fields = error.get("provider_specific_fields") if _is_dict(error) else None
-    return fields.get("code") if _is_dict(fields) else None
+        return False
+    raw_error = body.get("error") if _is_dict(body) else None
+    error: dict[str, Any] = raw_error if _is_dict(raw_error) else {}
+    if refused.code == HTTPStatus.BAD_REQUEST:
+        message = str(error.get("message")).lower()
+        return any(text in message for text in CREDIT_EXHAUSTED_TEXT)
+    fields = error.get("provider_specific_fields")
+    return _is_dict(fields) and fields.get("code") in CREDIT_EXHAUSTED
 
 
 class SpendLineReached(ValueError):
@@ -226,7 +255,7 @@ class ChatClient:
         # A token is at least one byte and cache reads cost less; 8192 tokens cover role and tool
         # framing the provider adds. bound_usd(0) is the floor: any call's bound is at least it.
         rates = self.route["rates"]
-        usd = (Decimal(known_tokens + body_bytes + 8192) * rates["input"]
+        usd = (Decimal(known_tokens + body_bytes + 8192) * max(rates["input"], rates.get("cache_write", 0))
                + Decimal(self.max_tokens) * rates["output"]) / 1_000_000
         return float(usd.quantize(Decimal("0.000001"), rounding=ROUND_CEILING))
 
@@ -256,18 +285,31 @@ class ChatClient:
         cached = details.get("cached_tokens", 0)
         if not isinstance(cached, int) or type(cached) is not int or not 0 <= cached <= prompt:
             raise ValueError("unknown cached usage")
+        written = usage.get("cache_creation_input_tokens") or 0
+        if not isinstance(written, int) or not 0 <= written <= prompt - cached:
+            raise ValueError("unknown cached usage")
         rates = self.route["rates"]
-        return float(((prompt - cached) * rates["input"] + cached * rates["cache_read"]
-                      + out * rates["output"]) / 1_000_000)
+        if written and "cache_write" not in rates:
+            raise ValueError("no registry price for cache writes")
+        return float(((prompt - cached - written) * rates["input"] + cached * rates["cache_read"]
+                      + written * rates.get("cache_write", 0) + out * rates["output"]) / 1_000_000)
 
     def send(self, messages: list[dict[str, Any]], *, run_id: str, step: str,
-             tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+             tools: list[dict[str, Any]] | None = None,
+             answer_with: dict[str, Any] | None = None) -> dict[str, Any]:
+        """One request. `answer_with` is the tool that carries the whole answer, forced where the
+        registry says the model takes a forced call; any other model answers in text."""
+        forced = answer_with if self.route["forces_tools"] else None
+        if forced:
+            tools = [forced]
         body: dict[str, Any] = {**self.route["fields"], "model": self.route["model"],
                                 "max_tokens": self.max_tokens, "messages": wire_messages(messages)}
         if tools:
             body["tools"] = [{"type": "function", "function": {
                 "name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
                 for t in tools]
+        if forced:
+            body["tool_choice"] = {"type": "function", "function": {"name": forced["name"]}}
         data = json.dumps(body).encode()
         if len(data) > MAX_BODY_BYTES:
             raise RequestTooLarge("chat request too large")
@@ -280,21 +322,25 @@ class ChatClient:
         # Durable before the physical request, with the request's admitted bound: a call whose answer is
         # lost or unpriced counts at its own bound wherever its line is summed (`Ledger.spend`).
         with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
-                     model=self.route["model"], bound_usd=bound) as event:
+                     model=self.route["model"], bound_usd=bound,
+                     **({"provider": ROUTED} if self.route["routed"] else {})) as event:
+            headers = {**self.route["headers"], "Content-Type": "application/json",
+                       "x-llm-trace-id": event["call_id"]}
+            if self.route["routed"]:
+                # The router logs the call too. This names the receipt on the router's row, and the
+                # receipt names the router as its provider: a reader of both counts the call once.
+                headers["x-litellm-spend-logs-metadata"] = json.dumps({
+                    "callsite_id": self.source, "run_id": run_id,
+                    "trace_id": run_id, "span_id": event["call_id"]})
             try:
                 timeout = min(self.timeout, max(1.0, self.deadline - time.monotonic()))
                 try:
                     result = read(urllib.request.Request(
-                        self.route["url"], method="POST", data=data, headers={
-                            **self.route["headers"], "Content-Type": "application/json",
-                            "x-llm-trace-id": event["call_id"]}), timeout)
+                        self.route["url"], method="POST", data=data, headers=headers), timeout)
                 except urllib.error.HTTPError as exc:
-                    if exc.code == HTTPStatus.PAYMENT_REQUIRED:
+                    if credit_spent(exc):
                         raise CreditClosed(f"HTTP {exc.code}: the provider refused the call for payment, "
                                            "billing unknown") from None
-                    if exc.code == HTTPStatus.TOO_MANY_REQUESTS and provider_code(exc) in CREDIT_EXHAUSTED:
-                        raise CreditClosed(f"HTTP {exc.code}: the router reports the provider credit "
-                                           "exhausted") from None
                     if provider_unavailable(exc.code):
                         raise RouteUnavailable(f"model route unavailable: HTTP {exc.code}") from None
                     raise

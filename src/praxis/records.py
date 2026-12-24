@@ -956,8 +956,8 @@ class BudgetInputs(TypedDict):
     pacing: Pacing
     #: The plan's weekly usage window reading (the `draft` pace meter).
     plan_usage: S3Url
-    #: The review line's credit ledger (the `review` pace meter).
-    credit: CreditLine
+    #: The review line's credit ledger (the `review` pace meter), where a model has the `credit` meter.
+    credit: NotRequired[CreditLine]
     #: Dollar lines by the model row whose meter they are.
     lines: dict[Name, Annotated[SpendLine, AfterValidator(_spend_line)]]
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -18,7 +19,7 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, NotRequired, TypedDict, TypeGuard, assert_never
+from typing import Any, Literal, NotRequired, TypedDict, TypeGuard, assert_never, cast
 from urllib.error import URLError
 
 from markdown_it import MarkdownIt
@@ -872,7 +873,7 @@ class GitAdapters:
         #: The GitHub transport, built from the operator's config on first use; a test replaces it.
         self.github: GitHubTransport | None = None
         #: The reader of Praxis's router credential by name (`chat.router_key`); a test replaces it.
-        self.router_key: Callable[[str], str | None] = router_key
+        self.router_key: Callable[[str, str], str | None] = router_key
 
     def command(self, argv: list[str], cwd: Path, text: str = "", *,
                 environment: dict[str, str] | None = None, timeout: float | None = None,
@@ -952,9 +953,11 @@ class GitAdapters:
         if not _is_dict(route):
             raise RouteUnavailable("router could not resolve the chat target: not an object")
         raw_left = (payload or {}).get("spend_left_usd")
-        left = raw_left.get(name) if _is_dict(raw_left) else None
+        left = (math.inf if spec["meter"] == "prepaid"
+                else raw_left.get(name) if _is_dict(raw_left) else None)
         at = None if not _is_dict(settings) else Router(
-            settings["base_url"], lambda: self.router_key(settings["credential_secret"]))
+            settings["base_url"],
+            lambda: self.router_key(settings["credential_secret"], settings["base_url"]))
         return ChatClient(route, provider=spec["provider"], source=source, family=family,
                           max_tokens=spec["max_tokens"], timeout=self.timeout, emit=emit,
                           left_usd=left, thinking=level, deadline=deadline, router=at)
@@ -1634,8 +1637,9 @@ class GitAdapters:
                 case "cli":
                     reply, usage = self.native_call(name, tree, prompt, payload, "review")
                 case "chat":
-                    result = self.client(name, payload).send([{"role": "user", "content": prompt}],
-                                                             run_id=run_id, step="review")
+                    chat = cast(ChatClient, self.client(name, payload))
+                    result = chat.send([{"role": "user", "content": prompt}], run_id=run_id,
+                                       step="review", answer_with=VERDICT_TOOL)
                     reply, usage, model = result, result["usage"], result["model"]
                 case "credit":
                     api = self.client(name)
@@ -2012,6 +2016,11 @@ class GitAdapters:
             match meter_kind:
                 case "pace":
                     continue
+                case "prepaid":
+                    try:
+                        self.client(name)
+                    except Exception as exc:  # noqa: BLE001 - recorded as a refusal, never headroom.
+                        result.setdefault("unavailable", {})[name] = refusal_name(exc)
                 case "credit":
                     try:
                         client = self.client(name)

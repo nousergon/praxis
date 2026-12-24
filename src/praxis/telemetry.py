@@ -127,8 +127,9 @@ def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
          cost_usd_estimate=EXCLUDED.cost_usd_estimate,record=EXCLUDED.record
         WHERE nousergon.llm_trace_v1.status='started'""",
         (event["call_id"], event["run_id"], event["call_id"], event["started_at"], event.get("duration_ms"),
-         event["source"], event["source"], event["family"], event["family"], model, served, event["status"],
-         error, usage.get("input_tokens"), usage.get("output_tokens"), usage.get("cache_read_input_tokens"),
+         event["source"], event["source"], event["family"], event.get("provider", event["family"]),
+         model, served, event["status"], error,
+         usage.get("input_tokens"), usage.get("output_tokens"), usage.get("cache_read_input_tokens"),
          event.get("cost_usd"), event["run_id"], Json(row)))
 
 

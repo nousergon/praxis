@@ -16,13 +16,15 @@ if TYPE_CHECKING:
     from praxis.run import Runner
 
 Transport = Literal["cli", "credit", "chat"]
-Meter = Literal["pace", "credit", "spend"]
+Meter = Literal["pace", "credit", "spend", "prepaid"]
 
 #: How a model is reached. `cli` runs a configured agent command; `credit` and `chat` call a
 #: router-resolved loopback egress route (the Anthropic Messages wire and the OpenAI chat wire).
 TRANSPORTS: tuple[Transport, ...] = get_args(Transport)
 #: How a model is stopped. `pace` reads a usage meter with a daily allowance; `credit` asks the
-#: custodial proxy to admit the next call; `spend` is a dollar line per period plus a daily line.
+#: custodial proxy to admit the next call; `spend` is a dollar line per period plus a daily line;
+#: `prepaid` has no line of ours: the provider refuses once the balance is spent, and that refusal
+#: returns the item to ready and rests the lane.
 METERS: tuple[Meter, ...] = get_args(Meter)
 #: A chat row's optional `thinking`: a level its model declares in the router's registry. The router
 #: checks it and returns the request fields that level sends, so Praxis holds no per-provider mapping.
