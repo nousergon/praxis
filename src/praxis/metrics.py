@@ -20,6 +20,7 @@ from typing import Any, Protocol, cast
 
 from nousergon_lib import fleet_check_result
 
+from praxis import history
 from praxis.budget import Meter, dollar_meter_current, own_calls_since
 from praxis.github import UNAPPROVED_MERGE
 from praxis.ledger import (
@@ -553,6 +554,8 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
     record(ledger, now, found)
     send(spec, fired, publish)
     write(spec["page"], json.dumps(page_record(ledger, spec, now, found, fired), default=str).encode())
+    if "history" in spec:
+        history.publish(ledger, spec["history"], write, now)
     return {"conditions": len(fired), "alerts": [row["key"] for row in fired]}
 
 

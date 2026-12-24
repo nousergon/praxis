@@ -20,7 +20,7 @@ from nousergon_lib import github_app
 from test_runner_ledger import _must_claim, issue  # pyright: ignore[reportPrivateUsage]
 from test_runner_ledger import ledger as ledger
 
-from praxis import host, metrics, process
+from praxis import history, host, metrics, process
 from praxis.adapters import GitAdapters
 from praxis.budget import Meter
 from praxis.ledger import AGENT_JOB_FAILED, Ledger, ReasonCode
@@ -161,6 +161,32 @@ def test_each_page_finding_names_its_condition_so_alerts_do_not_fold_into_one(le
                  reports={"intake": {"outcome": "ok", "ready": 0}}, now=datetime.now(UTC))
     findings = json.loads(store.files[SPEC["page"]])["findings"]
     assert {f["condition"] for f in findings} == {"intake", "stalled", "parked"}
+
+
+def test_the_published_history_misses_a_decision_or_carries_a_lease(ledger: Ledger) -> None:
+    """A reader without the database replays Praxis's decisions from this file, so an item or a step that
+    is not in it would never be compared; a claim's token has no business outside the database."""
+    history._WRITTEN.clear()  # pyright: ignore[reportPrivateUsage]
+    for number in (1, 2):
+        ledger.admit(issue(number))
+    ledger.advance(_must_claim(ledger, item="example/project#1"), "needs_fix", reason="spec_blocked: \u2028 x")
+    store, now = Store({}), datetime.now(UTC)
+    spec: MetricsSpec = {**SPEC, "history": f"{STORE}history.jsonl"}
+    writes: list[str] = []
+
+    def write(url: str, body: bytes) -> None:
+        writes.append(url)
+        store.write(url, body)
+
+    def publish(message: str, **fields: object) -> None:
+        pass
+    for _ in range(2):
+        metrics.tick(spec, {}, ledger, write, publish, meters={}, reports={}, now=now)
+    assert writes.count(f"{STORE}history.jsonl") == 1
+    rows = [json.loads(line) for line in store.files[f"{STORE}history.jsonl"].decode().split("\n") if line]
+    assert [(row["issue"], row["history"]) for row in rows] == [
+        (n, ledger.get("example/project", n)["history"]) for n in (1, 2)]
+    assert not {"receipt", "claim_token", "holder", "lease_until"} & rows[0].keys()
 
 
 def test_the_needs_fix_count_is_one_per_item_at_needs_fix(ledger: Ledger) -> None:
