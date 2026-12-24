@@ -5,7 +5,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
@@ -853,6 +853,11 @@ class Ledger:
               conn, conn.cursor(cursor_factory=RealDictCursor) as cur):
             cur.execute("SET statement_timeout='30s'")
             yield cur
+
+    def transaction(self) -> AbstractContextManager[RealDictCursor]:
+        """One transaction for a caller that must hold a row lock across work outside the database:
+        committed on a clean exit, rolled back on any exception, a process exit included."""
+        return self._cursor()
 
     def execute(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, Any]]:
         with self._cursor() as cur:

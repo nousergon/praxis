@@ -22,6 +22,7 @@ from typing import Any, ClassVar, cast
 import pytest
 import yaml
 from nousergon_lib.github_app import CredentialConfig
+from test_metrics import Alerts
 from test_runner_ledger import issue, waiting
 from test_runner_ledger import ledger as ledger
 
@@ -408,7 +409,7 @@ def metrics_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     def publish(message: str, **_fields: object) -> None:
         sent.append(message)
 
-    monkeypatch.setattr(host, "alert_transport", lambda: publish)
+    monkeypatch.setattr(host, "alert_transport", lambda: Alerts(publish))
     return sent
 
 
@@ -1907,3 +1908,17 @@ def test_moving_the_work_tracker_never_refiles_every_firing_alert(
     assert listed == [where] and minted == [(host.TRACKER_MODE, where)]
     grants = app_grants(config).model_dump(exclude_none=True)["modes"][host.TRACKER_MODE]["repositories"]
     assert grants == (["tracker", "alerts"] if own else ["tracker"])
+
+
+def test_the_production_alert_transport_can_both_page_and_clear() -> None:
+    """2026-12-24 review of #213: the metrics step was handed `krepis.alerts.publish`, a bare
+    function, so a firing condition's page and its recovery's clear both raised AttributeError
+    and the key stayed open; the stubbed transport in the step tests hid it. The real transport
+    must carry each method `metrics.Publish` calls, with the keywords it passes."""
+    import inspect
+
+    transport = host.alert_transport()
+    page = inspect.signature(transport.publish).parameters
+    clear = inspect.signature(transport.publish_clear).parameters
+    assert {"severity", "source", "alert_class", "dedup_key", "dedup_window_min"} <= set(page)
+    assert {"identity_key", "source", "alert_class"} <= set(clear)

@@ -6,7 +6,10 @@ flat map of facts (`facts`); the names a condition may compare, and their shapes
 registry (`records.METRICS`). The alert conditions are data: praxis's packaged defaults and the
 host file's own (`records.declared_conditions`, validated as the file loads), and `evaluate` is the
 only code that decides whether one fires. Missing data is unknown: a registered fact the pass could
-not read, or read in another shape, pages its condition's `<name>-unmeasured`. No model call is made.
+not read, or read in another shape, pages its condition's `<name>-unmeasured`. A paged key stays
+open in `praxis.alerts_open` until a pass measures its condition and finds it not firing; that pass
+sends its clear once. Every page, on any path, is sent by `raise_alerts`, which records its key there
+first (`hold`), so no page is ever sent that recovery cannot clear. No model call is made.
 """
 from __future__ import annotations
 
@@ -14,6 +17,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as clock_time
 from itertools import takewhile
@@ -90,9 +94,19 @@ COLUMNS = {
     "gate_wait_max_s": FLOAT, "gate_runs_per_claim": FLOAT,
 }
 #: The structured columns the page's day rows leave out: the family map, the alert intake step's
-#: report, and each measured root's size and largest entries (the page's `disk` rows show the
-#: newest pass's).
+#: report and each measured root's size and largest entries (the page's `disk` rows show the newest
+#: pass's).
 UNPAGED = frozenset({"disk_roots", "family", "alert_intake"})
+#: The alert keys paged and not yet cleared: current state, not a day's measure, so one table not keyed
+#: by day. `source` is the page's own (`<spec source>:<condition>`); `opened_at` is when it was first
+#: paged. Written only by `hold` (before a page) and `clear` (after the transport accepted the clear).
+#: It starts empty on install: no released version stored open alerts anywhere else (praxis#213
+#: introduces the first storage), so there is nothing to carry over.
+OPEN_TABLE = """CREATE TABLE IF NOT EXISTS praxis.alerts_open (
+    key text PRIMARY KEY, source text NOT NULL, opened_at timestamptz NOT NULL);
+"""
+#: The name an unmeasured fact pages its condition under.
+UNMEASURED = "-unmeasured"
 #: Columns that keep the day's largest reading rather than the last pass's.
 DAY_MAX = frozenset({"pending_unread_max_s"})
 #: Columns that add each pass's reading to the day's (the retention pass's bytes freed).
@@ -102,7 +116,8 @@ DERIVED = {"metrics_at": "timestamptz", "package_lines": BIG}
 SCHEMA = "".join(f"ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS {name} {kind};\n" for name, kind in (
     ("red_line", "text"), ("lint_violations", "integer"), ("typing_violations", "integer"),
     ("cost_gate_findings", "integer"))) + "ALTER TABLE praxis.sweep_day " + ", ".join(
-    f"ADD COLUMN IF NOT EXISTS praxis_{name} {kind}" for name, kind in {**DERIVED, **COLUMNS}.items()) + ";"
+    f"ADD COLUMN IF NOT EXISTS praxis_{name} {kind}" for name, kind in {**DERIVED, **COLUMNS}.items()) \
+    + ";\n" + OPEN_TABLE
 PAGE_COLUMNS = ", ".join(f"praxis_{name}" for name in [*DERIVED, *(c for c in COLUMNS if c not in UNPAGED)])
 
 #: When a row at pending_merge last entered that stage: its newest such history entry, else its update.
@@ -327,10 +342,13 @@ RUN_MEASURES = """UPDATE praxis.runs r SET red_line=m.v->>'red_line', lint_viola
 
 
 class Publish(Protocol):
-    """`krepis.alerts.publish`: one page per dedup key and window."""
+    """`krepis.alerts`: a page per dedup key and window (`publish`), and the terminator of a page
+    whose condition recovered (`publish_clear`, paired to the page by its dedup key as identity)."""
 
-    def __call__(self, message: str, *, severity: str, source: str, alert_class: str, dedup_key: str,
-                 dedup_window_min: int) -> object: ...
+    def publish(self, message: str, *, severity: str, source: str, alert_class: str, dedup_key: str,
+                dedup_window_min: int) -> object: ...
+
+    def publish_clear(self, message: str, *, identity_key: str, source: str, alert_class: str) -> object: ...
 
 
 def needs_fix_key(reason: str) -> str:
@@ -595,12 +613,30 @@ def budget_used(meters: Mapping[str, Meter], own: Callable[[str, datetime, datet
     return used, unknown
 
 
+@dataclass(frozen=True)
+class Verdict:
+    """One judgement of the declared conditions: what pages (`rows`), every key that meets or is
+    unmeasured, silenced ones included (`held`), and what was left unmeasured (`unknown`: a condition
+    by name, a configured budget meter by `<condition>:<meter>`)."""
+
+    rows: list[Row]
+    held: frozenset[str]
+    unknown: frozenset[str]
+
+
 def evaluate(conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
              detail: Mapping[str, str], link: str, *,
              expected_meters: Collection[str] | None = None) -> list[Row]:
     """Pure. Every declared condition the facts meet, and every one whose fact is unmeasured, as
-    `{key, window, message}`, one per condition and subject; a firing condition silences the ones it
-    `supersedes` for the same subject."""
+    `{key, condition, subject, window, message}`, one per condition and subject; a firing condition
+    silences the ones it `supersedes` for the same subject."""
+    return judge(conditions, found, detail, link, expected_meters=expected_meters).rows
+
+
+def judge(conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
+          detail: Mapping[str, str], link: str, *,
+          expected_meters: Collection[str] | None = None) -> Verdict:
+    """Pure. `evaluate`'s rows, with what holds and what is unknown for `recovered`."""
     if expected_meters is not None:
         readings = found.get("budget_used_pct")
         budget: Mapping[str, object] = (
@@ -614,14 +650,16 @@ def evaluate(conditions: Mapping[str, AlertCondition], found: Mapping[str, objec
                 k for k in cast(Mapping[str, object], value) if re.search(rule.get("match", ""), k))
     fired: dict[tuple[str, str], Row] = {}
     unmeasured: dict[tuple[str, str], Row] = {}
+    unknown: set[str] = set()
     for name, rule in sorted(conditions.items()):
         metric, value = rule["metric"], found.get(rule["metric"])
         action = rule.get("unmeasured_action", f"Restore what measures {metric}.")
         configured_budget = metric == "budget_used_pct" and expected_meters is not None
         if not configured_budget and not measured(metric, value):
+            unknown.add(name)
             text = f" {detail[metric]}" if metric in detail else ""
-            fired[name + "-unmeasured", ""] = page(name + "-unmeasured", "", rule, link,
-                                                  f"{metric} is unmeasured.{text}", action)
+            fired[name + UNMEASURED, ""] = page(name + UNMEASURED, "", rule, link,
+                                                f"{metric} is unmeasured.{text}", action)
             continue
         subjects: list[tuple[str, object, str]] = [("", value, "")]
         if isinstance(value, Mapping):
@@ -631,8 +669,9 @@ def evaluate(conditions: Mapping[str, AlertCondition], found: Mapping[str, objec
             if configured_budget:
                 for subject, reading in matching.items():
                     if not number(reading):
+                        unknown.add(f"{name}:{subject}")
                         text = f" {detail[metric]}" if metric in detail else ""
-                        unmeasured[name, subject] = page(name + "-unmeasured", subject, rule, link,
+                        unmeasured[name, subject] = page(name + UNMEASURED, subject, rule, link,
                                                          f"{metric} is unmeasured.{text}", action)
             entries = {k: cast(float, n) for k, n in matching.items() if number(n)}
             listed = " (" + ", ".join(f"{k} {n}" for k, n in sorted(entries.items())) + ")"
@@ -649,8 +688,29 @@ def evaluate(conditions: Mapping[str, AlertCondition], found: Mapping[str, objec
                 for old in conditions[name].get("supersedes", [])}
     missing_silenced = {(old, subject) for name, subject in unmeasured
                         for old in conditions[name].get("supersedes", [])}
-    return [row for key, row in sorted(fired.items()) if key not in silenced] + [
+    rows = [row for key, row in sorted(fired.items()) if key not in silenced] + [
         row for key, row in sorted(unmeasured.items()) if key not in missing_silenced]
+    held = frozenset(str(row["key"]) for row in [*fired.values(), *unmeasured.values()])
+    return Verdict(rows, held, frozenset(unknown))
+
+
+def recovered(conditions: Mapping[str, AlertCondition], verdict: Verdict, opened: list[Row]) -> list[Row]:
+    """Pure. The open keys (`opened`) this pass measured and found not firing. A key whose
+    condition's fact is unmeasured now, or whose condition is no longer declared, is unknown and
+    stays open: unknown is never recovered. An `-unmeasured` key recovers once its fact is measured."""
+    out: list[Row] = []
+    for row in opened:
+        name, subject = str(row["condition"]), str(row["subject"])
+        key = f"{name}:{subject}" if subject else name
+        if key in verdict.held:
+            continue
+        if name in conditions:
+            if name in verdict.unknown or key in verdict.unknown:
+                continue
+        elif not (name.endswith(UNMEASURED) and name.removesuffix(UNMEASURED) in conditions):
+            continue
+        out.append(row)
+    return out
 
 
 def measured(metric: str, value: object) -> bool:
@@ -678,7 +738,7 @@ def meets(rule: AlertCondition, value: object) -> bool:
 
 
 def page(name: str, subject: str, rule: AlertCondition, link: str, what: str, action: str) -> Row:
-    return {"key": f"{name}:{subject}" if subject else name, "condition": name,
+    return {"key": f"{name}:{subject}" if subject else name, "condition": name, "subject": subject,
             "window": rule["dedup_minutes"],
             "message": f"Praxis: {name}{' ' + subject if subject else ''}: {what} {action} See {link}"}
 
@@ -686,28 +746,48 @@ def page(name: str, subject: str, rule: AlertCondition, link: str, what: str, ac
 _INSTALLED: list[bool] = []
 
 
+def install(ledger: Ledger) -> None:
+    if not _INSTALLED:
+        ledger.execute(SCHEMA)  # ALTER takes a lock: once per process, never each tick
+        _INSTALLED.append(True)
+
+
 def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Ledger,
          write: Callable[[str, bytes], None], publish: Publish, *, meters: Mapping[str, Meter],
          reports: Mapping[str, Mapping[str, object]], now: datetime,
          expected_meters: Collection[str] | None = None, tracker_key: str | None = None) -> Row:
-    """One measurement pass: write the sweep day's columns, page every declared condition the facts
-    meet, and rewrite the console page record (`write`). Returns the summary for the tick's log line."""
-    if not _INSTALLED:
-        ledger.execute(SCHEMA)  # ALTER takes a lock: once per process, never each tick
-        _INSTALLED.append(True)
+    """One measurement pass: page every declared condition the facts meet, clear once each open key
+    measured and found not firing (`recovered`), write the sweep day's columns, and rewrite the console
+    page record (`write`). A clear that fails stays open, so the next pass sends it again, and the
+    failure is raised once the pass is written. Returns the summary for the tick's log line."""
+    install(ledger)
     ledger.execute(RUN_MEASURES, (ENGINE,))
     found, detail = facts(ledger, now, meters, reports, tracker_key=tracker_key,
                           expected_meters=expected_meters or (), daily_floor=daily_floor(conditions))
-    fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
-             for row in evaluate(conditions, found, detail, spec["link"], expected_meters=expected_meters)]
+    verdict = judge(conditions, found, detail, spec["link"], expected_meters=expected_meters)
+    fired = [{**row, "key": f"{spec['source']}:{row['key']}"} for row in verdict.rows]
+    cleared, failure = clear(ledger, spec, recovered(conditions, verdict, opened(ledger, spec)), publish)
     record(ledger, now, found)
-    refused = send(spec, fired, publish)
-    write(spec["page"], json.dumps(page_record(ledger, spec, now, found, fired), default=str).encode())
-    if "history" in spec:
-        history.publish(ledger, spec["history"], write, now)
+    refused = raise_alerts(ledger, spec, now, fired, publish)
+    # The page names a history that could not be written: this step's log is on the host alone.
+    unwritten: Exception | None = None
+    try:
+        if "history" in spec:
+            history.publish(ledger, spec["history"], write, now)
+    except Exception as exc:  # noqa: BLE001 - named on the page, then raised.
+        unwritten = exc
+    shown = page_record(ledger, spec, now, found, fired)
+    if unwritten is not None:
+        shown["findings"].append({"key": "history", "condition": "history",
+                                  "detail": f"the history file was not written: {exception_name(unwritten)}"})
+    write(spec["page"], json.dumps(shown, default=str).encode())
+    if unwritten is not None:
+        raise unwritten
     if refused:
         raise undelivered(refused, len(fired))
-    return {"conditions": len(fired), "alerts": [row["key"] for row in fired]}
+    if failure is not None:
+        raise failure
+    return {"conditions": len(fired), "alerts": [row["key"] for row in fired], "cleared": sorted(cleared)}
 
 
 def daily_floor(conditions: Mapping[str, AlertCondition]) -> float | None:
@@ -725,22 +805,80 @@ def undelivered(refused: Mapping[str, str], fired: int) -> RuntimeError:
                         + ", ".join(sorted(refused)))
 
 
-def send(spec: MetricsSpec, fired: list[Row], publish: Publish) -> dict[str, str]:
-    """Page each fired row under its own condition, as the alert class (the name a registry's alert
-    entry and its `send` decision are looked up by) and in the source, `<spec source>:<condition>`.
+def opened(ledger: Ledger, spec: MetricsSpec) -> list[Row]:
+    """The open alert keys, each with its source and the condition and subject its key names."""
+    rows: list[Row] = []
+    for row in ledger.execute("SELECT key, source FROM praxis.alerts_open ORDER BY key"):
+        key, source = str(row["key"]), str(row["source"])
+        subject = key[len(source) + 1:] if key.startswith(source + ":") else ""
+        rows.append({"key": key, "source": source, "subject": subject,
+                     "condition": source.removeprefix(f"{spec['source']}:")})
+    return rows
+
+
+def clear(ledger: Ledger, spec: MetricsSpec, rows: list[Row],
+          publish: Publish) -> tuple[set[str], Exception | None]:
+    """Send each recovered key's clear under the page's own source, class and key (as identity), and
+    return the keys cleared with the first failure. Each key is claimed with its row locked
+    (`FOR UPDATE SKIP LOCKED`, so a concurrent pass skips it and never clears it twice), its clear is
+    sent while the lock is held, and the row is deleted only once the transport accepted it: a clear
+    refused, or a process killed before it is sent, rolls back and leaves the key for the next pass."""
+    cleared: set[str] = set()
+    failure: Exception | None = None
+    for row in rows:
+        key = str(row["key"])
+        subject = f" {row['subject']}" if row["subject"] else ""
+        try:
+            with ledger.transaction() as cur:
+                cur.execute("SELECT key FROM praxis.alerts_open WHERE key=%s FOR UPDATE SKIP LOCKED", (key,))
+                if cur.fetchone() is None:
+                    continue
+                publish.publish_clear(f"Praxis: {row['condition']}{subject}: measured and no longer firing. "
+                                      f"See {spec['link']}", identity_key=key, source=str(row["source"]),
+                                      alert_class=str(row["condition"]))
+                cur.execute("DELETE FROM praxis.alerts_open WHERE key=%s", (key,))
+        except Exception as exc:  # noqa: BLE001 - kept open and retried; raised after the pass is written.
+            failure = failure or exc
+            continue
+        cleared.add(key)
+    return cleared, failure
+
+
+def hold(ledger: Ledger, now: datetime, paged: list[Row]) -> None:
+    """Record each key about to be paged open (`OPEN_TABLE`); a key already open keeps its first time."""
+    if not paged:
+        return
+    install(ledger)
+    ledger.execute("""INSERT INTO praxis.alerts_open (key, source, opened_at)
+        SELECT k, s, %s FROM unnest(%s::text[], %s::text[]) AS t(k, s) ON CONFLICT (key) DO NOTHING""",
+                   (now, [str(row["key"]) for row in paged], [str(row["source"]) for row in paged]))
+
+
+
+def raise_alerts(ledger: Ledger, spec: MetricsSpec, now: datetime, fired: list[Row],
+                 publish: Publish) -> dict[str, str]:
+    """The one path a page is sent on: each fired row's key is recorded open (`hold`) before its page
+    goes out, so recovery can clear every page sent; a key recorded whose page then failed is only
+    cleared once more than needed. Each row pages under its own condition, as the alert class (the
+    name a registry's alert entry and its `send` decision are looked up by) and in the source,
+    `<spec source>:<condition>`.
     2026-12-24: with no class, the sender classified every Praxis page into one generic class, so
     neither the alert sorter nor the send gate could tell one condition from another.
     Every row is attempted: one the transport refuses (it raises, as `krepis.alerts.publish` does
     when every delivery surface failed) never stops the rest, nor the page record after them.
     Returns each refused condition with its exception class (`exception_name`); the caller raises.
     2026-12-24: one refused page raised out of the pass, unsent pages and an unwritten console page
-    after it, and the step logged only "unclassified child failure" on every tick."""
+    after it, and the step logged only "unclassified child failure" on every tick.
+    2026-12-24: a stop paged outside the measurement pass was never recorded open, so its alert was
+    never cleared once the stop resolved."""
+    hold(ledger, now, [{"key": row["key"], "source": f"{spec['source']}:{row['condition']}"}
+                       for row in fired])
     refused: dict[str, str] = {}
     for row in fired:
         try:
-            publish(str(row["message"]), severity=SEVERITY, source=f"{spec['source']}:{row['condition']}",
-                    alert_class=str(row["condition"]), dedup_key=str(row["key"]),
-                    dedup_window_min=int(row["window"]))
+            publish.publish(str(row["message"]), severity=SEVERITY,
+                            source=f"{spec['source']}:{row['condition']}", alert_class=str(row["condition"]),
+                            dedup_key=str(row["key"]), dedup_window_min=int(row["window"]))
         except Exception as exc:  # noqa: BLE001 - recorded by class and raised after every row.
             refused[str(row["key"])] = exception_name(exc)
     return refused
@@ -853,9 +991,11 @@ def page_record(ledger: Ledger, spec: MetricsSpec, now: datetime, found: Mapping
     out += policy_rows(lambda name: ledger.execute(PAGE_QUERIES[name]), now)
     at = now.isoformat()
     return {**body, "generated_utc": at, "facets": {"pane": body["check_id"]},
-            # Each finding names its condition, so an alert sorter raises one alert per condition
-            # rather than folding every finding into one failed check.
-            "findings": [*({**f, "condition": f["key"]} for f in headline["findings"]),
+            # Each fired condition's finding names it, so an alert sorter raises one alert per
+            # condition rather than folding every finding into one failed check. The headline's report
+            # lines (what landed, the intake outcome) name none: 2026-12-24, each carried its key as
+            # a condition, so the alert catalog listed plain report lines as open faults.
+            "findings": [*headline["findings"],
                          *({"key": c["key"], "condition": c["condition"], "detail": c["message"]}
                            for c in fired)],
             "rows": [{**row, "generated_utc": at} for row in out],

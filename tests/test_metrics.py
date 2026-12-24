@@ -7,7 +7,7 @@ import re
 import secrets
 import subprocess
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -46,10 +46,19 @@ MODELS = {"m": {"transport": "cli", "meter": "pace", "visibility": ["public"], "
                 "draft_argv": ["m"], "review_argv": ["m"]}}
 
 
-@pytest.fixture(autouse=True)
-def fresh_schema() -> None:
-    """Each test's ledger is a new schema, so the once-per-process column install runs again."""
-    metrics._INSTALLED.clear()  # pyright: ignore[reportPrivateUsage]
+class Alerts:
+    """An alert transport (`metrics.Publish`): each page goes to `page`, each clear into `clears`."""
+
+    def __init__(self, page: Callable[..., object] | None = None) -> None:
+        self.page = page
+        self.clears: list[dict[str, object]] = []
+
+    def publish(self, message: str, **fields: object) -> object:
+        return None if self.page is None else self.page(message, **fields)
+
+    def publish_clear(self, message: str, **fields: object) -> object:
+        self.clears.append({"message": message, **fields})
+        return None
 
 
 def declared(rows: dict[str, dict[str, Any]]) -> dict[str, AlertCondition]:
@@ -127,7 +136,7 @@ def test_an_unmeasured_or_misshapen_fact_pages_its_condition_unmeasured_never_qu
         "intake-failed", "stranded"]
 
 
-def test_each_condition_pages_under_its_own_source() -> None:
+def test_each_condition_pages_under_its_own_source(ledger: Ledger) -> None:
     """Every condition paged under the one configured source, so the alert sorter saw item stops,
     code faults and budget pages as one class and could not route them apart. Each page now carries
     `<source>:<condition>`, an unmeasured one its `-unmeasured` name, and the dedup key is unchanged."""
@@ -143,26 +152,28 @@ def test_each_condition_pages_under_its_own_source() -> None:
     found = {"stall_minutes": 61, "budget_used_pct": {"a": 90.0}, "alert_intake.status": 1}
     fired = [{**row, "key": f"{SPEC['source']}:{row['key']}"}
              for row in metrics.evaluate(conditions, found, {}, SPEC["link"])]
-    assert metrics.send(SPEC, fired, publish) == {}
+    assert metrics.raise_alerts(ledger, SPEC, datetime.now(UTC), fired, Alerts(publish)) == {}
     assert sorted(sent) == [
         ("producer:budget-80", "producer:budget-80:a"),
         ("producer:intake-failed-unmeasured", "producer:intake-failed-unmeasured"),
         ("producer:stall-1h", "producer:stall-1h")]
 
 
-def test_each_page_finding_names_its_condition_so_alerts_do_not_fold_into_one(ledger: Ledger) -> None:
+def test_only_fired_conditions_carry_a_condition_on_the_page(ledger: Ledger) -> None:
     """The alert sorter raises one alert per condition from the page's findings; a finding without
-    its condition name folded every one into a single failed check."""
+    its condition name folded every one into a single failed check, and a report line carrying one
+    (the intake outcome) was listed as an open fault."""
     conditions = declared({"stalled": {"metric": "stall_minutes", "at_least": 0},
                            "parked": {"metric": "needs_fix_24h", "above": -1}})
     store = Store({})
 
     def publish(message: str, **fields: object) -> None:
         pass
-    metrics.tick(SPEC, conditions, ledger, store.write, publish, meters={},
+    metrics.tick(SPEC, conditions, ledger, store.write, Alerts(publish), meters={},
                  reports={"intake": {"outcome": "ok", "ready": 0}}, now=datetime.now(UTC))
     findings = json.loads(store.files[SPEC["page"]])["findings"]
-    assert {f["condition"] for f in findings} == {"intake", "stalled", "parked"}
+    assert {f["condition"] for f in findings if "condition" in f} == {"stalled", "parked"}
+    assert [sorted(f) for f in findings if "condition" not in f] == [["detail", "key"]]
 
 
 class AlertDeliveryError(RuntimeError):
@@ -184,7 +195,7 @@ def test_a_refused_page_names_the_transport_error_and_every_other_page_and_the_c
         if fields["alert_class"] == "parked":
             raise AlertDeliveryError("NOUSERGON_ALERT_TOTAL_DELIVERY_FAILURE")
     with pytest.raises(RuntimeError) as raised:
-        metrics.tick(SPEC, conditions, ledger, store.write, publish, meters={},
+        metrics.tick(SPEC, conditions, ledger, store.write, Alerts(publish), meters={},
                      reports={"intake": {"outcome": "ok", "ready": 0}}, now=datetime.now(UTC))
     assert sorted(sent) == ["parked", "stalled"] and SPEC["page"] in store.files
     summary = process.failure_summary(raised.value)
@@ -215,7 +226,7 @@ def test_the_published_history_misses_a_decision_or_carries_a_token(ledger: Ledg
     def publish(message: str, **fields: object) -> None:
         pass
     for _ in range(2):
-        metrics.tick(spec, {}, ledger, write, publish, meters={}, reports={}, now=now)
+        metrics.tick(spec, {}, ledger, write, Alerts(publish), meters={}, reports={}, now=now)
     assert writes.count(f"{STORE}history.jsonl") == 1
     text = store.files[f"{STORE}history.jsonl"].decode()
     assert claim.token and claim.token not in text and "secret" not in text
@@ -226,6 +237,31 @@ def test_the_published_history_misses_a_decision_or_carries_a_token(ledger: Ledg
     assert [row["issue"] for row in rows] == [1, 2]
     last = rows[0]["history"][-1]
     assert (last["reason_code"], last["verdict"]) == ("spec_blocked", "fail")
+
+
+def test_a_history_that_cannot_be_written_shows_nowhere(ledger: Ledger) -> None:
+    """2026-12-24: the file was never written, and only the host's log said that the step failed. A former
+    tracker's text in place of an object must not stop the file, and a refused write is named on the page."""
+    history._WRITTEN.clear()  # pyright: ignore[reportPrivateUsage]
+    ledger.admit(issue(1))
+    moved = '["moved", {"stage": "ready", "evidence": "a link"}]'
+    ledger.execute("UPDATE praxis.issue_ledger SET history=%s::jsonb", (moved,))
+    store, now = Store({}), datetime.now(UTC)
+    spec: MetricsSpec = {**SPEC, "history": f"{STORE}history.jsonl"}
+
+    def refuse(url: str, body: bytes) -> None:
+        if url.endswith("history.jsonl"):
+            raise PermissionError("no detail of the store on the page")
+        store.write(url, body)
+
+    publish = Alerts()
+    with pytest.raises(PermissionError):
+        metrics.tick(spec, {}, ledger, refuse, publish, meters={}, reports={}, now=now)
+    findings = json.loads(store.files[SPEC["page"]])["findings"]
+    assert [f["detail"] for f in findings if f["condition"] == "history"] == [
+        "the history file was not written: PermissionError"]
+    metrics.tick(spec, {}, ledger, store.write, publish, meters={}, reports={}, now=now)
+    assert json.loads(store.files[f"{STORE}history.jsonl"])["history"] == [{}, {"stage": "ready"}]
 
 
 def test_the_needs_fix_count_is_one_per_item_at_needs_fix(ledger: Ledger) -> None:
@@ -734,8 +770,8 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
         "intake": {"outcome": "ok", "stale needs_fix": 2, "undraftable": {}, "stopped": {}},
         "gate_runs": {"quarantined": 0}, "retention": {"freed_bytes": 10, "state_bytes": 4096,
                                                      "gate_cache": {"over_bytes": 0}}}
-    summary = metrics.tick(SPEC, conditions, ledger, store.write, publish, meters=meters, reports=reports,
-                           now=datetime.now(UTC))
+    summary = metrics.tick(SPEC, conditions, ledger, store.write, Alerts(publish), meters=meters,
+                           reports=reports, now=datetime.now(UTC))
     assert summary["alerts"] == ["producer:budget:line", "producer:stalled"]
     assert [s["dedup_key"] for s in sent] == summary["alerts"] and sent[1]["dedup_window_min"] == 360
     # 2026-12-24: a page with no class was classified generic, so no registry entry could match it.
@@ -757,6 +793,152 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
     assert unmeasured == {"runner.unclaimable_agent_jobs", "gate_runs_age_minutes", "budget_least_used_pct"}
 
 
+Pass = tuple[list[str], list[tuple[str, str, str]]]
+
+
+def passes(ledger: Ledger, conditions: dict[str, AlertCondition],
+           readings: Sequence[Mapping[str, Mapping[str, object]]]) -> list[Pass]:
+    """One measurement pass per entry of `readings`: each pass's paged keys, and its clears as
+    (identity, source, class)."""
+    out: list[Pass] = []
+    for reports in readings:
+        sent: list[dict[str, object]] = []
+
+        def page(message: str, **fields: object) -> None:
+            sent.append(fields)  # noqa: B023 - called within its own pass
+        alerts = Alerts(page)
+        metrics.tick(SPEC, conditions, ledger, Store({}).write, alerts, meters={}, reports=reports,
+                     now=datetime.now(UTC))
+        clears = [(str(c["identity_key"]), str(c["source"]), str(c["alert_class"])) for c in alerts.clears]
+        out.append(([str(f["dedup_key"]) for f in sent], clears))
+    return out
+
+
+def test_a_recovered_condition_is_cleared_once(ledger: Ledger) -> None:
+    """A recovered condition sent no clear, so the alert catalog listed it as an open error for a day
+    after it stopped. The pass that measures it not firing clears it once, under the page's own key,
+    source and class; a later pass sends nothing, and a new episode is cleared again."""
+    conditions = declared({"quarantined": {"metric": "gate_runs.quarantined", "at_least": 1},
+                           "stopped": {"metric": "intake.undraftable", "each": True, "at_least": 1}})
+    firing = {"gate_runs": {"quarantined": 2}, "intake": {"undraftable": {"a": 1, "b": 1}}}
+    calm = {"gate_runs": {"quarantined": 0}, "intake": {"undraftable": {"a": 1}}}
+    cleared = [("producer:quarantined", "producer:quarantined", "quarantined"),
+               ("producer:stopped:b", "producer:stopped", "stopped")]
+    assert passes(ledger, conditions, [firing, calm, calm, firing, calm]) == [
+        (["producer:quarantined", "producer:stopped:a", "producer:stopped:b"], []),
+        (["producer:stopped:a"], cleared),
+        (["producer:stopped:a"], []),
+        (["producer:quarantined", "producer:stopped:a", "producer:stopped:b"], []),
+        (["producer:stopped:a"], cleared)]
+
+
+def test_a_page_fired_by_a_tick_that_started_before_the_day_boundary_is_cleared_by_a_recovery_after_it(
+    ledger: Ledger,
+) -> None:
+    """Codex review of PR 213: the open keys lived on the sweep day's row, so a tick spanning midnight
+    recorded a key on yesterday's row while another page opened today's, and recovery, reading only
+    the newest row, never cleared it. Open keys are one table, not keyed by day: a page fired on the
+    clock before the boundary is cleared by the pass after it."""
+    conditions = declared({"quarantined": {"metric": "gate_runs.quarantined", "at_least": 1},
+                           "stopped": {"metric": "intake.undraftable", "each": True, "above": 0}})
+    today = datetime.now(UTC)
+    before = ledger.calendar.bounds(ledger.calendar.day(today))[0] - timedelta(minutes=1)
+    alerts = Alerts()
+    metrics.raise_alerts(ledger, SPEC, today, [metrics.page("stopped", "a", conditions["stopped"], LINK,
+                                                            "stopped.", "Act.")
+                                               | {"key": "producer:stopped:a"}], alerts)
+    metrics.tick(SPEC, conditions, ledger, Store({}).write, alerts, meters={},
+                 reports={"gate_runs": {"quarantined": 1}, "intake": {"undraftable": {"a": 1}}}, now=before)
+    metrics.tick(SPEC, conditions, ledger, Store({}).write, alerts, meters={},
+                 reports={"gate_runs": {"quarantined": 0}, "intake": {"undraftable": {}}}, now=today)
+    assert sorted(str(c["identity_key"]) for c in alerts.clears) == [
+        "producer:quarantined", "producer:stopped:a"]
+    assert ledger.execute("SELECT key FROM praxis.alerts_open") == []
+
+
+def test_a_clear_the_transport_refuses_stays_open_and_the_next_pass_sends_it(ledger: Ledger) -> None:
+    """A clear the transport refuses rolls back its claim, so the key stays open and the step fails;
+    the next pass sends it."""
+    conditions = declared({"quarantined": {"metric": "gate_runs.quarantined", "at_least": 1}})
+    refusing = [True]
+
+    class Flaky(Alerts):
+        def publish_clear(self, message: str, **fields: object) -> object:
+            if refusing:
+                refusing.pop()
+                raise ConnectionError("alert transport down")
+            return super().publish_clear(message, **fields)
+    alerts = Flaky()
+    for quarantined in (1, 0):
+        try:
+            metrics.tick(SPEC, conditions, ledger, Store({}).write, alerts, meters={},
+                         reports={"gate_runs": {"quarantined": quarantined}}, now=datetime.now(UTC))
+        except ConnectionError:
+            assert quarantined == 0
+    assert alerts.clears == [] and ledger.execute("SELECT key FROM praxis.alerts_open") == [
+        {"key": "producer:quarantined"}]
+    metrics.tick(SPEC, conditions, ledger, Store({}).write, alerts, meters={},
+                 reports={"gate_runs": {"quarantined": 0}}, now=datetime.now(UTC))
+    assert [c["identity_key"] for c in alerts.clears] == ["producer:quarantined"]
+    assert ledger.execute("SELECT key FROM praxis.alerts_open") == []
+
+
+def test_a_pass_killed_before_its_clear_is_sent_leaves_the_key_for_the_next_pass(ledger: Ledger) -> None:
+    """Codex review of PR 213: the open key was deleted before its clear was sent, so a process killed
+    between the two lost the clear for good. The row is held locked while the clear is sent and is
+    deleted only once the transport accepted it; a kill rolls back and the next pass clears it."""
+    conditions = declared({"quarantined": {"metric": "gate_runs.quarantined", "at_least": 1}})
+
+    class Killed(BaseException):
+        pass
+
+    class Dying(Alerts):
+        def publish_clear(self, message: str, **fields: object) -> object:
+            raise Killed
+
+    metrics.tick(SPEC, conditions, ledger, Store({}).write, Alerts(), meters={},
+                 reports={"gate_runs": {"quarantined": 1}}, now=datetime.now(UTC))
+    with pytest.raises(Killed):
+        metrics.tick(SPEC, conditions, ledger, Store({}).write, Dying(), meters={},
+                     reports={"gate_runs": {"quarantined": 0}}, now=datetime.now(UTC))
+    assert ledger.execute("SELECT key FROM praxis.alerts_open") == [{"key": "producer:quarantined"}]
+    alerts = Alerts()
+    metrics.tick(SPEC, conditions, ledger, Store({}).write, alerts, meters={},
+                 reports={"gate_runs": {"quarantined": 0}}, now=datetime.now(UTC))
+    assert [c["identity_key"] for c in alerts.clears] == ["producer:quarantined"]
+    assert ledger.execute("SELECT key FROM praxis.alerts_open") == []
+
+
+def test_a_key_another_pass_holds_locked_is_skipped_not_cleared_twice(ledger: Ledger) -> None:
+    """Two passes recovering one key at once: the one holding its row lock sends the clear; the other
+    skips it (`SKIP LOCKED`) rather than clearing it a second time."""
+    conditions = declared({"quarantined": {"metric": "gate_runs.quarantined", "at_least": 1}})
+    metrics.tick(SPEC, conditions, ledger, Store({}).write, Alerts(), meters={},
+                 reports={"gate_runs": {"quarantined": 1}}, now=datetime.now(UTC))
+    alerts = Alerts()
+    with ledger.transaction() as cur:
+        cur.execute("SELECT key FROM praxis.alerts_open FOR UPDATE")
+        metrics.tick(SPEC, conditions, ledger, Store({}).write, alerts, meters={},
+                     reports={"gate_runs": {"quarantined": 0}}, now=datetime.now(UTC))
+    assert alerts.clears == []
+    assert ledger.execute("SELECT key FROM praxis.alerts_open") == [{"key": "producer:quarantined"}]
+
+
+def test_an_unmeasured_condition_is_never_cleared(ledger: Ledger) -> None:
+    """Unknown is never healthy: a paged condition whose fact goes unmeasured pages `-unmeasured` and
+    stays open however many passes it stays unknown; the pass that measures it not firing clears
+    both."""
+    conditions = declared({"quarantined": {"metric": "gate_runs.quarantined", "at_least": 1}})
+    firing, unread, calm = {"gate_runs": {"quarantined": 2}}, {}, {"gate_runs": {"quarantined": 0}}
+    assert passes(ledger, conditions, [firing, unread, unread, calm]) == [
+        (["producer:quarantined"], []),
+        (["producer:quarantined-unmeasured"], []),
+        (["producer:quarantined-unmeasured"], []),
+        ([], [("producer:quarantined", "producer:quarantined", "quarantined"),
+              ("producer:quarantined-unmeasured", "producer:quarantined-unmeasured",
+               "quarantined-unmeasured")])]
+
+
 def test_the_day_records_the_state_size_and_every_pass_freed_bytes(ledger: Ledger) -> None:
     """Disk growth was invisible until the host's own alarm: the day's row keeps the state root's
     newest size and the sum of the bytes each retention pass freed; a pass whose retention step
@@ -765,7 +947,7 @@ def test_the_day_records_the_state_size_and_every_pass_freed_bytes(ledger: Ledge
         pass
     for freed, size in ((100, 9000), (None, None), (50, 8000)):
         report = {} if freed is None else {"freed_bytes": freed, "state_bytes": size}
-        metrics.tick(SPEC, declared({}), ledger, Store({}).write, publish, meters={},
+        metrics.tick(SPEC, declared({}), ledger, Store({}).write, Alerts(publish), meters={},
                      reports={"retention": report}, now=datetime.now(UTC))
     day = ledger.execute("SELECT praxis_state_bytes, praxis_disk_freed_bytes FROM praxis.sweep_day")[0]
     assert (day["praxis_state_bytes"], day["praxis_disk_freed_bytes"]) == (8000, 150)
@@ -886,7 +1068,7 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
 
     def publish(message: str, **fields: object) -> None:
         sent.append({"message": message, **fields})
-    metrics.tick(SPEC, default_conditions(), ledger, store.write, publish, meters={}, reports=reports,
+    metrics.tick(SPEC, default_conditions(), ledger, store.write, Alerts(publish), meters={}, reports=reports,
                  now=datetime.now(UTC))
     # One page per failure class: the step's token failure pages once, as credential-tick.
     assert [str(s["dedup_key"]) for s in sent if "alert_intake" in str(s["dedup_key"])] == [
@@ -913,7 +1095,7 @@ def test_the_day_records_each_measured_roots_largest_entries(ledger: Ledger) -> 
                                                           {"name": "gate-cache", "bytes": 90}]},
              {"root": "/home", "bytes": 1000, "largest": [{"name": "state", "bytes": 900}]}]
     store = Store({})
-    metrics.tick(SPEC, declared({}), ledger, store.write, publish, meters={},
+    metrics.tick(SPEC, declared({}), ledger, store.write, Alerts(publish), meters={},
                  reports={"retention": {"freed_bytes": 0, "state_bytes": 900, "roots": roots}},
                  now=datetime.now(UTC))
     day = ledger.execute("SELECT praxis_disk_roots FROM praxis.sweep_day")[0]
