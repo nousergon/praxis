@@ -713,8 +713,8 @@ class GateRunner:
             raise GateCouldNotRun("the draft has no readable pyproject.toml to install", "gate_step_failed",
                                   step="tests") from exc
         index, archives = fetch_plan(project, venv.parent / "sources", self.fetch, extras)
-        env = {**child_environment(INDEX_ENVIRONMENT), "UV_CACHE_DIR": str(self.cache / "uv"),
-               "UV_PYTHON_INSTALL_DIR": str(self.cache / "python")}
+        env = {**child_environment(INDEX_ENVIRONMENT), "UV_CACHE_DIR": str(self.cache / UV_CACHE),
+               "UV_PYTHON_INSTALL_DIR": str(self.cache / PYTHON_INSTALLS)}
         default_index = os.environ.get("UV_DEFAULT_INDEX") or os.environ.get("UV_INDEX_URL") or PYPI
         interpreter = venv / "bin" / "python"
         uv = self.tools["uv"]
@@ -770,7 +770,7 @@ class GateRunner:
         document, each with its masked output tail, so the writer repairs them in one turn; None
         when every one passes."""
         self.cache.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="venv-", dir=self.cache) as directory:
+        with tempfile.TemporaryDirectory(prefix=RUN_PREFIX, dir=self.cache) as directory:
             venv = Path(directory) / "venv"
             try:
                 interpreter = self.install(venv, repository.python, extras)
@@ -806,6 +806,41 @@ class GateRunner:
         share = RED_OUTPUT_CHARS // len(found)
         return red("tests", "\n".join(f"== {check} ==\n{output[-share:]}" for check, output in found),
                    [check for check, _ in found])
+
+
+#: The `tests` step's cache layout under the gate's cache directory (`GateHost.cache`): uv's package
+#: cache, the Pythons uv fetches, and each run's directory (its virtualenv and fetched sources),
+#: which a gate killed mid-run leaves behind. `retention.gate_cache` bounds each.
+UV_CACHE, PYTHON_INSTALLS, RUN_PREFIX = "uv", "python", "venv-"
+
+
+@contextmanager
+def idle(directory: Path, slots: int) -> Generator[bool, None, None]:
+    """Hold every host permit at once without waiting: True when no gate held one, and none can start
+    until the block ends (a waiting gate polls, `permit`); else False, holding none. Every slot file
+    in `directory` is taken, beyond `slots` too, so a gate started under a wider configuration still
+    counts as running."""
+    directory.mkdir(parents=True, exist_ok=True)
+    names = sorted({directory / f"slot-{slot}" for slot in range(slots)} | set(directory.glob("slot-*")))
+    held: list[int] = []
+    try:
+        free = True
+        for name in names:
+            fd = os.open(name, os.O_RDWR | os.O_CREAT, 0o600)
+            held.append(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                free = False
+                break
+        if not free:
+            for fd in held:
+                os.close(fd)
+            held.clear()
+        yield free
+    finally:
+        for fd in held:
+            os.close(fd)
 
 
 class PermitWaitExpired(RuntimeError):

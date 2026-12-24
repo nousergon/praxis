@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from praxis import github, issue_spec
 from praxis.credit_tools import over_cap
-from praxis.ledger import AdmissionReason, Ledger, reviews_text
+from praxis.ledger import RELABEL_STOPS, AdmissionReason, Ledger, reviews_text
 from praxis.ledger import retry_spent as retry_spent
 from praxis.models import takes
 from praxis.process import Refusal, locked, masked
@@ -56,10 +56,15 @@ STOPPED = "stopped"
 REFUSED = "refused"
 #: Ready items waiting behind an item in flight over their files, each with its hold (`Ledger.hold_busy`).
 FILES_BUSY_COUNT = "files busy"
-#: Comments and pages of stops that failed this pass; each is retried alone on the next.
+#: Stop comments, label removals and pages that failed this pass; retried on the next.
 STOP_NOTICE_FAILED = "stop notice failed"
-#: What a person does after a stop: Praxis takes the issue again only once it is admitted again.
-STOP_ACTION = "Praxis stopped on this item; rewrite or split the issue and relabel."
+#: What a person does next depends on whether the stop exhausted its attempts or refused its text.
+STOP_ACTION = {
+    "needs_fix": "Praxis stopped on this item and took off the `{ready_label}` label. Rewrite or split "
+                 "the issue, then add the label again: that starts a new attempt with a fresh review budget.",
+    "withdrawn": "Praxis stopped on this item. Edit the issue so it meets the issue contract; "
+                 "Praxis takes it again on its next pass.",
+}
 #: The longest stop reason a notice quotes.
 STOP_REASON_CHARS = 1500
 #: Every base ref names an `origin` remote-tracking branch, so intake can fetch it.
@@ -638,7 +643,9 @@ def intake(
         if candidate.replacement is None:
             fresh[key] = candidate.specification()
         if written:
-            counts["refreshed" if written == "refreshed" else "admitted"] += 1
+            relabelled = written == "readmitted" and ledger.get(*key)["reason"] == "readmitted after relabel"
+            counts["readmitted after relabel" if relabelled else
+                   "refreshed" if written == "refreshed" else "admitted"] += 1
         elif candidate.replacement is None and config.frozen_adoption_note.strip() and (
             left := ledger.adopt_frozen(candidate, note=config.frozen_adoption_note)
         ):
@@ -670,7 +677,7 @@ def intake(
     return {**counts, UNDRAFTABLE: undraftable, STOPPED: stopped, REFUSED: refusals}
 
 
-def stop_comment(row: Mapping[str, Any]) -> str:
+def stop_comment(row: Mapping[str, Any], ready_label: str) -> str:
     """The one comment a stop posts on its tracker issue (`notify_stops`): its code, its reason and,
     for a review, each failed round's whole findings (`ledger.reviews_text`), masked, then what a
     person does next, and a marker naming the stop so a retry finds it posted."""
@@ -679,7 +686,8 @@ def stop_comment(row: Mapping[str, Any]) -> str:
     review = reviews_text(row["history"]) if row["code"] != "issue_foreign_repository" else ""
     return (f"Praxis stopped on this item: `{row['code']}`.\n\n> " + reason.replace("\n", "\n> ")
             + (f"\n\nThe review rounds' findings:\n\n{review}" if review else "")
-            + f"\n\n{STOP_ACTION}\n\n<!-- praxis-stop:{row['marker']} -->")
+            + "\n\n" + STOP_ACTION[row["stage"]].format(ready_label=masked(ready_label))
+            + f"\n\n<!-- praxis-stop:{row['marker']} -->")
 
 
 def notify_stops(config: Config, ledger: Ledger, transport: github.Transport) -> tuple[dict[str, int], int]:
@@ -699,13 +707,23 @@ def notify_stops(config: Config, ledger: Ledger, transport: github.Transport) ->
         if row["commented"]:
             continue
         try:
-            github.comment_once(transport, config.tracker, int(row["issue"]), stop_comment(row))
+            github.comment_once(transport, config.tracker, int(row["issue"]),
+                                stop_comment(row, config.ready_label))
         except Exception as exc:  # noqa: BLE001 - the next pass retries; the alert pages meanwhile.
             failed += 1
             log(f"{row['repo']}#{row['issue']}", "stop_notice", f"retry:{type(exc).__name__}",
                 "praxis-intake")
             continue
-        ledger.noticed(row["repo"], int(row["issue"]), str(row["marker"]))
+        unlabelled = row["code"] in RELABEL_STOPS
+        if unlabelled:
+            try:
+                github.unlabel(transport, config.tracker, int(row["issue"]), config.ready_label)
+            except Exception as exc:  # noqa: BLE001 - retry removal without posting the comment twice.
+                failed += 1
+                log(f"{row['repo']}#{row['issue']}", "stop_unlabel", f"retry:{type(exc).__name__}",
+                    "praxis-intake")
+                continue
+        ledger.noticed(row["repo"], int(row["issue"]), str(row["marker"]), unlabelled=unlabelled)
     if unpaged and config.page is not None:
         try:
             config.page(dict.fromkeys(unpaged, 1))

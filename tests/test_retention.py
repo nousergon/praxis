@@ -1,0 +1,275 @@
+"""The retention pass: Praxis bounds its own disk use and never removes what a live claim uses.
+
+2026-12-08: the host's disk filled with claim worktrees and every service on it stopped; on
+2026-12-19 the external job that pruned Praxis's state stopped, and nothing else removed the
+worktrees a killed slot left, the landing gate's uv cache or the agent CLI's session files.
+"""
+import argparse
+import os
+import subprocess
+import time
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_host import CONFIG, RUNNER, write
+from test_runner_ledger import ledger as ledger
+
+from praxis import gate, host, retention
+from praxis.ledger import Ledger
+from praxis.records import Issue
+
+DAY = 86400.0
+
+
+def aged(path: Path, seconds: float) -> Path:
+    at = time.time() - seconds
+    os.utime(path, (at, at), follow_symlinks=False)
+    return path
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def served(tmp_path: Path, **extra: Any) -> tuple[Any, Path]:
+    """A host whose one gated route has a provisioned checkout with one commit."""
+    root = tmp_path / "state"
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    config = host.load(write(tmp_path, {**CONFIG, "state_root": str(root), **extra}))
+    checkout = host.checkout_path(config, "example/app")
+    checkout.mkdir(parents=True)
+    git(checkout, "init", "-q", "-b", "main")
+    git(checkout, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
+        "--allow-empty", "-m", "base")
+    return config, checkout
+
+
+def claim_tree(checkout: Path, root: Path, token: str, age: float) -> Path:
+    """A claim's worktree and local branch as the draft step makes them (`adapters.draft`)."""
+    tree = root / "worktrees" / token
+    tree.parent.mkdir(parents=True, exist_ok=True)
+    git(checkout, "worktree", "add", "-q", "-b", "praxis/" + token, str(tree), "main")
+    return aged(tree, age)
+
+
+def sweep(config: Any, ledger: Ledger) -> dict[str, Any]:
+    tick = host.Tick(datetime.now(UTC), ledger, {})
+    return host.retention_step(config, argparse.Namespace(tick=tick))
+
+
+def test_a_leased_claims_worktree_is_never_pruned(tmp_path: Path, ledger: Ledger) -> None:
+    """A slot drafting in a tree older than the lease (a renewed lease, a slow clock) would lose its
+    work mid-item if age alone decided."""
+    config, checkout = served(tmp_path)
+    ledger.admit(Issue("example/app", 7, ["a.py"], ["pytest"], ["Works"], "public", "low"))
+    claim = ledger.claim(3900, lane="m")
+    assert claim is not None and ledger.leased_tokens() == {claim.token}
+    tree = claim_tree(checkout, Path(config["state_root"]), claim.token, 30 * DAY)
+    report = sweep(config, ledger)
+    assert tree.is_dir() and report["leased_kept"] == 1 and "worktrees" not in report["removed"]
+    assert "praxis/" + claim.token in git(checkout, "branch")
+
+
+def test_an_unleased_worktree_older_than_the_lease_is_removed(tmp_path: Path, ledger: Ledger) -> None:
+    """A slot killed mid-item never releases its tree; only a younger one, whose claim may just have
+    ended, is left to its own release."""
+    config, checkout = served(tmp_path)
+    root = Path(config["state_root"])
+    stale = claim_tree(checkout, root, "a" * 8, RUNNER["lease_seconds"] + 60)  # type: ignore[operator]
+    young = claim_tree(checkout, root, "b" * 8, 60)
+    report = sweep(config, ledger)
+    assert not stale.exists() and young.is_dir()
+    assert report["removed"]["worktrees"] == 1 and report["freed_bytes"] > 0 and not report["errors"]
+    assert "praxis/" + "a" * 8 not in git(checkout, "branch")
+    assert str(stale) not in git(checkout, "worktree", "list")
+    assert report["state_bytes"] == retention.disk_bytes(root)
+
+
+def fake_uv(tmp_path: Path) -> Path:
+    """A `uv` that records the cache directory each `uv cache prune` is given."""
+    uv = tmp_path / "uv"
+    uv.write_text(f'#!/bin/sh\necho "$* $UV_CACHE_DIR" >> {tmp_path / "uv.calls"}\n')
+    uv.chmod(0o755)
+    return uv
+
+
+def test_the_gate_cache_is_pruned_only_with_no_gate_running(tmp_path: Path) -> None:
+    """Removing a Python or a cache entry under a running gate breaks its environment mid-install;
+    with every permit free, uv's own prune runs once a sweep day and old fetched Pythons and run
+    directories a killed gate left are removed, and the newer ones kept."""
+    cache, permits = tmp_path / "gate-cache", tmp_path / "gate-permits"
+    (cache / gate.UV_CACHE).mkdir(parents=True)
+    old_python = aged(_made(cache / gate.PYTHON_INSTALLS / "cpython-3.12"), 8 * DAY)
+    new_python = _made(cache / gate.PYTHON_INSTALLS / "cpython-3.13")
+    lock = (cache / gate.PYTHON_INSTALLS / ".lock")
+    lock.touch()
+    aged(lock, 30 * DAY)
+    old_run = aged(_made(cache / (gate.RUN_PREFIX + "x1")), 8 * DAY)
+    uv = fake_uv(tmp_path)
+
+    def run(day: str) -> tuple[bool, retention.Sweep]:
+        found = retention.Sweep()
+        return retention.gate_cache(found, cache, permits, 2, day=day, now=time.time(),
+                                    max_age=7 * DAY, max_bytes=retention.GATE_CACHE_MAX_BYTES,
+                                    binary=uv), found
+
+    with gate.permit(permits, 2, 0):
+        ran, found = run("2026-12-24")
+    assert not ran and old_python.is_dir() and old_run.is_dir() and not (tmp_path / "uv.calls").exists()
+    ran, found = run("2026-12-24")
+    assert ran and not old_python.exists() and not old_run.exists() and new_python.is_dir() and lock.exists()
+    assert found.removed == {"pythons": 1, "gate_runs": 1, "uv_cache_prunes": 1}
+    assert (tmp_path / "uv.calls").read_text() == f"cache prune --quiet {cache / gate.UV_CACHE}\n"
+    run("2026-12-24")  # the same sweep day: uv's prune is not run again
+    run("2026-12-25")
+    assert len((tmp_path / "uv.calls").read_text().splitlines()) == 2
+
+
+def test_a_gate_cache_over_its_ceiling_is_cleaned_when_idle(tmp_path: Path) -> None:
+    """`uv cache prune` keeps every entry a lock references, so distinct dependency versions grow the
+    cache without bound: still over its ceiling on a later pass of the day it was pruned, it is
+    reset with uv's `uv cache clean`, never while a gate runs, and its bytes before and after are
+    reported."""
+    cache, permits = tmp_path / "gate-cache", tmp_path / "gate-permits"
+    _made(cache / gate.UV_CACHE / "wheels")
+    uv = fake_uv(tmp_path)
+
+    def run(max_bytes: int) -> tuple[bool, retention.Sweep]:
+        found = retention.Sweep()
+        return retention.gate_cache(found, cache, permits, 1, day="2026-12-24", now=time.time(),
+                                    max_age=7 * DAY, max_bytes=max_bytes, binary=uv), found
+
+    run(1)  # the day's prune, which this uv leaves the cache over its ceiling after
+    with gate.permit(permits, 1, 0):
+        ran, _found = run(1)
+    assert not ran
+    _ran, found = run(1 << 40)  # under its ceiling: nothing more
+    assert found.uv_cache == {}
+    _ran, found = run(1)
+    assert found.removed == {"uv_cache_cleans": 1} and found.uv_cache["command"] == "clean"
+    assert found.uv_cache["bytes_before"] > 0
+    calls = (tmp_path / "uv.calls").read_text().splitlines()
+    assert [line.split()[1] for line in calls] == ["prune", "clean"]
+
+
+def test_a_cli_home_behind_a_symlink_is_never_swept(tmp_path: Path) -> None:
+    """A configured home that is, or sits under, a symlink would sweep its target's real session
+    files; it is skipped and named, and a symlinked session file inside a real home is unlinked,
+    never its target."""
+    real = tmp_path / "real" / "home"
+    target = real / "sessions" / "old.jsonl"
+    target.parent.mkdir(parents=True)
+    target.write_text("{}\n")
+    aged(target, 30 * DAY)
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    found = retention.Sweep()
+    retention.cli_logs(found, [tmp_path / "link" / "home"], now=time.time(), max_age=7 * DAY)
+    assert target.exists() and found.removed == {} and "behind a symlink" in found.errors[0]
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text("{}\n")
+    aged(outside, 30 * DAY)
+    home = tmp_path / "home"
+    (home / "sessions").mkdir(parents=True)
+    (home / "sessions" / "linked").symlink_to(outside)
+    aged(home / "sessions" / "linked", 30 * DAY)
+    (home / "log").symlink_to(tmp_path / "real" / "home" / "sessions")
+    retention.cli_logs(found, [home], now=time.time(), max_age=7 * DAY)
+    assert outside.exists() and target.exists() and not (home / "sessions" / "linked").is_symlink()
+
+
+def test_the_permit_hold_only_renames_never_walks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A size walk or a tree deletion under the permits has no deadline, so a large aged virtualenv
+    could outlast a waiting gate's permit wait; under the hold an entry is only renamed into the
+    trash, and the trash a crashed pass left is emptied first, outside it."""
+    cache, permits = tmp_path / "gate-cache", tmp_path / "gate-permits"
+    old_run = aged(_made(cache / (gate.RUN_PREFIX + "x1")), 8 * DAY)
+    old_python = aged(_made(cache / gate.PYTHON_INSTALLS / "cpython-3.12"), 8 * DAY)
+    left = _made(cache / retention.TRASH / "gate_runs-crashed")
+    holding: list[bool] = []
+    hold, size, rmtree = retention.idle, retention.disk_bytes, retention.shutil.rmtree
+
+    @contextmanager
+    def spy(*args: Any) -> Generator[bool]:
+        with hold(*args) as free:
+            holding.append(True)
+            try:
+                yield free
+            finally:
+                holding.clear()
+
+    def sized(path: Path) -> int:
+        assert not holding, "a size walk under the permits"
+        return size(path)
+
+    def removed(path: Any, *args: Any, **kwargs: Any) -> None:
+        assert not holding, "a tree deletion under the permits"
+        rmtree(path, *args, **kwargs)
+    monkeypatch.setattr(retention, "idle", spy)
+    monkeypatch.setattr(retention, "disk_bytes", sized)
+    monkeypatch.setattr(retention.shutil, "rmtree", removed)
+    found = retention.Sweep()
+    assert retention.gate_cache(found, cache, permits, 1, day="2026-12-24", now=time.time(), max_age=7 * DAY,
+                                max_bytes=retention.GATE_CACHE_MAX_BYTES, binary=fake_uv(tmp_path))
+    assert not (old_run.exists() or old_python.exists() or left.exists())
+    assert found.removed == {"gate_runs": 1, "pythons": 1, "trash": 1} and found.freed > 0
+    assert not any((cache / retention.TRASH).iterdir()) and not found.errors
+
+
+def _made(path: Path) -> Path:
+    path.mkdir(parents=True)
+    (path / "f").write_bytes(b"x" * 4096)
+    return path
+
+
+def test_a_gate_started_under_a_wider_configuration_still_counts_as_running(tmp_path: Path) -> None:
+    """A gate holding a slot beyond today's permit count is still running."""
+    with (gate.permit(tmp_path, 3, 0), gate.permit(tmp_path, 3, 0), gate.permit(tmp_path, 3, 0),
+          gate.idle(tmp_path, 1) as free):
+        assert not free
+    with gate.idle(tmp_path, 1) as free:
+        assert free
+
+
+def test_codex_auth_files_are_never_deleted(tmp_path: Path) -> None:
+    """An agent CLI home holds its credentials and configuration beside its session files; only
+    the session and log directories are aged out, and a session newer than the age is kept."""
+    home = tmp_path / "cli-home"
+    session = home / "sessions" / "2026" / "12" / "01" / "rollout-1.jsonl"
+    session.parent.mkdir(parents=True)
+    session.write_text("{}\n")
+    fresh = home / "sessions" / "2026" / "12" / "24" / "rollout-2.jsonl"
+    fresh.parent.mkdir(parents=True)
+    fresh.write_text("{}\n")
+    log = home / "log" / "cli.log"
+    log.parent.mkdir()
+    log.write_text("x\n")
+    kept = [home / "auth.json", home / "config.toml"]
+    for path in kept:
+        path.write_text("secret-shaped\n")
+    for path in (session, log, *kept):
+        aged(path, 30 * DAY)
+    found = retention.Sweep()
+    retention.cli_logs(found, [home], now=time.time(), max_age=7 * DAY)
+    assert all(path.exists() for path in kept) and fresh.exists()
+    assert not session.exists() and not session.parent.exists() and not log.exists()
+    assert found.removed == {"cli_logs": 2}
+
+
+def test_no_cli_home_configured_prunes_nothing_outside_the_state_root(
+        tmp_path: Path, ledger: Ledger, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no `retention.cli_homes` the pass never reads a home, and the configured age is used."""
+    config, _checkout = served(tmp_path)
+    seen: list[tuple[list[Path], float]] = []
+
+    def read(_sweep: retention.Sweep, homes: Iterable[Path], *, now: float, max_age: float) -> None:
+        seen.append((list(homes), max_age))
+    monkeypatch.setattr(retention, "cli_logs", read)
+    sweep(config, ledger)
+    kept = {"cli_homes": [str(tmp_path / "h")], "max_age_days": 3}
+    configured, _ = served(tmp_path / "other", retention=kept)
+    sweep(configured, ledger)
+    assert seen == [([], 7 * DAY), ([tmp_path / "h"], 3 * DAY)]
