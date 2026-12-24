@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from adapter_support import update_merge
+from adapter_support import RUBRIC, update_merge
+from nousergon_lib.pr_rubric import check_rubric
 
 from praxis import policy
 from praxis.github import SUPERSEDED, GitHubError, HoldUnconfirmed
@@ -202,7 +203,7 @@ def queued(actor: str | None) -> dict[str, object]:
 
 def payload(base: str, head: str, marks: list[str] | None = None) -> dict[str, Any]:
     return {"repo": REPO, "base": base, "head": head, "target": "main", "branch": "praxis/c",
-            "specification": {"marks": marks or [], "complexity": "low"}}
+            "specification": {"marks": marks or [], "complexity": "low"}, "rubric": RUBRIC}
 
 
 @pytest.mark.parametrize(("message", "marks"), [("plain", []), ("declared\n\nRed-line: 1", []),
@@ -224,6 +225,7 @@ def test_a_red_line_pull_request_is_never_handed_to_github_on_any_route(
     assert receipt["red_lines"] == lines and receipt["auto_merge"] is not red and gh.armed is not red
     assert (f"Red-line: {lines[0]}" in gh.body) if red else "Red-line" not in gh.body
     assert gh.arm_calls == (0 if red else 1)
+    assert gh.body.startswith("Tracker: t") and check_rubric(gh.body) == []
     item = {**payload(base, head, marks), **receipt}
     assert policy.state(gh, item, root=root, own=OWN) == {"state": "open"}
     assert gh.armed is not red
@@ -612,3 +614,17 @@ def test_only_an_undeclared_and_absent_policy_uses_the_release_default() -> None
     assert policy.target_rules(absent, REPO, base) == policy.DEFAULT_POLICY
     with pytest.raises(policy.Unavailable, match="red-line policy unreadable"):
         policy.target_rules(absent, REPO, base, policy_file=policy.DEFAULT_FILE)
+
+
+@pytest.mark.parametrize("rubric", [None, {**RUBRIC, "1d": {"status": "unknown", "evidence": "not seen"}}])
+def test_a_queue_landing_without_a_passing_rubric_opens_no_pull_request(
+        setup: tuple[Path, Path, str], rubric: object) -> None:
+    """The fleet's rubric check turns a pull request red when its body lacks a passing block, so a
+    queue landing opens none without one: the same refusal code a draft records."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    receipt = policy.land(local_policy(redline), gh, {**payload(base, head), "rubric": rubric},
+                          root=root, message="Implement x", own=OWN)
+    assert receipt["landed"] is False and receipt["pushed"] is False
+    assert receipt["reason"].startswith("rubric_incomplete: ") and gh.body == ""

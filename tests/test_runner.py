@@ -5,7 +5,7 @@ import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, ClassVar, get_args
+from typing import Any, ClassVar, cast, get_args
 
 import pytest
 from test_runner_ledger import READY, issue, later, requeue
@@ -14,7 +14,15 @@ from test_runner_ledger import ledger as ledger
 from praxis import issue_spec
 from praxis.ledger import Issue, Ledger, RequeueOutcome, code
 from praxis.models import table
-from praxis.records import COMPLEXITIES, Acceptance, ProposedIssue, Replacement, VerdictRefusal
+from praxis.records import (
+    COMPLEXITIES,
+    PUSHED_DRAFT,
+    Acceptance,
+    ProposedIssue,
+    Replacement,
+    VerdictRefusal,
+    pushed_draft,
+)
 from praxis.run import NO_STATE_STEP, Runner, unproven
 
 HEAD = "a" * 40
@@ -890,6 +898,47 @@ def test_a_review_fault_retries_the_review_not_the_draft(ledger: Ledger) -> None
     assert adapters.retries == [None, retry]
     row = ledger.get("example/project", 1)
     assert row["reviewed_sha"] == HEAD and not any("review_retry" in h for h in row["history"][-5:])
+
+
+class Resumable(Unanswered):
+    """`Unanswered` whose draft carries a rubric and a stated untouched file, and whose resumed draft
+    is exactly what its review step persisted, as `adapters.GitAdapters.resume` restores it; each
+    land step's payload, as the runner sent it."""
+
+    RUBRIC: ClassVar[dict[str, dict[str, str]]] = {"1a": {"status": "met", "evidence": "a test"}}
+    UNTOUCHED: ClassVar[dict[str, str]] = {"keep.txt": "it already holds the new value"}
+
+    def __init__(self) -> None:
+        super().__init__(faults=1)
+        self.landed: list[dict[str, Any]] = []
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if step == "land":
+            self.landed.append(payload)
+        retry = payload.get("review_retry")
+        if step == "draft" and isinstance(retry, dict):
+            persisted = cast(dict[str, Any], retry)
+            self.retries.append(persisted)
+            return {"head": persisted["head"], "family": persisted["family"], **pushed_draft(persisted)}
+        answer = super().invoke(step, payload)
+        return ({**answer, "rubric": self.RUBRIC, "untouched": self.UNTOUCHED} if step == "draft"
+                else answer)
+
+
+def test_a_draft_resumed_after_review_unavailable_lands_with_its_rubric_and_untouched_reasons(
+        ledger: Ledger) -> None:
+    """Codex on #170: a review step with no valid verdict persisted the pushed draft's branch, base,
+    target and gated tests but dropped its rubric, so the resumed draft's landing refused
+    rubric_incomplete. The retry record carries every field landing reads (`records.PUSHED_DRAFT`)."""
+    ledger.admit(issue(complexity="mid"))
+    adapters = Resumable()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
+    assert runner.once() == "setup_hold"
+    retry = ledger.get("example/project", 1)["history"][-1]["review_retry"]
+    assert set(PUSHED_DRAFT) <= set(retry)
+    assert runner.once() == "landed"
+    landed = adapters.landed[-1]
+    assert (landed["rubric"], landed["untouched"]) == (Resumable.RUBRIC, Resumable.UNTOUCHED)
 
 
 @pytest.mark.reason("review_unavailable")

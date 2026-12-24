@@ -88,6 +88,7 @@ from praxis.records import (
     ReplacementRefused,
     ReviewStepResult,
     StepFailure,
+    pushed_draft,
     validated,
 )
 from praxis.verdict import verdict_refusal
@@ -955,10 +956,8 @@ class Runner:
         # in a row found the host unable to reproduce.
         unavailable = ReviewUnavailable(failures, invalid, refuted)
         head, prior = payload.get("head"), claim.review_retry or {}
-        pushed_draft = bool(payload.get("branch")) and head != payload.get("base")
-        pushed = ({key: payload[key] for key in ("branch", "base", "target", "gated_tests", "untouched")
-                   if key in payload}
-                  | {"family": self.draft_family} if pushed_draft else {})
+        was_pushed = bool(payload.get("branch")) and head != payload.get("base")
+        pushed = pushed_draft(payload) | {"family": self.draft_family} if was_pushed else {}
         def prior_count(key: str) -> int:
             value = prior.get(key) if prior.get("head") == head else 0
             return value if type(value) is int else 0
@@ -1296,11 +1295,10 @@ class Runner:
             # An agent job splits, rewrites or closes the issue; it never lands a draft of its own.
             return "needs_fix", self.fail(claim, draft, reason="an agent job may not push a draft")
         head, branch = drafted(draft, self.draft_family)
-        payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"),
-                       gated_tests=draft.get("gated_tests") or [])
-        if isinstance(left := draft.get("untouched"), dict) and left:
-            # The listed files the draft left unchanged, each with its drafter's reason, for review.
-            payload["untouched"] = left
+        # Everything review and landing read of the pushed draft (`records.PUSHED_DRAFT`), among it
+        # the listed files it left unchanged with its drafter's reasons, and its review rubric.
+        payload.update(pushed_draft(draft), head=head, branch=branch, base=draft.get("base", ""),
+                       target=draft.get("target"), gated_tests=draft.get("gated_tests") or [])
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
         # Shared policy or a dated drafter waiver: land on checks alone, recorded as waived, never as
         # a pass. A waiver never reaches a red line: a waived draft's exact range is checked first,

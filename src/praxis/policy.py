@@ -46,7 +46,7 @@ from praxis.github import (
     update_behind,
 )
 from praxis.issue_spec import RED_LINE_MARK, UNCLASSIFIED_MARK
-from praxis.records import SHA, Mark
+from praxis.records import SHA, Mark, pull_body
 
 
 class Unavailable(RuntimeError):
@@ -249,8 +249,12 @@ def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any
         pull, url = int(found_pull["pull"]), str(found_pull["url"])
         label_pull(transport, repo, pull, complexity)
     else:
+        try:
+            body = pull_body(body.strip(), payload.get("rubric"))
+        except ValueError as exc:
+            return {"head": head, "landed": False, "pushed": False, "target": target, "reason": str(exc)}
         opened = open_pull_request(transport, repo=repo, head=payload["branch"], base=target,
-                                   title=title, body=body.strip(), complexity=complexity)
+                                   title=title, body=body, complexity=complexity)
         pull, url = int(opened["number"]), str(opened["url"])
     if lines:
         ask_person(transport, repo, pull, ask_label)
