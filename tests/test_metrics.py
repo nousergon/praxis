@@ -254,8 +254,7 @@ def test_a_history_that_cannot_be_written_shows_nowhere(ledger: Ledger) -> None:
             raise PermissionError("no detail of the store on the page")
         store.write(url, body)
 
-    def publish(message: str, **fields: object) -> None:
-        pass
+    publish = Alerts()
     with pytest.raises(PermissionError):
         metrics.tick(spec, {}, ledger, refuse, publish, meters={}, reports={}, now=now)
     findings = json.loads(store.files[SPEC["page"]])["findings"]
