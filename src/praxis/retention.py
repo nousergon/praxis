@@ -24,6 +24,7 @@ import re
 import shutil
 import stat
 import subprocess
+import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from contextlib import suppress
@@ -47,6 +48,9 @@ CLI_LOGS = ("sessions", "log")
 TOKEN = re.compile(r"[a-zA-Z0-9-]{1,64}")
 #: The file in the gate cache naming the sweep day uv's cache was last pruned.
 PRUNED_DAY = ".uv-pruned-day"
+#: The gate cache's trash: an entry chosen for removal is renamed here while the gate permits are
+#: held, then sized and deleted once they are released.
+TRASH = ".trash"
 #: `uv cache prune` runs with every gate permit held, so it ends well before a waiting gate's permit
 #: wait (`GateHost.permit_wait_seconds`, 420 by default) would refuse it as never started.
 UV_PRUNE_SECONDS = 300
@@ -170,11 +174,15 @@ def gate_cache(sweep: Sweep, cache: Path, permits: Path, slots: int, *, day: str
     over `max_bytes` on a later pass of a day it was pruned (`uv cache prune` keeps every entry a
     lock references, so distinct versions accumulate; the next gate refetches what it needs, a
     download, never a failure); and fetched Pythons and leftover run directories older than
-    `max_age`. Every size and age is read before the permits are taken, so they are held only while
-    uv runs and the chosen entries are removed. Returns whether it ran; a running gate leaves it for
-    the next pass."""
+    `max_age`. The permits are held only while uv runs and each chosen entry is renamed into the
+    cache's trash (`TRASH`, one atomic `rename(2)` on the same filesystem); every size reading, age
+    check and deletion is made outside the hold, and a trash a crashed pass left is emptied first.
+    Returns whether it ran; a running gate leaves it for the next pass."""
     if not cache.is_dir():
         return True
+    trash = cache / TRASH
+    for entry in sorted(trash.iterdir()) if trash.is_dir() else ():
+        sweep.take("trash", entry)
     stamp, uv_cache, pythons = cache / PRUNED_DAY, cache / UV_CACHE, cache / PYTHON_INSTALLS
     pruned = (stamp.read_text().strip() if stamp.is_file() else "") == day
     before = disk_bytes(uv_cache) if uv_cache.is_dir() else 0
@@ -190,8 +198,18 @@ def gate_cache(sweep: Sweep, cache: Path, permits: Path, slots: int, *, day: str
         if command and uv(sweep, binary, uv_cache, command):
             sweep.removed[f"uv_cache_{command}s"] += 1
             stamp.write_text(day)
+        moved = list[tuple[str, Path]]()
         for kind, entry in old:
-            sweep.take(kind, entry)
+            trashed = trash / f"{kind}-{entry.name}-{time.time_ns()}"
+            try:
+                trash.mkdir(exist_ok=True)
+                entry.rename(trashed)
+            except OSError as exc:
+                sweep.errors.append(f"{kind}: {type(exc).__name__}")
+                continue
+            moved.append((kind, trashed))
+    for kind, trashed in moved:
+        sweep.take(kind, trashed)
     if command:
         after = disk_bytes(uv_cache)
         sweep.freed += max(0, before - after)

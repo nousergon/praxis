@@ -8,7 +8,8 @@ import argparse
 import os
 import subprocess
 import time
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -178,6 +179,44 @@ def test_a_cli_home_behind_a_symlink_is_never_swept(tmp_path: Path) -> None:
     (home / "log").symlink_to(tmp_path / "real" / "home" / "sessions")
     retention.cli_logs(found, [home], now=time.time(), max_age=7 * DAY)
     assert outside.exists() and target.exists() and not (home / "sessions" / "linked").is_symlink()
+
+
+def test_the_permit_hold_only_renames_never_walks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A size walk or a tree deletion under the permits has no deadline, so a large aged virtualenv
+    could outlast a waiting gate's permit wait; under the hold an entry is only renamed into the
+    trash, and the trash a crashed pass left is emptied first, outside it."""
+    cache, permits = tmp_path / "gate-cache", tmp_path / "gate-permits"
+    old_run = aged(_made(cache / (gate.RUN_PREFIX + "x1")), 8 * DAY)
+    old_python = aged(_made(cache / gate.PYTHON_INSTALLS / "cpython-3.12"), 8 * DAY)
+    left = _made(cache / retention.TRASH / "gate_runs-crashed")
+    holding: list[bool] = []
+    hold, size, rmtree = retention.idle, retention.disk_bytes, retention.shutil.rmtree
+
+    @contextmanager
+    def spy(*args: Any) -> Generator[bool]:
+        with hold(*args) as free:
+            holding.append(True)
+            try:
+                yield free
+            finally:
+                holding.clear()
+
+    def sized(path: Path) -> int:
+        assert not holding, "a size walk under the permits"
+        return size(path)
+
+    def removed(path: Any, *args: Any, **kwargs: Any) -> None:
+        assert not holding, "a tree deletion under the permits"
+        rmtree(path, *args, **kwargs)
+    monkeypatch.setattr(retention, "idle", spy)
+    monkeypatch.setattr(retention, "disk_bytes", sized)
+    monkeypatch.setattr(retention.shutil, "rmtree", removed)
+    found = retention.Sweep()
+    assert retention.gate_cache(found, cache, permits, 1, day="2026-12-24", now=time.time(), max_age=7 * DAY,
+                                max_bytes=retention.GATE_CACHE_MAX_BYTES, binary=fake_uv(tmp_path))
+    assert not (old_run.exists() or old_python.exists() or left.exists())
+    assert found.removed == {"gate_runs": 1, "pythons": 1, "trash": 1} and found.freed > 0
+    assert not any((cache / retention.TRASH).iterdir()) and not found.errors
 
 
 def _made(path: Path) -> Path:
