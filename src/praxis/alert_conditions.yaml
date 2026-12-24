@@ -1,7 +1,7 @@
 # praxis's packaged alert conditions (`records.default_conditions`), in force on every host whose
-# measurement pass and the step measuring each metric are configured. A host file adds a condition,
-# or replaces one by name, under signals.metrics.alert_conditions: the place for any condition
-# whose action names a private fact. Each metric is one the pass emits (`records.METRICS`).
+# measurement pass is configured. A host file adds a condition, or replaces one by name, under
+# signals.metrics.alert_conditions: the place for any condition whose action names a private fact.
+# Each metric is one the pass emits (`records.METRICS`).
 # A condition's name is stable: it is its alert's source (`<source>:<name>`) and the key an
 # operator's alert registry reads to decide which conditions page and which are only stored;
 # Praxis routes nothing itself, so renaming one is a breaking change for that registry.
@@ -58,37 +58,6 @@ intake-failed:
   dedup_minutes: 360
   action: Tracker intake failed this tick, so nothing is admitted or requeued; read the praxis-tick intake
     log line's error.
-alert-intake:
-  metric: alert_intake.status
-  equals: error
-  dedup_minutes: 360
-  action: Inspect alert_intake (its error class) and restore the alert log read or the tracker issues-write
-    token.
-alert-intake-window:
-  metric: alert_intake.window.current
-  equals: true
-  dedup_minutes: 360
-  action: The alert log holds no transport liveness probe for over 7 h, so the alert intake closes nothing;
-    restore the alert transport's delivery or its liveness probe.
-alert-intake-refused:
-  metric: alert_intake.refused
-  above: 0
-  dedup_minutes: 360
-  action: 'The window''s records were refused by stage, so the alert intake closes nothing; read alert_intake.refused_senders.
-    decode: fix the sender''s record shape; identity:unregistered or identity:ambiguous: declare the sender''s
-    runtime as exactly one registry row''s origin; identity:no_runtime: move the sender onto a krepis
-    release that states its runtime; condition:no_condition: give the sender a source or alert class.'
-alert-intake-dedup:
-  metric: alert_intake.open_per_key_max
-  above: 1
-  dedup_minutes: 360
-  action: Inspect alert_intake for a close cap hit or deferred replacement and restore reconciliation
-    until every key has at most one open issue.
-alert-intake-legacy-open:
-  metric: alert_intake.legacy_open
-  above: 0
-  dedup_minutes: 360
-  action: Inspect alert_intake and restore reconciliation until legacy_open is zero.
 undraftable:
   metric: intake.undraftable
   each: true

@@ -159,9 +159,6 @@ BUDGET: BudgetInputs = {"pacing": PACING, "plan_usage": f"s3://{BUCKET}/plan.jso
                         "lines": {"billed": LINE, "rolled": ROLLUP}}
 SIGNALS_SPEC: Signals = {
     "budget": BUDGET,
-    "alerts": {"log": f"s3://{BUCKET}/alerts/", "registry": f"s3://{BUCKET}/registry/",
-               "label": "area:alerts", "author": "example[bot]", "ready_labels": ["ready"],
-               "person_label": "triage", "priority_label": "P0", "exceptions": [], "apply": False},
 }
 
 

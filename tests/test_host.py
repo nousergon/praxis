@@ -341,9 +341,6 @@ SIGNALS = {
                           "period_start_day": 8},
                "lines": {"m": {"source": "provider_billing", "reading": f"s3://{FIXTURE}/billing.json",
                                "monthly_line_usd": 10.0, "reserve_usd": 0.0, "max_age_hours": 2}}},
-    "alerts": {"log": f"s3://{FIXTURE}/alerts/", "registry": f"s3://{FIXTURE}/registry/", "label": "alerts",
-               "author": "bot", "ready_labels": ["ready"], "person_label": "triage", "priority_label": "P0",
-               "apply": False},
     "metrics": {"component": "praxis", "page": f"s3://{FIXTURE}/page.json",
                 "link": "https://console.example/m", "source": "producer", "alert_conditions": {
                     "stalled": {"metric": "stall_minutes", "at_least": 0, "dedup_minutes": 60,
@@ -452,49 +449,44 @@ def condition(**row: object) -> dict[str, object]:
     return {"dedup_minutes": 60, "action": "Act.", **row}
 
 
-@pytest.mark.parametrize(("signals", "declared"), [
-    ("full", {"c": condition(metric="never_emitted", above=0)}),
-    ("full", {"c": condition(metric="stall_minutes")}),
-    ("full", {"c": condition(metric="chain_24h", above=0, match="(")}),
-    ("full", {"c": condition(metric="intake.outcome", above=0)}),
-    ("full", {"c": condition(metric="intake.outcome", below=1)}),
-    ("full", {"c": condition(metric="stall_minutes", above=0, below=1)}),
-    ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["never-declared"])}),
-    ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["c"])}),
-    ("full", {"a": condition(metric="stall_minutes", above=0, supersedes=["b"]),
-              "b": condition(metric="stall_minutes", above=9, supersedes=["a"])}),
-    ("no alerts", {"c": condition(metric="alert_intake.legacy_open", above=0)}),
+@pytest.mark.parametrize("declared", [
+    {"c": condition(metric="never_emitted", above=0)},
+    {"c": condition(metric="stall_minutes")},
+    {"c": condition(metric="chain_24h", above=0, match="(")},
+    {"c": condition(metric="intake.outcome", above=0)},
+    {"c": condition(metric="intake.outcome", below=1)},
+    {"c": condition(metric="stall_minutes", above=0, below=1)},
+    {"c": condition(metric="stall_minutes", above=0, supersedes=["never-declared"])},
+    {"c": condition(metric="stall_minutes", above=0, supersedes=["c"])},
+    {"a": condition(metric="stall_minutes", above=0, supersedes=["b"]),
+     "b": condition(metric="stall_minutes", above=9, supersedes=["a"])},
+    {"c": condition(metric="retired.metric", equals="error")},
 ])
 def test_a_condition_on_a_metric_the_pass_never_emits_is_refused_with_the_host_file(
-        tmp_path: Path, signals: str, declared: dict[str, object]) -> None:
-    """A condition naming a metric the producer never emits, comparing it in a shape it cannot hold,
-    or reading a step that is not configured was skipped at run time, a silent quiet; a supersedes
-    cycle (a self-reference included) silenced every firing condition. The full host schema check
-    refuses each against the metric registry (`records.METRICS`) and the supersession DAG."""
+        tmp_path: Path, declared: dict[str, object]) -> None:
+    """A condition naming a metric the producer never emits (one retired from the registry
+    included) or comparing it in a shape it cannot hold was skipped at run time, a silent quiet; a
+    supersedes cycle (a self-reference included) silenced every firing condition. The full host
+    schema check refuses each against the metric registry (`records.METRICS`) and the supersession
+    DAG."""
     metrics_spec = {**cast(dict[str, object], SIGNALS["metrics"]), "alert_conditions": declared}
-    parts = {**SIGNALS, "metrics": metrics_spec}
-    if signals == "no alerts":
-        del parts["alerts"]
     with pytest.raises(ValueError, match="alert_conditions"):
-        host.load(write(tmp_path, {**CONFIG, "signals": parts}))
+        host.load(write(tmp_path, {**CONFIG, "signals": {**SIGNALS, "metrics": metrics_spec}}))
 
 
-def test_the_packaged_conditions_are_in_force_unless_the_host_replaces_one_or_omits_its_step(
-        tmp_path: Path) -> None:
+def test_the_packaged_conditions_are_in_force_unless_the_host_replaces_one(tmp_path: Path) -> None:
     """A host carried every condition privately, so public ones drifted per host: praxis ships them,
-    a host replaces one by name, and a step the host does not run brings none of its conditions."""
-    own = {"alert-intake-window": condition(metric="alert_intake.window.current", equals=True,
-                                            action="Ours.")}
+    and a host replaces one by name."""
+    own = {"intake-failed": condition(metric="intake.outcome", equals="error", action="Ours.")}
     full = host.load(write(tmp_path, {**CONFIG, "signals": {
         **SIGNALS, "metrics": {**cast(dict[str, object], SIGNALS["metrics"]), "alert_conditions": own}}}))
     conditions = declared_conditions(full.get("signals", {}))
     assert set(default_conditions()) <= set(conditions)
-    assert conditions["alert-intake-window"]["action"] == "Ours."
+    assert conditions["intake-failed"]["action"] == "Ours."
     bare = {**SIGNALS, "metrics": {k: v for k, v in cast(dict[str, object], SIGNALS["metrics"]).items()
                                    if k != "alert_conditions"}}
-    del bare["alerts"]
     kept = declared_conditions(host.load(write(tmp_path, {**CONFIG, "signals": bare})).get("signals", {}))
-    assert kept and not any(c["metric"].startswith("alert_intake.") for c in kept.values())
+    assert kept == default_conditions()
 
 
 def test_a_repeated_key_at_any_depth_is_refused_without_naming_it(tmp_path: Path) -> None:
@@ -1932,6 +1924,23 @@ def test_the_push_grant_is_exactly_the_routes_with_the_fixed_permissions(tmp_pat
     host.publish(config, tmp_path / "c.yaml")
     written = CredentialConfig.load(str(host.grants_file(config)))
     assert written == grants and str(host.grants_file(config)) in host.credential_helper(config)
+
+
+def test_the_tracker_token_covers_only_the_tracker(tmp_path: Path) -> None:
+    """The tracker token was widened to a second repository for the removed alert intake's own
+    tracker, so it kept write access to issues nothing in Praxis files any more."""
+    config = host.load(write(tmp_path, CONFIG))
+    assert app_grants(config).modes["tracker"].repositories == ["tracker"]
+
+
+def test_a_host_file_that_still_configures_the_alert_intake_is_refused(tmp_path: Path) -> None:
+    """An operator whose host file still names the removed alert intake would believe it runs: the
+    closed configuration refuses the key, naming it, rather than accepting it and doing nothing."""
+    alerts = {"log": f"s3://{FIXTURE}/alerts/", "registry": f"s3://{FIXTURE}/registry/", "label": "alerts",
+              "author": "bot", "ready_labels": ["ready"], "person_label": "triage", "priority_label": "P0",
+              "apply": False}
+    with pytest.raises(ValueError, match=r"signals\.alerts"):
+        host.load(write(tmp_path, {**CONFIG, "signals": {**SIGNALS, "alerts": alerts}}))
 
 
 

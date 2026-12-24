@@ -125,14 +125,14 @@ def test_an_unmeasured_or_misshapen_fact_pages_its_condition_unmeasured_never_qu
     with its own action or the generic one, and never as zero."""
     conditions = declared({
         "stranded": {"metric": "runner.unclaimable_agent_jobs", "above": 0, "unmeasured_action": "Check."},
-        "intake-failed": {"metric": "alert_intake.status", "equals": "error"}})
+        "intake-failed": {"metric": "intake.outcome", "equals": "error"}})
     assert keys(conditions, {}) == ["intake-failed-unmeasured", "stranded-unmeasured"]
-    assert keys(conditions, {"runner.unclaimable_agent_jobs": "3", "alert_intake.status": 1}) == [
+    assert keys(conditions, {"runner.unclaimable_agent_jobs": "3", "intake.outcome": 1}) == [
         "intake-failed-unmeasured", "stranded-unmeasured"]
     rows = metrics.evaluate(conditions, {"runner.unclaimable_agent_jobs": 0}, {}, LINK)
-    assert "Restore what measures alert_intake.status." in str(rows[0]["message"])
-    assert keys(conditions, {"runner.unclaimable_agent_jobs": 0, "alert_intake.status": "ok"}) == []
-    assert keys(conditions, {"runner.unclaimable_agent_jobs": 1, "alert_intake.status": "error"}) == [
+    assert "Restore what measures intake.outcome." in str(rows[0]["message"])
+    assert keys(conditions, {"runner.unclaimable_agent_jobs": 0, "intake.outcome": "ok"}) == []
+    assert keys(conditions, {"runner.unclaimable_agent_jobs": 1, "intake.outcome": "error"}) == [
         "intake-failed", "stranded"]
 
 
@@ -143,13 +143,13 @@ def test_each_condition_pages_under_its_own_source(ledger: Ledger) -> None:
     conditions = declared({
         "stall-1h": {"metric": "stall_minutes", "at_least": 60},
         "budget-80": {"metric": "budget_used_pct", "each": True, "at_least": 80},
-        "intake-failed": {"metric": "alert_intake.status", "equals": "error"}})
+        "intake-failed": {"metric": "intake.outcome", "equals": "error"}})
     sent: list[tuple[str, str]] = []
 
     def publish(message: str, **fields: object) -> None:
         sent.append((str(fields["source"]), str(fields["dedup_key"])))
 
-    found = {"stall_minutes": 61, "budget_used_pct": {"a": 90.0}, "alert_intake.status": 1}
+    found = {"stall_minutes": 61, "budget_used_pct": {"a": 90.0}, "intake.outcome": 1}
     fired = [{**row, "key": f"{SPEC['source']}:{row['key']}"}
              for row in metrics.evaluate(conditions, found, {}, SPEC["link"])]
     assert metrics.raise_alerts(ledger, SPEC, datetime.now(UTC), fired, Alerts(publish)) == {}
@@ -762,11 +762,10 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
     assert page["status"] == "error"  # the day's runner record is unmeasured: unknown, never ok
     assert {r["table"] for r in page["rows"]} >= {"day", "alert", "family", "policy-status"}
     assert datetime.fromisoformat(page["generated_utc"]) > datetime.now(UTC) - timedelta(minutes=1)
-    # The registry is the producer's: on a fresh ledger every registered fact of the pass's own is
-    # measured in its shape except the two whose source holds no record yet.
+    # The registry is the producer's: on a fresh ledger every registered fact is measured in its
+    # shape except those whose source holds no record yet.
     found, _ = metrics.facts(ledger, datetime.now(UTC), meters, reports)
-    unmeasured = {m for m, kind in METRICS.items()
-                  if kind.step is None and not metrics.measured(m, found.get(m))}
+    unmeasured = {m for m in METRICS if not metrics.measured(m, found.get(m))}
     assert unmeasured == {"runner.unclaimable_agent_jobs", "gate_runs_age_minutes", "budget_least_used_pct"}
 
 
@@ -1037,7 +1036,7 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
     monkeypatch.setattr(github_app, "installation_token", provider_response)
     with pytest.raises(github_app.CredentialError) as malformed:
         github_app.mode_token(grants, "issues", "tracker")
-    reports["alert_intake"] = {"outcome": "error", **host.failure_report(malformed.value)}
+    reports["retention"] = {"outcome": "error", **host.failure_report(malformed.value)}
     assert [ledger.get("example/project", n)["history"][-1]["reason_code"] for n in (1, 2)] == [
         "credential_refused", "credential_mint_failed"]
 
@@ -1048,11 +1047,11 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
     metrics.tick(SPEC, default_conditions(), ledger, store.write, Alerts(publish), meters={}, reports=reports,
                  now=datetime.now(UTC))
     # One page per failure class: the step's token failure pages once, as credential-tick.
-    assert [str(s["dedup_key"]) for s in sent if "alert_intake" in str(s["dedup_key"])] == [
-        "producer:credential-tick:alert_intake:credential_mint_failed:malformed"]
+    assert [str(s["dedup_key"]) for s in sent if "retention" in str(s["dedup_key"])] == [
+        "producer:credential-tick:retention:credential_mint_failed:malformed"]
     assert sorted(str(s["dedup_key"]) for s in sent if "credential" in str(s["dedup_key"])) == [
-        "producer:credential-tick:alert_intake:credential_mint_failed:malformed",
-        "producer:credential-tick:intake:credential_refused:repo_not_allowed"]
+        "producer:credential-tick:intake:credential_refused:repo_not_allowed",
+        "producer:credential-tick:retention:credential_mint_failed:malformed"]
     chain = [str(s["message"]) for s in sent if s["dedup_key"] == "producer:praxis-chain-errors"]
     assert len(chain) == 1 and "credential_mint_failed:mint 1" in chain[0]
     assert "credential_refused:repo_not_allowed 1" in chain[0]
