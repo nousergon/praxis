@@ -883,3 +883,57 @@ def test_a_kept_draft_survives_a_resumed_claim_refused_for_credit(
     assert "reason" not in third and git(repo, "show", third["head"] + ":example.txt") == "credit change"
     with pytest.raises(subprocess.CalledProcessError):
         git(repo, "rev-parse", "--verify", "refs/praxis/kept/example/project/1")
+
+
+def test_a_kept_draft_is_carried_onto_a_base_that_moved_while_the_gate_was_busy(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex on PR 234: an unrelated commit on the target branch during the pause after a busy gate
+    made the next claim drop the only kept draft, and a credit refusal then lost the work. The kept
+    draft survives the refusal and is carried onto the moved base when the item resumes."""
+    from praxis.credit import CreditClosed
+    from praxis.process import GATE_NOT_STARTED
+    adapter, repo, remote = repository
+    gate_says(adapter, json.dumps({"outcome": "could_not_run", "could_not_run": "gate permit",
+                                   "reason": "waited 600s", "reason_code": "gate_permit_wait_expired"}),
+              GATE_NOT_STARTED)
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    assert adapter.invoke("draft", p)["gate_busy"] is True
+    adapter.invoke("release", p)
+    kept = git(repo, "rev-parse", "refs/praxis/kept/example/project/1")
+    git(repo, "checkout", "-q", "-b", "elsewhere", "origin/stage")
+    (repo / "other.txt").write_text("unrelated\n")
+    git(repo, "add", "other.txt")
+    git(repo, "commit", "-q", "-m", "unrelated")
+    git(repo, "push", "-q", "origin", "HEAD:stage")
+    moved = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "--detach")
+
+    def closed(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        raise CreditClosed("HTTP 502: credit proxy refused admission; no upstream request sent")
+
+    refused = GitAdapters(adapter.config)
+    refused.models = adapter.models
+    stub_client(refused, monkeypatch, closed)
+    second = {**p, "claim": "second-claim", "run_id": "second-run"}
+    assert refused.invoke("draft", second)["unclaim"] is True
+    refused.invoke("release", second)
+    assert git(repo, "rev-parse", "refs/praxis/kept/example/project/1") == kept
+    gate_says(adapter, GREEN_DOCUMENT, 0)
+    landed = GitAdapters(adapter.config)
+    landed.models = adapter.models
+    seen: list[list[dict[str, Any]]] = []
+    credit_model(landed, monkeypatch, [FINISH], seen)
+    third = landed.invoke("draft", {**p, "claim": "third-claim", "run_id": "third-run"})
+    assert "reason" not in third, third
+    assert "kept because the landing gate was busy" in seen[0][0]["content"]
+    assert git(remote, "rev-parse", third["head"] + "^") == moved
+    assert git(remote, "show", third["head"] + ":example.txt") == "credit change"
+    assert git(remote, "show", third["head"] + ":other.txt") == "unrelated"
+    with pytest.raises(subprocess.CalledProcessError):
+        git(repo, "rev-parse", "--verify", "refs/praxis/kept/example/project/1")

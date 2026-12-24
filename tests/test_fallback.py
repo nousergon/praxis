@@ -3,7 +3,7 @@ import json
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 from test_runner import FINDING, HEAD, MODELS, Adapters
@@ -204,8 +204,8 @@ def test_a_provider_reading_adds_only_own_calls_made_after_it_was_fetched(ledger
     meter = gemini_meter(spent_usd=2.0)
     verdict = ledger.spend(meter, source="praxis-gemini", daily_usd=20.0, now=datetime.now(UTC))
     assert verdict["own_spent_usd"] == pytest.approx(1.5)
-    used, _ = metrics.budget_used({"gemini": meter}, lambda name, start, settled: ledger.execute(
-        "SELECT " + OWN_CALLS, own_calls_params(None, [f"praxis-{name}"], start, settled))[0],
+    used, _ = metrics.budget_used({"gemini": meter}, lambda name, start, settled, unpriced: ledger.execute(
+        "SELECT " + OWN_CALLS, own_calls_params(unpriced, [f"praxis-{name}"], start, settled))[0],
         datetime.now(UTC))
     assert used == {"gemini": pytest.approx(35.0)}  # (2.00 billed + 1.50 since) of a 10.00 line
 
@@ -233,14 +233,22 @@ def _receipt(ledger: Ledger, call: str, ago: str, duration: str, bound: float | 
                    (call, call, record))
 
 
-def _used(ledger: Ledger) -> tuple[dict[str, float], dict[str, str]]:
-    """The measurement pass's own-call reading (`metrics.facts`), line floor included."""
-    def own(name: str, start: datetime, settled: datetime) -> dict[str, Any]:
-        sources = [f"praxis-{name}"]
-        floor = ledger.execute(metrics.QUERIES["line_floor"], (sources, start))[0]["floor"]
-        return {**ledger.execute("SELECT " + OWN_CALLS, own_calls_params(floor, sources, start, settled))[0],
-                "floor": floor}
-    return metrics.budget_used({"gemini": gemini_meter(spent_usd=2.0)}, own, datetime.now(UTC))
+def _page(ledger: Ledger) -> tuple[object, str | None]:
+    """The measurement pass's reading of the line (`metrics.facts`), from the meter the host reads,
+    which carries no next-call figure of its own, and its unmeasured detail."""
+    ledger.execute(metrics.SCHEMA)
+    meter = {k: v for k, v in gemini_meter(spent_usd=2.0).items() if k != "next_call_usd"}
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {"gemini": meter}, {})
+    return cast(dict[str, object], found["budget_used_pct"]).get("gemini"), detail.get("budget_used_pct")
+
+
+def _admitted(ledger: Ledger) -> float:
+    """Admission's own spend on the line (`Ledger.spend`), recording the figure it counted an unpriced
+    call at with its selection, as the runner does (`Runner.refusals`)."""
+    meter = gemini_meter(spent_usd=2.0)
+    verdict = ledger.spend(meter, source="praxis-gemini", daily_usd=None, now=datetime.now(UTC))
+    ledger.record_selection(datetime.now(UTC), {"result": "idle"}, {"gemini": meter["next_call_usd"]})
+    return float(verdict["own_spent_usd"])
 
 
 def test_an_unended_call_counts_at_its_bound_until_its_period_rolls_past_it(ledger: Ledger) -> None:
@@ -248,25 +256,24 @@ def test_an_unended_call_counts_at_its_bound_until_its_period_rolls_past_it(ledg
     nothing about whether the charge is in it (no reading is complete through a time), so the call
     is never settled by a time cutoff: admission and the page count it at its bound, failing closed."""
     _receipt(ledger, "a", "1 day", "NULL", 3.0)
-    assert _used(ledger) == ({"gemini": pytest.approx(50.0)}, {})
-    verdict = ledger.spend(gemini_meter(spent_usd=2.0), source="praxis-gemini", daily_usd=None,
-                           now=datetime.now(UTC))
-    assert verdict["own_spent_usd"] == pytest.approx(3.0)
+    assert _admitted(ledger) == pytest.approx(3.0)
+    assert _page(ledger)[0] == pytest.approx(50.0)  # (2.00 billed + 3.00 unended) of a 10.00 line
 
 
 def test_a_killed_call_with_neither_cost_nor_bound_does_not_leave_its_line_unmeasured_all_month(
         ledger: Ledger) -> None:
     """2026-12-24: the all-lanes-spent page read unmeasured with every meter fresh. A chat call
     killed with its step before receipts carried their bound (2026-12-22) left a receipt with no
-    end, cost or bound, which blinded its line for the month. It counts at the line's floor, the
-    least bound its calls recorded, as admission counts it at its smallest call: the meter is
-    known. With no floor it names itself on the unmeasured page."""
+    end, cost or bound, which blinded its line for the month. It counts at the meter's unpriced-call
+    figure (`budget.unpriced_call_usd`), on the page exactly as in admission, so the meter is known.
+    Before admission has recorded a figure, the page names the meter and why."""
     _receipt(ledger, "a", "1 day", "NULL", None)
-    readings, unknown = _used(ledger)
-    assert readings == {}
-    assert unknown["gemini"].startswith("1 own call(s) with neither cost nor bound since ")
-    _receipt(ledger, "b", "1 day", "1000", 1.0)  # Billed already: only its bound is read.
-    assert _used(ledger) == ({"gemini": pytest.approx(30.0)}, {})
+    reading, why = _page(ledger)
+    assert reading is None and why is not None
+    assert "gemini: 1 own call(s) with neither cost nor bound since " in why
+    admitted = _admitted(ledger)
+    assert admitted == pytest.approx(0.5)
+    assert _page(ledger)[0] == pytest.approx(100 * (2.0 + admitted) / 10.0)
 
 
 def test_a_spend_model_stops_at_its_own_daily_line(ledger: Ledger) -> None:

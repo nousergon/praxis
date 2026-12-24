@@ -27,6 +27,7 @@ from nousergon_lib.review_policy import review_required
 from pydantic import ValidationError
 
 from praxis import issue_spec, sandbox
+from praxis.budget import unpriced_call_usd
 from praxis.github import API, GitHubError, Transport, close_landed, http_transport, read_issue
 from praxis.issue_spec import OVER_TOOL_CAP_MARK, RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.ledger import (
@@ -749,6 +750,9 @@ class Runner:
         self.retry_at: float | None = None
         #: Each dollar-line model's meter and admission time, from which a step holds its headroom.
         self.meters: dict[str, tuple[dict[str, Any], datetime]] = {}
+        #: Each spend meter's unpriced-call figure admission used this pass (`budget.unpriced_call_usd`),
+        #: recorded with the selection so the page counts those calls the same.
+        self.unpriced: dict[str, float] = {}
         #: Each model's configured draft slots (`runner.slots`), among which its drafts share its line.
         self.draft_slots: Mapping[str, int] = draft_slots or {}
         self.draft_family = models[self.lane]["family"]
@@ -852,6 +856,8 @@ class Runner:
                         result[name] = None if verdict["allowed"] is True else verdict["reason"]
                         self.spend_left[name] = verdict["left_usd"] if verdict["allowed"] is True else 0.0
                         self.meters[name] = (meter, now)
+                        if (figure := unpriced_call_usd(meter)) is not None:
+                            self.unpriced[spec["meter_key"]] = figure
                 case _:
                     assert_never(meter_kind)
         return result
@@ -1122,7 +1128,7 @@ class Runner:
                                  adopted.specification.get("marks"), rule[0])
             selection.update(result="claimed", author_family=family, reviewers_for_item=reviewers,
                              waived=waived, item=f"{adopted.repo}#{adopted.issue}")
-            self.ledger.record_selection(now, selection)
+            self.ledger.record_selection(now, selection, self.unpriced)
             self.claimed_at = ""
             self.beat(adopted, "claimed", "working")
             return adopted, reviewers, waived
@@ -1155,7 +1161,7 @@ class Runner:
         else:
             paired = any(reviewers for _, reviewers in pairs)
             selection["result"] = "idle" if paired else "wait: no allowed drafter with an allowed reviewer"
-            self.ledger.record_selection(now, selection)
+            self.ledger.record_selection(now, selection, self.unpriced)
             return "idle" if paired else "budget_stop"
         marks = list(claim.specification.get("marks") or [])
         reviewers = [r for r in review_chain(self.models, self.configured, self.reviewers, drafter, marks,
@@ -1165,7 +1171,7 @@ class Runner:
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers, waived=waiver,
                          item=f"{claim.repo}#{claim.issue}")
-        self.ledger.record_selection(now, selection)
+        self.ledger.record_selection(now, selection, self.unpriced)
         self.claimed_at = ""
         self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver

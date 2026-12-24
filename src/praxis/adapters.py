@@ -1400,20 +1400,29 @@ class GitAdapters:
         if head != base and (ref := self.kept_ref(payload)):
             self.git(repo, "update-ref", ref, head)
 
-    def kept(self, repo: Path, payload: dict[str, Any], base: str) -> str:
-        """The kept draft commit (`keep`) this claim resumes, or "": one cut from the base it drafts
-        on. The ref stays until its successor is safe: the resumed draft pushed (`drafting`) or kept
-        again over it, so a claim that ends early (a credit refusal, a setup failure) loses nothing.
-        One cut from a moved base is dropped: it never resumes."""
+    def kept(self, repo: Path, payload: dict[str, Any]) -> str:
+        """The kept draft commit (`keep`) of this item, or "". Its ref stays until its successor is
+        safe: a draft of the item pushed (`drafting`) or kept again over it, so a claim that ends
+        early (a credit refusal, a setup failure) loses nothing."""
         if not (ref := self.kept_ref(payload)):
             return ""
         # Lists the ref or nothing, so the usual absent ref is no failed child to log.
-        if not (head := self.git(repo, "for-each-ref", "--format=%(objectname)", ref)):
+        return self.git(repo, "for-each-ref", "--format=%(objectname)", ref)
+
+    def carried(self, repo: Path, kept: str, base: str, message: str) -> str:
+        """The kept draft carried onto `base`, the base it drafts on now: its change merged into
+        that base (`git merge-tree`, the kept draft's parent as merge base, so a base that moved
+        while the gate was busy keeps the work) as one draft commit on it; "" when they conflict,
+        and the claim starts fresh."""
+        if self.git(repo, "rev-parse", kept + "^") == base:
+            return kept
+        try:
+            tree = self.git(repo, "merge-tree", "--write-tree", f"--merge-base={kept}^", base, kept)
+        except CommandFailed as exc:
+            if exc.returncode != 1:
+                raise
             return ""
-        if self.git(repo, "rev-parse", head + "^") != base:
-            self.git(repo, "update-ref", "-d", ref, head)
-            return ""
-        return head
+        return self.git(repo, "commit-tree", tree.splitlines()[0], "-p", base, "-m", message)
 
     def resume(self, payload: dict[str, Any], retry: dict[str, Any]) -> dict[str, Any] | None:
         """The pushed draft whose last review step gave no valid verdict (`run.ReviewUnavailable`),
@@ -1513,16 +1522,17 @@ class GitAdapters:
                       + bullets(GATE, [gate_line(route["check"], base)])
                       + CHANGE + NO_CHANGE
                       + self.earlier(name, failures, payload.get("review_failures")) + drafts)
-            # A draft a busy gate stopped is resumed, not started over (`keep`).
-            kept = "" if job else self.kept(repo, payload, base)
-            prompt += (KEPT if kept else "") + json.dumps(payload["specification"])
+            # A draft a busy gate stopped is resumed, not started over (`keep`), on the base as it is.
+            kept = "" if job else self.kept(repo, payload)
+            start = self.carried(repo, kept, base, commit_message(payload, route)) if kept else ""
+            prompt += (KEPT if start else "") + json.dumps(payload["specification"])
             told = prompt + CLI_GATE if spec["transport"] == "cli" and not job else prompt
             if why := self.unreadable(name, payload["specification"], told):
                 return {"drafted": False, "pushed": False, "family": spec["family"],
                         "reason": f"a public-only model may not read this issue: {why}"}
             step = "worktree"
             tree.parent.mkdir(parents=True, exist_ok=True)
-            self.git(repo, "worktree", "add", "-b", branch, str(tree), kept or base)
+            self.git(repo, "worktree", "add", "-b", branch, str(tree), start or base)
         except (CommandFailed, OSError) as exc:
             return setup(step, str(exc) if isinstance(exc, CommandFailed) else type(exc).__name__)
 
@@ -1674,7 +1684,7 @@ class GitAdapters:
             return {"drafted": False, "pushed": False, "unclaim": True, "setup": "push", "family": family,
                     "reason": f"setup failed at the draft push: credential_helper: {unrunnable}"}
         if kept and (ref := self.kept_ref(payload)):
-            # The resumed draft is pushed: the kept one it continued is now safe to drop.
+            # A draft of the item is pushed: the kept one it continued or replaced is now safe to drop.
             self.git(repo, "update-ref", "-d", ref, kept)
         # A listed file left unchanged reached here only with the drafter's reason: the reviewer judges it.
         stated, _ = untouched(answer, files, self.changed_paths(tree, base))

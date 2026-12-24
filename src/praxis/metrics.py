@@ -26,7 +26,7 @@ from typing import Any, Protocol, cast
 from nousergon_lib import fleet_check_result
 
 from praxis import history
-from praxis.budget import Meter, dollar_meter_current, own_calls_since
+from praxis.budget import Meter, dollar_meter_current, own_calls_since, unpriced_call_usd
 from praxis.github import UNAPPROVED_MERGE
 from praxis.ledger import (
     AGENT_JOB_FAILED,
@@ -296,10 +296,9 @@ QUERIES = {
     "runner": """SELECT day, runner_metrics FROM praxis.sweep_day WHERE day<=%s
         AND runner_metrics IS NOT NULL ORDER BY day DESC LIMIT 1""",
     "line_spend": "SELECT " + OWN_CALLS,
-    #: The fallback an own call with neither cost nor bound counts at (`budget_used`): the least bound
-    #: a call of the line recorded this period, as admission counts one at its smallest call's bound.
-    "line_floor": """SELECT min((record #>> '{krepis,cost,bound_usd}')::float8) floor
-        FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s""",
+    #: Each spend meter's unpriced-call figure, as admission last counted it (`Ledger.record_selection`).
+    "unpriced": """SELECT budget_metrics->'unpriced_call_usd' figures FROM praxis.sweep_day
+        WHERE budget_metrics ? 'unpriced_call_usd' ORDER BY day DESC LIMIT 1""",
     "credit": """SELECT max((evidence->>'request_bytes')::bigint) max_bytes,
         count(*) FILTER (WHERE jsonb_array_length(coalesce(evidence->'former_refusals','[]'::jsonb))>0)
           refused FROM claude_api_credit_calls WHERE started_at>=%s AND started_at<%s""",
@@ -540,12 +539,13 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     rollover = now - start < timedelta(minutes=CADENCE_MINUTES * 3 // 2)
     if runner and (runner[0]["day"] == day.isoformat() or rollover):
         flatten("runner", runner[0]["runner_metrics"], out)
-    def own(name: str, start: datetime, settled: datetime) -> Row:
-        sources = [f"praxis-{name}"]
-        floor = rows("line_floor", sources, start)[0]["floor"]
-        return {**rows("line_spend", *own_calls_params(floor, sources, start, settled))[0], "floor": floor}
-
-    used, unknown = budget_used(meters, own, now)
+    # Each meter as admission read it: with the unpriced-call figure it counted (`budget.unpriced_call_usd`).
+    figures = cast(Row, (rows("unpriced") or [{}])[0].get("figures") or {})
+    used, unknown = budget_used(
+        {name: {**meter, "next_call_usd": figures[name]} if name in figures and meter else meter
+         for name, meter in meters.items()},
+        lambda name, start, settled, unpriced: rows(
+            "line_spend", *own_calls_params(unpriced, [f"praxis-{name}"], start, settled))[0], now)
     out["budget_used_pct"] = used
     # Every lane spent: the least-used meter is at its line. A meter with any unknown leaves it
     # unknown, since that meter may still have room; with no meter at all nothing is admitted.
@@ -577,16 +577,16 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     return out, detail
 
 
-def budget_used(meters: Mapping[str, Meter], own: Callable[[str, datetime, datetime], Row],
+def budget_used(meters: Mapping[str, Meter], own: Callable[[str, datetime, datetime, float | None], Row],
                 now: datetime) -> tuple[dict[str, float], dict[str, str]]:
     """Percent of each known meter used: a pace meter's reading, or a dollar line's reading plus this
     engine's own calls its reading does not yet count (`budget.own_calls_since`), each at its cost
     or the bound its receipt recorded (`own`, `ledger.OWN_CALLS`), as admission counts them. A call
-    with neither counts at the line's floor (`own`'s `floor`), as admission counts it at its smallest
-    call, so a receipt whose step was killed before it recorded an end or bound never blinds its
-    meter for the month (2026-12-24: `praxis-all-lanes-spent` read unmeasured on such receipts). With
-    no floor, or on a line whose only reading is its receipts (admission refuses it), it leaves its
-    meter out. A
+    with neither counts at the meter's unpriced-call figure (`budget.unpriced_call_usd`, passed to
+    `own`), as admission counts it, so a receipt whose step was killed before it recorded an end or
+    bound never blinds its meter for the month (2026-12-24: `praxis-all-lanes-spent` read unmeasured
+    on such receipts). With no figure, or on a line whose only reading is its receipts (admission
+    refuses it), it leaves its meter out. A
     dollar meter admission would refuse as stale or malformed (`budget.dollar_meter_current`) is
     left out too: unknown, never spent. Returns the readings and, for each meter left out, why."""
     used: dict[str, float] = {}
@@ -602,14 +602,17 @@ def budget_used(meters: Mapping[str, Meter], own: Callable[[str, datetime, datet
         elif not dollar_meter_current(meter, now):
             unknown[name] = f"reading stale or malformed (observed {meter.get('observed_at')})"
         else:
-            row = own(name, datetime.fromisoformat(str(meter["period_start"])), own_calls_since(meter))
-            floored = row.get("floor") is not None and meter.get("own_receipts") is not True
-            if row["unbounded"] == 0 or floored:
+            unpriced = unpriced_call_usd(meter)
+            start = datetime.fromisoformat(str(meter["period_start"]))
+            row = own(name, start, own_calls_since(meter), unpriced)
+            counted = unpriced is not None and meter.get("own_receipts") is not True
+            if row["unbounded"] == 0 or counted:
                 spent_usd = float(cast(float, spent)) + float(row["calls"])
                 used[name] = 100 * spent_usd / float(cast(float, line))
             else:
                 unknown[name] = (f"{row['unbounded']} own call(s) with neither cost nor bound since "
-                                 f"{plain(row.get('unbounded_since'))}")
+                                 f"{plain(row.get('unbounded_since'))}, and no unpriced-call figure "
+                                 "from admission")
     return used, unknown
 
 
