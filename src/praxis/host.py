@@ -562,14 +562,22 @@ def write(target: Path, text: str) -> None:
     os.replace(handle.name, target)
 
 
-def publish(config: HostConfigSpec, path: Path) -> Path:
-    """Write the derived files, atomically: the runtime document (`<state_root>/runtime.json`,
-    returned) and the App grants the credential helper reads."""
+def publish(config: HostConfigSpec, path: Path, target: Path | None = None) -> Path:
+    """Write the derived files, atomically: the runtime document (`<state_root>/runtime.json`, or
+    `target`; returned) and the App grants the credential helper reads."""
     grants = app_grants(config).model_dump(exclude_none=True)
     write(grants_file(config), yaml.safe_dump({"github_app": grants}))
-    target = Path(config["state_root"]) / "runtime.json"
+    target = target or Path(config["state_root"]) / "runtime.json"
     write(target, json.dumps(runtime(config, hook(path)), sort_keys=True))
     return target
+
+
+def pass_runtime(config: HostConfigSpec, lane: str) -> Path:
+    """The runtime document of this process's claim pass, beside its cycle report: written once at
+    the pass's start and read by its runner and every adapter child it starts (each reopens it per
+    step), and written by no other process. So a reload that serve or another slot publishes while
+    an item is in flight never changes a setting that item's steps read."""
+    return Path(config["state_root"]) / REPORTS / f"runtime-{lane}-{os.getpid()}.json"
 
 
 def gate_host(config: HostConfigSpec, repo: str) -> GateHost:
@@ -1476,7 +1484,7 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     file: at the top of the next loop serve resolves the link it was started with again and takes
     that file only when `reload_plan` finds only reloadable keys changed, keeping its file
     otherwise; the decision is logged once and kept in the record (`reload`). Each slot takes the
-    new file, and the lane its slot index now has, at its own next claim boundary (`adopt`), so no
+    new file, and the lane its slot index now has, at its own next claim boundary (`Slot`), so no
     step in hand ever sees a change; every running slot is woken to reach that boundary, and a slot
     the configuration no longer has is stopped after its item in hand."""
     link = path
@@ -1532,13 +1540,16 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
 
     try:
         while not STOP.is_set():
-            woken = False
+            woken: list[subprocess.Popen[bytes]] = []
             if RELOAD.is_set():
                 RELOAD.clear()
                 adopted, last_reload = reloaded(link, path)
                 log(f"praxis-reload:{int(time.time())}", last_reload["outcome"],
                     json.dumps(last_reload, sort_keys=True), "praxis-serve")
-                woken = adopted != path
+                # Only slots already running are woken: one started below may not yet have its
+                # SIGUSR1 handler, and it starts from the new file anyway.
+                woken = [process for process in processes.values()
+                         if process.poll() is None and process.pid not in retired] if adopted != path else []
                 path, release = adopted, str(adopted)
             config = load(path)
             document = json.loads(publish(config, path).read_text())
@@ -1556,10 +1567,9 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
             # `health --ready` never waits on intake (2026-12-22: a first tick of two minutes and more
             # left the previous generation's record in place past the health window, twice).
             snapshot(config, lanes, held)
-            if woken:  # each slot takes the new file at its next claim boundary (`adopt`)
-                for process in processes.values():
-                    if process.poll() is None and process.pid not in retired:
-                        process.send_signal(signal.SIGUSR1)
+            for process in woken:  # each takes the new file at its next claim boundary (`Slot`)
+                if process.poll() is None and process.pid not in retired:
+                    process.send_signal(signal.SIGUSR1)
             now = time.time()
             full = (grid := now // TICK_SECONDS) > last_tick
             if full or (next_pass is not None and now >= next_pass):
@@ -1708,11 +1718,11 @@ def cycle(path: Path, lane: str) -> str | tuple[str, float]:
     """One claim pass on `lane` through the runner, with the configuration re-read; its outcome
     from the pass's typed report (`records.CycleReport`), with GitHub's retry time when it named one."""
     config = load(path)
-    runtime_path = publish(config, path)
-    if not drafts(json.loads(runtime_path.read_text()), lane):
-        return "disabled"
     report = Path(config["state_root"]) / REPORTS / f"{lane}-{os.getpid()}.json"
     report.parent.mkdir(parents=True, exist_ok=True)
+    runtime_path = publish(config, path, pass_runtime(config, lane))
+    if not drafts(json.loads(runtime_path.read_text()), lane):
+        return "disabled"
     run_with_landing(lambda _document: bind(config),
                      ["--config", str(runtime_path), "--lane", lane, "--result-file", str(report)])
     answer = CycleReport.model_validate_json(report.read_text())

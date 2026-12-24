@@ -769,19 +769,22 @@ def test_a_stop_drains_running_slots_before_killing(
     assert record["draining"] is True and record["release"] == str(config_file.resolve())
 
 
-@pytest.mark.parametrize("candidate", ["reloadable", "invalid", "restart-only"])
+@pytest.mark.parametrize("candidate", ["reloadable", "more slots", "invalid", "restart-only"])
 def test_an_invalid_reloaded_config_keeps_the_old_one(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, candidate: str) -> None:
     """SIGHUP makes serve judge the file `current` links now, as at startup. A reloadable change is
     taken at the top of the next loop with no slot stopped, every slot woken to take it at its claim
     boundary; a file that does not validate, or one that changes a restart-only key, is refused with
-    its reason and serve keeps the file it runs. Either way the decision is in its record."""
+    its reason and serve keeps the file it runs. Either way the decision is in its record. A slot
+    the reload adds is started from the new file and never woken: it may not yet handle SIGUSR1,
+    whose default action ends it."""
     state = tmp_path / "state"
     first, later = tmp_path / "r1", tmp_path / "r2"
     first.mkdir()
     later.mkdir()
     config_file = write(first, {**CONFIG, "state_root": str(state)})
     changed = {"reloadable": {**CONFIG, "state_root": str(state), "cadence": {"in_flight_seconds": 120}},
+               "more slots": {**CONFIG, "state_root": str(state), "runner": {**RUNNER, "slots": {"m": 2}}},
                "restart-only": {**CONFIG, "state_root": str(tmp_path / "elsewhere")}}
     if candidate == "invalid":
         (later / "config.yaml").write_text("unknown_key: true\n")
@@ -818,17 +821,19 @@ def test_an_invalid_reloaded_config_keeps_the_old_one(
     assert host.serve(link / config_file.name, spawn=started) == 0
     record = json.loads((state / "serve.json").read_text())
     decision = record["reload"]
-    taken = candidate == "reloadable"
+    taken = candidate in {"reloadable", "more slots"}
     assert record["release"] == str((later if taken else first).resolve() / "config.yaml")
     assert decision["outcome"] == ("reloaded" if taken else "refused")
     assert decision["release"] == str(later.resolve() / "config.yaml")
     if taken:
-        assert decision["keys"] == ["cadence"]
+        assert decision["keys"] == (["cadence"] if candidate == "reloadable" else ["runner.slots"])
     else:
         why = "invalid" if candidate == "invalid" else "restart-only keys changed"
         assert decision["reason"].startswith(why)
-    # One slot, never stopped until serve's own stop; woken to take a reload only when one was taken.
-    assert len(slots) == 1 and slots[0].signals == [signal.SIGUSR1] * taken + [signal.SIGTERM]
+    # No slot stopped until serve's own stop; the running one woken to take a reload only when one
+    # was taken, and a slot the reload added never woken.
+    assert slots[0].signals == [signal.SIGUSR1] * taken + [signal.SIGTERM]
+    assert [slot.signals for slot in slots[1:]] == [[signal.SIGTERM]] * (candidate == "more slots")
 
 
 def test_a_reload_never_applies_mid_step(tmp_path: Path) -> None:
@@ -861,6 +866,37 @@ def test_a_reload_never_applies_mid_step(tmp_path: Path) -> None:
     assert ran == [(old, "m"), (new, "r")]
     written = json.loads((state / "workers/0.json").read_text())
     assert (written["release"], written["lane"]) == (str(new), "r")
+
+
+def test_a_reload_mid_pass_never_changes_what_an_in_flight_item_reads(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native adapters reopen the runner's runtime document for every step. When that document was
+    the one shared `runtime.json`, serve republishing it after a reload changed what an item already
+    in flight read: an `ask_label` reloaded while a red-line change was in review was put on its
+    pull request at landing. Each pass runs from its own document, written once at its start and by
+    no other process, so a reload changes only the passes that start after it."""
+    state = tmp_path / "state"
+    old = write(tmp_path, {**CONFIG, "state_root": str(state), "ask_label": "ask-before"})
+    later = tmp_path / "r2"
+    later.mkdir()
+    new = write(later, {**CONFIG, "state_root": str(state), "ask_label": "ask-after"})
+    read: list[dict[str, Any]] = []
+
+    def runner_pass(_bind: object, argv: list[str]) -> int:
+        document = Path(argv[argv.index("--config") + 1])
+        read.append(json.loads(document.read_text()))
+        host.publish(host.load(new), new)  # serve takes the reload while this item is in flight
+        read.append(json.loads(document.read_text()))  # a later step's adapter reopens it
+        Path(argv[argv.index("--result-file") + 1]).write_text(json.dumps(
+            {"kind": "cycle", "lane": "m", "result": "idle", "reason": "none"}))
+        return 0
+
+    monkeypatch.setattr(host, "run_with_landing", runner_pass)
+    assert host.cycle(old, "m") == "idle"
+    labels = [document["native"]["github"].get("ask_label") for document in read]
+    assert labels == ["ask-before", "ask-before"]
+    shared = json.loads((state / "runtime.json").read_text())
+    assert shared["native"]["github"]["ask_label"] == "ask-after"
 
 
 def test_a_slot_refuses_a_reloaded_file_it_cannot_load(tmp_path: Path) -> None:
