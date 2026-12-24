@@ -45,6 +45,13 @@ claim-past-lease:
   above: 0
   dedup_minutes: 360
   action: A claim is open past its lease; inspect the worker slot holding it and its external effects.
+claim-without-worker:
+  metric: claims_without_worker
+  above: 0
+  dedup_minutes: 60
+  action: An item is claimed by a worker process that no longer runs, so it holds its files and
+    waits for its lease; serve's start and every slot's pass release such a claim, so read the
+    praxis-serve release_orphans log line and the worker journal and restore that release.
 intake-failed:
   metric: intake.outcome
   equals: error

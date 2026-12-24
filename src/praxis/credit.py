@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -10,7 +11,7 @@ from email.message import Message
 from typing import IO, Any, TypeGuard
 from urllib.parse import urlsplit
 
-from praxis.process import CommandFailed, Refusal, RouteUnavailable
+from praxis.process import CommandFailed, Refusal, RouteUnavailable, provider_unavailable
 from praxis.telemetry import receipt
 
 
@@ -93,6 +94,13 @@ def _read(request: urllib.request.Request | str, timeout: float) -> dict[str, An
 UNSENT = ("nothing sent", "no upstream request sent")
 
 
+#: The router names a proxy's HTTP answer by its status first (`HTTP <status>: <reason>`); a server
+#: error or rate limit there is the provider's, never the draft's (`process.provider_unavailable`),
+#: except the proxy's own DLP block, which is the request's content.
+PROXY_STATUS = re.compile(r"HTTP ([0-9]{3}): ")
+DLP_BLOCKED = "DLP blocked"
+
+
 class CreditClosed(Refusal):
     """The route refused before sending a call, or the provider answered HTTP 402 Payment Required.
     A draft returns to ready and the lane idles. A provider refusal leaves billing unknown."""
@@ -124,7 +132,12 @@ class CreditClient:
             refused = json.loads(exc.output or "{}").get("refused") if exc.returncode == 3 else None
             if not isinstance(refused, str):
                 raise
-            raise (CreditClosed if any(m in refused for m in UNSENT) else Refusal)(refused) from None
+            if any(m in refused for m in UNSENT):
+                raise CreditClosed(refused) from None
+            status = PROXY_STATUS.match(refused)
+            if status and provider_unavailable(int(status[1])) and DLP_BLOCKED not in refused:
+                raise RouteUnavailable(f"model route unavailable: {refused}") from None
+            raise Refusal(refused) from None
 
     def admitted(self) -> bool:
         """The router's own answer: the credit route is open above the reserve (nothing is sent)."""

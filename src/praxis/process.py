@@ -105,6 +105,15 @@ class RouteUnavailable(RunnerUnavailable):
     down, its credential unreadable) or resolved a route Praxis refuses."""
 
 
+def provider_unavailable(status: int) -> bool:
+    """Deterministic: whether a model route's HTTP answer is the provider's (or router's) own
+    failure to serve the call, a server error (5xx) or a rate limit (429), so it says nothing about
+    the draft. Spent credit, which a caller names first (`CreditClosed`), is not one; any other 4xx
+    is the request's. The one decision every chat and credit transport raises `RouteUnavailable` by
+    (2026-12-24: a provider 503 mid-draft parked the item as needs_fix)."""
+    return status == 429 or 500 <= status <= 599
+
+
 #: The longest refusal message a failure summary forwards.
 REFUSAL_CHARS = 200
 
@@ -115,16 +124,30 @@ def refusal_name(exc: BaseException) -> str:
 #: The largest stdout any child may write: a larger one is refused by its size, never cut.
 STDOUT_BYTES = 1024 * 1024
 #: Programs whose failed stderr tail a failure summary forwards: Praxis's own tools, never a model CLI.
-FORWARDED_STDERR = frozenset({"git"})
+#: A candidate release's `config check`, `checkout` and `qualify` as a deploy runs them: their
+#: stderr is Praxis's own refusal (each failed field, each missing check by name, a masked failure
+#: summary), never a model's text.
+CONFIG_CHECK, CHECKOUT, QUALIFY = "praxis-config-check", "praxis-checkout", "praxis-qualify"
+FORWARDED_STDERR = frozenset({"git", CONFIG_CHECK, CHECKOUT, QUALIFY})
 #: A program name a summary may carry.
 _PROGRAM = re.compile(r"[A-Za-z0-9_.+-]{1,64}")
 #: Exception classes a summary names; any other is an unclassified child failure.
 _KNOWN = frozenset({"JSONDecodeError", "HTTPError", "URLError", "GitHubError", "ValueError", "TypeError",
                     "KeyError", "RuntimeError", "CommandFailed", "GateCouldNotRun", "TimeoutError",
-                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError", "Unavailable"})
+                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError", "Unavailable",
+                    "InputFault", "StaleRelease"})
 #: Praxis's own classes among them: a class of the same name from another module is not one.
-_OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailable"})
+_OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailable", "InputFault",
+                  "StaleRelease"})
 UNCLASSIFIED_CHILD_FAILURE = "unclassified child failure"
+
+
+def exception_name(exc: BaseException) -> str:
+    """Pure. An exception's class by its module and qualified name (`krepis.alerts.AlertDeliveryError`;
+    a builtin by its bare name): code-defined, so it carries no provider text, and it names what an
+    in-process step raised where `failure_summary` could only say `UNCLASSIFIED_CHILD_FAILURE`."""
+    kind = type(exc)
+    return kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"
 
 
 def _raised_in_praxis(exc: BaseException) -> bool:
@@ -378,8 +401,9 @@ def runner_fault(exc: BaseException) -> bool:
     A push the remote refused for its content (`REMOTE_REJECTED`) is the draft's; a credential the
     helper refused or could not mint keeps its own codes (`credential_failure`); a provider's
     URLError is the model call's, never the runner's; a GitHub validation or permission refusal is
-    the request's. A model route the router could not resolve, or that could not be reached at all
-    (`RouteUnavailable`, raised at the transport, `credit.read`), is the runner's, as is any other
+    the request's. A model route the router could not resolve, that could not be reached at all
+    (`RouteUnavailable`, raised at the transport, `credit.read`), or whose provider answered with a
+    server error or a rate limit (`provider_unavailable`), is the runner's, as is any other
     `RunnerUnavailable`. So is a landing gate that could not run for a host or network fault
     (`records.HOST_FAULT_GATE_CODES`: the package index unreachable), by the gate's typed reason
     code. Decided by where it failed, never by model text."""
@@ -571,3 +595,49 @@ def work(cycle: Callable[[], str | Rested], *, lane: str, stop: Callable[[], boo
             rest = max(rest or 0.0, until - clock())
         if outcome in PAUSES or until is not None:
             wait(rest)
+
+
+#: Where Linux names this machine and this boot, and each process's start time (`proc(5)`).
+MACHINE_ID, BOOT_ID, PROC = Path("/etc/machine-id"), Path("/proc/sys/kernel/random/boot_id"), Path("/proc")
+
+
+def _started(pid: int, proc: Path = PROC) -> str | None:
+    """A process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), or None when no
+    such process runs or its stat is unreadable. With the boot, it tells a pid's process from any
+    later one that reuses the number."""
+    try:
+        stat = (proc / str(pid) / "stat").read_text()
+    except OSError:
+        return None
+    fields = stat[stat.rfind(")") + 2:].split()
+    return fields[19] if len(fields) > 19 and fields[19].isdigit() else None
+
+
+def process_identity(pid: int | None = None, *, machine: Path = MACHINE_ID, boot: Path = BOOT_ID,
+                     proc: Path = PROC) -> str:
+    """`<machine id>:<boot id>:<pid>:<start time>` of process `pid` (this one by default), the
+    holder a claim records (`Ledger.claim`), or "" where any part is unreadable: such a claim is
+    never judged gone (`identity_alive`) and waits for its lease, as every claim did before."""
+    pid = os.getpid() if pid is None else pid
+    try:
+        parts = [machine.read_text().strip(), boot.read_text().strip(), str(pid), _started(pid, proc)]
+    except OSError:
+        return ""
+    return ":".join(cast(list[str], parts)) if all(parts) else ""
+
+
+def identity_alive(identity: str, *, machine: Path = MACHINE_ID, boot: Path = BOOT_ID,
+                   proc: Path = PROC) -> bool | None:
+    """Whether the process `identity` (`process_identity`) still runs: False only when provably
+    gone, on this machine (another boot, or no process with that pid and start time now); None when
+    it cannot be known here (another machine, an unreadable or empty identity), never gone."""
+    held = identity.split(":")
+    if len(held) != 4 or not held[2].isdigit():
+        return None
+    try:
+        here, now = machine.read_text().strip(), boot.read_text().strip()
+    except OSError:
+        return None
+    if not here or held[0] != here:
+        return None
+    return held[1] == now and _started(int(held[2]), proc) == held[3]

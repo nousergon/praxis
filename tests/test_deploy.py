@@ -1,13 +1,16 @@
 """`praxis deploy`: a release reaches `current` only qualified, from a verified lock; any activation
 failure restores the previous release (or removes a first install) and holds the commit; and no run
 reports success without observing the worker live."""
+import contextlib
 import hashlib
+import io
+import itertools
 import json
 import os
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -17,7 +20,7 @@ from test_host import CONFIG
 
 import praxis
 from praxis import deploy, host
-from praxis.process import CommandFailed, failure_summary
+from praxis.process import CommandFailed, failure_summary, failure_tail
 from praxis.records import (
     CAP_CEILING,
     CAP_FLOORS,
@@ -556,6 +559,173 @@ def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
     assert (fake.release("c" * 40) / ".held").exists()
     assert not deploy.Activation.path(fake.root).exists()
     assert fake.deploy() == ("error", "0", "b" * 40)
+
+
+def attempt(fake: Host, *, now: float, retry: bool = False) -> tuple[int, list[str]]:
+    """One `praxis deploy` at `now`: its exit status and the statuses it published."""
+    fake.calls.clear()
+    sent: list[str] = []
+    deployer = fake.deployer()
+    deployer.clock, deployer.retry = lambda: now, retry
+    status = deploy.main(fake.config, render=None, deployer=deployer,
+                         publish=lambda status, _, __: sent.append(status))
+    return status, sent
+
+
+def test_a_failed_deploy_is_not_retried_with_the_same_input(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The timer once re-ran a refused input every five minutes, each run building and qualifying
+    the same release again and counting one more failure (6 in 26 minutes). An input fault on the
+    same pin and configuration digest now repeats nothing: no build, no write, no published status,
+    and the exit stays failed so the recorded failure stays red. A new input or `--retry` runs."""
+    fake = Host(tmp_path)
+    assert attempt(fake, now=0.0) == (0, ["ok"])
+    running = (fake.root / "current").resolve()
+    fake.commit, fake.fail = "b" * 40, {" config check"}
+    assert attempt(fake, now=100.0) == (1, ["error"])
+    recorded = deploy.Attempt.read(fake.root)
+    assert recorded is not None and (recorded.fault, recorded.failures) == ("input", 1)
+    body = deploy.Attempt.path(fake.root).read_bytes()
+    _ = capsys.readouterr()
+    fake.fail = set()  # whatever the host does now, the same input is not tried again
+    for later in (500.0, 100_000.0):
+        assert attempt(fake, now=later) == (1, [])
+        repeated = (" qualify", "config check", "restart")
+        assert not any(word in line for word in repeated for line in fake.calls)
+    assert deploy.Attempt.path(fake.root).read_bytes() == body  # the earlier failure is kept
+    assert (fake.root / "current").resolve() == running
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    unchanged = [line["reason"] for line in logged if line["outcome"] == "unchanged"]
+    assert len(unchanged) == 2 and all(
+        line.startswith("unchanged since failed attempt at 1970-01-01T00:01:40Z: ") for line in unchanged)
+    assert attempt(fake, now=600.0, retry=True) == (0, ["ok"])  # the operator's explicit retry
+    assert not deploy.Attempt.path(fake.root).exists()
+    fake.commit, fake.revision, fake.fail = "c" * 40, "c" * 40, {" config check"}
+    assert attempt(fake, now=700.0) == (1, ["error"])
+    fake.commit, fake.revision, fake.fail = "d" * 40, "d" * 40, set()
+    assert attempt(fake, now=701.0) == (0, ["ok"])  # a configuration change is a new input
+
+
+def test_a_transient_deploy_failure_retries_with_a_growing_wait(tmp_path: Path) -> None:
+    """A failure the same input need not repeat (here the virtualenv install) still retries, but
+    each consecutive failure on that input doubles the wait from the timer's period, up to an hour,
+    so a lasting outage costs a few runs an hour rather than twelve."""
+    fake = Host(tmp_path)
+    fake.commit, fake.fail = "b" * 40, {"/pip "}
+    period, cap = deploy.PERIOD_SECONDS, deploy.BACKOFF_CAP_SECONDS
+    now, ran = 0.0, list[float]()
+    while now <= 6 * cap:
+        status, sent = attempt(fake, now=now)
+        assert status == 1
+        if sent:
+            assert sent == ["error"]
+            ran.append(now)
+        now += period
+    waits = [after - before for before, after in itertools.pairwise(ran)]
+    assert waits[:5] == [period, 2 * period, 4 * period, 8 * period, 12 * period]  # 1h is 12 periods
+    assert set(waits[4:]) == {cap}
+    recorded = deploy.Attempt.read(fake.root)
+    assert recorded is not None and recorded.fault == "transient" and recorded.failures == len(ran)
+    fake.fail = set()
+    assert attempt(fake, now=now) == (1, [])  # still inside the wait
+    assert attempt(fake, now=now, retry=True) == (0, ["ok"])
+    assert not deploy.Attempt.path(fake.root).exists()
+
+
+def as_worker(machine: Host, monkeypatch: pytest.MonkeyPatch, missing: Callable[[HostConfigSpec], list[str]],
+              clone: Callable[[Path], None]) -> None:
+    """The candidate's real `praxis checkout` and `qualify` commands, run as `run_command` runs a
+    child (its stdout returned, a non-zero exit raised with its masked stderr tail), over a clone
+    that `clone` makes and a qualification that finds `missing`."""
+    def checkout(_url: str, root: Path, **_kwargs: object) -> Path:
+        clone(root)
+        return root
+
+    def qualify(config: HostConfigSpec, _path: Path) -> dict[str, Any]:
+        found = missing(config)
+        return {"qualified": not found, "missing": found}
+
+    monkeypatch.setattr(host.adapters, "checkout", checkout)
+    monkeypatch.setattr(host, "qualify", qualify)
+    monkeypatch.setattr(host, "dsn", lambda _config: "unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.Ledger, "install", lambda _ledger: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    run = machine.run
+
+    def worker(argv: Sequence[str]) -> str:
+        if argv[-1] not in {"checkout", "qualify"} or argv[0] != "setpriv":
+            return run(argv)
+        machine.calls.append(argv[-1])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = host.main(list(argv[-3:]))
+        if status:
+            raise CommandFailed(Path(argv[0]).name, status, failure_tail(err.getvalue()))
+        return out.getvalue().strip()
+    machine.run = worker
+
+
+def unprovisioned(config: HostConfigSpec) -> list[str]:
+    return [f"checkout {repo}: not a Git work tree" for repo in config["routes"]
+            if not host.checkout_path(config, repo).is_dir()]
+
+
+def test_a_new_route_gets_its_checkout_before_qualify(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A route with no checkout on the host failed every deploy: only the operator's `praxis
+    checkout` provisions one and `qualify` requires it. The deploy runs the candidate's own
+    `checkout` as the worker first, so the new route is provisioned and the release activates."""
+    machine = Host(tmp_path)
+    as_worker(machine, monkeypatch, unprovisioned, lambda root: root.mkdir(parents=True))
+    assert not host.checkout_path(machine.config, "example/app").exists()
+    assert machine.published() == ["ok"]
+    assert host.checkout_path(machine.config, "example/app").is_dir()
+    assert machine.calls.index("checkout") < machine.calls.index("qualify")
+    worker = next(line for line in machine.calls if line.startswith("setpriv") and "config check" in line)
+    assert f"PATH={machine.root}/releases/" in worker  # the candidate's helper is found by its Git name
+
+
+def test_a_qualify_refusal_names_the_route_and_reason(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A deploy refused by `qualify` once published only `CommandFailed: setpriv exited 1`. A route
+    whose checkout cannot be provisioned, or whose protection is missing, is still a refusal (fail
+    closed), and the published record names each route and why, in `qualify`'s own words."""
+    machine = Host(tmp_path)
+
+    def refuse(root: Path) -> None:
+        raise host.Refusal(f"{root.name} has another origin")
+
+    def missing(config: HostConfigSpec) -> list[str]:
+        return [*unprovisioned(config), "protection: example/app: main requires no review"]
+
+    as_worker(machine, monkeypatch, missing, refuse)
+    summaries: list[str] = []
+    assert deploy.main(machine.config, render=None, deployer=machine.deployer(),
+                       publish=lambda _, summary, __: summaries.append(summary)) == 1
+    assert summaries == ["deploy failed: CommandFailed: praxis-qualify exited 1: qualify refused: "
+                         "checkout example/app: not a Git work tree; "
+                         "checkout example/ops: not a Git work tree; "
+                         "protection: example/app: main requires no review"]
+    assert not (machine.root / "current").exists()
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [line["reason"] for line in logged if line["step"] == "checkout"] == [
+        'CommandFailed: praxis-checkout exited 1: {"step": "checkout", "error": "Refusal: no routed '
+        'repository could be provisioned"}']
+
+
+@pytest.mark.parametrize(("failing", "named"), [
+    (" config check", "deploy failed: InputFault: praxis-config-check exited 1: refused"),
+    ("rev-parse", "deploy failed: CommandFailed: git exited 1: refused"),
+])
+def test_a_failed_deploy_record_names_the_failing_command(tmp_path: Path, failing: str, named: str) -> None:
+    """The published record once said only `deploy failed: CommandFailed`, so monitoring and every
+    reader of it could not tell which command failed without the host's journal. It carries the
+    journal line's masked, bounded failure summary, the same failure the retry rule classifies."""
+    fake = Host(tmp_path)
+    fake.fail = {failing}
+    summaries: list[str] = []
+    assert deploy.main(fake.config, render=None, deployer=fake.deployer(),
+                       publish=lambda _, summary, __: summaries.append(summary)) == 1
+    assert summaries == [named]
 
 
 def test_a_new_lock_builds_its_own_venv_and_prunes_to_current_and_previous(tmp_path: Path) -> None:

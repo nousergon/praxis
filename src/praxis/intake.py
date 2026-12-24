@@ -23,7 +23,7 @@ from praxis.credit_tools import over_cap
 from praxis.ledger import ISSUE_STOPS, RELABEL_STOPS, AdmissionReason, Ledger, ReasonCode, reviews_text
 from praxis.ledger import retry_spent as retry_spent
 from praxis.models import takes
-from praxis.process import Refusal, locked, masked, quoted_reason
+from praxis.process import Refusal, failure_summary, locked, masked, quoted_reason
 from praxis.records import (
     COMPLEXITIES,
     KEY,
@@ -787,7 +787,7 @@ def notify_stops(config: Config, ledger: Ledger,
             config.page(dict.fromkeys(unpaged, 1))
         except Exception as exc:  # noqa: BLE001 - the next pass pages again; the comment stands.
             failed += 1
-            log(config.tracker_key, "stop_page", f"retry:{type(exc).__name__}", "praxis-intake")
+            log(config.tracker_key, "stop_page", f"retry:{failure_summary(exc)}", "praxis-intake")
         else:
             for row in unpaged.values():
                 ledger.noticed(row["repo"], int(row["issue"]), str(row["marker"]), paged=True)

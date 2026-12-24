@@ -660,5 +660,6 @@ def test_the_review_log_line_names_the_lane_the_verdict_and_the_finding_count(
     assert run(ledger, Vague("findings", [FINDING, FINDING])) == "needs_fix"
     lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
     assert [line["outcome"] for line in lines if line["step"] == "review example/project#1"] == [
-        "ok lane=codex verdict=invalid:contract_refused findings=0",
+        "ok lane=codex verdict=invalid:contract_refused findings=0: review verdict refused: "
+        "a findings verdict locates at least one finding at a file and line",
         "ok lane=gemini verdict=fail findings=2"]

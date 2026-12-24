@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from praxis.credit import CreditClient
-from praxis.process import CommandFailed, Refusal
+from praxis.process import CommandFailed, Refusal, RouteUnavailable, runner_fault
 
 ANSWER: dict[str, Any] = {
     "id": "msg-test", "model": "claude-sonnet-4-6", "stop_reason": "end_turn",
@@ -62,6 +62,23 @@ def test_a_router_refusal_is_a_named_refusal_the_needs_fix_reason_can_carry() ->
     with pytest.raises(Refusal, match=r"^credit is closed or at its reserve; nothing sent$"):
         api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
     assert events[-1]["status"] == "failed" and events[-1]["error_type"] == "CreditClosed"
+
+
+@pytest.mark.parametrize("refused", [
+    "HTTP 503: credit call failed; outcome reconciled by the proxy ledger",
+    "HTTP 429: credit call failed; outcome reconciled by the proxy ledger",
+    "HTTP 502: credit proxy could not reach the provider"])
+def test_a_provider_server_error_or_rate_limit_through_the_router_is_a_runner_fault(refused: str) -> None:
+    """The credit lane's twin of a chat route's 5xx: the router names the proxy's status, and a
+    provider's server error or rate limit is the runner's, never a refusal a needs_fix carries."""
+    api, _, _ = client((3, json.dumps({"refused": refused})))
+    with pytest.raises(RouteUnavailable, match=f"^model route unavailable: {refused}$") as raised:
+        api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
+    assert runner_fault(raised.value)
+    api, _, _ = client((3, json.dumps({"refused": "HTTP 503: credit proxy DLP blocked the request"})))
+    with pytest.raises(Refusal) as blocked:
+        api.send([{"role": "user", "content": "hello"}], run_id="run", step="draft")
+    assert not runner_fault(blocked.value)
 
 
 @pytest.mark.parametrize("code,stdout", [(2, ""), (1, "Traceback"), (3, "not json"), (3, "{}")])

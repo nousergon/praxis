@@ -22,6 +22,13 @@ undone by `Restart=`) starts it once and proves it healthy as an activation does
 one JSON line naming the commit fetched and the release digest; each run publishes the signals
 `contract` names, a started worker included.
 
+A run that fails to reach an input the host does not run records it (`<root>/attempt.json`,
+`Attempt`). The next run with the same input repeats nothing, writes nothing and publishes nothing,
+and exits failed, so the recorded failure stays red without being counted again: never for an input
+fault (`InputFault`, a refused pin or configuration: the same input fails the same way), and for a
+transient one until the timer's period, doubled for each consecutive failure, has passed (at most
+an hour). A new pin, a configuration change or `--retry` runs at once.
+
 The deployer is the running release, and the configuration it fetches may be written for a newer
 or older one. So it reads one thing from that file, the pin (`deploy.release`, `host.pin`), and
 ignores every other key: a field outside the pin never blocks a deploy. The candidate release
@@ -44,12 +51,20 @@ from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, TypedDict
+from typing import Any, Final, Literal, TypedDict
 
 import yaml
 from nousergon_lib.host_release import deploy_lock, linked
 
-from praxis.process import CommandFailed, credential_helper, failure_summary, failure_tail
+from praxis.process import (
+    CHECKOUT,
+    CONFIG_CHECK,
+    QUALIFY,
+    CommandFailed,
+    credential_helper,
+    failure_summary,
+    failure_tail,
+)
 from praxis.records import CAP_DIRECTIVES, DEPLOY_MODE, Deploy, HostConfigSpec, UnitCap, app_grants
 from praxis.records import DeployRelease as Release
 from praxis.release_channel import HOST_LOCK as LOCK
@@ -61,6 +76,8 @@ TIMER = "praxis-deploy.timer"
 BEAT = "praxis-beat.service"
 BEAT_TIMER = "praxis-beat.timer"
 TIMERS = (TIMER, BEAT_TIMER)
+#: The worker's PATH after its release's scripts, in its unit and wherever a deploy runs as it.
+SYSTEM_PATH: Final = "/usr/local/bin:/usr/bin:/bin"
 #: The signals each run publishes, owned here; an operator's registry row and alarm are checked
 #: against `contract` (`praxis deploy --contract`). A restart waits for the worker to drain, so a
 #: healthy deploy can run past the timer's five minutes; the envelope is stale only past
@@ -70,6 +87,11 @@ TIMERS = (TIMER, BEAT_TIMER)
 CHECK_ID: Final = "praxis_deploy"
 INTERVAL_MINUTES: Final = 90
 METRIC: Final = "praxis_deploy_ok"
+#: The deploy timer's period (`OnUnitInactiveSec`), its `RandomizedDelaySec` with slack, and the
+#: longest a transient failure on one input defers the next attempt of it (`Attempt.due`).
+PERIOD_SECONDS: Final = 300
+JITTER_SECONDS: Final = 60
+BACKOFF_CAP_SECONDS: Final = 3600
 #: The worker's `ActiveState` values a steady run starts it from: stopped, or stopped by a failure.
 STOPPED: Final = frozenset({"inactive", "failed"})
 
@@ -249,7 +271,7 @@ def units(config: HostConfigSpec) -> dict[str, str]:
             "[Unit]\nDescription=Praxis worker: claims ready items and runs them in its slots\n"
             f"After=network-online.target\nWants=network-online.target\n{extra_unit}\n"
             f"[Service]\nType=simple\nUser={spec['user']}\nGroup={spec['group']}\nWorkingDirectory={home}\n"
-            f"Environment=HOME={home} PATH={root}/current/venv/bin:/usr/local/bin:/usr/bin:/bin\n"
+            f"Environment=HOME={home} PATH={root}/current/venv/bin:{SYSTEM_PATH}\n"
             f"ExecStart={praxis} serve\nRestart=always\nRestartSec=60\n"
             # Stop signals serve only; it asks each slot to finish its item, then exit.
             f"KillMode=mixed\nLimitCORE=0\n{sandbox}ReadWritePaths={home} {config['state_root']}\n"
@@ -270,7 +292,7 @@ def units(config: HostConfigSpec) -> dict[str, str]:
                      "[Timer]\nOnActiveSec=60\nOnUnitActiveSec=60\nAccuracySec=5\n\n"
                      "[Install]\nWantedBy=timers.target\n"),
         TIMER: ("[Unit]\nDescription=Reconcile Praxis every five minutes\n\n"
-                "[Timer]\nOnBootSec=2min\nOnUnitInactiveSec=5min\nRandomizedDelaySec=30\n\n"
+                f"[Timer]\nOnBootSec=2min\nOnUnitInactiveSec={PERIOD_SECONDS}s\nRandomizedDelaySec=30\n\n"
                 "[Install]\nWantedBy=timers.target\n"),
     }
 
@@ -310,6 +332,96 @@ def sync(directory: Path) -> None:
         os.close(descriptor)
 
 
+def durable(path: Path, body: dict[str, Any]) -> None:
+    """Persist a record atomically: a synced temporary file renamed over it, its directory synced."""
+    staged = path.with_name(path.name + ".new")
+    with staged.open("w") as handle:
+        _ = handle.write(json.dumps(body, sort_keys=True))
+        handle.flush()
+        os.fsync(handle.fileno())
+    _ = staged.replace(path)
+    sync(path.parent)
+
+
+class InputFault(CommandFailed):
+    """A failure the same input repeats: a lock that does not match its pinned SHA-256, or a
+    configuration its own release's `config check` refuses. A `ValueError` (a pin or configuration
+    refused) is one too; a held release is one by its mark."""
+
+
+Fault = Literal["input", "transient"]
+
+
+def fault(failure: BaseException) -> Fault:
+    """Pure. Whether the same input would fail again: only the known deterministic failures are
+    input faults; anything else (a download, systemctl, the health window, an unknown exception) is
+    transient, retried with a growing wait (`Attempt.due`)."""
+    return "input" if isinstance(failure, (InputFault, ValueError)) else "transient"
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """The last failed attempt to reach an input this host does not run (`<root>/attempt.json`):
+    the input (a release digest, which is the configuration directory and Praxis pin it is built
+    from, or `commit <sha>` for a head whose pin could not be read), when it failed, why, whether
+    the same input repeats it (`fault`) and how many attempts in a row failed on it. A run that
+    reaches `ok` removes it."""
+    input: str
+    at: float
+    reason: str
+    fault: Fault
+    failures: int
+
+    @staticmethod
+    def path(root: Path) -> Path:
+        return root / "attempt.json"
+
+    @classmethod
+    def read(cls, root: Path) -> Attempt | None:
+        """The recorded failure, or None. An unreadable record is none: the next run deploys and
+        writes a readable one, so a damaged file costs at most one repeat, never a deploy."""
+        try:
+            data = json.loads(cls.path(root).read_text())
+            kind = data["fault"]
+            if kind not in ("input", "transient"):
+                return None
+            return cls(str(data["input"]), float(data["at"]), str(data["reason"]), kind,
+                       int(data["failures"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def write(self, root: Path) -> None:
+        durable(self.path(root), {"input": self.input, "at": self.at, "reason": self.reason,
+                                  "fault": self.fault, "failures": self.failures})
+
+    def due(self) -> float | None:
+        """When this input may be attempted again: never (None) for an input fault; for transient
+        ones the timer's period doubled for each consecutive failure after the first, at most
+        `BACKOFF_CAP_SECONDS`, less the timer's jitter so a due run is not skipped by seconds."""
+        if self.fault == "input":
+            return None
+        wait = min(PERIOD_SECONDS * 2 ** (self.failures - 1), BACKOFF_CAP_SECONDS)
+        return self.at + wait - JITTER_SECONDS
+
+    @classmethod
+    def forget(cls, root: Path) -> None:
+        cls.path(root).unlink(missing_ok=True)
+
+    def stamp(self) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.at))
+
+
+class Unchanged(Exception):
+    """This run's input is the last failed attempt's and not yet due: nothing is repeated, written,
+    published or counted, and the run exits with that attempt's outcome, failed."""
+
+    def __init__(self, attempt: Attempt, due: float | None) -> None:
+        wait = "" if due is None else time.strftime("; next attempt after %Y-%m-%dT%H:%M:%SZ",
+                                                     time.gmtime(due))
+        super().__init__(f"unchanged since failed attempt at {attempt.stamp()}: {attempt.reason}{wait}")
+        self.attempt = attempt
+
+
 @dataclass(frozen=True)
 class Activation:
     """The write-ahead record of one activation: the release `current` named before it (`origin`,
@@ -341,17 +453,8 @@ class Activation:
             raise ValueError(f"{cls.path(root)} is not an activation record: {malformed!r}") from malformed
 
     def write(self, root: Path) -> None:
-        """Persist the record atomically: a synced temporary file renamed over the record."""
-        path = self.path(root)
-        staged = path.with_name(path.name + ".new")
-        body = {"from": self.origin and str(self.origin), "to": str(self.target),
-                "previous": self.prior and str(self.prior), "started_at": self.started_at}
-        with staged.open("w") as handle:
-            _ = handle.write(json.dumps(body, sort_keys=True))
-            handle.flush()
-            os.fsync(handle.fileno())
-        _ = staged.replace(path)
-        sync(root)
+        durable(self.path(root), {"from": self.origin and str(self.origin), "to": str(self.target),
+                                  "previous": self.prior and str(self.prior), "started_at": self.started_at})
 
     @classmethod
     def close(cls, root: Path) -> None:
@@ -380,6 +483,14 @@ class Deployer:
     run_id: str = field(default_factory=lambda: "praxis-deploy:" + time.strftime("%Y-%m-%dT%H:%M:%SZ"))
     #: Why this run started the worker (its `ActiveState`), or None when it started none.
     started: str | None = field(default=None, init=False)
+    #: The operator's explicit retry (`praxis deploy --retry`): a failed input runs again now.
+    retry: bool = False
+    clock: Callable[[], float] = time.time
+    #: The input this run tries to reach that the host does not run, or None (a steady run, or one
+    #: that failed before its input was known): what a failure is recorded against.
+    attempt: str | None = field(default=None, init=False)
+    #: Set when the run returns an error the same input repeats (a held release).
+    refused: bool = field(default=False, init=False)
 
     @property
     def spec(self) -> Deploy:
@@ -403,7 +514,7 @@ class Deployer:
         if not (target / ".complete").exists():
             lock = self.fetch_url(f"{installed_releases()}/v{release['version']}/{LOCK}")
             if hashlib.sha256(lock).hexdigest() != release["lock_sha256"]:
-                raise CommandFailed(LOCK, 1, f"v{release['version']} lock does not match the pinned SHA-256")
+                raise InputFault(LOCK, 1, f"v{release['version']} lock does not match the pinned SHA-256")
             shutil.rmtree(target, ignore_errors=True)
             _ = self.run([self.spec["python"], "-m", "venv", str(target)])
             _ = (target / LOCK).write_bytes(lock)
@@ -456,11 +567,31 @@ class Deployer:
                 str(release / "config" / Path(self.spec["source"]["config"]).name)]
 
     def qualify(self, release: Path) -> None:
-        """Check the candidate and install its ledger schema as the worker before activation."""
+        """Check the candidate, provision its routed checkouts and install its ledger schema, as
+        the worker, before activation. The candidate's own `praxis checkout` runs first, so a route
+        the candidate adds has its checkout before `qualify` requires one; a route it cannot
+        provision is left for `qualify` to refuse by name. Each refusal is published as the
+        candidate's own words (its stderr), never as the wrapper's exit status alone."""
+        # The worker unit's PATH, led by the candidate's scripts: its clone finds the credential
+        # helper by its Git name there, as the activated worker will.
         worker = ["setpriv", f"--reuid={self.spec['user']}", f"--regid={self.spec['group']}", "--init-groups",
-                  "env", f"HOME={self.spec['home']}"]
-        _ = self.run([*worker, *self.praxis(release), "config", "check"])
-        _ = self.run([*worker, *self.praxis(release), "qualify"])
+                  "env", f"HOME={self.spec['home']}", f"PATH={release}/venv/bin:{SYSTEM_PATH}"]
+        try:
+            _ = self.run([*worker, *self.praxis(release), "config", "check"])
+        except CommandFailed as refused:  # the candidate's own schema refused its configuration
+            raise InputFault(CONFIG_CHECK, refused.returncode, refused.detail) from refused
+        try:
+            provisioned = json.loads(self.run([*worker, *self.praxis(release), "checkout"]) or "{}")
+            self.log("checkout", "ok", failed=provisioned.get("failed", {}))
+        except CommandFailed as refused:  # `qualify` refuses each route by name
+            self.log("checkout", "failed", reason=failure_summary(
+                CommandFailed(CHECKOUT, refused.returncode, refused.detail)))
+        except (ValueError, AttributeError) as unreadable:
+            self.log("checkout", "unreadable", reason=failure_summary(unreadable))
+        try:
+            _ = self.run([*worker, *self.praxis(release), "qualify"])
+        except CommandFailed as refused:  # its stderr names each missing check, route and protection
+            raise CommandFailed(QUALIFY, refused.returncode, refused.detail) from refused
 
     def activate(self, release: Path) -> None:
         """Link the release's units through `current`, reload, and restart the worker."""
@@ -563,12 +694,36 @@ class Deployer:
             if old not in venvs:
                 shutil.rmtree(old)
 
+    def attempting(self, key: str) -> None:
+        """Mark `key` as this run's input; raise `Unchanged` when the last failed attempt was on the
+        same input and is not due again (an input fault never is, a transient one after its
+        backoff), unless the operator asked to retry."""
+        self.attempt = key
+        last = Attempt.read(Path(self.spec["root"]))
+        if last is None or last.input != key or self.retry:
+            return
+        due = last.due()
+        if due is None or self.clock() < due:
+            raise Unchanged(last, due)
+
+    def failed(self, reason: str, kind: Fault) -> None:
+        """Record this run's failure against its input, counting consecutive transient failures on
+        it; a run with no input known records nothing."""
+        if self.attempt is None:
+            return
+        root = Path(self.spec["root"])
+        last = Attempt.read(root)
+        again = last is not None and last.input == self.attempt and last.fault == kind == "transient"
+        Attempt(self.attempt, self.clock(), reason, kind,
+                last.failures + 1 if again and last else 1).write(root)
+
     def deploy(self) -> tuple[str, str]:
         """One reconciliation to the fetched head: the envelope status and summary. An open
         activation record is settled first; it never ends the run, which then reconciles to the
-        head. With nothing to activate, an inactive or failed worker is started (`started`) and
-        proven healthy. The one `ok` is returned only for the worker observed live on the head's
-        release."""
+        head. An input the host does not run that matches the last failed attempt, not yet due,
+        raises `Unchanged` before anything is built. With nothing to activate, an inactive or
+        failed worker is started (`started`) and proven healthy. The one `ok` is returned only for
+        the worker observed live on the head's release."""
         commit = self.fetch()
         root = Path(self.spec["root"])
         if (open_record := Activation.read(root)) is not None:
@@ -579,11 +734,16 @@ class Deployer:
             if Activation.read(root) is not None:
                 return "error", (f"activation of {open_record.target.name[:12]} still open: "
                                  f"rollback incomplete")
+        self.attempting(f"commit {commit}")  # until its pin is read, the head is the input
         config, pin = self.source()
         release = root / "releases" / digest(config.parent, pin)
         head = f"{commit[:12]} (release {release.name[:12]})"
+        self.attempt = None
+        if linked(root / "current") != release:
+            self.attempting(release.name)
         if (release / ".held").exists():
             self.log("release", "held", commit=commit, release=release.name)
+            self.refused = True
             return "error", f"{head} held after a failed activation"
         if (current := linked(root / "current")) != release:
             if not complete(release):
@@ -640,26 +800,42 @@ class Deployer:
 
 
 def main(config: HostConfigSpec, *, render: Path | None, publish: Publish | None = None,
-         deployer: Deployer | None = None, lock_wait: float = LOCK_WAIT_SECONDS) -> int:
+         deployer: Deployer | None = None, lock_wait: float = LOCK_WAIT_SECONDS, retry: bool = False) -> int:
     """`praxis deploy`: reconcile once under the host's deploy lock; `--render DIR` writes this
-    release's units."""
+    release's units. A failure is recorded against the input it tried (`Attempt`); `--retry` runs
+    an input that failed again at once."""
     _ = section(config)
     if render is not None:
         render.mkdir(parents=True, exist_ok=True)
         for unit, text in units(config).items():
             _ = (render / unit).write_text(text)
         return 0
-    deployer = deployer or Deployer(config)
+    deployer = deployer or Deployer(config, retry=retry)
     with deployer.locked(lock_wait) as held:
         if not held:
             deployer.log("lock", "busy", waited_seconds=lock_wait, exit=BUSY)
             return BUSY
         status, summary = "error", "deploy failed"
+        unknown: Exception | None = None
         try:
             status, summary = deployer.deploy()
-        except (CommandFailed, OSError, ValueError) as failure:
-            deployer.log("deploy", "failed", reason=failure_summary(failure))
-            summary = f"deploy failed: {type(failure).__name__}"
-        finally:
-            (publish or publisher(config))(status, summary, deployer.started)
+            reason = summary
+            kind: Fault = "input" if deployer.refused else "transient"
+        except Unchanged as unchanged:
+            # The recorded outcome stands: still failed, so the envelope and the missing metric
+            # stay red, and nothing is written, published or counted again.
+            deployer.log("deploy", "unchanged", input=unchanged.attempt.input, reason=str(unchanged))
+            return 1
+        except Exception as failure:  # noqa: BLE001 - recorded and published; an unknown one is raised after
+            reason, kind = failure_summary(failure), fault(failure)
+            deployer.log("deploy", "failed", reason=reason, fault=kind)
+            summary = f"deploy failed: {reason}"  # the journal's masked, bounded text: which command
+            unknown = None if isinstance(failure, (CommandFailed, OSError, ValueError)) else failure
+        (publish or publisher(config))(status, summary, deployer.started)
+        if status == "ok":
+            Attempt.forget(Path(deployer.spec["root"]))
+        else:
+            deployer.failed(reason, kind)
+        if unknown is not None:
+            raise unknown
     return 0 if status == "ok" else 1
