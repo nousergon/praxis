@@ -324,7 +324,7 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
 
 def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
     """Bound Praxis's own disk use (`retention`): release claim worktrees no live claim holds,
-    prune the landing gate's cache while no gate runs, age out each configured CLI home's session
+    bound the landing gate's whole cache while no gate runs, age out each configured CLI home's session
     and log files, compact each routed checkout's Git objects once a sweep day, and age out clone
     staging directories and cycle reports; then size the state root and each configured
     `retention.measured_roots`. Its report is the tick's log line and the measurement pass's facts."""
@@ -348,9 +348,13 @@ def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str
     retention.worktrees(sweep, Path(document["native"]["worktrees"]), moment.ledger.leased_tokens,
                         config["runner"]["lease_seconds"], now, release)
     slots = config["adapters"].get("gate_concurrency", GateHost.model_fields["concurrency"].default)
-    ran = retention.gate_cache(sweep, root / GATE_CACHE, root / GATE_PERMITS, slots,
-                               day=day, now=now, max_age=max_age, binary=release_tools()[0]["uv"],
-                               max_bytes=kept.get("gate_cache_max_bytes", retention.GATE_CACHE_MAX_BYTES))
+    # Over its bound, the gate cache pass drains the gates for as long as a gate waits for a permit:
+    # the measured wait within which every normal gate run on the host ended (`records.GateHost`).
+    drain = config["adapters"].get("gate_permit_wait_seconds",
+                                   GateHost.model_fields["permit_wait_seconds"].default)
+    retention.gate_cache(sweep, root / GATE_CACHE, root / GATE_PERMITS, slots, day=day, now=now,
+                         max_age=max_age, binary=release_tools()[0]["uv"], drain_seconds=drain,
+                         max_bytes=kept.get("gate_cache_max_bytes", retention.GATE_CACHE_MAX_BYTES))
     retention.cli_logs(sweep, map(Path, kept.get("cli_homes", [])), now=now, max_age=max_age)
     retention.compact(sweep, [checkout_path(config, repo) for repo in checkouts], day=day, max_age_days=days)
     routed = {checkout_path(config, repo).name for repo in config["routes"]}
@@ -358,7 +362,7 @@ def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str
                     now=now, max_age=max_age, keep=routed)
     retention.stale(sweep, "cycle_reports", root / REPORTS, retention.CYCLE_REPORT, now=now, max_age=max_age)
     measured = map(Path, kept.get("measured_roots", []))
-    return {**sweep.report(root, list(measured)), "gate_cache": "pruned" if ran else "gate running"}
+    return sweep.report(root, list(measured))
 
 
 #: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and

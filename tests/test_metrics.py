@@ -617,7 +617,8 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
     meters = {"line": line, "draft": {}}
     reports: dict[str, dict[str, object]] = {
         "intake": {"outcome": "ok", "stale needs_fix": 2, "undraftable": {}, "stopped": {}},
-        "gate_runs": {"quarantined": 0}, "retention": {"freed_bytes": 10, "state_bytes": 4096}}
+        "gate_runs": {"quarantined": 0}, "retention": {"freed_bytes": 10, "state_bytes": 4096,
+                                                     "gate_cache": {"over_bytes": 0}}}
     summary = metrics.tick(SPEC, conditions, ledger, store.write, publish, meters=meters, reports=reports,
                            now=datetime.now(UTC))
     assert summary["alerts"] == ["producer:budget:line", "producer:stalled"]

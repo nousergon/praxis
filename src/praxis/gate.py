@@ -912,32 +912,56 @@ class GateRunner:
 UV_CACHE, PYTHON_INSTALLS, RUN_PREFIX = "uv", "python", "venv-"
 
 
+#: How often `idle` retries the slots it does not hold yet while it drains: far under a waiting
+#: gate's poll (`PERMIT_POLL_SECONDS`), so a slot a finishing gate frees is taken before a waiting
+#: gate starts on it.
+DRAIN_POLL_SECONDS = 0.05
+
+
 @contextmanager
-def idle(directory: Path, slots: int) -> Generator[bool, None, None]:
-    """Hold every host permit at once without waiting: True when no gate held one, and none can start
-    until the block ends (a waiting gate polls, `permit`); else False, holding none. Every slot file
-    in `directory` is taken, beyond `slots` too, so a gate started under a wider configuration still
-    counts as running."""
+def idle(
+    directory: Path,
+    slots: int,
+    wait_seconds: float = 0.0,
+    *,
+    clock: Callable[[], float] = monotonic,
+    pause: Callable[[float], None] = sleep,
+) -> Generator[bool, None, None]:
+    """Hold every host permit at once: True when every slot is held, so no gate runs and none can
+    start until the block ends (a waiting gate polls, `permit`); else False, holding none. Each slot
+    is held as soon as it is free and kept while the others are retried for up to `wait_seconds` (a
+    drain: a running gate finishes and no new gate takes its place), so gates that overlap on every
+    pass cannot keep the holder out past that wait; with 0, the default, it never waits. Every slot
+    file in `directory` is taken, beyond `slots` too, so a gate started under a wider configuration
+    still counts as running."""
     directory.mkdir(parents=True, exist_ok=True)
     names = sorted({directory / f"slot-{slot}" for slot in range(slots)} | set(directory.glob("slot-*")))
-    held: list[int] = []
+    held: dict[Path, int] = {}
+    started = clock()
     try:
-        free = True
-        for name in names:
-            fd = os.open(name, os.O_RDWR | os.O_CREAT, 0o600)
-            held.append(fd)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                free = False
+        while True:
+            for name in names:
+                if name in held:
+                    continue
+                fd = os.open(name, os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    os.close(fd)
+                    continue
+                held[name] = fd
+            waited = clock() - started
+            if len(held) == len(names) or waited >= wait_seconds:
                 break
+            pause(min(DRAIN_POLL_SECONDS, wait_seconds - waited))
+        free = len(held) == len(names)
         if not free:
-            for fd in held:
+            for fd in held.values():
                 os.close(fd)
             held.clear()
         yield free
     finally:
-        for fd in held:
+        for fd in held.values():
             os.close(fd)
 
 
