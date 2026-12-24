@@ -126,6 +126,9 @@ class FakeGitHub:
         self.dequeues, self.dequeue_refused = 0, False
         #: Whether the merge queue lands the pull request while the dequeue is being asked.
         self.merges_on_dequeue = False
+        #: Ask-label requests received, and whether GitHub refuses them.
+        self.asked: list[object] = []
+        self.label_refused = False
 
     def __call__(self, method: str, path: str, body: object) -> Any:
         if method == "PUT" and path == f"/repos/{REPO}/pulls/7/update-branch":
@@ -146,8 +149,12 @@ class FakeGitHub:
             self.body = str(cast(dict[str, object], body)["body"])
             return {"number": 7, "html_url": "https://x/7"}
         if method == "POST" and path == f"/repos/{REPO}/issues/7/labels":
-            assert body == {"labels": ["complexity:low"]}
-            return [{"name": "complexity:low"}]
+            if body == {"labels": ["complexity:low"]}:
+                return [{"name": "complexity:low"}]
+            self.asked.append(body)
+            if self.label_refused:
+                raise GitHubError("label refused", 403)
+            return [{"name": "complexity:low"}, *({"name": n} for n in cast(Any, body)["labels"])]
         if path == f"/repos/{REPO}/pulls/7":
             return {"number": 7, "node_id": "N", "state": "closed" if self.merged else "open",
                     "merged": self.merged, "head": {"sha": self.head},
@@ -227,6 +234,39 @@ def test_a_red_line_pull_request_is_never_handed_to_github_on_any_route(
         "state": "ejected", "reason": (
             "pull request no longer matches the recorded head" if red else
             "the head moved by a commit that is not GitHub's update merge of its base")}
+
+
+@pytest.mark.parametrize(("marks", "label"), [(["red_line"], "ask"), ([], "ask"), (["red_line"], None)])
+def test_a_held_red_line_pull_request_carries_the_ask_label(
+        setup: tuple[Path, Path, str], marks: list[str], label: str | None) -> None:
+    """A pull request Praxis holds for a person because its change is on a red line is labelled
+    with the operator's ask label once, so it is on the person's list of asks; one handed to
+    GitHub's merge is not, no label configured puts none on, and no state pass adds or removes it."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    receipt = policy.land(local_policy(redline), gh, payload(base, head, marks), root=root,
+                          message="Implement x\n\nTracker: t", own=OWN, ask_label=label)
+    assert gh.asked == ([{"labels": [label]}] if marks and label else [])
+    item = {**payload(base, head, marks), **receipt}
+    assert policy.state(gh, item, root=root, own=OWN) == {"state": "open"}
+    assert len(gh.asked) == (1 if marks and label else 0)
+
+
+def test_a_label_failure_never_changes_the_hold(
+        setup: tuple[Path, Path, str], caplog: pytest.LogCaptureFixture) -> None:
+    """GitHub refusing the ask label is logged with its reason; the pull request is still held:
+    opened with its trailer, never armed, recorded `auto_merge: false`."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    gh.label_refused = True
+    with caplog.at_level("WARNING", logger="praxis.github"):
+        receipt = policy.land(local_policy(redline), gh, payload(base, head, ["red_line"]), root=root,
+                              message="Implement x\n\nTracker: t", own=OWN, ask_label="ask")
+    assert receipt["red_lines"] == [3] and receipt["auto_merge"] is False and not gh.armed
+    assert gh.arm_calls == 0 and "Red-line: 3" in gh.body
+    assert "outcome=failed reason=label refused (403)" in caplog.text
 
 
 @pytest.mark.parametrize("recorded", [{"red_lines": [1]}, {"reviewed_red_line": True}, {}])

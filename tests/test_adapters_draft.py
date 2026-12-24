@@ -86,6 +86,9 @@ def test_a_draft_that_defines_every_named_test_reaches_the_landing_gate(
         git(repo, "add", ".")
         git(repo, "commit", "-m", "existing test")
         git(repo, "push", "origin", "HEAD:stage")
+        adapter.models["codex"]["draft_argv"] = drafting(
+            "from pathlib import Path; Path('example.txt').write_text('after')",
+            leaving({"tests/test_example.py": "the base already defines the named test"}))
     else:
         adapter.models["codex"]["draft_argv"] = drafting(
             "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
@@ -105,6 +108,26 @@ def test_a_draft_that_defines_every_named_test_reaches_the_landing_gate(
     assert git(remote, "rev-parse", result["branch"]) == result["head"]
 
 
+def test_a_listed_file_left_unchanged_is_sent_back_for_the_drafter_to_finish(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, _, remote = repository
+    p = payload()
+    p["specification"]["files"] = ["example.txt", "second.txt"]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
+        "Path('example.txt').write_text('after\\n'); "
+        "Path('second.txt').write_text('done\\n') if 'untouched_files' in prompt else None")
+
+    def gate(route: dict[str, Any], base: str, head: str, tree: Path) -> GatePassed:
+        return _no_gate(route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result
+    assert git(remote, "rev-parse", result["branch"]) == result["head"]
+
+
 def test_draft_outside_issue_files_is_refused_before_push(repository: Repository) -> None:
     adapter, _, remote = repository
     adapter.models["codex"]["draft_argv"] = [
@@ -116,6 +139,48 @@ def test_draft_outside_issue_files_is_refused_before_push(repository: Repository
         "reason": "out_of_scope_files: draft changed 2 file(s) outside the issue files: also.txt, "
                   "outside.txt"}
     assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def leaving(reasons: dict[str, str]) -> str:
+    """A change answer (`records.ChangeAnswer`) naming each listed file it leaves unchanged, with why."""
+    return json.dumps({"action": "change", "rubric": RUBRIC, "untouched": reasons})
+
+
+def with_old_module(repo: Path) -> dict[str, Any]:
+    (repo / "old.py").write_text("x = 1\n")
+    git(repo, "add", "old.py")
+    git(repo, "commit", "-m", "old module")
+    git(repo, "push", "origin", "HEAD:stage")
+    p = payload()
+    p["specification"]["files"] = ["example.txt", "old.py", "keep.txt"]
+    return p
+
+
+def test_a_draft_leaving_a_listed_file_untouched_without_a_reason_is_refused_before_push(
+    repository: Repository,
+) -> None:
+    """2026-12-24: a draft that deleted none of the listed files changed one other line and landed."""
+    adapter, repo, remote = repository
+    p = with_old_module(repo)
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after')")
+    result = adapter.invoke("draft", p)
+    assert (result["pushed"], result["reason"]) == (False, (
+        "untouched_files: finish every listed file or say why it is untouched: 2 listed file(s) "
+        "unchanged with no stated reason: old.py, keep.txt"))
+    assert code(result["reason"]) == "untouched_files"
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def test_a_deletion_counts_and_a_stated_reason_rides_the_draft_to_review(repository: Repository) -> None:
+    adapter, repo, _ = repository
+    p = with_old_module(repo)
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after'); Path('old.py').unlink()",
+        leaving({"keep.txt": "it already holds the new value"}))
+    result = adapter.invoke("draft", p)
+    assert result["untouched"] == {"keep.txt": "it already holds the new value"}
+    assert "old.py" not in git(repo, "ls-tree", "--name-only", result["head"]).split()
 
 
 def test_a_draft_with_no_declared_files_is_bounded_by_the_route_gate_only(repository: Repository) -> None:

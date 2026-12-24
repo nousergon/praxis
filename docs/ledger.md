@@ -123,6 +123,10 @@ item's specification or the operator's configuration:
   model drafts the item. The landing step refuses with the same code when the pull request body,
   the commit message followed by the rendered `yaml` rubric block (`records.pull_body`), fails
   `nousergon_lib.pr_rubric`'s check: no pull request is opened without its block.
+- `untouched_files`: the draft left a file the issue lists unchanged (a deletion counts as a change)
+  and its change answer (`records.ChangeAnswer`) gave no reason for it under `untouched`. Checked after the draft, before the
+  gate and review. It is counted, and another model drafts the item, told to finish every listed file
+  or say why it is untouched. A stated reason passes to the reviewer, who judges it.
 - `review_rounds_exhausted` stops the original item once its failed review rounds reach the
   configured `review_round_limit` (default 2). Checks have their own routing and use none of this budget.
   The ledger records the stop before the tracker adapter opens a linked redesign issue and keeps

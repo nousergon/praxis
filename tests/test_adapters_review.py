@@ -38,6 +38,7 @@ from praxis.records import (
     Location,
     Refused,
     ReviewVerdict,
+    pushed_draft,
 )
 from praxis.run import CommandAdapters, Runner
 
@@ -60,6 +61,8 @@ def test_review_uses_exact_diff_and_records_usage(
     monkeypatch.setattr(adapter, "client", get_client)
     adapter.config["review"] = {"max_tokens": 1000}
     p["reviewer"] = "claude-api"
+    # A listed file the draft left unchanged reaches the reviewer with the drafter's reason to judge.
+    p["untouched"] = {"keep.txt": "it already holds the new value"}
     result = adapter.invoke("review", p)
     assert result["head"] == p["head"]
     assert result["family"] == "anthropic"
@@ -69,6 +72,8 @@ def test_review_uses_exact_diff_and_records_usage(
     assert body is not None
     prompt = body["messages"][0]["content"]
     assert p["head"] in prompt and "+after" in prompt and "File has the new value" in prompt
+    assert 'unchanged, each with the drafter\'s stated reason' in prompt
+    assert '{"keep.txt": "it already holds the new value"}' in prompt
     # The reviewer judges by the fleet's pass/fail rule, read from the installed library, not
     # by a praxis copy of it; the author-only answering instructions stay out.
     assert "**Real trigger:**" in review_rubric.render() and "**Real trigger:**" in prompt
@@ -672,6 +677,12 @@ def test_a_review_retry_checks_out_the_pushed_draft_without_a_model_call(reposit
     retry = {key: drafted[key] for key in ("head", "branch", "base", "target", "family")}
     resumed = adapter.invoke("draft", {**payload(), "claim": "retry-claim", "review_retry": retry})
     assert resumed == {**retry, "gated_tests": []}
+    # The review step persists every field landing reads (`records.PUSHED_DRAFT`): resumed, the draft
+    # carries its rubric and stated untouched files, so it lands as the fresh draft would.
+    adapter.invoke("release", {"repo": first["repo"], "claim": "retry-claim"})
+    full = {**retry, **pushed_draft(drafted), "untouched": {"keep.txt": "it already holds the value"}}
+    again = adapter.invoke("draft", {**payload(), "claim": "full-claim", "review_retry": full})
+    assert again == full and again["rubric"] == drafted["rubric"]
     with pytest.raises(CommandFailed, match="exited 3"):  # The drafter was called.
         adapter.invoke("draft", {**payload(), "claim": "moved-claim",
                                  "review_retry": {**retry, "head": "b" * 40}})

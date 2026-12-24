@@ -16,20 +16,6 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    services:
-      postgres:
-        # Docker Official Image via ECR Public to avoid Docker Hub's anonymous token limit.
-        image: public.ecr.aws/docker/library/postgres:17
-        env:
-          POSTGRES_USER: test
-          POSTGRES_PASSWORD: test
-          POSTGRES_DB: praxis_test
-        ports: [5432:5432]
-        options: >-
-          --health-cmd "pg_isready -U test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
       PRAXIS_TEST_DSN: postgresql://test:test@localhost:5432/praxis_test
     steps:
@@ -47,10 +33,17 @@ jobs:
           python src/praxis/release_channel.py record-wheel dist "$GITHUB_SHA"
           wheel=(dist/*.whl)
           python -m pip install "${wheel[0]}[dev]"
-      - name: Install bubblewrap, the landing gate's sandbox
+      - name: Install bubblewrap, the landing gate's sandbox, and PostgreSQL for the SQL tests
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends bubblewrap
+          sudo apt-get install -y -q --no-install-recommends bubblewrap postgresql
+          # PostgreSQL from the Ubuntu archive, not a container image: a registry's anonymous pull
+          # quota (Docker Hub's, then ECR Public's "Data limit exceeded") failed the job before
+          # any test ran. The archive mirror is the one the job already depends on.
+          sudo systemctl start postgresql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -c "CREATE USER test PASSWORD 'test' SUPERUSER" \
+            -c "CREATE DATABASE praxis_test OWNER test"
+          pg_isready -h localhost -p 5432
           # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor; a host runs bwrap
           # with them allowed, so the sandbox tests do too. The probe proves it before any test.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
@@ -60,7 +53,7 @@ jobs:
       - name: Golden runner proof
         timeout-minutes: 3
         run: timeout --kill-after=5s 175s pytest -q tests/test_release_golden.py::test_release_golden
-      - run: pytest -q -m 'not release_golden'
+      - run: pytest -q -n auto -m 'not release_golden'
       - run: python scripts/check_publication.py
       - name: Compile the host lock and install it hash-checked
         run: |

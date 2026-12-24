@@ -5,7 +5,7 @@ import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, ClassVar, get_args
+from typing import Any, ClassVar, cast, get_args
 
 import pytest
 from test_runner_ledger import READY, issue, later, requeue
@@ -14,7 +14,15 @@ from test_runner_ledger import ledger as ledger
 from praxis import issue_spec
 from praxis.ledger import Issue, Ledger, RequeueOutcome, code
 from praxis.models import table
-from praxis.records import COMPLEXITIES, Acceptance, ProposedIssue, Replacement, VerdictRefusal
+from praxis.records import (
+    COMPLEXITIES,
+    PUSHED_DRAFT,
+    Acceptance,
+    ProposedIssue,
+    Replacement,
+    VerdictRefusal,
+    pushed_draft,
+)
 from praxis.run import NO_STATE_STEP, Runner, unproven
 
 HEAD = "a" * 40
@@ -892,6 +900,47 @@ def test_a_review_fault_retries_the_review_not_the_draft(ledger: Ledger) -> None
     assert row["reviewed_sha"] == HEAD and not any("review_retry" in h for h in row["history"][-5:])
 
 
+class Resumable(Unanswered):
+    """`Unanswered` whose draft carries a rubric and a stated untouched file, and whose resumed draft
+    is exactly what its review step persisted, as `adapters.GitAdapters.resume` restores it; each
+    land step's payload, as the runner sent it."""
+
+    RUBRIC: ClassVar[dict[str, dict[str, str]]] = {"1a": {"status": "met", "evidence": "a test"}}
+    UNTOUCHED: ClassVar[dict[str, str]] = {"keep.txt": "it already holds the new value"}
+
+    def __init__(self) -> None:
+        super().__init__(faults=1)
+        self.landed: list[dict[str, Any]] = []
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if step == "land":
+            self.landed.append(payload)
+        retry = payload.get("review_retry")
+        if step == "draft" and isinstance(retry, dict):
+            persisted = cast(dict[str, Any], retry)
+            self.retries.append(persisted)
+            return {"head": persisted["head"], "family": persisted["family"], **pushed_draft(persisted)}
+        answer = super().invoke(step, payload)
+        return ({**answer, "rubric": self.RUBRIC, "untouched": self.UNTOUCHED} if step == "draft"
+                else answer)
+
+
+def test_a_draft_resumed_after_review_unavailable_lands_with_its_rubric_and_untouched_reasons(
+        ledger: Ledger) -> None:
+    """Codex on #170: a review step with no valid verdict persisted the pushed draft's branch, base,
+    target and gated tests but dropped its rubric, so the resumed draft's landing refused
+    rubric_incomplete. The retry record carries every field landing reads (`records.PUSHED_DRAFT`)."""
+    ledger.admit(issue(complexity="mid"))
+    adapters = Resumable()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
+    assert runner.once() == "setup_hold"
+    retry = ledger.get("example/project", 1)["history"][-1]["review_retry"]
+    assert set(PUSHED_DRAFT) <= set(retry)
+    assert runner.once() == "landed"
+    landed = adapters.landed[-1]
+    assert (landed["rubric"], landed["untouched"]) == (Resumable.RUBRIC, Resumable.UNTOUCHED)
+
+
 @pytest.mark.reason("review_unavailable")
 def test_repeated_review_faults_park_the_item_without_a_new_draft(ledger: Ledger) -> None:
     """The backstop (`run.REVIEW_FAULT_LIMIT`): review steps that keep giving no valid verdict at one
@@ -1044,6 +1093,53 @@ def test_out_of_scope_files_lists_the_files_and_refiles(ledger: Ledger) -> None:
     assert ledger.get("example/project", 1)["reason"] == (
         "to_agent: rewrite (out_of_scope_files): draft changed 1 file(s) outside the issue "
         "files: outside.txt")
+
+
+UNTOUCHED_REASON = ("untouched_files: finish every listed file or say why it is untouched: 1 listed file(s) "
+                    "unchanged with no stated reason: src/old.py")
+
+
+@pytest.mark.reason("untouched_files")
+def test_a_draft_that_leaves_a_listed_file_untouched_without_a_reason_is_refused(ledger: Ledger) -> None:
+    """2026-12-24: an issue listed two modules and their tests to delete; the draft changed one README
+    line, passed review, landed and closed the issue. Such a draft is now refused before any review
+    as a counted draft failure, and the next drafter is told to finish every listed file."""
+    ledger.admit(issue())
+
+    class Unfinished(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                self.effects.append((step, list(payload["failures"])))
+                if not payload["failures"]:
+                    return {"drafted": False, "pushed": False, "family": "openai", "reason": UNTOUCHED_REASON}
+            return super().invoke(step, payload)
+
+    adapters = Unfinished()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
+    assert runner.once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == UNTOUCHED_REASON
+    assert row["history"][-1]["reason_code"] == "untouched_files"
+    assert "review" not in adapters.effects
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+    assert runner.once() == "landed"
+    assert ("draft", [UNTOUCHED_REASON]) in adapters.effects
+
+
+def test_a_drafters_reason_for_an_untouched_listed_file_reaches_the_reviewer(ledger: Ledger) -> None:
+    ledger.admit(issue(complexity="mid"))
+    reviewed: list[object] = []
+
+    class Explained(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                return {**super().invoke(step, payload), "untouched": {"src/old.py": "already deleted"}}
+            if step == "review":
+                reviewed.append(payload.get("untouched"))
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Explained(), lease_seconds=60, models=MODELS, admission=READY).once() == "landed"
+    assert reviewed == [{"src/old.py": "already deleted"}]
 
 
 def only_an_agent_job(ledger: Ledger, visibility: str = "private") -> str:

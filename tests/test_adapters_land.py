@@ -968,6 +968,30 @@ def test_an_unmarked_item_whose_diff_crosses_a_red_line_is_not_armed(
                 if call[0] == "PUT" or "enablePullRequestAutoMerge" in json.dumps(call[2])]
 
 
+@pytest.mark.parametrize(("lines", "asked"), [("[1]", 1), ("[]", 0)])
+def test_a_held_red_line_pull_request_carries_the_ask_label_on_the_native_route(
+    repository: Repository, lines: str, asked: int,
+) -> None:
+    """The native route's half of `test_a_held_red_line_pull_request_carries_the_ask_label`: a
+    landing held for a person on a red line puts `github.ask_label` on its pull request once, and a
+    state pass never adds or removes it; one handed to GitHub's merge carries none."""
+    adapter, _, _ = repository
+    adapter.config["github"]["ask_label"] = "ask"
+    adapter.config["policy_command"] = [
+        sys.executable, "-c", "import json,sys; p=json.load(sys.stdin); "
+        f"print(json.dumps(dict(allowed=True,head=p['head'],red_lines={lines})))"]
+    p: dict[str, Any] = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
+    p.update(adapter.invoke("draft", p))
+    adapter.invoke("check", p)
+    github = FakeGitHub(state="open")
+    adapter.github = github
+    receipt = adapter.invoke("land", p)
+    adapter.invoke("state", {**receipt, "head": "b" * 40})
+    assert [call for call in github.calls if call[2] == {"labels": ["ask"]}] == [
+        ("POST", f"/repos/example/project/issues/{FakeGitHub.PULL}/labels", {"labels": ["ask"]})] * asked
+    assert not [call for call in github.calls if call[0] == "DELETE" and "/labels" in call[1]]
+
+
 @pytest.mark.parametrize("recorded", [{"red_lines": [1]}, {"red_lines": [3]}, {}])
 def test_an_armed_red_line_found_at_state_is_disarmed(
     repository: Repository, recorded: dict[str, Any],
