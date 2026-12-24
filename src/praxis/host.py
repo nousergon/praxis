@@ -180,7 +180,7 @@ MAX_SLOTS_PER_LANE = 8
 #: The intake counts that mean an item became claimable.
 READY_COUNTS = ("admitted", "refreshed", intake.ADOPTED, "requeued")
 #: The steps whose GitHub calls are made on the tracker, not on the item's repository.
-TRACKER_STEPS = frozenset({"file", "redesign"})
+TRACKER_STEPS = frozenset({"file"})
 #: The Git host the GitHub App serves (its credential helper refuses any other).
 GIT_HOST = "github.com"
 
@@ -654,7 +654,7 @@ def tracker_transport(config: HostConfigSpec, repo: str | None = None) -> github
 
 def bind(config: HostConfigSpec) -> LandingCallbacks:
     """The runner's credential callbacks: a GitHub step gets a token for the item's repository, or
-    for the tracker when it files or redesigns there."""
+    for the tracker when it files there."""
     def step_token(step: str, payload: dict[str, Any]) -> str:
         if step in TRACKER_STEPS:
             return token(config, TRACKER_MODE, config["tracker"])
