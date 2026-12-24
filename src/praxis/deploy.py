@@ -30,7 +30,6 @@ unknown key is still a refusal.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import importlib
 import json
@@ -48,6 +47,8 @@ from pathlib import Path
 from typing import Any, Final, TypedDict
 
 import yaml
+
+from nousergon_lib.host_release import deploy_lock, linked
 
 from praxis.process import CommandFailed, credential_helper, failure_summary, failure_tail
 from praxis.records import CAP_DIRECTIVES, DEPLOY_MODE, Deploy, HostConfigSpec, UnitCap, app_grants
@@ -359,10 +360,6 @@ class Activation:
         sync(root)
 
 
-def linked(link: Path) -> Path | None:
-    return link.resolve() if link.is_symlink() else None
-
-
 def download(url: str) -> bytes:
     with urllib.request.urlopen(url, timeout=60) as response:
         return bytes(response.read())
@@ -395,19 +392,8 @@ class Deployer:
         yields False when another run kept it for `wait` seconds."""
         root = Path(self.spec["root"])
         root.mkdir(parents=True, exist_ok=True)
-        with (root / ".deploy.lock").open("a") as handle:
-            deadline = time.monotonic() + wait
-            while True:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    if time.monotonic() < deadline:
-                        time.sleep(1)
-                        continue
-                    yield False
-                    return
-                yield True
-                return
+        with deploy_lock(root, shared=False, wait=wait) as held:
+            yield held
 
     def log(self, step: str, outcome: str, **fields: object) -> None:
         print(json.dumps({"component": "praxis_deploy", "run_id": self.run_id, "step": step,
