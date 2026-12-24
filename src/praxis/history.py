@@ -6,10 +6,16 @@ from datetime import date, datetime
 
 from praxis.ledger import Ledger
 
-#: A row without what says nothing about a decision: its call receipts and its lease. A step's `run` is the
-#: claim's token too.
-ROWS = """SELECT to_jsonb(l) - ARRAY['receipt','claim_token','holder','lease_until'] AS item
-    FROM praxis.issue_ledger l ORDER BY repo,issue"""
+#: What a decision was and what it was decided from, by name: evidence holds receipts, claim tokens and other
+#: things of the machine, and a field added to it later stays out of the file until it is named here.
+ROWS = """SELECT jsonb_build_object('repo',repo,'issue',issue,'stage',stage,'lane',lane,'reason',reason,
+      'since',since,'done_at',done_at,'chain_error',chain_error,'pull',pull,'history',
+      (SELECT coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('stage',h->'stage','at',h->'at',
+        'reason',h->'reason','reason_code',h->'reason_code','verdict',h->'evidence'->'verdict',
+        'family',h->'evidence'->'family','passed',h->'evidence'->'passed',
+        'gate_reason_code',h->'evidence'->'gate_reason_code','gate_refusal',h->'evidence'->'gate_refusal'))
+        ORDER BY n),'[]'::jsonb) FROM jsonb_array_elements(history) WITH ORDINALITY steps(h,n))) AS item
+    FROM praxis.issue_ledger ORDER BY repo,issue"""
 _WRITTEN: list[date] = []
 
 
@@ -18,9 +24,6 @@ def publish(ledger: Ledger, url: str, write: Callable[[str, bytes], None], now: 
     day = ledger.calendar.day(now)
     if day in _WRITTEN:
         return
-    items = [row["item"] for row in ledger.execute(ROWS)]
-    for item in items:
-        item["history"] = [{k: v for k, v in step.items() if k != "run"} for step in item["history"]]
-    lines = [json.dumps(item, ensure_ascii=False) for item in items]
+    lines = [json.dumps(row["item"], ensure_ascii=False) for row in ledger.execute(ROWS)]
     write(url, "".join(line + "\n" for line in lines).encode())
     _WRITTEN[:] = [day]

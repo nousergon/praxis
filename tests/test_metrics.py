@@ -163,15 +163,15 @@ def test_each_page_finding_names_its_condition_so_alerts_do_not_fold_into_one(le
     assert {f["condition"] for f in findings} == {"intake", "stalled", "parked"}
 
 
-def test_the_published_history_misses_a_decision_or_carries_a_lease(ledger: Ledger) -> None:
+def test_the_published_history_misses_a_decision_or_carries_a_token(ledger: Ledger) -> None:
     """A reader without the database replays Praxis's decisions from this file, so an item or a step that
     is not in it would never be compared; a claim's token has no business outside the database."""
     history._WRITTEN.clear()  # pyright: ignore[reportPrivateUsage]
     for number in (1, 2):
         ledger.admit(issue(number))
     claim = _must_claim(ledger, item="example/project#1")
-    ledger.advance(claim, "drafted", head="a" * 40)
-    ledger.advance(claim, "needs_fix", reason="spec_blocked: \u2028 x")
+    ledger.advance(claim, "drafted", head="a" * 40, evidence={"receipt": "secret", "later": {"x": "secret"}})
+    ledger.advance(claim, "needs_fix", reason="spec_blocked: \u2028 x", evidence={"verdict": "fail"})
     store, now = Store({}), datetime.now(UTC)
     spec: MetricsSpec = {**SPEC, "history": f"{STORE}history.jsonl"}
     writes: list[str] = []
@@ -186,12 +186,12 @@ def test_the_published_history_misses_a_decision_or_carries_a_lease(ledger: Ledg
         metrics.tick(spec, {}, ledger, write, publish, meters={}, reports={}, now=now)
     assert writes.count(f"{STORE}history.jsonl") == 1
     text = store.files[f"{STORE}history.jsonl"].decode()
-    assert claim.token and claim.token not in text
+    assert claim.token and claim.token not in text and "secret" not in text
     rows = [json.loads(line) for line in text.split("\n") if line]
     stored = [ledger.get("example/project", n)["history"] for n in (1, 2)]
-    kept = [[{k: v for k, v in step.items() if k != "run"} for step in steps] for steps in stored]
-    assert [(row["issue"], row["history"]) for row in rows] == [(1, kept[0]), (2, kept[1])]
-    assert not {"receipt", "claim_token", "holder", "lease_until"} & rows[0].keys()
+    decided = [[(h["stage"], h["at"], h.get("reason")) for h in steps] for steps in stored]
+    assert [[(h["stage"], h["at"], h.get("reason")) for h in row["history"]] for row in rows] == decided
+    assert [row["issue"] for row in rows] == [1, 2] and rows[0]["history"][-1]["verdict"] == "fail"
 
 
 def test_the_needs_fix_count_is_one_per_item_at_needs_fix(ledger: Ledger) -> None:
