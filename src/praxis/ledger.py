@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from praxis.github import UNAPPROVED_MERGE, HoldUnconfirmed
 from praxis.issue_spec import ClaimRefusal
 from praxis.models import marks, words
-from praxis.process import REMOTE_REJECTED, failure_tail, masked
+from praxis.process import REMOTE_REJECTED, failure_tail, identity_alive, masked, process_identity
 from praxis.records import (
     COMPLEXITIES,
     DONE_REFUSAL,
@@ -685,6 +685,7 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS replacement text;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_notice text;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_unlabelled text;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_paged text;
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS claimed_by text NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS runner_metrics jsonb;
@@ -1195,7 +1196,8 @@ class Ledger:
               author_families: tuple[str, ...] = (),
               others: tuple[Mapping[str, Any], ...] = (), retry_own: bool = False,
               before: tuple[Mapping[str, Any], ...] = (),
-              passed: Mapping[str, str] | None = None, tracker_key: str | None = None) -> Claim | None:
+              passed: Mapping[str, str] | None = None, tracker_key: str | None = None,
+              worker: str | None = None) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
         item whose specification lists its marks and names none of them: an item admitted before
         marking says nothing about itself, so it waits for intake to refresh it (fail closed).
@@ -1228,7 +1230,11 @@ class Ledger:
         With `tracker_key` (`issue_spec.tracker_key` of the configured tracker), only that tracker's
         rows are claimed, ready and agent job alike: a row admitted under a former tracker stays as
         history and is never drafted. An adopted pull request is keyed by its own repository, so it
-        is not filtered."""
+        is not filtered.
+
+        The claim records the process holding it (`claimed_by`: `worker`, by default this process's
+        `process.process_identity`), so a claim whose process is gone is released at once
+        (`release_orphans`), never left holding its files until its lease expires."""
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
             raise ValueError("invalid lease duration")
         if not (complexities or jobs) or not {*complexities, *jobs} <= set(COMPLEXITIES):
@@ -1251,7 +1257,7 @@ class Ledger:
 
         sql = ("""
             WITH claimed AS (UPDATE praxis.issue_ledger SET stage='claimed',holder=%s,claim_token=%s,
-              lease_until=now()+%s*interval '1 second',updated_at=now(),done_at=NULL,
+              claimed_by=%s,lease_until=now()+%s*interval '1 second',updated_at=now(),done_at=NULL,
               history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now(),
                 'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """)
                 || CASE WHEN %s::jsonb IS NULL THEN '{}'::jsonb
@@ -1292,7 +1298,8 @@ class Ledger:
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""")
         recorded = Json(dict(passed)) if passed else None
-        params = (ENGINE, token, lease_seconds, recorded, recorded, ENGINE, adopting, *COUNTED,
+        holding = process_identity() if worker is None else worker
+        params = (ENGINE, token, holding, lease_seconds, recorded, recorded, ENGINE, adopting, *COUNTED,
              lane, retry_own, rows,
              *own(complexities), ahead, *COUNTED, *own(jobs), adopting, list(author_families),
              list(adopt_review_free), Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
@@ -1329,6 +1336,61 @@ class Ledger:
                                  claim.job, claim.repo, claim.issue, ENGINE, claim.token, ENGINE))
         if not rows:
             raise LostLease("claim lost, expired, or already past drafting")
+
+    def orphaned_claims(self, alive: Callable[[str], bool | None] = identity_alive) -> list[dict[str, Any]]:
+        """Read only: each live claim whose holding process (`claimed_by`) `alive` finds gone. A
+        claim recorded with no holder, or one on another machine, is never judged gone."""
+        rows = self._execute("""
+            SELECT repo,issue,stage,claim_token,claimed_by FROM praxis.issue_ledger
+            WHERE engine=%s AND holder=%s AND claim_token<>'' AND claimed_by<>'' AND stage=ANY(%s)
+              AND lease_until>now() ORDER BY repo,issue""", (ENGINE, ENGINE, list(ACTIVE)))
+        return [row for row in rows if alive(str(row["claimed_by"])) is False]
+
+    def release_orphans(self, alive: Callable[[str], bool | None] = identity_alive) -> list[str]:
+        """Release every claim whose holding process is gone (`orphaned_claims`: a worker stopped
+        or killed mid-item, as a restart that did not drain left seven on 2026-12-24), at once
+        rather than at lease expiry, when it would park for a person and meanwhile hold its files.
+        Each goes back where it was claimed from, as a runner fault (`RUNNER_FAILED`, never counted
+        against the item or its drafter), its history naming why and which process held it; an
+        agent job to needs_fix with its own instruction. A reviewed draft whose landing had already
+        recorded its intent may have opened a pull request: it parks as an uncertain landing
+        (`reconcile`), which `resolve_landings` settles by branch. The spend hold is dropped.
+        Returns each released item as `<repo>#<issue> <stage>`."""
+        released: list[str] = []
+        for row in self.orphaned_claims(alive):
+            stage = str(row["stage"])
+            gone = (f"{RUNNER_FAILED}{stage}: worker gone: the process holding the claim stopped "
+                    "before the item finished; released uncounted")
+            landing = f"worker gone mid-landing{LANDING_UNCERTAIN}"
+            rows = self._execute("""
+                WITH released AS (UPDATE praxis.issue_ledger l SET
+                  stage=CASE WHEN o.landing OR o.job THEN 'needs_fix' ELSE 'ready' END,
+                  reason=CASE WHEN o.landing THEN %s WHEN o.job THEN l.reason ELSE %s END,
+                  holder='',claim_token='',lease_until=NULL,hold_usd=0,updated_at=now(),since=now(),
+                  done_at=CASE WHEN o.landing OR o.job THEN now() END,
+                  history=l.history || jsonb_build_array(jsonb_build_object(
+                    'stage',CASE WHEN o.landing OR o.job THEN 'needs_fix' ELSE 'ready' END,
+                    'at',now(),'reason',CASE WHEN o.landing THEN %s ELSE %s END,'run',l.claim_token,
+                    'worker',l.claimed_by,'from',l.stage)
+                    || CASE WHEN o.landing THEN jsonb_build_object('reason_code','reconcile')
+                       ELSE '{}'::jsonb END)
+                FROM (SELECT repo,issue,claim_token AS token,
+                    stage='reviewed' AND receipt ? 'branch' AND NOT receipt ? 'pull'
+                      AND receipt->>'run'=claim_token AS landing,
+                    starts_with(reason,%s) AS job
+                  FROM praxis.issue_ledger WHERE repo=%s AND issue=%s) o
+                WHERE l.repo=o.repo AND l.issue=o.issue AND l.engine=%s AND l.holder=%s
+                  AND l.claim_token=%s AND l.claimed_by=%s AND l.stage=%s AND l.lease_until>now()
+                RETURNING o.token,l.stage), observed AS (
+                  UPDATE praxis.runs SET outcome='released',reason=%s,updated_at=now(),
+                    ended_at=coalesce(ended_at,now())
+                  WHERE run_id IN (SELECT token FROM released) RETURNING run_id)
+                SELECT stage FROM released""",
+                (landing, gone, landing, gone, TO_AGENT, row["repo"], row["issue"], ENGINE, ENGINE,
+                 row["claim_token"], row["claimed_by"], stage, gone))
+            if rows:
+                released.append(f"{row['repo']}#{row['issue']} {stage}")
+        return released
 
     def leased_tokens(self) -> frozenset[str]:
         """Live worktree tokens across engines: the claim pick's `UNLEASED` test, negated."""

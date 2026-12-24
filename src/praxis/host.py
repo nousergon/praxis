@@ -1140,13 +1140,29 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     (`pass_seconds`) and beat each minute. SIGTERM stops every slot
     after its item in hand, beating while they drain. Its record names the configuration file this
     process started from, resolved through any link once (`release`), so a deployer can tell an
-    older process still running from the release it linked since."""
+    older process still running from the release it linked since.
+
+    It reads only that resolved file, never the link again: a deploy relinks `current` before it
+    restarts the worker, and a loop that re-read the link loaded the next release's configuration,
+    which this release may refuse. Whatever ends the loop, a stop or a raise, the slots drain
+    before serve exits (`drain`): under `KillMode=mixed` systemd kills every process left the
+    moment serve's own exits, so an exit before the drain kills each slot's item in hand
+    (2026-12-24: a deploy's stop killed seven claimed items' slots in the same second). Before any
+    slot starts, every claim whose holding process is gone is released (`Ledger.release_orphans`),
+    so an item a killed generation held never waits for its lease."""
+    release = os.path.realpath(path)
+    path = Path(release)
     config = load(path)
     if refused := protection_refusals(config):
         log("praxis-startup", "protection", json.dumps(refused), "praxis-serve")
         raise Refusal("; ".join(refused))
     os.environ[DSN_ENV] = dsn(config)
-    release = os.path.realpath(path)
+    try:
+        released = Ledger(dsn(config)).release_orphans()
+        said = f"released {len(released)}" + (": " + ", ".join(released) if released else "")
+    except Exception as exc:  # noqa: BLE001 - every slot's pass releases them too; never blocks a start.
+        said = "error: " + failure_summary(exc)
+    log("praxis-startup", "release_orphans", said, "praxis-serve")
     # Before the first record, so the `health --ready` a deploy judges this generation by has
     # already seen every checkout's helper rewritten and resolved on this unit's PATH.
     helpers = heal_helpers(config)
@@ -1176,56 +1192,67 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                                "failed_ticks": failed_ticks, "draining": False, "next_pass_at": next_pass,
                                "credential_helpers": helpers})
 
-    while not STOP.is_set():
-        config = load(path)
-        document = json.loads(publish(config, path).read_text())
-        lanes = dict(enumerate(configured_slots(document.get("slots", {}), max_per_lane=MAX_SLOTS_PER_LANE)))
-        held = start_workers(lanes, processes, started, size_mib=document.get("slot_memory_mib"),
-                             room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS, spawn=start)
-        workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
-        # Before the tick, so this generation is live the moment its workers start: a deploy's
-        # `health --ready` never waits on intake (2026-12-22: a first tick of two minutes and more
-        # left the previous generation's record in place past the health window, twice).
-        snapshot(config, lanes, held)
-        now = time.time()
-        full = (grid := now // TICK_SECONDS) > last_tick
-        if full or (next_pass is not None and now >= next_pass):
-            if full:
-                helpers = heal_helpers(config)
-            snapshot(config, lanes, held, tick_started_at=time.time())
-            try:
-                # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
-                with beating(written, LOOP_SECONDS):
-                    report = tick(config, document, processes, lanes, steps=full)
-                outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
-            except Exception as exc:
-                trace = masked("".join(traceback.format_exception(exc)))
-                logging.getLogger(__name__).exception(
-                    "Serve tick %d failed\n%s", int(grid), trace, exc_info=False,
-                )
-                report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
-            if report["outcome"] == "ok":
-                progress_at, failed_ticks = time.time(), 0
-            else:
-                failed_ticks += 1
-            interval = pass_seconds(config, report, interval)
-            next_pass = None if interval is None else time.time() + interval
-            log(f"praxis-tick:{int(grid)}" if full else f"praxis-pass:{int(now)}", "intake", outcome,
-                "praxis-serve")
-            if full:
-                last_tick = grid
+    try:
+        while not STOP.is_set():
+            config = load(path)
+            document = json.loads(publish(config, path).read_text())
+            lanes = dict(enumerate(configured_slots(document.get("slots", {}),
+                                                    max_per_lane=MAX_SLOTS_PER_LANE)))
+            held = start_workers(lanes, processes, started, size_mib=document.get("slot_memory_mib"),
+                                 room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS,
+                                 spawn=start)
+            workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
+            # Before the tick, so this generation is live the moment its workers start: a deploy's
+            # `health --ready` never waits on intake (2026-12-22: a first tick of two minutes and more
+            # left the previous generation's record in place past the health window, twice).
             snapshot(config, lanes, held)
-        STOP.wait(LOOP_SECONDS)
+            now = time.time()
+            full = (grid := now // TICK_SECONDS) > last_tick
+            if full or (next_pass is not None and now >= next_pass):
+                if full:
+                    helpers = heal_helpers(config)
+                snapshot(config, lanes, held, tick_started_at=time.time())
+                try:
+                    # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
+                    with beating(written, LOOP_SECONDS):
+                        report = tick(config, document, processes, lanes, steps=full)
+                    outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
+                except Exception as exc:
+                    trace = masked("".join(traceback.format_exception(exc)))
+                    logging.getLogger(__name__).exception(
+                        "Serve tick %d failed\n%s", int(grid), trace, exc_info=False,
+                    )
+                    report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
+                if report["outcome"] == "ok":
+                    progress_at, failed_ticks = time.time(), 0
+                else:
+                    failed_ticks += 1
+                interval = pass_seconds(config, report, interval)
+                next_pass = None if interval is None else time.time() + interval
+                log(f"praxis-tick:{int(grid)}" if full else f"praxis-pass:{int(now)}", "intake", outcome,
+                    "praxis-serve")
+                if full:
+                    last_tick = grid
+                snapshot(config, lanes, held)
+            STOP.wait(LOOP_SECONDS)
+    finally:
+        # Every exit drains, a raise included: the raise propagates once no slot is left.
+        drain(processes, lambda alive: written.write(config, {
+            "release": release, "workers": workers, "alive": alive, "progress_at": progress_at,
+            "failed_ticks": failed_ticks, "draining": True, "credential_helpers": helpers}))
+    return 0
+
+
+def drain(processes: Mapping[int, subprocess.Popen[bytes]], beat: Callable[[int], None]) -> None:
+    """Ask every running slot to stop after its item in hand (SIGTERM), then wait until none runs,
+    calling `beat` with how many still run each loop, so a long item in hand never reads as a dead
+    service. The one way serve stops its slots."""
     for process in processes.values():
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
-    # Draining keeps the record fresh, so a long item in hand never reads as a dead service.
     while alive := sum(process.poll() is None for process in processes.values()):
-        written.write(config, {"release": release, "workers": workers, "alive": alive,
-                               "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": True,
-                               "credential_helpers": helpers})
+        beat(alive)
         time.sleep(LOOP_SECONDS)
-    return 0
 
 
 #: The unclaimable report's bound, so an operator can paste it whole (`unclaimable`).

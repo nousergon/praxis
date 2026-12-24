@@ -22,8 +22,8 @@ from typing import Any, ClassVar, cast
 import pytest
 import yaml
 from nousergon_lib.github_app import CredentialConfig
+from test_runner_ledger import issue, waiting
 from test_runner_ledger import ledger as ledger
-from test_runner_ledger import waiting
 
 from praxis import adapters, gate, host, metrics, run
 from praxis.adapters import checkout
@@ -657,6 +657,124 @@ def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Led
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     assert host.serve(path, spawn=cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)) == 0
     return passes
+
+
+class DrainingSlot(FakeSlot):
+    """A slot that finishes its item in hand over three polls after SIGTERM; serve's own exit before
+    then is what systemd's `KillMode=mixed` turns into a SIGKILL of the slot."""
+
+    def __init__(self, events: list[str]) -> None:
+        super().__init__()
+        self.events, self.left = events, 3
+
+    def poll(self) -> int | None:
+        if signal.SIGTERM not in self.signals:
+            return None
+        self.left -= 1
+        if self.left > 0:
+            return None
+        if self.left == 0:
+            self.events.append("slot exited")
+        return 0
+
+
+@pytest.mark.parametrize("ends", ["stop", "raise"])
+def test_a_stop_drains_running_slots_before_killing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, ends: str) -> None:
+    """2026-12-24: a deploy's stop of the worker logged "Stopping", then SIGKILL of every slot in the
+    same second, and seven claimed items were orphaned: under `KillMode=mixed` systemd kills what
+    is left the moment serve exits. The deploy relinks `current` before its restart, and serve
+    re-read its configuration through that link each loop, loading the next release's file. Serve
+    now reads only the file it started from, and every exit, a raise included, drains each slot
+    (SIGTERM, then wait) before serve itself exits."""
+    first = tmp_path / "r1"
+    first.mkdir()
+    config_file = write(first, {**CONFIG, "state_root": str(tmp_path / "state")})
+    link = tmp_path / "current"
+    link.symlink_to(first)
+    later = tmp_path / "r2"
+    later.mkdir()
+    (later / "config.yaml").write_text("unknown_key: true\n")  # the next release's file, refused here
+    clock = SimulatedClock(5.0)
+    events: list[str] = []
+    publish, published = host.publish, list[int]()
+
+    def relinking(config: host.HostConfigSpec, path: Path) -> Path:
+        published.append(1)
+        if len(published) == 2:  # the deploy relinks `current` while this serve still runs
+            link.unlink()
+            link.symlink_to(later)
+        if ends == "raise" and len(published) == 3:
+            raise OSError("state root unwritable")
+        return publish(config, path)
+
+    monkeypatch.setattr(host, "time", clock)
+    monkeypatch.setattr(host, "STOP", SimulatedStop(clock, clock.now + 30))
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tick", lambda *_a, **_k: {"outcome": "ok"})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "publish", relinking)
+    slots: list[DrainingSlot] = []
+
+    def spawn(_slot: int, _lane: str) -> DrainingSlot:
+        slots.append(DrainingSlot(events))
+        return slots[-1]
+
+    started = cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)
+    if ends == "raise":
+        with pytest.raises(OSError):
+            host.serve(link / config_file.name, spawn=started)
+    else:
+        assert host.serve(link / config_file.name, spawn=started) == 0
+    events.append("serve exited")
+    assert slots and all(slot.signals == [signal.SIGTERM] for slot in slots)
+    assert events == ["slot exited"] * len(slots) + ["serve exited"]
+    record = json.loads((tmp_path / "state" / "serve.json").read_text())
+    assert record["draining"] is True and record["release"] == str(config_file.resolve())
+
+
+def test_serve_start_requeues_claims_of_a_worker_that_no_longer_runs(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """2026-12-24: seven items claimed by a killed generation's slots kept live leases (8460 s) that no
+    worker served: each would park for a person at lease expiry and meanwhile held its files, so other
+    items read "files busy". Each claim records the process holding it; serve's start releases every
+    claim whose process is gone, uncounted, with a history entry naming why and which process held
+    it. A landing that recorded its intent parks as uncertain, for `resolve_landings` to find by
+    branch. A claim whose process still runs is left alone."""
+    from praxis.ledger import COUNTED, FAILURES, LANDING_UNCERTAIN, RUNNER_FAILED
+    from praxis.process import process_identity
+    machine = process_identity().split(":")[0]
+    assert machine, "this test needs a readable machine and boot id"
+    gone = f"{machine}:an-earlier-boot:4242:1"
+    head = "a" * 40
+    for number in (1, 2, 3):
+        ledger.admit(issue(number))
+    ledger.claim(8460, item="example/project#1", worker=gone)
+    landing = ledger.claim(8460, item="example/project#2", worker=gone)
+    assert landing is not None
+    ledger.advance(landing, "drafted", head=head)
+    ledger.advance(landing, "reviewed", head=head)
+    ledger.intend_landing(landing, head=head, intent={"repo": "example/project", "branch": "work/x",
+                                                      "target": "main"})
+    assert ledger.claim(8460, item="example/project#3") is not None  # this process: still running
+    clock = SimulatedClock(5.0)
+    monkeypatch.setattr(host, "time", clock)
+    monkeypatch.setattr(host, "STOP", SimulatedStop(clock, clock.now))
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    assert host.serve(write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})) == 0
+    first, second, third = (ledger.get("example/project", n) for n in (1, 2, 3))
+    assert (first["stage"], first["holder"], first["lease_until"]) == ("ready", "", None)
+    entry = first["history"][-1]
+    assert entry["reason"].startswith(f"{RUNNER_FAILED}claimed: worker gone") and entry["worker"] == gone
+    assert ledger.execute("SELECT " + FAILURES + " AS f FROM praxis.issue_ledger WHERE issue=1",
+                          COUNTED)[0]["f"] == []
+    assert (second["stage"], second["history"][-1]["reason_code"]) == ("needs_fix", "reconcile")
+    assert LANDING_UNCERTAIN in second["reason"]
+    assert third["stage"] == "claimed"
+    assert ledger.orphaned_claims() == []
 
 
 def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes(

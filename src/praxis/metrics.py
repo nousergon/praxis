@@ -360,6 +360,13 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         detail["setup_holds_1h"] = f"Newest: {holds[0][:400]}."
     waits = rows("waits", ENGINE, ENGINE)[0]
     out["claims_past_lease"] = waits["past_lease"]
+    # Working items whose holding process is gone (`Ledger.orphaned_claims`): serve and every slot
+    # release them at once, so any left here means that release is not running.
+    orphans = ledger.orphaned_claims()
+    out["claims_without_worker"] = len(orphans)
+    if orphans:
+        detail["claims_without_worker"] = ", ".join(
+            f"{r['repo']}#{r['issue']} ({r['stage']})" for r in orphans[:5]) + "."
     queue = rows("queue", ENGINE, tracker_key, tracker_key)[0]
     timeline = rows("queue_timeline", ENGINE, tracker_key, tracker_key)
     ready, flying = int(cast(int, queue["ready"])), int(cast(int, queue["in_flight"]))

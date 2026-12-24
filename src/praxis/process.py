@@ -580,3 +580,49 @@ def work(cycle: Callable[[], str | Rested], *, lane: str, stop: Callable[[], boo
             rest = max(rest or 0.0, until - clock())
         if outcome in PAUSES or until is not None:
             wait(rest)
+
+
+#: Where Linux names this machine and this boot, and each process's start time (`proc(5)`).
+MACHINE_ID, BOOT_ID, PROC = Path("/etc/machine-id"), Path("/proc/sys/kernel/random/boot_id"), Path("/proc")
+
+
+def _started(pid: int, proc: Path = PROC) -> str | None:
+    """A process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), or None when no
+    such process runs or its stat is unreadable. With the boot, it tells a pid's process from any
+    later one that reuses the number."""
+    try:
+        stat = (proc / str(pid) / "stat").read_text()
+    except OSError:
+        return None
+    fields = stat[stat.rfind(")") + 2:].split()
+    return fields[19] if len(fields) > 19 and fields[19].isdigit() else None
+
+
+def process_identity(pid: int | None = None, *, machine: Path = MACHINE_ID, boot: Path = BOOT_ID,
+                     proc: Path = PROC) -> str:
+    """`<machine id>:<boot id>:<pid>:<start time>` of process `pid` (this one by default), the
+    holder a claim records (`Ledger.claim`), or "" where any part is unreadable: such a claim is
+    never judged gone (`identity_alive`) and waits for its lease, as every claim did before."""
+    pid = os.getpid() if pid is None else pid
+    try:
+        parts = [machine.read_text().strip(), boot.read_text().strip(), str(pid), _started(pid, proc)]
+    except OSError:
+        return ""
+    return ":".join(cast(list[str], parts)) if all(parts) else ""
+
+
+def identity_alive(identity: str, *, machine: Path = MACHINE_ID, boot: Path = BOOT_ID,
+                   proc: Path = PROC) -> bool | None:
+    """Whether the process `identity` (`process_identity`) still runs: False only when provably
+    gone, on this machine (another boot, or no process with that pid and start time now); None when
+    it cannot be known here (another machine, an unreadable or empty identity), never gone."""
+    held = identity.split(":")
+    if len(held) != 4 or not held[2].isdigit():
+        return None
+    try:
+        here, now = machine.read_text().strip(), boot.read_text().strip()
+    except OSError:
+        return None
+    if not here or held[0] != here:
+        return None
+    return held[1] == now and _started(int(held[2]), proc) == held[3]

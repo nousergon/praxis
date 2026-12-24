@@ -18,7 +18,7 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, NotRequired, TypedDict, TypeGuard, assert_never
+from typing import Any, Literal, NotRequired, TypedDict, TypeGuard, assert_never, cast
 from urllib.error import URLError
 
 from markdown_it import MarkdownIt
@@ -2121,7 +2121,8 @@ MERGE_TREE_GIT = (2, 38)
 def followed_to(receipt: Mapping[str, Any], head: str) -> bool:
     """Pure. Whether the receipt records `head` as an update merge it followed (`Ledger._follow_head`)."""
     moves = receipt.get("followed")
-    return isinstance(moves, list) and any(_is_dict(move) and move.get("to") == head for move in moves)
+    return isinstance(moves, list) and any(
+        _is_dict(move) and move.get("to") == head for move in cast(list[object], moves))
 
 
 def follow_update(transport: GitHubTransport, git: Callable[..., str] | None, *, repo: str, pull: int,

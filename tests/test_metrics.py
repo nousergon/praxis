@@ -262,6 +262,27 @@ def test_a_stale_billing_reading_is_unmeasured_not_spent(ledger: Ledger) -> None
     assert keys(conditions, fresh) == ["praxis-all-lanes-spent"]
 
 
+def test_working_items_with_no_live_worker_fire_a_condition(ledger: Ledger) -> None:
+    """2026-12-24: seven items were left claimed by slots a deploy's stop killed, and nothing paged
+    until each lease would have expired hours later. A working item whose holding process is gone
+    is a fact the pass measures, and the packaged `claim-without-worker` condition pages it naming
+    the item; a claim whose process runs is not counted."""
+    from praxis.process import process_identity
+    ledger.execute(metrics.SCHEMA)
+    machine = process_identity().split(":")[0]
+    assert machine, "this test needs a readable machine and boot id"
+    for number in (1, 2):
+        ledger.admit(issue(number))
+    ledger.claim(8460, item="example/project#1", worker=f"{machine}:an-earlier-boot:4242:1")
+    ledger.claim(8460, item="example/project#2")
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["claims_without_worker"] == 1
+    assert detail["claims_without_worker"] == "example/project#1 (claimed)."
+    conditions = {"claim-without-worker": default_conditions()["claim-without-worker"]}
+    assert keys(conditions, found) == ["claim-without-worker"]
+    assert keys(conditions, {**found, "claims_without_worker": 0}) == []
+
+
 def test_a_parked_agent_job_pages_its_inner_code_when_declared_else_agent_job_failed() -> None:
     conditions = declared({
         "spec_blocked": {"metric": "needs_fix_24h", "match": "^(agent_job_failed:)?spec_blocked$",

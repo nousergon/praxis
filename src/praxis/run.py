@@ -1033,6 +1033,9 @@ class Runner:
             drain(self.ledger, self.trace_spool)
         self.store_gate_runs()
         self.ledger.recover()
+        # A slot that died while serve lived (killed, out of memory) left its claim held: released
+        # now by the next pass of any slot, never at its lease's end.
+        self.ledger.release_orphans()
         rule = self.waived(datetime.now(UTC))
         self.record_policy(rule)
         names = list(dict.fromkeys(self.drafters + self.reviewers
