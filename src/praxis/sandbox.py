@@ -475,6 +475,13 @@ class RunRecord(BaseModel):
     statements: int | None = None
     covered_branches: int | None = None
     branches: int | None = None
+    #: Where a landing gate run's seconds went (`records.GatePhases`): one column per phase, null
+    #: where the phase did not run or the run is not a landing gate's.
+    install_seconds: float | None = None
+    ruff_seconds: float | None = None
+    basedpyright_seconds: float | None = None
+    pytest_seconds: float | None = None
+    environment_reused: bool | None = None
 
 
 def row(
@@ -488,9 +495,12 @@ def row(
     queue_seconds: float | None = None,
     placement: str = "",
     run_id: str | None = None,
+    phases: Mapping[str, object] | None = None,
 ) -> RunRecord:
-    """Build the observation. The record destination owns its environment names."""
+    """Build the observation. The record destination owns its environment names; a landing gate
+    run carries its `phases` (`records.GatePhases`, seconds by phase)."""
     result = outcome.result
+    spent = dict(phases or {})
     return RunRecord(
         run_id=run_id or uuid.uuid4().hex,
         observed_at=observed_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -513,7 +523,16 @@ def row(
         statements=_count(result.get("statements")),
         covered_branches=_count(result.get("covered_branches")),
         branches=_count(result.get("branches")),
+        install_seconds=_seconds(spent.get("install_s")),
+        ruff_seconds=_seconds(spent.get("ruff_s")),
+        basedpyright_seconds=_seconds(spent.get("basedpyright_s")),
+        pytest_seconds=_seconds(spent.get("pytest_s")),
+        environment_reused=reused if isinstance(reused := spent.get("environment_reused"), bool) else None,
     )
+
+
+def _seconds(value: object) -> float | None:
+    return round(float(value), 1) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 def _count(value: object) -> int | None:

@@ -1259,6 +1259,8 @@ class GitAdapters:
                 raise GateNotStarted(f"{summary}: {exc.detail}") from exc
             output, failed = exc.output, exc
         document = gate_document(output, failed.returncode)
+        if not isinstance(document, tuple):
+            self.times.phased(document.phases)  # The draft step's `draft_step` line splits its gate runs.
         if isinstance(document, GatePassed):
             return document  # Exit 0: `gate_document` returns a green document for no other status.
         if isinstance(document, GateVerdict):

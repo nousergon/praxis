@@ -652,11 +652,12 @@ def test_a_draft_deadline_reason_names_model_gate_wait_and_gate_run_seconds(
     the step's one `draft_step` line now account for the whole step (setup, model and its calls, the
     gate's count, permit wait and run, other tools, compaction, closing), the parts summing to the
     wall time within 1 s, the reason keeps its red/green suffix, and the ledger still counts it a
-    draft failure."""
+    draft failure. The gate's run is split by the phases its document reports (`records.GatePhases`)."""
     from praxis.ledger import code
     adapter, _, _ = repository
-    adapter.config["routes"]["example/project"]["check"] = _queued_gate(
-        1.0, red_document("FAILED tests/test_x.py::test_y"), 1)
+    document = {**json.loads(red_document("FAILED tests/test_x.py::test_y")),
+                "phases": {"install_s": 6.4, "ruff_s": 1.2, "pytest_s": 3.0, "environment_reused": True}}
+    adapter.config["routes"]["example/project"]["check"] = _queued_gate(1.0, json.dumps(document), 1)
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
     # A 4-second draft after its closing reserve: write (1 s), finish (1 s), the gate (1 s queued,
     # then red), and a last finish whose answer comes back past the deadline.
@@ -686,6 +687,10 @@ def test_a_draft_deadline_reason_names_model_gate_wait_and_gate_run_seconds(
     assert step["run_id"] == "test-run" and step["source"] == "praxis-draft"
     logged = dict(pair.split("=") for pair in step["outcome"].split())
     assert logged["checks_n"] == "1" and abs(float(logged["unaccounted_s"])) <= 1
+    assert {k: logged[k] for k in logged if k.startswith("checks_") and k[7:-2] in (
+        "install", "ruff", "basedpyright", "pytest")} == {
+        "checks_install_s": "6", "checks_ruff_s": "1", "checks_basedpyright_s": "0", "checks_pytest_s": "3"}
+    assert logged["checks_env_reused"] == "1"
 
 
 def test_time_waiting_for_the_gate_permit_does_not_count_against_the_draft_deadline(

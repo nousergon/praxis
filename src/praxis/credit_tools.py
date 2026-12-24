@@ -7,11 +7,14 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter  # A request's seconds, apart from the deadline clock tests replace.
-from typing import Any, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 
 from praxis.chat import RequestTooLarge, SpendLineReached
 from praxis.credit import CreditClosed
 from praxis.ledger import SPEND_LINE_STOP, SPEND_SHARE_WAIT
+
+if TYPE_CHECKING:
+    from praxis.records import GatePhases
 
 #: Leads the reason of a draft whose drafter ran out of the draft step's time, whatever its
 #: transport: the tool loop stops itself here, and a CLI session is killed at it (`send_back`). It
@@ -36,7 +39,9 @@ class StepTimes:
     starts, the model's requests (`model`, `calls`), the landing gate on each `run_checks` or finish
     (`checks`, its host permit wait and its run), every other tool call and loop check by name
     (`tools`), compaction, and the closing work after the drafter stops; `unaccounted` is the wall
-    time none of them holds. Its `fields` lead the deadline reason and make the step's one log line
+    time none of them holds. The gate's run is split again by the phases each run reports
+    (`gate_phases`: install, ruff, basedpyright, pytest), which are parts of it, never added to it.
+    Its `fields` lead the deadline reason and make the step's one log line
     (`adapters.GitAdapters.draft`), so a draft that ran out of time says whose time it was
     (2026-12-24: four drafts ran the whole 2100 s step, the reason and journal said nothing more)."""
 
@@ -47,12 +52,24 @@ class StepTimes:
     checks_reused: int = 0
     gate_wait: float = 0.0
     gate_run: float = 0.0
+    #: The gate runs' own phases (`records.GatePhases`), parts of `gate_run`: by phase, its seconds
+    #: summed over the step's runs; and how many runs reused their dependency environment.
+    gate_phases: dict[str, float] = field(default_factory=dict[str, float])
+    gate_reused: int = 0
     tools: dict[str, float] = field(default_factory=dict[str, float])
     compaction: float = 0.0
     close: float = 0.0
     wall: float = 0.0
     #: The backstop that stopped the draft (`CALL_BACKSTOP`, `REPEAT_BACKSTOP`), if one did.
     backstop: str = "none"
+
+    def phased(self, phases: GatePhases) -> None:
+        """Add one gate run's phases (`records.GatePhases`)."""
+        for name in ("install", "ruff", "basedpyright", "pytest"):
+            seconds = getattr(phases, f"{name}_s")
+            if seconds is not None:
+                self.gate_phases[name] = self.gate_phases.get(name, 0.0) + seconds
+        self.gate_reused += phases.environment_reused is True
 
     def tool(self, name: str, seconds: float) -> None:
         self.tools[name] = self.tools.get(name, 0.0) + seconds
@@ -66,6 +83,9 @@ class StepTimes:
         parts = [f"setup_s={self.setup:.0f}", f"model_s={self.model:.0f}", f"n_calls={self.calls}",
                  f"checks_n={self.checks}", f"checks_reused={self.checks_reused}",
                  f"checks_wait_s={self.gate_wait:.0f}", f"checks_run_s={self.gate_run:.0f}",
+                 *(f"checks_{name}_s={self.gate_phases.get(name, 0.0):.0f}"
+                   for name in ("install", "ruff", "basedpyright", "pytest")),
+                 f"checks_env_reused={self.gate_reused}",
                  f"tools_other_s={sum(self.tools.values()):.0f}",
                  *(f"{name}_s={seconds:.0f}" for name, seconds in sorted(self.tools.items())),
                  f"compact_s={self.compaction:.0f}", f"close_s={self.close:.0f}",

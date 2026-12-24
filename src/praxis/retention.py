@@ -11,9 +11,11 @@ worker process leaves its cycle report. Each pass removes, by fixed rules and ne
 - a claim worktree whose claim the ledger does not hold (`Ledger.leased_tokens`) and that is older
   than the runner's lease, through the release step a finished claim takes;
 - with every gate permit held (`gate.idle`), so no gate is running: uv's own `uv cache prune` once a
-  sweep day and fetched Pythons and run directories older than the configured age; and while the
-  whole gate cache is over its bound, in a fixed order until it is under, every leftover run
-  directory, uv's full reset (`uv cache clean`), then the fetched Pythons, each oldest first;
+  sweep day, every staging directory a killed environment build left, and fetched Pythons, run
+  directories and dependency environments older than the configured age; and while the whole gate
+  cache is over its bound, in a fixed order until it is under, every leftover run directory, the
+  dependency environments, uv's full reset (`uv cache clean`), then the fetched Pythons, each oldest
+  first;
 - each configured CLI home's session and log files (`CLI_LOGS`) older than that age;
 - once a sweep day, each routed checkout's unreachable Git objects older than that age, by Git's own
   `git gc --prune`, holding the checkout's lock the worker slots take for its Git commands;
@@ -38,7 +40,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from praxis.gate import PYTHON_INSTALLS, RUN_PREFIX, UV_CACHE, idle
+from praxis.gate import BUILD_PREFIX, ENVIRONMENTS, PYTHON_INSTALLS, RUN_PREFIX, UV_CACHE, idle
 from praxis.process import child_environment, failure_summary, locked
 
 #: The default `retention.max_age_days`: a fetched Python, a leftover gate run directory and a CLI
@@ -261,12 +263,15 @@ def discard(sweep: Sweep, kind: str, path: Path) -> None:
 def gate_cache(sweep: Sweep, cache: Path, permits: Path, slots: int, *, day: str, now: float,
                max_age: float, max_bytes: int, binary: Path, drain_seconds: float = 0.0) -> bool:
     """Bound the landing gate's whole cache (`gate.UV_CACHE`, `gate.PYTHON_INSTALLS`, the
-    `gate.RUN_PREFIX` run directories and anything else in it) to `max_bytes`, removing only while
-    no gate runs (`gate.idle`), when nothing in it is in use. Each pass runs uv's own
-    `uv cache prune` on the first pass of a sweep `day` and removes the fetched Pythons and leftover
-    run directories older than `max_age`. While the whole cache is over `max_bytes` it then frees,
-    in this fixed order and only until it is under: the leftover run directories, oldest first,
-    whatever their age; uv's full reset, `uv cache clean` (`uv cache prune` keeps every entry a lock
+    `gate.RUN_PREFIX` run directories, the `gate.ENVIRONMENTS` dependency environments and anything
+    else in it) to `max_bytes`, removing only while no gate runs (`gate.idle`), when nothing in it
+    is in use. Each pass runs uv's own `uv cache prune` on the first pass of a sweep `day`, removes
+    every staging directory a killed environment build left (`gate.BUILD_PREFIX`, never used), and
+    the fetched Pythons, leftover run directories and dependency environments older than `max_age`
+    (an environment's age is its last use). While the whole cache is over `max_bytes` it then frees,
+    in this fixed order and only until it is under: the leftover run directories, then the
+    dependency environments, each oldest first, whatever their age (the next gate rebuilds what it
+    needs); uv's full reset, `uv cache clean` (`uv cache prune` keeps every entry a lock
     references, so distinct versions accumulate; the next gate refetches what it needs, a download,
     never a failure); then the fetched Pythons, oldest first. Every entry is sized before the hold,
     each inode once in that order, so an entry's size is what removing it frees beyond the ones
@@ -297,10 +302,16 @@ def gate_cache(sweep: Sweep, cache: Path, permits: Path, slots: int, *, day: str
     runs = oldest(cache.glob(RUN_PREFIX + "*"))
     installs = oldest(entry for entry in (pythons.iterdir() if pythons.is_dir() else ())
                       if not entry.name.startswith("."))
-    sizes = {entry: disk_bytes(entry, seen) for entry in [*runs, *installs]}
+    built = list((cache / ENVIRONMENTS).iterdir()) if (cache / ENVIRONMENTS).is_dir() else []
+    staged = oldest(entry for entry in built if entry.name.startswith(BUILD_PREFIX))
+    environments = oldest(entry for entry in built if not entry.name.startswith(BUILD_PREFIX))
+    sizes = {entry: disk_bytes(entry, seen) for entry in [*runs, *staged, *environments, *installs]}
     before = uv_bytes + sum(sizes.values()) + disk_bytes(cache, seen)
-    aged = [(kind, entry) for kind, group in (("pythons", installs), ("gate_runs", runs))
-            for entry in group if older(entry, now, max_age)]
+    # A staging directory is never used (`gate.reusable`), so none outlives a pass without gates.
+    aged = [("environment_builds", entry) for entry in staged] + [
+        (kind, entry) for kind, group in (("pythons", installs), ("gate_runs", runs),
+                                          ("environments", environments))
+        for entry in group if older(entry, now, max_age)]
     over = before > max_bytes
     commands: list[str] = []
     moved: list[tuple[str, Path]] = []
@@ -311,6 +322,8 @@ def gate_cache(sweep: Sweep, cache: Path, permits: Path, slots: int, *, day: str
                 try:
                     trash.mkdir(exist_ok=True)
                     entry.rename(target)
+                except FileNotFoundError:
+                    return False  # gone since it was listed: its gate removed or published it
                 except OSError as exc:
                     sweep.errors.append(f"{kind}: {type(exc).__name__}")
                     return False
@@ -325,9 +338,10 @@ def gate_cache(sweep: Sweep, cache: Path, permits: Path, slots: int, *, day: str
                 if trashed(kind, entry):
                     left -= sizes[entry]
             gone = {entry for _kind, entry in aged}
-            for entry in runs:
-                if left > max_bytes and entry not in gone and trashed("gate_runs", entry):
-                    left -= sizes[entry]
+            for kind, group in (("gate_runs", runs), ("environments", environments)):
+                for entry in group:
+                    if left > max_bytes and entry not in gone and trashed(kind, entry):
+                        left -= sizes[entry]
             if left > max_bytes and uv_cache.is_dir() and uv(sweep, binary, uv_cache, "clean"):
                 commands.append("clean")
                 stamp.write_text(day)

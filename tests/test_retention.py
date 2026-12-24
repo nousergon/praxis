@@ -168,6 +168,31 @@ def test_a_gate_cache_over_its_bound_in_run_directories_is_freed(tmp_path: Path)
     assert found.freed == before - report["bytes_after"] > 0
 
 
+def test_reused_gate_environments_are_bounded_by_the_gate_cache_and_a_killed_build_never_stays(
+        tmp_path: Path) -> None:
+    """The gate's reusable dependency environments (`gate.ENVIRONMENTS`) live in its cache and are
+    bounded with it, never by a mechanism of their own: a staging directory a killed build left is
+    never used, so it goes on any pass with no gate running; an environment unused past the age
+    goes; over the bound, environments go oldest-used first, after the leftover run directories and
+    before uv's own cache and the Pythons."""
+    cache, permits = tmp_path / "gate-cache", tmp_path / "gate-permits"
+    envs = cache / gate.ENVIRONMENTS
+    _made(cache / gate.UV_CACHE / "wheels")
+    python = _made(cache / gate.PYTHON_INSTALLS / "cpython-3.13")
+    staged = _made(envs / (gate.BUILD_PREFIX + "x1"))
+    stale = aged(_made(envs / "a"), 8 * DAY)
+    older = aged(big(envs / "b"), 3600)
+    newer = aged(big(envs / "c"), 60)
+    (cache / retention.PRUNED_DAY).write_text("2026-12-24")
+    uv = fake_uv(tmp_path)
+    ran, found = bounded(cache, permits, uv, retention.GATE_CACHE_MAX_BYTES)
+    assert ran and not staged.exists() and not stale.exists() and older.is_dir() and newer.is_dir()
+    assert found.removed == {"environment_builds": 1, "environments": 1} and not found.errors
+    ran, found = bounded(cache, permits, uv, retention.disk_bytes(cache) - retention.disk_bytes(older))
+    assert ran and not older.exists() and newer.is_dir() and python.is_dir()
+    assert found.removed == {"environments": 1} and not (tmp_path / "uv.calls").exists()
+
+
 def test_a_gate_cache_still_over_its_bound_is_an_error(tmp_path: Path) -> None:
     """A pass that left the cache over its bound read as healthy. In order it removes every
     leftover run directory, resets uv's cache, then removes the fetched Pythons; what stays over

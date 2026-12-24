@@ -455,6 +455,24 @@ class Refused(BaseModel):
 
 
 
+Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+class GatePhases(BaseModel):
+    """Where a landing gate run's seconds went once it held its host permit (the wait is the run
+    record's `queue_seconds`): the draft's environment (`install_s`: its virtualenv, a reused or new
+    dependency environment, and the draft built into it), and each check by name. A phase that did
+    not run is null. `environment_reused` says whether the dependency environment was a reused one
+    (`gate.GateRunner.install`), null when none was made. The phases are parts of the run, so their
+    sum never exceeds it (2026-12-24: runs doubled under load and no record said which part)."""
+    model_config = CONTRACT
+    install_s: Seconds | None = None
+    ruff_s: Seconds | None = None
+    basedpyright_s: Seconds | None = None
+    pytest_s: Seconds | None = None
+    environment_reused: bool | None = None
+
+
 class GateVerdict(BaseModel):
     """A red landing gate's document (exit 1): the step that failed and what it found.
     `properties` is the SARIF property bag: a gate's own extras ride there and Praxis reads none."""
@@ -465,6 +483,7 @@ class GateVerdict(BaseModel):
     detail: str = ""
     locations: list[Location] = []
     properties: dict[str, object] = {}
+    phases: GatePhases = GatePhases()
 
 
 class GatePassed(BaseModel):
@@ -476,6 +495,7 @@ class GatePassed(BaseModel):
     #: The test modules the `tests` step ran green at this head: every test in them passed there.
     tests: list[RelativePath] = []
     properties: dict[str, object] = {}
+    phases: GatePhases = GatePhases()
 
 
 #: Why a gate's stdout proved no outcome (`adapters.gate_document`): it wrote no document, a document
@@ -513,6 +533,7 @@ class GateNoVerdict(BaseModel):
     could_not_run: Text
     reason: str
     reason_code: GateReasonCode | None = None
+    phases: GatePhases = GatePhases()
 
 
 #: A landing gate's whole stdout, told apart by its explicit `outcome` tag (a discriminated union,

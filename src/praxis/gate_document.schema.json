@@ -14,6 +14,16 @@
           "title": "Outcome",
           "type": "string"
         },
+        "phases": {
+          "$ref": "#/$defs/GatePhases",
+          "default": {
+            "basedpyright_s": null,
+            "environment_reused": null,
+            "install_s": null,
+            "pytest_s": null,
+            "ruff_s": null
+          }
+        },
         "reason": {
           "title": "Reason",
           "type": "string"
@@ -60,6 +70,16 @@
           "title": "Outcome",
           "type": "string"
         },
+        "phases": {
+          "$ref": "#/$defs/GatePhases",
+          "default": {
+            "basedpyright_s": null,
+            "environment_reused": null,
+            "install_s": null,
+            "pytest_s": null,
+            "ruff_s": null
+          }
+        },
         "properties": {
           "additionalProperties": true,
           "default": {},
@@ -90,6 +110,78 @@
         "steps"
       ],
       "title": "GatePassed",
+      "type": "object"
+    },
+    "GatePhases": {
+      "additionalProperties": false,
+      "description": "Where a landing gate run's seconds went once it held its host permit (the wait is the run\nrecord's `queue_seconds`): the draft's environment (`install_s`: its virtualenv, a reused or new\ndependency environment, and the draft built into it), and each check by name. A phase that did\nnot run is null. `environment_reused` says whether the dependency environment was a reused one\n(`gate.GateRunner.install`), null when none was made. The phases are parts of the run, so their\nsum never exceeds it (2026-12-24: runs doubled under load and no record said which part).",
+      "properties": {
+        "basedpyright_s": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Basedpyright S"
+        },
+        "environment_reused": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Environment Reused"
+        },
+        "install_s": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Install S"
+        },
+        "pytest_s": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pytest S"
+        },
+        "ruff_s": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ruff S"
+        }
+      },
+      "title": "GatePhases",
       "type": "object"
     },
     "GateVerdict": {
@@ -126,6 +218,16 @@
           "const": "red",
           "title": "Outcome",
           "type": "string"
+        },
+        "phases": {
+          "$ref": "#/$defs/GatePhases",
+          "default": {
+            "basedpyright_s": null,
+            "environment_reused": null,
+            "install_s": null,
+            "pytest_s": null,
+            "ruff_s": null
+          }
         },
         "properties": {
           "additionalProperties": true,
