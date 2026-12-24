@@ -37,7 +37,6 @@ unknown key is still a refusal.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import importlib
 import json
@@ -48,13 +47,14 @@ import subprocess
 import sys
 import time
 import urllib.request
-from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, TypedDict
 
 import yaml
+from nousergon_lib.host_release import deploy_lock, linked
 
 from praxis.process import (
     CHECKOUT,
@@ -462,10 +462,6 @@ class Activation:
         sync(root)
 
 
-def linked(link: Path) -> Path | None:
-    return link.resolve() if link.is_symlink() else None
-
-
 def download(url: str) -> bytes:
     with urllib.request.urlopen(url, timeout=60) as response:
         return bytes(response.read())
@@ -500,25 +496,12 @@ class Deployer:
     def spec(self) -> Deploy:
         return section(self.config)
 
-    @contextmanager
-    def locked(self, wait: float = LOCK_WAIT_SECONDS) -> Generator[bool]:
+    def locked(self, wait: float = LOCK_WAIT_SECONDS) -> AbstractContextManager[bool]:
         """Hold the host's deploy lock (`flock`, released when the process ends however it ends);
         yields False when another run kept it for `wait` seconds."""
         root = Path(self.spec["root"])
         root.mkdir(parents=True, exist_ok=True)
-        with (root / ".deploy.lock").open("a") as handle:
-            deadline = time.monotonic() + wait
-            while True:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    if time.monotonic() < deadline:
-                        time.sleep(1)
-                        continue
-                    yield False
-                    return
-                yield True
-                return
+        return deploy_lock(root, shared=False, wait=wait)
 
     def log(self, step: str, outcome: str, **fields: object) -> None:
         print(json.dumps({"component": "praxis_deploy", "run_id": self.run_id, "step": step,
