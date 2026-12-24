@@ -43,10 +43,12 @@ from praxis.process import (
     child_environment,
     failure_summary,
     failure_tail,
+    gate_run_fields,
     masked,
+    phase_line,
     release_tools,
 )
-from praxis.records import GATE_DOCUMENT, GATE_PHASES, GateHost, json_sequence
+from praxis.records import GATE_DOCUMENT, GateHost, json_sequence
 
 if TYPE_CHECKING:
     from praxis.records import GateReasonCode
@@ -1009,13 +1011,17 @@ class GateRunner:
 
     @contextmanager
     def phase(self, name: str) -> Generator[None, None, None]:
-        """Add the block's seconds to the run's `<name>_s` (`records.GatePhases`), however it ends."""
+        """Add the block's seconds to the run's `<name>_s` (`records.GatePhases`), however it ends,
+        and say on stderr as it starts and ends (`process.GATE_PHASE`), so a run killed inside it
+        still leaves its watcher the phases before it and this one's start."""
+        print(phase_line(name), file=sys.stderr, flush=True)
         started = monotonic()
         try:
             yield
         finally:
-            key = f"{name}_s"
-            self.phases[key] = round(cast(float, self.phases.get(key, 0.0)) + monotonic() - started, 3)
+            key, seconds = f"{name}_s", monotonic() - started
+            self.phases[key] = round(cast(float, self.phases.get(key, 0.0)) + seconds, 3)
+            print(phase_line(name, seconds), file=sys.stderr, flush=True)
 
     def run_checks(self, venv: Path, interpreter: Path, repository: Declared, lint: list[str],
                    typed: list[str], tests: list[str], *, whole: bool = False) -> Json | None:
@@ -1230,8 +1236,10 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
     outcome itself, so no landing-gate row is spooled. With `regenerated`, the files the run
     regenerates are written there (`GateRunner.regenerated`). Every document a started gate emits
     carries the run's `phases` (`records.GatePhases`), whatever its outcome, and the run writes one
-    `gate_run` line on stderr with them (`phase_fields`), keyed by its row's run id, so the host's
-    journal shows where a run's time went, a review's reproduction included."""
+    `gate_run` line on stderr with them (`process.gate_run_fields`), keyed by its row's run id, which
+    its watcher passes to the host's journal (`adapters.GateWatch`), so the journal shows where a
+    run's time went, a review's reproduction included. Each phase also says on stderr as it starts
+    and ends (`process.GATE_PHASE`), for a run killed before its document."""
     started = monotonic()
     if not re.fullmatch("[0-9a-f]{40}", base):
         return no_verdict("gate", "the gate needs the exact base commit", "gate_execution_failed")
@@ -1253,7 +1261,9 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
             if not reproduce:
                 spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=waited,
                       run_id=run_id)
-            log(run_id, "gate_run", phase_fields(document, seconds=monotonic() - started, waited=waited),
+            phased = cast(Json, document.get("phases") or {})
+            log(run_id, "gate_run", gate_run_fields(str(document["outcome"]), phased,
+                                                    run_s=monotonic() - started - waited, wait_s=waited),
                 "praxis-gate")
     except PermitWaitExpired as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
@@ -1284,19 +1294,6 @@ def spool(document: Json, settings: GateHost, *, head: str, base: str, seconds: 
                                  queue_seconds=waited, placement="box", run_id=run_id), Path(settings.spool))
     except (OSError, ValueError) as exc:
         print(f"praxis gate: test_gate_runs row not spooled ({type(exc).__name__})", file=sys.stderr)
-
-
-def phase_fields(document: Json, *, seconds: float, waited: float) -> str:
-    """Pure. A started gate run's `gate_run` line: its outcome, each phase's seconds
-    (`records.GatePhases`, `-` for one that did not run), its run's seconds and its permit wait,
-    in the `key=value` form of the draft step's line (`credit_tools.StepTimes.fields`)."""
-    phases = cast(Json, document.get("phases") or {})
-
-    def shown(value: object) -> str:
-        return f"{value:.1f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "-"
-    return " ".join([f"outcome={document['outcome']}",
-                     *(f"{name}_s={shown(phases.get(f'{name}_s'))}" for name in GATE_PHASES),
-                     f"run_s={seconds - waited:.1f}", f"wait_s={waited:.1f}"])
 
 
 def steps(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenerated: Path | None = None,

@@ -22,6 +22,7 @@ from pydantic import ValidationError
 import praxis
 from praxis.github import GitHubError
 from praxis.records import (
+    GATE_PHASES,
     HOST_FAULT_GATE_CODES,
     CredentialFailure,
     GateReasonCode,
@@ -262,6 +263,14 @@ class GateCouldNotRun(CommandFailed):
 GATE_STARTED = "praxis-gate: started"
 #: The gate's exit status when its host gave up queueing (EX_TEMPFAIL): it never started.
 GATE_NOT_STARTED = 75
+#: A started gate's progress on stderr, beside GATE_STARTED: `praxis-gate: phase <name> started` as a
+#: phase (`records.GATE_PHASES`) starts and `praxis-gate: phase <name> <seconds>` as it ends, written
+#: as each happens. The gate's document and its `gate_run` line come only once its checks return, so
+#: a gate killed at the step's deadline left no phase at all; its watcher (`adapters.GateWatch`)
+#: reads these instead (2026-12-24: a draft reported gate time with zero phase seconds).
+GATE_PHASE = re.compile(
+    r"praxis-gate: phase ({}) (started|[0-9]+(?:\.[0-9]+)?)".format("|".join(GATE_PHASES)))
+
 #: The environment variable that carries a step's end to its adapter: the wall-clock epoch at which
 #: the runner kills it, set once by the runner (`run.CommandAdapters.command`), since monotonic time
 #: does not cross processes. The adapter cuts every child before it (TEARDOWN_SECONDS).
@@ -664,3 +673,23 @@ def identity_alive(identity: str, *, machine: Path = MACHINE_ID, boot: Path = BO
     if not here or held[0] != here:
         return None
     return held[1] == now and _started(int(held[2]), proc) == held[3]
+
+
+def phase_line(name: str, seconds: float | None = None) -> str:
+    """Pure. A GATE_PHASE line: `name` started, or ended after `seconds`."""
+    return f"praxis-gate: phase {name} {'started' if seconds is None else f'{seconds:.3f}'}"
+
+
+def gate_run_fields(outcome: str, phases: Mapping[str, object], *, run_s: float, wait_s: float,
+                    timed_out: str = "") -> str:
+    """Pure. A gate run's one `gate_run` line: its outcome, each phase's seconds (`<name>_s` in
+    `phases`, `-` for one that did not run), its run's seconds and its permit wait, in the
+    `key=value` form of the draft step's line (`credit_tools.StepTimes.fields`). A run killed at
+    the deadline names the phase it was in (`timed_out`), whose seconds are those it had run."""
+
+    def shown(value: object) -> str:
+        return f"{value:.1f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "-"
+    return " ".join([f"outcome={outcome}",
+                     *(f"{name}_s={shown(phases.get(f'{name}_s'))}" for name in GATE_PHASES),
+                     f"run_s={run_s:.1f}", f"wait_s={wait_s:.1f}",
+                     *([f"timed_out={timed_out}"] if timed_out else [])])

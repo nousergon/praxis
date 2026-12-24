@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import re
@@ -56,6 +57,7 @@ from praxis.process import (
     CLOSING_SECONDS,
     CLOSING_SHARE,
     GATE_NOT_STARTED,
+    GATE_PHASE,
     GATE_STARTED,
     REFUSAL_CHARS,
     REGENERATED,
@@ -75,6 +77,7 @@ from praxis.process import (
     credential_event,
     failure_summary,
     failure_tail,
+    gate_run_fields,
     github_outage,
     helper_program,
     locked,
@@ -101,6 +104,7 @@ from praxis.records import (
     FileReceipt,
     GateNoVerdict,
     GatePassed,
+    GatePhases,
     GateReasonCode,
     GateRefusal,
     GateVerdict,
@@ -120,7 +124,7 @@ from praxis.records import (
     rubric_block,
     validated,
 )
-from praxis.run import unproven
+from praxis.run import LOG_KEYS, unproven
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import VERDICT_TOOL, OutputForm, cli_rows, cli_text, envelope, verdict_refusal
 from praxis.work_policy import load as load_work_policy
@@ -317,29 +321,74 @@ RED_CHARS = 20000
 GATE_POLL_SECONDS = 0.2
 
 
+@dataclasses.dataclass
+class GateWatch:
+    """What a running landing gate says on stderr besides its diagnostics: its start (GATE_STARTED),
+    each phase as it starts and ends (`process.GATE_PHASE`), and its one `gate_run` line, which is
+    passed on to this process's stderr as it arrives, so the runner forwards it to the host's
+    journal on every outcome (`run.forward_lines`). These lines never join the failure tail.
+    2026-12-24: the adapter kept a green gate's stderr nowhere, so its `gate_run` line was lost."""
+    submitted: float = dataclasses.field(default_factory=time.monotonic)
+    started: float | None = None
+    #: Each ended phase's seconds, summed over the run (`records.GatePhases`, keyed `<name>_s`).
+    ended: dict[str, float] = dataclasses.field(default_factory=dict[str, float])
+    #: The phase that started and has not ended: (its name, when its start was seen).
+    running: tuple[str, float] | None = None
+
+    def seen(self, line: bytes) -> bool:
+        """Whether `line` is one of the gate's progress lines, taken in."""
+        text = line.decode(errors="replace").strip()
+        if said := GATE_PHASE.fullmatch(text):
+            name, value = said.groups()
+            if value == "started":
+                self.running = (name, time.monotonic())
+            else:
+                self.ended[f"{name}_s"] = self.ended.get(f"{name}_s", 0.0) + float(value)
+                self.running = None
+            return True
+        try:
+            record: object = json.loads(text)
+        except ValueError:
+            return False
+        if (isinstance(record, dict) and frozenset(cast(dict[str, object], record)) == LOG_KEYS
+                and cast(dict[str, object], record)["step"] == "gate_run"):
+            print(text, file=sys.stderr, flush=True)
+            return True
+        return False
+
+    def killed(self, at: float) -> tuple[dict[str, float], str]:
+        """Pure. At a kill at `at`: the phases the run ended, with the one it was in counted for the
+        seconds it had run, and that phase's name ("" when it was between phases)."""
+        if self.running is None:
+            return dict(self.ended), ""
+        name, since = self.running
+        key = f"{name}_s"
+        return {**self.ended, key: self.ended.get(key, 0.0) + max(0.0, at - since)}, name
+
+
 def started_run(proc: subprocess.Popen[bytes], text: bytes, limit: float,
                 deadline: Callable[[float], float], queued: Callable[[str, float], None],
+                watch: GateWatch,
                 ) -> tuple[bytes, bytes]:
     """A gate's (stdout, stderr) bytes, its own `limit` charged from its GATE_STARTED line and the
     step's deadline over the whole run. Queued time counts only against the deadline: at the
     deadline a gate that has not started raises GateNotStarted, one that has raises TimeoutExpired.
     `deadline` answers the step's deadline given the seconds the gate has queued so far and not yet
     reported, since the step may grant permit wait back (`GitAdapters.extend`). `queued` gets the
-    host permit wait once, as (outcome, seconds), before the start is seen. The gate's process
-    group is killed before its output is collected, so a descendant holding a pipe cannot stall
-    the read."""
+    host permit wait once, as (outcome, seconds), before the start is seen. `watch` takes the
+    gate's progress lines (`GateWatch`). The gate's process group is killed before its output is
+    collected, however it ends, so a descendant holding a pipe cannot stall the read, and `watch`
+    holds all the gate said by then."""
     out: list[bytes] = []
     err: list[bytes] = []
-    started: list[float] = []
-    submitted = time.monotonic()
 
-    def read(stream: Iterable[bytes], into: list[bytes], watch: bool) -> None:
+    def read(stream: Iterable[bytes], into: list[bytes], watched: bool) -> None:
         for line in stream:
-            if watch and not started and line.strip() == GATE_STARTED.encode():
+            if watched and watch.started is None and line.strip() == GATE_STARTED.encode():
                 at = time.monotonic()
-                queued("ok", at - submitted)
-                started.append(at)
-            else:
+                queued("ok", at - watch.submitted)
+                watch.started = at
+            elif not (watched and watch.seen(line)):
                 into.append(line)
     readers = [threading.Thread(target=read, args=(proc.stdout, out, False), daemon=True),
                threading.Thread(target=read, args=(proc.stderr, err, True), daemon=True)]
@@ -349,24 +398,28 @@ def started_run(proc: subprocess.Popen[bytes], text: bytes, limit: float,
         with suppress(BrokenPipeError):
             proc.stdin.write(text)
         proc.stdin.close()
+    timed_out: subprocess.TimeoutExpired | None = None
     while True:
-        end = (min(deadline(0.0), started[0] + limit) if started
-               else deadline(time.monotonic() - submitted))
+        end = (min(deadline(0.0), watch.started + limit) if watch.started is not None
+               else deadline(time.monotonic() - watch.submitted))
         try:
             proc.wait(timeout=max(0.0, min(end - time.monotonic(), GATE_POLL_SECONDS)))
             break
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             if time.monotonic() < end:
                 continue
-            if not started:
-                queued("timeout", time.monotonic() - submitted)
+            if watch.started is None:
+                queued("timeout", time.monotonic() - watch.submitted)
                 raise GateNotStarted("the landing gate did not start before the step deadline") from None
-            raise
+            timed_out = exc
+            break
     kill_group(proc)
     for reader in readers:
         reader.join()
-    if not started and proc.returncode == GATE_NOT_STARTED:
-        queued("host gave up", time.monotonic() - submitted)
+    if timed_out is not None:
+        raise timed_out
+    if watch.started is None and proc.returncode == GATE_NOT_STARTED:
+        queued("host gave up", time.monotonic() - watch.submitted)
     return b"".join(out), b"".join(err)
 
 
@@ -948,12 +1001,12 @@ class GitAdapters:
 
     def command(self, argv: list[str], cwd: Path, text: str = "", *,
                 environment: dict[str, str] | None = None, timeout: float | None = None,
-                deadline: float | None = None, raw: bool = False) -> str:
+                deadline: float | None = None, raw: bool = False, watch: GateWatch | None = None) -> str:
         """`argv`'s stdout. With a `deadline` it is a landing gate: `timeout` runs from its start
-        line (`started_run`), never past the deadline. A gate and a `raw` command keep the child's
-        bytes, decoded with `os.fsdecode` and never newline-translated, so a path the output names
-        keeps a `\r` and a `-z`
-        listing splits on NUL exactly as the child wrote it; `raw` also leaves it unstripped."""
+        line (`started_run`), never past the deadline, and `watch` takes its progress. A gate and a
+        `raw` command keep the child's bytes, decoded with `os.fsdecode` and never newline-translated,
+        so a path the output names keeps a `\r` and a `-z` listing splits on NUL exactly as the
+        child wrote it; `raw` also leaves it unstripped."""
         binary = raw or deadline is not None
         # Its own limit, cut to the time left before `cutoff`, which falls before the runner kills
         # the step. The child leads its own process group, killed however the call ends, so no
@@ -973,7 +1026,7 @@ class GitAdapters:
                         if deadline is None else started_run(
                             proc, os.fsencode(text), own,
                             lambda pending: min(deadline, self.cutoff) + self.granted(pending),
-                            self.queued))
+                            self.queued, watch or GateWatch()))
                 finally:
                     kill_group(proc)
                 output, errors = (os.fsdecode(part) if isinstance(part, bytes) else part for part in got)
@@ -1245,10 +1298,15 @@ class GitAdapters:
         argv = [str(a).replace("{head}", head).replace("{base}", base)
                 .replace("{report_log}", str(report) if report else os.devnull) for a in route["check"]]
         argv += [argument for node in reproduce for argument in ("--reproduce", node)]
+        watch = GateWatch()
         try:
             output = self.command(argv, tree, timeout=self.timeout, deadline=self.deadline,
-                                  environment={REGENERATED: str(regenerated)} if regenerated else None)
+                                  environment={REGENERATED: str(regenerated)} if regenerated else None,
+                                  watch=watch)
             failed = CommandFailed(Path(argv[0]).name, 0, "")
+        except subprocess.TimeoutExpired:
+            self.killed_gate(watch)
+            raise
         except CommandFailed as exc:
             if exc.returncode == GATE_NOT_STARTED:
                 unstarted = gate_document(exc.output, exc.returncode)
@@ -1277,6 +1335,23 @@ class GitAdapters:
         raise GateCouldNotRun(failed.program, failed.returncode, led(lead, failed.detail),
                               gate_refusal=refused, reason_code=reason_code) from (
                                   failed if failed.returncode else None)
+
+    def killed_gate(self, watch: GateWatch) -> None:
+        """A started gate killed at its limit or the deadline wrote no document and no `gate_run`
+        line, so its watcher's account stands in for both: the phases it ended, and the one it was
+        in for the seconds it had run, count in the step's times (`StepTimes.phased`), and one
+        `gate_run` line (outcome `timeout`) names the phase it was in. 2026-12-24: such a run's
+        draft reported gate time with zero phase seconds."""
+        if watch.started is None:
+            return  # Cut before it ran: there was no gate run.
+        now = time.monotonic()
+        phases, running = watch.killed(now)
+        self.times.phased(GatePhases.model_validate(phases))
+        if self.run_id:
+            log(self.run_id, "gate_run", gate_run_fields("timeout", phases, run_s=now - watch.started,
+                                                         wait_s=watch.started - watch.submitted,
+                                                         timed_out=running or "between_phases"),
+                "praxis-" + self.step)
 
     def remaining(self) -> float:
         return max(1.0, self.deadline - time.monotonic())
