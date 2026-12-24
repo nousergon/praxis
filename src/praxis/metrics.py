@@ -20,6 +20,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as clock_time
+from itertools import takewhile
 from typing import Any, Protocol, cast
 
 from nousergon_lib import fleet_check_result
@@ -29,24 +30,30 @@ from praxis.budget import Meter, dollar_meter_current, own_calls_since
 from praxis.github import UNAPPROVED_MERGE
 from praxis.ledger import (
     AGENT_JOB_FAILED,
+    ANNOUNCED,
+    ANNOUNCED_ROW,
     ENGINE,
     FILES_BUSY,
     HOLD_UNCONFIRMED,
     IN_FLIGHT,
     ISSUE_STOPS,
+    MERGE_STATE_PARKS,
     OF_TRACKER,
     OWN_CALLS,
+    PERSON_PARKS,
     PROPOSAL_REFUSED,
     REASONS,
     SPEND_LINE_STOPPED,
     SPEND_SHARE_WAIT,
+    STOP_NOTICE_WINDOW,
+    WITHDRAWN,
     Ledger,
     code,
     own_calls_params,
     review_text,
 )
 from praxis.process import exception_name
-from praxis.records import METRICS, AlertCondition, MetricsSpec
+from praxis.records import COMPARISONS, METRICS, AlertCondition, MetricsSpec
 from praxis.sweep_day import run_headline
 
 Row = dict[str, Any]
@@ -56,10 +63,18 @@ SEVERITY = "critical"
 #: Needs_fix codes that mean the issue's specification failed, not the draft.
 SPECIFICATION_FAILURES = ("spec_blocked", "issue_unclear")
 PROPOSAL_REVIEW_REFUSED = "proposal-review-refused"
-#: The ready queue's floor: below it for long (`ready_low_minutes`) the track owner refills it.
-READY_FLOOR = 5
 #: How many of the newest finished items the success rates cover.
 SUCCESS_WINDOW = 20
+#: Every code an item stops or parks with for a person: a stop only a rewrite resolves, a park that
+#: waits on a person and a park about a pull request already opened or merged.
+STOP_CODES = tuple(dict.fromkeys((*ISSUE_STOPS, *PERSON_PARKS, *MERGE_STATE_PARKS)))
+#: The stops and parks that may have no notice home (`Ledger.stops` announces only `ANNOUNCED` codes
+#: on an `ANNOUNCED_ROW`): all of `STOP_CODES` but an unapproved merge, which pages through its own
+#: `unapproved_merges` condition.
+UNANNOUNCED_CODES = tuple(c for c in STOP_CODES if c != UNAPPROVED_MERGE)
+#: How many of the newest landings, stops and parks `same_reason_stop_run` reads; it bounds the read,
+#: never the alarm, which pages from a run of a few.
+STOP_RUN_SCAN = 50
 
 #: The sweep day's columns this pass owns (`praxis_<name>`); `record` alone writes them. The page's
 #: day rows show each but the structured ones (`UNPAGED`).
@@ -82,7 +97,9 @@ COLUMNS = {
 UNPAGED = frozenset({"disk_roots", "family", "alert_intake"})
 #: The alert keys paged and not yet cleared: current state, not a day's measure, so one table not keyed
 #: by day. `source` is the page's own (`<spec source>:<condition>`); `opened_at` is when it was first
-#: paged. Written only by `hold` (before a page) and `release` (claiming a clear).
+#: paged. Written only by `hold` (before a page) and `clear` (after the transport accepted the clear).
+#: It starts empty on install: no released version stored open alerts anywhere else (praxis#213
+#: introduces the first storage), so there is nothing to carry over.
 OPEN_TABLE = """CREATE TABLE IF NOT EXISTS praxis.alerts_open (
     key text PRIMARY KEY, source text NOT NULL, opened_at timestamptz NOT NULL);
 """
@@ -168,19 +185,36 @@ QUERIES = {
     "queue": """SELECT count(*) FILTER (WHERE stage='ready' AND holder='' AND lease_until IS NULL) ready,
         count(*) FILTER (WHERE """ + IN_FLIGHT.format(o="o") + """) in_flight
         FROM praxis.issue_ledger o WHERE engine=%s AND """ + OF_TRACKER,
-    #: The same two counts after each moment any item changed stage, oldest first, rebuilt from the
-    #: items' history (the one record of every stage change), so how long the queue has been empty or
-    #: short is read from the ledger, never from state the pass carries between ticks.
-    "queue_timeline": """SELECT at, sum(dr) OVER t ready, sum(dw) OVER t waiting FROM (
-          SELECT at, sum(r - coalesce(pr, 0)) dr, sum(w - coalesce(pw, 0)) dw FROM (
-            SELECT at, r, w, lag(r) OVER p pr, lag(w) OVER p pw FROM (
-              SELECT l.repo, l.issue, x.i, (x.h->>'at')::timestamptz at, (o.stage='ready')::int r,
+    #: The count of waiting work (ready or in flight) after each moment any item changed stage, oldest
+    #: first, rebuilt from the items' history (the one record of every stage change), so how long work
+    #: has waited is read from the ledger, never from state the pass carries between ticks.
+    "queue_timeline": """SELECT at, sum(dw) OVER t waiting FROM (
+          SELECT at, sum(w - coalesce(pw, 0)) dw FROM (
+            SELECT at, w, lag(w) OVER p pw FROM (
+              SELECT l.repo, l.issue, x.i, (x.h->>'at')::timestamptz at,
                 (o.stage='ready' OR """ + IN_FLIGHT.format(o="o") + """)::int w
               FROM praxis.issue_ledger l, jsonb_array_elements(l.history) WITH ORDINALITY x(h, i),
                 LATERAL (SELECT x.h->>'stage' stage, x.h->>'reason' reason) o
               WHERE l.engine=%s AND x.h ? 'stage' AND """ + OF_TRACKER + """) e
             WINDOW p AS (PARTITION BY repo, issue ORDER BY i)) d GROUP BY at) g
         WINDOW t AS (ORDER BY at) ORDER BY at""",
+    #: Each current stop or park no tracker notice reaches, by `<item> <code>`: an adopted pull
+    #: request, an unsettled landing or a code `Ledger.stops` never announces (`merge_unknown`).
+    "unannounced": """SELECT repo||'#'||issue||' '||(history->-1->>'reason_code') name, 1 n
+        FROM praxis.issue_ledger WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
+          AND history->-1->>'stage'=stage AND history->-1->>'reason_code'=ANY(%s)
+          AND NOT (history->-1->>'reason_code'=ANY(%s) AND """ + ANNOUNCED_ROW + """)
+          AND updated_at>=now()-%s""",
+    #: The newest landings, stops and parks (`STOP_CODES`), newest first, each at the moment it
+    #: reached that stage: a stop or park by its notice key, the code `Ledger.stops` announces.
+    "stop_run": """SELECT repo||'#'||issue item,
+          CASE WHEN stage IN ('landed','found_done') THEN 'landed' ELSE history->-1->>'reason_code' END code,
+          CASE WHEN stage IN ('landed','found_done') THEN done_at
+            ELSE (history->-1->>'at')::timestamptz END at
+        FROM praxis.issue_ledger WHERE engine=%s AND (stage IN ('landed','found_done')
+          OR stage IN ('needs_fix',%s) AND history->-1->>'stage'=stage
+            AND history->-1->>'reason_code'=ANY(%s))
+        ORDER BY at DESC NULLS LAST, item LIMIT %s""",
     #: The newest finished items (landed, found done, refiled, or stopped with no retry left
     #: (`ledger.ISSUE_STOPS`)): how many landed, and how many landed at the first attempt (one claim,
     #: one draft, never at needs_fix).
@@ -195,6 +229,23 @@ QUERIES = {
             OR stage='needs_fix' AND history->-1->>'stage'='needs_fix'
               AND history->-1->>'reason_code'=ANY(%s))
           ORDER BY done_at DESC NULLS LAST, updated_at DESC LIMIT %s) f""",
+    #: Items that reached `landed` or `found_done` within a window (the previous sweep day): a
+    #: failed attempt or a stop is not a completion.
+    "completed": """SELECT count(DISTINCT (l.repo, l.issue)) n
+        FROM praxis.issue_ledger l, jsonb_array_elements(l.history) h
+        WHERE l.engine=%s AND h->>'stage' IN ('landed','found_done')
+          AND (h->>'at')::timestamptz>=%s AND (h->>'at')::timestamptz<%s""",
+    #: Items admissible within a window: ready at some moment of it (a ready entry before its end
+    #: whose stretch reached its start, since no later stage entry came before the start).
+    "supply": """SELECT count(*) n FROM praxis.issue_ledger l WHERE l.engine=%s AND EXISTS (
+        SELECT 1 FROM jsonb_array_elements(l.history) WITH ORDINALITY x(h, i)
+        WHERE h->>'stage'='ready' AND (h->>'at')::timestamptz<%s AND NOT EXISTS (
+          SELECT 1 FROM jsonb_array_elements(l.history) WITH ORDINALITY y(g, j)
+          WHERE y.j>x.i AND g ? 'stage' AND (g->>'at')::timestamptz<%s))""",
+    #: Every needs_fix entry within a window, by its reason, an item's every failed attempt counted.
+    "failures": """SELECT h->>'reason' reason FROM praxis.issue_ledger l, jsonb_array_elements(l.history) h
+        WHERE l.engine=%s AND h->>'stage'='needs_fix'
+          AND (h->>'at')::timestamptz>=%s AND (h->>'at')::timestamptz<%s""",
     #: The oldest item at pending_merge, since its newest entry into that stage.
     "pending": """SELECT repo||'#'||issue item, """ + PENDING_ENTERED + """
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge' ORDER BY 2 LIMIT 1""",
@@ -341,10 +392,13 @@ def held_since(timeline: list[Row], holds: Callable[[Row], bool]) -> object:
 
 def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
           reports: Mapping[str, Mapping[str, object]], *, tracker_key: str | None = None,
-          expected_meters: Collection[str] = ()) -> tuple[dict[str, object], dict[str, str]]:
+          expected_meters: Collection[str] = (), daily_floor: float | None = None,
+          ) -> tuple[dict[str, object], dict[str, str]]:
     """The pass's facts by name, and a detail sentence for some of them. `tracker_key` is the
     configured tracker's (`issue_spec.tracker_key`; None reads every row): a former tracker's rows
-    are history, never queue."""
+    are history, never queue. `daily_floor` is the daily completion floor in force
+    (`daily_floor`): the completion fact's detail names supply as the cause when fewer items than it
+    were admissible, else the failures."""
     def rows(name: str, *params: object) -> list[Row]:
         return [{k: plain(v) for k, v in row.items()} for row in ledger.execute(QUERIES[name], params)]
 
@@ -379,6 +433,19 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
                                 if number(r["usd"]) and not r["landed"]}
     out["lane_spend_stops_24h"] = counts("spend_stops", SPEND_LINE_STOPPED, SPEND_SHARE_WAIT, *last,
                                          REASONS[SPEND_LINE_STOPPED][0])
+    # The newest run of stops and parks sharing one code, unbroken by a landing or another code: one
+    # item stopping pages no one (its tracker issue carries the notice); a run is a class failure.
+    # Keyed by its code and its first item, so the same run pages once as it grows.
+    # A stop or park with no notice home pages alone, as its only notice.
+    out["unannounced_stops"] = counts("unannounced", ENGINE, list(UNANNOUNCED_CODES), list(ANNOUNCED),
+                                      STOP_NOTICE_WINDOW)
+    events = rows("stop_run", ENGINE, WITHDRAWN, list(STOP_CODES), STOP_RUN_SCAN)
+    head = events[0]["code"] if events else "landed"
+    run = [] if head == "landed" else list(takewhile(lambda e: e["code"] == head, events))
+    out["same_reason_stop_run"] = {f"{head} since {run[-1]['item']}": len(run)} if run else {}
+    if run:
+        detail["same_reason_stop_run"] = (f"{len(run)} items stopped in a row with {head}, newest first: "
+                                          + ", ".join(str(e["item"]) for e in run[:10]) + ".")
     holds = [str(r["reason"]) for r in rows("setup_holds", now - timedelta(hours=1), last[1])]
     out["setup_holds_1h"] = dict(Counter(h.split(": ", 2)[1] if ": " in h else "unknown" for h in holds))
     if holds:
@@ -395,23 +462,30 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     queue = rows("queue", ENGINE, tracker_key, tracker_key)[0]
     timeline = rows("queue_timeline", ENGINE, tracker_key, tracker_key)
     ready, flying = int(cast(int, queue["ready"])), int(cast(int, queue["in_flight"]))
-    # Three causes, three facts (2026-12-23: one stall condition covered an empty queue and stuck
-    # work alike). Out of work: nothing ready and nothing in flight, for this long. Short: fewer than
-    # READY_FLOOR ready, for this long. Stalled: work waits (ready or in flight) and nothing landed
-    # since the later of the newest landing and the start of this stretch of waiting work.
-    empty = held_since(timeline, lambda m: not m["waiting"]) if not ready + flying else None
-    out["out_of_work_minutes"] = minutes(now, empty) if empty else 0
-    short = held_since(timeline, lambda m: m["ready"] < READY_FLOOR) if ready < READY_FLOOR else None
-    out["ready_low_minutes"] = minutes(now, short) if short else 0
+    # Stalled: work waits (ready or in flight) and nothing landed since the later of the newest
+    # landing and the start of this stretch of waiting work. An empty or short queue is idle, not a
+    # fault: Praxis spins down without work, so nothing pages for it.
     busy = held_since(timeline, lambda m: m["waiting"]) if ready + flying else None
     out["stall_minutes"] = min(minutes(now, busy), minutes(now, waits["landed"] or busy)) if busy else 0
     queue_note = f"{ready} ready, {flying} in flight; newest landing {waits['landed'] or 'never'}."
-    detail["out_of_work_minutes"] = detail["ready_low_minutes"] = queue_note
     notes = [queue_note]
     if needs_fix:
         top = min(needs_fix, key=lambda k: (-needs_fix[k], k))
         notes.append(f"Top needs_fix reason in 24 hours: {top} ({needs_fix[top]}).")
     detail["stall_minutes"] = " ".join(notes)
+    # The previous complete sweep day's completions, and the cause a page names: too few admissible
+    # items (supply), else the day's failed attempts and their largest reason class.
+    prev = ledger.calendar.bounds(day - timedelta(days=1))
+    out["completed_prev_day"] = rows("completed", ENGINE, *prev)[0]["n"]
+    supply = cast(int, rows("supply", ENGINE, prev[1], prev[0])[0]["n"])
+    failed = Counter(needs_fix_key(str(r["reason"])) for r in rows("failures", ENGINE, *prev))
+    if daily_floor is not None and supply < daily_floor:
+        detail["completed_prev_day"] = f"supply: only {supply} admissible issues that day."
+    else:
+        top = min(failed, key=lambda k: (-failed[k], k)) if failed else None
+        detail["completed_prev_day"] = (f"failures: {failed.total()} needs_fix, largest reason "
+                                        + (f"{top} ({failed[top]})" if top else "none")
+                                        + f"; {supply} admissible issues that day.")
     for name, query in (("pending_merge_oldest_minutes", "pending"),
                         ("pending_merge_armed_oldest_minutes", "pending_armed")):
         out[name] = 0
@@ -565,7 +639,7 @@ def judge(conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
         for subject, reading, listed in subjects:
             if meets(rule, reading):
                 bound = next(f"{k.replace('_', ' ')} {v}" for k, v in rule.items()
-                             if k in ("above", "at_least", "equals"))
+                             if k in COMPARISONS)
                 text = f" {detail[metric]}" if metric in detail else ""
                 what = f"{metric} is {reading}{listed} ({bound}).{text}"
                 fired[name, subject] = page(name, subject, rule, link, what, rule["action"])
@@ -615,7 +689,11 @@ def meets(rule: AlertCondition, value: object) -> bool:
     if not number(value):
         return False
     measured = float(cast(float, value))
-    return measured > rule["above"] if "above" in rule else measured >= rule.get("at_least", float("inf"))
+    if "above" in rule:
+        return measured > rule["above"]
+    if "below" in rule:
+        return measured < rule["below"]
+    return measured >= rule.get("at_least", float("inf"))
 
 
 def page(name: str, subject: str, rule: AlertCondition, link: str, what: str, action: str) -> Row:
@@ -644,11 +722,10 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
     install(ledger)
     ledger.execute(RUN_MEASURES, (ENGINE,))
     found, detail = facts(ledger, now, meters, reports, tracker_key=tracker_key,
-                          expected_meters=expected_meters or ())
+                          expected_meters=expected_meters or (), daily_floor=daily_floor(conditions))
     verdict = judge(conditions, found, detail, spec["link"], expected_meters=expected_meters)
     fired = [{**row, "key": f"{spec['source']}:{row['key']}"} for row in verdict.rows]
-    cleared, failure = clear(ledger, spec, now, recovered(conditions, verdict, opened(ledger, spec)),
-                             publish)
+    cleared, failure = clear(ledger, spec, recovered(conditions, verdict, opened(ledger, spec)), publish)
     record(ledger, now, found)
     refused = raise_alerts(ledger, spec, now, fired, publish)
     write(spec["page"], json.dumps(page_record(ledger, spec, now, found, fired), default=str).encode())
@@ -659,6 +736,13 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
     if failure is not None:
         raise failure
     return {"conditions": len(fired), "alerts": [row["key"] for row in fired], "cleared": sorted(cleared)}
+
+
+def daily_floor(conditions: Mapping[str, AlertCondition]) -> float | None:
+    """Pure. The highest daily completion floor in force (a `below` condition on
+    `completed_prev_day`), or None: the threshold lives only in the conditions."""
+    return max((rule["below"] for rule in conditions.values()
+                if rule["metric"] == "completed_prev_day" and "below" in rule), default=None)
 
 
 def undelivered(refused: Mapping[str, str], fired: int) -> RuntimeError:
@@ -680,26 +764,31 @@ def opened(ledger: Ledger, spec: MetricsSpec) -> list[Row]:
     return rows
 
 
-def clear(ledger: Ledger, spec: MetricsSpec, now: datetime, rows: list[Row],
+def clear(ledger: Ledger, spec: MetricsSpec, rows: list[Row],
           publish: Publish) -> tuple[set[str], Exception | None]:
-    """Claim each recovered key (`release`) and send its clear under the page's own source, class and
-    key (as identity); return the keys cleared with the first failure. A key another pass claimed first
-    is not cleared twice; a key whose clear failed is recorded open again, so the next pass retries."""
+    """Send each recovered key's clear under the page's own source, class and key (as identity), and
+    return the keys cleared with the first failure. Each key is claimed with its row locked
+    (`FOR UPDATE SKIP LOCKED`, so a concurrent pass skips it and never clears it twice), its clear is
+    sent while the lock is held, and the row is deleted only once the transport accepted it: a clear
+    refused, or a process killed before it is sent, rolls back and leaves the key for the next pass."""
     cleared: set[str] = set()
     failure: Exception | None = None
     for row in rows:
-        if not release(ledger, str(row["key"])):
-            continue
+        key = str(row["key"])
         subject = f" {row['subject']}" if row["subject"] else ""
         try:
-            publish.publish_clear(f"Praxis: {row['condition']}{subject}: measured and no longer firing. "
-                                  f"See {spec['link']}", identity_key=str(row["key"]),
-                                  source=str(row["source"]), alert_class=str(row["condition"]))
+            with ledger.transaction() as cur:
+                cur.execute("SELECT key FROM praxis.alerts_open WHERE key=%s FOR UPDATE SKIP LOCKED", (key,))
+                if cur.fetchone() is None:
+                    continue
+                publish.publish_clear(f"Praxis: {row['condition']}{subject}: measured and no longer firing. "
+                                      f"See {spec['link']}", identity_key=key, source=str(row["source"]),
+                                      alert_class=str(row["condition"]))
+                cur.execute("DELETE FROM praxis.alerts_open WHERE key=%s", (key,))
         except Exception as exc:  # noqa: BLE001 - kept open and retried; raised after the pass is written.
-            hold(ledger, now, [row])
             failure = failure or exc
             continue
-        cleared.add(str(row["key"]))
+        cleared.add(key)
     return cleared, failure
 
 
@@ -712,11 +801,6 @@ def hold(ledger: Ledger, now: datetime, paged: list[Row]) -> None:
         SELECT k, s, %s FROM unnest(%s::text[], %s::text[]) AS t(k, s) ON CONFLICT (key) DO NOTHING""",
                    (now, [str(row["key"]) for row in paged], [str(row["source"]) for row in paged]))
 
-
-def release(ledger: Ledger, key: str) -> bool:
-    """Claim an open key for its clear: whether this caller removed it, so concurrent passes never clear
-    one key twice."""
-    return bool(ledger.execute("DELETE FROM praxis.alerts_open WHERE key=%s RETURNING key", (key,)))
 
 
 def raise_alerts(ledger: Ledger, spec: MetricsSpec, now: datetime, fired: list[Row],
@@ -733,7 +817,7 @@ def raise_alerts(ledger: Ledger, spec: MetricsSpec, now: datetime, fired: list[R
     Returns each refused condition with its exception class (`exception_name`); the caller raises.
     2026-12-24: one refused page raised out of the pass, unsent pages and an unwritten console page
     after it, and the step logged only "unclassified child failure" on every tick.
-    2026-12-24: a stop paged between passes (`page_now`) was never recorded open, so its alert was
+    2026-12-24: a stop paged outside the measurement pass was never recorded open, so its alert was
     never cleared once the stop resolved."""
     hold(ledger, now, [{"key": row["key"], "source": f"{spec['source']}:{row['condition']}"}
                        for row in fired])
@@ -746,21 +830,6 @@ def raise_alerts(ledger: Ledger, spec: MetricsSpec, now: datetime, fired: list[R
         except Exception as exc:  # noqa: BLE001 - recorded by class and raised after every row.
             refused[str(row["key"])] = exception_name(exc)
     return refused
-
-
-def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
-             publish: Publish, *, ledger: Ledger, now: datetime) -> list[Row]:
-    """Page at once each declared condition on a fact in `found` that it meets, between measurement
-    passes (`host.tick`: a stop as intake records it). Only conditions on these facts are judged, so
-    none of the rest reads as unmeasured; the keys are the measurement pass's, so a page is never sent
-    twice in its window, and each is recorded open (`raise_alerts`) for a later pass to clear. Returns what
-    was paged."""
-    judged = {name: rule for name, rule in conditions.items() if rule["metric"] in found}
-    fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
-             for row in evaluate(judged, found, {}, spec["link"])]
-    if refused := raise_alerts(ledger, spec, now, fired, publish):
-        raise undelivered(refused, len(fired))
-    return fired
 
 
 def whole(value: object) -> int | None:

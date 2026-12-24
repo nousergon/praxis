@@ -23,7 +23,7 @@ from praxis.credit_tools import over_cap
 from praxis.ledger import ISSUE_STOPS, RELABEL_STOPS, AdmissionReason, Ledger, ReasonCode, reviews_text
 from praxis.ledger import retry_spent as retry_spent
 from praxis.models import takes
-from praxis.process import Refusal, failure_summary, locked, masked, quoted_reason
+from praxis.process import Refusal, locked, masked, quoted_reason
 from praxis.records import (
     COMPLEXITIES,
     KEY,
@@ -49,17 +49,18 @@ DEFAULT_MAX_ISSUE_SIZE = 10
 #: Counts each item no configured drafter may ever claim, by `<item> <reason> <complexity>
 #: marks=<marks>`, so the `undraftable` condition pages each with what keeps every lane from it.
 UNDRAFTABLE = "undraftable"
-#: Each stop announced this pass on its tracker issue, or still to announce, by `<item> <code>`, so the
-#: `item-stopped` condition pages each once with why (`notify_stops`).
+#: Each stop announced this pass on its tracker issue, or still to announce, by `<item> <code>`, for
+#: the intake log line (`notify_stops`). One stop pages no one: its issue carries the notice, and a
+#: run of stops with one code pages as a class (`praxis-same-reason-stops`).
 STOPPED = "stopped"
 #: Each park announced this pass on its tracker issue, label taken off, by `<item> <code>`, for the
-#: intake log line; a park pages through its own alarm (`item-parked`), never `item-stopped`.
+#: intake log line; it pages no one either.
 PARKED = "parked"
 #: Each issue this pass did not admit, by `<tracker key>#<number> <code>`, so the intake log line names it.
 REFUSED = "refused"
 #: Ready items waiting behind an item in flight over their files, each with its hold (`Ledger.hold_busy`).
 FILES_BUSY_COUNT = "files busy"
-#: Stop comments, label removals and pages that failed this pass; retried on the next.
+#: Stop comments and label removals that failed this pass; retried on the next.
 STOP_NOTICE_FAILED = "stop notice failed"
 #: What a person does next depends on whether the stop exhausted its attempts or refused its text.
 STOP_ACTION = {
@@ -153,9 +154,6 @@ class Config:
     #: Repositories besides an item's target whose code every writer can read
     #: (`issue_spec.foreign_repository`).
     readable_repos: frozenset[str] = field(default=frozenset(), kw_only=True)
-    #: Pages each new stop at once, by `<item> <code>` (`notify_stops`; `host.tick` wires the
-    #: `item-stopped` condition). None: no alert transport, so no stop is recorded as paged.
-    page: Callable[[Mapping[str, int]], object] | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.max_issue_size) is not int or self.max_issue_size < 1:
@@ -745,27 +743,22 @@ def notify_stops(config: Config, ledger: Ledger,
                  transport: github.Transport) -> tuple[dict[str, int], dict[str, int], int]:
     """Say once on each tracker issue why Praxis stopped on it (`Ledger.stops`: an intake refusal of
     its text, a needs_fix with no retry left, or a park that waits on a person), through the tracker
-    transport, take the ready label off a needs_fix one (`RELABEL_STOPS`) so a relabel re-arms it, and
-    page an issue stop at once through `config.page` (the `item-stopped` condition; a park pages
-    through its own alarm), recording each apart (`Ledger.noticed`), so each is sent once per stop and
-    a failure of either is retried alone on the next pass. Returns each issue stop whose comment or
-    page was due and each park announced this pass, by `<item> <code>`, and how many sends failed."""
+    transport, and take the ready label off a needs_fix one (`RELABEL_STOPS`) so a relabel re-arms it,
+    recording each (`Ledger.noticed`), so each is said once per stop and a failure is retried on the
+    next pass. No stop pages: the measurement pass pages a run of them (`praxis-same-reason-stops`).
+    Returns each issue stop whose comment was due and each park announced this pass, by
+    `<item> <code>`, and how many sends failed."""
     stopped: dict[str, int] = {}
     parked: dict[str, int] = {}
-    unpaged: dict[str, dict[str, Any]] = {}
     failed = 0
     for row in ledger.stops(config.tracker_key):
         item = f"{row['repo']}#{row['issue']} {row['code']}"
         if row["code"] in ISSUE_STOPS:
             stopped[item] = 1
-        if not row["paged"]:
-            unpaged[item] = row
-        if row["commented"]:
-            continue
         try:
             github.comment_once(transport, config.tracker, int(row["issue"]),
                                 stop_comment(row, config.ready_label))
-        except Exception as exc:  # noqa: BLE001 - the next pass retries; the alert pages meanwhile.
+        except Exception as exc:  # noqa: BLE001 - the next pass retries.
             failed += 1
             log(f"{row['repo']}#{row['issue']}", "stop_notice", f"retry:{type(exc).__name__}",
                 "praxis-intake")
@@ -782,15 +775,6 @@ def notify_stops(config: Config, ledger: Ledger,
         ledger.noticed(row["repo"], int(row["issue"]), str(row["marker"]), unlabelled=unlabelled)
         if row["code"] not in ISSUE_STOPS:
             parked[item] = 1
-    if unpaged and config.page is not None:
-        try:
-            config.page(dict.fromkeys(unpaged, 1))
-        except Exception as exc:  # noqa: BLE001 - the next pass pages again; the comment stands.
-            failed += 1
-            log(config.tracker_key, "stop_page", f"retry:{failure_summary(exc)}", "praxis-intake")
-        else:
-            for row in unpaged.values():
-                ledger.noticed(row["repo"], int(row["issue"]), str(row["marker"]), paged=True)
     return stopped, parked, failed
 
 
