@@ -55,7 +55,7 @@
     },
     "AlertCondition": {
       "additionalProperties": false,
-      "description": "One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the\nregistered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least` or\n`equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default\nevery entry), or pages each one (`each`); `rest` takes the matching entries no other condition\non the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,\nelse a generic restore action: missing data is never quiet.",
+      "description": "One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the\nregistered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least`,\n`below` or `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default\nevery entry), or pages each one (`each`); `rest` takes the matching entries no other condition\non the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,\nelse a generic restore action: missing data is never quiet.",
       "properties": {
         "above": {
           "title": "Above",
@@ -68,6 +68,10 @@
         },
         "at_least": {
           "title": "At Least",
+          "type": "number"
+        },
+        "below": {
+          "title": "Below",
           "type": "number"
         },
         "dedup_minutes": {
