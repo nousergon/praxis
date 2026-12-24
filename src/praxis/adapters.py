@@ -111,6 +111,7 @@ from praxis.records import (
     ReviewVerdict,
     TestOutcome,
     json_lines,
+    landable,
     pull_body,
     pushed_draft,
     refusal,
@@ -1293,10 +1294,11 @@ class GitAdapters:
     def resume(self, payload: dict[str, Any], retry: dict[str, Any]) -> dict[str, Any] | None:
         """The pushed draft whose last review step gave no valid verdict (`run.ReviewUnavailable`),
         checked out again at its recorded head for review, with no model call; None, so it is drafted
-        anew, when its branch no longer holds that head."""
+        anew, when its branch no longer holds that head or its record lacks a field landing reads
+        (`records.landable`: a record from before the rubric resumes into a landing that must refuse)."""
         head, branch = retry.get("head"), retry.get("branch")
         if not isinstance(head, str) or not SHA.fullmatch(head) or not isinstance(branch, str) \
-                or not branch.startswith("praxis/"):
+                or not branch.startswith("praxis/") or not landable(retry):
             return None
         repo, tree = self.context(payload)
         if tree.exists():

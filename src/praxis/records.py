@@ -789,9 +789,26 @@ class ChangeAnswer(BaseModel):
 PUSHED_DRAFT: Final = ("branch", "base", "target", "gated_tests", "rubric", "untouched")
 
 
+#: The `PUSHED_DRAFT` fields a draft states only when it has some.
+OPTIONAL_PUSHED: Final = ("untouched",)
+
+
 def pushed_draft(record: Mapping[str, Any]) -> dict[str, Any]:
     """Pure. The `PUSHED_DRAFT` fields `record` holds."""
     return {key: record[key] for key in PUSHED_DRAFT if key in record}
+
+
+def landable(record: Mapping[str, Any]) -> bool:
+    """Pure. Whether a persisted pushed draft holds every `PUSHED_DRAFT` field landing reads, its
+    rubric valid. A record written before a field existed is not one: resuming it would push a draft
+    whose landing must refuse (`pull_body`), so it is drafted anew."""
+    if any(key not in record for key in PUSHED_DRAFT if key not in OPTIONAL_PUSHED):
+        return False
+    try:
+        RUBRIC.validate_python(record["rubric"])
+    except ValidationError:
+        return False
+    return True
 
 
 def pull_body(message: str, rubric: object) -> str:
