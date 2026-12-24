@@ -32,8 +32,8 @@ import threading
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import redirect_stderr, suppress
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager, redirect_stderr, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -150,6 +150,13 @@ LOOP_SECONDS = 5.0
 #: Liveness: the serve record is rewritten every loop, so one older than this means the process is
 #: stuck or gone (24 loops: a slow config read or slot start never reaches it).
 FRESH_SECONDS = 120.0
+#: A tick still running this long after it started reads as stuck: `live` turns false and names it.
+#: The serve record's `at` is refreshed by its own timer while a tick runs (`beating`), so a long tick
+#: never reads as a dead loop (2026-12-24: a first tick of about 4.5 minutes, the day's `git gc` over
+#: five checkouts, failed a deploy's health window); this deadline is what still catches a hung one.
+#: No configuration key bounds a whole tick, so it is one tick period: a tick running past it has
+#: already cost the next tick's intake, and it sits six times above the longest measured tick.
+TICK_DEADLINE_SECONDS = TICK_SECONDS
 #: Failed intake ticks tolerated before the host reads unhealthy: three in a row is 90 minutes
 #: without admission. One failure is retried by the next tick on its own.
 PROGRESS_TICKS = 3
@@ -817,9 +824,47 @@ def worker_records(config: HostConfigSpec) -> Path:
 
 
 def record(config: HostConfigSpec, fields: dict[str, Any]) -> None:
-    """Rewrite the serve record atomically. `at` is liveness (the loop ran); `progress_at` is the
-    last successful intake tick and `failed_ticks` the failures since it."""
+    """Rewrite the serve record atomically. `at` is liveness (the loop, or its timer during a tick,
+    ran); `tick_started_at` is when the tick in hand started (None between ticks); `progress_at` is
+    the last successful intake tick and `failed_ticks` the failures since it."""
     write(serve_record(config), json.dumps({"at": time.time(), "pid": os.getpid(), **fields}, sort_keys=True))
+
+
+class ServeRecord:
+    """The serve record's one writer: the loop sets its fields and the tick's timer (`beating`)
+    rewrites them with a fresh `at`, one write at a time under the lock."""
+
+    def __init__(self, config: HostConfigSpec) -> None:
+        self.lock = threading.Lock()
+        self.config, self.fields = config, cast(dict[str, Any], {})
+
+    def write(self, config: HostConfigSpec, fields: dict[str, Any]) -> None:
+        with self.lock:
+            self.config, self.fields = config, fields
+            record(config, fields)
+
+    def refresh(self) -> None:
+        with self.lock:
+            record(self.config, self.fields)
+
+
+@contextmanager
+def beating(written: ServeRecord, seconds: float) -> Generator[None]:
+    """Refresh `written` every `seconds` while the block runs, so liveness never depends on how long
+    a tick takes; the record's `tick_started_at` and TICK_DEADLINE_SECONDS judge a stuck one."""
+    done = threading.Event()
+
+    def beat() -> None:
+        while not done.wait(seconds):
+            written.refresh()
+
+    timer = threading.Thread(target=beat, name="praxis-serve-record", daemon=True)
+    timer.start()
+    try:
+        yield
+    finally:
+        done.set()
+        timer.join()
 
 
 def slot_record(config: HostConfigSpec, *, slot: int, lane: str, serve: int, pid: int, passed: bool,
@@ -884,10 +929,20 @@ def age(at: object, now: float) -> str:
     return f"{now - at:.0f}s ago" if isinstance(at, (int, float)) else "never"
 
 
+def overdue(written: Mapping[str, Any], now: float) -> bool:
+    """Whether the tick in hand has run past TICK_DEADLINE_SECONDS: stuck, however fresh `at` is."""
+    started = written.get("tick_started_at")
+    return isinstance(started, (int, float)) and now - started > TICK_DEADLINE_SECONDS
+
+
 def stale_loop(written: Mapping[str, Any], pid: int, now: float) -> str:
-    """Why `live` is false: the serve process is gone, or its record is older than FRESH_SECONDS."""
+    """Why `live` is false: the serve process is gone, its tick is past its deadline, or its record
+    is older than FRESH_SECONDS."""
     if not running(pid):
         return f"serve process {pid} is not running"
+    if overdue(written, now):
+        return (f"tick started {age(written['tick_started_at'], now)}, past its deadline of "
+                f"{TICK_DEADLINE_SECONDS:.0f}s")
     return f"serve record written {age(written['at'], now)}, older than {FRESH_SECONDS:.0f}s"
 
 
@@ -915,7 +970,8 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     """Whether the service works, from its records alone, judged for one serve generation, `pid`
     (the process that wrote the serve record; it must still run, and `progress_at` is that run's own).
 
-    Progress (default; the paging signal): `live` (the serve loop ran within FRESH_SECONDS),
+    Progress (default; the paging signal): `live` (the serve loop ran within FRESH_SECONDS and no
+    tick has run past TICK_DEADLINE_SECONDS),
     `progress` (an intake tick succeeded within PROGRESS_SECONDS) and `passed` (every configured
     slot completed a pass within a tick plus a lease) and `drained` (no gate run record has waited in
     the spool longer than that window). A started worker never counts, so restart
@@ -932,7 +988,7 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     try:
         written = json.loads(serve_record(config).read_text())
         pid = int(written["pid"])
-        live = fresh(float(written["at"]), now, FRESH_SECONDS) and running(pid)
+        live = fresh(float(written["at"]), now, FRESH_SECONDS) and running(pid) and not overdue(written, now)
         progress_at = written.get("progress_at")
         configured = list(written.get("workers", []))
         refused = dict(written["credential_helpers"])
@@ -1098,15 +1154,18 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     progress_at: float | None = None
     failed_ticks = 0
     workers: list[dict[str, Any]] = []
+    written = ServeRecord(config)
 
-    def snapshot(config: HostConfigSpec, lanes: dict[int, str], held: object) -> None:
+    def snapshot(config: HostConfigSpec, lanes: dict[int, str], held: object,
+                 tick_started_at: float | None = None) -> None:
         """This generation's serve record, as the loop stands now."""
         prune(config, lanes)
-        record(config, {"release": release, "slots": len(lanes), "workers": workers,
-                        "alive": sum(process.poll() is None for process in processes.values()),
-                        "held": held, "tick": int(last_tick), "tick_outcome": outcome,
-                        "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": False,
-                        "next_pass_at": next_pass, "credential_helpers": helpers})
+        written.write(config, {"release": release, "slots": len(lanes), "workers": workers,
+                               "alive": sum(process.poll() is None for process in processes.values()),
+                               "held": held, "tick": int(last_tick), "tick_outcome": outcome,
+                               "tick_started_at": tick_started_at, "progress_at": progress_at,
+                               "failed_ticks": failed_ticks, "draining": False, "next_pass_at": next_pass,
+                               "credential_helpers": helpers})
 
     while not STOP.is_set():
         config = load(path)
@@ -1124,9 +1183,11 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
         if full or (next_pass is not None and now >= next_pass):
             if full:
                 helpers = heal_helpers(config)
+            snapshot(config, lanes, held, tick_started_at=time.time())
             try:
                 # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
-                report = tick(config, document, processes, lanes, steps=full)
+                with beating(written, LOOP_SECONDS):
+                    report = tick(config, document, processes, lanes, steps=full)
                 outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
             except Exception as exc:
                 trace = masked("".join(traceback.format_exception(exc)))
@@ -1151,8 +1212,9 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
             process.send_signal(signal.SIGTERM)
     # Draining keeps the record fresh, so a long item in hand never reads as a dead service.
     while alive := sum(process.poll() is None for process in processes.values()):
-        record(config, {"release": release, "workers": workers, "alive": alive, "progress_at": progress_at,
-                        "failed_ticks": failed_ticks, "draining": True, "credential_helpers": helpers})
+        written.write(config, {"release": release, "workers": workers, "alive": alive,
+                               "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": True,
+                               "credential_helpers": helpers})
         time.sleep(LOOP_SECONDS)
     return 0
 

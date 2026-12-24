@@ -1167,6 +1167,55 @@ def test_an_unhealthy_beat_names_why(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert host.health(config, now=later, ready=True)["reason"] == "credential_helpers: example/app: gone"
 
 
+def test_a_tick_longer_than_fresh_seconds_still_passes_ready(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-24: a release's first tick ran about 4.5 minutes (the day's `git gc` over five
+    checkouts), and the serve record's `at`, written only before and after a tick, aged past
+    FRESH_SECONDS: `health --ready` was false for the whole window and the deploy rolled back. The
+    record is refreshed by its own timer while a tick runs, so liveness never depends on tick length."""
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state"),
+                            "runner": {**RUNNER, "slots": {}}})
+    monkeypatch.setattr(host, "FRESH_SECONDS", 0.3)
+    release = threading.Event()
+    seen: list[dict[str, Any]] = []
+
+    def slow(*_args: object, **_kwargs: object) -> dict[str, object]:
+        release.wait(10)
+        return {"outcome": "ok", "admitted": 0}
+
+    def judged(row: dict[str, Any]) -> bool:
+        started = row.get("tick_started_at")
+        if not seen and started is not None and time.time() - started > 3 * host.FRESH_SECONDS:
+            seen.append({"row": row, "health": host.health(host.load(path), ready=True)})
+            release.set()
+        return bool(seen)
+
+    serve_until(path, monkeypatch, judged, slow)
+    state = seen[0]["health"]
+    assert state["live"] and state["healthy"] and state["reason"] is None, state
+
+
+def test_a_tick_past_its_deadline_is_not_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The timer that keeps a long tick live would also keep a hung one live: a tick running past
+    TICK_DEADLINE_SECONDS turns `live` false in both modes, naming the tick, however fresh `at` is."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    run_slot(config, 0, passed=True, now=written["at"])
+    now = written["at"]
+    record = json.loads(host.serve_record(config).read_text())
+    assert record["tick_started_at"] is None  # between ticks
+    within = now - host.TICK_DEADLINE_SECONDS + 60
+    host.serve_record(config).write_text(json.dumps({**record, "tick_started_at": within}))
+    assert host.health(config, now=now)["live"] and host.health(config, now=now, ready=True)["healthy"]
+    stuck = now - host.TICK_DEADLINE_SECONDS - 1
+    host.serve_record(config).write_text(json.dumps({**record, "tick_started_at": stuck}))
+    for ready in (False, True):
+        state = host.health(config, now=now, ready=ready)
+        assert not state["live"] and not state["healthy"]
+        assert state["reason"].startswith(
+            f"live false: tick started {now - stuck:.0f}s ago, past its deadline of "
+            f"{host.TICK_DEADLINE_SECONDS:.0f}s")
+
+
 def test_qualify_names_each_missing_interface_and_checkout(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An incomplete installation fails here, not mid-item: a route running `tests` needs bubblewrap
