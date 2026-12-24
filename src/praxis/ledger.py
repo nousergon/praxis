@@ -1695,13 +1695,14 @@ class Ledger:
         `working`, claimed, drafted or reviewed, whose failure waits at needs_fix for an intake pass
         to requeue it; `awaiting_github`, a pull request at `pending_merge` or a landing parked as
         uncertain, which only a GitHub read moves on (`Runner.reconcile`); and `pulls`, each pull
-        request at `pending_merge` as `[issue repo, issue, repo, pull, head]`, which serve watches
-        on GitHub alone while nothing else is in flight (`host.Watch`)."""
+        request at `pending_merge` as `[issue repo, issue, repo, pull, head, answered]` (`answered`:
+        when a pass last read GitHub's answer for it, `_answered`), which serve watches on GitHub
+        alone while nothing else is in flight (`host.Watch`)."""
         row = self._execute("""
             SELECT count(*) FILTER (WHERE """ + WORKING + """) working,
               count(*) FILTER (WHERE stage IN ('pending_merge','needs_fix')) awaiting_github,
               coalesce(jsonb_agg(jsonb_build_array(repo,issue,coalesce(nullif(receipt->>'repo',''),repo),
-                  pull,coalesce(nullif(receipt->>'head',''),nullif(head_sha,'')))
+                  pull,coalesce(nullif(receipt->>'head',''),nullif(head_sha,'')),receipt->>'answered')
                 ORDER BY repo,issue) FILTER (WHERE stage='pending_merge'),'[]'::jsonb) pulls
             FROM praxis.issue_ledger o WHERE engine=%s AND """ + IN_FLIGHT.format(o="o"), (ENGINE,))[0]
         return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"]),

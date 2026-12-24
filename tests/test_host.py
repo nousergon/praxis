@@ -25,7 +25,7 @@ from nousergon_lib.github_app import CredentialConfig
 from test_runner_ledger import issue, waiting
 from test_runner_ledger import ledger as ledger
 
-from praxis import adapters, gate, host, metrics, run
+from praxis import adapters, gate, github, host, metrics, run
 from praxis.adapters import checkout
 from praxis.ledger import Ledger
 from praxis.models import table
@@ -858,24 +858,34 @@ def test_an_idle_queue_is_not_polled_faster_than_the_idle_tick(
 
 class QuietGitHub:
     """GitHub as serve's look at rest reads it: the tracker's ready listing and one pull request with
-    its head's checks. A ready issue is listed from `issue_at`; the pull request merges at `merged_at`."""
+    its head's checks and merge-queue timeline. A ready issue is listed from `issue_at`; the pull
+    request merges at `merged_at` and is removed from the merge queue at `ejected_at`."""
 
     def __init__(self, clock: SimulatedClock, *, issue_at: float = float("inf"),
-                 merged_at: float = float("inf")) -> None:
-        self.clock, self.issue_at, self.merged_at = clock, issue_at, merged_at
+                 merged_at: float = float("inf"), ejected_at: float = float("inf")) -> None:
+        self.clock, self.issue_at, self.merged_at, self.ejected_at = clock, issue_at, merged_at, ejected_at
+        self.red_at = float("inf")
 
     def __call__(self, _method: str, path: str, _body: dict[str, Any] | None) -> object:
         now = self.clock.time()
+        if "/timeline" in path:
+            added = {"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"}
+            removed = {"event": "removed_from_merge_queue", "created_at": "2026-01-02T00:00:00Z"}
+            return [added, removed] if now >= self.ejected_at else [added]
         if "/issues?" in path:
             return [{"number": 9, "state": "open", "updated_at": "t", "labels": [{"name": "ready"}]}
                     ] if "page=1" in path and now >= self.issue_at else []
+        if "/rules/branches/" in path:
+            return [{"type": "required_status_checks",
+                     "parameters": {"required_status_checks": [{"context": "tests"}]}}]
         if "/check-runs" in path:
-            return {"check_runs": [{"name": "tests", "status": "completed", "conclusion": "success"}]}
-        if path.endswith("/status"):
-            return {"state": "success"}
+            conclusion = "failure" if now >= self.red_at else "success"
+            return {"check_runs": [{"name": "tests", "status": "completed", "conclusion": conclusion}]}
+        if "/statuses" in path:
+            return []
         merged = now >= self.merged_at
         return {"state": "closed" if merged else "open", "merged": merged, "mergeable_state": "blocked",
-                "head": {"sha": "a" * 40}}
+                "head": {"sha": "a" * 40}, "base": {"ref": "main"}}
 
 
 def test_an_idle_tick_with_no_ready_issue_makes_no_ledger_call(
@@ -942,6 +952,16 @@ def test_the_first_tick_of_a_sweep_day_measures_even_when_quiet(
     assert datetime.fromtimestamp(measured[0], UTC).hour == boundary
 
 
+def reading_slot(ledger: Ledger, woken: list[float] | None = None) -> Callable[[float], None]:
+    """A woken slot's settle of the waiting pull requests (`Runner.reconcile`), GitHub answering
+    that they are still open: the ledger records each as answered."""
+    def read(at: float) -> None:
+        if woken is not None:
+            woken.append(at)
+        ledger.settle_merges(lambda _receipt: {"state": "open"}, read_again_seconds=0)
+    return read
+
+
 def test_a_waiting_pull_request_that_did_not_change_makes_no_ledger_call(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
     """2026-12-24: a pull request held for a person's approval kept serve passing every 90 seconds,
@@ -951,8 +971,8 @@ def test_a_waiting_pull_request_that_did_not_change_makes_no_ledger_call(
     clock = SimulatedClock(step=10)
     rests: list[tuple[float, bool, frozenset[str], int]] = []
     passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=3 * host.TICK_SECONDS,
-                             github=QuietGitHub(clock), rests=rests)
-    assert len(passes) == 2  # the start's pass wakes a slot to read it; the next finds it unchanged
+                             github=QuietGitHub(clock), rests=rests, slot=reading_slot(ledger))
+    assert len(passes) == 2  # the start's pass wakes a slot to read it; the next finds it read
     assert rests and all(calls == 0 for *_, calls in rests)
     looks = [at for at, full, *_ in rests if not full]
     gaps = [later - earlier for earlier, later in itertools.pairwise(looks)]
@@ -968,12 +988,71 @@ def test_a_merged_waiting_pull_request_wakes_one_slot(
     clock = SimulatedClock(step=10)
     merged_at = clock.now + 700
     woken: list[float] = []
-    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=1500, slot=woken.append,
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=1500,
+                             slot=reading_slot(ledger, woken),
                              github=QuietGitHub(clock, merged_at=merged_at),
                              runner={**RUNNER, "slots": {"m": 3}})
     changed = next(at for at, _ in passes if at >= merged_at)
     assert woken.count(changed) == 1
     assert woken.count(passes[0][0]) == 3  # the start's idle tick wakes every slot
+
+
+def test_a_pr_ejected_from_the_merge_queue_wakes_a_slot_while_quiet(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """A pull request removed from the merge queue stays open with the same head, mergeability and
+    checks; only the queue timeline a settle grades (`github.pull_state`) shows it. The look at rest
+    reads the same signal, and the change, found on an idle tick here, wakes one slot, not every."""
+    waiting(ledger)
+    clock = SimulatedClock(step=10)
+    ejected_at = clock.now + 1400  # the next look is the idle tick at the grid boundary
+    woken: list[float] = []
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=1900,
+                             slot=reading_slot(ledger, woken),
+                             github=QuietGitHub(clock, ejected_at=ejected_at),
+                             runner={**RUNNER, "slots": {"m": 3}})
+    changed = next(at for at, _ in passes if at >= ejected_at)
+    assert next(steps for at, steps in passes if at == changed)  # found on the idle tick
+    assert woken.count(changed) == 1
+
+
+def test_a_required_check_turning_red_changes_the_quiet_fingerprint() -> None:
+    """2026-12-22's red check, at rest: the look grades checks as the settle does
+    (`github.open_check_state`), so a required check turning red on an unchanged head is a change."""
+    clock = SimulatedClock(step=10)
+    fake = QuietGitHub(clock)
+    green = host.pull_print(fake, "example/project", 7, "a" * 40)
+    fake.red_at = clock.now
+    red = host.pull_print(fake, "example/project", 7, "a" * 40)
+    assert green != red and "checks_red" in red and "open" in green
+
+
+def test_a_wake_whose_reconcile_fails_is_retried_by_the_next_quiet_poll(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """A wake does not settle a pull request: the woken slot's read can fail (a 502) and leave the
+    row waiting unread. Until the ledger shows it answered, serve does not rest; each later pass
+    wakes a slot again, backing off, and the rest begins once a read is answered."""
+    waiting(ledger)
+    clock = SimulatedClock(step=10)
+    answers_at = clock.now + 300
+    woken: list[float] = []
+
+    def flaky(at: float) -> None:
+        woken.append(at)
+
+        def inspect(_receipt: dict[str, Any]) -> dict[str, Any]:
+            if at < answers_at:
+                raise github.GitHubError("HTTP 502")
+            return {"state": "open"}
+        ledger.settle_merges(inspect, read_again_seconds=0)
+
+    rests: list[tuple[float, bool, frozenset[str], int]] = []
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=2500, slot=flaky,
+                             github=QuietGitHub(clock), rests=rests)
+    failed = [at for at in woken if at < answers_at]
+    gaps = [later - earlier for earlier, later in itertools.pairwise(failed)]
+    assert len(failed) >= 3 and gaps == sorted(gaps) and gaps[-1] > gaps[0]
+    assert all(at > answers_at for at, *_ in rests)  # no rest while the wake is unanswered
+    assert rests and len([at for at, _ in passes if at > answers_at]) <= 2
 
 
 def test_the_in_flight_cadence_stretches_to_keep_github_calls_within_the_hourly_budget(
@@ -1037,8 +1116,10 @@ def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger)
         to_jsonb(now() - make_interval(secs => %s)))""", (run.READ_AGAIN_SECONDS + 1,))
     ledger.settle_merges(inspect, read_again_seconds=run.READ_AGAIN_SECONDS)
     assert reads == [7, 7]
-    assert ledger.in_flight() == {"working": 0, "awaiting_github": 1,
-                                  "pulls": [["example/project", 1, "example/project", 7, "a" * 40]]}
+    flight = ledger.in_flight()
+    (*row, answered), = flight.pop("pulls")
+    assert flight == {"working": 0, "awaiting_github": 1} and isinstance(answered, str)
+    assert row == ["example/project", 1, "example/project", 7, "a" * 40]
 
 
 def test_an_idle_slot_rests_until_woken_and_a_failed_pass_does_not_end_it() -> None:
@@ -1479,6 +1560,30 @@ def test_every_beat_writes_the_state_file_even_when_unhealthy(
     sent = len(metrics.sent)
     assert host.beat(config, metrics, now=now, write=FakeStateStore(failing=True).write)["healthy"]
     assert len(metrics.sent) == sent + 1
+
+
+def test_a_stalled_state_upload_never_delays_the_heartbeat_metric(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The beat unit has a deadline; an S3 upload that stalls before the metric would cost the
+    heartbeat. The metric goes first, and the state file's client is bounded by
+    `STATE_WRITE_SECONDS` with a single attempt."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    now, metrics = written["at"], FakeMetrics()
+    run_slot(config, 0, passed=True, now=now)
+    clients: list[tuple[str, float | None]] = []
+
+    class StalledS3:
+        def put_object(self, **_kwargs: object) -> None:
+            assert metrics.sent  # the heartbeat was already sent
+            raise TimeoutError("read timed out")
+
+    def aws(service: str, _region: str, *, timeout: float | None = None) -> object:
+        clients.append((service, timeout))
+        return metrics if service == "cloudwatch" else StalledS3()
+
+    monkeypatch.setattr(host, "aws", aws)
+    assert host.beat(config, now=now)["healthy"] and len(metrics.sent) == 1
+    assert clients == [("cloudwatch", None), ("s3", host.STATE_WRITE_SECONDS)]
 
 
 def test_an_unhealthy_beat_names_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

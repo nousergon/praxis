@@ -553,10 +553,15 @@ def check(path: Path) -> dict[str, Any]:
             "uncovered": coverage_gaps(whole.models, whole.configured, whole.reviewers)}
 
 
-def aws(service: str, region: str) -> object:
-    """An AWS client on the host's instance role (boto3 ships with nousergon-lib)."""
+def aws(service: str, region: str, *, timeout: float | None = None) -> object:
+    """An AWS client on the host's instance role (boto3 ships with nousergon-lib); with `timeout`,
+    botocore's connect and read timeouts at that many seconds and a single attempt."""
     boto3: Any = importlib.import_module("boto3")
-    return boto3.client(service, region_name=region)
+    if timeout is None:
+        return boto3.client(service, region_name=region)
+    config: Any = importlib.import_module("botocore.config").Config(
+        connect_timeout=timeout, read_timeout=timeout, retries={"total_max_attempts": 1})
+    return boto3.client(service, region_name=region, config=config)
 
 
 class Parameters(Protocol):
@@ -793,9 +798,10 @@ def resting_seconds(config: HostConfigSpec, pulls: int, previous: float | None) 
 def at_rest(report: Mapping[str, Any]) -> bool:
     """Pure. Whether a ledger pass left nothing for the ledger to do until GitHub changes: it
     succeeded, nothing is working, nothing arrived or was requeued, no agent job or stop notice
-    waits, no slot was just woken to settle a pull request (`settling`: the next pass counts what it
-    did), and everything awaiting GitHub is a pull request serve watches (`watched`)."""
+    waits, no slot was just woken to settle a pull request (`settling`, `retrying`: a later pass
+    sees what it did), and everything awaiting GitHub is a pull request serve watches (`watched`)."""
     return (report.get("outcome") == "ok" and report.get("working") == 0 and report.get("settling") is False
+            and report.get("retrying") is False
             and type(report.get("watched")) is int and report.get("awaiting_github") == report["watched"]
             and not any(report.get(key) for key in (*READY_COUNTS, "agent jobs queued",
                                                      intake.STOP_NOTICE_FAILED, intake.TRACKER_UNREADABLE)))
@@ -809,37 +815,37 @@ def listing_print(transport: github.Transport, tracker: str, label: str) -> tupl
 
 
 def pull_print(transport: github.Transport, repo: str, pull: int, head: str) -> tuple[object, ...]:
-    """What a settle reads of a waiting pull request (`Runner.reconcile`), as GitHub reports it: its
-    state, merge, head and mergeability, and its recorded head's check runs and combined status."""
-    def read(path: str) -> dict[str, Any]:
-        answer = transport("GET", f"/repos/{repo}/{path}", None)
-        if not isinstance(answer, dict):
-            raise github.GitHubError("invalid pull request read")
-        return cast(dict[str, Any], answer)
-
-    found, runs = read(f"pulls/{pull}"), read(f"commits/{head}/check-runs?per_page=100")
-    status = read(f"commits/{head}/status")
-    listed = cast(list[object], runs.get("check_runs") or [])
-    rows = [cast(dict[str, Any], run) for run in listed if isinstance(run, dict)]
-    checks = sorted((str(run.get("name")), str(run.get("status")), str(run.get("conclusion")))
-                    for run in rows)
-    source = found.get("head")
-    return (repo, pull, found.get("state"), found.get("merged"), found.get("mergeable_state"),
-            cast(dict[str, Any], source).get("sha") if isinstance(source, dict) else None,
-            tuple(checks), status.get("state"))
+    """A waiting pull request as its settle grades it (`adapters.GitAdapters.state`), through the
+    same readers: `github.pull_state` (merged, closed, ejected from the merge queue, or a head
+    other than `head`) and, while open, `github.open_check_state` (its base's required checks on
+    `head`), with the mergeability a conflict is read from. The state step itself is not called
+    here: it acts (holds, updates the branch, hands off to merge). An unreadable read raises."""
+    found = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
+    if not isinstance(found, dict):
+        raise github.GitHubError("invalid pull request read")
+    read = cast(dict[str, Any], found)
+    state = github.pull_state(transport, repo=repo, number=pull, expected_head=head, pull=read)
+    graded = (github.open_check_state(transport, repo=repo, sha=head, pull=read) if state == "open"
+              else (state, ""))
+    if graded[1].startswith("required checks unreadable"):
+        raise github.GitHubError(graded[1])
+    return (repo, pull, state, *graded, read.get("mergeable"), read.get("mergeable_state"))
 
 
 @dataclass
 class Watch:
     """Serve's view of GitHub while the ledger rests, so an idle Praxis makes no ledger call: the
     ready listing read before the last ledger pass, each pull request that pass left waiting with
-    GitHub's state of it, and that state when a slot was last woken to settle it. A ledger pass
-    reads them (`tick`); while `at_rest` holds, a look at GitHub alone (`unchanged`) stands in for
-    the next pass until any of them changes. Any read that fails is a change: an unknown is a pass."""
+    GitHub's state of it, and the state the ledger has acted on (`settled`). A ledger pass reads
+    them (`tick`); while `at_rest` holds, a look at GitHub alone (`unchanged`) stands in for the next
+    pass until any of them changes. Any read that fails is a change: an unknown is a pass. A wake to
+    settle is unacknowledged (`asked`: the state and each row's `answered` stamp at the wake) until
+    a later ledger pass shows every row answered again; until then each pass wakes a slot again."""
     listing: tuple[tuple[int, str], ...] | None = None
     pulls: tuple[tuple[Any, ...], ...] = ()
     prints: tuple[tuple[object, ...], ...] | None = None
     settled: tuple[tuple[object, ...], ...] | None = None
+    asked: tuple[tuple[tuple[object, ...], ...], tuple[object, ...]] | None = None
     since: float | None = None
 
     def read_listing(self, config: HostConfigSpec) -> tuple[tuple[int, str], ...] | None:
@@ -853,11 +859,10 @@ class Watch:
                    pulls: Sequence[Sequence[Any]]) -> tuple[tuple[object, ...], ...] | None:
         """Each waiting pull request's `pull_print`; None when any is unreadable or has no pull
         number or head recorded: unknown is a change, so a slot settles them."""
-        if any(type(pull) is not int or not isinstance(head, str) for *_, pull, head in pulls):
+        if any(type(row[3]) is not int or not isinstance(row[4], str) for row in pulls):
             return None
         try:
-            return tuple(pull_print(repo_transport(config, repo), repo, pull, head)
-                         for _issue_repo, _issue, repo, pull, head in pulls)
+            return tuple(pull_print(repo_transport(config, row[2]), row[2], row[3], row[4]) for row in pulls)
         except Exception:  # noqa: BLE001 - unreadable is a change, so a slot settles them.
             return None
 
@@ -874,17 +879,29 @@ class Watch:
         waiting = {issue for issue_repo, issue, *_ in self.pulls if issue_repo == tracker}
         return any(number not in waiting for number, _ in self.listing or ())
 
-
+    def settle(self, prints: tuple[tuple[object, ...], ...] | None,
+               answered: tuple[object, ...]) -> tuple[bool, bool]:
+        """Pure but for this record. Whether the waiting pull requests need a slot's settle: a new
+        state (`settling`) or an earlier wake the ledger does not yet show answered (`retrying`). A
+        wake is acknowledged once every row's `answered` stamp moved past the one at the wake."""
+        if (self.asked is not None and prints is not None and prints == self.asked[0]
+                and len(answered) == len(self.asked[1])
+                and all(now != then for now, then in zip(answered, self.asked[1], strict=True))):
+            self.settled, self.asked = prints, None
+        moved = prints is None or prints != self.settled
+        retrying = moved and self.asked is not None and prints == self.asked[0]
+        return moved and not retrying, retrying
 
 
 def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[int, WorkerProcess],
          lanes: dict[int, str], *, steps: bool = True, watch: Watch | None = None,
-         resting: Collection[str] | None = None) -> dict[str, Any]:
+         resting: Collection[str] | None = None, every: bool | None = None) -> dict[str, Any]:
     """Admit and requeue from the tracker, count the items in flight (`Ledger.in_flight`) and wake the
     slots when intake left them claimable work, or one slot when a pull request awaits GitHub (any
     slot's pass reads them all first, `Runner.reconcile`; `wake_workers`); then, with `steps` (the
-    idle tick, not a pass between ticks), each registered tick step (`STEPS`). Each step's failure
-    is its own report and log line, so one failed step never hides the next."""
+    idle tick, not a pass between ticks), each registered tick step (`STEPS`). `every` (default:
+    `steps`) wakes every slot, the idle slots' one fallback pass. Each step's failure is its own
+    report and log line, so one failed step never hides the next."""
     ledger = Ledger(os.environ[DSN_ENV], calendar=SweepCalendar(**document["sweep_day"]))
     now = datetime.now(UTC)
     run_id = f"praxis-tick:{now:%Y%m%dT%H%M}"
@@ -923,20 +940,25 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
         flight = ledger.in_flight()
         pulls = tuple(tuple(row) for row in flight.pop("pulls"))
         prints = watch.read_pulls(config, pulls) if watch else None
-        # A slot settles the waiting pull requests only when GitHub's state of them moved since a
-        # slot last read them; else the ledger already holds what GitHub says.
-        moved = watch is None or prints is None or prints != watch.settled
-        settling = bool(flight["awaiting_github"]) and moved
-        counts = {**counts, **flight, "watched": len(prints or ()), "settling": settling}
+        # A slot settles the waiting pull requests only when GitHub's state of them moved since the
+        # ledger last acted on it, or an earlier wake is not yet acknowledged by the ledger.
+        awaiting = bool(flight["awaiting_github"])
+        settling, retrying = (True, False) if watch is None else watch.settle(
+            prints, tuple(row[5] for row in pulls))
+        settling, retrying = awaiting and settling, awaiting and retrying
+        counts = {**counts, **flight, "watched": len(prints or ()), "settling": settling,
+                  "retrying": retrying}
         woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
                              agent_jobs=bool(counts.get("agent jobs queued")),
-                             awaiting_github=settling, every=steps,
+                             awaiting_github=settling or retrying, every=steps if every is None else every,
                              agent_lanes=document.get("agent_lanes") or [],
                              drafts=lambda lane: drafts(document, lane))
         if watch is not None:
             watch.listing, watch.pulls, watch.prints = listing, pulls, prints
-            if woken or not flight["awaiting_github"]:
-                watch.settled = prints
+            if not awaiting:
+                watch.settled, watch.asked = prints, None
+            elif woken and (settling or retrying) and prints is not None:
+                watch.asked = (prints, tuple(row[5] for row in pulls))
         return {**counts, "woken": woken}
 
     if resting is None:
@@ -1180,6 +1202,9 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
 
 #: The state file under `heartbeat_destination` the console reads (it never reads the ledger).
 STATE_FILE = "praxis/state.json"
+#: The state file write's connect and read timeouts, one attempt: well inside the beat unit's
+#: deadline, so a stalled upload, made after the metric, never costs a heartbeat.
+STATE_WRITE_SECONDS = 5
 
 
 def state_file(state: Mapping[str, Any], now: float) -> bytes:
@@ -1199,20 +1224,22 @@ def beat(config: HostConfigSpec, cloudwatch: object | None = None,
     the service is healthy (`health`), so its missing-data alarm pages for every way the host stops
     working: a dead or stuck loop, failing intake, gate run records stranded in the spool, or a slot
     with no completed pass while awake, however often its worker or serve restarts. `health` names
-    which. Every beat, healthy or not, also writes the state file (`STATE_FILE`) the console reads;
-    a failed write is logged and never withholds the heartbeat."""
+    which. Every beat, healthy or not, then writes the state file (`STATE_FILE`) the console reads,
+    bounded by `STATE_WRITE_SECONDS`; a failed write is logged, after the heartbeat was sent."""
     now = time.time() if now is None else now
     state = health(config, now)
-    url = config["heartbeat_destination"].rstrip("/") + "/" + STATE_FILE
-    try:
-        (S3(config["region"]).write if write is None else write)(url, state_file(state, now))
-    except Exception as exc:  # noqa: BLE001 - the console's file is not the paging signal.
-        log("praxis-beat", "state_file", f"error: {failure_summary(exc)}", "praxis-serve")
     if state["healthy"]:
         metric = config["heartbeat_metric"]
         client: Any = aws("cloudwatch", config["region"]) if cloudwatch is None else cloudwatch
         client.put_metric_data(Namespace=metric["namespace"],
                                MetricData=[{"MetricName": metric["name"], "Value": 1, "Unit": "Count"}])
+    url = config["heartbeat_destination"].rstrip("/") + "/" + STATE_FILE
+    try:
+        if write is None:
+            write = S3(config["region"], aws("s3", config["region"], timeout=STATE_WRITE_SECONDS)).write
+        write(url, state_file(state, now))
+    except Exception as exc:  # noqa: BLE001 - the console's file is not the paging signal.
+        log("praxis-beat", "state_file", f"error: {failure_summary(exc)}", "praxis-serve")
     return {"outcome": "ok" if state["healthy"] else "unhealthy", **state}
 
 
@@ -1385,12 +1412,15 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                 # tick with a listed issue intake may act on by time) reaches the ledger.
                 resting = (watch.since is not None and not (full and watch.busy(config))
                            and watch.unchanged(config))
-                if not resting and watch.since is not None:
+                # A change that ends a rest wakes only the slots it gives work (`wake_workers`).
+                woke = not resting and watch.since is not None
+                if woke:
                     watch.since, awake_since = None, time.time()
                 try:
                     # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
                     with beating(written, LOOP_SECONDS):
                         report = tick(config, document, processes, lanes, steps=full, watch=watch,
+                                      every=full and not woke,
                                       resting=None if not resting else
                                       RESTING_STEPS | {"metrics"} if day != measured_day else RESTING_STEPS)
                     if full:
