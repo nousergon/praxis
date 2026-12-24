@@ -622,6 +622,9 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
                            now=datetime.now(UTC))
     assert summary["alerts"] == ["producer:budget:line", "producer:stalled"]
     assert [s["dedup_key"] for s in sent] == summary["alerts"] and sent[1]["dedup_window_min"] == 360
+    # 2026-12-24: a page with no class was classified generic, so no registry entry could match it.
+    assert [(s["alert_class"], s["source"]) for s in sent] == [
+        ("budget", f"{SPEC['source']}:budget"), ("stalled", f"{SPEC['source']}:stalled")]
     day = ledger.execute(
         "SELECT praxis_claims, praxis_stale_needs_fix, praxis_family FROM praxis.sweep_day")[0]
     assert (day["praxis_claims"], day["praxis_stale_needs_fix"]) == (0, 2)

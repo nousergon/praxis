@@ -256,7 +256,7 @@ RUN_MEASURES = """UPDATE praxis.runs r SET red_line=m.v->>'red_line', lint_viola
 class Publish(Protocol):
     """`krepis.alerts.publish`: one page per dedup key and window."""
 
-    def __call__(self, message: str, *, severity: str, source: str, dedup_key: str,
+    def __call__(self, message: str, *, severity: str, source: str, alert_class: str, dedup_key: str,
                  dedup_window_min: int) -> object: ...
 
 
@@ -566,11 +566,14 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
 
 
 def send(spec: MetricsSpec, fired: list[Row], publish: Publish) -> None:
-    """Page each fired row under its own condition's source, `<spec source>:<condition>`, so an alert
-    sorter can route one condition apart from the rest; the dedup key is unchanged."""
+    """Page each fired row under its own condition, as the alert class (the name a registry's alert
+    entry and its `send` decision are looked up by) and in the source, `<spec source>:<condition>`.
+    2026-12-24: with no class, the sender classified every Praxis page into one generic class, so
+    neither the alert sorter nor the send gate could tell one condition from another."""
     for row in fired:
         publish(str(row["message"]), severity=SEVERITY, source=f"{spec['source']}:{row['condition']}",
-                dedup_key=str(row["key"]), dedup_window_min=int(row["window"]))
+                alert_class=str(row["condition"]), dedup_key=str(row["key"]),
+                dedup_window_min=int(row["window"]))
 
 
 def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
