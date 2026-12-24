@@ -128,7 +128,7 @@ def test_an_unmeasured_or_misshapen_fact_pages_its_condition_unmeasured_never_qu
 
 
 def test_each_condition_pages_under_its_own_source() -> None:
-    """Every condition paged under the one configured source, so the alert sorter saw item-stopped,
+    """Every condition paged under the one configured source, so the alert sorter saw item stops,
     code faults and budget pages as one class and could not route them apart. Each page now carries
     `<source>:<condition>`, an unmeasured one its `-unmeasured` name, and the dedup key is unchanged."""
     conditions = declared({
@@ -140,8 +140,10 @@ def test_each_condition_pages_under_its_own_source() -> None:
     def publish(message: str, **fields: object) -> None:
         sent.append((str(fields["source"]), str(fields["dedup_key"])))
 
-    metrics.page_now(SPEC, conditions, {"stall_minutes": 61, "budget_used_pct": {"a": 90.0},
-                                        "alert_intake.status": 1}, publish)
+    found = {"stall_minutes": 61, "budget_used_pct": {"a": 90.0}, "alert_intake.status": 1}
+    fired = [{**row, "key": f"{SPEC['source']}:{row['key']}"}
+             for row in metrics.evaluate(conditions, found, {}, SPEC["link"])]
+    assert metrics.send(SPEC, fired, publish) == {}
     assert sorted(sent) == [
         ("producer:budget-80", "producer:budget-80:a"),
         ("producer:intake-failed-unmeasured", "producer:intake-failed-unmeasured"),
@@ -900,3 +902,67 @@ def test_the_day_records_each_measured_roots_largest_entries(ledger: Ledger) -> 
     disk = {r["root"]: r for r in page["rows"] if r["table"] == "disk"}
     assert disk["/state"]["largest"] == "repos=800; gate-cache=90" and disk["/home"]["bytes"] == 1000
     assert all("disk_roots" not in r for r in page["rows"] if r["table"] == "day")
+
+
+SAME_REASON = {"praxis-same-reason-stops": default_conditions()["praxis-same-reason-stops"]}
+EXHAUSTED = "review_rounds_exhausted: review did not pass at the exact head"
+
+
+def stop_at(ledger: Ledger, number: int, reason: str, minute: int) -> None:
+    """Item `number` stopped at needs_fix with `reason`, `minute` minutes past a fixed hour."""
+    ledger.admit(issue(number))
+    claim = _must_claim(ledger, item=f"example/project#{number}")
+    ledger.advance(claim, "needs_fix", reason=reason)
+    at = datetime(2029, 12, 31, 12, minute, tzinfo=UTC).isoformat()
+    ledger.execute("""UPDATE praxis.issue_ledger SET history=jsonb_set(history,
+        ARRAY[(jsonb_array_length(history)-1)::text,'at'], to_jsonb(%s::text)) WHERE issue=%s""",
+                   (at, number))
+
+
+def same_reason_pages(ledger: Ledger) -> list[dict[str, Any]]:
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    return metrics.evaluate(SAME_REASON, found, detail, LINK)
+
+
+def test_a_single_stopped_item_pages_no_one(ledger: Ledger) -> None:
+    """2026-12-24: every stopped or parked item paged a person at once (17 pages in a day), though
+    each one's tracker issue already carries its code, reason and action. One stop pages no one;
+    neither do two in a row."""
+    ledger.execute(metrics.SCHEMA)
+    stop_at(ledger, 1, EXHAUSTED, 1)
+    assert same_reason_pages(ledger) == []
+    stop_at(ledger, 2, EXHAUSTED, 2)
+    assert same_reason_pages(ledger) == []
+    assert "item-stopped" not in default_conditions() and "item-parked" not in default_conditions()
+
+
+def test_three_items_stopped_by_the_same_reason_in_a_row_page_once(ledger: Ledger) -> None:
+    """Three stops in a row with one code are a class failure: one page names the code and the
+    items. Its key is the run's code and first item, so a fourth stop in the same run keeps the key
+    (the transport's dedup sends it once), and a landing after it ends the run."""
+    ledger.execute(metrics.SCHEMA)
+    for number in (1, 2, 3):
+        stop_at(ledger, number, EXHAUSTED, number)
+    (page,) = same_reason_pages(ledger)
+    key = "praxis-same-reason-stops:review_rounds_exhausted since example/project#1"
+    assert page["key"] == key
+    assert "3 items stopped in a row with review_rounds_exhausted" in page["message"]
+    assert "example/project#3, example/project#2, example/project#1" in page["message"]
+    stop_at(ledger, 4, EXHAUSTED, 4)
+    assert [p["key"] for p in same_reason_pages(ledger)] == [key]
+    ledger.execute("""UPDATE praxis.issue_ledger SET stage='landed', done_at=%s WHERE issue=4""",
+                   (datetime(2029, 12, 31, 12, 5, tzinfo=UTC),))
+    assert same_reason_pages(ledger) == []
+
+
+def test_a_different_reason_between_stops_breaks_the_run(ledger: Ledger) -> None:
+    """A stop with another code ends the run: two of one code after it do not page, though three
+    of that code stopped in all."""
+    ledger.execute(metrics.SCHEMA)
+    stop_at(ledger, 1, EXHAUSTED, 1)
+    stop_at(ledger, 2, "claimed_done_gate_red: the base's gate is red", 2)
+    stop_at(ledger, 3, EXHAUSTED, 3)
+    stop_at(ledger, 4, EXHAUSTED, 4)
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["same_reason_stop_run"] == {"review_rounds_exhausted since example/project#3": 2}
+    assert same_reason_pages(ledger) == []

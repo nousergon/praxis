@@ -16,6 +16,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Mapping
 from datetime import date, datetime, timedelta
 from datetime import time as clock_time
+from itertools import takewhile
 from typing import Any, Protocol, cast
 
 from nousergon_lib import fleet_check_result
@@ -30,12 +31,15 @@ from praxis.ledger import (
     HOLD_UNCONFIRMED,
     IN_FLIGHT,
     ISSUE_STOPS,
+    MERGE_STATE_PARKS,
     OF_TRACKER,
     OWN_CALLS,
+    PERSON_PARKS,
     PROPOSAL_REFUSED,
     REASONS,
     SPEND_LINE_STOPPED,
     SPEND_SHARE_WAIT,
+    WITHDRAWN,
     Ledger,
     code,
     own_calls_params,
@@ -54,6 +58,12 @@ SPECIFICATION_FAILURES = ("spec_blocked", "issue_unclear")
 PROPOSAL_REVIEW_REFUSED = "proposal-review-refused"
 #: How many of the newest finished items the success rates cover.
 SUCCESS_WINDOW = 20
+#: Every code an item stops or parks with for a person: a stop only a rewrite resolves, a park that
+#: waits on a person and a park about a pull request already opened or merged.
+STOP_CODES = tuple(dict.fromkeys((*ISSUE_STOPS, *PERSON_PARKS, *MERGE_STATE_PARKS)))
+#: How many of the newest landings, stops and parks `same_reason_stop_run` reads; it bounds the read,
+#: never the alarm, which pages from a run of a few.
+STOP_RUN_SCAN = 50
 
 #: The sweep day's columns this pass owns (`praxis_<name>`); `record` alone writes them. The page's
 #: day rows show each but the structured ones (`UNPAGED`).
@@ -166,6 +176,16 @@ QUERIES = {
               WHERE l.engine=%s AND x.h ? 'stage' AND """ + OF_TRACKER + """) e
             WINDOW p AS (PARTITION BY repo, issue ORDER BY i)) d GROUP BY at) g
         WINDOW t AS (ORDER BY at) ORDER BY at""",
+    #: The newest landings, stops and parks (`STOP_CODES`), newest first, each at the moment it
+    #: reached that stage: a stop or park by its notice key, the code `Ledger.stops` announces.
+    "stop_run": """SELECT repo||'#'||issue item,
+          CASE WHEN stage IN ('landed','found_done') THEN 'landed' ELSE history->-1->>'reason_code' END code,
+          CASE WHEN stage IN ('landed','found_done') THEN done_at
+            ELSE (history->-1->>'at')::timestamptz END at
+        FROM praxis.issue_ledger WHERE engine=%s AND (stage IN ('landed','found_done')
+          OR stage IN ('needs_fix',%s) AND history->-1->>'stage'=stage
+            AND history->-1->>'reason_code'=ANY(%s))
+        ORDER BY at DESC NULLS LAST, item LIMIT %s""",
     #: The newest finished items (landed, found done, refiled, or stopped with no retry left
     #: (`ledger.ISSUE_STOPS`)): how many landed, and how many landed at the first attempt (one claim,
     #: one draft, never at needs_fix).
@@ -381,6 +401,16 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
                                 if number(r["usd"]) and not r["landed"]}
     out["lane_spend_stops_24h"] = counts("spend_stops", SPEND_LINE_STOPPED, SPEND_SHARE_WAIT, *last,
                                          REASONS[SPEND_LINE_STOPPED][0])
+    # The newest run of stops and parks sharing one code, unbroken by a landing or another code: one
+    # item stopping pages no one (its tracker issue carries the notice); a run is a class failure.
+    # Keyed by its code and its first item, so the same run pages once as it grows.
+    events = rows("stop_run", ENGINE, WITHDRAWN, list(STOP_CODES), STOP_RUN_SCAN)
+    head = events[0]["code"] if events else "landed"
+    run = [] if head == "landed" else list(takewhile(lambda e: e["code"] == head, events))
+    out["same_reason_stop_run"] = {f"{head} since {run[-1]['item']}": len(run)} if run else {}
+    if run:
+        detail["same_reason_stop_run"] = (f"{len(run)} items stopped in a row with {head}, newest first: "
+                                          + ", ".join(str(e["item"]) for e in run[:10]) + ".")
     holds = [str(r["reason"]) for r in rows("setup_holds", now - timedelta(hours=1), last[1])]
     out["setup_holds_1h"] = dict(Counter(h.split(": ", 2)[1] if ": " in h else "unknown" for h in holds))
     if holds:
@@ -656,20 +686,6 @@ def send(spec: MetricsSpec, fired: list[Row], publish: Publish) -> dict[str, str
         except Exception as exc:  # noqa: BLE001 - recorded by class and raised after every row.
             refused[str(row["key"])] = exception_name(exc)
     return refused
-
-
-def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
-             publish: Publish) -> list[Row]:
-    """Page at once each declared condition on a fact in `found` that it meets, between measurement
-    passes (`host.tick`: a stop as intake records it). Only conditions on these facts are judged, so
-    none of the rest reads as unmeasured; the keys are the measurement pass's, so a page is never sent
-    twice in its window. Returns what was paged."""
-    judged = {name: rule for name, rule in conditions.items() if rule["metric"] in found}
-    fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
-             for row in evaluate(judged, found, {}, spec["link"])]
-    if refused := send(spec, fired, publish):
-        raise undelivered(refused, len(fired))
-    return fired
 
 
 def whole(value: object) -> int | None:

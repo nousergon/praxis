@@ -101,38 +101,16 @@ undraftable:
   unmeasured_action: Intake did not judge the tracker listing this tick (an error, an unreadable
     tracker or frozen path list); read the praxis-tick intake log line and restore it, since until
     then an issue no drafter may take cannot page.
-item-stopped:
-  metric: intake.stopped
+praxis-same-reason-stops:
+  metric: same_reason_stop_run
   each: true
-  above: 0
+  at_least: 3
   dedup_minutes: 1440
-  action: 'Praxis posts a stop comment with its code, reason and review findings. For needs_fix
-    (agent_job_failed or review_rounds_exhausted), it removes the ready label: rewrite or split the
-    issue, then deliberately reapply that label to start a fresh attempt and review budget, or close
-    the issue. For withdrawn, edit the issue to meet the issue contract; Praxis automatically
-    reconsiders it on its next pass. A `stop notice failed` count includes comment, label-removal
-    and paging retries.'
-  unmeasured_action: Intake did not judge the tracker listing this tick (an error, an unreadable
-    tracker or frozen path list); read the praxis-tick intake log line and restore it, since until
-    then a stopped item cannot page.
-item-parked:
-  metric: needs_fix_24h
-  match: ^(adopt_stopped|adopt_conflicted|reconcile|claimed_done_gate_red|no_cross_family_reviewer|merge_closed|merge_unknown|review_unavailable)$
-  above: 0
-  dedup_minutes: 360
-  action: 'An item is parked for a person with the listed code; read its reason in the issue ledger.
-    Praxis comments the code, reason and action on its tracker issue and takes off the ready label;
-    after the fix below, add the label again to start a fresh attempt ("requeue"). An uncertain
-    landing or a merge_unknown park is never re-armed by a label (a second pull request could open):
-    Praxis settles a landing by branch, or a person settles it by hand.
-    adopt_stopped: fix the adopted pull request yourself or close it; adopt_conflicted: resolve its
-    conflict, then requeue; reconcile: finish or undo the named branch, pull request or issue effect,
-    then requeue or close; claimed_done_gate_red: fix the base or reject the claim, then requeue;
-    no_cross_family_reviewer: configure a reviewer of another family for its visibility, then requeue;
-    merge_closed: read why the pull request closed, then requeue or close the issue; merge_unknown:
-    settle the named pull request by hand, then requeue or close; review_unavailable: no reviewer gave a
-    valid verdict three review steps in a row at one head; read each reviewer''s reason in its
-    evidence, fix that reviewer, then requeue.'
+  action: 'Items stopped or parked with the same code three times in a row, with no landing or other
+    code between them: a class failure, not one issue''s. Each item''s tracker issue already carries
+    its code, reason and action; one item stopping pages no one. Read the named items'' reasons in the
+    issue ledger and fix the shared cause (a lane, reviewer, gate or the issue contract the items
+    share), then requeue them by adding the ready label again, or close them.'
 unclaimable-agent-jobs:
   metric: runner.unclaimable_agent_jobs
   above: 0

@@ -218,16 +218,15 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     UNAPPROVED_MERGE: (r"^" + UNAPPROVED_MERGE + r": ", PARK),
 }
 OTHER: ReasonCode = "draft_failed"
-#: Issue-text refusals and exhausted attempts: comment and page once (`intake.notify_stops`).
-#: Other parks wait on external effects or configuration, each with its own alarm; they are announced
-#: and re-armed the same way, never paged as a stop (`PERSON_PARKS`).
+#: Issue-text refusals and exhausted attempts: comment once (`intake.notify_stops`). Other parks wait
+#: on external effects or configuration; they are announced and re-armed the same way (`PERSON_PARKS`).
 ISSUE_STOPS: tuple[ReasonCode, ...] = (
     "issue_required_field", "issue_file_missing_at_base", "issue_checks_missing", "issue_size_exceeded",
     "issue_foreign_repository", "issue_acceptance_outside_pull_request", "issue_base_inputs_missing",
     "agent_job_failed", REVIEW_EXHAUSTED,
 )
 #: A stop older than this is not announced: it predates the notice, or its notice kept failing for a
-#: day while its alert paged.
+#: day.
 STOP_NOTICE_WINDOW = timedelta(days=1)
 #: Uncounted codes whose cause lies outside the item the first time (a spend line, a base that moved)
 #: but in the item when it recurs: a repeat is recorded as `OTHER` (`repeat_code`), so it is counted.
@@ -546,7 +545,7 @@ def requeue_bucket(then: ActionKind) -> RequeueBucket:
 
 #: Parks about a pull request already opened whose state is unknown, or already merged: a readmit
 #: clears the recorded pull request, so a fresh attempt could open a second one. They keep their
-#: label and their own alarms (`item-parked`, `unapproved_merges`) and are never re-armed by a relabel.
+#: label, `unapproved_merges` pages a merge, and they are never re-armed by a relabel.
 MERGE_STATE_PARKS: tuple[ReasonCode, ...] = ("merge_unknown", UNAPPROVED_MERGE)
 #: Every code `REASONS` parks for a person (`requeue_bucket` "park"), derived from that one table,
 #: but `MERGE_STATE_PARKS`. Each ends as an issue stop does (`intake.notify_stops`): one comment naming
@@ -717,7 +716,6 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS pull integer;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS replacement text;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_notice text;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_unlabelled text;
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_paged text;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS claimed_by text NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
@@ -1072,32 +1070,23 @@ class Ledger:
         return len(ready) + len(failed) + len(again) + len(new)
 
     def stops(self, tracker_key: str) -> list[dict[str, Any]]:
-        """Recent, unleased stops (`ANNOUNCED`, on an `ANNOUNCED_ROW`) with a comment or page still due
-        for the latest marker. Comment and page markers are independent, so each failed delivery
-        retries alone. Only ISSUE_STOPS page (`item-stopped`); a park has its own alarm, so its page is
-        never due. A park written before parks were announced has no notice, so the first pass after
-        a deploy announces it too while it is inside STOP_NOTICE_WINDOW."""
+        """Recent, unleased stops (`ANNOUNCED`, on an `ANNOUNCED_ROW`) whose comment is still due for
+        the latest marker. A park written before parks were announced has no notice, so the first
+        pass after a deploy announces it too while it is inside STOP_NOTICE_WINDOW."""
         return self._execute("""
             SELECT repo,issue,stage,reason,history->-1->>'reason_code' AS code,
-              history->-1->>'at' AS marker,history,
-              stop_notice IS NOT DISTINCT FROM history->-1->>'at' AS commented,
-              (stop_paged IS NOT DISTINCT FROM history->-1->>'at'
-                OR NOT history->-1->>'reason_code'=ANY(%s)) AS paged FROM praxis.issue_ledger
+              history->-1->>'at' AS marker,history FROM praxis.issue_ledger
             WHERE engine=%s AND repo=%s AND stage IN ('needs_fix',%s) AND holder='' AND lease_until IS NULL
               AND history->-1->>'stage'=stage AND history->-1->>'reason_code'=ANY(%s)
               AND """ + ANNOUNCED_ROW + """
-              AND updated_at>=now()-%s AND (stop_notice IS DISTINCT FROM history->-1->>'at'
-                OR stop_paged IS DISTINCT FROM history->-1->>'at'
-                  AND history->-1->>'reason_code'=ANY(%s))
-            ORDER BY repo,issue""", (list(ISSUE_STOPS), ENGINE, tracker_key, WITHDRAWN, list(ANNOUNCED),
-                                     STOP_NOTICE_WINDOW, list(ISSUE_STOPS)))
+              AND updated_at>=now()-%s AND stop_notice IS DISTINCT FROM history->-1->>'at'
+            ORDER BY repo,issue""", (ENGINE, tracker_key, WITHDRAWN, list(ANNOUNCED), STOP_NOTICE_WINDOW))
 
-    def noticed(self, repo: str, issue: int, marker: str, *, paged: bool = False,
-                unlabelled: bool = False) -> None:
-        """Acknowledge this stop's comment, removal and/or page unless a newer entry replaced it."""
-        columns = {"stop_paged" if paged else "stop_notice": marker}
+    def noticed(self, repo: str, issue: int, marker: str, *, unlabelled: bool = False) -> None:
+        """Acknowledge this stop's comment and label removal unless a newer entry replaced it."""
+        columns = {"stop_notice": marker}
         if unlabelled:
-            columns.update(stop_notice=marker, stop_unlabelled=marker)
+            columns.update(stop_unlabelled=marker)
         self._execute("UPDATE praxis.issue_ledger SET " + ",".join(c + "=%s" for c in columns) + """
             WHERE repo=%s AND issue=%s AND engine=%s AND history->-1->>'at'=%s""",
                       (*columns.values(), repo, issue, ENGINE, marker))
