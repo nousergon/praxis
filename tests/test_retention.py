@@ -113,7 +113,8 @@ def test_the_gate_cache_is_pruned_only_with_no_gate_running(tmp_path: Path) -> N
     def run(day: str) -> tuple[bool, retention.Sweep]:
         found = retention.Sweep()
         return retention.gate_cache(found, cache, permits, 2, day=day, now=time.time(),
-                                    max_age=7 * DAY, uv=uv), found
+                                    max_age=7 * DAY, max_bytes=retention.GATE_CACHE_MAX_BYTES,
+                                    binary=uv), found
 
     with gate.permit(permits, 2, 0):
         ran, found = run("2026-12-24")
@@ -125,6 +126,58 @@ def test_the_gate_cache_is_pruned_only_with_no_gate_running(tmp_path: Path) -> N
     run("2026-12-24")  # the same sweep day: uv's prune is not run again
     run("2026-12-25")
     assert len((tmp_path / "uv.calls").read_text().splitlines()) == 2
+
+
+def test_a_gate_cache_over_its_ceiling_is_cleaned_when_idle(tmp_path: Path) -> None:
+    """`uv cache prune` keeps every entry a lock references, so distinct dependency versions grow the
+    cache without bound: still over its ceiling on a later pass of the day it was pruned, it is
+    reset with uv's `uv cache clean`, never while a gate runs, and its bytes before and after are
+    reported."""
+    cache, permits = tmp_path / "gate-cache", tmp_path / "gate-permits"
+    _made(cache / gate.UV_CACHE / "wheels")
+    uv = fake_uv(tmp_path)
+
+    def run(max_bytes: int) -> tuple[bool, retention.Sweep]:
+        found = retention.Sweep()
+        return retention.gate_cache(found, cache, permits, 1, day="2026-12-24", now=time.time(),
+                                    max_age=7 * DAY, max_bytes=max_bytes, binary=uv), found
+
+    run(1)  # the day's prune, which this uv leaves the cache over its ceiling after
+    with gate.permit(permits, 1, 0):
+        ran, _found = run(1)
+    assert not ran
+    _ran, found = run(1 << 40)  # under its ceiling: nothing more
+    assert found.uv_cache == {}
+    _ran, found = run(1)
+    assert found.removed == {"uv_cache_cleans": 1} and found.uv_cache["command"] == "clean"
+    assert found.uv_cache["bytes_before"] > 0
+    calls = (tmp_path / "uv.calls").read_text().splitlines()
+    assert [line.split()[1] for line in calls] == ["prune", "clean"]
+
+
+def test_a_cli_home_behind_a_symlink_is_never_swept(tmp_path: Path) -> None:
+    """A configured home that is, or sits under, a symlink would sweep its target's real session
+    files; it is skipped and named, and a symlinked session file inside a real home is unlinked,
+    never its target."""
+    real = tmp_path / "real" / "home"
+    target = real / "sessions" / "old.jsonl"
+    target.parent.mkdir(parents=True)
+    target.write_text("{}\n")
+    aged(target, 30 * DAY)
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    found = retention.Sweep()
+    retention.cli_logs(found, [tmp_path / "link" / "home"], now=time.time(), max_age=7 * DAY)
+    assert target.exists() and found.removed == {} and "behind a symlink" in found.errors[0]
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text("{}\n")
+    aged(outside, 30 * DAY)
+    home = tmp_path / "home"
+    (home / "sessions").mkdir(parents=True)
+    (home / "sessions" / "linked").symlink_to(outside)
+    aged(home / "sessions" / "linked", 30 * DAY)
+    (home / "log").symlink_to(tmp_path / "real" / "home" / "sessions")
+    retention.cli_logs(found, [home], now=time.time(), max_age=7 * DAY)
+    assert outside.exists() and target.exists() and not (home / "sessions" / "linked").is_symlink()
 
 
 def _made(path: Path) -> Path:

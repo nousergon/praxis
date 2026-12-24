@@ -1402,11 +1402,15 @@ class Retention(TypedDict):
     """How long Praxis keeps what it leaves on its host (`retention.sweep`, each idle tick): a claim's
     worktree only while its claim is leased and for the runner's lease after, and the landing gate's
     fetched Pythons and leftover per-run directories, and each agent CLI home's session and log
-    files (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`). A CLI home
+    files (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`), and the
+    gate's uv cache under `gate_cache_max_bytes`. A CLI home
     is the directory the CLI keeps its state in under the worker's home; only its session and log
     directories are ever read, so its credentials and configuration are never touched. No CLI home
     configured, none is pruned."""
     max_age_days: NotRequired[Positive]
+    #: The gate's uv cache ceiling (default `retention.GATE_CACHE_MAX_BYTES`): still over it after a
+    #: day's `uv cache prune`, the cache is reset with `uv cache clean`.
+    gate_cache_max_bytes: NotRequired[Positive]
     cli_homes: NotRequired[Annotated[list[HostPath], UNIQUE]]
 
 

@@ -336,7 +336,8 @@ def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str
     slots = config["adapters"].get("gate_concurrency", GateHost.model_fields["concurrency"].default)
     ran = retention.gate_cache(sweep, root / GATE_CACHE, root / GATE_PERMITS, slots,
                                day=moment.ledger.calendar.day(moment.now).isoformat(), now=now,
-                               max_age=max_age, uv=release_tools()[0]["uv"])
+                               max_age=max_age, binary=release_tools()[0]["uv"],
+                               max_bytes=kept.get("gate_cache_max_bytes", retention.GATE_CACHE_MAX_BYTES))
     retention.cli_logs(sweep, map(Path, kept.get("cli_homes", [])), now=now, max_age=max_age)
     return {**sweep.report(root), "gate_cache": "pruned" if ran else "gate running"}
 

@@ -10,7 +10,8 @@ and never by a model:
 - a claim worktree whose claim the ledger does not hold (`Ledger.leased_tokens`) and that is older
   than the runner's lease, through the release step a finished claim takes;
 - with every gate permit held (`gate.idle`), so no gate is running: uv's own `uv cache prune` once a
-  sweep day, and fetched Pythons and run directories older than the configured age;
+  sweep day, `uv cache clean` when the cache is still over its ceiling, and fetched Pythons and run
+  directories older than the configured age;
 - each configured CLI home's session and log files (`CLI_LOGS`) older than that age.
 
 What it removed, the bytes freed, the trees kept because a claim holds them and the state root's
@@ -35,6 +36,9 @@ from praxis.process import child_environment, failure_summary
 #: The default `retention.max_age_days`: a fetched Python, a leftover gate run directory and a CLI
 #: session file older than this are removed.
 MAX_AGE_DAYS = 7
+#: The default `retention.gate_cache_max_bytes`: past it, after a day's `uv cache prune`, the gate's
+#: uv cache is reset (`uv cache clean`).
+GATE_CACHE_MAX_BYTES = 4 * 1024**3
 #: The directories of an agent CLI home that hold its per-call session and log files. Nothing else in
 #: a home is read, so its credentials and configuration are never removed.
 CLI_LOGS = ("sessions", "log")
@@ -99,6 +103,8 @@ class Sweep:
         self.freed = 0
         self.leased = 0
         self.errors: list[str] = []
+        #: The uv command the gate cache pass ran, with the cache's bytes before and after it.
+        self.uv_cache: dict[str, Any] = {}
 
     def take(self, kind: str, path: Path) -> None:
         try:
@@ -112,7 +118,8 @@ class Sweep:
         status = f"freed {self.freed} bytes: {kinds}; {self.leased} leased kept" + (
             f"; {len(self.errors)} failed" if self.errors else "")
         return {"status": status, "removed": dict(self.removed), "freed_bytes": self.freed,
-                "leased_kept": self.leased, "errors": self.errors, "state_bytes": disk_bytes(state_root)}
+                "leased_kept": self.leased, "errors": self.errors, "uv_cache": self.uv_cache,
+                "state_bytes": disk_bytes(state_root)}
 
 
 def worktrees(sweep: Sweep, root: Path, leased: Callable[[], Collection[str]], lease_seconds: float,
@@ -142,54 +149,72 @@ def worktrees(sweep: Sweep, root: Path, leased: Callable[[], Collection[str]], l
             sweep.removed["worktrees"] += 1
 
 
+def uv(sweep: Sweep, binary: Path, cache: Path, command: str) -> bool:
+    """Run `uv cache <command>` on `cache`; whether it succeeded. A failure is the pass's error."""
+    try:
+        done = subprocess.run([str(binary), "cache", command, "--quiet"], capture_output=True, text=True,
+                              timeout=UV_PRUNE_SECONDS, check=False,
+                              env={**child_environment(), "UV_CACHE_DIR": str(cache)})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        sweep.errors.append(f"uv cache {command}: {type(exc).__name__}")
+        return False
+    if done.returncode:
+        sweep.errors.append(f"uv cache {command}: exit {done.returncode}")
+    return not done.returncode
+
+
 def gate_cache(sweep: Sweep, cache: Path, permits: Path, slots: int, *, day: str, now: float,
-               max_age: float, uv: Path) -> bool:
+               max_age: float, max_bytes: int, binary: Path) -> bool:
     """Bound the landing gate's cache while no gate runs (`gate.idle`): uv's own `uv cache prune` on
-    the first pass of each sweep `day`, and fetched Pythons and leftover run directories older than
-    `max_age`. Returns whether it ran; a running gate leaves it for the next pass."""
+    the first pass of each sweep `day`; uv's full reset, `uv cache clean`, when the cache is still
+    over `max_bytes` on a later pass of a day it was pruned (`uv cache prune` keeps every entry a
+    lock references, so distinct versions accumulate; the next gate refetches what it needs, a
+    download, never a failure); and fetched Pythons and leftover run directories older than
+    `max_age`. Every size and age is read before the permits are taken, so they are held only while
+    uv runs and the chosen entries are removed. Returns whether it ran; a running gate leaves it for
+    the next pass."""
     if not cache.is_dir():
         return True
+    stamp, uv_cache, pythons = cache / PRUNED_DAY, cache / UV_CACHE, cache / PYTHON_INSTALLS
+    pruned = (stamp.read_text().strip() if stamp.is_file() else "") == day
+    before = disk_bytes(uv_cache) if uv_cache.is_dir() else 0
+    command = "" if not uv_cache.is_dir() else "clean" if pruned and before > max_bytes else (
+        "" if pruned else "prune")
+    old = [("pythons", entry) for entry in (sorted(pythons.iterdir()) if pythons.is_dir() else ())
+           if not entry.name.startswith(".") and older(entry, now, max_age)]
+    old += [("gate_runs", entry) for entry in sorted(cache.glob(RUN_PREFIX + "*"))
+            if older(entry, now, max_age)]
     with idle(permits, slots) as free:
         if not free:
             return False
-        stamp = cache / PRUNED_DAY
-        uv_cache = cache / UV_CACHE
-        last = stamp.read_text().strip() if stamp.is_file() else ""
-        if uv_cache.is_dir() and last != day:
-            before = disk_bytes(uv_cache)
-            try:
-                done = subprocess.run([str(uv), "cache", "prune", "--quiet"], capture_output=True,
-                                      text=True, timeout=UV_PRUNE_SECONDS, check=False,
-                                      env={**child_environment(), "UV_CACHE_DIR": str(uv_cache)})
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                sweep.errors.append(f"uv cache prune: {type(exc).__name__}")
-            else:
-                if done.returncode:
-                    sweep.errors.append(f"uv cache prune: exit {done.returncode}")
-                else:
-                    stamp.write_text(day)
-                    sweep.freed += max(0, before - disk_bytes(uv_cache))
-                    sweep.removed["uv_cache_prunes"] += 1
-        pythons = cache / PYTHON_INSTALLS
-        for entry in sorted(pythons.iterdir()) if pythons.is_dir() else ():
-            if not entry.name.startswith(".") and older(entry, now, max_age):
-                sweep.take("pythons", entry)
-        for entry in sorted(cache.glob(RUN_PREFIX + "*")):
-            if older(entry, now, max_age):
-                sweep.take("gate_runs", entry)
+        if command and uv(sweep, binary, uv_cache, command):
+            sweep.removed[f"uv_cache_{command}s"] += 1
+            stamp.write_text(day)
+        for kind, entry in old:
+            sweep.take(kind, entry)
+    if command:
+        after = disk_bytes(uv_cache)
+        sweep.freed += max(0, before - after)
+        sweep.uv_cache = {"command": command, "bytes_before": before, "bytes_after": after}
     return True
 
 
 def cli_logs(sweep: Sweep, homes: Iterable[Path], *, now: float, max_age: float) -> None:
     """Remove the files older than `max_age` in each CLI home's session and log directories
-    (`CLI_LOGS`), then the directories they leave empty. A directory that is a symlink is never
-    followed, and nothing else in a home is read."""
+    (`CLI_LOGS`), then the directories they leave empty. A home, or one of its directories, reached
+    through a symlink anywhere on its path is skipped and named in the pass's errors: its target is
+    not the directory configured. Inside, no symlink is followed (`os.walk` with `followlinks`
+    off, each file judged by `lstat`, a symlinked file unlinked, never its target), and nothing
+    else in a home is read."""
     for home in homes:
+        if home.resolve() != home:
+            sweep.errors.append(f"cli home skipped: behind a symlink: {home}")
+            continue
         for name in CLI_LOGS:
             top = home / name
-            if top.is_symlink() or not top.is_dir():
+            if not top.is_dir() or top.resolve() != top:
                 continue
-            for folder, directories, files in os.walk(top, topdown=False):
+            for folder, directories, files in os.walk(top, topdown=False, followlinks=False):
                 at = Path(folder)
                 for file in files:
                     path = at / file
