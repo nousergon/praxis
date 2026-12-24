@@ -180,6 +180,25 @@ def test_the_needs_fix_count_is_one_per_item_at_needs_fix(ledger: Ledger) -> Non
     assert found["needs_fix_24h"] == {"spec_blocked": 2}
 
 
+def test_a_stale_billing_reading_is_unmeasured_not_spent(ledger: Ledger) -> None:
+    """Codex on PR 200: a bill retained after its collector stopped read as current on the page, so
+    every lane could read spent on a stale figure that admission already refuses. The page judges a
+    dollar meter's freshness by admission's own rule, so a stale one is unknown and
+    `praxis-all-lanes-spent` reports unmeasured."""
+    ledger.execute(metrics.SCHEMA)
+    now = datetime.now(UTC)
+    stale: Meter = {"line_usd": 10.0, "spent_usd": 10.0, "max_age_seconds": 3600,
+                    "period_start": (now - timedelta(days=1)).isoformat(),
+                    "period_end": (now + timedelta(days=9)).isoformat(),
+                    "observed_at": (now - timedelta(hours=2)).isoformat()}
+    found, _ = metrics.facts(ledger, now, {"bill": stale}, {})
+    assert found["budget_used_pct"] == {} and found["budget_least_used_pct"] is None
+    conditions = {"praxis-all-lanes-spent": default_conditions()["praxis-all-lanes-spent"]}
+    assert keys(conditions, found) == ["praxis-all-lanes-spent-unmeasured"]
+    fresh, _ = metrics.facts(ledger, now, {"bill": {**stale, "observed_at": now.isoformat()}}, {})
+    assert keys(conditions, fresh) == ["praxis-all-lanes-spent"]
+
+
 def test_a_parked_agent_job_pages_its_inner_code_when_declared_else_agent_job_failed() -> None:
     conditions = declared({
         "spec_blocked": {"metric": "needs_fix_24h", "match": "^(agent_job_failed:)?spec_blocked$",
@@ -556,7 +575,10 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
 
     def publish(message: str, **fields: object) -> None:
         sent.append({"message": message, **fields})
-    line: Meter = {"line_usd": 10.0, "spent_usd": 9.0, "period_start": "2026-01-01T00:00:00+00:00"}
+    line: Meter = {"line_usd": 10.0, "spent_usd": 9.0, "max_age_seconds": 3600,
+                   "period_start": (datetime.now(UTC) - timedelta(days=1)).isoformat(),
+                   "period_end": (datetime.now(UTC) + timedelta(days=9)).isoformat(),
+                   "observed_at": datetime.now(UTC).isoformat()}
     meters = {"line": line, "draft": {}}
     reports: dict[str, dict[str, object]] = {
         "intake": {"outcome": "ok", "stale needs_fix": 2, "undraftable": {}, "stopped": {}},

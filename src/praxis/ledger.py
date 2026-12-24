@@ -146,16 +146,30 @@ SPEND_LINE_STOPPED: Literal["spend_line_stopped"] = "spend_line_stopped"
 #: An own-receipts line's refusal: a receipt in its period carries neither its cost nor the bound
 #: it was admitted at, so the line's spend is unknown (`Ledger.spend`).
 UNBOUNDED_RECEIPT = "an own-receipts line has a receipt with neither its cost nor its admitted bound"
-#: SQL select items: the calls of the callsites `%s` (a text[]) started at or after `%s`, each at its
-#: measured cost, else at the bound its receipt recorded before the call went out, else at the
-#: fallback `%s` (NULL: left out) (`calls`); and how many carry neither (`unbounded`). Parameters:
-#: fallback, sources, since, sources, since. The one home of what an own call costs, for admission
-#: (`Ledger.spend`) and the measurement pass's budget reading (`metrics.budget_used`).
+#: SQL: the own calls of callsites `sources` (a text[]) started at or after a period start that had
+#: not settled by a watermark (`budget.own_calls_since`): finished at or after it, or of unknown
+#: duration (not settled as far as the record says). A call that ran across a provider's billing
+#: poll may sit in the bill and here too: counted twice, which errs high, never low (Codex on PR 200:
+#: counting only calls started after the poll dropped one that started before it and settled after).
+_OWN_CALL = """callsite=ANY(%s) AND started_at>=%s AND (duration_ms IS NULL
+      OR started_at + duration_ms * interval '1 millisecond'>=%s)"""
+#: SQL select items: those calls each at its measured cost, else at the bound its receipt recorded
+#: before the call went out, else at the fallback (NULL: left out) (`calls`); and how many carry
+#: neither (`unbounded`). Parameters: `own_calls_params`. The one home of what an own call costs,
+#: for admission (`Ledger.spend`) and the measurement pass's budget reading (`metrics.budget_used`).
 OWN_CALLS = """(SELECT coalesce(sum(coalesce(cost_usd_estimate,
       (record #>> '{krepis,cost,bound_usd}')::float8, %s::float8)),0)
-    FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s) AS calls,
-  (SELECT count(*) FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s
+    FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """) AS calls,
+  (SELECT count(*) FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """
     AND cost_usd_estimate IS NULL AND record #>> '{krepis,cost,bound_usd}' IS NULL) AS unbounded"""
+
+
+def own_calls_params(fallback: float | None, sources: Sequence[str], start: datetime,
+                     watermark: datetime) -> tuple[object, ...]:
+    """Pure. `OWN_CALLS`'s parameters: the unpriced fallback, the callsites, the period start and
+    the settle watermark."""
+    calls = (list(sources), start, watermark)
+    return (fallback, *calls, *calls)
 #: The unclaim reason of a draft whose held share cannot fit its first request (`credit_tools.draft`):
 #: no call was sent, so the item goes back to ready and the slot waits for the line to free.
 SPEND_SHARE_WAIT = "spend share closed before the first call"
@@ -1967,8 +1981,9 @@ class Ledger:
         if type(share) is not int or share < 1:
             raise ValueError("share must be a positive slot count")
         try:
-            # The period line adds only own calls its reading does not already count.
-            start, bound = own_calls_since(meter), meter["next_call_usd"]
+            # The period line adds every own call its reading may not count yet.
+            start, bound = datetime.fromisoformat(meter["period_start"]), meter["next_call_usd"]
+            watermark = own_calls_since(meter)
             day_start, _ = self.calendar.bounds(self.calendar.day(now))
         except (KeyError, TypeError, ValueError):
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
@@ -1983,12 +1998,12 @@ class Ledger:
                 own: list[float] = []
                 holds = 0.0  # The last query's: `source`'s own live holds.
                 unbounded = 0
-                for since, sources in ((start, line), (day_start, [source])):
+                for since, settled, sources in ((start, watermark, line), (day_start, day_start, [source])):
                     # A receipt with neither cost nor recorded bound counts at `bound`.
                     cur.execute("""SELECT """ + OWN_CALLS + """,
                         (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
                           WHERE hold_source=ANY(%s) AND lease_until>now()) AS holds""",
-                                (bound, sources, since, sources, since, sources))
+                                (*own_calls_params(bound, sources, since, settled), sources))
                     row = cur.fetchone()
                     holds = float(row["holds"]) if row is not None else 0.0
                     own.append(float(row["calls"]) + holds if row is not None else 0.0)

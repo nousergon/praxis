@@ -20,7 +20,7 @@ from typing import Any, Protocol, cast
 
 from nousergon_lib import fleet_check_result
 
-from praxis.budget import Meter, own_calls_since
+from praxis.budget import Meter, dollar_meter_current, own_calls_since
 from praxis.github import UNAPPROVED_MERGE
 from praxis.ledger import (
     AGENT_JOB_FAILED,
@@ -37,6 +37,7 @@ from praxis.ledger import (
     SPEND_SHARE_WAIT,
     Ledger,
     code,
+    own_calls_params,
     review_text,
 )
 from praxis.records import METRICS, AlertCondition, MetricsSpec
@@ -403,8 +404,8 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     if runner and (runner[0]["day"] == day.isoformat() or rollover):
         flatten("runner", runner[0]["runner_metrics"], out)
     used = out["budget_used_pct"] = budget_used(
-        meters, lambda name, since: rows("line_spend", None, [f"praxis-{name}"], since,
-                                         [f"praxis-{name}"], since)[0])
+        meters, lambda name, start, settled: rows(
+            "line_spend", *own_calls_params(None, [f"praxis-{name}"], start, settled))[0], now)
     # Every lane spent: the least-used meter is at its line. A meter with any unknown leaves it
     # unknown, since that meter may still have room; with no meter at all nothing is admitted.
     lanes = {*expected_meters, *meters}
@@ -429,18 +430,21 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     return out, detail
 
 
-def budget_used(meters: Mapping[str, Meter], own: Callable[[str, datetime], Row]) -> dict[str, float]:
+def budget_used(meters: Mapping[str, Meter], own: Callable[[str, datetime, datetime], Row],
+                now: datetime) -> dict[str, float]:
     """Percent of each known meter used: a pace meter's reading, or a dollar line's reading plus this
     engine's own calls its reading does not yet count (`budget.own_calls_since`), each at its cost
     or the bound its receipt recorded (`own`, `ledger.OWN_CALLS`), as admission counts them. Only a
-    call with neither leaves its meter out: one unpriced call blinded its meter for the month."""
+    call with neither leaves its meter out: one unpriced call blinded its meter for the month. A
+    dollar meter admission would refuse as stale or malformed (`budget.dollar_meter_current`) is
+    left out too: unknown, never spent."""
     used: dict[str, float] = {}
     for name, meter in meters.items():
         line, spent = meter.get("line_usd"), meter.get("spent_usd")
         if number(meter.get("usage_percent")):
             used[name] = float(cast(float, meter["usage_percent"]))
-        elif number(line) and number(spent) and line:
-            row = own(name, own_calls_since(meter))
+        elif number(line) and line and dollar_meter_current(meter, now):
+            row = own(name, datetime.fromisoformat(str(meter["period_start"])), own_calls_since(meter))
             if row["unbounded"] == 0:
                 spent_usd = float(cast(float, spent)) + float(row["calls"])
                 used[name] = 100 * spent_usd / float(cast(float, line))
