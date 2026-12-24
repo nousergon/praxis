@@ -17,10 +17,12 @@ def decision(step: dict[str, Any]) -> dict[str, object]:
     """Pure. Fields by name, and only codes, times and yes or no: a reason in words can quote a branch, which
     is named after the claim's token, and evidence holds receipts. What is added to a step later stays out."""
     evidence: dict[str, object] = step.get("evidence") or {}
-    found: dict[str, object] = {"stage": step["stage"], "at": step["at"],
-             "code": step.get("reason_code") or (code(step["reason"]) if step.get("reason") else None),
-             **{key: evidence.get(key) for key in FOUND}}
-    return {key: value for key, value in found.items() if value is not None}
+    # An entry is not always a stage: a host's qualification report is an `event`.
+    found: dict[str, object] = {key: step.get(key) for key in ("stage", "event", "at", "reason_code")}
+    if found["stage"] == "needs_fix" and not found["reason_code"]:
+        found["reason_code"] = code(str(step.get("reason") or ""))
+    found |= {key: evidence.get(key) for key in FOUND}
+    return {key: value for key, value in found.items() if isinstance(value, str | int)}
 
 
 def publish(ledger: Ledger, url: str, write: Callable[[str, bytes], None], now: datetime) -> None:
