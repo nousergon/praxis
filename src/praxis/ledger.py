@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
@@ -76,62 +77,42 @@ def _nonempty_str(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 ENGINE = "praxis-run"
-#: Leads the setup-hold reason of a draft the runner itself failed after its setup
-#: (`adapters.GitAdapters.draft`), then its stage and failure: `runner failed at the draft: push: ...`.
+#: Runner-owned draft failure prefix, followed by stage and failure (`adapters.GitAdapters.draft`).
 RUNNER_FAILED = "runner failed at the draft: "
-#: Leads the setup-hold reason of a drafter's spec_blocked answer to an item whose only earlier
-#: failures were the runner's (`run.Runner.carry`): requeued uncounted, once per item.
+#: spec_blocked after only runner failures: requeued uncounted once (`run.Runner.carry`).
 RUNNER_SPEC_BLOCKED = RUNNER_FAILED + "spec_blocked: "
-#: A reason that is the runner's failure, not the item's (`process.runner_fault`, the one decision):
-#: a setup hold's (`setup failed ...`, `runner failed ...`), or the chain error an earlier runner wrote
-#: for its own Git process or the OS at the draft step, with or without Git's tail, unless the remote
-#: refused the push for its content (2026-12-08: a full disk; 2026-12-22: a push with no credential
-#: helper). Matched in SQL and Python: it never spends the item's retry, and a drafter never sees it.
+#: Runner faults (`process.runner_fault`): setup holds or draft Git/OS errors, except remote
+#: content refusals. Shared SQL/Python match; never spends an item retry or reaches a drafter.
 SETUP_FAILURE = (r"^(setup failed |" + RUNNER_FAILED + r"|draft: adapter command failed: python exited 1: "
                  r"(CommandFailed: git exited [0-9]{1,3}(: (?!.*" + re.escape(REMOTE_REJECTED) + r").*)?"
                  r"|(OSError|FileNotFoundError|PermissionError)(: .*)?)$)")
-#: A needs_fix whose landing gate never judged the draft: it could not run (GateCouldNotRun: a
-#: timeout, a host permit wait that expired, a crashed checker), or it ran out of the step's time or
-#: never started. Like a setup failure it says nothing about the item, so it never spends the one
-#: retry (2026-12-11: gates sharing one memory-capped service failed this way on 31 of 229 ready
-#: needs_fix rows, 14 of which had already spent their retry). A drafter that ran out of the step's
-#: time is not this: it is `credit_tools.DEADLINE`, a counted `draft_failed`.
+#: The gate never judged the draft (timeout, permit expiry, crash, or no start): uncounted.
+#: A drafter timeout is instead `credit_tools.DEADLINE`, a counted `draft_failed`.
 GATE_NEVER_JUDGED = r"(GateCouldNotRun: |the landing gate did not (finish before|start))"
-#: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
-#: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.
+#: Held for a person's merge: never requeue or open a duplicate pull request.
 WAITING_ON_MERGE = "waiting on merge"
-#: How many counted drafts an item gets (Brian 12-11 16:18Z question; Adviser proposal).
+#: Counted drafts per item.
 ATTEMPTS = 2
-#: What happens after a needs_fix, by its reason code. `RETRY`: one more draft, by a model other than
-#: the last drafter (`LAST_DRAFTER`), led by the code and its evidence. `UNCOUNTED`: the failure says
-#: nothing about the item and never counts toward ATTEMPTS. `PARK`: a person reconciles external
-#: effects first. A `TO_AGENT` action stops the item for an agent with what it should do.
+#: needs_fix actions: RETRY uses another drafter (`LAST_DRAFTER`) with the code and evidence;
+#: UNCOUNTED spends no ATTEMPTS; PARK awaits reconciliation; TO_AGENT names an agent's action.
 RETRY: Literal["retry_other_model"] = "retry_other_model"
 UNCOUNTED: Literal["uncounted"] = "uncounted"
 PARK: Literal["park"] = "park"
 TO_AGENT = "to_agent"
-#: Leads the needs_fix reason of a claimed `TO_AGENT` item (an agent job, `Claim.job`) that ended
-#: without its action done: a person looks next, so an agent job never loops between lanes.
+#: Failed `Claim.job`: a person looks next; agent jobs never loop between lanes.
 AGENT_JOB_FAILED = "agent job failed: "
-#: Leads the needs_fix reason of an adopted pull request (`Issue.adopt`) whose action would stop it
-#: for an agent. An agent job briefs a drafter to split, rewrite or close a tracker issue in a fresh
-#: worktree at the base (`adapters.AGENT_JOB`), while an adopted item's draft step only pins the
-#: operator's existing head and the operator owns its landing route: no agent action reaches that
-#: pull request, so a person decides, with the stop it would have had after this prefix.
+#: Adopted pull requests pin the operator's head and landing route; `adapters.AGENT_JOB` cannot
+#: split/rewrite/close them. A person decides, with the intended stop following this prefix.
 ADOPT_STOPPED = "adopt_stopped: "
 PROPOSAL_REFUSED = "proposal refused by review"
-#: Leads a pending pull request's wait reason when its state read raised instead of answering: the
-#: item keeps waiting and the next pass reads GitHub again (`Ledger.settle_merges`).
+#: State read failed: keep waiting and retry GitHub next pass (`Ledger.settle_merges`).
 RECONCILE_RETRY = "reconcile retry: "
 #: A pending row's reason after a state pass whose hold GitHub did not confirm (`github.HoldUnconfirmed`).
 HOLD_UNCONFIRMED = RECONCILE_RETRY + HoldUnconfirmed.__name__
-#: The prefix of a review refusal of a proposal that met the contract. A proposal only reaches a
-#: reviewer after `proposal_issue` accepted it, so every such refusal is a reviewer's second opinion:
-#: it stops the item for a person (`AGENT_JOB_FAILED`), and this prefix makes it countable apart
-#: from a refusal of a proposal that broke the contract (2026-12-14: 12 of 63 needs_fix in 24 hours).
+#: Review refused a `proposal_issue`-accepted proposal: stop for a person (`AGENT_JOB_FAILED`).
+#: Count separately from contract failures.
 PROPOSAL_REFUSED_VALID = PROPOSAL_REFUSED + " of a contract-valid proposal: "
-#: How the runner's reason leads when review or the landing gate refuses a pushed draft: the only two
-#: refusals that write a refused draft's record (`run.Runner.refuse`, REJECTED).
+#: Pushed-draft refusals that write REJECTED (`run.Runner.refuse`).
 REVIEW_REFUSED = "review did not pass at the exact head"
 CHECKS_REFUSED = "checks did not pass at the exact head"
 REVIEW_EXHAUSTED: Literal["review_rounds_exhausted"] = "review_rounds_exhausted"
@@ -254,6 +235,7 @@ COUNTED_ON_REPEAT: tuple[ReasonCode, ...] = (SPEND_LINE_STOPPED, MERGE_CONFLICTE
 #: failed under. The hold is recorded on the row (`hold`).
 BACKOFF_CODE: ReasonCode = "gate_could_not_run"
 BACKOFF, BACKOFF_CAP = timedelta(minutes=15), timedelta(hours=4)
+BACKOFF_DOUBLINGS = math.ceil(math.log2(BACKOFF_CAP / BACKOFF))
 #: A target repository is known not to run its gate while this many of its items are held for
 #: BACKOFF_CODE: its other ready items are not claimed, so no draft is spent on a gate that cannot run.
 ROUTE_HELD = 2
@@ -508,8 +490,8 @@ def legacy_proposal_refusal(row: dict[str, Any]) -> bool:
 def backoff(history: list[dict[str, Any]], now: datetime, environment: str,
             hold: dict[str, Any]) -> dict[str, Any] | None:
     """Pure. The hold on an item whose last failure is BACKOFF_CODE, or None to release it: its
-    consecutive such failures n wait BACKOFF * 2**(n-1), capped at BACKOFF_CAP, from the last one,
-    unless the environment it was held under has changed since."""
+    consecutive such failures wait from the last one, doubling up to BACKOFF_CAP. The exponent
+    is bounded so any streak holds at BACKOFF_CAP, unless its held environment has changed."""
     failures = [h for h in history if h.get("stage") == "needs_fix"]
     streak = 0
     for entry in reversed(failures):
@@ -521,7 +503,8 @@ def backoff(history: list[dict[str, Any]], now: datetime, environment: str,
     held = hold.get("environment", environment) if hold.get("code") == BACKOFF_CODE else environment
     if environment and held != environment:
         return None
-    until = datetime.fromisoformat(str(failures[-1]["at"])) + min(BACKOFF * 2 ** (streak - 1), BACKOFF_CAP)
+    until = datetime.fromisoformat(str(failures[-1]["at"])) + min(
+        BACKOFF * 2 ** min(streak - 1, BACKOFF_DOUBLINGS), BACKOFF_CAP)
     if now >= until:
         return None
     return {"code": BACKOFF_CODE, "streak": streak, "until": until.isoformat(), "environment": held}
