@@ -20,6 +20,7 @@ from typing import Any, Protocol, cast
 
 from nousergon_lib import fleet_check_result
 
+from praxis import history
 from praxis.budget import Meter, dollar_meter_current, own_calls_since
 from praxis.github import UNAPPROVED_MERGE
 from praxis.ledger import (
@@ -55,8 +56,8 @@ READY_FLOOR = 5
 #: How many of the newest finished items the success rates cover.
 SUCCESS_WINDOW = 20
 
-#: The sweep day's columns this pass owns (`praxis_<name>`); `record` alone writes them. The page
-#: shows each but the last two (the family map and the alert intake step report).
+#: The sweep day's columns this pass owns (`praxis_<name>`); `record` alone writes them. The page's
+#: day rows show each but the structured ones (`UNPAGED`).
 BIG, FLOAT, JSONB = "bigint", "double precision", "jsonb"
 COLUMNS = {
     "claims": BIG, "landed": BIG, "needs_fix": BIG, "chain_errors": BIG, "ledger_items": BIG,
@@ -68,8 +69,12 @@ COLUMNS = {
     "intake_defaults": JSONB, "claim_to_landing_p50_s": FLOAT, "output_limit_hits": JSONB,
     "stale_needs_fix": BIG, "pending_unread_max_s": BIG, "last20_finished": BIG, "last20_landed": BIG,
     "last20_first_attempt": BIG, "last20_final_pct": FLOAT, "last20_first_attempt_pct": FLOAT,
-    "state_bytes": BIG, "disk_freed_bytes": BIG, "family": JSONB, "alert_intake": JSONB,
+    "state_bytes": BIG, "disk_freed_bytes": BIG, "disk_roots": JSONB, "family": JSONB, "alert_intake": JSONB,
 }
+#: The structured columns the page's day rows leave out: the family map, the alert intake step's
+#: report, and each measured root's size and largest entries (the page's `disk` rows show the
+#: newest pass's).
+UNPAGED = frozenset({"disk_roots", "family", "alert_intake"})
 #: Columns that keep the day's largest reading rather than the last pass's.
 DAY_MAX = frozenset({"pending_unread_max_s"})
 #: Columns that add each pass's reading to the day's (the retention pass's bytes freed).
@@ -80,7 +85,7 @@ SCHEMA = "".join(f"ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS {name} {kind
     ("red_line", "text"), ("lint_violations", "integer"), ("typing_violations", "integer"),
     ("cost_gate_findings", "integer"))) + "ALTER TABLE praxis.sweep_day " + ", ".join(
     f"ADD COLUMN IF NOT EXISTS praxis_{name} {kind}" for name, kind in {**DERIVED, **COLUMNS}.items()) + ";"
-PAGE_COLUMNS = ", ".join(f"praxis_{name}" for name in [*DERIVED, *list(COLUMNS)[:-2]])
+PAGE_COLUMNS = ", ".join(f"praxis_{name}" for name in [*DERIVED, *(c for c in COLUMNS if c not in UNPAGED)])
 
 #: Every engine issue run started in [start, end).
 RUNS = "FROM praxis.runs WHERE kind='issue' AND source LIKE 'praxis-%%' AND started_at>=%s AND started_at<%s"
@@ -123,7 +128,7 @@ QUERIES = {
     "unbalanced": """SELECT repo||'#'||issue item, stage, latest.history_stage
         FROM praxis.issue_ledger
         LEFT JOIN LATERAL (
-            SELECT CASE h->>'stage' WHEN 'readmitted' THEN 'needs_fix'
+            SELECT CASE WHEN h->>'stage' IN ('readmitted', 'adopt_stopped') THEN 'needs_fix'
                 ELSE h->>'stage' END AS history_stage
             FROM jsonb_array_elements(history) WITH ORDINALITY AS entry(h, position)
             WHERE h ? 'stage' ORDER BY position DESC LIMIT 1
@@ -265,7 +270,7 @@ RUN_MEASURES = """UPDATE praxis.runs r SET red_line=m.v->>'red_line', lint_viola
 class Publish(Protocol):
     """`krepis.alerts.publish`: one page per dedup key and window."""
 
-    def __call__(self, message: str, *, severity: str, source: str, dedup_key: str,
+    def __call__(self, message: str, *, severity: str, source: str, alert_class: str, dedup_key: str,
                  dedup_window_min: int) -> object: ...
 
 
@@ -580,15 +585,20 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
     record(ledger, now, found)
     send(spec, fired, publish)
     write(spec["page"], json.dumps(page_record(ledger, spec, now, found, fired), default=str).encode())
+    if "history" in spec:
+        history.publish(ledger, spec["history"], write, now)
     return {"conditions": len(fired), "alerts": [row["key"] for row in fired]}
 
 
 def send(spec: MetricsSpec, fired: list[Row], publish: Publish) -> None:
-    """Page each fired row under its own condition's source, `<spec source>:<condition>`, so an alert
-    sorter can route one condition apart from the rest; the dedup key is unchanged."""
+    """Page each fired row under its own condition, as the alert class (the name a registry's alert
+    entry and its `send` decision are looked up by) and in the source, `<spec source>:<condition>`.
+    2026-12-24: with no class, the sender classified every Praxis page into one generic class, so
+    neither the alert sorter nor the send gate could tell one condition from another."""
     for row in fired:
         publish(str(row["message"]), severity=SEVERITY, source=f"{spec['source']}:{row['condition']}",
-                dedup_key=str(row["key"]), dedup_window_min=int(row["window"]))
+                alert_class=str(row["condition"]), dedup_key=str(row["key"]),
+                dedup_window_min=int(row["window"]))
 
 
 def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
@@ -606,6 +616,15 @@ def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found:
 
 def whole(value: object) -> int | None:
     return value if type(value) is int else None
+
+
+def disk_roots(found: Mapping[str, object]) -> list[Row]:
+    """The retention pass's measured roots (`retention.measure`), each with its bytes and its
+    largest top-level entries; empty when the pass did not run or measured none."""
+    roots = found.get("retention.roots")
+    if not isinstance(roots, list):
+        return []
+    return [cast(Row, r) for r in cast(list[object], roots) if isinstance(r, dict)]
 
 
 def merged(column: str) -> str:
@@ -633,9 +652,11 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
         "output_limit_hits": found["output_limit_hits"], "intake_defaults": found["intake_defaults"],
         "stale_needs_fix": stale if type(stale) is int else None,
         "pending_unread_max_s": found["pending_unread_seconds"],
-        # The retention pass's (`retention`): the state root's size now, and the bytes it freed.
+        # The retention pass's (`retention`): the state root's size now, the bytes it freed, and
+        # each measured root's size with its largest top-level entries.
         "state_bytes": whole(found.get("retention.state_bytes")),
         "disk_freed_bytes": whole(found.get("retention.freed_bytes")),
+        "disk_roots": disk_roots(found) or None,
         **{f"last20_{name}": n for name, n in cast(Row, found["success"]).items()},
         "ledger_items": found["ledger_items"],
         "family": {"families": found["families"], "budget_used_pct": found["budget_used_pct"]},
@@ -685,6 +706,9 @@ def page_record(ledger: Ledger, spec: MetricsSpec, now: datetime, found: Mapping
             for r in ledger.execute(PAGE_QUERIES["run"])]
     out += [{"key": f"alert:{c['key']}", "table": "alert", "alert": c["key"], "message": c["message"]}
             for c in fired]
+    out += [{"key": f"disk:{r['root']}", "table": "disk", "root": r["root"], "bytes": r["bytes"],
+             "largest": "; ".join(f"{e['name']}={e['bytes']}" for e in r["largest"]) or "none"}
+            for r in disk_roots(found)]
     out += policy_rows(lambda name: ledger.execute(PAGE_QUERIES[name]), now)
     at = now.isoformat()
     return {**body, "generated_utc": at, "facets": {"pane": body["check_id"]},

@@ -128,11 +128,11 @@ def test_two_worker_slots_reviewing_with_one_dollar_line_split_its_headroom(ledg
 def test_a_failed_review_releases_its_hold(ledger: Ledger) -> None:
     ledger.admit(issue(1, complexity="mid"))
     adapters = Gemini(fail=True)
-    assert slot(ledger, adapters).once() == "needs_fix"
+    assert slot(ledger, adapters).once() == "setup_hold"  # No verdict: held uncounted.
     assert adapters.left == {"gemini": pytest.approx(3.0)}
     assert held(ledger) == [0.0]
     event = ledger.get("example/project", 1)["history"][-1]
-    assert event["evidence"]["review_failure"]["failed_reviewers"] == ["gemini: RuntimeError"]
+    assert event["evidence"]["failed_reviewers"] == ["gemini: RuntimeError"]
 
 
 def test_a_settled_hold_is_the_steps_actual_cost(ledger: Ledger, tmp_path: Path) -> None:

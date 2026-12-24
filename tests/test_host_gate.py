@@ -57,15 +57,18 @@ def fixture_repo(tmp_path: Path, base: dict[str, str], head: dict[str, str]) -> 
     return repo, commit
 
 
-def run_gate(tmp_path: Path, repo: str, route_gate: dict[str, Any], base: str, **adapters: object) -> int:
-    """The `praxis gate` command, as the runner's rendered hook calls it, in the draft's worktree."""
+def run_gate(tmp_path: Path, repo: str, route_gate: dict[str, Any], base: str, *,
+             reproduce: tuple[str, ...] = (), **adapters: object) -> int:
+    """The `praxis gate` command, as the runner's rendered hook calls it, in the draft's worktree,
+    and as a review's reproduction does (`--reproduce` each node)."""
     config = json.loads(json.dumps(CONFIG))
     config.update(state_root=str(tmp_path / "state"), publication_patterns={"bucket name": "private-bucket"})
     config["routes"][repo]["gate"] = route_gate
     config["adapters"].update(adapters)
     path = write(tmp_path, config)
     hook = host.hooks(host.load(path), host.hook(path))[f"{repo} check"]
-    return host.main([a.replace("{base}", base) for a in hook[3:]])
+    return host.main([*(a.replace("{base}", base) for a in hook[3:]),
+                      *(argument for node in reproduce for argument in ("--reproduce", node))])
 
 
 #: A repository's own declarations: a dev extra, ruff configured, and the Python it type-checks for.
@@ -193,7 +196,9 @@ def test_a_draft_that_passes_the_repos_own_checks_proceeds(
     log = release(tmp_path, monkeypatch)
     monkeypatch.chdir(repo)
     assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 0
-    assert emitted(capsys)["steps"] == ["publication", "tests"]
+    document = emitted(capsys)
+    # The record a review reads: every test in these modules passed at this head.
+    assert (document["steps"], document["tests"]) == (["publication", "tests"], ["test_calc.py"])
     venv, install = calls(log)
     assert venv[:5] == ["venv", "--quiet", "--no-config", "--python", "3.12"]
     assert install[:5] == ["pip", "install", "--quiet", "--no-config", "--no-build"]
@@ -230,6 +235,30 @@ def test_a_gate_that_cannot_run_is_never_red_and_every_run_spools_its_test_gate_
     assert (red["repo"], red["commit_sha"], red["base_sha"]) == ("ops", git(repo, "rev-parse", "HEAD"), base)
     assert red["verdict"] == "red" and red["failing"] == ["pytest"] and red["queue_seconds"] == 0.0
     assert unjudged["verdict"] == "no-verdict" and unjudged["harness"].startswith("gate_step_failed: tests:")
+
+
+@needs_bwrap
+def test_a_review_findings_named_tests_run_in_the_gate_sandbox_and_only_a_failing_one_stands(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-23: a finding said a test failed that passed at the head. Each node a review names
+    (`--reproduce`) runs alone in the `tests` step's sandbox and environment: red names only the nodes
+    that fail, a module that cannot be collected included; a passing node, or one naming no test (an
+    unknown function, parameter or module), fails nothing. No landing-gate row is spooled."""
+    tests = ("from calc import add\nimport pytest\n\n\ndef test_add():\n    assert add(1, 2) == 3\n\n\n"
+             "def test_broken():\n    assert add(1, 2) == 4\n\n\n@pytest.mark.parametrize('x', [1])\n"
+             "def test_p(x):\n    assert x\n")
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"test_calc.py": tests, "calc.py": CALC + "\n"})
+    (repo / "test_bad.py").write_text("import absent_module\n\n\ndef test_c():\n    pass\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "draft")
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    nodes = ("test_calc.py::test_add", "test_calc.py::test_broken", "test_calc.py::test_absent",
+             "test_calc.py::test_p[2]", "test_none.py::test_a", "test_bad.py::test_c")
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base, reproduce=nodes) == 1
+    assert emitted(capsys)["failing"] == ["test_calc.py::test_broken", "test_bad.py::test_c"]
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base, reproduce=nodes[:1]) == 0
+    assert emitted(capsys)["outcome"] == "green" and not spooled(tmp_path)
 
 
 def planted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -379,6 +408,35 @@ def test_a_config_only_or_deleting_draft_cannot_loosen_the_ruff_configuration(
     git(repo, "commit", "-qm", "delete")
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
     assert "ruff.toml" in emitted(capsys)["detail"]
+
+
+@needs_bwrap
+def test_a_draft_that_deletes_a_module_its_tests_still_import_is_red(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24: drafters gained delete_file. A deleted module was left out of the changed Python,
+    so a draft that deleted code a remaining test imports ran no check and was green."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"README.md": "calc\n"})
+    git(repo, "rm", "-q", "calc.py")
+    git(repo, "commit", "-qm", "delete")
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["pytest"] and "calc" in document["detail"]
+
+
+def test_a_deleted_module_whose_tests_have_another_name_is_still_red(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """PR #206 review: the test of a deleted module named otherwise (`test_arith.py` for `calc.py`)
+    was not selected by name, so the gate ran no test and was green."""
+    files = {**{k: v for k, v in CALC_REPO.items() if k != "test_calc.py"}, "test_arith.py": TEST_CALC}
+    repo, base = fixture_repo(tmp_path, files, {"README.md": "calc\n"})
+    git(repo, "rm", "-q", "calc.py")
+    git(repo, "commit", "-qm", "delete")
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    assert emitted(capsys)["failing"] == ["pytest"]
 
 
 #: A module with a type error basedpyright reports (`reportAssignmentType`) and ruff and pytest pass.

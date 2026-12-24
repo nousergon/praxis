@@ -20,7 +20,7 @@ from nousergon_lib import github_app
 from test_runner_ledger import CHECKS_FAILURE, _must_claim, issue  # pyright: ignore[reportPrivateUsage]
 from test_runner_ledger import ledger as ledger
 
-from praxis import host, metrics, process
+from praxis import history, host, metrics, process
 from praxis.adapters import GitAdapters
 from praxis.budget import Meter
 from praxis.ledger import AGENT_JOB_FAILED, Ledger, ReasonCode
@@ -163,6 +163,41 @@ def test_each_page_finding_names_its_condition_so_alerts_do_not_fold_into_one(le
     assert {f["condition"] for f in findings} == {"intake", "stalled", "parked"}
 
 
+def test_the_published_history_misses_a_decision_or_carries_a_token(ledger: Ledger) -> None:
+    """A reader without the database replays Praxis's decisions from this file, so an item or a step that
+    is not in it would never be compared; a claim's token has no business outside the database."""
+    history._WRITTEN.clear()  # pyright: ignore[reportPrivateUsage]
+    for number in (1, 2):
+        ledger.admit(issue(number))
+    claim = _must_claim(ledger, item="example/project#1")
+    ledger.advance(claim, "drafted", head="a" * 40, evidence={"receipt": "secret"})
+    ledger.advance(claim, "needs_fix", reason=f"spec_blocked: branch {claim.token}",
+                   evidence={"verdict": "fail"})
+    ledger.record_evidence("example/project", 2, {"run_id": "r1"})
+    store, now = Store({}), datetime.now(UTC)
+    spec: MetricsSpec = {**SPEC, "history": f"{STORE}history.jsonl"}
+    writes: list[str] = []
+
+    def write(url: str, body: bytes) -> None:
+        writes.append(url)
+        store.write(url, body)
+
+    def publish(message: str, **fields: object) -> None:
+        pass
+    for _ in range(2):
+        metrics.tick(spec, {}, ledger, write, publish, meters={}, reports={}, now=now)
+    assert writes.count(f"{STORE}history.jsonl") == 1
+    text = store.files[f"{STORE}history.jsonl"].decode()
+    assert claim.token and claim.token not in text and "secret" not in text
+    rows = [json.loads(line) for line in text.split("\n") if line]
+    stored = [ledger.get("example/project", n)["history"] for n in (1, 2)]
+    decided = [[(h.get("stage"), h["at"]) for h in steps] for steps in stored]
+    assert [[(h.get("stage"), h["at"]) for h in row["history"]] for row in rows] == decided
+    assert [row["issue"] for row in rows] == [1, 2]
+    last = rows[0]["history"][-1]
+    assert (last["reason_code"], last["verdict"]) == ("spec_blocked", "fail")
+
+
 def test_the_needs_fix_count_is_one_per_item_at_needs_fix(ledger: Ledger) -> None:
     """2026-12-23: the spec_blocked count read 6 with two such items at needs_fix: it counted each
     failed run, so an item that failed three times counted three. It counts the items at needs_fix
@@ -261,8 +296,21 @@ class Store:
 def test_a_ledger_that_does_not_balance_is_counted_and_named(ledger: Ledger) -> None:
     now = datetime.now(UTC)
     ledger.execute(metrics.SCHEMA)
-    for n in (1, 2, 3, 4):
+    for n in (1, 2, 4):
         ledger.admit(issue(n))
+    adopted = replace(issue(3), adopt={"pull": 3, "branch": "work/example", "head": "a" * 40,
+                                     "author_family": "writer"})
+    ledger.admit(adopted)
+    for ready in (1, 0):
+        claim = ledger.claim(60, item="example/project#3", adopt_reviewers={"public": ["reader"]},
+                             author_families=("writer",))
+        assert claim is not None
+        ledger.advance(claim, "needs_fix", reason=CHECKS_FAILURE, reason_code="checks_red")
+        end = datetime.now(UTC) + timedelta(seconds=1)
+        outcome = ledger.requeue_outcomes([(adopted.repo, adopted.issue)], reason="retry", now=end,
+                                          before=end, environment="test")
+        assert outcome.ready == ready
+    assert ledger.get(adopted.repo, adopted.issue)["history"][-1]["stage"] == "adopt_stopped"
     ledger.advance(_must_claim(ledger, item="example/project#1"), "needs_fix", reason=CHECKS_FAILURE)
     before = now - timedelta(days=2)
     ledger.execute("UPDATE praxis.issue_ledger SET updated_at=%s WHERE issue=1", (before,))
@@ -291,7 +339,7 @@ def test_a_ledger_that_does_not_balance_is_counted_and_named(ledger: Ledger) -> 
     found, detail = metrics.facts(ledger, now, {}, {})
     assert found["ledger_unbalanced"] == 2
     assert found["ledger_items_lost"] == 2
-    assert "example/project#3: row ready, no history stage" in detail["ledger_unbalanced"]
+    assert "example/project#3: row needs_fix, no history stage" in detail["ledger_unbalanced"]
     conditions = {name: rule for name, rule in default_conditions().items()
                   if name in {"ledger-unbalanced", "ledger-items-lost"}}
     assert set(keys(conditions, found)) == {"ledger-unbalanced", "ledger-items-lost"}
@@ -633,6 +681,9 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
                            now=datetime.now(UTC))
     assert summary["alerts"] == ["producer:budget:line", "producer:stalled"]
     assert [s["dedup_key"] for s in sent] == summary["alerts"] and sent[1]["dedup_window_min"] == 360
+    # 2026-12-24: a page with no class was classified generic, so no registry entry could match it.
+    assert [(s["alert_class"], s["source"]) for s in sent] == [
+        ("budget", f"{SPEC['source']}:budget"), ("stalled", f"{SPEC['source']}:stalled")]
     day = ledger.execute(
         "SELECT praxis_claims, praxis_stale_needs_fix, praxis_family FROM praxis.sweep_day")[0]
     assert (day["praxis_claims"], day["praxis_stale_needs_fix"]) == (0, 2)
@@ -794,3 +845,23 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
     published = json.dumps([sent, journal.out, journal.err, history,
                             {k: v.decode() for k, v in store.files.items()}], default=str)
     assert token not in published and "rejected" not in published and "password" not in published
+
+
+def test_the_day_records_each_measured_roots_largest_entries(ledger: Ledger) -> None:
+    """The state root's one total named no directory, so a growing one could not be found: the day's
+    row keeps each measured root's newest size and largest entries, and the page shows them."""
+    def publish(message: str, **_fields: object) -> None:
+        pass
+    roots = [{"root": "/state", "bytes": 900, "largest": [{"name": "repos", "bytes": 800},
+                                                          {"name": "gate-cache", "bytes": 90}]},
+             {"root": "/home", "bytes": 1000, "largest": [{"name": "state", "bytes": 900}]}]
+    store = Store({})
+    metrics.tick(SPEC, declared({}), ledger, store.write, publish, meters={},
+                 reports={"retention": {"freed_bytes": 0, "state_bytes": 900, "roots": roots}},
+                 now=datetime.now(UTC))
+    day = ledger.execute("SELECT praxis_disk_roots FROM praxis.sweep_day")[0]
+    assert day["praxis_disk_roots"] == roots
+    page = json.loads(store.files[SPEC["page"]])
+    disk = {r["root"]: r for r in page["rows"] if r["table"] == "disk"}
+    assert disk["/state"]["largest"] == "repos=800; gate-cache=90" and disk["/home"]["bytes"] == 1000
+    assert all("disk_roots" not in r for r in page["rows"] if r["table"] == "day")

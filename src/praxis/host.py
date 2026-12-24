@@ -127,6 +127,8 @@ CONFIG_ENV = "PRAXIS_CONFIG"
 #: Directories under `state_root` the landing gate shares with the runner: its run spool (the
 #: runner stores it) and its host permits.
 GATE_RUNS, GATE_PERMITS, GATE_CACHE = "gate-runs", "gate-permits", "gate-cache"
+#: The directory under `state_root` of each worker process's cycle report (`cycle`).
+REPORTS = "reports"
 #: The tick: intake, and the wake of idle slots it leaves work for. Longer than the ledger
 #: database's idle suspend, so between ticks nothing keeps it awake.
 TICK_SECONDS = 1800
@@ -214,9 +216,14 @@ def checkout_url(repo: str) -> str:
     return f"https://{GIT_HOST}/{repo}.git"
 
 
+def checkouts_root(config: HostConfigSpec) -> Path:
+    """The directory every routed repository's checkout lives in."""
+    return Path(config["state_root"]) / "repos"
+
+
 def checkout_path(config: HostConfigSpec, repo: str) -> Path:
     """The one place a routed repository's checkout lives."""
-    return Path(config["state_root"]) / "repos" / repo.split("/")[1]
+    return checkouts_root(config) / repo.split("/")[1]
 
 
 @dataclass(frozen=True)
@@ -232,12 +239,14 @@ class Step:
     run: Callable[[HostConfigSpec, argparse.Namespace], dict[str, Any]]
     arguments: tuple[str, ...] = ()
     help: str = ""
+    #: Optional repeatable options the command parses and no hook renders (`--name`: help).
+    options: tuple[tuple[str, str], ...] = ()
     #: The command's exit status for the step's printed result (the gate's verdict is its status).
     status: Callable[[dict[str, Any]], int] = lambda _result: 0
 
 
 def gate_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
-    return judge(gate_host(config, args.repo), args.base)
+    return judge(gate_host(config, args.repo), args.base, args.reproduce)
 
 
 @dataclass(frozen=True)
@@ -314,11 +323,15 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
 
 def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
     """Bound Praxis's own disk use (`retention`): release claim worktrees no live claim holds,
-    prune the landing gate's cache while no gate runs, and age out each configured CLI home's
-    session and log files. Its report is the tick's log line and the measurement pass's facts."""
+    prune the landing gate's cache while no gate runs, age out each configured CLI home's session
+    and log files, compact each routed checkout's Git objects once a sweep day, and age out clone
+    staging directories and cycle reports; then size the state root and each configured
+    `retention.measured_roots`. Its report is the tick's log line and the measurement pass's facts."""
     moment = cast(Tick, args.tick)
     root, kept = Path(config["state_root"]), config.get("retention", {})
-    now, max_age = time.time(), kept.get("max_age_days", retention.MAX_AGE_DAYS) * retention.DAY_SECONDS
+    days = kept.get("max_age_days", retention.MAX_AGE_DAYS)
+    now, max_age = time.time(), days * retention.DAY_SECONDS
+    day = moment.ledger.calendar.day(moment.now).isoformat()
     document = runtime(config, [])
     native = native_adapters(document)
     checkouts = [repo for repo in sorted(config["routes"]) if checkout_path(config, repo).is_dir()]
@@ -335,11 +348,16 @@ def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str
                         config["runner"]["lease_seconds"], now, release)
     slots = config["adapters"].get("gate_concurrency", GateHost.model_fields["concurrency"].default)
     ran = retention.gate_cache(sweep, root / GATE_CACHE, root / GATE_PERMITS, slots,
-                               day=moment.ledger.calendar.day(moment.now).isoformat(), now=now,
-                               max_age=max_age, binary=release_tools()[0]["uv"],
+                               day=day, now=now, max_age=max_age, binary=release_tools()[0]["uv"],
                                max_bytes=kept.get("gate_cache_max_bytes", retention.GATE_CACHE_MAX_BYTES))
     retention.cli_logs(sweep, map(Path, kept.get("cli_homes", [])), now=now, max_age=max_age)
-    return {**sweep.report(root), "gate_cache": "pruned" if ran else "gate running"}
+    retention.compact(sweep, [checkout_path(config, repo) for repo in checkouts], day=day, max_age_days=days)
+    routed = {checkout_path(config, repo).name for repo in config["routes"]}
+    retention.stale(sweep, "clone_staging", checkouts_root(config), retention.CLONE_STAGING,
+                    now=now, max_age=max_age, keep=routed)
+    retention.stale(sweep, "cycle_reports", root / REPORTS, retention.CYCLE_REPORT, now=now, max_age=max_age)
+    measured = map(Path, kept.get("measured_roots", []))
+    return {**sweep.report(root, list(measured)), "gate_cache": "pruned" if ran else "gate running"}
 
 
 #: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and
@@ -349,7 +367,8 @@ def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str
 STEPS: dict[str, Step] = {
     "close": Step("close_command", "host", close_step, help="close one tracker issue found done (stdin)"),
     "gate": Step("check", "route", gate_step, ("--repo", "{repo}", "--base", "{base}"),
-                 help="the route's landing gate on the draft worktree (cwd)", status=exit_status),
+                 help="the route's landing gate on the draft worktree (cwd)", status=exit_status,
+                 options=(("--reproduce", "only run this pytest node, for a review finding; repeatable"),)),
     "budget": Step("budget_command", "host", budget_step,
                    help="every budget meter the runner reads (the budget adapter's hook)"),
     "alert_intake": Step("alert_intake", "tick", alert_intake_step),
@@ -1157,7 +1176,7 @@ def cycle(path: Path, lane: str) -> str | tuple[str, float]:
     runtime_path = publish(config, path)
     if not drafts(json.loads(runtime_path.read_text()), lane):
         return "disabled"
-    report = Path(config["state_root"]) / "reports" / f"{lane}-{os.getpid()}.json"
+    report = Path(config["state_root"]) / REPORTS / f"{lane}-{os.getpid()}.json"
     report.parent.mkdir(parents=True, exist_ok=True)
     run_with_landing(lambda _document: bind(config),
                      ["--config", str(runtime_path), "--lane", lane, "--result-file", str(report)])
@@ -1248,6 +1267,8 @@ def command_parser() -> argparse.ArgumentParser:
                 hooked.add_argument(argument, required=True)
             elif index == 0 or not step.arguments[index - 1].startswith("--"):
                 hooked.add_argument(f"argument{index}")
+        for option, text in step.options:
+            hooked.add_argument(option, action="append", default=[], help=text)
     return parser
 
 

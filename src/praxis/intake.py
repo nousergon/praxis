@@ -23,7 +23,7 @@ from praxis.credit_tools import over_cap
 from praxis.ledger import RELABEL_STOPS, AdmissionReason, Ledger, reviews_text
 from praxis.ledger import retry_spent as retry_spent
 from praxis.models import takes
-from praxis.process import Refusal, locked, masked
+from praxis.process import Refusal, locked, masked, quoted_reason
 from praxis.records import (
     COMPLEXITIES,
     KEY,
@@ -65,8 +65,6 @@ STOP_ACTION = {
     "withdrawn": "Praxis stopped on this item. Edit the issue so it meets the issue contract; "
                  "Praxis takes it again on its next pass.",
 }
-#: The longest stop reason a notice quotes.
-STOP_REASON_CHARS = 1500
 #: Every base ref names an `origin` remote-tracking branch, so intake can fetch it.
 ORIGIN_REFS = "refs/remotes/origin/"
 BASE_FETCH_SECONDS = 120
@@ -681,8 +679,7 @@ def stop_comment(row: Mapping[str, Any], ready_label: str) -> str:
     """The one comment a stop posts on its tracker issue (`notify_stops`): its code, its reason and,
     for a review, each failed round's whole findings (`ledger.reviews_text`), masked, then what a
     person does next, and a marker naming the stop so a retry finds it posted."""
-    reason = masked(str(row["reason"]).removeprefix("withdrawn: "))
-    reason = reason if len(reason) <= STOP_REASON_CHARS else reason[:STOP_REASON_CHARS - 3] + "..."
+    reason = quoted_reason(str(row["reason"]).removeprefix("withdrawn: "))
     review = reviews_text(row["history"]) if row["code"] != "issue_foreign_repository" else ""
     return (f"Praxis stopped on this item: `{row['code']}`.\n\n> " + reason.replace("\n", "\n> ")
             + (f"\n\nThe review rounds' findings:\n\n{review}" if review else "")

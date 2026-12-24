@@ -478,7 +478,7 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(
     import argparse
     import sys
 
-    from praxis.ledger import ENGINE
+    from praxis.ledger import ENGINE, RUNNER_FAILED
     from praxis.metrics import QUERIES
     from praxis.process import UNCLASSIFIED_CHILD_FAILURE
     from praxis.run import CommandAdapters, main
@@ -495,22 +495,23 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(
 
     config, result = tmp_path / "config.json", tmp_path / "result.json"
     config.write_text("{}")
-    assert main(["--config", str(config), "--result-file", str(result)], make_runner=make_runner) == 1
+    assert main(["--config", str(config), "--result-file", str(result)], make_runner=make_runner) == 0
     row = ledger.get("example/project", 1)
     event = row["history"][-1]
-    assert event["reason_code"] == "review_unavailable"
-    detail = event["evidence"]["review_failure"]["failed_reviewers"][0]
+    # No reviewer gave a verdict: held uncounted, each reviewer's failure in the history.
+    assert row["stage"] == "ready"
+    assert event["reason"] == RUNNER_FAILED + "review: Refusal: no reviewer gave a valid verdict"
+    detail = event["evidence"]["failed_reviewers"][0]
     assert detail.startswith("claude-api: adapter command failed:")
     assert detail.endswith("JSONDecodeError line=1 column=1" if typed else UNCLASSIFIED_CHILD_FAILURE)
     assert "private" not in detail
     assert row["reviewed_sha"] == ""
     assert row["receipt"] == {}
     report = json.loads(result.read_text())
-    assert report["result"] == "needs_fix"
+    assert report["result"] == "setup_hold"
     runs = ledger.execute("SELECT reason FROM praxis.runs")
     now = datetime.now(UTC)
-    chains = ledger.execute(QUERIES["chain"], (ENGINE, now - timedelta(hours=24), now))
-    assert [chain["code"] or chain["reason"] for chain in chains] == ["review could not produce a verdict"]
+    assert not ledger.execute(QUERIES["chain"], (ENGINE, now - timedelta(hours=24), now))
     for record in (row["reason"], row["history"], report, runs):
         rendered = json.dumps(record)
         assert "opaque-private-prompt" not in rendered
@@ -573,10 +574,10 @@ def test_recovery_records_a_reason_even_when_model_times_out(ledger: Ledger) -> 
                 raise subprocess.TimeoutExpired("review", 1)
             return super().invoke(step, payload)
 
-    assert Runner(ledger, Timeout(), lease_seconds=60, models=MODELS, admission=READY).once() == "needs_fix"
+    assert Runner(ledger, Timeout(), lease_seconds=60, models=MODELS, admission=READY).once() == "setup_hold"
     event = ledger.get("example/project", 1)["history"][-1]
-    assert event["reason_code"] == "review_unavailable"
-    assert event["evidence"]["review_failure"]["failed_reviewers"] == ["claude-api: TimeoutExpired"]
+    assert event["stage"] == "ready"
+    assert event["evidence"]["failed_reviewers"] == ["claude-api: TimeoutExpired"]
 
 
 @pytest.mark.parametrize(("verdict", "reason_code", "requeued"), [
@@ -642,34 +643,43 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert job is not None and job.job and job.rejected == (record,)
 
 
-#: A route no reviewer could reach is the runner's, held uncounted instead
-#: (`test_chat_routed.test_an_item_whose_model_route_was_unreachable_returns_to_ready_without_a_failure`).
-@pytest.mark.parametrize("code", sorted(set(get_args(VerdictRefusal)) - {"route_unavailable"}))
-def test_an_answer_that_is_no_verdict_is_counted_once_on_its_day(ledger: Ledger, code: str) -> None:
-    """Each way a reviewer call yields no verdict (`records.VerdictRefusal`, decided only in
-    `adapters.GitAdapters.ask`) moves to the next reviewer and is counted by its code; with none
-    left the chain error records the counts, which the day's report shows once, under
+@pytest.mark.parametrize("code", sorted(get_args(VerdictRefusal)))
+def test_a_round_with_no_valid_verdict_never_uses_a_round(ledger: Ledger, code: str) -> None:
+    """2026-12-24: a round in which no reviewer gave a verdict was counted as a used review round, and
+    PR #199 review: so was one whose only verdict its own named test refuted; on the item's last round
+    either sent it to redesign on invalid verdicts alone. Whatever way every reviewer call yields no
+    valid verdict (`records.VerdictRefusal`), nothing judged the draft: the item goes back to ready
+    uncounted (`run.ReviewUnavailable`, a `process.RunnerUnavailable`), never `review_rounds_exhausted`,
+    with each reviewer's reason and the counts, which the day's report shows once under
     `invalid_verdicts`, however often the item is claimed again."""
+    from praxis.ledger import RUNNER_FAILED
+    finding = {**FINDING, "reproduce": "tests/test_example.py::test_total"}
 
     class Invalid(Adapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "review":
-                return {"head": HEAD, "family": "anthropic",
-                        "invalid_verdict": {"code": code, "detail": "review verdict refused: x"}}
+                self.effects.append(step)
+                refused = {"code": code, "detail": "review verdict refused: x",
+                           **({"refuted": [finding]} if code == "refuted" else {})}
+                return {"head": HEAD, "family": "anthropic", "invalid_verdict": refused}
             return super().invoke(step, payload)
 
     ledger.admit(issue(complexity="mid"))
-    Runner(ledger, Invalid(), lease_seconds=60, models=MODELS, admission=READY).once()
+    adapters = Invalid()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, review_round_limit=1, admission=READY)
+    assert runner.once() == "setup_hold"
     row = ledger.get("example/project", 1)
     event = row["history"][-1]
-    assert row["chain_error"] is True and event["reason_code"] == "review_unavailable"
+    assert (row["stage"], row["chain_error"]) == ("ready", False) and "redesign" not in adapters.effects
+    assert event["reason"].startswith(f"{RUNNER_FAILED}review: Refusal: no reviewer gave a valid verdict")
+    assert ("tests/test_example.py::test_total" in event["reason"]) == (code == "refuted")
+    assert not any(h.get("reason_code") == "review_rounds_exhausted" for h in row["history"])
     assert event["evidence"]["invalid_verdicts"] == {code: 1}
-    assert event["evidence"]["review_failure"]["failed_reviewers"] == [
-        f"claude-api: {code}: review verdict refused: x"]
+    assert event["evidence"]["failed_reviewers"] == [f"claude-api: {code}: review verdict refused: x"]
     today = datetime.now(UTC).date()
     assert ledger.daily(today)["refused_drafts"]["invalid_verdicts"] == {code: 1}
-    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
-    ledger.claim(60, complexities=("mid",), lane="claude-api", visibilities=("public", "private"))
+    claim = ledger.claim(60, complexities=("mid",), lane="codex", visibilities=("public", "private"))
+    assert claim is not None and not claim.review_failures and not claim.failures
     assert ledger.daily(today)["refused_drafts"]["invalid_verdicts"] == {code: 1}
     assert ledger.daily(today - timedelta(days=1))["refused_drafts"]["invalid_verdicts"] == {}
 
@@ -828,7 +838,6 @@ def test_review_rounds_exhausted_honors_configured_limit_and_retries_issue_deliv
     assert adapters.effects.count("review") == 1
 
 
-@pytest.mark.reason("review_unavailable")
 def test_a_refusal_off_the_closed_set_counts_as_contract_refused(ledger: Ledger) -> None:
     """An adapter response with an unknown refusal code breaks the adapter's contract."""
 
@@ -840,13 +849,71 @@ def test_a_refusal_off_the_closed_set_counts_as_contract_refused(ledger: Ledger)
             return super().invoke(step, payload)
 
     ledger.admit(issue(complexity="mid"))
-    Runner(ledger, Unknown(), lease_seconds=60, models=MODELS, admission=READY).once()
-    row = ledger.get("example/project", 1)
-    assert row["chain_error"] is True
-    assert row["history"][-1]["reason_code"] == "review_unavailable"
-    assert code("review could not produce a verdict") == "review_unavailable"
+    assert Runner(ledger, Unknown(), lease_seconds=60, models=MODELS, admission=READY).once() == "setup_hold"
     invalid = ledger.daily(datetime.now(UTC).date())["refused_drafts"]["invalid_verdicts"]
     assert invalid == {"contract_refused": 1}
+
+
+class Unanswered(Adapters):
+    """A reviewer that answers no valid verdict for its first `faults` review steps (each off the
+    findings contract), then `verdict`; each draft step's `review_retry`, as the runner sent it."""
+
+    def __init__(self, faults: int, verdict: str = "pass") -> None:
+        super().__init__(verdict)
+        self.faults = faults
+        self.retries: list[Any] = []
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if step == "draft":
+            self.retries.append(payload.get("review_retry"))
+        if step == "review" and self.faults:
+            self.faults -= 1
+            self.effects.append(step)
+            return {"head": HEAD, "family": "anthropic",
+                    "invalid_verdict": {"code": "contract_refused", "detail": "review verdict refused: x"}}
+        return super().invoke(step, payload)
+
+
+def test_a_review_fault_retries_the_review_not_the_draft(ledger: Ledger) -> None:
+    """PR #199 review: a review step with no valid verdict went back to ready uncounted, and the next
+    claim paid for a new draft though nothing about the reviewer changed. The step records its pushed
+    draft (`Ledger.unclaim`'s `review_retry`): the next claim reviews that head again, under its own
+    drafter's family, with no new draft (`adapters.GitAdapters.resume`)."""
+    ledger.admit(issue(complexity="mid"))
+    adapters = Unanswered(faults=1)
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
+    assert runner.once() == "setup_hold"
+    retry: dict[str, Any] = {"head": HEAD, "branch": "work/example", "base": "", "target": "stage",
+                             "gated_tests": [], "family": "openai", "faults": 1}
+    assert ledger.get("example/project", 1)["history"][-1]["review_retry"] == retry
+    assert runner.once() == "landed"
+    assert adapters.retries == [None, retry]
+    row = ledger.get("example/project", 1)
+    assert row["reviewed_sha"] == HEAD and not any("review_retry" in h for h in row["history"][-5:])
+
+
+@pytest.mark.reason("review_unavailable")
+def test_repeated_review_faults_park_the_item_without_a_new_draft(ledger: Ledger) -> None:
+    """The backstop (`run.REVIEW_FAULT_LIMIT`): review steps that keep giving no valid verdict at one
+    head park the item for a person (`review_unavailable`, paged by the item-parked alert) with the
+    reviewers' evidence, after one draft and no other; never counted against the item or its drafter."""
+    from praxis.ledger import COUNTED, FAILURES
+    from praxis.metrics import needs_fix_key
+    from praxis.run import REVIEW_FAULT_LIMIT
+    ledger.admit(issue(complexity="mid"))
+    adapters = Unanswered(faults=REVIEW_FAULT_LIMIT)
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
+    assert [runner.once() for _ in range(REVIEW_FAULT_LIMIT)] == ["setup_hold"] * 2 + ["needs_fix"]
+    assert adapters.retries[0] is None and [r["faults"] for r in adapters.retries[1:]] == [1, 2]
+    assert adapters.effects.count("review") == REVIEW_FAULT_LIMIT
+    row = ledger.get("example/project", 1)
+    event = row["history"][-1]
+    assert event["reason_code"] == needs_fix_key(row["reason"]) == "review_unavailable"
+    assert row["reason"] == f"review could not produce a verdict: 3 review steps in a row gave none at {HEAD}"
+    assert event["evidence"]["review_retry"]["faults"] == REVIEW_FAULT_LIMIT
+    assert event["evidence"]["invalid_verdicts"] == {"contract_refused": 1}
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
+    assert ledger.execute("SELECT " + FAILURES + " AS f FROM praxis.issue_ledger", COUNTED)[0]["f"] == []
 
 
 def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
@@ -1234,8 +1301,33 @@ def test_draft_and_release_log_lines_carry_the_issue_ref_and_reason_code(
     assert Runner(ledger, Held(), lease_seconds=60, models=MODELS, admission=READY).once() == "setup_hold"
     lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
     steps = {line["step"]: line["outcome"] for line in lines}
-    assert steps["draft example/project#1"] == "ok setup_failed"
+    assert steps["draft example/project#1"] == "ok setup_failed: runner failed at the draft: push: OSError"
     assert steps["release example/project#1"] == "ok setup_hold setup_failed"
+
+
+def test_draft_log_line_names_the_reason_of_a_round_that_did_not_stop_the_item(
+    ledger: Ledger, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """2026-12-24: an item had two spec_blocked rounds, and the journal and the issue showed only the
+    code: the reason reached the issue only with a stop. The draft line quotes it, on one line,
+    masked and cut like a stop notice's."""
+    from praxis.process import REASON_CHARS
+    ledger.admit(issue())
+    blocked = "spec_blocked: the drafter says blocked:\n needs ghp_" + "A1b2C3d4" * 5 + " and " + "x" * 2000
+
+    class Blocked(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                return {"drafted": False, "pushed": False, "family": "openai", "reason": blocked}
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Blocked(), lease_seconds=60, models=MODELS, admission=READY).once() == "needs_fix"
+    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    said = next(line["outcome"] for line in lines if line["step"] == "draft example/project#1")
+    lead = "ok spec_blocked: spec_blocked: the drafter says blocked: needs "
+    assert said.startswith(lead) and "\n" not in said and "A1b2C3d4" not in said
+    assert said.endswith("...") and len(said) == len("ok spec_blocked: ") + REASON_CHARS
 
 
 def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(

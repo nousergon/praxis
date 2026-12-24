@@ -374,9 +374,10 @@ def test_a_reviewer_answering_waived_is_no_pass(ledger: Ledger) -> None:
     ledger.admit(issue(complexity="mid"))
     pool = Pool()
     pool.verdict = "waived"
-    assert run(ledger, pool) == "needs_fix"
+    # No valid verdict from any reviewer: held uncounted, never a pass and never a round.
+    assert run(ledger, pool) == "setup_hold"
     row = ledger.get("example/project", 1)
-    assert row["stage"] == "needs_fix" and "check" not in pool.effects
+    assert row["stage"] == "ready" and "check" not in pool.effects
 
 
 @pytest.mark.parametrize("waiver", [
@@ -551,6 +552,104 @@ def test_a_fail_verdict_without_a_concrete_finding_is_invalid_and_uses_no_round(
     assert reviewed["failed_reviewers"][0].startswith(
         "codex: contract_refused: review verdict refused: a findings verdict locates")
     assert not any("review_failure" in (h.get("evidence") or {}) for h in row["history"])
+
+
+#: A finding whose named test passed at the head (`adapters.GitAdapters.refuted`).
+REFUTED: dict[str, Any] = {**FINDING, "reproduce": "tests/test_example.py::test_total"}
+
+
+class Refuting(Pool):
+    """The first reviewer's (codex) verdict is refuted by its own named test, or its reproduction
+    could not run (`fault`); the second (gemini) answers `verdict`. The draft's gate ran a test module
+    green, which each reviewer is given."""
+
+    def __init__(self, verdict: str = "pass", fault: bool = False) -> None:
+        super().__init__()
+        self.verdict_given, self.fault = verdict, fault
+        self.asked: list[tuple[str, object]] = []
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        result = super().invoke(step, payload)
+        if step == "draft":
+            return {**result, "gated_tests": ["tests/test_example.py"]}
+        if step != "review":
+            return result
+        self.asked.append((payload["reviewer"], payload["gated_tests"]))
+        if payload["reviewer"] == "codex":
+            refused = ({"code": "reproduction_could_not_run", "detail": "the landing gate did not start"}
+                       if self.fault else {"code": "refuted", "refuted": [REFUTED], "detail":
+                                           "review verdict refuted: tests/test_example.py::test_total"})
+            return {"head": payload["head"], "family": result["family"], "invalid_verdict": refused}
+        if self.verdict_given == "unreachable":
+            return {"head": payload["head"], "family": result["family"], "invalid_verdict": {
+                "code": "route_unavailable", "detail": "model route unreachable: ConnectionRefusedError"}}
+        findings = [FINDING] if self.verdict_given == "findings" else []
+        return {**result, "verdict": self.verdict_given, "findings": findings}
+
+
+@pytest.mark.parametrize("verdict", ["pass", "findings"])
+def test_a_verdict_with_a_refuted_finding_is_invalid_even_if_other_findings_stand(
+        ledger: Ledger, verdict: str) -> None:
+    """2026-12-23: a review said a test failed when the gate had run it green at that head, and the
+    item spent its last review round on it. A verdict any of whose named tests does not fail is no
+    verdict (`refuted`): it uses no review round and never becomes a pass by dropping the finding; the
+    next allowed reviewer decides at the same head, given the draft's gate record. The refuted findings
+    stay in the history, whole, and the day's report counts the verdict under `invalid_verdicts`."""
+    ledger.admit(issue(complexity="mid"))
+    pool = Refuting(verdict)
+    outcome = run(ledger, pool)
+    row = ledger.get("example/project", 1)
+    assert pool.asked == [("codex", ["tests/test_example.py"]), ("gemini", ["tests/test_example.py"])]
+    assert row["history"][2]["evidence"]["gated_tests"] == ["tests/test_example.py"]
+    if verdict == "pass":
+        evidence = next(h for h in row["history"] if h["stage"] == "reviewed")["evidence"]
+        assert outcome == "landed" and evidence["reviewer"] == "gemini"
+        assert not any("review_failure" in (h.get("evidence") or {}) for h in row["history"])
+    else:
+        evidence = row["history"][-1]["evidence"]
+        assert outcome == "needs_fix" and evidence["review_failure"]["findings"] == [FINDING]
+    assert evidence["refuted"] == [REFUTED] and evidence["invalid_verdicts"] == {"refuted": 1}
+    assert ledger.daily(datetime.now(UTC).date())["refused_drafts"]["invalid_verdicts"] == {"refuted": 1}
+
+
+def test_a_refuted_verdict_beside_an_unreachable_reviewer_is_held_uncounted(ledger: Ledger) -> None:
+    """With the only other reviewer unreachable, a refuted verdict leaves no valid verdict: the item is
+    held uncounted like an outage, never a round
+    (`test_runner.test_a_round_with_no_valid_verdict_never_uses_a_round`)."""
+    ledger.admit(issue(complexity="mid"))
+    assert run(ledger, Refuting("unreachable")) == "setup_hold"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["chain_error"]) == ("ready", False)
+    assert "tests/test_example.py::test_total" in row["history"][-1]["reason"]
+
+
+def test_a_sandbox_fault_while_reproducing_is_a_runner_fault(ledger: Ledger) -> None:
+    """A reproduction the landing gate's sandbox could not run proves nothing about the finding or
+    the draft: it is the runner's (`process.RunnerUnavailable`), so the item goes back to ready
+    uncounted and the lane holds; no other reviewer is asked on a sandbox that cannot check findings."""
+    from praxis.ledger import RUNNER_FAILED
+    ledger.admit(issue(complexity="mid"))
+    pool = Refuting(fault=True)
+    assert run(ledger, pool) == "setup_hold"
+    row = ledger.get("example/project", 1)
+    assert [name for name, _ in pool.asked] == ["codex"]
+    assert (row["stage"], row["chain_error"]) == ("ready", False)
+    assert row["history"][-1]["reason"].startswith(f"{RUNNER_FAILED}review: Refusal: no reviewer gave")
+    claim = ledger.claim(60, complexities=("mid",), lane="claude-api", visibilities=("public", "private"))
+    assert claim is not None and not claim.failures and not claim.review_failures
+    assert len(claim.runner_faults) == 1
+
+
+def test_a_reproduction_fault_keeps_the_pushed_draft_for_a_review_only_retry(ledger: Ledger) -> None:
+    """PR #199 review: a reproduction the sandbox could not run raised a bare runner fault, which
+    dropped the review-retry record, so every later claim paid for a new draft at a head that was
+    still pushed, and the three-fault backstop never counted it. It holds through the one
+    no-valid-verdict path: the pushed head and a fault count ride to the next claim."""
+    ledger.admit(issue(complexity="mid"))
+    assert run(ledger, Refuting(fault=True)) == "setup_hold"
+    claim = ledger.claim(60, complexities=("mid",), lane="claude-api", visibilities=("public", "private"))
+    assert claim is not None and claim.review_retry is not None
+    assert claim.review_retry["faults"] == 1 and claim.review_retry.get("branch")
 
 
 def test_the_review_log_line_names_the_lane_the_verdict_and_the_finding_count(

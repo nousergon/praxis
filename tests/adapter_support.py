@@ -16,6 +16,7 @@ from praxis.adapters import (
 )
 from praxis.credit import CreditClient
 from praxis.github import GitHubError
+from praxis.records import GatePassed
 
 Repository = tuple[GitAdapters, Path, Path]
 
@@ -46,8 +47,8 @@ class _StubCreditClient(CreditClient):
         return self._handler(messages)
 
 
-def no_gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path) -> None:
-    return None
+def no_gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path) -> GatePassed:
+    return GatePassed(outcome="green", steps=["tests"])
 
 
 def stub_client(

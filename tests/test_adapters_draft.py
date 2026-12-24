@@ -163,6 +163,27 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(
     assert (repo / "example.txt").read_text() == "before\n"
 
 
+def test_api_drafter_can_delete_a_declared_file(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-24: an issue whose acceptance was deleting its declared files ended spec_blocked on
+    both API drafters ("needs an authorized file-deletion tool"). delete_file removes a declared
+    file, and the draft commit records the deletion as the CLI lanes' shell deletions are."""
+    adapter, repo, _ = repository
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    replies: list[dict[str, Any]] = [
+        {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "rm", "name": "delete_file",
+            "input": {"path": "example.txt"}}]},
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
+    ]
+    _stub_client(adapter, monkeypatch, lambda messages: replies.pop(0))
+    result = adapter.invoke("draft", p)
+    assert git(repo, "diff", "--name-status", result["head"] + "^", result["head"]) == "D\texample.txt"
+    assert (repo / "example.txt").read_text() == "before\n"
+
+
 def test_policy_refusal_cannot_land(repository: Repository) -> None:
     adapter, _, remote = repository
     p = payload()

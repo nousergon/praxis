@@ -30,7 +30,7 @@ from praxis.adapters import (
 from praxis.credit import CreditClient
 from praxis.ledger import Ledger
 from praxis.models import Transport
-from praxis.process import STDOUT_BYTES
+from praxis.process import STDOUT_BYTES, CommandFailed
 from praxis.records import (
     LINE_MAX,
     REVIEW_VERDICT_SCHEMA,
@@ -177,7 +177,7 @@ def submit_verdict(
                         for step, result in replies.items()}
             runner = Runner(store, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS,
                             admission=READY)
-            assert runner.once() == "needs_fix"
+            assert runner.once() == "setup_hold"  # No valid verdict: held uncounted.
             row = store.get(item.repo, item.issue)
             assert row["reviewed_sha"] == ""
             counts = row["history"][-1]["evidence"]["invalid_verdicts"]
@@ -520,3 +520,158 @@ def test_no_brief_builder_reads_a_prose_field() -> None:
     # Over the size bound: refused by its size, never cut to a tail that happens to parse.
     over = " " * (STDOUT_BYTES + 1 - len(bagged)) + bagged
     assert refused(over) == ("verdict_invalid", f"stdout over limit: {STDOUT_BYTES + 1} bytes")
+
+
+#: A finding of a defect in the changed file whose wrong result is a test that fails at the head.
+FAILING_TEST: dict[str, Any] = {
+    "ruleId": None, "message": "the handler for the new value is missing", "trigger": "reading the file",
+    "wrong_result": "tests/test_example.py::test_value fails",
+    "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1},
+                  {"path": "tests/test_example.py", "startLine": 4, "endLine": 4}],
+    "reproduce": "tests/test_example.py::test_value"}
+
+
+def reproducing(tmp_path: Path, failing: list[str], status: int | None = None) -> tuple[list[str], Path]:
+    """A route gate that, given `--reproduce` nodes, logs them and fails exactly the ones in `failing`
+    (exit 1 with a red document naming them, else exit 0 green), or exits `status` could not run."""
+    log = tmp_path / "reproduced.jsonl"
+    script = (
+        "import json, sys\n"
+        f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        f"if {status!r} is not None:\n"
+        "    print(json.dumps({'outcome': 'could_not_run', 'could_not_run': 'tests', 'reason': 'no sandbox',"
+        " 'reason_code': 'gate_step_failed'}))\n"
+        f"    sys.exit({status!r})\n"
+        f"failing = [node for node in sys.argv[2::2] if node in {failing!r}]\n"
+        "print(json.dumps({'outcome': 'red', 'failed_step': 'tests', 'failing': failing} if failing else"
+        " {'outcome': 'green', 'steps': ['tests']}))\n"
+        "sys.exit(1 if failing else 0)\n")
+    return [sys.executable, "-c", script], log
+
+
+def reviewed(repository: Repository, monkeypatch: pytest.MonkeyPatch, findings: list[dict[str, Any]],
+             gate: list[str], gated: list[str] | None = None) -> dict[str, Any]:
+    """The review step's result for a credit reviewer answering `findings` on the repository's one
+    draft, with the route's gate `gate` and the draft's record of the test modules its gate ran
+    green (`gated`)."""
+    adapter, _, remote = repository
+    drafted = remote.parent / "drafted.json"
+    if not drafted.exists():
+        p = payload()
+        drafted.write_text(json.dumps({**p, **adapter.invoke("draft", p)}))
+    p = {**json.loads(drafted.read_text()), **({"gated_tests": gated} if gated is not None else {})}
+    adapter.config["routes"]["example/project"]["check"] = gate
+    from test_credit import ANSWER, client
+    answer = {"head": None, "verdict": "findings", "reason": "r", "findings": findings}
+    api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]})
+
+    def get_client(_name: str, _payload: dict[str, Any] | None = None) -> CreditClient:
+        return api
+
+    monkeypatch.setattr(adapter, "client", get_client)
+    adapter.config["review"] = {"max_tokens": 1000}
+    p["reviewer"] = "claude-api"
+    return adapter.invoke("review", p)
+
+
+def test_a_finding_whose_named_test_passes_is_refuted_and_uses_no_round(
+        repository: Repository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """2026-12-23: a reviewer's FAIL said a test failed; the gate had run it green at that head. Its
+    named test runs in the gate's own sandbox (`--reproduce`), and one that passes, or names no test,
+    refutes the finding: no verdict (`refuted`, which the runner counts as no round), never a fail."""
+    gate, log = reproducing(tmp_path, [])
+    result = reviewed(repository, monkeypatch, [FAILING_TEST], gate)
+    assert "verdict" not in result and result["invalid_verdict"]["code"] == "refuted"
+    assert result["invalid_verdict"]["refuted"] == [FAILING_TEST]
+    assert "tests/test_example.py::test_value" in result["invalid_verdict"]["detail"]
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [
+        ["--reproduce", "tests/test_example.py::test_value"]]
+
+
+def test_a_finding_whose_named_test_fails_counts(
+        repository: Repository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    gate, _ = reproducing(tmp_path, ["tests/test_example.py::test_value"])
+    result = reviewed(repository, monkeypatch, [FAILING_TEST], gate)
+    assert "invalid_verdict" not in result and result["verdict"] == "findings"
+    assert result["findings"][0]["reproduce"] == "tests/test_example.py::test_value"
+
+
+def test_a_verdict_with_a_refuted_finding_is_refuted_whole_even_if_another_finding_fails(
+        repository: Repository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A refuted finding is never dropped to leave a verdict standing on the rest: the whole verdict
+    is none, with only the refuted finding recorded, and another reviewer decides."""
+    other = {**FAILING_TEST, "reproduce": "tests/test_example.py::test_other"}
+    gate, _ = reproducing(tmp_path, ["tests/test_example.py::test_other"])
+    result = reviewed(repository, monkeypatch, [FAILING_TEST, other], gate)
+    assert result["invalid_verdict"]["code"] == "refuted"
+    refuted = result["invalid_verdict"]["refuted"]
+    assert [finding["reproduce"] for finding in refuted] == ["tests/test_example.py::test_value"]
+
+
+def test_a_named_test_the_gate_already_ran_green_is_refuted_without_a_rerun(
+        repository: Repository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The draft's green gate at this head ran every test in its touched modules (`gated_tests`), so a
+    node in one of them passed or does not exist there: refuted from that record, with no second run.
+    A node in any other module still runs in the gate's sandbox."""
+    gate, log = reproducing(tmp_path, ["tests/test_elsewhere.py::test_x"])
+    result = reviewed(repository, monkeypatch, [FAILING_TEST], gate, gated=["tests/test_example.py"])
+    assert result["invalid_verdict"]["code"] == "refuted" and not log.exists()
+    elsewhere = {**FAILING_TEST, "reproduce": "tests/test_elsewhere.py::test_x"}
+    result = reviewed(repository, monkeypatch, [elsewhere], gate, gated=["tests/test_example.py"])
+    assert result["verdict"] == "findings"
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [
+        ["--reproduce", "tests/test_elsewhere.py::test_x"]]
+
+
+@pytest.mark.parametrize("status", [2, None])
+def test_a_reproduction_the_gate_could_not_run_is_the_runners_not_a_refutation(
+        repository: Repository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: int | None) -> None:
+    """A gate that could not run the named tests (exit 2), or whose red document proves nothing (exit
+    1 without one), refutes nothing and confirms nothing: `reproduction_could_not_run`, which the
+    runner holds as its own fault
+    (`test_fallback.test_a_sandbox_fault_while_reproducing_is_a_runner_fault`)."""
+    gate, _ = reproducing(tmp_path, [], status)
+    if status is None:
+        gate = [sys.executable, "-c", "import sys; sys.exit(1)"]
+    result = reviewed(repository, monkeypatch, [FAILING_TEST], gate)
+    assert result["invalid_verdict"]["code"] == "reproduction_could_not_run"
+
+
+def test_a_finding_on_a_test_file_without_a_reproduce_node_is_refused() -> None:
+    """A finding located in test code claims a test's behaviour, which a test run checks: without the
+    node that fails (`reproduce`) it is refused like an unlocated finding (`contract_refused`). A verdict
+    names at most `MAX_REPRODUCE` nodes, each run under the gate's time limit."""
+    from praxis.records import MAX_REPRODUCE, is_test_code
+    from praxis.verdict import verdict_refusal
+    bare = {k: v for k, v in FAILING_TEST.items() if k != "reproduce"}
+    for findings in ([bare], [{**FAILING_TEST, "reproduce": f"tests/test_example.py::test_{n}"}
+                              for n in range(MAX_REPRODUCE + 1)]):
+        answer = {"head": HEAD, "verdict": "findings", "reason": "r", "findings": findings}
+        with pytest.raises(ValidationError) as refused:
+            ReviewVerdict.model_validate(answer, context={"head": HEAD})
+        assert refused.value.errors()[0]["type"] == "unreproducible_findings"
+        assert verdict_refusal(refused.value).code == "contract_refused"
+    source = {**bare, "locations": [{"path": "src/example.py", "startLine": 1, "endLine": 1}]}
+    assert ReviewVerdict.model_validate({"head": HEAD, "verdict": "findings", "reason": "r",
+                                         "findings": [source]}, context={"head": HEAD}).findings
+    assert [p for p in ("tests/data/x.json", "pkg/test_a.py", "pkg/a_test.py", "pkg/conftest.py",
+                        "src/tests.py", "src/testing.py", "docs/tests/a.md") if is_test_code(p)] == [
+        "tests/data/x.json", "pkg/test_a.py", "pkg/a_test.py", "pkg/conftest.py"]
+
+
+def test_a_review_retry_checks_out_the_pushed_draft_without_a_model_call(repository: Repository) -> None:
+    """A review step with no valid verdict leaves its pushed draft (`run.ReviewUnavailable.retry`): the
+    next claim's draft step checks out that head again and calls no model. A branch that no longer
+    holds the head is drafted anew."""
+    adapter, _, _ = repository
+    first = payload()
+    drafted = adapter.invoke("draft", first)
+    adapter.invoke("release", {"repo": first["repo"], "claim": first["claim"]})
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
+    retry = {key: drafted[key] for key in ("head", "branch", "base", "target", "family")}
+    resumed = adapter.invoke("draft", {**payload(), "claim": "retry-claim", "review_retry": retry})
+    assert resumed == {**retry, "gated_tests": []}
+    with pytest.raises(CommandFailed, match="exited 3"):  # The drafter was called.
+        adapter.invoke("draft", {**payload(), "claim": "moved-claim",
+                                 "review_retry": {**retry, "head": "b" * 40}})

@@ -31,8 +31,9 @@ def aged(path: Path, seconds: float) -> Path:
     return path
 
 
-def git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+def git(cwd: Path, *args: str, input_text: str | None = None) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                          input=input_text).stdout
 
 
 def served(tmp_path: Path, **extra: Any) -> tuple[Any, Path]:
@@ -273,3 +274,98 @@ def test_no_cli_home_configured_prunes_nothing_outside_the_state_root(
     configured, _ = served(tmp_path / "other", retention=kept)
     sweep(configured, ledger)
     assert seen == [([], 7 * DAY), ([tmp_path / "h"], 3 * DAY)]
+
+
+def _sized(path: Path, size: int) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * size)
+    return path
+
+
+def test_state_report_names_the_largest_entries(tmp_path: Path, ledger: Ledger) -> None:
+    """2026-12-24: the state root stayed at 8.41 GB after a pass freed 436 MB, and its one total
+    named no directory: each pass now names every measured root's largest top-level entries, the
+    state root first, with each total; the worker's home (a configured measured root) reuses the
+    state root's walk, a top-level symlink is skipped, and a measured root is never pruned."""
+    home = tmp_path / "home"
+    config, _checkout = served(home, retention={"measured_roots": [str(home)]})
+    root = Path(config["state_root"])
+    for index, size in enumerate((1, 9, 2, 8, 3, 7)):
+        _sized(root / f"entry{index}" / "blob", size << 20)
+    outside = _sized(tmp_path / "outside" / "huge", 64 * 4096)
+    (root / "linked").symlink_to(outside.parent)
+    old = aged(_sized(home / "old.log", 4096), 30 * DAY)
+    report = sweep(config, ledger)
+    state, worker_home = report["roots"]
+    assert state["root"] == str(root) and worker_home["root"] == str(home)
+    assert [e["name"] for e in state["largest"]] == ["entry1", "entry3", "entry5", "entry4", "entry2"]
+    assert len(state["largest"]) == retention.LARGEST and "linked" not in str(report["roots"])
+    link = (root / "linked").lstat().st_blocks * 512
+    assert report["state_bytes"] == state["bytes"] == retention.disk_bytes(root) - link
+    assert {"name": root.name, "bytes": state["bytes"]} in worker_home["largest"]
+    assert old.exists() and not report["errors"]
+    (root.parent / "state-link").symlink_to(root)
+    missing = served(tmp_path / "other", retention={"measured_roots": [str(root.parent / "state-link")]})[0]
+    found = sweep(missing, ledger)
+    assert len(found["roots"]) == 1 and "measured root skipped" in found["errors"][0]
+
+
+def test_a_measured_root_must_be_an_absolute_path(tmp_path: Path) -> None:
+    """A relative root would be measured from whatever directory serve started in."""
+    with pytest.raises(ValueError, match="measured_roots"):
+        host.load(write(tmp_path, {**CONFIG, "retention": {"measured_roots": ["home"]}}))
+
+
+def _loose(checkout: Path, text: str, age: float) -> str:
+    sha = git(checkout, "hash-object", "-w", "--stdin", input_text=text).strip()
+    aged(checkout / ".git" / "objects" / sha[:2] / sha[2:], age)
+    return sha
+
+
+def _exists(checkout: Path, sha: str) -> bool:
+    return subprocess.run(["git", "cat-file", "-e", sha], cwd=checkout, check=False).returncode == 0
+
+
+def test_checkout_git_objects_are_compacted(tmp_path: Path, ledger: Ledger) -> None:
+    """A routed checkout keeps every object each draft, fetch and merge-tree wrote, and nothing
+    removed them: once a sweep day Git's own `git gc` packs it and prunes the unreachable objects
+    older than the configured age, keeping a leased claim's commits and every younger object."""
+    config, checkout = served(tmp_path)
+    ledger.admit(Issue("example/app", 7, ["a.py"], ["pytest"], ["Works"], "public", "low"))
+    claim = ledger.claim(3900, lane="m")
+    assert claim is not None
+    tree = claim_tree(checkout, Path(config["state_root"]), claim.token, 60)
+    git(tree, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty",
+        "-m", "draft")
+    drafted = git(tree, "rev-parse", "HEAD").strip()
+    stale, fresh = _loose(checkout, "unreachable\n", 30 * DAY), _loose(checkout, "in flight\n", 60)
+    report = sweep(config, ledger)
+    assert report["removed"]["checkout_gcs"] == 1 and not report["errors"]
+    assert not _exists(checkout, stale) and _exists(checkout, fresh) and _exists(checkout, drafted)
+    assert "count: 0" in git(checkout, "count-objects", "-v").splitlines()  # no loose object left
+    assert (checkout / ".git" / retention.COMPACTED_DAY).read_text() == ledger.calendar.day(
+        datetime.now(UTC)).isoformat()
+    again = sweep(config, ledger)  # the same sweep day: Git is not run again
+    assert "checkout_gcs" not in again["removed"] and tree.is_dir()
+
+
+def test_a_killed_clones_staging_and_old_cycle_reports_are_removed(tmp_path: Path, ledger: Ledger) -> None:
+    """A clone killed before its rename leaves its staging directory beside the checkouts, and each
+    worker process leaves its cycle report; both are removed past the configured age, while a
+    routed checkout whose name looks like staging, a young clone and a live report are kept."""
+    config, checkout = served(tmp_path)
+    root = Path(config["state_root"])
+    killed = aged(_made(root / "repos" / ".app-k1ll3d0x"), 8 * DAY)
+    cloning = _made(root / "repos" / ".app-y0ung123")
+    old_report = aged(_sized(root / host.REPORTS / "m-4242.json", 10), 8 * DAY)
+    live_report = _sized(root / host.REPORTS / "m-4243.json", 10)
+    aged(checkout, 30 * DAY)
+    report = sweep(config, ledger)
+    assert not killed.exists() and not old_report.exists()
+    assert cloning.is_dir() and live_report.exists() and checkout.is_dir()
+    assert report["removed"]["clone_staging"] == 1 and report["removed"]["cycle_reports"] == 1
+    found = retention.Sweep()
+    named = aged(_made(tmp_path / "repos" / ".github-abcdefgh"), 30 * DAY)
+    retention.stale(found, "clone_staging", tmp_path / "repos", retention.CLONE_STAGING, now=time.time(),
+                    max_age=7 * DAY, keep={".github-abcdefgh"})
+    assert named.is_dir() and not found.removed
