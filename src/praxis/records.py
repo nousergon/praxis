@@ -1075,8 +1075,8 @@ class AlertKey(TypedDict):
 
 @with_config(CLOSED)
 class AlertIntakeSpec(TypedDict):
-    """The alert intake pass (`alerts.run_alert_intake`): the alert log, the published observability
-    registry it resolves senders against, and how condition issues are labelled on the tracker."""
+    """The removed alert intake's inputs: the alert log, the published observability registry, and
+    how condition issues were labelled on the tracker. No step reads them; a host drops the block."""
     #: The durable alert log prefix (`dt=YYYY-MM-DD/` partitions of `nousergon.alert.v1` records).
     log: S3Url
     #: The published registry prefix: one YAML row per component.

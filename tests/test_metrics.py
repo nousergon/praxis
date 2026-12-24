@@ -373,9 +373,6 @@ class Store:
     def read(self, url: str) -> bytes:
         return self.files[url]
 
-    def keys(self, prefix: str) -> list[str]:
-        return sorted(url for url in self.files if url.startswith(prefix))
-
     def write(self, url: str, body: bytes) -> None:
         self.files[url] = body
 

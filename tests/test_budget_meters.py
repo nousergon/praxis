@@ -172,9 +172,6 @@ class Store:
     def read(self, url: str) -> bytes:
         return json.dumps(self.objects[url]).encode()
 
-    def keys(self, prefix: str) -> list[str]:
-        return sorted(k for k in self.objects if k.startswith(prefix))
-
 
 def test_host_meters_read_each_configured_reading_and_an_unreadable_one_is_unknown() -> None:
     inputs: BudgetInputs = {"pacing": PACING, "plan_usage": f"s3://{BUCKET}/plan.json",

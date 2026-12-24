@@ -135,7 +135,7 @@
     },
     "AlertIntakeSpec": {
       "additionalProperties": false,
-      "description": "The alert intake pass (`alerts.run_alert_intake`): the alert log, the published observability\nregistry it resolves senders against, and how condition issues are labelled on the tracker.",
+      "description": "The removed alert intake's inputs: the alert log, the published observability registry, and\nhow condition issues were labelled on the tracker. No step reads them; a host drops the block.",
       "properties": {
         "apply": {
           "title": "Apply",
