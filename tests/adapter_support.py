@@ -65,7 +65,8 @@ class _StubCreditClient(CreditClient):
         return self._handler(messages)
 
 
-def no_gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path) -> GatePassed:
+def no_gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path,
+            regenerated: Path | None = None) -> GatePassed:
     return GatePassed(outcome="green", steps=["tests"])
 
 
