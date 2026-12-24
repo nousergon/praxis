@@ -1444,12 +1444,17 @@ class Retention(TypedDict):
     gate's uv cache under `gate_cache_max_bytes`. A CLI home
     is the directory the CLI keeps its state in under the worker's home; only its session and log
     directories are ever read, so its credentials and configuration are never touched. No CLI home
-    configured, none is pruned."""
+    configured, none is pruned. Each pass also sizes the state root and each `measured_roots`
+    directory (the worker's home, say) with its largest top-level entries; a measured root is only
+    measured, never pruned."""
     max_age_days: NotRequired[Positive]
     #: The gate's uv cache ceiling (default `retention.GATE_CACHE_MAX_BYTES`): still over it after a
     #: day's `uv cache prune`, the cache is reset with `uv cache clean`.
     gate_cache_max_bytes: NotRequired[Positive]
     cli_homes: NotRequired[Annotated[list[HostPath], UNIQUE]]
+    #: Directories whose size and largest top-level entries each pass reports beside the state
+    #: root's (`retention.measure`); only measured, never pruned.
+    measured_roots: NotRequired[Annotated[list[HostPath], UNIQUE]]
 
 
 @with_config(CLOSED)
