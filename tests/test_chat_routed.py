@@ -347,7 +347,7 @@ def test_an_item_whose_model_route_was_unreachable_returns_to_ready_without_a_fa
     assert Runner(ledger, Unreachable(), lease_seconds=60, models=MODELS,
                   admission=READY).once() == "setup_hold"
     row = ledger.get("example/project", 1)
-    assert row["reason"] == RUNNER_FAILED + "review: Refusal: no reviewer's model route was reachable"
+    assert row["reason"] == RUNNER_FAILED + "review: Refusal: no reviewer gave a valid verdict"
     assert row["chain_error"] is False and row["history"][-1].get("reason_code") != "review_unavailable"
     assert row["stage"] == "ready"
     claim = ledger.claim(60)

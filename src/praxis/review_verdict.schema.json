@@ -16,6 +16,18 @@
           "title": "Message",
           "type": "string"
         },
+        "reproduce": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the wrong result is a failing test or check, the pytest node id that fails at this head; required when a location is test code.",
+          "title": "Reproduce"
+        },
         "ruleId": {
           "anyOf": [
             {
@@ -43,7 +55,8 @@
         "locations",
         "trigger",
         "wrong_result",
-        "ruleId"
+        "ruleId",
+        "reproduce"
       ],
       "title": "Finding",
       "type": "object"

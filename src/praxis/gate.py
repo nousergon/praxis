@@ -28,6 +28,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from time import monotonic, sleep
 from typing import IO, TYPE_CHECKING, Protocol, cast
+from xml.etree import ElementTree
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
@@ -245,6 +246,17 @@ def could_not_run(
     )
 
 
+def junit_failed(report: Path) -> bool:
+    """Whether pytest's JUnit report counts a failure or an error (a module it could not collect
+    is an error). A report that is missing or unreadable is a step that could not run, never a pass."""
+    try:
+        suites = ElementTree.parse(report).getroot().iter("testsuite")
+        return any(int(suite.get("failures", "0")) + int(suite.get("errors", "0")) for suite in suites)
+    except (OSError, ElementTree.ParseError, ValueError) as exc:
+        raise GateCouldNotRun(f"pytest wrote no readable JUnit report: {type(exc).__name__}",
+                              "gate_step_failed", step="tests") from exc
+
+
 def run_gate_step(
     argv: list[str], *, timeout: int, cwd: str | None, env: dict[str, str]
 ) -> tuple[subprocess.CompletedProcess[str], int | None, int | None]:
@@ -256,9 +268,9 @@ def run_gate_step(
     return result, before, oom_kill_count()
 
 
-def passed(steps: list[str], properties: Json | None = None) -> Json:
-    """Pure. A green gate document (praxis `records.GatePassed`)."""
-    return {"outcome": "green", "steps": steps, "properties": properties or {}}
+def passed(steps: list[str], properties: Json | None = None, tests: Sequence[str] = ()) -> Json:
+    """Pure. A green gate document (praxis `records.GatePassed`), with the test modules it ran green."""
+    return {"outcome": "green", "steps": steps, "tests": list(tests), "properties": properties or {}}
 
 
 def red(
@@ -684,7 +696,29 @@ class GateRunner:
             if (lint or typed or tests) and (found := self.checks(
                     repository, lint, typed, tests, extras or DEFAULT_EXTRAS)):
                 return found
+            return passed([s for s in ("publication", "credentials", "tests") if s in wanted], tests=tests)
         return passed([s for s in ("publication", "credentials", "tests") if s in wanted])
+
+    def reproduce(self, base: str, nodes: Sequence[str], extras: Sequence[str] = ()) -> Json:
+        """Each pytest node a review finding names (`records.Finding.reproduce`), run alone on the
+        draft in the `tests` step's sandbox and environment, each under the step's time limit: red
+        with the nodes that fail (a failed test, or an error collecting its module), else green. A
+        node that passes, is skipped or names no test fails nothing. pytest exits 4 both for a node
+        that matched no test and for a module it could not collect, so its built-in JUnit report's
+        failure and error counts tell them apart; any other exit could not run."""
+        failing: list[str] = []
+        with self.environment(declared(base), extras or DEFAULT_EXTRAS) as (venv, interpreter):
+            for index, node in enumerate(nodes):
+                report = venv / f"reproduce-{index}.xml"
+                argv = [str(interpreter), "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                        f"--junitxml={report}", "--", node]
+                result, oom_before, oom_after = self.inside(venv, interpreter, argv, timeout=CHECK_SECONDS,
+                                                            name="pytest")
+                if result.returncode not in (0, 1, 4, 5):
+                    raise could_not_run("tests", result, oom_before, oom_after)
+                if result.returncode == 1 or (result.returncode and junit_failed(report)):
+                    failing.append(node)
+        return red("tests", "the named tests fail at this head", failing) if failing else passed(["tests"])
 
     def readable(self, interpreter: Path) -> list[Path]:
         """What a sandboxed command reads beyond the system directories: the release (its tools)
@@ -769,38 +803,49 @@ class GateRunner:
         its extras install one, else the release's pin. Every red check is in the step's one red
         document, each with its masked output tail, so the writer repairs them in one turn; None
         when every one passes."""
+        try:
+            with self.environment(repository, extras) as (venv, interpreter):
+                return self.run_checks(venv, interpreter, repository, lint, typed, tests)
+        except DependencyRefused as exc:
+            return red("tests", str(exc), ["dependency data"])
+
+    @contextmanager
+    def environment(self, repository: Declared, extras: Sequence[str],
+                    ) -> Generator[tuple[Path, Path], None, None]:
+        """The draft installed into a virtualenv of its own under the cache (`install`): (its
+        directory, its interpreter), removed afterwards."""
         self.cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=RUN_PREFIX, dir=self.cache) as directory:
             venv = Path(directory) / "venv"
-            try:
-                interpreter = self.install(venv, repository.python, extras)
-            except DependencyRefused as exc:
-                return red("tests", str(exc), ["dependency data"])
+            yield venv, self.install(venv, repository.python, extras)
 
-            def tool(name: str) -> str:
-                own = interpreter.parent / name
-                return str(own if own.is_file() else self.tools[name].resolve())
-            baseline = Path.cwd() / repository.baseline
-            if typed and baseline.is_file():
-                shutil.copyfile(baseline, venv / "baseline.json")
-            runs = ([("ruff check", [tool("ruff"), "check", "--no-cache", "--force-exclude", *lint])]
-                    if lint else []) + (
-                [("basedpyright", [tool("basedpyright"), "--pythonpath", str(interpreter),
-                                   *(["--baselinefile", str(venv / "baseline.json")] if baseline.is_file()
-                                     else []), *typed])] if typed else []) + (
-                [("pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
-                             "--continue-on-collection-errors", *tests])] if tests else [])
-            found: list[tuple[str, str]] = []
-            for check, argv in runs:
-                result, oom_before, oom_after = self.inside(venv, interpreter, argv, timeout=CHECK_SECONDS,
-                                                            name=check)
-                output = result.stdout + result.stderr
-                if result.returncode:
-                    self.refuse_runtime_download("tests", output)
-                if result.returncode == 1:
-                    found.append((check, masked(output)))
-                elif result.returncode:
-                    raise could_not_run("tests", result, oom_before, oom_after)
+    def run_checks(self, venv: Path, interpreter: Path, repository: Declared, lint: list[str],
+                   typed: list[str], tests: list[str]) -> Json | None:
+        """`checks` in the installed environment."""
+        def tool(name: str) -> str:
+            own = interpreter.parent / name
+            return str(own if own.is_file() else self.tools[name].resolve())
+        baseline = Path.cwd() / repository.baseline
+        if typed and baseline.is_file():
+            shutil.copyfile(baseline, venv / "baseline.json")
+        runs = ([("ruff check", [tool("ruff"), "check", "--no-cache", "--force-exclude", *lint])]
+                if lint else []) + (
+            [("basedpyright", [tool("basedpyright"), "--pythonpath", str(interpreter),
+                               *(["--baselinefile", str(venv / "baseline.json")] if baseline.is_file()
+                                 else []), *typed])] if typed else []) + (
+            [("pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
+                         "--continue-on-collection-errors", *tests])] if tests else [])
+        found: list[tuple[str, str]] = []
+        for check, argv in runs:
+            result, oom_before, oom_after = self.inside(venv, interpreter, argv, timeout=CHECK_SECONDS,
+                                                        name=check)
+            output = result.stdout + result.stderr
+            if result.returncode:
+                self.refuse_runtime_download("tests", output)
+            if result.returncode == 1:
+                found.append((check, masked(output)))
+            elif result.returncode:
+                raise could_not_run("tests", result, oom_before, oom_after)
         if not found:
             return None
         share = RED_OUTPUT_CHARS // len(found)
@@ -942,13 +987,15 @@ def run_record(
                        placement=placement)
 
 
-def judge(settings: GateHost, base: str) -> Json:
+def judge(settings: GateHost, base: str, reproduce: Sequence[str] = ()) -> Json:
     """A routed repository's landing gate on this host, run in the draft's worktree: its one gate
     document (`exit_status` gives the command's status). Its steps are the route gate's `steps`
     (`GateRunner.run`), after one of the host's permits, and it writes GATE_STARTED once it holds a
     permit. Each started run
     spools one `test_gate_runs` row for the runner to store (`sandbox.store`); a row that cannot be
-    written never changes the verdict. Anything any step prints goes to stderr."""
+    written never changes the verdict. Anything any step prints goes to stderr. With `reproduce`,
+    it runs only those pytest nodes (`GateRunner.reproduce`) for a review step, which records the
+    outcome itself, so no landing-gate row is spooled."""
     started = monotonic()
     if not re.fullmatch("[0-9a-f]{40}", base):
         return no_verdict("gate", "the gate needs the exact base commit", "gate_execution_failed")
@@ -960,10 +1007,11 @@ def judge(settings: GateHost, base: str) -> Json:
             print(GATE_STARTED, file=sys.stderr, flush=True)
             try:
                 with redirect_stdout(sys.stderr):
-                    document = finalized(steps(settings, base))
+                    document = finalized(steps(settings, base, reproduce))
             except Exception as exc:  # noqa: BLE001 - a gate that cannot run is a document, never red
                 document = unjudged(exc)
-            spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=waited)
+            if not reproduce:
+                spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=waited)
     except PermitWaitExpired as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return no_verdict("gate permit", str(exc), "gate_permit_wait_expired")
@@ -989,7 +1037,7 @@ def spool(document: Json, settings: GateHost, *, head: str, base: str, seconds: 
         print(f"praxis gate: test_gate_runs row not spooled ({type(exc).__name__})", file=sys.stderr)
 
 
-def steps(settings: GateHost, base: str) -> Json:
+def steps(settings: GateHost, base: str, reproduce: Sequence[str] = ()) -> Json:
     """The route gate's steps, with the release's own uv and ruff. `publication` checks every added
     line against the generic and the operator's patterns; a private repository's `credentials` only
     against the generic credential patterns (`publication.CREDENTIALS`), since deployment facts
@@ -1000,7 +1048,10 @@ def steps(settings: GateHost, base: str) -> Json:
         {name: publication.PATTERNS[name] for name in publication.CREDENTIALS} if "credentials" in wanted
         else {})
     tools, _ = release_tools()
-    return GateRunner(Path(settings.cache), tools).run(
+    runner = GateRunner(Path(settings.cache), tools)
+    if reproduce:
+        return runner.reproduce(base, reproduce, gate.get("extras", DEFAULT_EXTRAS))
+    return runner.run(
         base, wanted=wanted, roots=tuple(gate.get("test_roots", [])), patterns=patterns,
         extras=gate.get("extras", DEFAULT_EXTRAS))
 
