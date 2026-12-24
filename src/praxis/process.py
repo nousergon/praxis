@@ -307,7 +307,7 @@ class GateNotStarted(RuntimeError):
 #: The steps whose native adapter calls the GitHub API (`adapters.GitAdapters.github_transport`),
 #: and so the only steps the runner hands the configured GitHub token: a model step never gets it.
 #: tests/test_runner.py checks this set against the adapter's own source.
-GITHUB_STEPS = frozenset({"land", "state", "file", "redesign"})
+GITHUB_STEPS = frozenset({"land", "state", "file"})
 
 
 def release_tools() -> tuple[dict[str, Path], list[str]]:

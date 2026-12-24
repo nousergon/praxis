@@ -301,30 +301,6 @@ def test_merge_unknown_when_pull_head_differs_from_expected_head(
         "merged" if merged else "open")
 
 
-def test_redesign_reuses_one_linked_tracker_issue_after_a_lost_receipt(repository: Repository) -> None:
-    adapter, _, _ = repository
-    requests: list[tuple[str, str]] = []
-    issues: list[dict[str, object]] = []
-
-    def tracker(method: str, path: str, body: dict[str, Any] | None) -> object:
-        requests.append((method, path))
-        if method == "POST":
-            assert body and "#17" in body["body"]
-            issue: dict[str, object] = {"number": 42, **body}
-            issues.append(issue)
-            return issue
-        if "?" in path:
-            return issues
-        return {"created_at": "2026-01-01T00:00:00Z"}
-
-    adapter.github = tracker
-    adapter.config["github"] = {"tracker_repo": "example/project"}
-    context = {"tracker_repo": "project", "tracker_issue": 17, "review_epoch": 0}
-    assert adapter.invoke("redesign", context) == {"issue": 42}
-    assert adapter.invoke("redesign", context) == {"issue": 42}
-    assert [path for method, path in requests if method == "POST"] == ["/repos/example/project/issues"]
-
-
 def test_an_open_landing_without_auto_merge_is_handed_to_githubs_auto_merge_at_its_reviewed_head(
     repository: Repository,
 ) -> None:

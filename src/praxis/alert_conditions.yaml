@@ -119,7 +119,8 @@ praxis-unannounced-stop:
   action: 'An item stopped or parked where no tracker notice reaches it, so this page is its only
     notice: an adopted pull request, a landing that may have opened a pull request, or a pull request
     whose state is unknown. Read its reason in the issue ledger. adopt_stopped or adopt_conflicted: fix
-    the adopted pull request yourself or close it; reconcile (landing uncertain): Praxis settles it by
+    the adopted pull request yourself or close it; review_rounds_exhausted: read the findings in its
+    history, then fix the adopted pull request yourself or close it; reconcile (landing uncertain): Praxis settles it by
     branch, or finish or undo the named branch or pull request by hand; merge_unknown: settle the named
     pull request by hand, then requeue or close the issue. A relabel never re-arms an unsettled landing
     or a merge_unknown park.'

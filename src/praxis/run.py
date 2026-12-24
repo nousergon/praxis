@@ -151,7 +151,7 @@ HOST_FAULT_LIMIT = 12
 class ReviewUnavailable(RunnerUnavailable):
     """No allowed reviewer gave a valid verdict: each was unreachable, failed, broke the findings
     contract or was refuted by its own tests. Nothing judged the draft, so it is never a review
-    round (2026-12-24: a round with no verdict was counted, and an item could be sent to redesign on
+    round (2026-12-24: a round with no verdict was counted, and an item could exhaust its review rounds on
     invalid verdicts alone): the item goes back to ready uncounted, as for any runner fault, with
     each reviewer's reason, the count of calls that yielded no verdict by reason code
     (`invalid_verdicts`) and the findings their tests refuted (`refuted`). `retry` is what its next
@@ -313,10 +313,10 @@ class CommandAdapters:
                  github_token_env: str | None = None, landing: LandingCallbacks | None = None,
                  draft_grace_seconds: int = 0) -> None:
         required = {"budget", "draft", "review", "check", "land"}
-        optional = {"state", "probe", "release", "close", "file", "redesign"}
+        optional = {"state", "probe", "release", "close", "file"}
         if not required <= set(commands) <= required | optional or not all(map(argv, commands.values())):
             raise ValueError("five step argv command lists, and optionally state, probe, release, close "
-                             "file and redesign, are required")
+                             "and file, are required")
         if not 1 <= timeout_seconds <= STEP_SECONDS_MAX:
             raise ValueError("invalid command timeout")
         if not 0 <= draft_grace_seconds <= STEP_SECONDS_MAX - timeout_seconds:
@@ -1051,7 +1051,9 @@ class Runner:
 
     def refuse_review(self, claim: Claim, evidence: dict[str, Any],
                       reason: str, reason_code: ReasonCode, *, failed: bool = True) -> str:
-        """Record one failed review step, and commission a redesign when its budget is spent."""
+        """Record one failed review step; once its budget is spent the item stops for a person
+        (`REVIEW_EXHAUSTED`, an issue stop): its tracker notice carries the rounds' findings
+        (`intake.stop_comment`), and only a relabel starts a fresh review budget."""
         if failed:
             evidence["review_failure"] = {key: evidence.pop(key) for key in
                                           ("verdict", "reviewer_reason", "findings", "failed_reviewers")
@@ -1303,7 +1305,7 @@ class Runner:
         if (not claim.job and review_required(claim.specification.get("complexity"))
                 and len(claim.review_failures) >= self.review_round_limit):
             return "needs_fix", self.refuse_review(
-                claim, {}, "redesign required before another review", REVIEW_EXHAUSTED, failed=False)
+                claim, {}, "a person decides before another review", REVIEW_EXHAUSTED, failed=False)
         retry = claim.review_retry or {}
         if retry.get("branch") and not claim.job:
             # The last review step gave no valid verdict on this pushed draft: review it again at its
@@ -1506,22 +1508,8 @@ class Runner:
         settled = self.ledger.settle_merges(inspect or native_state, read_again_seconds=read_again_seconds)
         return {**settled, **{f"landing_{key}": count for key, count in resolved.items()}}
 
-    def open_redesign(self, repo: str, issue: int, epoch: int) -> int:
-        """Use the tracker adapter to deliver a recorded request without a model call."""
-        try:
-            result = self.adapters.invoke("redesign", {
-                "tracker_repo": repo, "tracker_issue": issue, "review_epoch": epoch,
-            })
-        except (KeyError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError("redesign adapter unavailable") from exc
-        replacement = result.get("issue")
-        if type(replacement) is not int or replacement <= 0 or replacement == issue:
-            raise ValueError("redesign receipt requires a new issue number")
-        return replacement
-
     def once(self) -> str:
         self.reconcile(read_again_seconds=READ_AGAIN_SECONDS)
-        self.ledger.open_redesign(self.open_redesign, tracker_key=self.tracker_key)
         try:
             picked = self.pick()
         except ClaimHeld as held:
@@ -1581,8 +1569,6 @@ class Runner:
             self.run_row(claim, outcome, reason=reason, terminal=True)
             self.reason = reason
             self.release(claim, outcome)
-        if outcome == "needs_fix":
-            self.ledger.open_redesign(self.open_redesign, token=claim.token, tracker_key=self.tracker_key)
         if outcome == "pending_merge" and self.reconcile(read_again_seconds=READ_AGAIN_SECONDS):
             row = self.ledger.get(claim.repo, claim.issue)
             if row["stage"] in ("landed", "needs_fix"):
