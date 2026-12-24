@@ -1354,7 +1354,9 @@ class Ledger:
         against the item or its drafter), its history naming why and which process held it; an
         agent job to needs_fix with its own instruction. A reviewed draft whose landing had already
         recorded its intent may have opened a pull request: it parks as an uncertain landing
-        (`reconcile`), which `resolve_landings` settles by branch. The spend hold is dropped.
+        (`reconcile`) keeping its claim token, as lease expiry (`recover`) does, because
+        `resolve_landings` settles by branch only a receipt whose run is that token. The spend hold
+        is dropped.
         Returns each released item as `<repo>#<issue> <stage>`."""
         released: list[str] = []
         for row in self.orphaned_claims(alive):
@@ -1366,7 +1368,8 @@ class Ledger:
                 WITH released AS (UPDATE praxis.issue_ledger l SET
                   stage=CASE WHEN o.landing OR o.job THEN 'needs_fix' ELSE 'ready' END,
                   reason=CASE WHEN o.landing THEN %s WHEN o.job THEN l.reason ELSE %s END,
-                  holder='',claim_token='',lease_until=NULL,hold_usd=0,updated_at=now(),since=now(),
+                  holder='',claim_token=CASE WHEN o.landing THEN l.claim_token ELSE '' END,
+                  lease_until=NULL,hold_usd=0,updated_at=now(),since=now(),
                   done_at=CASE WHEN o.landing OR o.job THEN now() END,
                   history=l.history || jsonb_build_array(jsonb_build_object(
                     'stage',CASE WHEN o.landing OR o.job THEN 'needs_fix' ELSE 'ready' END,

@@ -775,6 +775,9 @@ def test_serve_start_requeues_claims_of_a_worker_that_no_longer_runs(
     assert LANDING_UNCERTAIN in second["reason"]
     assert third["stage"] == "claimed"
     assert ledger.orphaned_claims() == []
+    # The pull request the gone worker may have opened is found by branch, not left untracked.
+    assert ledger.resolve_landings(lambda _intent: {"state": "opened", "pull": 7})["opened"] == 1
+    assert ledger.get("example/project", 2)["stage"] == "pending_merge"
 
 
 def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes(
