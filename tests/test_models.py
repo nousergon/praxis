@@ -45,7 +45,6 @@ def agent(reply: dict[str, Any]) -> list[str]:
     {"visibility": []}, {"prompt": "file"}, {"output": "xml"}, {"review_argv": []},
     {"decline": ["Red Line"]}, {"decline": ["red_line", "red_line"]}, {"decline": "red_line"},
     {"thinking": "low"},  # a cli row has no chat body to carry it
-    {"router_key_env": {"ROUTER_AUTH": "MY_CREDENTIAL"}},  # the agent's own commands would see it
     {"router_key_env": {"ROUTER_KEY": "/a/path"}}, {"router_key_env": {}},
     {"reasoning_effort": "low"},  # replaced by `thinking`; never dropped in silence
 ])

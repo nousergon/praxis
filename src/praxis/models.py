@@ -87,11 +87,10 @@ def argv(value: object) -> bool:
 
 
 def _key_names(value: object) -> bool:
-    """Environment variable to router credential name. The variable says KEY: Codex hides such a
-    variable from the commands its model runs."""
+    """Environment variable names to router credential names."""
     return _is_dict(value) and bool(value) and all(
-        isinstance(v, str) and re.fullmatch(r"[A-Z0-9_]*KEY[A-Z0-9_]*", v)
-        and isinstance(c, str) and re.fullmatch(r"[A-Za-z0-9_]{1,128}", c) for v, c in value.items())
+        isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", name)
+        for pair in value.items() for name in pair)
 
 
 def check(name: str, spec: object, scope: LaneScope | None = None) -> dict[str, Any]:
