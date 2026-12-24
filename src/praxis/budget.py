@@ -3,12 +3,11 @@
 The operator's configuration (`records.BudgetInputs`) names each reading and line.
 """
 import math
-import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, TypeGuard, cast
 
-from praxis.records import BudgetInputs, CreditLine, SpendLine
+from praxis.records import BudgetInputs, SpendLine
 from praxis.store import Store, read_json
 
 
@@ -21,29 +20,18 @@ Record = Mapping[str, object]
 Meter = dict[str, object]
 
 
-def meters(codex: Record, credit: Record, credit_start: str | None, pacing: Record) -> dict[str, Meter]:
-    """Build the draft and review pacing meters. An unknown credit window has no review meter."""
-    if credit_start is not None and datetime.fromisoformat(credit_start).tzinfo is None:
-        raise ValueError("credit window start requires a timezone")
+def draft_meter(codex: Record, pacing: Record) -> Meter:
+    """The plan window's pacing meter; an unmeasured or stale window leaves it unknown."""
     common = {key: pacing.get(key) for key in ("pace_cap_percent", "pace_hours", "daily_allowance_points")}
     week = cast(Record, codex.get("weekly") or {})
     meter = cast(Record, codex.get("meter") or {})
     # Republishing a sample does not make the observation newer.
     measured = meter.get("confidence") == "measured" and meter.get("stale") is False
-    draft: Meter = {}
-    if week and measured:
-        draft = {**common, "max_age_seconds": 7200, "usage_percent": week.get("used_percent"),
-                 "observed_at": meter.get("observed_at"), "window_start": week.get("week_start"),
-                 "window_end": week.get("resets_at")}
-    review: Meter = {}
-    ceiling = credit.get("ceiling_microusd")
-    spent, reserved = credit.get("spent_microusd"), credit.get("reserved_microusd")
-    if (credit_start is not None and credit.get("route") == "api" and type(ceiling) is int and ceiling > 0
-            and type(spent) is int and type(reserved) is int and min(spent, reserved) >= 0):
-        review = {**common, "max_age_seconds": 900, "usage_percent": 100 * (spent + reserved) / ceiling,
-                  "observed_at": credit.get("generated_at"), "window_start": credit_start,
-                  "window_end": credit.get("expires_at")}
-    return {"draft": draft, "review": review}
+    if not week or not measured:
+        return {}
+    return {**common, "max_age_seconds": 7200, "usage_percent": week.get("used_percent"),
+            "observed_at": meter.get("observed_at"), "window_start": week.get("week_start"),
+            "window_end": week.get("resets_at")}
 
 
 def _month_bounds(year: int, month: int, day: int = 1) -> tuple[datetime, datetime]:
@@ -129,23 +117,9 @@ def own_receipts_meter(line: SpendLine, now: datetime) -> Meter:
     return {**meter, "own_receipts": True} if meter else meter
 
 
-def credit_start(snapshot: Record, line: CreditLine) -> str | None:
-    """The start of the credit line's period the ledger snapshot names (`<name>-YYYY-MM`), when the
-    snapshot carries the line's ceiling and that period's end; else None (no review meter)."""
-    named = re.fullmatch(r".+-([0-9]{4})-(0[1-9]|1[0-2])", str(snapshot.get("tranche")))
-    try:
-        expires = datetime.fromisoformat(str(snapshot.get("expires_at")))
-    except ValueError:
-        return None
-    if named is None or snapshot.get("ceiling_microusd") != line["ceiling_microusd"]:
-        return None
-    start, end = _month_bounds(int(named[1]), int(named[2]), line["period_start_day"])
-    return start.isoformat() if expires == end else None
-
-
 def host_meters(inputs: BudgetInputs, store: Store, now: datetime) -> dict[str, Meter]:
-    """Every meter the budget step reports, by model row: the plan's draft window and the credit
-    line's review window (`meters`), and each dollar line. One unreadable reading leaves only its
+    """Every meter the budget step reports, by model row: the plan's draft window and
+    each dollar line. One unreadable reading leaves only its
     own meter unknown; nothing unread is headroom."""
     def read(url: str) -> Record:
         try:
@@ -154,12 +128,7 @@ def host_meters(inputs: BudgetInputs, store: Store, now: datetime) -> dict[str, 
             return {}
         return cast(Record, doc) if isinstance(doc, dict) else {}
 
-    prepaid = inputs.get("credit")
-    credit: Record = read(prepaid["snapshot"]) if prepaid else {}
-    start = credit_start(credit, prepaid) if prepaid else None
-    result = meters(read(inputs["plan_usage"]), credit, start, inputs["pacing"])
-    if prepaid is None:
-        del result["review"]
+    result = {"draft": draft_meter(read(inputs["plan_usage"]), inputs["pacing"])}
     for name, line in inputs["lines"].items():
         match line["source"]:
             case "provider_billing":

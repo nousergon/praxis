@@ -23,8 +23,8 @@ BOTH = ["public", "private"]
 MODELS = table({
     "codex": {"family": "openai", "transport": "cli", "draft": ["low", "mid", "high"], "visibility": BOTH,
               "meter": "pace", "meter_key": "draft", "draft_argv": ["agent"], "review_argv": ["agent"]},
-    "claude-api": {"family": "anthropic", "transport": "credit", "draft": ["low", "mid"],
-                   "visibility": BOTH, "meter": "credit", "target": "claude-api", "provider": "anthropic"},
+    "claude-api": {"family": "anthropic", "transport": "chat", "draft": ["low", "mid"],
+                   "visibility": BOTH, "meter": "prepaid", "target": "claude-model", "max_tokens": 8192},
     "gemini": {"family": "google", "transport": "chat", "visibility": BOTH, "meter": "spend",
                "daily_usd": 5.0, "target": "chat-model", "provider": "chat-provider", "max_tokens": 8192},
 })
@@ -62,8 +62,7 @@ class Adapters:
                       "window_end": (day+timedelta(days=6)).isoformat(),
                       "daily_allowance_points": 7, "max_age_seconds": 600,
                       "pace_cap_percent": 80, "pace_hours": 120}
-            return {"models": {"draft": record, "review": record},
-                    "credit": {"claude-api": {"allowed": True}}}
+            return {"models": {"draft": record, "review": record}}
         if step == "draft":
             adoption = payload.get("specification", {}).get("adopt")
             return {"head": adoption["head"] if adoption else HEAD, "branch": "work/example",
@@ -278,11 +277,9 @@ def test_wrong_family_is_rejected(ledger: Ledger) -> None:
                   admission=READY).once() == "needs_fix"
 
 
-class CreditAdapters(Adapters):
+class ApiAdapters(Adapters):
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
         result = super().invoke(step, payload)
-        if step == "budget":
-            result["credit"] = {"claude-api": {"allowed": True}}
         if step in ("draft", "review"):
             assert payload["lane"] == "claude-api"
             result["family"] = "anthropic" if step == "draft" else "openai"
@@ -303,42 +300,42 @@ def test_a_red_line_is_never_handed_to_auto_merge_whatever_the_land_step_answers
     assert row["stage"] == "pending_merge" and row["receipt"]["auto_merge"] is False
 
 
-def credit_runner(ledger: Ledger, adapters: Adapters) -> Runner:
+def api_runner(ledger: Ledger, adapters: Adapters) -> Runner:
     return Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["claude-api"], admission=READY)
 
 
-def test_credit_draft_requires_codex_review_and_same_landing(ledger: Ledger) -> None:
+def test_api_draft_requires_codex_review_and_same_landing(ledger: Ledger) -> None:
     ledger.admit(issue(complexity="mid"))
-    assert credit_runner(ledger, CreditAdapters()).once() == "landed"
+    assert api_runner(ledger, ApiAdapters()).once() == "landed"
     row = ledger.get("example/project", 1)
     assert row["history"][2]["evidence"]["family"] == "anthropic"
     assert row["history"][3]["evidence"]["family"] == "openai"
 
 
-def test_claude_cannot_review_credit_draft(ledger: Ledger) -> None:
+def test_claude_cannot_review_its_own_draft(ledger: Ledger) -> None:
     ledger.admit(issue(complexity="mid"))
-    class WrongReviewer(CreditAdapters):
+    class WrongReviewer(ApiAdapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             result = super().invoke(step, payload)
             if step == "review":
                 result["family"] = "anthropic"
             return result
     adapters = WrongReviewer()
-    assert credit_runner(ledger, adapters).once() == "needs_fix"
+    assert api_runner(ledger, adapters).once() == "needs_fix"
     assert "land" not in adapters.effects
 
 
-def test_credit_lane_does_not_claim_when_credit_admission_unknown(ledger: Ledger) -> None:
+def test_a_prepaid_lane_whose_route_is_unavailable_claims_nothing(ledger: Ledger) -> None:
     ledger.admit(issue())
 
     class Unknown(Adapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             result = super().invoke(step, payload)
             if step == "budget":
-                del result["credit"]
+                result["unavailable"] = {"claude-api": "RouteUnavailable"}
             return result
 
-    assert credit_runner(ledger, Unknown()).once() == "budget_stop"
+    assert api_runner(ledger, Unknown()).once() == "budget_stop"
     assert ledger.get("example/project", 1)["stage"] == "ready"
 
 
@@ -1170,7 +1167,7 @@ def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idle
     credit route refused before sending anything is a budget stop: the item stays ready."""
     ledger.admit(issue())
 
-    class Closed(CreditAdapters):
+    class Closed(ApiAdapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "draft":
                 self.effects.append(step)
@@ -1180,14 +1177,14 @@ def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idle
             return super().invoke(step, payload)
 
     adapters = Closed()
-    assert credit_runner(ledger, adapters).once() == "budget_stop"
+    assert api_runner(ledger, adapters).once() == "budget_stop"
     row = ledger.get("example/project", 1)
     assert row["stage"] == "ready" and row["chain_error"] is False
     assert row["holder"] == "" and row["lease_until"] is None and row["claim_token"] == ""
     assert row["reason"].startswith("credit closed before a call was sent")
     assert "review" not in adapters.effects
     # Returned untouched: the next run claims it again, and a later failure is still its first.
-    assert credit_runner(ledger, CreditAdapters()).once() == "landed"
+    assert api_runner(ledger, ApiAdapters()).once() == "landed"
 
 
 @pytest.mark.parametrize("ending", ["landed", "needs_fix", "chain_error"])

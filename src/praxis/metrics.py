@@ -62,8 +62,8 @@ BIG, FLOAT, JSONB = "bigint", "double precision", "jsonb"
 COLUMNS = {
     "claims": BIG, "landed": BIG, "needs_fix": BIG, "chain_errors": BIG, "turns_total": BIG,
     "turns_max": BIG, "tokens_out_total": BIG, "tokens_out_max_draft": BIG, "max_turn_tokens_out": BIG,
-    "max_request_tokens": BIG, "cost_usd": FLOAT, "usd_per_landed": FLOAT, "credit_max_request_bytes": BIG,
-    "credit_formerly_refused": BIG, "credit_former_refusals": JSONB, "red_line_drafts": BIG,
+    "max_request_tokens": BIG, "cost_usd": FLOAT, "usd_per_landed": FLOAT,
+    "red_line_drafts": BIG,
     "red_line_outcomes": JSONB, "lint_violations": BIG, "typing_violations": BIG, "cost_gate_findings": BIG,
     "intake_defaults": JSONB, "claim_to_landing_p50_s": FLOAT, "output_limit_hits": JSONB,
     "stale_needs_fix": BIG, "pending_unread_max_s": BIG, "last20_finished": BIG, "last20_landed": BIG,
@@ -212,12 +212,6 @@ QUERIES = {
     "runner": """SELECT day, runner_metrics FROM praxis.sweep_day WHERE day<=%s
         AND runner_metrics IS NOT NULL ORDER BY day DESC LIMIT 1""",
     "line_spend": "SELECT " + OWN_CALLS,
-    "credit": """SELECT max((evidence->>'request_bytes')::bigint) max_bytes,
-        count(*) FILTER (WHERE jsonb_array_length(coalesce(evidence->'former_refusals','[]'::jsonb))>0)
-          refused FROM claude_api_credit_calls WHERE started_at>=%s AND started_at<%s""",
-    "credit_reasons": """SELECT reason name, count(*) n FROM claude_api_credit_calls,
-        jsonb_array_elements_text(coalesce(evidence->'former_refusals','[]'::jsonb)) reason
-        WHERE started_at>=%s AND started_at<%s GROUP BY 1""",
 }
 PAGE_QUERIES = {
     "day": f"""SELECT day, {PAGE_COLUMNS} FROM praxis.sweep_day WHERE praxis_metrics_at IS NOT NULL
@@ -429,11 +423,6 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         out["gate_runs_age_minutes"] = minutes(now, newest) if newest else None
     except Exception:  # noqa: BLE001 - the operator's table: its freshness is unknown if absent.
         pass
-    try:
-        out["credit"] = rows("credit", start, end)[0]
-        out["credit_former_refusals"] = counts("credit_reasons", start, end)
-    except Exception:  # noqa: BLE001 - another producer's table: its figures are unknown if absent.
-        pass
     return out, detail
 
 
@@ -616,13 +605,11 @@ def merged(column: str) -> str:
 def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
     """Write the sweep day's measured columns (`COLUMNS`)."""
     day = ledger.calendar.day(now)
-    totals, credit = cast(Row, found["day"]), cast(Row, found.get("credit") or {})
+    totals = cast(Row, found["day"])
     landed, spent, stale = totals["landed"], totals["cost_usd"], found.get("intake.stale needs_fix")
     values: Row = {
         **totals, "usd_per_landed": spent / landed if landed and number(spent) else None,
-        "chain_errors": found["chain_errors"], "credit_max_request_bytes": credit.get("max_bytes"),
-        "credit_formerly_refused": credit.get("refused"),
-        "credit_former_refusals": found.get("credit_former_refusals"),
+        "chain_errors": found["chain_errors"],
         "red_line_outcomes": found["red_lines"],
         "output_limit_hits": found["output_limit_hits"], "intake_defaults": found["intake_defaults"],
         "stale_needs_fix": stale if type(stale) is int else None,

@@ -15,7 +15,7 @@ from adapter_support import (
     RED_GATE,
     WRITE,
     Repository,
-    credit_model,
+    chat_model,
     git,
     payload,
     red_document,
@@ -219,7 +219,7 @@ def test_draft_checks_red_never_push_whatever_the_drafter(
     p.update(lane=lane, run_id="test-run")
     p["specification"]["complexity"] = "mid"
     # A tool-loop drafter that keeps finishing on red runs out of step time, red checks named.
-    credit_model(adapter, monkeypatch, [WRITE] + [FINISH] * 5)
+    chat_model(adapter, monkeypatch, [WRITE] + [FINISH] * 5)
     calls = iter(range(100))
 
     class _Clock:
@@ -265,7 +265,7 @@ def test_the_drafter_gets_the_red_gate_back_and_lands_its_fix(
                      "input": {"path": "example.txt", "content": "fixed"}}],
     }
     seen: list[list[dict[str, Any]]] = []
-    credit_model(adapter, monkeypatch, [WRITE, FINISH, fix, FINISH], seen)
+    chat_model(adapter, monkeypatch, [WRITE, FINISH, fix, FINISH], seen)
     p = payload()
     p.update(lane="claude-api", run_id="test-run")
     p["specification"]["complexity"] = "mid"
@@ -303,7 +303,7 @@ def test_the_drafter_check_and_the_landing_gate_run_one_command(
                         raw=raw)
 
     monkeypatch.setattr(adapter, "command", command)
-    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+    chat_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
     p = payload()
     p.update(lane="claude-api", run_id="test-run")
@@ -366,7 +366,7 @@ def test_a_check_run_cannot_outlive_the_draft_deadline(
         f"open({str(marker)!r}, 'w').write(str(p.pid)); p.communicate(timeout=600)"]
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
     adapter.step_seconds = 3  # A 2.4-second draft after its closing reserve.
-    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+    chat_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
     p = payload()
     p.update(lane="chat", run_id="test-run")
@@ -395,7 +395,7 @@ def test_a_git_child_cannot_outlive_the_draft_deadline(
     hook.chmod(0o755)
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
     adapter.step_seconds = 3
-    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+    chat_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
     p = payload()
     p.update(lane="chat", run_id="test-run")
@@ -416,7 +416,7 @@ def test_each_check_run_of_a_draft_is_logged_with_its_seconds_and_outcome(
     """The run record could not say which step spent a draft's time. Every landing gate run of a
     draft is one structured line; a millisecond Git read is none."""
     adapter, _, _ = repository
-    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+    chat_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
     p = payload()
     p.update(lane="claude-api", run_id="test-run")
@@ -506,7 +506,7 @@ def test_a_gate_permit_wait_is_logged_and_bounded_by_the_cutoff(
     and the run record could not say so. The wait is its own line, and it ends at the cutoff."""
     adapter, _, _ = repository
     adapter.config["routes"]["example/project"]["check"] = gate_script(1.2, 0.0)
-    credit_model(adapter, monkeypatch, [WRITE, FINISH])
+    chat_model(adapter, monkeypatch, [WRITE, FINISH])
     p = payload()
     p.update(lane="claude-api", run_id="test-run")
     p["specification"]["complexity"] = "mid"

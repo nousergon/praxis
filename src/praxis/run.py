@@ -777,8 +777,6 @@ class Runner:
         models: dict[str, Any] = raw_models if _is_dict(raw_models) else {}
         raw_unavailable = budget.get("unavailable")
         unavailable: dict[str, Any] = raw_unavailable if _is_dict(raw_unavailable) else {}
-        raw_credit = budget.get("credit")
-        credits_map: dict[str, Any] = raw_credit if _is_dict(raw_credit) else {}
         result: dict[str, str | None] = {}
         for name in names:
             spec = self.models[name]
@@ -790,10 +788,6 @@ class Runner:
             match meter_kind:
                 case "prepaid":
                     result[name] = None  # The provider refuses at zero (`chat.credit_spent`).
-                case "credit":
-                    credit = credits_map.get(name)
-                    allowed = _is_dict(credit) and credit.get("allowed") is True
-                    result[name] = None if allowed else "credit admission not confirmed"
                 case "pace":
                     if not _is_dict(meter) or not meter:
                         result[name] = "no usage meter"

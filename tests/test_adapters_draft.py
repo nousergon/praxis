@@ -16,7 +16,7 @@ from adapter_support import (
     RED_GATE,
     WRITE,
     Repository,
-    credit_model,
+    chat_model,
     events,
     git,
     payload,
@@ -145,7 +145,7 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(
     p["specification"]["complexity"] = "mid"
     replies: list[dict[str, Any]] = [
         {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "edit", "name": "write_file",
-            "input": {"path": "example.txt", "content": "credit change"}}]},
+            "input": {"path": "example.txt", "content": "chat change"}}]},
         {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
     ]
     sent: list[str] = []
@@ -159,7 +159,7 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(
     assert result["family"] == "anthropic"
     # The credit drafter gets the same edit surface as every drafter, not a bare specification.
     assert "Change only these files" in sent[0] and "- example.txt" in sent[0]
-    assert git(repo, "show", result["head"] + ":example.txt") == "credit change"
+    assert git(repo, "show", result["head"] + ":example.txt") == "chat change"
     assert (repo / "example.txt").read_text() == "before\n"
 
 
@@ -586,14 +586,14 @@ def test_an_authority_refusal_names_the_policy_reason(repository: Repository) ->
     assert adapter.invoke("land", p)["reason"] == "authority check refused this head: declared hold"
 
 
-def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(
+def test_a_drafter_whose_provider_balance_is_spent_returns_the_item_unpushed(
     repository: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from praxis.credit import CreditClosed
+    from praxis.chat import CreditClosed
     adapter, _, remote = repository
 
     def closed(_messages: list[dict[str, Any]]) -> dict[str, Any]:
-        raise CreditClosed("HTTP 502: credit proxy refused admission; no upstream request sent")
+        raise CreditClosed("HTTP 402: the provider refused the call for payment, billing unknown")
 
     _stub_client(adapter, monkeypatch, closed)
     p = payload()
@@ -601,8 +601,8 @@ def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(
     p["specification"]["complexity"] = "mid"
     result = adapter.invoke("draft", p)
     assert result["unclaim"] is True and result["pushed"] is False
-    assert result["reason"] == ("credit closed: HTTP 502: credit proxy refused "
-                                "admission; no upstream request sent")
+    assert result["reason"] == ("credit closed: HTTP 402: the provider refused the call for "
+                                "payment, billing unknown")
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
@@ -788,7 +788,7 @@ def test_a_tool_loop_drafters_no_change_line_reaches_the_reason_without_a_gate_r
 ) -> None:
     adapter, _, _ = repository
     adapter.config["routes"]["example/project"]["check"] = RED_GATE  # never run: nothing was written
-    credit_model(adapter, monkeypatch, [{"stop_reason": "end_turn", "content": [
+    chat_model(adapter, monkeypatch, [{"stop_reason": "end_turn", "content": [
         {"type": "text", "text": "NO-CHANGE: unclear: the issue names no file"}]}])
     p = payload()
     p.update(lane="claude-api", run_id="test-run")
@@ -810,7 +810,7 @@ def test_draft_failed_the_drafter_gave_no_reason_is_asked_once_for_its_no_change
     adapter, _, _ = repository
     adapter.config["routes"]["example/project"]["check"] = RED_GATE  # never run: nothing was written
     seen: list[list[dict[str, Any]]] = []
-    credit_model(adapter, monkeypatch, [
+    chat_model(adapter, monkeypatch, [
         {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Nothing to do here."}]},
         {"stop_reason": "end_turn", "content": [{"type": "text", "text": second}]}], seen)
     p = payload()
@@ -834,7 +834,7 @@ def _assert_no_change_prompts_after_tools(
 
     monkeypatch.setattr(adapter, "draft_checks", unexpected_gate)
     seen: list[list[dict[str, Any]]] = []
-    credit_model(adapter, monkeypatch, [
+    chat_model(adapter, monkeypatch, [
         {"stop_reason": "tool_use", "content": calls},
         {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Finished."}]},
         {"stop_reason": "end_turn", "content": [
@@ -951,21 +951,16 @@ def test_draft_checks_red_after_every_send_back_is_refused_before_push(
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
-@pytest.mark.parametrize("lane", ["codex", "claude-api", "chat"])
+@pytest.mark.parametrize("lane", ["codex", "claude-api"])
 @pytest.mark.parametrize("session", ["first", "send_back"])
 def test_drafter_deadline_is_counted_on_every_session(
     repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, lane: str, session: str,
 ) -> None:
-    from test_credit import ANSWER
     adapter, _, remote = repository
     p = payload()
     p.update(lane=lane, run_id="test-run")
     p["specification"]["complexity"] = "mid"
-    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
     adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
-    router = [sys.executable, "-m", "krepis.router"]
-    adapter.config.update(router_context="test", router_registry="test",
-                          credit={"max_tokens": 1, "reserve_microusd": 1})
     adapter.timeout = 3600
     tree = Path(adapter.config["worktrees"]) / p["claim"]
     gates: list[str] = []
@@ -977,7 +972,7 @@ def test_drafter_deadline_is_counted_on_every_session(
 
     def time_out() -> None:
         (tree / "example.txt").write_text("partial edit before timeout")
-        if lane == "chat":
+        if lane == "claude-api":
             raise URLError(TimeoutError())
         raise subprocess.TimeoutExpired(["drafter"], 1.0)
 
@@ -986,10 +981,6 @@ def test_drafter_deadline_is_counted_on_every_session(
     def command(argv: list[str], cwd: Path, text: str = "", **kwargs: Any) -> str:
         if argv == SEND_BACK_DRAFTER and (session == "first" or "gate is red on them" in text):
             time_out()
-        if argv[:len(router)] == router:
-            # The router call, like every child of a draft, is cut at the draft deadline (`command`).
-            assert adapter.cutoff == adapter.deadline < float("inf")
-            return json.dumps({**ANSWER, **send([])})
         return original(argv, cwd, text, **kwargs)
 
     replies = [] if session == "first" else [WRITE, FINISH]
@@ -1001,14 +992,14 @@ def test_drafter_deadline_is_counted_on_every_session(
 
     monkeypatch.setattr(adapter, "gate", gate)
     monkeypatch.setattr(adapter, "command", command)
-    if lane == "chat":
+    if lane == "claude-api":
         _stub_client(adapter, monkeypatch, send)
 
     result = adapter.invoke("draft", p)
     assert result["drafted"] is False and result["pushed"] is False
     assert result["reason"] == DEADLINE
     assert (tree / "example.txt").read_text() == "partial edit before timeout"
-    first_edit = "after\n" if lane == "codex" else "credit change"
+    first_edit = "after\n" if lane == "codex" else "chat change"
     assert gates == ([] if session == "first" else [first_edit])
     assert git(remote, "branch", "--list", "praxis/*") == ""
 

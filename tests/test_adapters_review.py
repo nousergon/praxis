@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from adapter_support import Repository, payload
+from adapter_support import Repository, payload, verdict_reply
 from adapter_support import repository as repository
 from adapter_support import stub_client as _stub_client
 from nousergon_lib import review_rubric
@@ -27,7 +27,6 @@ from praxis.adapters import (
     rejected_brief,
     reviewer_rubric,
 )
-from praxis.credit import CreditClient
 from praxis.ledger import Ledger
 from praxis.models import Transport
 from praxis.process import STDOUT_BYTES, CommandFailed
@@ -48,34 +47,23 @@ def test_review_uses_exact_diff_and_records_usage(
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    from test_credit import ANSWER, client
-    answer: dict[str, Any] = {"head": None, "verdict": "pass", "reason": "Meets acceptance", "findings": []}
-    verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
-        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]}
-    api, calls, _ = client(verdict)
-
-    def get_client(_name: str, _payload: dict[str, Any] | None = None) -> CreditClient:
-        return api
-
-    monkeypatch.setattr(adapter, "client", get_client)
-    adapter.config["review"] = {"max_tokens": 1000}
+    answer: dict[str, Any] = {"head": p["head"], "verdict": "pass", "reason": "Meets acceptance",
+                              "findings": []}
+    calls = _stub_client(adapter, monkeypatch, lambda _: verdict_reply(answer)).calls
     p["reviewer"] = "claude-api"
     result = adapter.invoke("review", p)
     assert result["head"] == p["head"]
     assert result["family"] == "anthropic"
     assert result["usage"]["input_tokens"] == 10
     assert result["locations"] == [] and result["dropped"] == {}
-    body = calls[0][1]
-    assert body is not None
-    prompt = body["messages"][0]["content"]
+    prompt = calls[0]["messages"][0]["content"]
     assert p["head"] in prompt and "+after" in prompt and "File has the new value" in prompt
     # The reviewer judges by the fleet's pass/fail rule, read from the installed library, not
     # by a praxis copy of it; the author-only answering instructions stay out.
     assert "**Real trigger:**" in review_rubric.render() and "**Real trigger:**" in prompt
     assert "## How to answer" not in prompt and "**1a Fail closed.**" in prompt
     # The verdict is a forced, schema-shaped tool call, never free text to be parsed.
-    assert body["tool_choice"] == {"type": "tool", "name": "verdict"}
-    assert [tool["name"] for tool in body["tools"]] == ["verdict"]
+    assert calls[0]["answer_with"]["name"] == "verdict"
 
 
 @pytest.mark.parametrize("dropped", ["**Pass or fail.**", "## How to answer"])
@@ -151,7 +139,7 @@ def test_cli_review_failure_before_validation_is_reported(repository: Repository
     Refused.model_validate(result["invalid_verdict"])
 
 
-@pytest.fixture(params=["cli", "chat", "credit", "command"])
+@pytest.fixture(params=["cli", "chat", "forced", "command"])
 def verdict_transport(request: pytest.FixtureRequest) -> str:
     return str(request.param)
 
@@ -193,7 +181,7 @@ def submit_verdict(
                 name = "gemini"
                 _stub_client(adapter, monkeypatch, lambda _: {
                     "content": [{"type": "text", "text": text}], "usage": {}, "model": name})
-            case "credit":
+            case "forced":
                 name = "claude-api"
                 _stub_client(adapter, monkeypatch, lambda _: {
                     "content": [{"type": "tool_use", "name": "verdict", "input": answer}],
@@ -231,22 +219,23 @@ def test_incomplete_verdict_is_refused(
 
 
 @pytest.mark.parametrize(("verdict_transport", "wrong_head"), [
-    ("cli", "b" * 40), ("chat", "b" * 40), ("credit", "b" * 40), ("command", "b" * 40),
-    ("cli", None), ("chat", None), ("command", None),
+    ("cli", "b" * 40), ("chat", "b" * 40), ("forced", "b" * 40), ("command", "b" * 40),
+    ("cli", None), ("chat", None), ("forced", None), ("command", None),
 ], indirect=["verdict_transport"])
 def test_wrong_head_verdict_is_refused(
     submit_verdict: Callable[[dict[str, Any]], str], wrong_head: str | None,
 ) -> None:
-    assert submit_verdict({**PASS_ANSWER, "head": wrong_head}) == "wrong_head"
+    assert submit_verdict({**PASS_ANSWER, "head": wrong_head}) == (
+        "contract_refused" if wrong_head is None else "wrong_head")
 
 
-def test_a_malformed_chat_or_credit_envelope_is_a_refusal_not_an_exception() -> None:
+def test_a_malformed_chat_envelope_is_a_refusal_not_an_exception() -> None:
     """The transport envelopes are typed (`verdict.envelope`): a reply of the wrong shape is a
     ValueError the choke point counts as `malformed_envelope`, never a KeyError or TypeError."""
     from praxis.verdict import envelope
     cases: list[tuple[Transport, object]] = [
         ("chat", {"content": [{"type": "text"}]}), ("chat", {"content": "x"}),
-        ("credit", {"content": [{"type": "tool_use", "name": "verdict"}]}), ("credit", {}),
+        ("chat", {"content": [{"type": "tool_use", "name": "verdict"}]}), ("chat", {}),
         ("cli", "not json")]
     for transport, reply in cases:
         with pytest.raises(ValueError):
@@ -349,12 +338,11 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
 ) -> None:
     """A review's findings carry SARIF-style locations (`records.Finding`): the ones on a changed path
     are recorded, one on another path is dropped and counted, and a finding whose message names a
-    changed line but gives no location locates nothing. The credit reviewer is forced to the
+    changed line but gives no location locates nothing. The chat reviewer is forced to the
     contract's own schema."""
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    from test_credit import ANSWER, client
     located: dict[str, Any] = {"ruleId": "correctness",
                                "message": "example.txt:1 holds the old value; other.txt:9 too",
                                "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1},
@@ -362,30 +350,19 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
                                "trigger": "reading the file", "wrong_result": "the old value"}
     prose: dict[str, Any] = {"message": "see example.txt:2 and example.txt",
                              "locations": [], "trigger": "t", "wrong_result": "w"}
-    answer = {"head": None, "verdict": "findings", "reason": "example.txt:1 is wrong",
+    answer = {"head": p["head"], "verdict": "findings", "reason": "example.txt:1 is wrong",
               "findings": [located, prose]}
-    verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
-        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]}
-    api, calls, _ = client(verdict)
-
-    def get_client(_name: str, _payload: dict[str, Any] | None = None) -> CreditClient:
-        return api
-
-    monkeypatch.setattr(adapter, "client", get_client)
-    adapter.config["review"] = {"max_tokens": 1000}
+    calls = _stub_client(adapter, monkeypatch, lambda _: verdict_reply(answer)).calls
     p["reviewer"] = "claude-api"
     result = adapter.invoke("review", p)
     assert result["locations"] == [{"path": "example.txt", "startLine": 1, "endLine": 1}]
     assert result["dropped"] == {"not_changed": 1}
     # History keeps each finding as the reviewer gave it; the record keeps the filtered locations.
     assert result["findings"] == [located, prose]
-    body = calls[0][1]
-    assert body is not None
-    assert body["tools"][0]["input_schema"] == REVIEW_VERDICT_SCHEMA
+    assert calls[0]["answer_with"]["input_schema"] == REVIEW_VERDICT_SCHEMA
     # An answer off the contract is no verdict: recorded with its reason, never read for meaning.
     loose = {**answer, "findings": ["example.txt:1 holds the old value"]}
-    api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
-        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": loose}]})
+    _stub_client(adapter, monkeypatch, lambda _: verdict_reply(loose))
     invalid = adapter.invoke("review", p)
     assert "verdict" not in invalid and "locations" not in invalid
     assert invalid["invalid_verdict"]["code"] == "contract_refused"
@@ -394,8 +371,7 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     # defect in the code under review: no verdict.
     invented = {**answer, "findings": [{**located, "locations": [
         {"path": "invented.py", "startLine": 4, "endLine": 4}]}]}
-    api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
-        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": invented}]})
+    _stub_client(adapter, monkeypatch, lambda _: verdict_reply(invented))
     invalid = adapter.invoke("review", p)
     assert "verdict" not in invalid and invalid["invalid_verdict"]["code"] == "contract_refused"
     assert "no finding locates a line" in invalid["invalid_verdict"]["detail"]
@@ -410,20 +386,12 @@ def test_a_finding_whose_second_location_is_concrete_counts(
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    from test_credit import ANSWER, client
     finding = {"ruleId": None, "message": "the old value is read", "trigger": "reading the file",
                "wrong_result": "the old value", "locations": [
                    {"path": "build/generated.txt", "startLine": 4, "endLine": 4},
                    {"path": "example.txt", "startLine": 1, "endLine": 1}]}
-    answer = {"head": None, "verdict": "findings", "reason": "r", "findings": [finding]}
-    api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
-        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]})
-
-    def get_client(_name: str, _payload: dict[str, Any] | None = None) -> CreditClient:
-        return api
-
-    monkeypatch.setattr(adapter, "client", get_client)
-    adapter.config["review"] = {"max_tokens": 1000}
+    answer = {"head": p["head"], "verdict": "findings", "reason": "r", "findings": [finding]}
+    _stub_client(adapter, monkeypatch, lambda _: verdict_reply(answer))
     p["reviewer"] = "claude-api"
     result = adapter.invoke("review", p)
     assert "invalid_verdict" not in result and result["verdict"] == "findings"
@@ -551,7 +519,7 @@ def reproducing(tmp_path: Path, failing: list[str], status: int | None = None) -
 
 def reviewed(repository: Repository, monkeypatch: pytest.MonkeyPatch, findings: list[dict[str, Any]],
              gate: list[str], gated: list[str] | None = None) -> dict[str, Any]:
-    """The review step's result for a credit reviewer answering `findings` on the repository's one
+    """The review step's result for a chat reviewer answering `findings` on the repository's one
     draft, with the route's gate `gate` and the draft's record of the test modules its gate ran
     green (`gated`)."""
     adapter, _, remote = repository
@@ -561,16 +529,8 @@ def reviewed(repository: Repository, monkeypatch: pytest.MonkeyPatch, findings: 
         drafted.write_text(json.dumps({**p, **adapter.invoke("draft", p)}))
     p = {**json.loads(drafted.read_text()), **({"gated_tests": gated} if gated is not None else {})}
     adapter.config["routes"]["example/project"]["check"] = gate
-    from test_credit import ANSWER, client
-    answer = {"head": None, "verdict": "findings", "reason": "r", "findings": findings}
-    api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
-        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]})
-
-    def get_client(_name: str, _payload: dict[str, Any] | None = None) -> CreditClient:
-        return api
-
-    monkeypatch.setattr(adapter, "client", get_client)
-    adapter.config["review"] = {"max_tokens": 1000}
+    answer = {"head": p["head"], "verdict": "findings", "reason": "r", "findings": findings}
+    _stub_client(adapter, monkeypatch, lambda _: verdict_reply(answer))
     p["reviewer"] = "claude-api"
     return adapter.invoke("review", p)
 

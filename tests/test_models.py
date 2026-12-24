@@ -12,7 +12,7 @@ from types import TracebackType
 from typing import Any, NoReturn, Self
 
 import pytest
-from adapter_support import Repository, payload
+from adapter_support import ROUTE, ROUTER, Repository, payload
 from adapter_support import repository as repository
 from test_runner import MODELS, Adapters
 from test_runner_ledger import READY, issue
@@ -24,14 +24,6 @@ from praxis.ledger import Ledger
 from praxis.models import canary, probe, table
 from praxis.process import Refusal
 from praxis.run import Runner, roles, waiver
-
-ROUTE: dict[str, Any] = {
-    "kind": "api", "provider": "chat-provider", "route": "egress_proxy", "wire": "openai",
-    "api_base_url": "http://127.0.0.1:8990", "deployment_id": "served-model",
-    "upstream_host": "provider.invalid",
-    "cache_pricing": {"cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0,
-                      "cost_per_1m_cache_read": 0.1},
-}
 
 
 def agent(reply: dict[str, Any]) -> list[str]:
@@ -216,7 +208,7 @@ def test_a_chat_model_drafts_through_the_shared_tool_loop(
         return Opener()
 
     monkeypatch.setattr("urllib.request.build_opener", build_opener)
-    client = ChatClient(ROUTE, provider="chat-provider", source="praxis-newcomer", family="another-family",
+    client = ChatClient(ROUTE, router=ROUTER, source="praxis-newcomer", family="another-family",
                         max_tokens=100, timeout=5, emit=events.append, left_usd=1.0)
     (tmp_path / "a.txt").write_text("old")
     assert draft(client, tmp_path, {"run_id": "r1", "specification": {"files": ["a.txt"]}}, "task",
@@ -315,7 +307,7 @@ def chat_opener(
 
 
 def gemini(left: float | None, events: list[dict[str, Any]]) -> ChatClient:
-    return ChatClient(GEMINI_ROUTE, provider="gemini", source="praxis-gemini", family="google",
+    return ChatClient(GEMINI_ROUTE, router=ROUTER, source="praxis-gemini", family="google",
                       max_tokens=8192, timeout=5, emit=events.append, left_usd=left)
 
 
@@ -359,7 +351,7 @@ def _refuse_chat_request(monkeypatch: pytest.MonkeyPatch, status: HTTPStatus) ->
 
 
 def test_payment_refusal_records_unknown_cost(monkeypatch: pytest.MonkeyPatch) -> None:
-    from praxis.credit import CreditClosed
+    from praxis.chat import CreditClosed
 
     sent = _refuse_chat_request(monkeypatch, HTTPStatus.PAYMENT_REQUIRED)
     events: list[dict[str, Any]] = []
@@ -513,7 +505,7 @@ def test_draft_response_hit_the_output_token_limit_on_thinking_is_capped_by_the_
 
     monkeypatch.setattr("urllib.request.build_opener", build_opener)
     for level in ("low", None):
-        client = ChatClient(routes[level], provider="gemini", source="praxis-gemini", family="google",
+        client = ChatClient(routes[level], router=ROUTER, source="praxis-gemini", family="google",
                             max_tokens=8192, timeout=5, emit=events.append, left_usd=1.0, thinking=level)
         with pytest.raises(OSError):
             client.send([{"role": "user", "content": "hi"}], run_id="r", step="draft")
@@ -529,7 +521,7 @@ def test_draft_response_hit_the_output_token_limit_on_thinking_is_capped_by_the_
 ])
 def test_router_did_not_apply_thinking_level_refuses_the_client(route: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="router did not apply thinking level 'low'"):
-        ChatClient(route, provider="gemini", source="praxis-gemini", family="google",
+        ChatClient(route, router=ROUTER, source="praxis-gemini", family="google",
                    max_tokens=8192, timeout=5, emit=lambda _e: None, left_usd=1.0, thinking="low")
 
 

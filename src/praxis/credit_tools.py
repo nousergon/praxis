@@ -7,8 +7,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol, TypeGuard
 
-from praxis.chat import RequestTooLarge, SpendLineReached
-from praxis.credit import CreditClosed
+from praxis.chat import CreditClosed, RequestTooLarge, SpendLineReached
 from praxis.ledger import SPEND_LINE_STOP, SPEND_SHARE_WAIT
 
 #: Leads the reason of a draft whose drafter ran out of the draft step's time, whatever its
@@ -183,8 +182,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     ``checks`` runs the repository's landing gate on the current changes: "" when green, else what
     is red, its first line naming the red checks. A finish is never taken on the model's word:
     the runner runs ``checks`` itself, and a red answer goes back to the model as its next turn.
-    No turn or token line: the only spend ceiling is the family's monthly budget (the credit
-    tranche), which fails closed at the router. ``deadline`` (a monotonic time) is the step's own
+    No turn or token line: the only spend ceiling is the row's own line, or its
+    provider's prepaid balance. ``deadline`` (a monotonic time) is the step's own
     timeout less the runner's closing work; past it, the draft stops with the red checks named.
     ``has_changes`` checks the worktree against the base. ``answer`` collects each finish's text.
     When the worktree matches the base, ``missing_reason`` returns "" for a finish that gives a

@@ -15,14 +15,14 @@ from praxis.records import LANE_SCOPE, MARK, LaneScope, aware
 if TYPE_CHECKING:
     from praxis.run import Runner
 
-Transport = Literal["cli", "credit", "chat"]
-Meter = Literal["pace", "credit", "spend", "prepaid"]
+Transport = Literal["cli", "chat"]
+Meter = Literal["pace", "spend", "prepaid"]
 
-#: How a model is reached. `cli` runs a configured agent command; `credit` and `chat` call a
-#: router-resolved loopback egress route (the Anthropic Messages wire and the OpenAI chat wire).
+#: How a model is reached. `cli` runs a configured agent command; `chat` calls a target
+#: that the model router serves, on the OpenAI chat wire.
 TRANSPORTS: tuple[Transport, ...] = get_args(Transport)
-#: How a model is stopped. `pace` reads a usage meter with a daily allowance; `credit` asks the
-#: custodial proxy to admit the next call; `spend` is a dollar line per period plus a daily line;
+#: How a model is stopped. `pace` reads a usage meter with a daily allowance; `spend`
+#: is a dollar line per period plus a daily line;
 #: `prepaid` has no line of ours: the provider refuses once the balance is spent, and that refusal
 #: returns the item to ready and rests the lane.
 METERS: tuple[Meter, ...] = get_args(Meter)
@@ -33,8 +33,7 @@ METERS: tuple[Meter, ...] = get_args(Meter)
 #: the turn's own output.
 THINKING_LEVEL = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: Fields each transport needs before it may be listed in an order.
-NEEDS: dict[Transport, tuple[str, ...]] = {"cli": ("review_argv",), "credit": ("target", "provider"),
-                                           "chat": ("target", "provider", "max_tokens")}
+NEEDS: dict[Transport, tuple[str, ...]] = {"cli": ("review_argv",), "chat": ("target", "max_tokens")}
 
 
 def _is_list(value: object) -> TypeGuard[list[object]]:

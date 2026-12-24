@@ -18,7 +18,7 @@ from praxis.run import ReportRefused
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 TARGET = "example/repo"
-MODEL_ROWS = {"agent": {"meter": "pace"}, "credit-agent": {"meter": "credit"}}
+MODEL_ROWS = {"agent": {"meter": "pace"}, "api": {"meter": "prepaid"}}
 
 
 def test_qualification_imports_only_the_stdlib_praxis_and_declared_dependencies() -> None:

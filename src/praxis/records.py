@@ -386,11 +386,10 @@ class Finding(BaseModel):
 
 class ReviewVerdict(BaseModel):
     """A reviewer's answer for the head supplied in validation context. Its JSON Schema is
-    the credit tool input and the CLI output schema, with every field required (`STRICT`)."""
+    the verdict tool input and the CLI output schema, with every field required (`STRICT`)."""
     model_config = CONTRACT
-    #: The exact head reviewed; a CLI or chat reviewer must name it (`adapters.review`), null when the
-    #: transport binds the head itself (the credit tool call).
-    head: Sha | None
+    #: The exact head reviewed; the reviewer must name it (`adapters.review`).
+    head: Sha
     verdict: VerdictKind
     reason: Text
     findings: list[Finding]
@@ -418,8 +417,7 @@ class ReviewVerdict(BaseModel):
                                       "a verdict names at most {most} tests to reproduce",
                                       {"most": MAX_REPRODUCE})
         expected = context.get("head")
-        if expected is None or (self.head != expected and
-                                not (self.head is None and context.get("head_bound") is True)):
+        if expected is None or self.head != expected:
             raise PydanticCustomError("wrong_head", "review did not name the exact head")
         return self
 
@@ -907,20 +905,10 @@ Usd = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 @with_config(CLOSED)
 class Pacing(TypedDict):
-    """The pace a plan window or credit line is spent at (`budget.evaluate`)."""
+    """The pace a plan window is spent at (`budget.evaluate`)."""
     pace_cap_percent: Annotated[float, Field(ge=0, le=100)]
     pace_hours: Annotated[float, Field(gt=0)]
     daily_allowance_points: Annotated[float, Field(ge=0, le=100)]
-
-
-@with_config(CLOSED)
-class CreditLine(TypedDict):
-    """A recurring prepaid line: the ledger snapshot its proxy publishes, and the line itself. A
-    snapshot counts only when it names one of the line's monthly periods with this ceiling."""
-    snapshot: S3Url
-    ceiling_microusd: Annotated[int, Field(gt=0)]
-    #: Each period starts at 00:00Z on this day of a month (1-28, present in every month).
-    period_start_day: Annotated[int, Field(ge=1, le=28)]
 
 
 @with_config(CLOSED)
@@ -956,8 +944,6 @@ class BudgetInputs(TypedDict):
     pacing: Pacing
     #: The plan's weekly usage window reading (the `draft` pace meter).
     plan_usage: S3Url
-    #: The review line's credit ledger (the `review` pace meter), where a model has the `credit` meter.
-    credit: NotRequired[CreditLine]
     #: Dollar lines by the model row whose meter they are.
     lines: dict[Name, Annotated[SpendLine, AfterValidator(_spend_line)]]
 
@@ -1432,7 +1418,6 @@ class AdapterSettings(TypedDict):
     gate_permit_wait_seconds: NotRequired[Positive]
     router_context: NotRequired[Text]
     router: NotRequired[RouterSettings]
-    credit: NotRequired[Settings]
 
 
 @with_config(CLOSED)

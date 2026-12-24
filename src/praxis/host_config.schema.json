@@ -4,16 +4,6 @@
       "additionalProperties": false,
       "description": "The native adapters' settings (`adapters.GitAdapters`), closed like the runner's.",
       "properties": {
-        "credit": {
-          "additionalProperties": {
-            "$ref": "#/$defs/JsonValue"
-          },
-          "propertyNames": {
-            "minLength": 1
-          },
-          "title": "Credit",
-          "type": "object"
-        },
         "found_done_gate": {
           "title": "Found Done Gate",
           "type": "boolean"
@@ -256,9 +246,6 @@
       "additionalProperties": false,
       "description": "Where the budget step reads each meter's evidence (`budget.host_meters`).",
       "properties": {
-        "credit": {
-          "$ref": "#/$defs/CreditLine"
-        },
         "lines": {
           "additionalProperties": {
             "$ref": "#/$defs/SpendLine"
@@ -325,35 +312,6 @@
         "email"
       ],
       "title": "CommitIdentity",
-      "type": "object"
-    },
-    "CreditLine": {
-      "additionalProperties": false,
-      "description": "A recurring prepaid line: the ledger snapshot its proxy publishes, and the line itself. A\nsnapshot counts only when it names one of the line's monthly periods with this ceiling.",
-      "properties": {
-        "ceiling_microusd": {
-          "exclusiveMinimum": 0,
-          "title": "Ceiling Microusd",
-          "type": "integer"
-        },
-        "period_start_day": {
-          "maximum": 28,
-          "minimum": 1,
-          "title": "Period Start Day",
-          "type": "integer"
-        },
-        "snapshot": {
-          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
-          "title": "Snapshot",
-          "type": "string"
-        }
-      },
-      "required": [
-        "snapshot",
-        "ceiling_microusd",
-        "period_start_day"
-      ],
-      "title": "CreditLine",
       "type": "object"
     },
     "Deploy": {
@@ -740,7 +698,7 @@
     },
     "Pacing": {
       "additionalProperties": false,
-      "description": "The pace a plan window or credit line is spent at (`budget.evaluate`).",
+      "description": "The pace a plan window is spent at (`budget.evaluate`).",
       "properties": {
         "daily_allowance_points": {
           "maximum": 100,

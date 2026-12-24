@@ -88,7 +88,7 @@
     }
   },
   "additionalProperties": false,
-  "description": "A reviewer's answer for the head supplied in validation context. Its JSON Schema is\nthe credit tool input and the CLI output schema, with every field required (`STRICT`).",
+  "description": "A reviewer's answer for the head supplied in validation context. Its JSON Schema is\nthe verdict tool input and the CLI output schema, with every field required (`STRICT`).",
   "properties": {
     "findings": {
       "items": {
@@ -98,15 +98,8 @@
       "type": "array"
     },
     "head": {
-      "anyOf": [
-        {
-          "type": "string"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "title": "Head"
+      "title": "Head",
+      "type": "string"
     },
     "reason": {
       "title": "Reason",
