@@ -32,8 +32,8 @@ import threading
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import redirect_stderr, suppress
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager, redirect_stderr, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -70,10 +70,12 @@ from praxis.models import table
 from praxis.process import (
     CREDENTIAL_PROGRAM,
     PACKAGE_DIR,
+    UNCLASSIFIED_CHILD_FAILURE,
     Refusal,
     WorkerProcess,
     configured_slots,
     credential_failure,
+    exception_name,
     failure_summary,
     masked,
     memory_room,
@@ -151,6 +153,13 @@ LOOP_SECONDS = 5.0
 #: Liveness: the serve record is rewritten every loop, so one older than this means the process is
 #: stuck or gone (24 loops: a slow config read or slot start never reaches it).
 FRESH_SECONDS = 120.0
+#: A tick still running this long after it started reads as stuck: `live` turns false and names it.
+#: The serve record's `at` is refreshed by its own timer while a tick runs (`beating`), so a long tick
+#: never reads as a dead loop (2026-12-24: a first tick of about 4.5 minutes, the day's `git gc` over
+#: five checkouts, failed a deploy's health window); this deadline is what still catches a hung one.
+#: No configuration key bounds a whole tick, so it is one tick period: a tick running past it has
+#: already cost the next tick's intake, and it sits six times above the longest measured tick.
+TICK_DEADLINE_SECONDS = TICK_SECONDS
 #: Failed intake ticks tolerated before the host reads unhealthy: three in a row is 90 minutes
 #: without admission. One failure is retried by the next tick on its own.
 PROGRESS_TICKS = 3
@@ -724,7 +733,11 @@ def failure_report(exc: BaseException) -> dict[str, Any]:
     """Every tick step's failure fields: the masked summary and, when
     a GitHub App token was refused or not minted, the sanitized `credential_<outcome>:<reason>` the
     `credential-tick` condition pages."""
-    report: dict[str, Any] = {"error": failure_summary(exc)}
+    summary = failure_summary(exc)
+    # A tick step runs in this process, so what it raised is no child's: its class is named, never
+    # left as an unclassified child failure (2026-12-24: the metrics step logged only that, every tick).
+    named = exception_name(exc) if summary == UNCLASSIFIED_CHILD_FAILURE else summary
+    report: dict[str, Any] = {"error": named}
     if (credential := credential_failure(exc)) is not None:
         report["credential"] = f"{credential.code}:{credential.reason}"
     return report
@@ -767,7 +780,9 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             reports[name] = {"outcome": "ok", **run()}
         except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
             reports[name] = {"outcome": "error", **failure_report(exc)}
-        log(run_id, name, str(reports[name].get("status", reports[name]["outcome"])), "praxis-serve")
+        outcome = str(reports[name].get("status", reports[name]["outcome"]))
+        error = reports[name].get("error")
+        log(run_id, name, f"{outcome}: {error}" if outcome == "error" and error else outcome, "praxis-serve")
 
     # The landing policy classifies intake too; an unreadable one fails the tick (`policy.Unavailable`)
     # rather than admitting work unclassified.
@@ -824,9 +839,47 @@ def worker_records(config: HostConfigSpec) -> Path:
 
 
 def record(config: HostConfigSpec, fields: dict[str, Any]) -> None:
-    """Rewrite the serve record atomically. `at` is liveness (the loop ran); `progress_at` is the
-    last successful intake tick and `failed_ticks` the failures since it."""
+    """Rewrite the serve record atomically. `at` is liveness (the loop, or its timer during a tick,
+    ran); `tick_started_at` is when the tick in hand started (None between ticks); `progress_at` is
+    the last successful intake tick and `failed_ticks` the failures since it."""
     write(serve_record(config), json.dumps({"at": time.time(), "pid": os.getpid(), **fields}, sort_keys=True))
+
+
+class ServeRecord:
+    """The serve record's one writer: the loop sets its fields and the tick's timer (`beating`)
+    rewrites them with a fresh `at`, one write at a time under the lock."""
+
+    def __init__(self, config: HostConfigSpec) -> None:
+        self.lock = threading.Lock()
+        self.config, self.fields = config, cast(dict[str, Any], {})
+
+    def write(self, config: HostConfigSpec, fields: dict[str, Any]) -> None:
+        with self.lock:
+            self.config, self.fields = config, fields
+            record(config, fields)
+
+    def refresh(self) -> None:
+        with self.lock:
+            record(self.config, self.fields)
+
+
+@contextmanager
+def beating(written: ServeRecord, seconds: float) -> Generator[None]:
+    """Refresh `written` every `seconds` while the block runs, so liveness never depends on how long
+    a tick takes; the record's `tick_started_at` and TICK_DEADLINE_SECONDS judge a stuck one."""
+    done = threading.Event()
+
+    def beat() -> None:
+        while not done.wait(seconds):
+            written.refresh()
+
+    timer = threading.Thread(target=beat, name="praxis-serve-record", daemon=True)
+    timer.start()
+    try:
+        yield
+    finally:
+        done.set()
+        timer.join()
 
 
 def slot_record(config: HostConfigSpec, *, slot: int, lane: str, serve: int, pid: int, passed: bool,
@@ -887,11 +940,53 @@ def slot_view(config: HostConfigSpec, slot: dict[str, Any], serve: int, now: flo
             "passed": fresh(passed_at, now, window)}
 
 
+def age(at: object, now: float) -> str:
+    return f"{now - at:.0f}s ago" if isinstance(at, (int, float)) else "never"
+
+
+def overdue(written: Mapping[str, Any], now: float) -> bool:
+    """Whether the tick in hand has run past TICK_DEADLINE_SECONDS: stuck, however fresh `at` is."""
+    started = written.get("tick_started_at")
+    return isinstance(started, (int, float)) and now - started > TICK_DEADLINE_SECONDS
+
+
+def stale_loop(written: Mapping[str, Any], pid: int, now: float) -> str:
+    """Why `live` is false: the serve process is gone, its tick is past its deadline, or its record
+    is older than FRESH_SECONDS."""
+    if not running(pid):
+        return f"serve process {pid} is not running"
+    if overdue(written, now):
+        return (f"tick started {age(written['tick_started_at'], now)}, past its deadline of "
+                f"{TICK_DEADLINE_SECONDS:.0f}s")
+    return f"serve record written {age(written['at'], now)}, older than {FRESH_SECONDS:.0f}s"
+
+
+def intake_age(progress_at: object, now: float, written: Mapping[str, Any]) -> str:
+    """Why `progress` is false, from the serve record's own `progress_at` and `failed_ticks`."""
+    ticks = written.get("failed_ticks", 0)
+    if not isinstance(progress_at, (int, float)):
+        return f"no successful intake tick in this serve generation ({ticks} failed)"
+    return f"last successful intake tick {age(progress_at, now)} ({ticks} failed since)"
+
+
+def idle(slots: Sequence[Mapping[str, Any]], field: str, now: float, window: float = 0.0) -> str:
+    """Each slot view whose `field` is false, with its fact: no running worker of this generation,
+    or no completed pass within the window (and when its last one was)."""
+    def why(slot: Mapping[str, Any]) -> str:
+        name = f"slot {slot['lane']}-{slot['slot']}"
+        if field == "started":
+            return f"{name} has no running worker of this serve generation"
+        last = "" if slot["passed_at"] is None else f" (last {age(slot['passed_at'], now)})"
+        return f"{name} has no completed pass within {window:.0f}s{last}"
+    return "; ".join(why(slot) for slot in slots if not slot[field])
+
+
 def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = False) -> dict[str, Any]:
     """Whether the service works, from its records alone, judged for one serve generation, `pid`
     (the process that wrote the serve record; it must still run, and `progress_at` is that run's own).
 
-    Progress (default; the paging signal): `live` (the serve loop ran within FRESH_SECONDS),
+    Progress (default; the paging signal): `live` (the serve loop ran within FRESH_SECONDS and no
+    tick has run past TICK_DEADLINE_SECONDS),
     `progress` (an intake tick succeeded within PROGRESS_SECONDS) and `passed` (every configured
     slot completed a pass within a tick plus a lease) and `drained` (no gate run record has waited in
     the spool longer than that window). A started worker never counts, so restart
@@ -900,13 +995,15 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     fresh install deploys before its first pass. Both modes also need `credential_helpers` empty: no
     routed checkout whose Git credential helper serve found unrunnable (`heal_helpers`). Unreadable
     is unknown, and unknown is never healthy. `version` is this process's installed `praxis-sweep`
-    (`praxis.__version__`, `0+unknown` when unreadable): run from a release, the version it runs."""
+    (`praxis.__version__`, `0+unknown` when unreadable): run from a release, the version it runs.
+    `reason` names each failing part this mode judges with its fact, from the records and slot
+    views alone, joined by `; ` (None when healthy), so the beat's line says why it sent nothing."""
     now = time.time() if now is None else now
     mode = "ready" if ready else "progress"
     try:
         written = json.loads(serve_record(config).read_text())
         pid = int(written["pid"])
-        live = fresh(float(written["at"]), now, FRESH_SECONDS) and running(pid)
+        live = fresh(float(written["at"]), now, FRESH_SECONDS) and running(pid) and not overdue(written, now)
         progress_at = written.get("progress_at")
         configured = list(written.get("workers", []))
         refused = dict(written["credential_helpers"])
@@ -925,7 +1022,20 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     # A checkout whose helper cannot run fails every push (2026-12-22): red in both modes, so a
     # deploy rolls back and the heartbeat stops, naming the repository.
     working = live and started if ready else live and progress and passed and drained
-    return {"mode": mode, "healthy": working and not refused,
+    # One reason for the journal: each failing part this mode judges, with its fact.
+    failing = [] if live else ["live false: " + stale_loop(written, pid, now)]
+    if ready and (not_started := idle(slots, "started", now)):
+        failing.append(f"started false: {not_started}")
+    if not ready and not progress:
+        failing.append(f"progress false: {intake_age(progress_at, now, written)}")
+    if not ready and (not_passed := idle(slots, "passed", now, window)):
+        failing.append(f"passed false: {not_passed}")
+    if not ready and not drained:
+        failing.append(f"drained false: oldest gate-run spool file {backlog.oldest_seconds or 0:.0f}s old")
+    if refused:
+        named = (f"{repo}: {why}" for repo, why in sorted(refused.items()))
+        failing.append("credential_helpers: " + "; ".join(named))
+    return {"mode": mode, "healthy": working and not refused, "reason": "; ".join(failing) or None,
             "credential_helpers": refused, "version": praxis.__version__,
             "pid": pid, "release": written.get("release"), "live": live, "progress": progress,
             "started": started, "passed": passed,
@@ -1036,13 +1146,29 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     (`pass_seconds`) and beat each minute. SIGTERM stops every slot
     after its item in hand, beating while they drain. Its record names the configuration file this
     process started from, resolved through any link once (`release`), so a deployer can tell an
-    older process still running from the release it linked since."""
+    older process still running from the release it linked since.
+
+    It reads only that resolved file, never the link again: a deploy relinks `current` before it
+    restarts the worker, and a loop that re-read the link loaded the next release's configuration,
+    which this release may refuse. Whatever ends the loop, a stop or a raise, the slots drain
+    before serve exits (`drain`): under `KillMode=mixed` systemd kills every process left the
+    moment serve's own exits, so an exit before the drain kills each slot's item in hand
+    (2026-12-24: a deploy's stop killed seven claimed items' slots in the same second). Before any
+    slot starts, every claim whose holding process is gone is released (`Ledger.release_orphans`),
+    so an item a killed generation held never waits for its lease."""
+    release = os.path.realpath(path)
+    path = Path(release)
     config = load(path)
     if refused := protection_refusals(config):
         log("praxis-startup", "protection", json.dumps(refused), "praxis-serve")
         raise Refusal("; ".join(refused))
     os.environ[DSN_ENV] = dsn(config)
-    release = os.path.realpath(path)
+    try:
+        released = Ledger(dsn(config)).release_orphans()
+        said = f"released {len(released)}" + (": " + ", ".join(released) if released else "")
+    except Exception as exc:  # noqa: BLE001 - every slot's pass releases them too; never blocks a start.
+        said = "error: " + failure_summary(exc)
+    log("praxis-startup", "release_orphans", said, "praxis-serve")
     # Before the first record, so the `health --ready` a deploy judges this generation by has
     # already seen every checkout's helper rewritten and resolved on this unit's PATH.
     helpers = heal_helpers(config)
@@ -1059,63 +1185,80 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     progress_at: float | None = None
     failed_ticks = 0
     workers: list[dict[str, Any]] = []
+    written = ServeRecord(config)
 
-    def snapshot(config: HostConfigSpec, lanes: dict[int, str], held: object) -> None:
+    def snapshot(config: HostConfigSpec, lanes: dict[int, str], held: object,
+                 tick_started_at: float | None = None) -> None:
         """This generation's serve record, as the loop stands now."""
         prune(config, lanes)
-        record(config, {"release": release, "slots": len(lanes), "workers": workers,
-                        "alive": sum(process.poll() is None for process in processes.values()),
-                        "held": held, "tick": int(last_tick), "tick_outcome": outcome,
-                        "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": False,
-                        "next_pass_at": next_pass, "credential_helpers": helpers})
+        written.write(config, {"release": release, "slots": len(lanes), "workers": workers,
+                               "alive": sum(process.poll() is None for process in processes.values()),
+                               "held": held, "tick": int(last_tick), "tick_outcome": outcome,
+                               "tick_started_at": tick_started_at, "progress_at": progress_at,
+                               "failed_ticks": failed_ticks, "draining": False, "next_pass_at": next_pass,
+                               "credential_helpers": helpers})
 
-    while not STOP.is_set():
-        config = load(path)
-        document = json.loads(publish(config, path).read_text())
-        lanes = dict(enumerate(configured_slots(document.get("slots", {}), max_per_lane=MAX_SLOTS_PER_LANE)))
-        held = start_workers(lanes, processes, started, size_mib=document.get("slot_memory_mib"),
-                             room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS, spawn=start)
-        workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
-        # Before the tick, so this generation is live the moment its workers start: a deploy's
-        # `health --ready` never waits on intake (2026-12-22: a first tick of two minutes and more
-        # left the previous generation's record in place past the health window, twice).
-        snapshot(config, lanes, held)
-        now = time.time()
-        full = (grid := now // TICK_SECONDS) > last_tick
-        if full or (next_pass is not None and now >= next_pass):
-            if full:
-                helpers = heal_helpers(config)
-            try:
-                # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
-                report = tick(config, document, processes, lanes, steps=full)
-                outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
-            except Exception as exc:
-                trace = masked("".join(traceback.format_exception(exc)))
-                logging.getLogger(__name__).exception(
-                    "Serve tick %d failed\n%s", int(grid), trace, exc_info=False,
-                )
-                report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
-            if report["outcome"] == "ok":
-                progress_at, failed_ticks = time.time(), 0
-            else:
-                failed_ticks += 1
-            interval = pass_seconds(config, report, interval)
-            next_pass = None if interval is None else time.time() + interval
-            log(f"praxis-tick:{int(grid)}" if full else f"praxis-pass:{int(now)}", "intake", outcome,
-                "praxis-serve")
-            if full:
-                last_tick = grid
+    try:
+        while not STOP.is_set():
+            config = load(path)
+            document = json.loads(publish(config, path).read_text())
+            lanes = dict(enumerate(configured_slots(document.get("slots", {}),
+                                                    max_per_lane=MAX_SLOTS_PER_LANE)))
+            held = start_workers(lanes, processes, started, size_mib=document.get("slot_memory_mib"),
+                                 room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS,
+                                 spawn=start)
+            workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
+            # Before the tick, so this generation is live the moment its workers start: a deploy's
+            # `health --ready` never waits on intake (2026-12-22: a first tick of two minutes and more
+            # left the previous generation's record in place past the health window, twice).
             snapshot(config, lanes, held)
-        STOP.wait(LOOP_SECONDS)
+            now = time.time()
+            full = (grid := now // TICK_SECONDS) > last_tick
+            if full or (next_pass is not None and now >= next_pass):
+                if full:
+                    helpers = heal_helpers(config)
+                snapshot(config, lanes, held, tick_started_at=time.time())
+                try:
+                    # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
+                    with beating(written, LOOP_SECONDS):
+                        report = tick(config, document, processes, lanes, steps=full)
+                    outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
+                except Exception as exc:
+                    trace = masked("".join(traceback.format_exception(exc)))
+                    logging.getLogger(__name__).exception(
+                        "Serve tick %d failed\n%s", int(grid), trace, exc_info=False,
+                    )
+                    report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
+                if report["outcome"] == "ok":
+                    progress_at, failed_ticks = time.time(), 0
+                else:
+                    failed_ticks += 1
+                interval = pass_seconds(config, report, interval)
+                next_pass = None if interval is None else time.time() + interval
+                log(f"praxis-tick:{int(grid)}" if full else f"praxis-pass:{int(now)}", "intake", outcome,
+                    "praxis-serve")
+                if full:
+                    last_tick = grid
+                snapshot(config, lanes, held)
+            STOP.wait(LOOP_SECONDS)
+    finally:
+        # Every exit drains, a raise included: the raise propagates once no slot is left.
+        drain(processes, lambda alive: written.write(config, {
+            "release": release, "workers": workers, "alive": alive, "progress_at": progress_at,
+            "failed_ticks": failed_ticks, "draining": True, "credential_helpers": helpers}))
+    return 0
+
+
+def drain(processes: Mapping[int, subprocess.Popen[bytes]], beat: Callable[[int], None]) -> None:
+    """Ask every running slot to stop after its item in hand (SIGTERM), then wait until none runs,
+    calling `beat` with how many still run each loop, so a long item in hand never reads as a dead
+    service. The one way serve stops its slots."""
     for process in processes.values():
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
-    # Draining keeps the record fresh, so a long item in hand never reads as a dead service.
     while alive := sum(process.poll() is None for process in processes.values()):
-        record(config, {"release": release, "workers": workers, "alive": alive, "progress_at": progress_at,
-                        "failed_ticks": failed_ticks, "draining": True, "credential_helpers": helpers})
+        beat(alive)
         time.sleep(LOOP_SECONDS)
-    return 0
 
 
 #: The unclaimable report's bound, so an operator can paste it whole (`unclaimable`).
@@ -1277,6 +1420,8 @@ def command_parser() -> argparse.ArgumentParser:
     deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
     deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
     deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
+    deploy_step.add_argument("--retry", action="store_true",
+                             help="run again now an input whose last attempt failed")
     deploy_step.add_argument("--alarm", type=Path,
                              help="with --contract: check this CloudWatch alarm definition (JSON) against it")
     deploy_step.add_argument("--namespace",
@@ -1346,7 +1491,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.step == "deploy" and args.contract:
         return deploy.describe(load(path)["heartbeat_metric"]["namespace"], args.alarm)
     if args.step == "deploy":
-        return deploy.main(load(path), render=args.render)
+        return deploy.main(load(path), render=args.render, retry=args.retry)
     if args.step == "serve":
         signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
         return serve(path)
@@ -1381,6 +1526,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = qualify(config, path)
             if result["qualified"]:
                 Ledger(dsn(config)).install()
+            else:  # the refusal by name on stderr, the one stream a deploy's failure carries
+                print("qualify refused: " + "; ".join(result["missing"]), file=sys.stderr)
         else:
             result = STEPS[args.step].run(load(path), args)
             print(json.dumps(result, sort_keys=True))

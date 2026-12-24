@@ -22,8 +22,8 @@ from typing import Any, ClassVar, cast
 import pytest
 import yaml
 from nousergon_lib.github_app import CredentialConfig
+from test_runner_ledger import issue, waiting
 from test_runner_ledger import ledger as ledger
-from test_runner_ledger import waiting
 
 from praxis import adapters, gate, host, metrics, run
 from praxis.adapters import checkout
@@ -659,6 +659,127 @@ def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Led
     return passes
 
 
+class DrainingSlot(FakeSlot):
+    """A slot that finishes its item in hand over three polls after SIGTERM; serve's own exit before
+    then is what systemd's `KillMode=mixed` turns into a SIGKILL of the slot."""
+
+    def __init__(self, events: list[str]) -> None:
+        super().__init__()
+        self.events, self.left = events, 3
+
+    def poll(self) -> int | None:
+        if signal.SIGTERM not in self.signals:
+            return None
+        self.left -= 1
+        if self.left > 0:
+            return None
+        if self.left == 0:
+            self.events.append("slot exited")
+        return 0
+
+
+@pytest.mark.parametrize("ends", ["stop", "raise"])
+def test_a_stop_drains_running_slots_before_killing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, ends: str) -> None:
+    """2026-12-24: a deploy's stop of the worker logged "Stopping", then SIGKILL of every slot in the
+    same second, and seven claimed items were orphaned: under `KillMode=mixed` systemd kills what
+    is left the moment serve exits. The deploy relinks `current` before its restart, and serve
+    re-read its configuration through that link each loop, loading the next release's file. Serve
+    now reads only the file it started from, and every exit, a raise included, drains each slot
+    (SIGTERM, then wait) before serve itself exits."""
+    first = tmp_path / "r1"
+    first.mkdir()
+    config_file = write(first, {**CONFIG, "state_root": str(tmp_path / "state")})
+    link = tmp_path / "current"
+    link.symlink_to(first)
+    later = tmp_path / "r2"
+    later.mkdir()
+    (later / "config.yaml").write_text("unknown_key: true\n")  # the next release's file, refused here
+    clock = SimulatedClock(5.0)
+    events: list[str] = []
+    publish, published = host.publish, list[int]()
+
+    def relinking(config: host.HostConfigSpec, path: Path) -> Path:
+        published.append(1)
+        if len(published) == 2:  # the deploy relinks `current` while this serve still runs
+            link.unlink()
+            link.symlink_to(later)
+        if ends == "raise" and len(published) == 3:
+            raise OSError("state root unwritable")
+        return publish(config, path)
+
+    monkeypatch.setattr(host, "time", clock)
+    monkeypatch.setattr(host, "STOP", SimulatedStop(clock, clock.now + 30))
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tick", lambda *_a, **_k: {"outcome": "ok"})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "publish", relinking)
+    slots: list[DrainingSlot] = []
+
+    def spawn(_slot: int, _lane: str) -> DrainingSlot:
+        slots.append(DrainingSlot(events))
+        return slots[-1]
+
+    started = cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)
+    if ends == "raise":
+        with pytest.raises(OSError):
+            host.serve(link / config_file.name, spawn=started)
+    else:
+        assert host.serve(link / config_file.name, spawn=started) == 0
+    events.append("serve exited")
+    assert slots and all(slot.signals == [signal.SIGTERM] for slot in slots)
+    assert events == ["slot exited"] * len(slots) + ["serve exited"]
+    record = json.loads((tmp_path / "state" / "serve.json").read_text())
+    assert record["draining"] is True and record["release"] == str(config_file.resolve())
+
+
+def test_serve_start_requeues_claims_of_a_worker_that_no_longer_runs(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """2026-12-24: seven items claimed by a killed generation's slots kept live leases (8460 s) that no
+    worker served: each would park for a person at lease expiry and meanwhile held its files, so other
+    items read "files busy". Each claim records the process holding it; serve's start releases every
+    claim whose process is gone, uncounted, with a history entry naming why and which process held
+    it. A landing that recorded its intent parks as uncertain, for `resolve_landings` to find by
+    branch. A claim whose process still runs is left alone."""
+    from praxis.ledger import COUNTED, FAILURES, LANDING_UNCERTAIN, RUNNER_FAILED
+    from praxis.process import process_identity
+    machine = process_identity().split(":")[0]
+    assert machine, "this test needs a readable machine and boot id"
+    gone = f"{machine}:an-earlier-boot:4242:1"
+    head = "a" * 40
+    for number in (1, 2, 3):
+        ledger.admit(issue(number))
+    ledger.claim(8460, item="example/project#1", worker=gone)
+    landing = ledger.claim(8460, item="example/project#2", worker=gone)
+    assert landing is not None
+    ledger.advance(landing, "drafted", head=head)
+    ledger.advance(landing, "reviewed", head=head)
+    ledger.intend_landing(landing, head=head, intent={"repo": "example/project", "branch": "work/x",
+                                                      "target": "main"})
+    assert ledger.claim(8460, item="example/project#3") is not None  # this process: still running
+    clock = SimulatedClock(5.0)
+    monkeypatch.setattr(host, "time", clock)
+    monkeypatch.setattr(host, "STOP", SimulatedStop(clock, clock.now))
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    assert host.serve(write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})) == 0
+    first, second, third = (ledger.get("example/project", n) for n in (1, 2, 3))
+    assert (first["stage"], first["holder"], first["lease_until"]) == ("ready", "", None)
+    entry = first["history"][-1]
+    assert entry["reason"].startswith(f"{RUNNER_FAILED}claimed: worker gone") and entry["worker"] == gone
+    assert ledger.execute("SELECT " + FAILURES + " AS f FROM praxis.issue_ledger WHERE issue=1",
+                          COUNTED)[0]["f"] == []
+    assert (second["stage"], second["history"][-1]["reason_code"]) == ("needs_fix", "reconcile")
+    assert LANDING_UNCERTAIN in second["reason"]
+    assert third["stage"] == "claimed"
+    assert ledger.orphaned_claims() == []
+    # The pull request the gone worker may have opened is found by branch, not left untracked.
+    assert ledger.resolve_landings(lambda _intent: {"state": "opened", "pull": 7})["opened"] == 1
+    assert ledger.get("example/project", 2)["stage"] == "pending_merge"
+
+
 def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
     """2026-12-22: a pull request's checks went red at 19:03Z, Praxis read it at 19:30Z and
@@ -1127,6 +1248,93 @@ def test_one_stalled_slot_among_passing_ones_or_another_lanes_record_makes_the_h
     host.slot_record(config, slot=1, lane="r", serve=os.getpid(), pid=next(FakeSlot.pids), passed=True,
                      now=now)
     assert not host.health(config, now=now)["slots"][1]["passed"]
+
+
+def test_an_unhealthy_beat_names_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The beat's line once named only which booleans were false, so an operator read the records
+    by hand to learn why the heartbeat stopped. Health carries one `reason`: each failing part this
+    mode judges with its fact, from the serve record, the slot views and the spool alone."""
+    _path, config, written = served(tmp_path, monkeypatch, 2)
+    now = written["at"]
+    window = host.TICK_SECONDS + config["runner"]["lease_seconds"] + host.FRESH_SECONDS
+    for slot in (0, 1):
+        run_slot(config, slot, passed=True, now=now)
+    assert host.health(config, now=now)["reason"] is None
+    run_slot(config, 1, passed=True, now=now - window - 100)
+    spool = Path(config["state_root"]) / host.GATE_RUNS
+    spool.mkdir(parents=True, exist_ok=True)
+    stranded = spool / "run.json"
+    _ = stranded.write_text("{}")
+    os.utime(stranded, (now - window - 600, now - window - 600))
+    later = written["progress_at"] + host.PROGRESS_SECONDS + 1
+    write_serve(config, at=later, progress_at=written["progress_at"])
+    metrics = FakeMetrics()
+    state = host.beat(config, metrics, now=later)
+    assert state["outcome"] == "unhealthy" and not metrics.sent
+    intake_age = later - written["progress_at"]
+    assert state["reason"] == "; ".join([
+        f"progress false: last successful intake tick {intake_age:.0f}s ago (0 failed since)",
+        f"passed false: slot m-0 has no completed pass within {window:.0f}s (last {later - now:.0f}s ago); "
+        f"slot m-1 has no completed pass within {window:.0f}s (last {later - now + window + 100:.0f}s ago)",
+        f"drained false: oldest gate-run spool file {later - now + window + 600:.0f}s old"])
+    # Each mode names only what it judges: readiness ignores passes, progress and the spool.
+    assert host.health(config, now=later, ready=True)["reason"] is None
+    stale = later + host.FRESH_SECONDS + 1
+    assert host.health(config, now=stale, ready=True)["reason"] == (
+        f"live false: serve record written {stale - later:.0f}s ago, older than {host.FRESH_SECONDS:.0f}s")
+    record = json.loads(host.serve_record(config).read_text())
+    record["credential_helpers"] = {"example/app": "gone"}
+    host.serve_record(config).write_text(json.dumps(record))
+    assert host.health(config, now=later, ready=True)["reason"] == "credential_helpers: example/app: gone"
+
+
+def test_a_tick_longer_than_fresh_seconds_still_passes_ready(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-24: a release's first tick ran about 4.5 minutes (the day's `git gc` over five
+    checkouts), and the serve record's `at`, written only before and after a tick, aged past
+    FRESH_SECONDS: `health --ready` was false for the whole window and the deploy rolled back. The
+    record is refreshed by its own timer while a tick runs, so liveness never depends on tick length."""
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state"),
+                            "runner": {**RUNNER, "slots": {}}})
+    monkeypatch.setattr(host, "FRESH_SECONDS", 0.3)
+    release = threading.Event()
+    seen: list[dict[str, Any]] = []
+
+    def slow(*_args: object, **_kwargs: object) -> dict[str, object]:
+        release.wait(10)
+        return {"outcome": "ok", "admitted": 0}
+
+    def judged(row: dict[str, Any]) -> bool:
+        started = row.get("tick_started_at")
+        if not seen and started is not None and time.time() - started > 3 * host.FRESH_SECONDS:
+            seen.append({"row": row, "health": host.health(host.load(path), ready=True)})
+            release.set()
+        return bool(seen)
+
+    serve_until(path, monkeypatch, judged, slow)
+    state = seen[0]["health"]
+    assert state["live"] and state["healthy"] and state["reason"] is None, state
+
+
+def test_a_tick_past_its_deadline_is_not_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The timer that keeps a long tick live would also keep a hung one live: a tick running past
+    TICK_DEADLINE_SECONDS turns `live` false in both modes, naming the tick, however fresh `at` is."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    run_slot(config, 0, passed=True, now=written["at"])
+    now = written["at"]
+    record = json.loads(host.serve_record(config).read_text())
+    assert record["tick_started_at"] is None  # between ticks
+    within = now - host.TICK_DEADLINE_SECONDS + 60
+    host.serve_record(config).write_text(json.dumps({**record, "tick_started_at": within}))
+    assert host.health(config, now=now)["live"] and host.health(config, now=now, ready=True)["healthy"]
+    stuck = now - host.TICK_DEADLINE_SECONDS - 1
+    host.serve_record(config).write_text(json.dumps({**record, "tick_started_at": stuck}))
+    for ready in (False, True):
+        state = host.health(config, now=now, ready=ready)
+        assert not state["live"] and not state["healthy"]
+        assert state["reason"].startswith(
+            f"live false: tick started {now - stuck:.0f}s ago, past its deadline of "
+            f"{host.TICK_DEADLINE_SECONDS:.0f}s")
 
 
 def test_qualify_names_each_missing_interface_and_checkout(

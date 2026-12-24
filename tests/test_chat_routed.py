@@ -187,26 +187,30 @@ def test_a_rate_limit_cooldown_or_edge_page_is_not_read_as_spent_credit(
     repository: Repository, monkeypatch: pytest.MonkeyPatch, status: int, body: object,
 ) -> None:
     """Only the provider's spent-credit code on a 429 stops the lane. A rate limit, the router's
-    cooldown, a message naming the code and an HTML page from the edge keep today's handling: the
-    HTTP error raises, never parsed into a stop and never a parser crash."""
+    cooldown, a message naming the code and an HTML page from the edge are the provider's failure
+    to serve (`RouteUnavailable`, by status alone): never parsed into a credit stop and never a
+    parser crash."""
     adapter, _, _ = repository
     routed(adapter, monkeypatch, ROUTE)
     answering(monkeypatch, [], status, body)
     client = adapter.client(LANE, {"spend_left_usd": {LANE: 1.0}})
-    with pytest.raises(urllib.error.HTTPError) as raised:
+    with pytest.raises(RouteUnavailable) as raised:
         client.send([{"role": "user", "content": "x"}], run_id="r", step="review")
-    assert raised.value.code == status
+    assert str(raised.value) == f"model route unavailable: HTTP {status}"
+    assert not isinstance(raised.value, CreditClosed)
 
 
 def test_a_rate_limited_draft_does_not_stop_the_lane(
     repository: Repository, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A `rate_limit_exceeded` 429 during a draft is no budget stop: the draft is not unclaimed."""
+    """A `rate_limit_exceeded` 429 during a draft is no budget stop and no finding: the runner's
+    fault, the item back to ready on a setup hold (`setup`), never the lane's credit stop."""
     adapter, _, _ = repository
     routed(adapter, monkeypatch, ROUTE)
     answering(monkeypatch, [], HTTPStatus.TOO_MANY_REQUESTS, litellm_429("rate_limit_exceeded"))
-    with pytest.raises(urllib.error.HTTPError):
-        draft(adapter)
+    result = draft(adapter)
+    assert result["unclaim"] is True and result["setup"] == "draft"
+    assert result["reason"] == RUNNER_FAILED + "draft: Refusal: model route unavailable: HTTP 429"
 
 
 def test_a_resolver_that_cannot_reach_the_router_holds_the_lane_and_never_fails_the_item(
@@ -357,26 +361,60 @@ def test_an_item_whose_model_route_was_unreachable_returns_to_ready_without_a_fa
 
 @pytest.mark.parametrize("status", [HTTPStatus.BAD_REQUEST, HTTPStatus.PAYMENT_REQUIRED,
                                     HTTPStatus.TOO_MANY_REQUESTS, HTTPStatus.INTERNAL_SERVER_ERROR,
-                                    HTTPStatus.BAD_GATEWAY])
-def test_an_http_error_from_the_provider_is_still_classified_as_before(
+                                    HTTPStatus.BAD_GATEWAY, HTTPStatus.SERVICE_UNAVAILABLE])
+def test_an_http_error_from_the_provider_is_classified_by_its_status(
     repository: Repository, monkeypatch: pytest.MonkeyPatch, status: int,
 ) -> None:
-    """A route that answered is no unreachable route: an HTTP error keeps its own handling (402 a
-    closed credit, any other status the HTTPError itself, the model call's), and a timeout stays
-    the caller's deadline, never a runner fault."""
+    """A route that answered is classified by its status: 402 a closed credit; a server error or a
+    rate limit the provider's failure to serve, the runner's (`RouteUnavailable`); any other status
+    the HTTPError itself, the model call's. A timeout stays the caller's deadline, never a runner
+    fault."""
     adapter, _, _ = repository
     routed(adapter, monkeypatch, ROUTE)
     answering(monkeypatch, [], status, {"error": {"message": "refused"}})
     client = adapter.client(LANE, {"spend_left_usd": {LANE: 1.0}})
-    expected = CreditClosed if status == HTTPStatus.PAYMENT_REQUIRED else urllib.error.HTTPError
+    if status == HTTPStatus.PAYMENT_REQUIRED:
+        expected: type[BaseException] = CreditClosed
+    elif status == HTTPStatus.BAD_REQUEST:
+        expected = urllib.error.HTTPError
+    else:
+        expected = RouteUnavailable
     with pytest.raises(expected) as raised:
         client.send([{"role": "user", "content": "x"}], run_id="r", step="draft")
     error = raised.value
-    assert not isinstance(error, RouteUnavailable) and not runner_fault(error)
-    assert isinstance(error, CreditClosed) or (
-        isinstance(error, urllib.error.HTTPError) and error.code == status)
+    if expected is RouteUnavailable:
+        assert runner_fault(error) and str(error) == f"model route unavailable: HTTP {status}"
+    else:
+        assert not isinstance(error, RouteUnavailable) and not runner_fault(error)
+        assert isinstance(error, CreditClosed) or (
+            isinstance(error, urllib.error.HTTPError) and error.code == status)
     answering(monkeypatch, [], raising=urllib.error.URLError(TimeoutError("timed out")))
     with pytest.raises(urllib.error.URLError) as timed_out:
         adapter.client(LANE, {"spend_left_usd": {LANE: 1.0}}).send(
             [{"role": "user", "content": "x"}], run_id="r", step="draft")
     assert isinstance(timed_out.value.reason, TimeoutError) and not runner_fault(timed_out.value)
+
+
+def test_a_provider_503_is_a_runner_fault_not_a_finding(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger,
+) -> None:
+    """2026-12-24: the provider answered HTTP 503 mid-draft and the item was parked as needs_fix, a
+    model finding. A provider's server error is the runner's: the draft holds the lane and the item
+    returns to ready uncounted, as for an unreachable route; a reviewer's 503 asks the next one."""
+    adapter, _, remote = repository
+    routed(adapter, monkeypatch, ROUTE)
+    answering(monkeypatch, [], HTTPStatus.SERVICE_UNAVAILABLE, {"error": {"message": "overloaded"}})
+    result = draft(adapter)
+    assert result["unclaim"] is True and result["setup"] == "draft"
+    assert result["reason"] == RUNNER_FAILED + "draft: Refusal: model route unavailable: HTTP 503"
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+    ledger.admit(issue(complexity="mid"))
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS,
+                  admission=READY).once() == "setup_hold"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
+    claim = ledger.claim(60)
+    assert claim is not None and not claim.failures and len(claim.runner_faults) == 1
+    refused, _, _ = adapter.ask(LANE, repository[1], "review", {
+        "claim": "review-test", "spend_left_usd": {LANE: 1.0}}, "a" * 40)
+    assert isinstance(refused, Refused) and refused.code == "route_unavailable"

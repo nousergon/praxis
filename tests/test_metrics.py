@@ -163,6 +163,34 @@ def test_each_page_finding_names_its_condition_so_alerts_do_not_fold_into_one(le
     assert {f["condition"] for f in findings} == {"intake", "stalled", "parked"}
 
 
+class AlertDeliveryError(RuntimeError):
+    """The transport's own refusal when every delivery surface failed (`krepis.alerts`)."""
+
+
+def test_a_refused_page_names_the_transport_error_and_every_other_page_and_the_console_still_go(
+        ledger: Ledger) -> None:
+    """2026-12-24: once pages carried their alert class, the transport raised its own error class on
+    every tick. It is not a class `failure_summary` knows, so the step logged only "unclassified
+    child failure", and the raise left the later pages unsent and the console page unwritten. Each
+    page is now attempted, the page record is written, and the step fails naming the class."""
+    conditions = declared({"stalled": {"metric": "stall_minutes", "at_least": 0},
+                           "parked": {"metric": "needs_fix_24h", "above": -1}})
+    store, sent = Store({}), list[str]()
+
+    def publish(message: str, **fields: object) -> None:
+        sent.append(str(fields["alert_class"]))
+        if fields["alert_class"] == "parked":
+            raise AlertDeliveryError("NOUSERGON_ALERT_TOTAL_DELIVERY_FAILURE")
+    with pytest.raises(RuntimeError) as raised:
+        metrics.tick(SPEC, conditions, ledger, store.write, publish, meters={},
+                     reports={"intake": {"outcome": "ok", "ready": 0}}, now=datetime.now(UTC))
+    assert sorted(sent) == ["parked", "stalled"] and SPEC["page"] in store.files
+    summary = process.failure_summary(raised.value)
+    assert summary == ("RuntimeError: alert transport refused 1 of 2 pages "
+                       "(test_metrics.AlertDeliveryError): producer:parked")
+    assert host.failure_report(AlertDeliveryError("x")) == {"error": "test_metrics.AlertDeliveryError"}
+
+
 def test_the_published_history_misses_a_decision_or_carries_a_token(ledger: Ledger) -> None:
     """A reader without the database replays Praxis's decisions from this file, so an item or a step that
     is not in it would never be compared; a claim's token has no business outside the database."""
@@ -232,6 +260,27 @@ def test_a_stale_billing_reading_is_unmeasured_not_spent(ledger: Ledger) -> None
     assert keys(conditions, found) == ["praxis-all-lanes-spent-unmeasured"]
     fresh, _ = metrics.facts(ledger, now, {"bill": {**stale, "observed_at": now.isoformat()}}, {})
     assert keys(conditions, fresh) == ["praxis-all-lanes-spent"]
+
+
+def test_working_items_with_no_live_worker_fire_a_condition(ledger: Ledger) -> None:
+    """2026-12-24: seven items were left claimed by slots a deploy's stop killed, and nothing paged
+    until each lease would have expired hours later. A working item whose holding process is gone
+    is a fact the pass measures, and the packaged `claim-without-worker` condition pages it naming
+    the item; a claim whose process runs is not counted."""
+    from praxis.process import process_identity
+    ledger.execute(metrics.SCHEMA)
+    machine = process_identity().split(":")[0]
+    assert machine, "this test needs a readable machine and boot id"
+    for number in (1, 2):
+        ledger.admit(issue(number))
+    ledger.claim(8460, item="example/project#1", worker=f"{machine}:an-earlier-boot:4242:1")
+    ledger.claim(8460, item="example/project#2")
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["claims_without_worker"] == 1
+    assert detail["claims_without_worker"] == "example/project#1 (claimed)."
+    conditions = {"claim-without-worker": default_conditions()["claim-without-worker"]}
+    assert keys(conditions, found) == ["claim-without-worker"]
+    assert keys(conditions, {**found, "claims_without_worker": 0}) == []
 
 
 def test_a_parked_agent_job_pages_its_inner_code_when_declared_else_agent_job_failed() -> None:
