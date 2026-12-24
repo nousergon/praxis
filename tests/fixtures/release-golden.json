@@ -81,11 +81,13 @@
   ],
   "receipt": {
     "answered": "<time>",
+    "answered_wake": 0,
     "auto_merge": true,
     "head": "<head>",
     "inspected": "<time>",
     "pending_merge": true,
     "pull": 7,
+    "read_wake": 0,
     "red_lines": [],
     "repo": "example/project",
     "target": "stage",

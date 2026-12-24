@@ -839,8 +839,11 @@ class Watch:
     GitHub's state of it, and the state the ledger has acted on (`settled`). A ledger pass reads
     them (`tick`); while `at_rest` holds, a look at GitHub alone (`unchanged`) stands in for the next
     pass until any of them changes. Any read that fails is a change: an unknown is a pass. A wake to
-    settle is unacknowledged (`asked`: the state and each row's `answered` stamp at the wake) until
-    a later ledger pass shows every row answered again; until then each pass wakes a slot again."""
+    settle is unacknowledged (`asked`: the state it was sent for and each row's settle request
+    number, `Ledger.request_settle`) until a later ledger pass shows every row answered for that
+    request or a newer one (`answered`, as Kubernetes' `observedGeneration` against `generation`):
+    only a read that began after the request answers it, never a slower pass that read GitHub before
+    serve saw the change. Until then each pass wakes a slot again."""
     listing: tuple[tuple[int, str], ...] | None = None
     pulls: tuple[tuple[Any, ...], ...] = ()
     prints: tuple[tuple[object, ...], ...] | None = None
@@ -883,10 +886,12 @@ class Watch:
                answered: tuple[object, ...]) -> tuple[bool, bool]:
         """Pure but for this record. Whether the waiting pull requests need a slot's settle: a new
         state (`settling`) or an earlier wake the ledger does not yet show answered (`retrying`). A
-        wake is acknowledged once every row's `answered` stamp moved past the one at the wake."""
+        wake is acknowledged once every row's answered request number reached the one it was sent
+        with."""
         if (self.asked is not None and prints is not None and prints == self.asked[0]
                 and len(answered) == len(self.asked[1])
-                and all(now != then for now, then in zip(answered, self.asked[1], strict=True))):
+                and all(type(now) is int and type(then) is int and now >= then
+                        for now, then in zip(answered, self.asked[1], strict=True))):
             self.settled, self.asked = prints, None
         moved = prints is None or prints != self.settled
         retrying = moved and self.asked is not None and prints == self.asked[0]
@@ -939,6 +944,8 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
         settling, retrying = awaiting and settling, awaiting and retrying
         counts = {**counts, **flight, "watched": len(prints or ()), "settling": settling,
                   "retrying": retrying}
+        # Numbered before the wake, after GitHub was read: the woken pass's read answers it.
+        requested = ledger.request_settle() if settling or retrying else {}
         woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
                              agent_jobs=bool(counts.get("agent jobs queued")),
                              awaiting_github=settling or retrying, every=steps if every is None else every,
@@ -949,7 +956,7 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             if not awaiting:
                 watch.settled, watch.asked = prints, None
             elif woken and (settling or retrying) and prints is not None:
-                watch.asked = (prints, tuple(row[5] for row in pulls))
+                watch.asked = (prints, tuple(requested.get((row[0], row[1])) for row in pulls))
         return {**counts, "woken": woken}
 
     if resting is None:

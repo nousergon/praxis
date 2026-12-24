@@ -1057,6 +1057,65 @@ def test_a_wake_whose_reconcile_fails_is_retried_by_the_next_quiet_poll(
     assert rests and len([at for at, _ in passes if at > answers_at]) <= 2
 
 
+@pytest.mark.parametrize("woken_read", ["answers", "fails_once"])
+def test_a_pass_that_read_before_an_ejection_never_acknowledges_the_wake_for_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, woken_read: str) -> None:
+    """Codex r3 on praxis#230: a slot pass read the pull request just before the merge queue ejected
+    it and was still checking it when serve saw the ejection and woke a slot. The woken pass skipped
+    the row under the 30-second read deduplication, the slower pass then stamped its OPEN answer,
+    and serve took that newer stamp as the answer to its wake and slept, leaving the row at
+    pending_merge. A wake is numbered (`Ledger.request_settle`): the deduplication never skips a row
+    asked for since its last read began, and only a read that began under the wake answers it, so
+    the ejection is settled whether the woken read answers or fails once and serve wakes again."""
+    waiting(ledger)
+    clock = SimulatedClock(step=10)
+    ejected_at = clock.now + 600
+    stale_started, stale_release = threading.Event(), threading.Event()
+    stale: list[threading.Thread] = []
+    in_flight = ledger.in_flight
+
+    def stale_open(_receipt: dict[str, Any]) -> dict[str, Any]:
+        stale_started.set()  # this pass read GitHub before the ejection: still open
+        stale_release.wait(30)
+        return {"state": "open"}
+
+    def flight() -> dict[str, Any]:
+        # The ledger pass that sees the ejection: a slower slot pass has already begun its read.
+        if clock.time() >= ejected_at and not stale:
+            # The last read is past the deduplication window, so the slower pass reads GitHub.
+            ledger.execute("""UPDATE praxis.issue_ledger SET receipt=jsonb_set(receipt,'{inspected}',
+                to_jsonb(now() - make_interval(secs => %s)))""", (run.READ_AGAIN_SECONDS + 1,))
+            stale.append(threading.Thread(target=ledger.settle_merges, args=(stale_open,),
+                                          kwargs={"read_again_seconds": run.READ_AGAIN_SECONDS}))
+            stale[0].start()
+            stale_started.wait(30)  # asserted below: a raise here is only the tick's failed step
+        return in_flight()
+
+    failed: list[float] = []
+
+    def woken(at: float) -> None:
+        def inspect(_receipt: dict[str, Any]) -> dict[str, Any]:
+            if at < ejected_at:
+                return {"state": "open"}
+            if woken_read == "fails_once" and not failed:
+                failed.append(at)
+                raise github.GitHubError("HTTP 502")
+            return {"state": "ejected"}
+        ledger.settle_merges(inspect, read_again_seconds=run.READ_AGAIN_SECONDS)
+        if stale and stale[0].is_alive():  # the slower pass answers OPEN after the woken one
+            stale_release.set()
+            stale[0].join(30)
+
+    monkeypatch.setattr(ledger, "in_flight", flight)
+    serve_simulated(tmp_path, monkeypatch, ledger, clock, span=600 + 2 * host.TICK_SECONDS,
+                    github=QuietGitHub(clock, ejected_at=ejected_at), slot=woken)
+    stale_release.set()
+    assert stale and stale_started.is_set() and not stale[0].is_alive()
+    assert bool(failed) is (woken_read == "fails_once")
+    stage, = ledger.execute("SELECT stage, reason FROM praxis.issue_ledger")
+    assert stage["stage"] == "needs_fix" and "merge queue ejected" in stage["reason"]
+
+
 def test_the_in_flight_cadence_stretches_to_keep_github_calls_within_the_hourly_budget(
         tmp_path: Path) -> None:
     """A pass reads every pull request awaiting GitHub, so a long queue of them at the in-flight
@@ -1120,7 +1179,7 @@ def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger)
     assert reads == [7, 7]
     flight = ledger.in_flight()
     (*row, answered), = flight.pop("pulls")
-    assert flight == {"working": 0, "awaiting_github": 1} and isinstance(answered, str)
+    assert flight == {"working": 0, "awaiting_github": 1} and answered == 0  # no settle requested
     assert row == ["example/project", 1, "example/project", 7, "a" * 40]
 
 
