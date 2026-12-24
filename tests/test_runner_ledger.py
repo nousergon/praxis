@@ -19,6 +19,7 @@ from praxis.ledger import (
     CLAIM_LOCK,
     CLAIM_LOCK_KEY,
     ENGINE,
+    MERGE_CONFLICTED,
     Claim,
     Issue,
     Ledger,
@@ -26,6 +27,7 @@ from praxis.ledger import (
     ReasonCode,
     action,
     code,
+    repeat_code,
     retry_spent,
 )
 from praxis.records import (
@@ -1208,6 +1210,25 @@ def test_merge_conflicted_a_pull_request_marked_superseded_is_redrafted_without_
     assert not retry_spent(row["history"])
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
     assert _must_claim(ledger, lane="codex").issue == 1
+
+
+def test_a_merge_conflict_before_a_relabel_does_not_count_the_first_one_after_it() -> None:
+    history = [
+        {"stage": "needs_fix", "reason": "merge_conflicted: #7", "reason_code": MERGE_CONFLICTED},
+        {"stage": "ready", "relabelled": True},
+    ]
+    assert repeat_code(MERGE_CONFLICTED, history) == MERGE_CONFLICTED
+    assert not retry_spent(history)
+
+
+def test_a_merge_conflict_after_a_relabel_still_counts_its_own_repeat() -> None:
+    history = [
+        {"stage": "needs_fix", "reason": "merge_conflicted: #7", "reason_code": MERGE_CONFLICTED},
+        {"stage": "ready", "relabelled": True},
+        {"stage": "needs_fix", "reason": "merge_conflicted: #7", "reason_code": MERGE_CONFLICTED},
+    ]
+    assert repeat_code(MERGE_CONFLICTED, history) == "draft_failed"
+    assert not retry_spent(history)
 
 
 def test_a_repeated_merge_conflict_is_counted_so_the_attempt_cap_stops_it(ledger: Ledger) -> None:
