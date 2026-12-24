@@ -854,7 +854,8 @@ def test_permit_wait_expired_gate_never_starts_and_spools_its_wait_as_a_could_no
     assert (row["verdict"], row["harness"].split(":")[0]) == ("no-verdict", "gate_permit_wait_expired")
     assert row["queue_seconds"] >= 1
     assert run_gate(tmp_path, "example/ops", {"steps": ["credentials"]}, base, **settings) == 0
-    assert capsys.readouterr().err.splitlines()[-1] == GATE_STARTED
+    err = capsys.readouterr().err.splitlines()
+    assert GATE_STARTED in err and '"step": "gate_run"' in err[-1]  # its start, then its one phase line
     clock = [0.0]
     with (gate.permit(tmp_path / "p", 1, 60), pytest.raises(gate.PermitWaitExpired, match="waited 60s"),
           gate.permit(tmp_path / "p", 1, 60, clock=lambda: clock[0],
@@ -1046,3 +1047,27 @@ def test_a_signed_source_url_never_reaches_a_finding_with_its_signature() -> Non
     with pytest.raises(gate.DependencyRefused) as malformed:
         gate.requirement(f"srcdep @@ {signed}")
     assert not any(part in str(malformed.value) for part in ("secret", "TOKEN42"))
+
+
+@needs_bwrap
+def test_a_gate_runs_phases_sum_to_at_most_its_seconds(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24: gate runs doubled from a 17 s to a 35 s median under load, and no record said
+    whether install, ruff, basedpyright or pytest took it. Each run's document carries its phases,
+    which are parts of the run: never more than its seconds less its permit wait; and its one
+    `gate_run` line on stderr, keyed by its row's run id, shows them in the host's journal."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    captured = capsys.readouterr()
+    phases = json.loads(captured.out)["phases"]
+    spent = [phases[f"{name}_s"] for name in ("install", "ruff", "basedpyright", "pytest")]
+    assert all(isinstance(seconds, float) and seconds > 0 for seconds in spent), phases
+    [row] = spooled(tmp_path)
+    assert sum(spent) <= row["seconds"] - row["queue_seconds"] + 0.1
+    [line] = [json.loads(text) for text in captured.err.splitlines() if '"step": "gate_run"' in text]
+    assert (line["run_id"], line["source"]) == (row["run_id"], "praxis-gate")
+    logged = dict(pair.split("=") for pair in line["outcome"].split())
+    assert logged["outcome"] == "red" and logged["install_s"] == f"{phases['install_s']:.1f}"
+    assert {"ruff_s", "basedpyright_s", "pytest_s", "run_s", "wait_s"} <= logged.keys()
