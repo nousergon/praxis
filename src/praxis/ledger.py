@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from praxis.github import UNAPPROVED_MERGE, HoldUnconfirmed
 from praxis.issue_spec import ClaimRefusal
 from praxis.models import marks, words
-from praxis.process import REMOTE_REJECTED, masked
+from praxis.process import REMOTE_REJECTED, failure_tail, masked
 from praxis.records import (
     COMPLEXITIES,
     DONE_REFUSAL,
@@ -377,7 +377,13 @@ def round_units(failure: object) -> list[str]:
         return units
     if _nonempty_str(failure.get("reviewer_reason")):
         return [masked(f"- {failure['reviewer_reason']}")]
-    return ["- no reviewer gave a verdict"] if failure.get("failed_reviewers") else []
+    failed = failure.get("failed_reviewers")
+    if not failed:
+        return []
+    # Each reviewer's own reason, as the runner recorded it (`<reviewer>: <code>: <detail>`), masked
+    # and bounded: "no reviewer gave a verdict" alone sent a person to the ledger to learn why.
+    reasons = [failure_tail(str(r)) for r in (cast(list[object], failed) if isinstance(failed, list) else [])]
+    return ["- no reviewer gave a verdict" + "".join(f"\n  - {r}" for r in reasons if r)]
 
 
 def bounded_rounds(rounds: list[tuple[str, list[str]]], limit: int = REVIEW_TEXT_CHARS) -> str:
