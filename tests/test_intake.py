@@ -808,12 +808,21 @@ def test_every_ready_issue_intake_does_not_claim_rests_withdrawn_with_its_reason
     assert ledger.get("tracker", 1)["stage"] == "ready"
 
 
-def tracker(*issues: dict[str, Any]) -> tuple[github.Transport, list[str]]:
+def tracker(*issues: dict[str, Any], removed: list[str] | None = None) -> tuple[github.Transport, list[str]]:
     """A ready listing that also lists and takes comments on the tracker's issues."""
     posted: list[str] = []
     read = listing(*issues)
 
     def request(method: str, path: str, data: object) -> object:
+        if method == "DELETE":
+            assert path.endswith("/labels/" + READY_LABEL)
+            if removed is not None:
+                removed.append(path)
+            number = int(path.split("/issues/", 1)[1].split("/", 1)[0])
+            for issue in issues:
+                if issue["number"] == number:
+                    issue["labels"] = [label for label in issue["labels"] if label["name"] != READY_LABEL]
+            return []
         if "/comments" in path:
             if method == "POST":
                 assert isinstance(data, dict)
@@ -872,7 +881,7 @@ def test_an_item_that_stops_with_no_retry_left_alerts_once_and_says_why_on_the_i
     (comment,) = posted
     assert "`review_rounds_exhausted`" in comment and reason in comment
     assert "- `src/app.py:3`: Empty input raises.\n  - trigger: an empty file" in comment
-    assert intake.STOP_ACTION in comment
+    assert intake.RELABEL_ACTION.format(ready_label=READY_LABEL) in comment
     assert "ghp_" not in comment and "[REDACTED]" in comment
     assert sent == ["praxis:item-stopped:tracker#1 review_rounds_exhausted"]
     assert run(config, ledger, transport)[intake.STOPPED] == {} and len(posted) == 1 and len(sent) == 1
@@ -907,6 +916,115 @@ def test_a_failed_notice_is_retried_and_its_stop_still_pages(config: intake.Conf
     assert len(posted) == 1 and "`issue_checks_missing`" in posted[0]
 
 
+def test_a_review_exhausted_stop_takes_off_the_ready_label_once_its_notice_posts(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    run(config, ledger, listing(ready()))
+    stop_for_review(ledger)
+    removed: list[str] = []
+    transport, posted = tracker(ready(), removed=removed)
+    run(config, ledger, transport)
+    stored = ledger.get("tracker", 1)
+    assert stored["stop_unlabelled"] == stored["stop_notice"] == stored["history"][-1]["at"]
+    run(config, ledger, transport)
+    assert len(removed) == len(posted) == 1
+
+
+def test_relabelling_a_review_exhausted_item_readmits_it_with_a_fresh_review_budget(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    run(config, ledger, listing(ready()))
+    stop_for_review(ledger)
+    ledger.execute("""UPDATE praxis.issue_ledger SET head_sha='old',reviewed_sha='old',pull=12,
+                   receipt='{"old":true}',chain_error=true WHERE repo='tracker' AND issue=1""")
+    transport, _ = tracker(ready())
+    run(config, ledger, transport)
+    counts = run(config, ledger, listing(ready(body=BODY.replace("Works as described.", "Works anew."))))
+    assert counts["readmitted after relabel"] == 1
+    stored = ledger.get("tracker", 1)
+    assert stored["stage"] == "ready" and stored["history"][-1]["relabelled"] is True
+    assert stored["reason"] == "readmitted after relabel"
+    assert stored["head_sha"] == stored["reviewed_sha"] == ""
+    assert stored["receipt"] == {} and stored["pull"] is None and stored["chain_error"] is False
+    assert "Works anew." in str(stored["specification"])
+    assert intake.reviews_text(stored["history"]) == ""
+    claim = ledger.claim(60)
+    assert claim is not None and claim.review_failures == ()
+
+
+def test_a_relabelled_item_gets_its_draft_attempts_again(config: intake.Config, ledger: Ledger) -> None:
+    from praxis.ledger import ATTEMPTS, COUNTED, DRAFT_ATTEMPTS, FAILURES
+
+    run(config, ledger, listing(ready()))
+    reason = "agent_job_failed: rewrite failed"
+    history = [{"stage": "needs_fix", "reason": "draft failed", "reason_code": "draft_failed"}
+               for _ in range(ATTEMPTS)]
+    history.append({"stage": "needs_fix", "reason": reason, "reason_code": "agent_job_failed",
+                    "at": "2029-12-31T23:00:00+00:00"})
+    fail(ledger, 1, reason, history)
+    assert intake.retry_spent(history)
+    transport, _ = tracker(ready())
+    run(config, ledger, transport)
+    assert run(config, ledger, listing(ready()))["readmitted after relabel"] == 1
+    assert not intake.retry_spent(ledger.get("tracker", 1)["history"])
+    budgets = ledger.execute("SELECT " + DRAFT_ATTEMPTS + " AS attempts," + FAILURES
+                             + " AS failures FROM praxis.issue_ledger", (*COUNTED, *COUNTED))[0]
+    assert budgets["attempts"] == 0 and len(budgets["failures"]) >= ATTEMPTS
+
+
+def test_a_stop_whose_label_was_never_taken_off_is_not_readmitted(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    run(config, ledger, listing(ready()))
+    stop_for_review(ledger)
+    ledger.execute("UPDATE praxis.issue_ledger SET stop_notice=history->-1->>'at',"
+                   "stop_paged=history->-1->>'at' WHERE repo='tracker' AND issue=1")
+    assert ledger.get("tracker", 1)["stop_unlabelled"] is None
+    assert run(config, ledger, listing(ready()))["already in ledger"] == 1
+    assert ledger.get("tracker", 1)["stage"] == "needs_fix"
+
+
+def test_a_failed_label_removal_is_retried_and_does_not_readmit(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    run(config, ledger, listing(ready()))
+    stop_for_review(ledger)
+    removed: list[str] = []
+    transport, posted = tracker(ready(), removed=removed)
+
+    def failing(method: str, path: str, data: dict[str, Any] | None) -> object:
+        if method == "DELETE":
+            raise github.GitHubError("HTTP 503", 503)
+        return transport(method, path, data)
+
+    for _ in range(2):
+        assert run(config, ledger, failing)[intake.STOP_NOTICE_FAILED] == 1
+        stored = ledger.get("tracker", 1)
+        assert stored["stage"] == "needs_fix"
+        assert stored["stop_notice"] is None and stored["stop_unlabelled"] is None
+    run(config, ledger, transport)
+    assert len(posted) == len(removed) == 1
+    assert run(config, ledger, listing(ready()))["readmitted after relabel"] == 1
+
+
+def test_the_withdrawn_stop_notice_does_not_ask_for_a_relabel(config: intake.Config, ledger: Ledger) -> None:
+    run(config, ledger, listing(ready()))
+    removed: list[str] = []
+    transport, posted = tracker(ready(body=BODY.replace("- `pytest -q`", "")), removed=removed)
+    run(config, ledger, transport)
+    assert len(posted) == 1 and intake.WITHDRAWN_ACTION in posted[0]
+    assert "label" not in posted[0] and not removed
+    assert ledger.get("tracker", 1)["stop_unlabelled"] is None
+
+
+def test_removing_an_absent_label_is_successful_and_quotes_the_label() -> None:
+    def absent(method: str, path: str, data: object) -> object:
+        assert method == "DELETE" and path.endswith("/labels/ready%20%2F%20work") and data is None
+        raise github.GitHubError("HTTP 404", 404)
+
+    github.unlabel(absent, TRACKER, 1, "ready / work")
+
+
 def test_the_stop_notice_lists_whole_findings_and_never_cuts_one() -> None:
     """2026-12-23: a review_rounds_exhausted notice carried only the last review, as free text cut
     mid-sentence. It lists each round's findings in their structured form (file:line, trigger, wrong
@@ -927,7 +1045,8 @@ def test_the_stop_notice_lists_whole_findings_and_never_cuts_one() -> None:
 
     history = [round_of(range(1, 3), "gemini"), round_of(range(3, 60), "claude-api")]
     comment = intake.stop_comment({"reason": "review_rounds_exhausted: review did not pass",
-                                   "code": "review_rounds_exhausted", "history": history, "marker": "m"})
+                                   "code": "review_rounds_exhausted", "history": history, "marker": "m",
+                                   "stage": "needs_fix"}, READY_LABEL)
     whole = [f"- `src/m{n}.py:{n}`: finding {n} {'x' * 120}\n  - trigger: input {n}\n"
              f"  - wrong result: result {n} is wrong" for n in range(1, 60)]
     shown = [text for text in whole if text in comment]
@@ -937,7 +1056,8 @@ def test_the_stop_notice_lists_whole_findings_and_never_cuts_one() -> None:
     omitted = len(whole) - len(shown)
     assert omitted > 0 and f"({omitted} more findings omitted)" in comment
     assert "That case is corr" not in comment
-    review = comment.split("The review rounds' findings:\n\n", 1)[1].split("\n\n" + intake.STOP_ACTION)[0]
+    action = intake.RELABEL_ACTION.format(ready_label=READY_LABEL)
+    review = comment.split("The review rounds' findings:\n\n", 1)[1].split("\n\n" + action)[0]
     assert len(review) <= REVIEW_TEXT_CHARS
 
 

@@ -216,6 +216,7 @@ ISSUE_STOPS: tuple[ReasonCode, ...] = (
     "issue_foreign_repository", "issue_acceptance_outside_pull_request", "issue_base_inputs_missing",
     "agent_job_failed", REVIEW_EXHAUSTED,
 )
+RELABEL_STOPS: tuple[ReasonCode, ...] = tuple(r for r in ISSUE_STOPS if r not in ADMISSION_REASONS)
 #: A stop older than this is not announced: it predates the notice, or its notice kept failing for a
 #: day while its alert paged.
 STOP_NOTICE_WINDOW = timedelta(days=1)
@@ -235,9 +236,12 @@ BACKOFF, BACKOFF_CAP = timedelta(minutes=15), timedelta(hours=4)
 ROUTE_HELD = 2
 #: The needs_fix reasons that never count toward an item's attempts, matched in SQL.
 NO_RETRY_SPENT = "|".join(f"({pattern})" for pattern, action in REASONS.values() if action == UNCOUNTED)
-#: The most recent recorded redesign is the start of a fresh review budget.
-REVIEW_EPOCH = ("coalesce((SELECT max(n) FROM jsonb_array_elements(history) WITH ORDINALITY e(h,n)"
-                " WHERE h->>'stage'='ready' AND h ? 'redesign_issue'),0)")
+#: Both budgets restart at a deliberate relabel; redesigns restart only reviews.
+RELABEL_EPOCH = ("coalesce((SELECT max(n) FROM jsonb_array_elements(history) WITH ORDINALITY e(h,n)"
+                 " WHERE h->>'stage'='ready' AND h ? 'relabelled'),0)")
+REVIEW_EPOCH = ("greatest(" + RELABEL_EPOCH + ",coalesce((SELECT max(n) FROM "
+                "jsonb_array_elements(history) WITH ORDINALITY e(h,n)"
+                " WHERE h->>'stage'='ready' AND h ? 'redesign_issue'),0))")
 REVIEW_FAILURE = ("(coalesce(h->'evidence','{}') ? 'review_failure' OR (NOT h ? 'reason_code' AND "
                   f"starts_with(h->>'reason','{REVIEW_REFUSED}')))")
 REVIEW_FAILURES = ("(SELECT coalesce(jsonb_agg(h->'evidence'->'review_failure' ORDER BY n),'[]'::jsonb)"
@@ -263,8 +267,8 @@ RUNNER_FAULTS = ("(SELECT coalesce(jsonb_agg(h->>'reason' ORDER BY n),'[]'::json
                  " WHERE h->>'stage' IN ('ready','needs_fix') AND coalesce(h->>'reason','') ~ %s)")
 FAILURES = ("(SELECT coalesce(jsonb_agg(h->>'reason' ORDER BY n),'[]'::jsonb) FROM "
             "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE " + COUNTED_FAILURE + ")")
-DRAFT_ATTEMPTS = ("(SELECT count(*) FROM jsonb_array_elements(history) h WHERE "
-                  + COUNTED_FAILURE + " AND NOT " + REVIEW_FAILURE + ")")
+DRAFT_ATTEMPTS = ("(SELECT count(*) FROM jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE "
+                  + COUNTED_FAILURE + " AND NOT " + REVIEW_FAILURE + " AND n>" + RELABEL_EPOCH + ")")
 LAST_FAILURE_CODE = ("(SELECT h->>'reason_code' FROM jsonb_array_elements(history) WITH ORDINALITY e(h,n)"
                      " WHERE h->>'stage'='needs_fix' AND h->>'reason'=reason ORDER BY n DESC LIMIT 1)")
 #: The lane that drafted an item's last counted failure, or NULL: the retry goes to another model.
@@ -397,7 +401,7 @@ def reviews_text(history: object) -> str:
     notice; "" for none."""
     entries = cast(list[object], history) if isinstance(history, list) else []
     epoch = max((n for n, h in enumerate(entries) if _is_dict(h) and h.get("stage") == "ready"
-                 and "redesign_issue" in h), default=-1)
+                 and ("redesign_issue" in h or "relabelled" in h)), default=-1)
     rounds: list[tuple[str, list[str]]] = []
     for h in entries[epoch + 1:]:
         if not (_is_dict(h) and h.get("stage") == "needs_fix" and _is_dict(h.get("evidence"))):
@@ -413,8 +417,11 @@ def retry_spent(history: object) -> bool:
     """Apply the attempt rule to both current and legacy failure records."""
     if not isinstance(history, list):
         return False
+    entries = cast(list[object], history)
+    epoch = max((n for n, h in enumerate(entries) if _is_dict(h) and h.get("stage") == "ready"
+                 and "relabelled" in h), default=-1)
     return sum(
-        1 for row in cast(list[object], history)
+        1 for row in entries[epoch + 1:]
         if _is_dict(row) and row.get("stage") == "needs_fix"
         and not re.search(SETUP_FAILURE, str(row.get("reason") or ""))
         and (("reason_code" in row and row["reason_code"] not in UNCOUNTED_CODES)
@@ -644,6 +651,7 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS hold jsonb NOT NULL DEF
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS pull integer;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS replacement text;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_notice text;
+ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_unlabelled text;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_paged text;
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
@@ -896,15 +904,30 @@ class Ledger:
                 THEN EXCLUDED.specification ELSE praxis.issue_ledger.specification END,
               priority=CASE WHEN praxis.issue_ledger.replacement IS NULL
                 THEN EXCLUDED.priority ELSE praxis.issue_ledger.priority END, updated_at=now(),
-              reason=CASE WHEN praxis.issue_ledger.stage<>%s THEN praxis.issue_ledger.reason
+              head_sha=CASE WHEN praxis.issue_ledger.stage='needs_fix'
+                THEN '' ELSE praxis.issue_ledger.head_sha END,
+              reviewed_sha=CASE WHEN praxis.issue_ledger.stage='needs_fix'
+                THEN '' ELSE praxis.issue_ledger.reviewed_sha END,
+              receipt=CASE WHEN praxis.issue_ledger.stage='needs_fix'
+                THEN '{}'::jsonb ELSE praxis.issue_ledger.receipt END,
+              pull=CASE WHEN praxis.issue_ledger.stage='needs_fix'
+                THEN NULL ELSE praxis.issue_ledger.pull END,
+              chain_error=CASE WHEN praxis.issue_ledger.stage='needs_fix'
+                THEN false ELSE praxis.issue_ledger.chain_error END,
+              reason=CASE WHEN praxis.issue_ledger.stage='needs_fix' THEN 'readmitted after relabel'
+                WHEN praxis.issue_ledger.stage<>%s THEN praxis.issue_ledger.reason
                 ELSE coalesce(praxis.issue_ledger.history->-1->>'held_reason','admitted again') END,
-              since=CASE WHEN praxis.issue_ledger.stage=%s THEN now() ELSE praxis.issue_ledger.since END,
+              since=CASE WHEN praxis.issue_ledger.stage IN ('needs_fix',%s)
+                THEN now() ELSE praxis.issue_ledger.since END,
               history=praxis.issue_ledger.history || jsonb_build_array(jsonb_build_object(
                 'stage',CASE WHEN praxis.issue_ledger.history->-1->>'from'='needs_fix'
                   AND praxis.issue_ledger.stage=%s THEN 'readmitted' ELSE 'ready' END,
-                'at',now(),'reason',CASE WHEN praxis.issue_ledger.engine=''
+                'at',now(),'reason',CASE WHEN praxis.issue_ledger.stage='needs_fix'
+                  THEN 'readmitted after relabel' WHEN praxis.issue_ledger.engine=''
                   THEN 'adopted legacy ready issue' WHEN praxis.issue_ledger.stage=%s
-                  THEN 'admitted again' ELSE 'specification refreshed' END))
+                  THEN 'admitted again' ELSE 'specification refreshed' END)
+                || CASE WHEN praxis.issue_ledger.stage='needs_fix'
+                  THEN '{"relabelled":true}'::jsonb ELSE '{}'::jsonb END)
             WHERE praxis.issue_ledger.holder='' AND praxis.issue_ledger.lease_until IS NULL
               AND (praxis.issue_ledger.replacement IS NULL
                    OR praxis.issue_ledger.replacement=EXCLUDED.replacement)
@@ -914,11 +937,14 @@ class Ledger:
                   OR praxis.issue_ledger.engine=%s
                      AND (praxis.issue_ledger.specification IS DISTINCT FROM EXCLUDED.specification
                           OR EXCLUDED.replacement IS NOT NULL))
-                OR praxis.issue_ledger.stage=%s AND praxis.issue_ledger.engine=%s)
+                OR praxis.issue_ledger.stage=%s AND praxis.issue_ledger.engine=%s
+                OR praxis.issue_ledger.stage='needs_fix' AND praxis.issue_ledger.engine=%s
+                  AND praxis.issue_ledger.history->-1->>'reason_code'=ANY(%s)
+                  AND praxis.issue_ledger.stop_unlabelled=praxis.issue_ledger.history->-1->>'at')
             RETURNING (xmax=0) AS inserted, history->-1->>'reason' AS reason
             """, (issue.repo, issue.issue, ENGINE, ENGINE, ENGINE, specification,
                   issue.priority, replacement, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN, WITHDRAWN,
-                  adopt_ready, ENGINE, WITHDRAWN, ENGINE))
+                  adopt_ready, ENGINE, WITHDRAWN, ENGINE, ENGINE, list(RELABEL_STOPS)))
         row = cur.fetchone()
         if row is None:
             if replacement is not None:
@@ -930,7 +956,8 @@ class Ledger:
             return ""
         if row["inserted"]:
             return "admitted"
-        return {"specification refreshed": "refreshed", "admitted again": "readmitted"}.get(
+        return {"specification refreshed": "refreshed", "admitted again": "readmitted",
+                "readmitted after relabel": "readmitted"}.get(
             row["reason"], "adopted")
 
     def withdraw(self, refused: dict[tuple[str, int], str], *, environment: str,
@@ -1016,13 +1043,15 @@ class Ledger:
                 OR stop_paged IS DISTINCT FROM history->-1->>'at')
             ORDER BY repo,issue""", (ENGINE, tracker_key, WITHDRAWN, list(ISSUE_STOPS), STOP_NOTICE_WINDOW))
 
-    def noticed(self, repo: str, issue: int, marker: str, *, paged: bool = False) -> None:
+    def noticed(self, repo: str, issue: int, marker: str, *, paged: bool = False,
+                unlabelled: bool = False) -> None:
         """Record that the stop made at `marker` was commented on its issue, or with `paged` paged,
         unless a newer entry replaced it."""
         column = "stop_paged" if paged else "stop_notice"
-        self._execute("UPDATE praxis.issue_ledger SET " + column + """=%s
+        extra = ",stop_unlabelled=%s" if unlabelled else ""
+        self._execute("UPDATE praxis.issue_ledger SET " + column + "=%s" + extra + """
             WHERE repo=%s AND issue=%s AND engine=%s AND history->-1->>'at'=%s""",
-                      (marker, repo, issue, ENGINE, marker))
+                      (marker, *((marker,) if unlabelled else ()), repo, issue, ENGINE, marker))
 
     def adopt_frozen(self, issue: Issue, *, note: str) -> str | None:
         """Adopt an old-engine row frozen at any non-terminal stage into ``ready``.

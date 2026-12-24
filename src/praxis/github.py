@@ -123,6 +123,16 @@ def http_transport(token: str, api: str = API) -> Transport:
     return send
 
 
+def unlabel(transport: Transport, repo: str, number: int, label: str) -> None:
+    """Remove a trigger label, accepting an already absent label."""
+    try:
+        path = f"/repos/{repo}/issues/{number}/labels/{urllib.parse.quote(label, safe='')}"
+        transport("DELETE", path, None)
+    except GitHubError as exc:
+        if exc.status != 404:
+            raise
+
+
 def repository_file(transport: Transport, repo: str, path: str, revision: str) -> str:
     """Read a regular UTF-8 file from the repository at a specific commit."""
     query = urllib.parse.urlencode({"ref": revision})

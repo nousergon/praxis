@@ -97,10 +97,10 @@ item-stopped:
   dedup_minutes: 1440
   action: 'Praxis stopped on this item with no retry left and posts one comment on its tracker issue
     saying why (the code, the writer''s or reviewer''s reason and the last review''s findings; a
-    `stop notice failed` count in the intake log line means the post is being retried). Rewrite or
-    split the issue and relabel it, or close it. issue_*: intake refused the issue''s own text before
-    any writer started; agent_job_failed or review_rounds_exhausted: its drafts and the agent job after
-    them failed.'
+    `stop notice failed` count in the intake log line means the notice or label removal is being retried).
+    needs_fix: Praxis takes off the ready label. Rewrite or split the issue, then add the label again:
+    that starts a new attempt with a fresh review budget. withdrawn: edit the issue so it meets the
+    issue contract; Praxis takes it again on its next pass.'
   unmeasured_action: Intake did not judge the tracker listing this tick (an error, an unreadable
     tracker or frozen path list); read the praxis-tick intake log line and restore it, since until
     then a stopped item cannot page.
