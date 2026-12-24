@@ -130,8 +130,14 @@ item's specification or the operator's configuration:
   the specification before the refile path.
 - `out_of_scope_files`: the draft changed files outside the issue's Files. The reason lists them, and
   the item stops for an agent rewrite so the rewritten specification declares the real edit surface.
+- `rubric_incomplete`: a draft that changed files did not end with its typed change answer
+  (`records.ChangeAnswer`), or did not answer every line of the fleet review rubric
+  (`nousergon_lib.review_rubric`) with a passing status and evidence. Nothing is pushed, and another
+  model drafts the item. The landing step refuses with the same code when the pull request body,
+  the commit message followed by the rendered `yaml` rubric block (`records.pull_body`), fails
+  `nousergon_lib.pr_rubric`'s check: no pull request is opened without its block.
 - `untouched_files`: the draft left a file the issue lists unchanged (a deletion counts as a change)
-  and its answer gave no `UNTOUCHED: <path>: <reason>` line for it. Checked after the draft, before the
+  and its change answer (`records.ChangeAnswer`) gave no reason for it under `untouched`. Checked after the draft, before the
   gate and review. It is counted, and another model drafts the item, told to finish every listed file
   or say why it is untouched. A stated reason passes to the reviewer, who judges it.
 - `review_rounds_exhausted` stops the original item once its failed review rounds reach the

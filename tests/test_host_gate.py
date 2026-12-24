@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from adapter_support import GREEN_DOCUMENT, Repository, payload
+from adapter_support import GREEN_DOCUMENT, Repository, drafting, payload
 from adapter_support import repository as repository
 from test_host import CONFIG, FakeMetrics, run_slot, served, write
 from test_runner_ledger import DSN, READY
@@ -647,10 +647,10 @@ def test_a_draft_with_a_new_type_error_is_sent_back_to_its_writer_before_review(
     adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
         "import sys; from pathlib import Path; fixed = Path('example.txt').read_text() == 'fixed'; "
         f"print({GREEN_DOCUMENT!r} if fixed else {out.strip()!r}); sys.exit(not fixed)"]
-    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+    adapter.models["codex"]["draft_argv"] = drafting(
         "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
         f"Path({str(prompts)!r}).open('a').write(prompt + '\\0'); "
-        "Path('example.txt').write_text('fixed' if 'gate is red on them' in prompt else 'after\\n')"]
+        "Path('example.txt').write_text('fixed' if 'gate is red on them' in prompt else 'after\\n')")
 
     def reviewed(_payload: dict[str, Any]) -> dict[str, Any]:
         pytest.fail("a draft reached review from the draft step")

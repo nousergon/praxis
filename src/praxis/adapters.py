@@ -91,6 +91,8 @@ from praxis.records import (
     GATE_OUTCOMES,
     REJECTED_DRAFTS,
     REPORT_LINE,
+    RUBRIC_INCOMPLETE,
+    ChangeAnswer,
     CommitIdentity,
     DoneCheck,
     DoneClaim,
@@ -110,7 +112,11 @@ from praxis.records import (
     ReviewVerdict,
     TestOutcome,
     json_lines,
+    landable,
+    pull_body,
+    pushed_draft,
     refusal,
+    rubric_block,
     validated,
 )
 from praxis.run import unproven
@@ -160,9 +166,8 @@ EDIT_SURFACE = ("Change only these files. A change to any other file, including 
 #: reason, which the reviewer judges (`untouched`). 2026-12-24: an issue listed two modules and their
 #: tests to delete; the draft changed one README line, passed review and closed the issue.
 UNTOUCHED = ("Change every file listed above; a deletion counts as a change. For a listed file you "
-             "leave unchanged, end your answer with one line `UNTOUCHED: <path>: <reason>` saying why; "
-             "a listed file left unchanged without one fails the draft.\n")
-UNTOUCHED_LINE = re.compile(r"(?mi)^[\s`*>-]*UNTOUCHED:[ \t]*`?([^`\s]+?)`?[ \t]*:[ \t]*(\S.*?)[\s`*]*$")
+             "leave unchanged, name it in your change answer's `untouched` with why; a listed file left "
+             "unchanged and not named there fails the draft.\n")
 #: The refusal of a draft that left a listed file untouched with no stated reason, and its fix.
 UNTOUCHED_FIX = "finish every listed file or say why it is untouched"
 BASE_FILES = "Read these base files for the code the change calls; do not change them:\n"
@@ -171,13 +176,26 @@ GATE = ("When you finish, the runner commits your changes and runs the repositor
 #: The paths the runner cannot push (the operator's `unpushable` prefixes, e.g. its token holds no
 #: workflows permission): told before the task, and a change under one is refused before any push.
 UNPUSHABLE = "Never change files under these paths; the runner cannot push them:\n"
-#: The drafter's structured answers' JSON Schemas (`records.DoneClaim`, `records.Proposal`), told in
-#: the prompt: one home for each shape.
+#: The drafter's structured answers' JSON Schemas (`records.ChangeAnswer`, `records.DoneClaim`,
+#: `records.Proposal`), told in the prompt: one home for each shape.
+CHANGE_SCHEMA = json.dumps(ChangeAnswer.model_json_schema(), separators=(",", ":"))
 DONE_SCHEMA = json.dumps(DoneClaim.model_json_schema(), separators=(",", ":"))
 PROPOSAL_SCHEMA = json.dumps(Proposal.model_json_schema(), separators=(",", ":"))
 #: The shipped review verdict schema (`records.ReviewVerdict`), given to an `events` (codex exec)
 #: reviewer as its structured-output schema (`native_call`).
 REVIEW_SCHEMA = str(resources.files("praxis") / "review_verdict.schema.json")
+#: A drafter that changed files answers the fleet review rubric for its change (`records.ChangeAnswer`),
+#: and the pull request body carries the answers (`records.pull_body`), so the fleet's rubric check
+#: passes on every pull request Praxis opens. The lines and statuses are `nousergon_lib.review_rubric`'s.
+CHANGE = ("If you change files, your whole final answer is one JSON object, nothing before or after it, "
+          "matching this JSON Schema: " + CHANGE_SCHEMA + "\nIn `rubric`, answer every line of the review "
+          "rubric below for your change, by its id, with a status and evidence (words that say where to see "
+          "it, or why the line cannot apply). Only a passing status is accepted: finish the work a line "
+          "needs before you answer. The statuses:\n"
+          + "".join(f"- `{status.name}`: {status.meaning}\n"
+                    for status in review_rubric.STATUSES if status.passes)
+          + "The rubric:\n"
+          + "".join(f"- {line.id} {line.title}. {line.text}\n" for line in review_rubric.LINES))
 #: The reviewer's view of the listed files a draft left unchanged: each with the drafter's reason.
 UNTOUCHED_REVIEW = ("Listed files this diff leaves unchanged, each with the drafter's stated reason; a "
                     "reason that does not hold under the acceptance is a finding: ")
@@ -611,9 +629,12 @@ def no_change_line(answer: str) -> tuple[str, str]:
 
 
 def untouched(answer: str, files: list[str], changed: set[str]) -> tuple[dict[str, str], list[str]]:
-    """Pure. The listed files the draft left unchanged: each one's stated reason from the answer's last
-    `UNTOUCHED:` line naming it, masked and bounded, and those with none, in listed order."""
-    stated = {path: failure_tail(why) for path, why in UNTOUCHED_LINE.findall(answer or "")}
+    """Pure. The listed files the draft left unchanged: each one's stated reason from its change answer's
+    `untouched` (`records.ChangeAnswer`), masked and bounded, and those with none, in listed order. An
+    answer that is not a change answer states none."""
+    change = drafter_answer(answer or "")
+    reasons = change.untouched if isinstance(change, ChangeAnswer) else {}
+    stated = {path: failure_tail(why) for path, why in reasons.items()}
     left = [path for path in files if path not in changed]
     return ({path: stated[path] for path in left if stated.get(path)},
             [path for path in left if not stated.get(path)])
@@ -681,18 +702,18 @@ def proposal_issue(item: ProposedIssue, repo: str, source_exists: Callable[[str]
     return {"title": title.strip(), "body": body, "record": record.model_dump(mode="json")}
 
 
-def drafter_answer(answer: str) -> DoneClaim | Proposal | str:
-    """A drafter's whole final answer as its structured contract (`records.DRAFTER_ANSWER`: a done
-    claim or a proposal), parsed only by `validate_json`, or why it is not one. Nothing is searched
-    for inside the answer: a claim wrapped in prose or a fence is refused."""
+def drafter_answer(answer: str) -> ChangeAnswer | DoneClaim | Proposal | str:
+    """A drafter's whole final answer as its structured contract (`records.DRAFTER_ANSWER`: a change's
+    rubric, a done claim or a proposal), parsed only by `validate_json`, or why it is not one. Nothing
+    is searched for inside the answer: a claim wrapped in prose or a fence is refused."""
     try:
         return DRAFTER_ANSWER.validate_json(answer)
     except ValidationError as error:
-        return "the answer is not one done claim or proposal: " + refusal(error)
+        return "the answer is not one change, done claim or proposal: " + refusal(error)
 
 
 def missing_draft_reason(answer: str) -> str:
-    if no_change_line(answer)[0] or not isinstance(drafter_answer(answer), str):
+    if no_change_line(answer)[0] or isinstance(drafter_answer(answer), DoneClaim | Proposal):
         return ""
     return NO_REASON
 
@@ -1303,10 +1324,11 @@ class GitAdapters:
     def resume(self, payload: dict[str, Any], retry: dict[str, Any]) -> dict[str, Any] | None:
         """The pushed draft whose last review step gave no valid verdict (`run.ReviewUnavailable`),
         checked out again at its recorded head for review, with no model call; None, so it is drafted
-        anew, when its branch no longer holds that head."""
+        anew, when its branch no longer holds that head or its record lacks a field landing reads
+        (`records.landable`: a record from before the rubric resumes into a landing that must refuse)."""
         head, branch = retry.get("head"), retry.get("branch")
         if not isinstance(head, str) or not SHA.fullmatch(head) or not isinstance(branch, str) \
-                or not branch.startswith("praxis/"):
+                or not branch.startswith("praxis/") or not landable(retry):
             return None
         repo, tree = self.context(payload)
         if tree.exists():
@@ -1317,9 +1339,9 @@ class GitAdapters:
         self.git(repo, "fetch", "origin", ref)
         tree.parent.mkdir(parents=True, exist_ok=True)
         self.git(repo, "worktree", "add", "--detach", str(tree), head)
-        return {"head": head, "branch": branch, "base": retry.get("base"), "target": retry.get("target"),
-                "family": retry.get("family"), "gated_tests": retry.get("gated_tests") or [],
-                **({"untouched": retry["untouched"]} if _is_dict(retry.get("untouched")) else {})}
+        # Everything review and landing read of the pushed draft, as its review step persisted it.
+        return {"head": head, "family": retry.get("family"), "base": None, "target": None,
+                **pushed_draft(retry), "branch": branch, "gated_tests": retry.get("gated_tests") or []}
 
     def draft(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Every drafter, one contract: the model drafts, the runner commits and runs the route's
@@ -1389,7 +1411,7 @@ class GitAdapters:
                       + bullets(BASE_FILES, payload["specification"].get("inputs"))
                       + bullets(UNPUSHABLE, list(unpushable))
                       + bullets(GATE, [gate_line(route["check"], base)])
-                      + NO_CHANGE
+                      + CHANGE + NO_CHANGE
                       + self.earlier(name, failures, payload.get("review_failures")) + drafts)
             prompt += json.dumps(payload["specification"])
             told = prompt + CLI_GATE if spec["transport"] == "cli" and not job else prompt
@@ -1469,6 +1491,20 @@ class GitAdapters:
             why = (f"spec_blocked: proposal: {wrong}" if wrong else
                    why or "an agent job changed files") + note
             return {"drafted": False, "pushed": False, "reason": why, "family": family}
+        rubric: dict[str, Any] = {}
+        if not why:
+            # A draft that changed files answers the review rubric its pull request carries.
+            change = drafter_answer(answer)
+            public = payload["repo"] in (self.config.get("public_repos") or [])
+            # The evidence is the model's own text, and a public repository's pull request shows it.
+            if (isinstance(change, ChangeAnswer) and public
+                    and (leak := sent(rubric_block(change.rubric), self.config))):
+                why = f"{RUBRIC_INCOMPLETE}: the rubric evidence fails the publication check ({leak})"
+            elif isinstance(change, ChangeAnswer):
+                rubric = change.model_dump()["rubric"]
+            else:
+                why = f"{RUBRIC_INCOMPLETE}: " + (change if isinstance(change, str) else
+                                                   f"a {change.action} answer for a draft that changed files")
         if not why and self.commit_draft(tree, base, payload, route) == base:
             why = "draft produced no commit"
         refused: dict[str, GateReasonCode] = {}
@@ -1500,7 +1536,8 @@ class GitAdapters:
         # A listed file left unchanged reached here only with the drafter's reason: the reviewer judges it.
         stated, _ = untouched(answer, files, self.changed_paths(tree, base))
         return {"head": head, "base": base, "branch": branch, "target": target, "family": family,
-                "gated_tests": self.gated_tests, **({"untouched": stated} if stated else {})}
+                "gated_tests": self.gated_tests, "rubric": rubric,
+                **({"untouched": stated} if stated else {})}
 
     def done_evidence(self, tree: Path, base: str, claim: DoneClaim) -> tuple[dict[str, Any], str]:
         """Deterministic. A done claim (`records.DoneClaim`) checked at the base itself: its locations
@@ -1956,7 +1993,10 @@ class GitAdapters:
                         reason="the landing route changed since the draft; draft again")
         lines = landing_red_lines(payload["specification"].get("marks"), found)
         message = commit_message(payload, route)
-        body = message + ("\n" + trailer(lines) if lines else "")
+        try:
+            body = pull_body(message + ("\n" + trailer(lines) if lines else ""), payload.get("rubric"))
+        except ValueError as exc:
+            return dict(head=payload["head"], landed=False, pushed=False, target=target, reason=str(exc))
         transport = self.github_transport()
         opened = open_pull_request(
             transport, repo=payload["repo"], head=payload["branch"], base=target,
