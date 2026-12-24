@@ -391,3 +391,29 @@ def test_no_published_pattern_ends_a_value_with_dollar(name: str) -> None:
     ECMA-262's does not, so a published pattern ends a value at `records.END` instead."""
     text = files("praxis").joinpath(name).read_text()
     assert all("$" not in pattern for pattern in re.findall(r'"pattern": "((?:[^"\\]|\\.)*)"', text))
+
+
+def test_every_host_config_key_is_classified() -> None:
+    """A key a running worker would read differently after a reload than at its start must say so:
+    every key of the host configuration, and of each section `APPLY` classifies key by key, is
+    either reloadable or restart-only, so a new key fails here until it chooses."""
+    from typing import get_type_hints
+
+    from praxis.records import APPLY, HostConfigSpec
+
+    hints = get_type_hints(HostConfigSpec)
+    assert set(APPLY) == set(hints)
+    for key, how in APPLY.items():
+        if isinstance(how, str):
+            assert how in {"reload", "restart"}, key
+        else:
+            assert set(how) == set(get_type_hints(hints[key])), key
+            assert set(how.values()) <= {"reload", "restart"}, key
+
+
+def test_a_change_to_a_key_no_class_names_is_restart_only() -> None:
+    """Unknown is never reloadable: a key outside `APPLY` is a restart."""
+    from praxis.records import config_changes
+
+    assert config_changes({"runner": {"slots": {"m": 1}}, "x": 1},
+                          {"runner": {"slots": {"m": 2}}, "x": 2}) == (["runner.slots"], ["x"])
