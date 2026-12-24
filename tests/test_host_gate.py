@@ -17,7 +17,7 @@ from typing import Any, cast
 import pytest
 from adapter_support import GREEN_DOCUMENT, Repository, drafting, payload
 from adapter_support import repository as repository
-from test_host import CONFIG, FakeMetrics, run_slot, served, write
+from test_host import CONFIG, FakeMetrics, FakeStateStore, run_slot, served, write
 from test_runner_ledger import DSN, READY
 from test_runner_ledger import ledger as ledger
 from test_spend_hold import MODELS
@@ -1021,7 +1021,7 @@ def test_a_stranded_spool_file_makes_the_host_unhealthy_and_stops_the_heartbeat(
     assert host.health(config, now=now)["drained"]  # inside the window, a pass may still drain it
     os.utime(path, (now - window - 1, now - window - 1))
     metrics = FakeMetrics()
-    state = host.beat(config, metrics, now=now)
+    state = host.beat(config, metrics, now=now, write=FakeStateStore().write)
     assert not state["healthy"] and not state["drained"] and not metrics.sent
     assert state["spool_files"] == 1 and state["oldest_spool_age_seconds"] > window
 
