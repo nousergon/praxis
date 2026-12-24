@@ -22,7 +22,14 @@ from test_spend_hold import MODELS
 from praxis import adapters, gate, host, sandbox
 from praxis import ledger as ledger_module
 from praxis.ledger import Ledger
-from praxis.process import GATE_NOT_STARTED, GATE_STARTED, CommandFailed, GateCouldNotRun, failure_summary
+from praxis.process import (
+    GATE_NOT_STARTED,
+    GATE_STARTED,
+    REGENERATED,
+    CommandFailed,
+    GateCouldNotRun,
+    failure_summary,
+)
 from praxis.records import HOST_CONFIG, GateVerdict
 from praxis.run import Runner
 
@@ -422,7 +429,8 @@ def test_a_draft_that_deletes_a_module_its_tests_still_import_is_red(
     monkeypatch.chdir(repo)
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
     document = emitted(capsys)
-    assert document["failing"] == ["pytest"] and "calc" in document["detail"]
+    # basedpyright over the whole project, as the repository's CI runs it, sees the broken import too.
+    assert document["failing"] == ["basedpyright", "pytest"] and "calc" in document["detail"]
 
 
 def test_a_deleted_module_whose_tests_have_another_name_is_still_red(
@@ -436,7 +444,7 @@ def test_a_deleted_module_whose_tests_have_another_name_is_still_red(
     release(tmp_path, monkeypatch)
     monkeypatch.chdir(repo)
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
-    assert emitted(capsys)["failing"] == ["pytest"]
+    assert emitted(capsys)["failing"] == ["basedpyright", "pytest"]
 
 
 #: A module with a type error basedpyright reports (`reportAssignmentType`) and ruff and pytest pass.
@@ -513,6 +521,32 @@ def test_a_type_error_already_in_the_repositorys_baseline_is_not_a_finding(
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
     document = emitted(capsys)
     assert document["failing"] == ["basedpyright"] and "Literal['four']" in document["detail"]
+
+
+@needs_bwrap
+def test_a_draft_that_fixes_or_deletes_a_recorded_error_regenerates_a_smaller_baseline(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The repository's CI never rewrites its baseline and fails on an entry the code no longer
+    produces, so a draft that fixed a recorded error failed CI with none. The draft step's gate run
+    (`process.REGENERATED`) writes the baseline basedpyright shrank to the errors the draft still
+    has, leaving the checkout as it was; a deleted module is checked by the whole-project run, which
+    drops its entries too."""
+    files = {**CALC_REPO, "total.py": MISTYPED, "other.py": MISTYPED}
+    repo, base = fixture_repo(tmp_path, {**files, gate.DEFAULT_BASELINE: baselined(tmp_path, files)},
+                              {"total.py": "TOTAL: int = 3\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    for name, out in (("fixed", tmp_path / "fixed"), ("deleted", tmp_path / "deleted")):
+        if name == "deleted":
+            git(repo, "checkout", "-q", "--detach", base)
+            git(repo, "rm", "-q", "total.py")
+            git(repo, "commit", "-qm", "delete")
+        monkeypatch.setenv(REGENERATED, str(out))
+        assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 0, name
+        assert emitted(capsys)["outcome"] == "green"
+        assert not git(repo, "status", "--porcelain")
+        recorded = json.loads((out / gate.DEFAULT_BASELINE).read_text())["files"]
+        assert "./total.py" not in recorded and "./other.py" in recorded, name
 
 
 def test_a_draft_that_edits_the_type_checker_configuration_or_grows_its_baseline_is_red(
