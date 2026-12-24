@@ -911,6 +911,7 @@ def test_repeated_review_faults_park_the_item_without_a_new_draft(ledger: Ledger
     row = ledger.get("example/project", 1)
     event = row["history"][-1]
     assert event["reason_code"] == needs_fix_key(row["reason"]) == "review_unavailable"
+    assert row["reason"] == f"review could not produce a verdict: 3 review steps in a row gave none at {HEAD}"
     assert event["evidence"]["review_retry"]["faults"] == REVIEW_FAULT_LIMIT
     assert event["evidence"]["invalid_verdicts"] == {"contract_refused": 1}
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
