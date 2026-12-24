@@ -1034,14 +1034,15 @@ class MetricsSpec(TypedDict):
 @with_config(CLOSED)
 class AlertCondition(TypedDict):
     """One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the
-    registered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least` or
-    `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default
+    registered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least`,
+    `below` or `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default
     every entry), or pages each one (`each`); `rest` takes the matching entries no other condition
     on the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,
     else a generic restore action: missing data is never quiet."""
     metric: Name
     above: NotRequired[float]
     at_least: NotRequired[float]
+    below: NotRequired[float]
     equals: NotRequired[str | bool | int]
     match: NotRequired[Text]
     each: NotRequired[bool]
@@ -1074,8 +1075,7 @@ METRICS: dict[str, Metric] = {
     "credential_tick": Metric("numbers"), "lane_unlanded_usd": Metric("numbers"),
     "lane_spend_stops_24h": Metric("numbers"),
     "claims_past_lease": Metric("number"), "claims_without_worker": Metric("number"),
-    "stall_minutes": Metric("number"),
-    "out_of_work_minutes": Metric("number"), "ready_low_minutes": Metric("number"),
+    "stall_minutes": Metric("number"), "completed_prev_day": Metric("number"),
     "budget_least_used_pct": Metric("number"),
     "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
     "pending_merge_armed_oldest_minutes": Metric("number"), "pending_unread_seconds": Metric("number"),
@@ -1092,21 +1092,23 @@ METRICS: dict[str, Metric] = {
     "alert_intake.open_per_key_max": Metric("number", "alerts"),
     "alert_intake.legacy_open": Metric("number", "alerts"),
 }
+#: The comparisons a condition makes, exactly one each.
+COMPARISONS = ("above", "at_least", "below", "equals")
 #: The comparisons and map selectors each shape admits.
 _SHAPE_KEYS: dict[MetricShape, frozenset[str]] = {
-    "number": frozenset({"above", "at_least"}),
-    "numbers": frozenset({"above", "at_least", "match", "each", "rest"}),
+    "number": frozenset({"above", "at_least", "below"}),
+    "numbers": frozenset({"above", "at_least", "below", "match", "each", "rest"}),
     "text": frozenset({"equals"}), "flag": frozenset({"equals"})}
 _EQUALS: dict[MetricShape, type] = {"text": str, "flag": bool}
 
 
 def _condition(spec: AlertCondition) -> AlertCondition:
-    if sum(key in spec for key in ("above", "at_least", "equals")) != 1:
-        raise ValueError("a condition compares with exactly one of above, at_least or equals")
+    if sum(key in spec for key in COMPARISONS) != 1:
+        raise ValueError("a condition compares with exactly one of above, at_least, below or equals")
     metric = METRICS.get(spec["metric"])
     if metric is None:
         raise ValueError(f"a condition names {spec['metric']}, which the measurement pass never emits")
-    extra = {"above", "at_least", "equals", "match", "each", "rest"} & set(spec) - _SHAPE_KEYS[metric.shape]
+    extra = {*COMPARISONS, "match", "each", "rest"} & set(spec) - _SHAPE_KEYS[metric.shape]
     if extra or ("equals" in spec and type(spec["equals"]) is not _EQUALS[metric.shape]):
         raise ValueError(f"a condition compares {spec['metric']}, a {metric.shape}, in a way it cannot hold")
     try:

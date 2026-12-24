@@ -465,6 +465,8 @@ def condition(**row: object) -> dict[str, object]:
     ("full", {"c": condition(metric="stall_minutes")}),
     ("full", {"c": condition(metric="chain_24h", above=0, match="(")}),
     ("full", {"c": condition(metric="intake.outcome", above=0)}),
+    ("full", {"c": condition(metric="intake.outcome", below=1)}),
+    ("full", {"c": condition(metric="stall_minutes", above=0, below=1)}),
     ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["never-declared"])}),
     ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["c"])}),
     ("full", {"a": condition(metric="stall_minutes", above=0, supersedes=["b"]),

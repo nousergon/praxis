@@ -165,20 +165,12 @@ unapproved-merge:
   action: Praxis's own identity merged a pull request Praxis held for a person (a red line, or a range
     it could not classify) with no person's approval. Open each named item's pull request, review the merged change now and
     revert it if it should not have landed, then retire or requeue the parked item.
-praxis-out-of-work:
-  metric: out_of_work_minutes
-  at_least: 60
-  supersedes:
-  - praxis-ready-low
-  dedup_minutes: 360
-  action: Nothing is ready and nothing is in flight, so Praxis is idle; file ready issues for the
-    configured routes or requeue needs_fix rows.
-praxis-ready-low:
-  metric: ready_low_minutes
-  at_least: 30
-  dedup_minutes: 360
-  action: Fewer than five items are ready to claim; the track owner files or readies more issues
-    before the queue runs out.
+praxis-below-daily-floor:
+  metric: completed_prev_day
+  below: 10
+  dedup_minutes: 1440
+  action: Praxis finished fewer than 10 items in the last sweep day. Read the praxis-metrics detail;
+    if ready supply was short, file ready issues; else fix the largest needs_fix reason class.
 praxis-stalled:
   metric: stall_minutes
   at_least: 180

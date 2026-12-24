@@ -389,44 +389,58 @@ def land(ledger: Ledger, number: int) -> None:
     ledger.advance(claim, "landed", head=head)
 
 
-def test_a_queue_with_no_ready_item_and_nothing_in_flight_pages_out_of_work(ledger: Ledger) -> None:
-    """2026-12-22: the ready queue ran empty for hours and nothing paged; then one stall condition
-    named two causes. An empty queue is its own fact, counted from the moment the last item left the
-    queue (its history), and pages `praxis-out-of-work` after an hour, silencing `praxis-ready-low`;
-    stall stays 0, since no work waits."""
-    ledger.execute(metrics.SCHEMA)
-    ledger.admit(issue(1))
-    land(ledger, 1)
-    at(ledger, 1, timedelta(minutes=61))
-    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
-    assert 60 <= cast(int, found["out_of_work_minutes"]) <= 61 and found["stall_minutes"] == 0
-    assert detail["out_of_work_minutes"].startswith("0 ready, 0 in flight")
-    paged = keys(default_conditions(), found)
-    assert "praxis-out-of-work" in paged and "praxis-ready-low" not in paged
-    assert "praxis-stalled" not in paged
-    ledger.admit(issue(2))  # work again: no longer out of work
-    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
-    assert found["out_of_work_minutes"] == 0
+def a_day_later(ledger: Ledger) -> tuple[dict[str, object], dict[str, str]]:
+    """The facts one day on, so today's stage changes are the previous complete sweep day's, under
+    the packaged daily floor."""
+    return metrics.facts(ledger, datetime.now(UTC) + timedelta(days=1), {}, {},
+                         tracker_key="example/project",
+                         daily_floor=metrics.daily_floor(default_conditions()))
 
 
-def test_three_ready_items_is_a_low_record_not_a_page(ledger: Ledger) -> None:
-    """A short queue is a record for the track owner to refill, not out of work: three ready items
-    for half an hour fire `praxis-ready-low` alone; a former tracker's ready rows are not queue."""
+def test_a_sweep_day_with_fewer_than_ten_completed_items_pages_below_daily_floor(ledger: Ledger) -> None:
+    """2026-12-24: the health measure is at least ten items completed (landed or found done) per
+    sweep day, not a full queue. Three landed and one failed attempt page `praxis-below-daily-floor`
+    the next day, the page naming short supply as the cause."""
     ledger.execute(metrics.SCHEMA)
+    for number in range(1, 5):
+        ledger.admit(issue(number))
     for number in (1, 2, 3):
+        land(ledger, number)
+    ledger.advance(_must_claim(ledger, item="example/project#4"), "needs_fix",
+                   reason="spec_blocked: the producer contract is missing")
+    found, detail = a_day_later(ledger)
+    assert found["completed_prev_day"] == 3
+    assert detail["completed_prev_day"] == "supply: only 4 admissible issues that day."
+    assert "praxis-below-daily-floor" in keys(default_conditions(), found)
+    today, _ = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
+    assert today["completed_prev_day"] == 0  # today's completions are not yet a complete day
+
+
+def test_ten_completed_items_in_a_sweep_day_meet_the_daily_floor(ledger: Ledger) -> None:
+    ledger.execute(metrics.SCHEMA)
+    for number in range(1, 11):
         ledger.admit(issue(number))
-        at(ledger, number, timedelta(minutes=31))
-    ledger.admit(issue(4))
-    at(ledger, 4, timedelta(minutes=40))
-    ledger.execute("UPDATE praxis.issue_ledger SET repo='former/tracker' WHERE issue=4")
-    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
-    assert 30 <= cast(int, found["ready_low_minutes"]) <= 31 and found["out_of_work_minutes"] == 0
-    paged = keys(default_conditions(), found)
-    assert "praxis-ready-low" in paged and "praxis-out-of-work" not in paged
-    for number in (5, 6):  # five ready: not low
+        land(ledger, number)
+    found, _ = a_day_later(ledger)
+    assert found["completed_prev_day"] == 10
+    assert "praxis-below-daily-floor" not in keys(default_conditions(), found)
+
+
+def test_a_short_day_with_ample_supply_names_the_largest_failure_reason(ledger: Ledger) -> None:
+    """With at least the floor admissible, the shortfall's cause is the day's failed attempts, by
+    their largest reason class (`needs_fix_key`), not supply."""
+    ledger.execute(metrics.SCHEMA)
+    for number in range(1, 13):
         ledger.admit(issue(number))
-    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
-    assert found["ready_low_minutes"] == 0
+    for number in (1, 2):
+        land(ledger, number)
+    for number, reason in ((3, "spec_blocked: a"), (4, "spec_blocked: b"), (5, "spec_blocked: c"),
+                           (6, "review_rounds_exhausted: three rounds refused")):
+        ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix", reason=reason)
+    found, detail = a_day_later(ledger)
+    assert found["completed_prev_day"] == 2
+    assert detail["completed_prev_day"].startswith("failures: 4 needs_fix, largest reason spec_blocked (3)")
+    assert "praxis-below-daily-floor" in keys(default_conditions(), found)
 
 
 def test_stalled_means_work_waits_and_nothing_landed(ledger: Ledger) -> None:
@@ -440,7 +454,7 @@ def test_stalled_means_work_waits_and_nothing_landed(ledger: Ledger) -> None:
     _must_claim(ledger, item="example/project#2")
     at(ledger, 2, timedelta(hours=4))
     found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
-    assert 239 <= cast(int, found["stall_minutes"]) <= 241 and found["out_of_work_minutes"] == 0
+    assert 239 <= cast(int, found["stall_minutes"]) <= 241
     assert detail["stall_minutes"].startswith("0 ready, 1 in flight")
     assert "praxis-stalled" in keys(default_conditions(), found)
 

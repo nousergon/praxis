@@ -42,7 +42,7 @@ from praxis.ledger import (
     review_text,
 )
 from praxis.process import exception_name
-from praxis.records import METRICS, AlertCondition, MetricsSpec
+from praxis.records import COMPARISONS, METRICS, AlertCondition, MetricsSpec
 from praxis.sweep_day import run_headline
 
 Row = dict[str, Any]
@@ -52,8 +52,6 @@ SEVERITY = "critical"
 #: Needs_fix codes that mean the issue's specification failed, not the draft.
 SPECIFICATION_FAILURES = ("spec_blocked", "issue_unclear")
 PROPOSAL_REVIEW_REFUSED = "proposal-review-refused"
-#: The ready queue's floor: below it for long (`ready_low_minutes`) the track owner refills it.
-READY_FLOOR = 5
 #: How many of the newest finished items the success rates cover.
 SUCCESS_WINDOW = 20
 
@@ -155,13 +153,13 @@ QUERIES = {
     "queue": """SELECT count(*) FILTER (WHERE stage='ready' AND holder='' AND lease_until IS NULL) ready,
         count(*) FILTER (WHERE """ + IN_FLIGHT.format(o="o") + """) in_flight
         FROM praxis.issue_ledger o WHERE engine=%s AND """ + OF_TRACKER,
-    #: The same two counts after each moment any item changed stage, oldest first, rebuilt from the
-    #: items' history (the one record of every stage change), so how long the queue has been empty or
-    #: short is read from the ledger, never from state the pass carries between ticks.
-    "queue_timeline": """SELECT at, sum(dr) OVER t ready, sum(dw) OVER t waiting FROM (
-          SELECT at, sum(r - coalesce(pr, 0)) dr, sum(w - coalesce(pw, 0)) dw FROM (
-            SELECT at, r, w, lag(r) OVER p pr, lag(w) OVER p pw FROM (
-              SELECT l.repo, l.issue, x.i, (x.h->>'at')::timestamptz at, (o.stage='ready')::int r,
+    #: The count of waiting work (ready or in flight) after each moment any item changed stage, oldest
+    #: first, rebuilt from the items' history (the one record of every stage change), so how long work
+    #: has waited is read from the ledger, never from state the pass carries between ticks.
+    "queue_timeline": """SELECT at, sum(dw) OVER t waiting FROM (
+          SELECT at, sum(w - coalesce(pw, 0)) dw FROM (
+            SELECT at, w, lag(w) OVER p pw FROM (
+              SELECT l.repo, l.issue, x.i, (x.h->>'at')::timestamptz at,
                 (o.stage='ready' OR """ + IN_FLIGHT.format(o="o") + """)::int w
               FROM praxis.issue_ledger l, jsonb_array_elements(l.history) WITH ORDINALITY x(h, i),
                 LATERAL (SELECT x.h->>'stage' stage, x.h->>'reason' reason) o
@@ -182,6 +180,23 @@ QUERIES = {
             OR stage='needs_fix' AND history->-1->>'stage'='needs_fix'
               AND history->-1->>'reason_code'=ANY(%s))
           ORDER BY done_at DESC NULLS LAST, updated_at DESC LIMIT %s) f""",
+    #: Items that reached `landed` or `found_done` within a window (the previous sweep day): a
+    #: failed attempt or a stop is not a completion.
+    "completed": """SELECT count(DISTINCT (l.repo, l.issue)) n
+        FROM praxis.issue_ledger l, jsonb_array_elements(l.history) h
+        WHERE l.engine=%s AND h->>'stage' IN ('landed','found_done')
+          AND (h->>'at')::timestamptz>=%s AND (h->>'at')::timestamptz<%s""",
+    #: Items admissible within a window: ready at some moment of it (a ready entry before its end
+    #: whose stretch reached its start, since no later stage entry came before the start).
+    "supply": """SELECT count(*) n FROM praxis.issue_ledger l WHERE l.engine=%s AND EXISTS (
+        SELECT 1 FROM jsonb_array_elements(l.history) WITH ORDINALITY x(h, i)
+        WHERE h->>'stage'='ready' AND (h->>'at')::timestamptz<%s AND NOT EXISTS (
+          SELECT 1 FROM jsonb_array_elements(l.history) WITH ORDINALITY y(g, j)
+          WHERE y.j>x.i AND g ? 'stage' AND (g->>'at')::timestamptz<%s))""",
+    #: Every needs_fix entry within a window, by its reason, an item's every failed attempt counted.
+    "failures": """SELECT h->>'reason' reason FROM praxis.issue_ledger l, jsonb_array_elements(l.history) h
+        WHERE l.engine=%s AND h->>'stage'='needs_fix'
+          AND (h->>'at')::timestamptz>=%s AND (h->>'at')::timestamptz<%s""",
     #: The oldest item at pending_merge, since its newest entry into that stage.
     "pending": """SELECT repo||'#'||issue item, """ + PENDING_ENTERED + """
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge' ORDER BY 2 LIMIT 1""",
@@ -325,10 +340,13 @@ def held_since(timeline: list[Row], holds: Callable[[Row], bool]) -> object:
 
 def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
           reports: Mapping[str, Mapping[str, object]], *, tracker_key: str | None = None,
-          expected_meters: Collection[str] = ()) -> tuple[dict[str, object], dict[str, str]]:
+          expected_meters: Collection[str] = (), daily_floor: float | None = None,
+          ) -> tuple[dict[str, object], dict[str, str]]:
     """The pass's facts by name, and a detail sentence for some of them. `tracker_key` is the
     configured tracker's (`issue_spec.tracker_key`; None reads every row): a former tracker's rows
-    are history, never queue."""
+    are history, never queue. `daily_floor` is the daily completion floor in force
+    (`daily_floor`): the completion fact's detail names supply as the cause when fewer items than it
+    were admissible, else the failures."""
     def rows(name: str, *params: object) -> list[Row]:
         return [{k: plain(v) for k, v in row.items()} for row in ledger.execute(QUERIES[name], params)]
 
@@ -379,23 +397,30 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     queue = rows("queue", ENGINE, tracker_key, tracker_key)[0]
     timeline = rows("queue_timeline", ENGINE, tracker_key, tracker_key)
     ready, flying = int(cast(int, queue["ready"])), int(cast(int, queue["in_flight"]))
-    # Three causes, three facts (2026-12-23: one stall condition covered an empty queue and stuck
-    # work alike). Out of work: nothing ready and nothing in flight, for this long. Short: fewer than
-    # READY_FLOOR ready, for this long. Stalled: work waits (ready or in flight) and nothing landed
-    # since the later of the newest landing and the start of this stretch of waiting work.
-    empty = held_since(timeline, lambda m: not m["waiting"]) if not ready + flying else None
-    out["out_of_work_minutes"] = minutes(now, empty) if empty else 0
-    short = held_since(timeline, lambda m: m["ready"] < READY_FLOOR) if ready < READY_FLOOR else None
-    out["ready_low_minutes"] = minutes(now, short) if short else 0
+    # Stalled: work waits (ready or in flight) and nothing landed since the later of the newest
+    # landing and the start of this stretch of waiting work. An empty or short queue is idle, not a
+    # fault: Praxis spins down without work, so nothing pages for it.
     busy = held_since(timeline, lambda m: m["waiting"]) if ready + flying else None
     out["stall_minutes"] = min(minutes(now, busy), minutes(now, waits["landed"] or busy)) if busy else 0
     queue_note = f"{ready} ready, {flying} in flight; newest landing {waits['landed'] or 'never'}."
-    detail["out_of_work_minutes"] = detail["ready_low_minutes"] = queue_note
     notes = [queue_note]
     if needs_fix:
         top = min(needs_fix, key=lambda k: (-needs_fix[k], k))
         notes.append(f"Top needs_fix reason in 24 hours: {top} ({needs_fix[top]}).")
     detail["stall_minutes"] = " ".join(notes)
+    # The previous complete sweep day's completions, and the cause a page names: too few admissible
+    # items (supply), else the day's failed attempts and their largest reason class.
+    prev = ledger.calendar.bounds(day - timedelta(days=1))
+    out["completed_prev_day"] = rows("completed", ENGINE, *prev)[0]["n"]
+    supply = cast(int, rows("supply", ENGINE, prev[1], prev[0])[0]["n"])
+    failed = Counter(needs_fix_key(str(r["reason"])) for r in rows("failures", ENGINE, *prev))
+    if daily_floor is not None and supply < daily_floor:
+        detail["completed_prev_day"] = f"supply: only {supply} admissible issues that day."
+    else:
+        top = min(failed, key=lambda k: (-failed[k], k)) if failed else None
+        detail["completed_prev_day"] = (f"failures: {failed.total()} needs_fix, largest reason "
+                                        + (f"{top} ({failed[top]})" if top else "none")
+                                        + f"; {supply} admissible issues that day.")
     for name, query in (("pending_merge_oldest_minutes", "pending"),
                         ("pending_merge_armed_oldest_minutes", "pending_armed")):
         out[name] = 0
@@ -528,7 +553,7 @@ def evaluate(conditions: Mapping[str, AlertCondition], found: Mapping[str, objec
         for subject, reading, listed in subjects:
             if meets(rule, reading):
                 bound = next(f"{k.replace('_', ' ')} {v}" for k, v in rule.items()
-                             if k in ("above", "at_least", "equals"))
+                             if k in COMPARISONS)
                 text = f" {detail[metric]}" if metric in detail else ""
                 what = f"{metric} is {reading}{listed} ({bound}).{text}"
                 fired[name, subject] = page(name, subject, rule, link, what, rule["action"])
@@ -557,7 +582,11 @@ def meets(rule: AlertCondition, value: object) -> bool:
     if not number(value):
         return False
     measured = float(cast(float, value))
-    return measured > rule["above"] if "above" in rule else measured >= rule.get("at_least", float("inf"))
+    if "above" in rule:
+        return measured > rule["above"]
+    if "below" in rule:
+        return measured < rule["below"]
+    return measured >= rule.get("at_least", float("inf"))
 
 
 def page(name: str, subject: str, rule: AlertCondition, link: str, what: str, action: str) -> Row:
@@ -580,7 +609,7 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
         _INSTALLED.append(True)
     ledger.execute(RUN_MEASURES, (ENGINE,))
     found, detail = facts(ledger, now, meters, reports, tracker_key=tracker_key,
-                          expected_meters=expected_meters or ())
+                          expected_meters=expected_meters or (), daily_floor=daily_floor(conditions))
     fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
              for row in evaluate(conditions, found, detail, spec["link"], expected_meters=expected_meters)]
     record(ledger, now, found)
@@ -591,6 +620,13 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
     if refused:
         raise undelivered(refused, len(fired))
     return {"conditions": len(fired), "alerts": [row["key"] for row in fired]}
+
+
+def daily_floor(conditions: Mapping[str, AlertCondition]) -> float | None:
+    """Pure. The highest daily completion floor in force (a `below` condition on
+    `completed_prev_day`), or None: the threshold lives only in the conditions."""
+    return max((rule["below"] for rule in conditions.values()
+                if rule["metric"] == "completed_prev_day" and "below" in rule), default=None)
 
 
 def undelivered(refused: Mapping[str, str], fired: int) -> RuntimeError:
