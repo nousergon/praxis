@@ -3,7 +3,7 @@ no way to the database."""
 import json
 from collections.abc import Callable
 from datetime import date, datetime
-from typing import Any
+from typing import Any, cast
 
 from praxis.ledger import Ledger, code
 
@@ -13,10 +13,16 @@ FOUND = ("verdict", "family", "passed", "gate_reason_code", "gate_refusal")
 _WRITTEN: list[date] = []
 
 
-def decision(step: dict[str, Any]) -> dict[str, object]:
+def fields(value: object) -> dict[str, Any]:
+    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
+
+
+def decision(entry: object) -> dict[str, object]:
     """Pure. Fields by name, and only codes, times and yes or no: a reason in words can quote a branch, which
-    is named after the claim's token, and evidence holds receipts. What is added to a step later stays out."""
-    evidence: dict[str, object] = step.get("evidence") or {}
+    is named after the claim's token, and evidence holds receipts. What is added to a step later stays out.
+    A former tracker's entry can hold text where Praxis writes an object: it stays in its place, with the
+    fields that can be read."""
+    step, evidence = fields(entry), fields(fields(entry).get("evidence"))
     # An entry is not always a stage: a host's qualification report is an `event`.
     found: dict[str, object] = {key: step.get(key) for key in ("stage", "event", "at", "reason_code")}
     if found["stage"] == "needs_fix" and not found["reason_code"]:
