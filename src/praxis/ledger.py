@@ -249,7 +249,8 @@ NEVER_COUNTED: tuple[ReasonCode, ...] = ("review_unavailable",)
 #: The needs_fix reasons that never count toward an item's attempts, matched in SQL.
 NO_RETRY_SPENT = "|".join(f"({pattern})" for name, (pattern, action) in REASONS.items()
                           if action == UNCOUNTED or name in NEVER_COUNTED)
-#: A relabel starts both budgets; a redesign starts only the review budget.
+#: A relabel starts both budgets. A ready entry carrying `redesign_issue` (older history, from when an
+#: exhausted review budget opened a redesign issue) started only the review budget; it is still read.
 RELABEL_EPOCH = ("coalesce((SELECT max(n) FROM jsonb_array_elements(history) WITH ORDINALITY e(h,n)"
                  " WHERE h->>'stage'='ready' AND h ? 'relabelled'),0)")
 REVIEW_EPOCH = ("greatest(" + RELABEL_EPOCH + ",coalesce((SELECT max(n) FROM "
@@ -431,9 +432,9 @@ def review_text(failure: object) -> str:
 
 
 def reviews_text(history: object) -> str:
-    """Pure. Every failed review round of an item's current budget (since its last redesign or relabel,
-    as `REVIEW_EPOCH` counts them) with its whole findings (`bounded_rounds`): the tracker's stop
-    notice; "" for none."""
+    """Pure. Every failed review round of an item's current budget (since its last relabel, or a
+    recorded redesign in older history, as `REVIEW_EPOCH` counts them) with its whole findings
+    (`bounded_rounds`): the tracker's stop notice; "" for none."""
     entries = cast(list[object], history) if isinstance(history, list) else []
     epoch = max((n for n, h in enumerate(entries) if _is_dict(h) and h.get("stage") == "ready"
                  and ("redesign_issue" in h or "relabelled" in h)), default=-1)
@@ -1941,38 +1942,10 @@ class Ledger:
               AND reason IS DISTINCT FROM %s
             """, (reason, row["repo"], row["issue"], ENGINE, row["claim_token"], reason))
 
-    def open_redesign(self, open_issue: Callable[[str, int, int], int], *, token: str = "",
-                      tracker_key: str | None = None) -> None:
-        """Deliver one recorded redesign request. Serialize delivery and keep failed requests pending.
-        With `tracker_key`, only that tracker's: a former tracker's request is history (`claim`)."""
-        with self._cursor() as cursor:
-            cursor.execute("""
-                SELECT repo,issue,""" + REVIEW_EPOCH + """ AS epoch FROM praxis.issue_ledger
-                WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
-                  AND history->-1->>'reason_code'=%s AND NOT history->-1->'evidence' ? 'redesign_issue'
-                  AND (%s='' OR claim_token=%s) AND (%s::text IS NULL OR repo=%s)
-                ORDER BY updated_at,repo,issue LIMIT 1 FOR UPDATE SKIP LOCKED
-                """, (ENGINE, REVIEW_EXHAUSTED, token, token, tracker_key, tracker_key))
-            row = cursor.fetchone()
-            if row is None:
-                return
-            try:
-                issue = open_issue(row["repo"], row["issue"], row["epoch"])
-            except (RuntimeError, ValueError, OSError) as exc:
-                evidence = {"redesign_error": type(exc).__name__}
-            else:
-                evidence = {"redesign_issue": issue}
-            cursor.execute("""
-                UPDATE praxis.issue_ledger SET
-                  history=jsonb_set(history,'{-1,evidence}',
-                    ((history->-1->'evidence') - 'redesign_error'::text) || %s::jsonb),
-                  chain_error=%s,updated_at=now()
-                WHERE repo=%s AND issue=%s
-                """, (Json(evidence), "redesign_error" in evidence, row["repo"], row["issue"]))
-
     def refresh_adopted(self, repo: str, pull: int, previous: str, head: str, *,
-                        pending_token: str | None = None, redesign_issue: int | None = None) -> int:
-        """Requeue a changed head. Only a recorded redesign starts a fresh review budget."""
+                        pending_token: str | None = None) -> int:
+        """Requeue a changed head. An item whose review rounds are exhausted stays parked for a
+        person: a new head starts no fresh review budget."""
         if not SHA.fullmatch(head) or not SHA.fullmatch(previous) or head == previous:
             raise ValueError("adopted refresh requires a new exact head")
         rows = self._execute("""
@@ -1982,23 +1955,18 @@ class Ledger:
                 head_sha='',reviewed_sha='',receipt='{}',pull=NULL,done_at=NULL,chain_error=false,
                 updated_at=now(),since=now(),history=history || jsonb_build_array(jsonb_build_object(
                    'stage','ready','at',now(),'reason','adopt_refreshed','reason_code','adopt_refreshed',
-                   'head',%s::text,'run',claim_token)
-                  || CASE WHEN %s::int IS NULL THEN '{}'::jsonb
-                          ELSE jsonb_build_object('redesign_issue',%s::int) END)
+                   'head',%s::text,'run',claim_token))
               WHERE repo=%s AND issue=%s AND engine=%s AND holder='' AND lease_until IS NULL
                 AND specification->'adopt'->>'head'=%s
                 AND (stage='needs_fix' AND %s::text IS NULL OR stage='pending_merge' AND claim_token=%s)
-                AND CASE WHEN %s::int IS NULL THEN history->-1->>'reason_code' IS DISTINCT FROM %s
-                         ELSE history->-1->>'reason_code'=%s
-                              AND history->-1->'evidence'->>'redesign_issue'=%s::text END
+                AND history->-1->>'reason_code' IS DISTINCT FROM %s
               RETURNING claim_token),
             recorded AS (
               UPDATE praxis.runs SET outcome='adopt_refreshed',reason='adopt_refreshed',updated_at=now(),
                 ended_at=coalesce(ended_at,now()) WHERE run_id IN (SELECT claim_token FROM refreshed))
             SELECT claim_token FROM refreshed
-            """, (head, head, redesign_issue, redesign_issue, repo, pull, ENGINE, previous,
-                  pending_token, pending_token, redesign_issue, REVIEW_EXHAUSTED, REVIEW_EXHAUSTED,
-                  redesign_issue))
+            """, (head, head, repo, pull, ENGINE, previous, pending_token, pending_token,
+                  REVIEW_EXHAUSTED))
         return len(rows)
 
     def _history(self, repo: str, issue: int, token: str) -> object:
