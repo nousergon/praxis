@@ -615,6 +615,31 @@ INDEX_UNREACHABLE = re.compile(
 UNRESOLVABLE = re.compile(r"No solution found when resolving dependencies")
 
 
+#: A URL as it may be shown in a finding: scheme, host and path, never userinfo, query or fragment.
+URL_IN_TEXT = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"<>]+", re.IGNORECASE)
+
+
+def bare_url(url: str) -> str:
+    """Pure. `url` without what may carry a credential (userinfo, query, fragment): a draft may pin
+    a short-lived signed address, so its signature never reaches a recorded finding."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "") + (f":{parts.port}" if parts.port else "")
+    except ValueError:
+        return "<unparsable URL>"
+    return urllib.parse.urlunsplit((parts.scheme, host, parts.path, "", ""))
+
+
+def fetch_failure(exc: BaseException) -> str:
+    """Pure. Why a fetch failed, by type and status only, never the exception's own text (which can
+    echo the address it was asked for): `HTTPError 503`, `URLError (gaierror)`, `TimeoutError`."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTPError {exc.code}"
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
+        return f"URLError ({type(exc.reason).__name__})"
+    return type(exc).__name__
+
+
 class DependencyRefused(ValueError):
     """Dependency data in the draft the gate will not fetch: not a PEP 508 requirement, or a URL
     that is not https and pinned by `#sha256=`; or requirements that do not resolve on a reachable
@@ -670,7 +695,8 @@ def requirement(text: object) -> Requirement:
     try:
         req = Requirement(str(text))
     except InvalidRequirement as exc:
-        raise DependencyRefused(f"not a requirement specifier: {str(text)[:200]!r}") from exc
+        raise DependencyRefused("not a requirement specifier: "
+                                f"{URL_IN_TEXT.sub(lambda m: bare_url(m[0]), str(text))[:200]!r}") from exc
     if req.url is not None:
         parts = urllib.parse.urlsplit(req.url)
         if parts.scheme != "https" or not PIN.fullmatch(parts.fragment):
@@ -761,9 +787,9 @@ def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes],
             body = get(address)
         except (OSError, ValueError, http.client.HTTPException) as exc:
             if not base:
-                why = f"{type(exc).__name__}: {exc}"[:300]
-                raise DependencyRefused(f"{req.name}: the source archive the draft declares at {address} "
-                                        f"could not be fetched: {why}") from exc
+                raise DependencyRefused(
+                    f"{req.name}: the source archive the draft declares at {bare_url(address)} could not "
+                    f"be fetched: {fetch_failure(exc)}") from exc
             raise GateCouldNotRun(f"source archive for {req.name} could not be fetched: {type(exc).__name__}",
                                   "gate_index_unreachable" if unreachable(exc) else "gate_step_failed",
                                   step="tests") from exc

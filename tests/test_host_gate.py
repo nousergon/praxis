@@ -316,7 +316,7 @@ def test_a_draft_declared_source_that_does_not_resolve_is_the_drafters_red_findi
     assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 1
     document = emitted(capsys)
     assert (document["failed_step"], document["failing"]) == ("tests", ["dependency data"])
-    assert typo.split("#")[0] in document["detail"] and "Name or service not known" in document["detail"]
+    assert typo.split("#")[0] in document["detail"] and "URLError (gaierror)" in document["detail"]
     # The base's own URL at a changed pin is a URL the draft chose, as is any an archive it chose declares.
     with pytest.raises(gate.DependencyRefused, match="the draft declares"):
         gate.fetch_plan({"project": {"name": "calc", "dependencies": [f"srcdep @ {SOURCE_URL[:-1]}1"]}},
@@ -1005,3 +1005,25 @@ def test_a_stranded_spool_file_makes_the_host_unhealthy_and_stops_the_heartbeat(
     state = host.beat(config, metrics, now=now)
     assert not state["healthy"] and not state["drained"] and not metrics.sent
     assert state["spool_files"] == 1 and state["oldest_spool_age_seconds"] > window
+
+
+def test_a_signed_source_url_never_reaches_a_finding_with_its_signature() -> None:
+    """2026-12-24 review: a draft may pin a private archive by a short-lived signed HTTPS address; a
+    transient HTTP error put the whole address, query string included, into the recorded red
+    finding. A finding shows a URL by scheme, host and path only, and a failure by type and status,
+    never the exception's text."""
+    signed = "https://user:pw@files.example.org/pkg/srcdep-1.0.tar.gz?X-Signature=secret&exp=9"
+    pin = "#sha256=" + "0" * 64
+
+    def refuse(_address: str) -> bytes:
+        raise urllib.error.HTTPError(_address, 503, f"unavailable: {_address}", Message(), None)
+
+    with pytest.raises(gate.DependencyRefused) as raised:
+        gate.fetch_plan({"project": {"name": "calc", "dependencies": [f"srcdep @ {signed}{pin}"]}},
+                        Path("/nonexistent"), get=refuse)
+    text = str(raised.value)
+    assert "https://files.example.org/pkg/srcdep-1.0.tar.gz" in text and "HTTPError 503" in text
+    assert not any(part in text for part in ("secret", "X-Signature", "user:pw", "exp=9"))
+    with pytest.raises(gate.DependencyRefused) as malformed:
+        gate.requirement(f"srcdep @@ {signed}")
+    assert "secret" not in str(malformed.value)
