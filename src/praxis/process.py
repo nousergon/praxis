@@ -290,6 +290,12 @@ STEP_SECONDS_MAX = 3600
 #: environment variable, not an argument, so an operator's own gate command and a drafter running
 #: the gate line it was told never see it.
 REGENERATED = "PRAXIS_REGENERATED"
+#: The environment variable that carries a landing gate run's id from the step that starts it to
+#: the gate: its `test_gate_runs` row and its one `gate_run` line both carry it, so a gate killed
+#: at the step's deadline, which writes neither, leaves the step to write both under the same id
+#: (`adapters.GitAdapters.killed_gate`), and two gates in one step never share one. 2026-12-24: a
+#: killed gate's line carried the draft step's id and joined no gate-run record.
+GATE_RUN_ID = "PRAXIS_GATE_RUN_ID"
 #: Seconds of a draft step kept for the adapter's closing work (commit, gate, push) after the
 #: draft deadline, and before the runner's kill (STEP_END) at which every child is cut so the
 #: adapter still writes its answer and exits. Each is at most its share of a short step

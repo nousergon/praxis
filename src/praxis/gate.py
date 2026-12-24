@@ -1225,7 +1225,7 @@ def run_record(
 
 
 def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenerated: Path | None = None,
-          ) -> Json:
+          run_id: str | None = None) -> Json:
     """A routed repository's landing gate on this host, run in the draft's worktree: its one gate
     document (`exit_status` gives the command's status). Its steps are the route gate's `steps`
     (`GateRunner.run`), after one of the host's permits, and it writes GATE_STARTED once it holds a
@@ -1239,8 +1239,12 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
     `gate_run` line on stderr with them (`process.gate_run_fields`), keyed by its row's run id, which
     its watcher passes to the host's journal (`adapters.GateWatch`), so the journal shows where a
     run's time went, a review's reproduction included. Each phase also says on stderr as it starts
-    and ends (`process.GATE_PHASE`), for a run killed before its document."""
+    and ends (`process.GATE_PHASE`), for a run killed before its document. The run's id is
+    `run_id`, the one its caller allocated (`process.GATE_RUN_ID`), or a new one, fixed before the
+    permit wait and any phase, so a run killed before its row is written by its caller under the
+    same id."""
     started = monotonic()
+    run_id = run_id or uuid.uuid4().hex
     if not re.fullmatch("[0-9a-f]{40}", base):
         return no_verdict("gate", "the gate needs the exact base commit", "gate_execution_failed")
     head = ""
@@ -1257,7 +1261,6 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
             except Exception as exc:  # noqa: BLE001 - a gate that cannot run is a document, never red
                 found = unjudged(exc)
             document = finalized({**found, "phases": phases})
-            run_id = uuid.uuid4().hex
             if not reproduce:
                 spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=waited,
                       run_id=run_id)
@@ -1271,7 +1274,8 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
         if not reproduce:
             # Its row too, its queue the whole wait: starvation shows in `test_gate_runs`, never only
             # as time missing from a draft (2026-12-24: a 600 s expiry lost 625 s with no row).
-            spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=exc.waited)
+            spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=exc.waited,
+                  run_id=run_id)
         return document
     except Exception as exc:  # noqa: BLE001 - see above
         document = unjudged(exc)
@@ -1287,7 +1291,7 @@ def exit_status(document: Json) -> int:
 
 
 def spool(document: Json, settings: GateHost, *, head: str, base: str, seconds: float, waited: float,
-          run_id: str | None = None) -> None:
+          run_id: str) -> None:
     """Spool the run's row. Telemetry: a failure says so on stderr and never changes the verdict."""
     try:
         sandbox.spool(run_record(document, repo=settings.repo, head=head, base=base, seconds=seconds,

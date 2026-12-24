@@ -72,6 +72,7 @@ from praxis.ledger import Ledger
 from praxis.models import table
 from praxis.process import (
     CREDENTIAL_PROGRAM,
+    GATE_RUN_ID,
     PACKAGE_DIR,
     REGENERATED,
     UNCLASSIFIED_CHILD_FAILURE,
@@ -331,7 +332,7 @@ class Step:
 def gate_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
     regenerated = os.environ.get(REGENERATED)
     return judge(gate_host(config, args.repo), args.base, args.reproduce,
-                 Path(regenerated) if regenerated else None)
+                 Path(regenerated) if regenerated else None, os.environ.get(GATE_RUN_ID))
 
 
 @dataclass(frozen=True)

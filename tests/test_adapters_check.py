@@ -947,17 +947,20 @@ def test_a_kept_draft_is_carried_onto_a_base_that_moved_while_the_gate_was_busy(
 
 
 def _phased_gate(document: str | None, *, ended: tuple[tuple[str, float], ...], running: str = "",
-                 said: str = "") -> list[str]:
+                 said: str = "", given: Path | None = None) -> list[str]:
     """A landing gate that starts, says each of its `ended` phases started and ended after its
     seconds (`process.GATE_PHASE`), then `said`, and answers `document` green; or, given a phase
-    `running`, starts it and runs on until it is killed."""
-    from praxis.process import GATE_STARTED, phase_line
+    `running`, starts it and runs on until it is killed. With `given`, it first appends the run id
+    it was given (`process.GATE_RUN_ID`) to that file, one per line."""
+    from praxis.process import GATE_RUN_ID, GATE_STARTED, phase_line
     lines = [GATE_STARTED, *(line for name, seconds in ended
                              for line in (phase_line(name), phase_line(name, seconds)))]
     lines += [phase_line(running)] if running else []
     tail = "time.sleep(30)" if running else f"print({document!r})"
+    record = (f"open({str(given)!r}, 'a').write(os.environ[{GATE_RUN_ID!r}] + chr(10)); "
+              if given else "")
     return [sys.executable, "-c",
-            f"import sys, time; sys.stderr.write({chr(10).join(lines) + chr(10) + said!r}); "
+            f"import os, sys, time; {record}sys.stderr.write({chr(10).join(lines) + chr(10) + said!r}); "
             f"sys.stderr.flush(); {tail}"]
 
 
@@ -993,10 +996,11 @@ def test_a_gate_killed_at_the_deadline_keeps_its_finished_phases(
     """2026-12-24: a gate still in a check at the draft deadline was killed before it wrote its
     document or its `gate_run` line, so the draft reported gate time with zero phase seconds. The
     phases it ended still count, the one it was in counts for the seconds it ran, and one `gate_run`
-    line (outcome `timeout`) names that phase."""
+    line (outcome `timeout`) names that phase, under the gate run's own id, never the draft's."""
     adapter, _, _ = repository
+    given = Path(adapter.config["gate_runs_spool"]).parent / "given-ids"
     adapter.config["routes"]["example/project"]["check"] = _phased_gate(
-        None, ended=(("install", 2.4),), running="pytest")
+        None, ended=(("install", 2.4),), running="pytest", given=given)
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
     adapter.step_seconds = 3  # A 2.4-second draft: the gate is killed in its pytest phase.
     credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
@@ -1008,7 +1012,10 @@ def test_a_gate_killed_at_the_deadline_keeps_its_finished_phases(
     assert result["pushed"] is False, result
     lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
     [ran] = [line for line in lines if line["step"] == "gate_run"]
-    assert (ran["run_id"], ran["source"]) == ("test-run", "praxis-draft")
+    [gate_run_id] = given.read_text().split()
+    assert (ran["run_id"], ran["source"]) == (gate_run_id, "praxis-gate")
+    row = json.loads((Path(adapter.config["gate_runs_spool"]) / f"{gate_run_id}.json").read_text())
+    assert (row["run_id"], row["verdict"]) == (gate_run_id, "no-verdict")
     gate = dict(pair.split("=") for pair in ran["outcome"].split())
     assert (gate["outcome"], gate["timed_out"], gate["install_s"], gate["ruff_s"]) == (
         "timeout", "pytest", "2.4", "-")
@@ -1029,3 +1036,54 @@ def test_a_draft_step_sums_each_phase_over_its_gate_runs() -> None:
     logged = dict(pair.split("=") for pair in times.fields().split())
     assert {k: logged[f"checks_{k}_s"] for k in ("install", "ruff", "basedpyright", "pytest")} == {
         "install": "3", "ruff": "1", "basedpyright": "0", "pytest": "2"}
+
+
+def test_a_gate_killed_at_the_deadline_leaves_its_own_gate_run_record(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-24: a gate killed mid-pytest was logged under the draft step's id, before it had a
+    gate-run id or a `test_gate_runs` row, so its line joined no record, and two such gates in one
+    step shared one id. Each gate run gets its own id before it starts (`process.GATE_RUN_ID`); a
+    killed one leaves its `gate_run` line and its row (no-verdict, its phases so far) under that id;
+    a review's reproduction, which spools no row (`gate.judge`), leaves only its line."""
+    from praxis import sandbox
+    adapter, checkout, _ = repository
+    spool = Path(adapter.config["gate_runs_spool"])
+    given = spool.parent / "given-ids"
+    route = {"check": _phased_gate(None, ended=(("install", 2.4),), running="pytest", given=given)}
+    adapter.timeout = 1  # Each gate is killed 1 s after its start, in its pytest phase.
+    base = "1" * 40
+    for reproduce in ((), (), ("tests/test_x.py::test_y",)):
+        with pytest.raises(subprocess.TimeoutExpired):
+            adapter.gate("example/project", route, base, "0" * 40, checkout, reproduce=reproduce)
+    ids = given.read_text().split()
+    assert len(set(ids)) == 3
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    assert [line["run_id"] for line in lines if line["step"] == "gate_run"] == ids
+    rows = {path.stem: sandbox.RunRecord.model_validate_json(path.read_text())
+            for path in spool.glob("*.json")}
+    assert sorted(rows) == sorted(ids[:2])
+    for run_id in ids[:2]:
+        row = rows[run_id]
+        assert (row.verdict, row.commit_sha, row.base_sha, row.repo) == (
+            "no-verdict", "0" * 40, base, "project")
+        assert row.queue_seconds is not None and row.seconds >= row.queue_seconds + 0.9
+        fields = dict(pair.split("=") for pair in row.harness.split(": ", 1)[1].split())
+        assert (fields["outcome"], fields["timed_out"], fields["install_s"]) == ("timeout", "pytest", "2.4")
+        assert float(fields["pytest_s"]) > 0.5
+
+
+def test_a_killed_gates_row_never_replaces_the_row_the_gate_wrote_first(tmp_path: Path) -> None:
+    """A gate killed just after it spooled its own row: the step's stand-in row for the same run id
+    is refused, so the gate's own outcome stands, as the store keeps the first row of a run id."""
+    from praxis import gate, sandbox
+    def row(outcome: str) -> sandbox.RunRecord:
+        return gate.run_record({"outcome": outcome, "steps": ["tests"], "properties": {},
+                                "could_not_run": "deadline", "reason": "outcome=timeout"},
+                               repo="example/app", head="0" * 40, base="1" * 40, seconds=3.0,
+                               queue_seconds=0.0, placement="box", run_id="the-run")
+    path = sandbox.spool(row("green"), tmp_path)
+    with pytest.raises(FileExistsError):
+        sandbox.spool(row("could_not_run"), tmp_path)
+    assert json.loads(path.read_text())["verdict"] == "green"
+    assert [p.name for p in tmp_path.iterdir()] == ["the-run.json"]

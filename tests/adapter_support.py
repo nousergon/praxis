@@ -255,6 +255,7 @@ def repository(tmp_path: Path) -> Repository:
         "budget_command": [sys.executable, "-c", 'print(\'{"allowed": true}\')'],
         "timeout_seconds": 20, "step_seconds": 600,
         "trace_spool": str(tmp_path / "traces"),
+        "gate_runs_spool": str(tmp_path / "gate-runs"),
         "github": {"login": OWN},
         "policy_command": [sys.executable, "-c",
                            "import json,sys; p=json.load(sys.stdin); "

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
@@ -27,10 +28,11 @@ from nousergon_lib import review_rubric
 from nousergon_lib.agent_heartbeat import log
 from pydantic import ValidationError
 
-from praxis import github
+from praxis import github, sandbox
 from praxis.chat import MAX_BODY_BYTES, ChatClient, Router, router_key
 from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import CALL_BACKSTOP, DEADLINE, GateBusy, SpendShareClosed, StepTimes
+from praxis.gate import run_record
 from praxis.github import (
     API,
     ask_person,
@@ -58,6 +60,7 @@ from praxis.process import (
     CLOSING_SHARE,
     GATE_NOT_STARTED,
     GATE_PHASE,
+    GATE_RUN_ID,
     GATE_STARTED,
     REFUSAL_CHARS,
     REGENERATED,
@@ -328,6 +331,10 @@ class GateWatch:
     passed on to this process's stderr as it arrives, so the runner forwards it to the host's
     journal on every outcome (`run.forward_lines`). These lines never join the failure tail.
     2026-12-24: the adapter kept a green gate's stderr nowhere, so its `gate_run` line was lost."""
+    #: The run's id (`process.GATE_RUN_ID`), allocated before the gate starts and given to it, so
+    #: its row and `gate_run` line carry it, and a run killed before writing them leaves the step
+    #: to write both under it (`GitAdapters.killed_gate`).
+    run_id: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
     submitted: float = dataclasses.field(default_factory=time.monotonic)
     started: float | None = None
     #: Each ended phase's seconds, summed over the run (`records.GatePhases`, keyed `<name>_s`).
@@ -1003,11 +1010,15 @@ class GitAdapters:
                 environment: dict[str, str] | None = None, timeout: float | None = None,
                 deadline: float | None = None, raw: bool = False, watch: GateWatch | None = None) -> str:
         """`argv`'s stdout. With a `deadline` it is a landing gate: `timeout` runs from its start
-        line (`started_run`), never past the deadline, and `watch` takes its progress. A gate and a
+        line (`started_run`), never past the deadline, `watch` takes its progress, and the gate is
+        given `watch`'s run id (`process.GATE_RUN_ID`). A gate and a
         `raw` command keep the child's bytes, decoded with `os.fsdecode` and never newline-translated,
         so a path the output names keeps a `\r` and a `-z` listing splits on NUL exactly as the
         child wrote it; `raw` also leaves it unstripped."""
         binary = raw or deadline is not None
+        if deadline is not None:
+            watch = watch or GateWatch()
+            environment = {**(environment or {}), GATE_RUN_ID: watch.run_id}
         # Its own limit, cut to the time left before `cutoff`, which falls before the runner kills
         # the step. The child leads its own process group, killed however the call ends, so no
         # descendant (a gate's test run, a background process) outlives it.
@@ -1026,7 +1037,7 @@ class GitAdapters:
                         if deadline is None else started_run(
                             proc, os.fsencode(text), own,
                             lambda pending: min(deadline, self.cutoff) + self.granted(pending),
-                            self.queued, watch or GateWatch()))
+                            self.queued, watch or GateWatch()))  # `watch` is set for every gate.
                 finally:
                     kill_group(proc)
                 output, errors = (os.fsdecode(part) if isinstance(part, bytes) else part for part in got)
@@ -1279,7 +1290,7 @@ class GitAdapters:
             raise Refusal("worktree changed after drafting")
         return repo, tree
 
-    def gate(self, route: dict[str, Any], base: str, head: str, tree: Path,
+    def gate(self, repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
              report: Path | None = None, reproduce: Sequence[str] = (), regenerated: Path | None = None,
              ) -> tuple[CommandFailed, GateVerdict | tuple[GateRefusal, str]] | GatePassed:
         """The route's landing gate on `head`, the one command the drafter, the check step and a
@@ -1294,7 +1305,8 @@ class GitAdapters:
         (GATE_STARTED), never past the step's deadline; a gate that never started raises
         GateNotStarted. `{report_log}` names the file the gate writes pytest's report-log to
         (`ran`): `report`, else the null device. With `regenerated`, the gate writes the generated
-        files its run regenerates there (`process.REGENERATED`)."""
+        files its run regenerates there (`process.REGENERATED`). A gate killed at its limit or the
+        step's deadline, started or still queued, leaves its record all the same (`killed_gate`)."""
         argv = [str(a).replace("{head}", head).replace("{base}", base)
                 .replace("{report_log}", str(report) if report else os.devnull) for a in route["check"]]
         argv += [argument for node in reproduce for argument in ("--reproduce", node)]
@@ -1305,7 +1317,11 @@ class GitAdapters:
                                   watch=watch)
             failed = CommandFailed(Path(argv[0]).name, 0, "")
         except subprocess.TimeoutExpired:
-            self.killed_gate(watch)
+            if watch.started is not None:  # Else its time ran out before it was spawned.
+                self.killed_gate(watch, repo, head, base, spooled=not reproduce)
+            raise
+        except GateNotStarted:  # Killed in its host permit wait (`started_run`).
+            self.killed_gate(watch, repo, head, base, spooled=not reproduce)
             raise
         except CommandFailed as exc:
             if exc.returncode == GATE_NOT_STARTED:
@@ -1336,22 +1352,35 @@ class GitAdapters:
                               gate_refusal=refused, reason_code=reason_code) from (
                                   failed if failed.returncode else None)
 
-    def killed_gate(self, watch: GateWatch) -> None:
-        """A started gate killed at its limit or the deadline wrote no document and no `gate_run`
-        line, so its watcher's account stands in for both: the phases it ended, and the one it was
-        in for the seconds it had run, count in the step's times (`StepTimes.phased`), and one
-        `gate_run` line (outcome `timeout`) names the phase it was in. 2026-12-24: such a run's
-        draft reported gate time with zero phase seconds."""
-        if watch.started is None:
-            return  # Cut before it ran: there was no gate run.
+    def killed_gate(self, watch: GateWatch, repo: str, head: str, base: str, *, spooled: bool) -> None:
+        """A gate killed at its limit or the step's deadline wrote no document, no `gate_run` line
+        and no `test_gate_runs` row, so its watcher's account stands in for all three, under the
+        run id the gate was given (`GateWatch.run_id`): the phases it ended, and the one it was in
+        for the seconds it had run, count in the step's times (`StepTimes.phased`); one `gate_run`
+        line (outcome `timeout`) names the phase it was in (`permit_wait` while it queued); and,
+        unless it was a review's reproduction (`spooled`, as `gate.judge`), its row (no-verdict,
+        its queue the permit wait, that line's fields as its harness) goes to the gate's spool
+        (`gate_runs_spool`), never over a row the gate wrote first (`sandbox.spool`). 2026-12-24: a
+        killed run's phases were logged under the draft step's id and no gate-run record held them."""
         now = time.monotonic()
         phases, running = watch.killed(now)
         self.times.phased(GatePhases.model_validate(phases))
-        if self.run_id:
-            log(self.run_id, "gate_run", gate_run_fields("timeout", phases, run_s=now - watch.started,
-                                                         wait_s=watch.started - watch.submitted,
-                                                         timed_out=running or "between_phases"),
-                "praxis-" + self.step)
+        started = now if watch.started is None else watch.started
+        fields = gate_run_fields("timeout", phases, run_s=now - started, wait_s=started - watch.submitted,
+                                 timed_out="permit_wait" if watch.started is None else
+                                 running or "between_phases")
+        log(watch.run_id, "gate_run", fields, "praxis-gate")
+        if not spooled:
+            return
+        document = {"outcome": "could_not_run", "could_not_run": "deadline", "reason": fields}
+        try:
+            sandbox.spool(run_record(document, repo=repo, head=head, base=base, seconds=now - watch.submitted,
+                                     queue_seconds=started - watch.submitted, placement="box",
+                                     run_id=watch.run_id), Path(self.config["gate_runs_spool"]))
+        except FileExistsError:
+            pass  # The gate spooled its own row before the kill: the first record of a run stands.
+        except (OSError, ValueError) as exc:  # Telemetry, as the gate's own (`gate.spool`).
+            print(f"praxis gate: test_gate_runs row not spooled ({type(exc).__name__})", file=sys.stderr)
 
     def remaining(self) -> float:
         return max(1.0, self.deadline - time.monotonic())
@@ -1400,7 +1429,7 @@ class GitAdapters:
         if key not in self.verdicts:
             try:
                 with tempfile.TemporaryDirectory() as scratch:
-                    red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree,
+                    red = self.gate(payload["repo"], route, base, self.git(tree, "rev-parse", "HEAD"), tree,
                                     regenerated=Path(scratch))
                     if isinstance(red, GatePassed):
                         self.regenerated[key] = self.tracked_files(tree, Path(scratch))
@@ -2033,8 +2062,8 @@ class GitAdapters:
         failing: set[str] = set()
         if rerun:
             try:
-                red = self.gate(self.route(payload)[0], payload["base"], payload["head"], tree,
-                                reproduce=rerun)
+                red = self.gate(payload["repo"], self.route(payload)[0], payload["base"], payload["head"],
+                                tree, reproduce=rerun)
             except (CommandFailed, GateNotStarted, subprocess.TimeoutExpired, OSError) as exc:
                 # The gate's typed reason code says whose fault it was (`records.HOST_FAULT_GATE_CODES`).
                 code = exc.reason_code if isinstance(exc, (CommandFailed, GateNotStarted)) else None
@@ -2134,7 +2163,7 @@ class GitAdapters:
         with tempfile.TemporaryDirectory() as scratch:
             report = Path(scratch) / "report-log.jsonl"
             try:
-                gated = self.gate(self.route(payload)[0], since, head, tree, report=report)
+                gated = self.gate(payload["repo"], self.route(payload)[0], since, head, tree, report=report)
             except GateNotStarted as exc:
                 return {"head": payload["head"], "passed": False, "reason_code": "gate_could_not_run",
                         "detail": str(exc), "measures": measures,

@@ -191,7 +191,7 @@ def test_a_gate_environment_failure_holds_the_item_uncounted(
     adapter, checkout, _ = repository
     route = {"check": [sys.executable, "-c", f"import sys; print({out.strip()!r}); sys.exit(2)"]}
     with pytest.raises(GateCouldNotRun) as held:
-        adapter.gate(route, base, "0" * 40, checkout)
+        adapter.gate("example/app", route, base, "0" * 40, checkout)
     reason = f"check: {failure_summary(held.value)}"
     assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
     assert not ledger_module.retry_spent([{"stage": "needs_fix", "reason": reason}] * 3)
@@ -245,7 +245,7 @@ def test_a_package_index_timeout_is_a_runner_fault_never_a_stop(
     adapter, checkout, _ = repository
     route = {"check": [sys.executable, "-c", f"import sys; print({out.strip()!r}); sys.exit(2)"]}
     with pytest.raises(GateCouldNotRun) as held:
-        adapter.gate(route, base, "0" * 40, checkout)
+        adapter.gate("example/app", route, base, "0" * 40, checkout)
     assert held.value.reason_code == "gate_index_unreachable" and runner_fault(held.value)
     reason = f"check: {failure_summary(held.value)}"
     assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
