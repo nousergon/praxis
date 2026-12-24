@@ -113,6 +113,10 @@ item-parked:
   above: 0
   dedup_minutes: 360
   action: 'An item is parked for a person with the listed code; read its reason in the issue ledger.
+    Praxis comments the code, reason and action on its tracker issue and takes off the ready label;
+    after the fix below, add the label again to start a fresh attempt ("requeue"). An uncertain
+    landing or a merge_unknown park is never re-armed by a label (a second pull request could open):
+    Praxis settles a landing by branch, or a person settles it by hand.
     adopt_stopped: fix the adopted pull request yourself or close it; adopt_conflicted: resolve its
     conflict, then requeue; reconcile: finish or undo the named branch, pull request or issue effect,
     then requeue or close; claimed_done_gate_red: fix the base or reject the claim, then requeue;
