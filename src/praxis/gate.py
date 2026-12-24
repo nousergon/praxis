@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
@@ -82,6 +82,49 @@ def touched_tests(
                 t for t in (str(name.with_name("test_" + name.name)), f"tests/test_{name.name}") if exists(t)
             )
     return sorted(t for t in tests if not roots or t.startswith(roots))
+
+
+def module_name(path: str) -> str:
+    """Pure. The dotted import name of a Python file: `src/pkg/mod.py` is `pkg.mod`, a package's
+    `__init__.py` is the package."""
+    parts = list(Path(path).with_suffix("").parts)
+    if parts[:1] == ["src"]:
+        parts = parts[1:]
+    if parts[-1:] == ["__init__"]:
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def importing_tests(deleted: list[str], sources: Mapping[str, str]) -> list[str]:
+    """Pure. The test modules in `sources` (path to text) that import a deleted module or anything
+    under it, by any spelling `import a.b`, `from a.b import c` or `from a import b` resolves to; a
+    test whose text does not parse is kept (unknown is never green). 2026-12-24 (PR #206 review):
+    deleting `run.py`, whose tests live in `test_runner.py`, selected no test by file name."""
+    gone = {name for name in map(module_name, deleted) if name}
+    if not gone:
+        return []
+
+    def hits(name: str) -> bool:
+        return any(name == g or name.startswith(g + ".") for g in gone)
+
+    found: list[str] = []
+    for path, text in sorted(sources.items()):
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            found.append(path)
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                names = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+            else:
+                continue
+            if any(map(hits, names)):
+                found.append(path)
+                break
+    return found
 
 
 #: Where basedpyright keeps the errors a repository has accepted, unless its configuration says.
@@ -676,15 +719,20 @@ class GateRunner:
         the draft's changed Python files, each check the repository configures at its trusted base:
         ruff, basedpyright on the files its configuration includes, and pytest on the tests they
         touch (`touched_tests`), in an environment with the route's `extras` (default `dev`); a
-        draft that changes no Python runs none, and one that changes or deletes the configuration
-        that judges it is red, whatever else it changes."""
+        draft that changes no Python runs none, a deleted module runs every test that imports it
+        (`importing_tests`), and one that
+        changes or deletes the configuration that judges it is red, whatever else it changes."""
         if patterns and (found := publication_findings(diff(base, "HEAD", "--no-ext-diff", "-U0"), patterns)):
             return red("publication", "an added line carries a private deployment fact", found[:5])
         changed = self.changed_paths(base, "HEAD") if "tests" in wanted else []
         python = [path for path in changed if path.endswith(".py") and Path(path).is_file()]
+        # A deleted module is linted and typed by no one, but every test that imports it still runs:
+        # that is what fails when a draft deletes code something still imports.
+        deleted = [path for path in changed if path.endswith(".py") and not Path(path).is_file()
+                   and not Path(path).name.startswith("test_")]
         config = [path for path in changed if Path(path).name in {*RUFF_CONFIG_FILES, *TYPE_CONFIG_FILES,
                                                                   "pyproject.toml", "baseline.json"}]
-        if python or config:
+        if python or deleted or config:
             repository = declared(base)
             if loosened := judging_config_changed(base, changed, repository):
                 return red("tests", "the draft changes the configuration that judges it (ruff, "
@@ -692,7 +740,12 @@ class GateRunner:
                            + ", ".join(loosened), ["judging configuration"])
             lint = python if repository.ruff else []
             typed = type_checked(python, repository.types) if repository.types is not None else []
-            tests = touched_tests(python, lambda path: Path(path).is_file(), roots)
+            tests = touched_tests(python + deleted, lambda path: Path(path).is_file(), roots)
+            if deleted:
+                candidates = [path for path in command(["git", "ls-files", "--", "*test_*.py"]).splitlines()
+                              if not roots or path.startswith(roots)]
+                tests = sorted({*tests, *importing_tests(deleted, {
+                    path: Path(path).read_text(encoding="utf-8", errors="replace") for path in candidates})})
             if (lint or typed or tests) and (found := self.checks(
                     repository, lint, typed, tests, extras or DEFAULT_EXTRAS)):
                 return found

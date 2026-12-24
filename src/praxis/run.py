@@ -67,6 +67,7 @@ from praxis.process import (
     failure_summary,
     failure_tail,
     github_outage,
+    quoted_reason,
 )
 from praxis.records import (
     COMPLEXITIES,
@@ -838,14 +839,17 @@ class Runner:
         """One adapter step and its log line: the step and the item's `repo#issue` (`ref`, else the
         payload's tracker issue), its outcome and the reason code of what it answered or raised (or
         `label`, the item's outcome a release follows), so an operator reads which item failed how
-        without the run id (2026-12-22: 80 minutes to find a failure logged by run id alone)."""
+        without the run id (2026-12-22: 80 minutes to find a failure logged by run id alone). A step
+        that answered or raised a reason quotes it after the code, on one line (`quoted_reason`):
+        only a stop posted it on the issue, so two spec_blocked rounds of one item said only their
+        code (2026-12-24)."""
         from nousergon_lib.agent_heartbeat import log
 
         from praxis.telemetry import drain
         # A claim's draft or review spends only what it held for its own model; nothing else.
         claimed, model = step in ("draft", "review"), payload.get("reviewer", self.lane)
         held, left = claimed and model in self.meters, {} if claimed else dict(self.spend_left)
-        outcome = "error"
+        outcome, why = "error", ""
         if not ref and payload.get("tracker_repo") and payload.get("tracker_issue"):
             ref = f"{payload['tracker_repo']}#{payload['tracker_issue']}"
         try:
@@ -853,7 +857,8 @@ class Runner:
                 left[model] = self.hold(model, step, payload["claim"])
             result = self.adapters.invoke(step, {**payload, "spend_left_usd": left})
         except Exception as exc:
-            label = code(chain_error(step, exc)[0])
+            why = chain_error(step, exc)[0]
+            label = code(why)
             raise
         else:
             outcome = "ok"
@@ -864,11 +869,12 @@ class Runner:
                     result = {"invalid_verdict": refused.model_dump()}
                 label = review_label(str(payload.get("reviewer", "")), result, refused)
                 return result
-            why = result.get("reason") if _is_dict(result) and result.get("pushed") is False else None
-            if why is not None and result.get("unclaim") is True:
+            answered = result.get("reason") if _is_dict(result) and result.get("pushed") is False else None
+            if answered is not None and result.get("unclaim") is True:
                 label = "setup_failed" if result.get("setup") else "budget_stop"
-            elif isinstance(why, str) and why:
-                label = code(why)
+            elif isinstance(answered, str) and answered:
+                label = code(answered)
+            why = answered if isinstance(answered, str) else ""
             return result
         finally:
             if self.trace_spool is not None:
@@ -877,8 +883,9 @@ class Runner:
                 self.ledger.release(payload["claim"])
             if step == "check":  # The landing gate spooled its run record: store it now.
                 self.store_gate_runs()
-            log(payload.get("run_id", "admission"), f"{step} {ref}".strip(), f"{outcome} {label}".strip(),
-                "praxis-" + self.lane)
+            said = f"{outcome} {label}".strip()
+            said += f": {quoted_reason(' '.join(why.split()))}" if why.strip() else ""
+            log(payload.get("run_id", "admission"), f"{step} {ref}".strip(), said, "praxis-" + self.lane)
 
     def waived_review(self, claim: Claim, head: str) -> dict[str, Any]:
         """Record the active policy's waiver at the exact head, without claiming a review pass."""

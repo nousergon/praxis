@@ -62,6 +62,16 @@ def masked(text: str) -> str:
     return _OPAQUE.sub(_opaque, text)
 
 
+#: The longest reason Praxis quotes outside the ledger: a stop notice, a step's log line.
+REASON_CHARS = 1500
+
+
+def quoted_reason(reason: str) -> str:
+    """A reason as Praxis quotes it outside the ledger: masked whole, then cut to `REASON_CHARS`."""
+    reason = masked(reason)
+    return reason if len(reason) <= REASON_CHARS else reason[:REASON_CHARS - 3] + "..."
+
+
 def failure_tail(text: str) -> str:
     """The last lines of a failed child's stderr, credentials masked, bounded for one log line."""
     text = masked(text)

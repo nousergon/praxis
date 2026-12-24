@@ -78,6 +78,23 @@ def test_no_declared_files_bounds_tools_by_the_worktree_only(tmp_path: Path, pat
         execute("write_file", {"path": path, "content": "bad"}, tmp_path, [], lambda: "ok")
 
 
+def test_api_drafter_cannot_delete_an_undeclared_file(tmp_path: Path) -> None:
+    """delete_file has write_file's scope: a required base file, an undeclared file, a path out of
+    the worktree and a directory are refused, and each stays."""
+    from praxis.credit_tools import ToolRefused, execute
+    for name in ("declared.py", "base.py", "other.py"):
+        (tmp_path / name).write_text(name)
+    (tmp_path / "pkg").mkdir()
+    for path in ("base.py", "other.py", "../outside", ".git/config", str(tmp_path / "other.py")):
+        with pytest.raises(ToolRefused, match="outside declared files"):
+            execute("delete_file", {"path": path}, tmp_path, ["declared.py", "pkg"], lambda: "",
+                    inputs=["base.py"])
+    with pytest.raises(ToolRefused, match="existing file only"):
+        execute("delete_file", {"path": "pkg"}, tmp_path, ["declared.py", "pkg"], lambda: "")
+    assert execute("delete_file", {"path": "declared.py"}, tmp_path, ["declared.py"], lambda: "") == "deleted"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["base.py", "other.py", "pkg"]
+
+
 def test_symlink_cannot_escape_tree(tmp_path: Path) -> None:
     from praxis.credit_tools import execute
     (tmp_path / "escape").symlink_to(tmp_path.parent)

@@ -1301,8 +1301,33 @@ def test_draft_and_release_log_lines_carry_the_issue_ref_and_reason_code(
     assert Runner(ledger, Held(), lease_seconds=60, models=MODELS, admission=READY).once() == "setup_hold"
     lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
     steps = {line["step"]: line["outcome"] for line in lines}
-    assert steps["draft example/project#1"] == "ok setup_failed"
+    assert steps["draft example/project#1"] == "ok setup_failed: runner failed at the draft: push: OSError"
     assert steps["release example/project#1"] == "ok setup_hold setup_failed"
+
+
+def test_draft_log_line_names_the_reason_of_a_round_that_did_not_stop_the_item(
+    ledger: Ledger, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """2026-12-24: an item had two spec_blocked rounds, and the journal and the issue showed only the
+    code: the reason reached the issue only with a stop. The draft line quotes it, on one line,
+    masked and cut like a stop notice's."""
+    from praxis.process import REASON_CHARS
+    ledger.admit(issue())
+    blocked = "spec_blocked: the drafter says blocked:\n needs ghp_" + "A1b2C3d4" * 5 + " and " + "x" * 2000
+
+    class Blocked(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                return {"drafted": False, "pushed": False, "family": "openai", "reason": blocked}
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Blocked(), lease_seconds=60, models=MODELS, admission=READY).once() == "needs_fix"
+    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    said = next(line["outcome"] for line in lines if line["step"] == "draft example/project#1")
+    lead = "ok spec_blocked: spec_blocked: the drafter says blocked: needs "
+    assert said.startswith(lead) and "\n" not in said and "A1b2C3d4" not in said
+    assert said.endswith("...") and len(said) == len("ok spec_blocked: ") + REASON_CHARS
 
 
 def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(
