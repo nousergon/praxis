@@ -65,25 +65,6 @@ def command(argv: list[str]) -> str:
     return subprocess.run(argv, capture_output=True, text=True, check=True, timeout=60).stdout.strip()
 
 
-def touched_tests(
-    changed: list[str], exists: Callable[[str], bool], roots: tuple[str, ...] = ()
-) -> list[str]:
-    """Pure. The tests a draft touches: every changed test module and the existing `test_<module>.py`
-    beside, or under tests/ for, each changed module.
-
-    `roots` restricts discovery to the directories collected by the repository's CI."""
-    tests: set[str] = set()
-    for path in (p for p in changed if p.endswith(".py")):
-        name = Path(path)
-        if name.name.startswith("test_"):
-            tests.add(path)
-        else:
-            tests.update(
-                t for t in (str(name.with_name("test_" + name.name)), f"tests/test_{name.name}") if exists(t)
-            )
-    return sorted(t for t in tests if not roots or t.startswith(roots))
-
-
 def module_name(path: str) -> str:
     """Pure. The dotted import name of a Python file: `src/pkg/mod.py` is `pkg.mod`, a package's
     `__init__.py` is the package."""
@@ -95,24 +76,42 @@ def module_name(path: str) -> str:
     return ".".join(parts)
 
 
-def importing_tests(deleted: list[str], sources: Mapping[str, str]) -> list[str]:
-    """Pure. The test modules in `sources` (path to text) that import a deleted module or anything
+def touched_tests(
+    changed: list[str], exists: Callable[[str], bool], sources: Mapping[str, str],
+    roots: tuple[str, ...] = (),
+) -> list[str]:
+    """Pure and static: the tests a draft touches. Every changed test module, the existing
+    `test_<module>.py` beside, or under tests/ for, each changed module, and each test module in
+    `sources` (path to text) that imports a changed module (added, modified or deleted) or anything
     under it, by any spelling `import a.b`, `from a.b import c` or `from a import b` resolves to; a
-    test whose text does not parse is kept (unknown is never green). 2026-12-24 (PR #206 review):
-    deleting `run.py`, whose tests live in `test_runner.py`, selected no test by file name."""
-    gone = {name for name in map(module_name, deleted) if name}
-    if not gone:
-        return []
+    test whose text does not parse is kept (unknown is never green). Only direct imports count: a
+    test that imports a module that imports the changed one is selected by neither rule.
+
+    `roots` restricts discovery to the directories collected by the repository's CI. 2026-12-24 (PR
+    #206 review): deleting `run.py`, whose tests live in `test_runner.py`, selected no test by file
+    name; 2026-12-24: a draft changed a module's signature and its own test, and another test that
+    imports the module, never run, failed in the repository's CI after a green gate."""
+    python = [path for path in changed if path.endswith(".py")]
+    tests: set[str] = set()
+    for path in python:
+        name = Path(path)
+        if name.name.startswith("test_"):
+            tests.add(path)
+        else:
+            tests.update(
+                t for t in (str(name.with_name("test_" + name.name)), f"tests/test_{name.name}") if exists(t)
+            )
+    modules = (module_name(p) for p in python if not Path(p).name.startswith("test_"))
+    touched = {name for name in modules if name}
 
     def hits(name: str) -> bool:
-        return any(name == g or name.startswith(g + ".") for g in gone)
+        return any(name == t or name.startswith(t + ".") for t in touched)
 
-    found: list[str] = []
-    for path, text in sorted(sources.items()):
+    for path, text in sorted(sources.items()) if touched else ():
         try:
             tree = ast.parse(text)
         except SyntaxError:
-            found.append(path)
+            tests.add(path)
             continue
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -122,9 +121,9 @@ def importing_tests(deleted: list[str], sources: Mapping[str, str]) -> list[str]
             else:
                 continue
             if any(map(hits, names)):
-                found.append(path)
+                tests.add(path)
                 break
-    return found
+    return sorted(t for t in tests if not roots or t.startswith(roots))
 
 
 #: Where basedpyright keeps the errors a repository has accepted, unless its configuration says.
@@ -841,18 +840,19 @@ class GateRunner:
         """Run the selected checks in gate order and report the first red step. `tests` runs, over
         the draft's changed Python files, each check the repository configures at its trusted base:
         ruff, basedpyright on the files its configuration includes, and pytest on the tests they
-        touch (`touched_tests`), in an environment with the route's `extras` (default `dev`); a
-        draft that changes no Python runs none, a deleted module runs every test that imports it
-        (`importing_tests`) and basedpyright over the whole project, as the repository's CI runs it (the
-        only run that sees the importers a deletion breaks and drops the module's baseline entries),
+        touch (`touched_tests`: by name, and every test under `roots` that imports a changed or
+        deleted module), in an environment with the route's `extras` (default `dev`); a draft that
+        changes no Python runs none, a deleted module runs basedpyright over the whole project, as
+        the repository's CI runs it (the only run that sees the importers a deletion breaks and drops
+        the module's baseline entries),
         and one that changes or deletes the configuration that judges it is red, whatever else it
         changes."""
         if patterns and (found := publication_findings(diff(base, "HEAD", "--no-ext-diff", "-U0"), patterns)):
             return red("publication", "an added line carries a private deployment fact", found[:5])
         changed = self.changed_paths(base, "HEAD") if "tests" in wanted else []
         python = [path for path in changed if path.endswith(".py") and Path(path).is_file()]
-        # A deleted module is linted and typed by no one, but every test that imports it still runs:
-        # that is what fails when a draft deletes code something still imports.
+        # A deleted module is linted and typed by no one, but every test that imports it still runs
+        # (`touched_tests`): that is what fails when a draft deletes code something still imports.
         deleted = [path for path in changed if path.endswith(".py") and not Path(path).is_file()
                    and not Path(path).name.startswith("test_")]
         config = [path for path in changed if Path(path).name in {*RUFF_CONFIG_FILES, *TYPE_CONFIG_FILES,
@@ -866,12 +866,10 @@ class GateRunner:
             lint = python if repository.ruff else []
             typed = type_checked(python, repository.types) if repository.types is not None else []
             whole = repository.types is not None and bool(type_checked(deleted, repository.types))
-            tests = touched_tests(python + deleted, lambda path: Path(path).is_file(), roots)
-            if deleted:
-                candidates = [path for path in command(["git", "ls-files", "--", "*test_*.py"]).splitlines()
-                              if not roots or path.startswith(roots)]
-                tests = sorted({*tests, *importing_tests(deleted, {
-                    path: Path(path).read_text(encoding="utf-8", errors="replace") for path in candidates})})
+            candidates = [path for path in command(["git", "ls-files", "--", "*test_*.py"]).splitlines()
+                          if not roots or path.startswith(roots)]
+            tests = touched_tests(python + deleted, lambda path: Path(path).is_file(), {
+                path: Path(path).read_text(encoding="utf-8", errors="replace") for path in candidates}, roots)
             if (lint or typed or whole or tests) and (found := self.checks(
                     repository, lint, typed, tests, extras or DEFAULT_EXTRAS, whole=whole)):
                 return found
