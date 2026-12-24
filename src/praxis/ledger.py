@@ -980,13 +980,9 @@ class Ledger:
 
     def withdraw(self, refused: dict[tuple[str, int], str], *, environment: str,
                  now: datetime, before: datetime | None = None) -> int:
-        """Withdraw refused ready rows and retryable needs_fix rows with intake's reason.
-
-        `_classified` shares requeue's eligibility and clock (`before`, `now`, `environment`);
-        `_rewrite` guards against a newer failure by reason, claim token and age. Parked rows,
-        agent jobs, active backoffs and current-day failures stay needs_fix. Withdrawal spends
-        no retry: admission restores the prior stage and any held failure reason. Returns rows moved.
-        """
+        """Withdraw refused ready/retryable rows; return the count. `_classified` uses requeue's
+        clock and eligibility; `_rewrite` guards newer failures. No retry spent; admission restores
+        the prior stage and held reason. Parked/jobs/backoff/current-day failures stay needs_fix."""
         if not refused:
             return 0
         if any(not _nonempty_str(why) for why in refused.values()):
@@ -1329,15 +1325,12 @@ class Ledger:
             raise LostLease("claim lost, expired, or already past drafting")
 
     def leased_tokens(self) -> frozenset[str]:
-        """The claim token of every row a live claim holds, whatever its engine (`UNLEASED`, the claim
-        pick's own test, negated): each names a worktree a slot may be using (`adapters.context`)."""
+        """Live worktree tokens across engines: the claim pick's `UNLEASED` test, negated."""
         return frozenset(str(row["claim_token"]) for row in self._execute(
             "SELECT claim_token FROM praxis.issue_ledger WHERE claim_token<>'' AND NOT (" + UNLEASED + ")"))
 
     def claimable_rows(self) -> list[dict[str, Any]]:
-        """Read only, in a read-only transaction: every unleased row a claim or a requeue may act on
-        (ready, needs_fix), with its tracker key, target repository and stage, for the operator's
-        report of rows no lane may draft (`host.unclaimable`)."""
+        """Read-only listing of unleased ready/needs_fix rows for `host.unclaimable`."""
         with self._cursor() as cur:
             cur.execute("SET TRANSACTION READ ONLY")
             cur.execute("""
@@ -1345,6 +1338,17 @@ class Ledger:
                   specification ? 'adopt' AS adopted
                 FROM praxis.issue_ledger WHERE engine=%s AND stage IN ('ready','needs_fix')
                   AND holder='' AND lease_until IS NULL ORDER BY repo,issue""", (ENGINE,))
+            return [dict(row) for row in cur.fetchall()]
+
+    def stopped_rows(self) -> list[dict[str, Any]]:
+        """Read-only listing of unleased stopped and withdrawn rows with their recorded code."""
+        with self._cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("""
+                SELECT repo,issue,stage,reason,history->-1->>'reason_code' AS code,
+                  coalesce(nullif(specification->>'target_repo',''),repo) AS target
+                FROM praxis.issue_ledger WHERE engine=%s AND stage IN ('needs_fix',%s)
+                  AND holder='' AND lease_until IS NULL ORDER BY repo,issue""", (ENGINE, WITHDRAWN))
             return [dict(row) for row in cur.fetchall()]
 
     def assert_owned(self, claim: Claim) -> None:
