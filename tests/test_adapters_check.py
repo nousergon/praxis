@@ -16,6 +16,7 @@ from adapter_support import (
     WRITE,
     Repository,
     credit_model,
+    drafting,
     git,
     payload,
     red_document,
@@ -787,8 +788,8 @@ def test_a_runaway_draft_stops_at_the_call_backstop_and_says_so(
 def test_a_draft_repeating_itself_is_refused_at_the_fifth_identical_call(
     repository: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The same tool call with the same arguments five times in a row never converges: the step ends
-    with "draft repeating itself", naming the tool, before the fifth runs."""
+    """The same tool call with the same arguments five times in a row, none with any effect, never
+    converges: the step ends with "draft repeating itself", naming the tool, at the fifth."""
     adapter, _, _ = repository
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
     read = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "r", "name": "read_file",
@@ -799,4 +800,86 @@ def test_a_draft_repeating_itself_is_refused_at_the_fifth_identical_call(
     p["specification"]["complexity"] = "mid"
     result = adapter.invoke("draft", p)
     assert result["reason"] == ("draft repeating itself: read_file called 5 times in a row with the "
-                                "same arguments")
+                                "same arguments and no effect")
+
+
+def test_five_identical_mutations_that_each_changed_their_file_are_progress_not_repetition(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex on PR 234: identical arguments prove no lack of progress. An edit that inserts text
+    changes its file every time; only a call with no effect (its file's bytes unchanged) repeats."""
+    adapter, _, remote = repository
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    grow = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "e", "name": "edit_file",
+                                                     "input": {"path": "example.txt", "old": "before",
+                                                               "new": "+before"}}]}
+    credit_model(adapter, monkeypatch, [grow] * 5 + [FINISH])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result, result
+    assert git(remote, "show", result["head"] + ":example.txt") == "+++++before"
+
+
+def test_a_cli_draft_whose_final_landing_check_found_every_permit_busy_stops_gate_busy(
+    repository: Repository,
+) -> None:
+    """Codex on PR 234: a CLI session that left less time than it took reaches the final landing
+    check without a send back; a gate that never started there escaped the gate-busy handler as a
+    chain error and lost the worktree. Every path that runs the gate stops gate busy, work kept."""
+    from praxis.process import GATE_NOT_STARTED
+    adapter, repo, _ = repository
+    adapter.models["codex"] = {**adapter.models["codex"], "draft_argv": drafting(
+        "import time; from pathlib import Path; Path('example.txt').write_text('after\\n'); time.sleep(1.4)")}
+    adapter.step_seconds = 3  # A 2.4-second draft: the 1.4-second session leaves less than it took.
+    gate_says(adapter, json.dumps({"outcome": "could_not_run", "could_not_run": "gate permit",
+                                   "reason": "waited 420s", "reason_code": "gate_permit_wait_expired"}),
+              GATE_NOT_STARTED)
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["gate_busy"] is True and result["pushed"] is False, result
+    assert "checks_n=1 " in result["reason"]
+    kept = git(repo, "rev-parse", "refs/praxis/kept/example/project/1")
+    assert git(repo, "show", kept + ":example.txt") == "after"
+
+
+def test_a_kept_draft_survives_a_resumed_claim_refused_for_credit(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex on PR 234: resuming took the only kept ref before its successor was safe, so a resumed
+    claim whose first request was refused for credit unclaimed, its release deleted the new branch,
+    and the draft was lost. The ref stays until the resumed draft is pushed."""
+    from praxis.credit import CreditClosed
+    from praxis.process import GATE_NOT_STARTED
+    adapter, repo, _ = repository
+    gate_says(adapter, json.dumps({"outcome": "could_not_run", "could_not_run": "gate permit",
+                                   "reason": "waited 600s", "reason_code": "gate_permit_wait_expired"}),
+              GATE_NOT_STARTED)
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    assert adapter.invoke("draft", p)["gate_busy"] is True
+    adapter.invoke("release", p)
+    kept = git(repo, "rev-parse", "refs/praxis/kept/example/project/1")
+
+    def closed(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        raise CreditClosed("HTTP 502: credit proxy refused admission; no upstream request sent")
+
+    refused = GitAdapters(adapter.config)
+    refused.models = adapter.models
+    stub_client(refused, monkeypatch, closed)
+    second = {**p, "claim": "second-claim", "run_id": "second-run"}
+    assert refused.invoke("draft", second)["unclaim"] is True
+    refused.invoke("release", second)
+    assert git(repo, "rev-parse", "refs/praxis/kept/example/project/1") == kept
+    gate_says(adapter, GREEN_DOCUMENT, 0)
+    landed = GitAdapters(adapter.config)
+    landed.models = adapter.models
+    credit_model(landed, monkeypatch, [FINISH])
+    third = landed.invoke("draft", {**p, "claim": "third-claim", "run_id": "third-run"})
+    assert "reason" not in third and git(repo, "show", third["head"] + ":example.txt") == "credit change"
+    with pytest.raises(subprocess.CalledProcessError):
+        git(repo, "rev-parse", "--verify", "refs/praxis/kept/example/project/1")

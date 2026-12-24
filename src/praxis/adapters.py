@@ -1402,15 +1402,18 @@ class GitAdapters:
 
     def kept(self, repo: Path, payload: dict[str, Any], base: str) -> str:
         """The kept draft commit (`keep`) this claim resumes, or "": one cut from the base it drafts
-        on. The ref is taken either way, so a kept draft is resumed once and never on a moved base."""
+        on. The ref stays until its successor is safe: the resumed draft pushed (`drafting`) or kept
+        again over it, so a claim that ends early (a credit refusal, a setup failure) loses nothing.
+        One cut from a moved base is dropped: it never resumes."""
         if not (ref := self.kept_ref(payload)):
             return ""
         # Lists the ref or nothing, so the usual absent ref is no failed child to log.
         if not (head := self.git(repo, "for-each-ref", "--format=%(objectname)", ref)):
             return ""
-        parent = self.git(repo, "rev-parse", head + "^")
-        self.git(repo, "update-ref", "-d", ref)
-        return head if parent == base else ""
+        if self.git(repo, "rev-parse", head + "^") != base:
+            self.git(repo, "update-ref", "-d", ref, head)
+            return ""
+        return head
 
     def resume(self, payload: dict[str, Any], retry: dict[str, Any]) -> dict[str, Any] | None:
         """The pushed draft whose last review step gave no valid verdict (`run.ReviewUnavailable`),
@@ -1537,6 +1540,17 @@ class GitAdapters:
 
         files = payload["specification"]["files"]
         family = spec["family"]
+
+        def busy(exc: GateBusy) -> dict[str, Any]:
+            # The gate never started, wherever `checks` ran (a session's run_checks, a CLI's send
+            # back, the final landing check): not the drafter's failure. The work stays for the next
+            # claim (`keep`), the item goes back to ready uncounted, and the outcome is `gate_busy`.
+            self.cutoff = self.closing_cutoff
+            self.keep(repo, tree, base, payload, route)
+            self.timed()
+            return {"drafted": False, "pushed": False, "unclaim": True, "gate_busy": True, "family": family,
+                    "reason": f"{exc} ({self.times.fields()})"}
+
         why, note, answer = "", "", ""
         self.at = "draft"
         drafting = self.drafter_at = time.monotonic()
@@ -1567,14 +1581,8 @@ class GitAdapters:
                 raise
             why = DEADLINE
         except GateBusy as exc:
-            # The gate never started: not the drafter's failure. The work stays for the next claim
-            # (`keep`), the item goes back to ready uncounted, and the run's outcome is `gate_busy`.
             self.closing_at = time.monotonic()
-            self.cutoff = self.closing_cutoff
-            self.keep(repo, tree, base, payload, route)
-            self.timed()
-            return {"drafted": False, "pushed": False, "unclaim": True, "gate_busy": True, "family": family,
-                    "reason": f"{exc} ({self.times.fields()})"}
+            return busy(exc)
         except CreditClosed as exc:
             # The route or provider refused for credit. Return the item untouched and idle the lane.
             return {"drafted": False, "pushed": False, "unclaim": True, "family": family,
@@ -1636,7 +1644,11 @@ class GitAdapters:
         if not why and self.commit_draft(tree, base, payload, route) == base:
             why = "draft produced no commit"
         refused: dict[str, GateReasonCode] = {}
-        if not why and (red := checks()):
+        try:
+            red = "" if why else checks()
+        except GateBusy as exc:
+            return busy(exc)
+        if red:
             # The runner's own gate run, whatever the drafter: nothing red is ever pushed. A refused
             # red document's code rides as a typed field the needs_fix entry records.
             why = "draft checks red: " + red.splitlines()[0]
@@ -1661,6 +1673,9 @@ class GitAdapters:
             # nothing about the item, which goes back to ready while the lane holds.
             return {"drafted": False, "pushed": False, "unclaim": True, "setup": "push", "family": family,
                     "reason": f"setup failed at the draft push: credential_helper: {unrunnable}"}
+        if kept and (ref := self.kept_ref(payload)):
+            # The resumed draft is pushed: the kept one it continued is now safe to drop.
+            self.git(repo, "update-ref", "-d", ref, kept)
         # A listed file left unchanged reached here only with the drafter's reason: the reviewer judges it.
         stated, _ = untouched(answer, files, self.changed_paths(tree, base))
         return {"head": head, "base": base, "branch": branch, "target": target, "family": family,

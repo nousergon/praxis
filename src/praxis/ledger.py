@@ -19,14 +19,7 @@ from pydantic import ValidationError
 from praxis.github import UNAPPROVED_MERGE, HoldUnconfirmed
 from praxis.issue_spec import ClaimRefusal
 from praxis.models import marks, words
-from praxis.process import (
-    REMOTE_REJECTED,
-    STEP_SECONDS_MAX,
-    failure_tail,
-    identity_alive,
-    masked,
-    process_identity,
-)
+from praxis.process import REMOTE_REJECTED, failure_tail, identity_alive, masked, process_identity
 from praxis.records import (
     COMPLEXITIES,
     DONE_REFUSAL,
@@ -140,19 +133,18 @@ SPEND_LINE_STOPPED: Literal["spend_line_stopped"] = "spend_line_stopped"
 #: it was admitted at, so the line's spend is unknown (`Ledger.spend`).
 UNBOUNDED_RECEIPT = "an own-receipts line has a receipt with neither its cost nor its admitted bound"
 #: SQL: the own calls of callsites `sources` (a text[]) started at or after a period start that had
-#: not settled by a watermark (`budget.own_calls_since`): finished at or after it, or, of unknown
-#: duration (its step killed mid-call, so its receipt never recorded an end), started within
-#: STEP_SECONDS_MAX of it: no call outlives its step, so an older one ended before the reading.
-#: Such a call from before receipts carried their bound (2026-12-22) had stayed unsettled and
-#: unbounded all month, leaving its line unmeasured (`metrics.budget_used`). A call that ran across
-#: a provider's billing poll may sit in the bill and here too: counted twice, which errs high, never
-#: low. Counting only calls started after the poll would drop one that started before it and settled
-#: after.
-_OWN_CALL = """callsite=ANY(%s) AND started_at>=%s AND started_at + coalesce(
-      duration_ms * interval '1 millisecond', interval '""" + str(STEP_SECONDS_MAX) + """ seconds')>=%s"""
+#: not settled by a watermark (`budget.own_calls_since`): finished at or after it, or of unknown
+#: duration (its step killed mid-call, so its receipt never recorded an end). No reading says it is
+#: complete through a time, so an unended call is never taken as billed: it counts, at its bound or
+#: the fallback, until its period rolls past it. A call that ran across a provider's billing poll may
+#: sit in the bill and here too: counted twice, which errs high, never low. Counting only calls
+#: started after the poll would drop one that started before it and settled after.
+_OWN_CALL = """callsite=ANY(%s) AND started_at>=%s AND (duration_ms IS NULL
+      OR started_at + duration_ms * interval '1 millisecond'>=%s)"""
 #: SQL select items: those calls each at its measured cost, else at the bound its receipt recorded
 #: before the call went out, else at the fallback (NULL: left out) (`calls`); and how many carry
-#: neither (`unbounded`), and the earliest of those's start (`unbounded_since`). Parameters:
+#: neither (`unbounded`, which the fallback counts in `calls` when given), and the earliest of
+#: those's start (`unbounded_since`). Parameters:
 #: `own_calls_params`. The one home of what an own call costs, for admission (`Ledger.spend`) and
 #: the measurement pass's budget reading (`metrics.budget_used`).
 OWN_CALLS = """(SELECT coalesce(sum(coalesce(cost_usd_estimate,
