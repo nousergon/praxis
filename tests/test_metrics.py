@@ -789,7 +789,58 @@ def test_an_item_stopped_page_sent_between_measurements_is_cleared_when_the_stop
                      reports={"intake": {"stopped": {}}}, now=datetime.now(UTC))
     assert [(c["identity_key"], c["source"]) for c in alerts.clears] == [
         ("producer:item-stopped:tracker#1 spec_blocked", "producer:item-stopped")]
-    assert ledger.execute(metrics.OPEN_ALERTS)[0]["praxis_alerts_open"] == []
+    assert ledger.execute("SELECT key FROM praxis.alerts_open") == []
+
+
+def test_a_page_fired_by_a_tick_that_started_before_the_day_boundary_is_cleared_by_a_recovery_after_it(
+    ledger: Ledger,
+) -> None:
+    """Codex review of PR 213: the open keys lived on the sweep day's row. A tick spanning midnight
+    paged a stop at once on the new day's row, then its measurement pass, on the tick's earlier clock,
+    recorded another condition's key on yesterday's; recovery read only the newest row, so that page
+    was never cleared. Open keys are one table, not keyed by day: both clear after the boundary."""
+    conditions = declared({"item-stopped": {"metric": "intake.stopped", "each": True, "above": 0},
+                           "quarantined": {"metric": "gate_runs.quarantined", "at_least": 1}})
+    today = datetime.now(UTC)
+    before = ledger.calendar.bounds(ledger.calendar.day(today))[0] - timedelta(minutes=1)
+    alerts = Alerts()
+    metrics.page_now(SPEC, conditions, {"intake.stopped": {"tracker#1 spec_blocked": 1}}, alerts,
+                     ledger=ledger, now=today)
+    metrics.tick(SPEC, conditions, ledger, Store({}).write, alerts, meters={},
+                 reports={"gate_runs": {"quarantined": 1},
+                          "intake": {"stopped": {"tracker#1 spec_blocked": 1}}}, now=before)
+    metrics.tick(SPEC, conditions, ledger, Store({}).write, alerts, meters={},
+                 reports={"gate_runs": {"quarantined": 0}, "intake": {"stopped": {}}}, now=today)
+    assert sorted(str(c["identity_key"]) for c in alerts.clears) == [
+        "producer:item-stopped:tracker#1 spec_blocked", "producer:quarantined"]
+    assert ledger.execute("SELECT key FROM praxis.alerts_open") == []
+
+
+def test_a_clear_the_transport_refuses_stays_open_and_the_next_pass_sends_it(ledger: Ledger) -> None:
+    """A clear is claimed (`release`) before it is sent, so concurrent passes never clear one key twice;
+    one the transport refuses is recorded open again and the step fails, so the next pass retries it."""
+    conditions = declared({"quarantined": {"metric": "gate_runs.quarantined", "at_least": 1}})
+    refusing = [True]
+
+    class Flaky(Alerts):
+        def publish_clear(self, message: str, **fields: object) -> object:
+            if refusing:
+                refusing.pop()
+                raise ConnectionError("alert transport down")
+            return super().publish_clear(message, **fields)
+    alerts = Flaky()
+    for quarantined in (1, 0):
+        try:
+            metrics.tick(SPEC, conditions, ledger, Store({}).write, alerts, meters={},
+                         reports={"gate_runs": {"quarantined": quarantined}}, now=datetime.now(UTC))
+        except ConnectionError:
+            assert quarantined == 0
+    assert alerts.clears == [] and ledger.execute("SELECT key FROM praxis.alerts_open") == [
+        {"key": "producer:quarantined"}]
+    metrics.tick(SPEC, conditions, ledger, Store({}).write, alerts, meters={},
+                 reports={"gate_runs": {"quarantined": 0}}, now=datetime.now(UTC))
+    assert [c["identity_key"] for c in alerts.clears] == ["producer:quarantined"]
+    assert ledger.execute("SELECT key FROM praxis.alerts_open") == []
 
 
 def test_an_unmeasured_condition_is_never_cleared(ledger: Ledger) -> None:

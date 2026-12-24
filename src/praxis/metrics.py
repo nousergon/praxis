@@ -7,9 +7,9 @@ registry (`records.METRICS`). The alert conditions are data: praxis's packaged d
 host file's own (`records.declared_conditions`, validated as the file loads), and `evaluate` is the
 only code that decides whether one fires. Missing data is unknown: a registered fact the pass could
 not read, or read in another shape, pages its condition's `<name>-unmeasured`. A paged key stays
-open in the sweep day's `alerts_open` until a pass measures its condition and finds it not firing;
-that pass sends its clear once. Every page, on any path, is sent by `raise_alerts`, which records its
-key there first (`hold`), so no page is ever sent that recovery cannot clear. No model call is made.
+open in `praxis.alerts_open` until a pass measures its condition and finds it not firing; that pass
+sends its clear once. Every page, on any path, is sent by `raise_alerts`, which records its key there
+first (`hold`), so no page is ever sent that recovery cannot clear. No model call is made.
 """
 from __future__ import annotations
 
@@ -75,28 +75,17 @@ COLUMNS = {
     "last20_first_attempt": BIG, "last20_final_pct": FLOAT, "last20_first_attempt_pct": FLOAT,
     "waiting_for_person": BIG, "waiting_for_person_oldest_h": FLOAT,
     "state_bytes": BIG, "disk_freed_bytes": BIG, "disk_roots": JSONB, "family": JSONB, "alert_intake": JSONB,
-    "alerts_open": JSONB,
 }
 #: The structured columns the page's day rows leave out: the family map, the alert intake step's
-#: report, each measured root's size and largest entries (the page's `disk` rows show the newest
-#: pass's), and the keys paged and not yet cleared (the page's `alert` rows show what fires).
-UNPAGED = frozenset({"disk_roots", "family", "alert_intake", "alerts_open"})
-#: The open alert keys, each `{key, source, condition, subject}`: written only by `hold`, on every
-#: page sent and every clear; across a day boundary the previous day's row holds them.
-OPEN_ALERTS = """SELECT praxis_alerts_open FROM praxis.sweep_day WHERE praxis_alerts_open IS NOT NULL
-    ORDER BY day DESC LIMIT 1"""
-#: Today's row carries the newest open set forward, then takes the keys paged and drops the ones
-#: cleared under its row lock, so a page between passes and a pass never lose each other's keys.
-CARRY_OPEN = f"""INSERT INTO praxis.sweep_day (day,day_start,status,written_at,praxis_alerts_open)
-    VALUES (%s,%s,'open',now(),coalesce(({OPEN_ALERTS}),'[]'::jsonb))
-    ON CONFLICT (day) DO UPDATE SET praxis_alerts_open=coalesce(praxis.sweep_day.praxis_alerts_open,
-      EXCLUDED.praxis_alerts_open)"""
-HOLD_OPEN = """UPDATE praxis.sweep_day SET praxis_alerts_open=(
-      SELECT coalesce(jsonb_agg(e ORDER BY e->>'key'),'[]'::jsonb) FROM (
-        SELECT DISTINCT ON (e->>'key') e FROM jsonb_array_elements(praxis_alerts_open || %s::jsonb)
-          WITH ORDINALITY AS x(e, i)
-        WHERE NOT (e->>'key' = ANY(%s::text[])) ORDER BY e->>'key', i DESC) kept)
-    WHERE day=%s"""
+#: report and each measured root's size and largest entries (the page's `disk` rows show the newest
+#: pass's).
+UNPAGED = frozenset({"disk_roots", "family", "alert_intake"})
+#: The alert keys paged and not yet cleared: current state, not a day's measure, so one table not keyed
+#: by day. `source` is the page's own (`<spec source>:<condition>`); `opened_at` is when it was first
+#: paged. Written only by `hold` (before a page) and `release` (claiming a clear).
+OPEN_TABLE = """CREATE TABLE IF NOT EXISTS praxis.alerts_open (
+    key text PRIMARY KEY, source text NOT NULL, opened_at timestamptz NOT NULL);
+"""
 #: The name an unmeasured fact pages its condition under.
 UNMEASURED = "-unmeasured"
 #: Columns that keep the day's largest reading rather than the last pass's.
@@ -108,7 +97,8 @@ DERIVED = {"metrics_at": "timestamptz", "package_lines": BIG}
 SCHEMA = "".join(f"ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS {name} {kind};\n" for name, kind in (
     ("red_line", "text"), ("lint_violations", "integer"), ("typing_violations", "integer"),
     ("cost_gate_findings", "integer"))) + "ALTER TABLE praxis.sweep_day " + ", ".join(
-    f"ADD COLUMN IF NOT EXISTS praxis_{name} {kind}" for name, kind in {**DERIVED, **COLUMNS}.items()) + ";"
+    f"ADD COLUMN IF NOT EXISTS praxis_{name} {kind}" for name, kind in {**DERIVED, **COLUMNS}.items()) \
+    + ";\n" + OPEN_TABLE
 PAGE_COLUMNS = ", ".join(f"praxis_{name}" for name in [*DERIVED, *(c for c in COLUMNS if c not in UNPAGED)])
 
 #: When a row at pending_merge last entered that stage: its newest such history entry, else its update.
@@ -590,7 +580,7 @@ def judge(conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
 
 
 def recovered(conditions: Mapping[str, AlertCondition], verdict: Verdict, opened: list[Row]) -> list[Row]:
-    """Pure. The open keys (`alerts_open`) this pass measured and found not firing. A key whose
+    """Pure. The open keys (`opened`) this pass measured and found not firing. A key whose
     condition's fact is unmeasured now, or whose condition is no longer declared, is unknown and
     stays open: unknown is never recovered. An `-unmeasured` key recovers once its fact is measured."""
     out: list[Row] = []
@@ -648,21 +638,19 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
          reports: Mapping[str, Mapping[str, object]], now: datetime,
          expected_meters: Collection[str] | None = None, tracker_key: str | None = None) -> Row:
     """One measurement pass: page every declared condition the facts meet, clear once each open key
-    measured and found not firing (`recovered`), write the sweep day's columns with the keys still
-    open, and rewrite the console page record (`write`). A clear that fails stays open, so the next
-    pass sends it again, and the failure is raised once the pass is written. Returns the summary for
-    the tick's log line."""
+    measured and found not firing (`recovered`), write the sweep day's columns, and rewrite the console
+    page record (`write`). A clear that fails stays open, so the next pass sends it again, and the
+    failure is raised once the pass is written. Returns the summary for the tick's log line."""
     install(ledger)
     ledger.execute(RUN_MEASURES, (ENGINE,))
     found, detail = facts(ledger, now, meters, reports, tracker_key=tracker_key,
                           expected_meters=expected_meters or ())
     verdict = judge(conditions, found, detail, spec["link"], expected_meters=expected_meters)
     fired = [{**row, "key": f"{spec['source']}:{row['key']}"} for row in verdict.rows]
-    previous = ledger.execute(OPEN_ALERTS)
-    opened = cast(list[Row], previous[0]["praxis_alerts_open"]) if previous else []
-    cleared, failure = clear(spec, recovered(conditions, verdict, opened), publish)
+    cleared, failure = clear(ledger, spec, now, recovered(conditions, verdict, opened(ledger, spec)),
+                             publish)
     record(ledger, now, found)
-    refused = raise_alerts(ledger, spec, now, fired, publish, cleared=cleared)
+    refused = raise_alerts(ledger, spec, now, fired, publish)
     write(spec["page"], json.dumps(page_record(ledger, spec, now, found, fired), default=str).encode())
     if "history" in spec:
         history.publish(ledger, spec["history"], write, now)
@@ -681,35 +669,58 @@ def undelivered(refused: Mapping[str, str], fired: int) -> RuntimeError:
                         + ", ".join(sorted(refused)))
 
 
-def clear(spec: MetricsSpec, rows: list[Row], publish: Publish) -> tuple[set[str], Exception | None]:
-    """Send each recovered key's clear under the page's own source, class and key (as identity), and
-    return the keys cleared with the first failure: a key whose clear failed stays open."""
+def opened(ledger: Ledger, spec: MetricsSpec) -> list[Row]:
+    """The open alert keys, each with its source and the condition and subject its key names."""
+    rows: list[Row] = []
+    for row in ledger.execute("SELECT key, source FROM praxis.alerts_open ORDER BY key"):
+        key, source = str(row["key"]), str(row["source"])
+        subject = key[len(source) + 1:] if key.startswith(source + ":") else ""
+        rows.append({"key": key, "source": source, "subject": subject,
+                     "condition": source.removeprefix(f"{spec['source']}:")})
+    return rows
+
+
+def clear(ledger: Ledger, spec: MetricsSpec, now: datetime, rows: list[Row],
+          publish: Publish) -> tuple[set[str], Exception | None]:
+    """Claim each recovered key (`release`) and send its clear under the page's own source, class and
+    key (as identity); return the keys cleared with the first failure. A key another pass claimed first
+    is not cleared twice; a key whose clear failed is recorded open again, so the next pass retries."""
     cleared: set[str] = set()
     failure: Exception | None = None
     for row in rows:
+        if not release(ledger, str(row["key"])):
+            continue
         subject = f" {row['subject']}" if row["subject"] else ""
         try:
             publish.publish_clear(f"Praxis: {row['condition']}{subject}: measured and no longer firing. "
                                   f"See {spec['link']}", identity_key=str(row["key"]),
                                   source=str(row["source"]), alert_class=str(row["condition"]))
         except Exception as exc:  # noqa: BLE001 - kept open and retried; raised after the pass is written.
+            hold(ledger, now, [row])
             failure = failure or exc
             continue
         cleared.add(str(row["key"]))
     return cleared, failure
 
 
-def hold(ledger: Ledger, now: datetime, paged: list[Row], cleared: Collection[str] = ()) -> None:
-    """Record in today's `alerts_open` each key about to be paged and drop each key cleared: the one
-    writer of the open set (`CARRY_OPEN`, `HOLD_OPEN`)."""
+def hold(ledger: Ledger, now: datetime, paged: list[Row]) -> None:
+    """Record each key about to be paged open (`OPEN_TABLE`); a key already open keeps its first time."""
+    if not paged:
+        return
     install(ledger)
-    day = ledger.calendar.day(now)
-    ledger.execute(CARRY_OPEN, (day, ledger.calendar.bounds(day)[0]))
-    ledger.execute(HOLD_OPEN, (json.dumps(paged), sorted(cleared), day))
+    ledger.execute("""INSERT INTO praxis.alerts_open (key, source, opened_at)
+        SELECT k, s, %s FROM unnest(%s::text[], %s::text[]) AS t(k, s) ON CONFLICT (key) DO NOTHING""",
+                   (now, [str(row["key"]) for row in paged], [str(row["source"]) for row in paged]))
 
 
-def raise_alerts(ledger: Ledger, spec: MetricsSpec, now: datetime, fired: list[Row], publish: Publish,
-                 *, cleared: Collection[str] = ()) -> dict[str, str]:
+def release(ledger: Ledger, key: str) -> bool:
+    """Claim an open key for its clear: whether this caller removed it, so concurrent passes never clear
+    one key twice."""
+    return bool(ledger.execute("DELETE FROM praxis.alerts_open WHERE key=%s RETURNING key", (key,)))
+
+
+def raise_alerts(ledger: Ledger, spec: MetricsSpec, now: datetime, fired: list[Row],
+                 publish: Publish) -> dict[str, str]:
     """The one path a page is sent on: each fired row's key is recorded open (`hold`) before its page
     goes out, so recovery can clear every page sent; a key recorded whose page then failed is only
     cleared once more than needed. Each row pages under its own condition, as the alert class (the
@@ -724,8 +735,8 @@ def raise_alerts(ledger: Ledger, spec: MetricsSpec, now: datetime, fired: list[R
     after it, and the step logged only "unclassified child failure" on every tick.
     2026-12-24: a stop paged between passes (`page_now`) was never recorded open, so its alert was
     never cleared once the stop resolved."""
-    hold(ledger, now, [{"key": row["key"], "source": f"{spec['source']}:{row['condition']}",
-                        "condition": row["condition"], "subject": row["subject"]} for row in fired], cleared)
+    hold(ledger, now, [{"key": row["key"], "source": f"{spec['source']}:{row['condition']}"}
+                       for row in fired])
     refused: dict[str, str] = {}
     for row in fired:
         try:
@@ -777,7 +788,7 @@ def merged(column: str) -> str:
 
 
 def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
-    """Write the sweep day's measured columns (`COLUMNS`) but the open alert keys, which `hold` owns."""
+    """Write the sweep day's measured columns (`COLUMNS`)."""
     day = ledger.calendar.day(now)
     totals, credit = cast(Row, found["day"]), cast(Row, found.get("credit") or {})
     landed, spent, stale = totals["landed"], totals["cost_usd"], found.get("intake.stale needs_fix")
@@ -800,8 +811,7 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
         **{f"last20_{name}": n for name, n in cast(Row, found["success"]).items()},
         "family": {"families": found["families"], "budget_used_pct": found["budget_used_pct"]},
         "alert_intake": found.get("alert_intake")}
-    written = {name: kind for name, kind in COLUMNS.items() if name != "alerts_open"}
-    columns = [f"praxis_{name}" for name in written]
+    columns = [f"praxis_{name}" for name in COLUMNS]
     ledger.execute(
         f"""INSERT INTO praxis.sweep_day (day,day_start,status,written_at,praxis_metrics_at,
               {",".join(columns)})
@@ -811,7 +821,7 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
               {",".join(merged(c) for c in columns)}""",
         (day, ledger.calendar.bounds(day)[0], *(
             None if values.get(name) is None else json.dumps(values[name], default=str) if kind == JSONB
-            else values[name] for name, kind in written.items())))
+            else values[name] for name, kind in COLUMNS.items())))
 
 
 def page_record(ledger: Ledger, spec: MetricsSpec, now: datetime, found: Mapping[str, object],
