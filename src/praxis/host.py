@@ -1528,7 +1528,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             config = load(path)
             result = qualify(config, path)
             if result["qualified"]:
-                Ledger(dsn(config)).install()
+                Ledger(dsn(config)).install(console_views_schema=config.get("console_views_schema"))
             else:  # the refusal by name on stderr, the one stream a deploy's failure carries
                 print("qualify refused: " + "; ".join(result["missing"]), file=sys.stderr)
         else:

@@ -12,6 +12,7 @@ from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
 from uuid import uuid4
 
 import psycopg2
+from psycopg2 import sql as pgsql
 from psycopg2.extras import Json, RealDictCursor
 from pydantic import ValidationError
 
@@ -593,6 +594,9 @@ FOUND_DONE: Literal["found_done"] = "found_done"
 REFILED: Literal["refiled"] = "refiled"
 #: Each sweep day's terminal outcomes.
 TERMINAL: tuple[TerminalStage, ...] = ("landed", FOUND_DONE, REFILED, "needs_fix")
+#: Whether a row is held by a worker that is working on it now: claimed, drafted or reviewed
+#: (`ACTIVE`). Serve's `working` count (`Ledger.in_flight`) and the `praxis.working_now` view.
+WORKING = "stage IN (" + ",".join(f"'{s}'" for s in ACTIVE) + ")"
 
 
 def previous_stages(stage: AdvanceStage) -> list[ActiveStage]:
@@ -728,6 +732,30 @@ ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS intake_contract_refusals j
 CREATE TABLE IF NOT EXISTS praxis.replacement (
  key text PRIMARY KEY, record jsonb NOT NULL, recorded_at timestamptz NOT NULL DEFAULT now());
 """
+#: Read-only views for an operator dashboard, over this engine's rows: no write and no wake-up.
+#: They read `praxis.runs` (`telemetry.SCHEMA`), so `install` runs them after it.
+#: `working_now`: each item a worker holds now (`WORKING`). `worker` is the holding process
+#: (`claimed_by`), `model` the claiming lane, the lane of the run the claim opened (`runs.lane` for
+#: `run_id = claim_token`; the ledger's `holder` is the engine, not the lane). A reader judges a held
+#: lease past `lease_until` as not responding.
+#: `recently_finished`: the 20 items that most recently reached a `TERMINAL` stage, newest first.
+#: `finished_at` is `done_at`, which every move to landed, found_done or refiled sets, and a move to
+#: needs_fix sets on most paths; where a needs_fix move leaves it unset (a pull request the runner
+#: settled as not merged), the row's `updated_at`, the time of that move.
+VIEWS = ("""
+CREATE OR REPLACE VIEW praxis.working_now AS
+SELECT l.claimed_by AS worker, r.lane AS model, l.repo, l.issue, l.repo||'#'||l.issue AS item,
+  l.stage, l.since, l.lease_until, l.updated_at
+FROM praxis.issue_ledger l LEFT JOIN praxis.runs r ON l.claim_token<>'' AND r.run_id=l.claim_token
+WHERE l.engine='""" + ENGINE + "' AND l." + WORKING + """;
+CREATE OR REPLACE VIEW praxis.recently_finished AS
+SELECT repo, issue, repo||'#'||issue AS item, stage, coalesce(done_at,updated_at) AS finished_at
+FROM praxis.issue_ledger
+WHERE engine='""" + ENGINE + "' AND stage IN (" + ",".join(f"'{s}'" for s in TERMINAL) + """)
+ORDER BY finished_at DESC, repo, issue LIMIT 20;
+""")
+#: The console's names for the views (`Ledger.install`'s `console_views_schema`), each over its view.
+CONSOLE_VIEWS = (("praxis_working", "working_now"), ("praxis_done", "recently_finished"))
 
 
 class LostLease(RuntimeError):
@@ -820,11 +848,24 @@ class Ledger:
 
     _execute = execute
 
-    def install(self) -> None:
-        """Add columns only; preserve existing stages, rows, leases and callers."""
+    def install(self, *, console_views_schema: str | None = None) -> None:
+        """Add columns only; preserve existing stages, rows, leases and callers. With
+        `console_views_schema` (`records.HostConfigSpec`), also expose the read-only views in that
+        existing schema, as `praxis_working` and `praxis_done`; a schema that does not exist is
+        refused by name, never created."""
         self._execute(SCHEMA)
         from praxis.telemetry import SCHEMA as telemetry_schema
         self._execute(telemetry_schema)
+        self._execute(VIEWS)
+        if console_views_schema is None:
+            return
+        with self._cursor() as cur:
+            cur.execute("SELECT 1 FROM pg_namespace WHERE nspname=%s", (console_views_schema,))
+            if cur.fetchone() is None:
+                raise ValueError(f"console_views_schema: schema {console_views_schema} does not exist")
+            for name, source in CONSOLE_VIEWS:
+                cur.execute(pgsql.SQL("CREATE OR REPLACE VIEW {}.{} AS SELECT * FROM praxis.{}").format(
+                    pgsql.Identifier(console_views_schema), pgsql.Identifier(name), pgsql.Identifier(source)))
 
     def record_run(self, claim: Claim, *, lane: str, step: str, reason: str = "",
                    terminal: bool = False, reviewer: str = "", family: str = "",
@@ -1655,7 +1696,7 @@ class Ledger:
         to requeue it; and `awaiting_github`, a pull request at `pending_merge` or a landing parked
         as uncertain, which only a GitHub read moves on (`Runner.reconcile`)."""
         row = self._execute("""
-            SELECT count(*) FILTER (WHERE stage IN ('claimed','drafted','reviewed')) working,
+            SELECT count(*) FILTER (WHERE """ + WORKING + """) working,
               count(*) FILTER (WHERE stage IN ('pending_merge','needs_fix')) awaiting_github
             FROM praxis.issue_ledger o WHERE engine=%s AND """ + IN_FLIGHT.format(o="o"), (ENGINE,))[0]
         return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"])}
