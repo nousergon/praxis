@@ -177,7 +177,7 @@ def submit_verdict(
                         for step, result in replies.items()}
             runner = Runner(store, CommandAdapters(commands, 5), lease_seconds=60, models=MODELS,
                             admission=READY)
-            assert runner.once() == "needs_fix"
+            assert runner.once() == "setup_hold"  # No valid verdict: held uncounted.
             row = store.get(item.repo, item.issue)
             assert row["reviewed_sha"] == ""
             counts = row["history"][-1]["evidence"]["invalid_verdicts"]

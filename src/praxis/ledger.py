@@ -213,6 +213,8 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "checks_red": (r"draft checks red|^" + CHECKS_REFUSED, RETRY),
     REVIEW_EXHAUSTED: (r"^" + REVIEW_EXHAUSTED + r"\b", PARK),
     "review_findings": (r"^" + REVIEW_REFUSED, RETRY),
+    #: Rows written before 2026-12-24, when a review with no valid verdict was a counted round; it is
+    #: now held uncounted (`run.ReviewUnavailable`). Kept so those rows still route.
     "review_unavailable": (r"^review could not produce a verdict$", RETRY),
     "merge_closed": (r"^pull request closed unmerged", PARK),
     "merge_ejected": (r"^merge queue ejected the pull request", RETRY),
@@ -1398,24 +1400,25 @@ class Ledger:
         if not rows:
             raise LostLease("claim lost, expired, or transition/head mismatch")
 
-    def unclaim(self, claim: Claim, *, reason: str) -> None:
+    def unclaim(self, claim: Claim, *, reason: str, evidence: dict[str, Any] | None = None) -> None:
         """Return a claim back where it was claimed from, from any active stage: the budget closed
         before any call was sent, or the runner itself failed (`process.runner_fault`, `reason` a
-        `SETUP_FAILURE`, which history keeps for the runner-fault count). Not a failure, so it never
-        counts toward the requeue-once rule. An agent job goes back to needs_fix with its `TO_AGENT`
-        reason, for the next agent lane."""
+        `SETUP_FAILURE`, which history keeps for the runner-fault count, with its `evidence` if any).
+        Not a failure, so it never counts toward the requeue-once rule. An agent job goes back to
+        needs_fix with its `TO_AGENT` reason, for the next agent lane."""
         if not reason.strip():
             raise ValueError("unclaim requires a reason")
         stage, why = ("needs_fix", claim.job) if claim.job else ("ready", reason)
+        entry = {"stage": stage, "reason": reason, **({"evidence": evidence} if evidence else {})}
         rows = self._execute("""
             UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',
               lease_until=NULL,updated_at=now(),since=now(),done_at=CASE WHEN %s THEN now() END,
-              history=history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason',%s,'run',claim_token))
+              history=history || jsonb_build_array(
+                %s::jsonb || jsonb_build_object('at',now(),'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage=ANY(%s)
-            RETURNING issue""", (stage, why, bool(claim.job), stage, reason, claim.repo, claim.issue, ENGINE,
-                                 claim.token, ENGINE, list(ACTIVE)))
+            RETURNING issue""", (stage, why, bool(claim.job), json.dumps(entry), claim.repo, claim.issue,
+                                 ENGINE, claim.token, ENGINE, list(ACTIVE)))
         if not rows:
             raise LostLease("claim lost, expired, or already settled")
 

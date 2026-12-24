@@ -128,9 +128,11 @@ item's specification or the operator's configuration:
   same issue for reruns with the same original and epoch.
   The replacement issue begins with a fresh budget. An adopted PR can resume at a new exact head
   through `refresh_adopted(..., redesign_issue=...)` using the recorded replacement issue number.
-- `review_unavailable` records a review step that could not produce a verdict. Transport and
-  contract refusals for individual reviewer calls are counted separately under `invalid_verdicts`.
-  Reviewer explanations and findings are stored in history evidence.
+- A review step in which no reviewer gave a valid verdict (each unreachable, failed, off the
+  findings contract, or refuted by its own named test) is never a review round: the item goes back
+  to ready uncounted, as a runner fault, with each reviewer's reason and the counts under
+  `invalid_verdicts` in its history. `review_unavailable` is only on rows written before
+  2026-12-24, when such a step was counted.
 
 - `merge_conflicted`: GitHub reported the waiting pull request unmergeable with its base
   (`mergeable` false or `mergeable_state` dirty; null is not yet computed and waits), open or

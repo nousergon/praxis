@@ -478,7 +478,7 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(
     import argparse
     import sys
 
-    from praxis.ledger import ENGINE
+    from praxis.ledger import ENGINE, RUNNER_FAILED
     from praxis.metrics import QUERIES
     from praxis.process import UNCLASSIFIED_CHILD_FAILURE
     from praxis.run import CommandAdapters, main
@@ -495,22 +495,23 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(
 
     config, result = tmp_path / "config.json", tmp_path / "result.json"
     config.write_text("{}")
-    assert main(["--config", str(config), "--result-file", str(result)], make_runner=make_runner) == 1
+    assert main(["--config", str(config), "--result-file", str(result)], make_runner=make_runner) == 0
     row = ledger.get("example/project", 1)
     event = row["history"][-1]
-    assert event["reason_code"] == "review_unavailable"
-    detail = event["evidence"]["review_failure"]["failed_reviewers"][0]
+    # No reviewer gave a verdict: held uncounted, each reviewer's failure in the history.
+    assert row["stage"] == "ready"
+    assert event["reason"] == RUNNER_FAILED + "review: Refusal: no reviewer gave a valid verdict"
+    detail = event["evidence"]["failed_reviewers"][0]
     assert detail.startswith("claude-api: adapter command failed:")
     assert detail.endswith("JSONDecodeError line=1 column=1" if typed else UNCLASSIFIED_CHILD_FAILURE)
     assert "private" not in detail
     assert row["reviewed_sha"] == ""
     assert row["receipt"] == {}
     report = json.loads(result.read_text())
-    assert report["result"] == "needs_fix"
+    assert report["result"] == "setup_hold"
     runs = ledger.execute("SELECT reason FROM praxis.runs")
     now = datetime.now(UTC)
-    chains = ledger.execute(QUERIES["chain"], (ENGINE, now - timedelta(hours=24), now))
-    assert [chain["code"] or chain["reason"] for chain in chains] == ["review could not produce a verdict"]
+    assert not ledger.execute(QUERIES["chain"], (ENGINE, now - timedelta(hours=24), now))
     for record in (row["reason"], row["history"], report, runs):
         rendered = json.dumps(record)
         assert "opaque-private-prompt" not in rendered
@@ -573,10 +574,10 @@ def test_recovery_records_a_reason_even_when_model_times_out(ledger: Ledger) -> 
                 raise subprocess.TimeoutExpired("review", 1)
             return super().invoke(step, payload)
 
-    assert Runner(ledger, Timeout(), lease_seconds=60, models=MODELS, admission=READY).once() == "needs_fix"
+    assert Runner(ledger, Timeout(), lease_seconds=60, models=MODELS, admission=READY).once() == "setup_hold"
     event = ledger.get("example/project", 1)["history"][-1]
-    assert event["reason_code"] == "review_unavailable"
-    assert event["evidence"]["review_failure"]["failed_reviewers"] == ["claude-api: TimeoutExpired"]
+    assert event["stage"] == "ready"
+    assert event["evidence"]["failed_reviewers"] == ["claude-api: TimeoutExpired"]
 
 
 @pytest.mark.parametrize(("verdict", "reason_code", "requeued"), [
@@ -642,69 +643,47 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert job is not None and job.job and job.rejected == (record,)
 
 
-#: A route no reviewer could reach is the runner's, held uncounted instead
-#: (`test_chat_routed.test_an_item_whose_model_route_was_unreachable_returns_to_ready_without_a_failure`),
-#: as is a reproduction the gate's sandbox could not run
-#: (`test_a_sandbox_fault_while_reproducing_is_a_runner_fault`), and a verdict its own tests refuted
-#: (`test_a_refuted_verdict_on_the_last_round_never_exhausts_the_item`).
-@pytest.mark.parametrize("code", sorted(set(get_args(VerdictRefusal))
-                                        - {"route_unavailable", "reproduction_could_not_run", "refuted"}))
-def test_an_answer_that_is_no_verdict_is_counted_once_on_its_day(ledger: Ledger, code: str) -> None:
-    """Each way a reviewer call yields no verdict (`records.VerdictRefusal`, decided only in
-    `adapters.GitAdapters.ask`) moves to the next reviewer and is counted by its code; with none
-    left the chain error records the counts, which the day's report shows once, under
+#: A reproduction the gate's sandbox could not run holds the item before any other reviewer is asked
+#: (`test_fallback.test_a_sandbox_fault_while_reproducing_is_a_runner_fault`).
+@pytest.mark.parametrize("code", sorted(set(get_args(VerdictRefusal)) - {"reproduction_could_not_run"}))
+def test_a_round_with_no_valid_verdict_never_uses_a_round(ledger: Ledger, code: str) -> None:
+    """2026-12-24: a round in which no reviewer gave a verdict was counted as a used review round, and
+    PR #199 review: so was one whose only verdict its own named test refuted; on the item's last round
+    either sent it to redesign on invalid verdicts alone. Whatever way every reviewer call yields no
+    valid verdict (`records.VerdictRefusal`), nothing judged the draft: the item goes back to ready
+    uncounted (`run.ReviewUnavailable`, a `process.RunnerUnavailable`), never `review_rounds_exhausted`,
+    with each reviewer's reason and the counts, which the day's report shows once under
     `invalid_verdicts`, however often the item is claimed again."""
+    from praxis.ledger import RUNNER_FAILED
+    finding = {**FINDING, "reproduce": "tests/test_example.py::test_total"}
 
     class Invalid(Adapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "review":
-                return {"head": HEAD, "family": "anthropic",
-                        "invalid_verdict": {"code": code, "detail": "review verdict refused: x"}}
-            return super().invoke(step, payload)
-
-    ledger.admit(issue(complexity="mid"))
-    Runner(ledger, Invalid(), lease_seconds=60, models=MODELS, admission=READY).once()
-    row = ledger.get("example/project", 1)
-    event = row["history"][-1]
-    assert row["chain_error"] is True and event["reason_code"] == "review_unavailable"
-    assert event["evidence"]["invalid_verdicts"] == {code: 1}
-    assert event["evidence"]["review_failure"]["failed_reviewers"] == [
-        f"claude-api: {code}: review verdict refused: x"]
-    today = datetime.now(UTC).date()
-    assert ledger.daily(today)["refused_drafts"]["invalid_verdicts"] == {code: 1}
-    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
-    ledger.claim(60, complexities=("mid",), lane="claude-api", visibilities=("public", "private"))
-    assert ledger.daily(today)["refused_drafts"]["invalid_verdicts"] == {code: 1}
-    assert ledger.daily(today - timedelta(days=1))["refused_drafts"]["invalid_verdicts"] == {}
-
-
-def test_a_refuted_verdict_on_the_last_round_never_exhausts_the_item(ledger: Ledger) -> None:
-    """PR #199 review: with one eligible reviewer, a FAIL whose named test passed became `refuted`, and
-    with no reviewer left the runner charged a round, so on the last round an invalid verdict sent the
-    item to redesign. No valid verdict judged the draft: like a reviewer outage, the item goes back
-    to ready uncounted (`process.RunnerUnavailable`), its refuted node in the reason."""
-    from praxis.ledger import RUNNER_FAILED
-    finding = {**FINDING, "reproduce": "tests/test_example.py::test_total"}
-
-    class Refuted(Adapters):
-        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
-            if step == "review":
                 self.effects.append(step)
-                return {"head": HEAD, "family": "anthropic", "invalid_verdict": {
-                    "code": "refuted", "refuted": [finding], "detail": "review verdict refuted"}}
+                refused = {"code": code, "detail": "review verdict refused: x",
+                           **({"refuted": [finding]} if code == "refuted" else {})}
+                return {"head": HEAD, "family": "anthropic", "invalid_verdict": refused}
             return super().invoke(step, payload)
 
     ledger.admit(issue(complexity="mid"))
-    adapters = Refuted()
+    adapters = Invalid()
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, review_round_limit=1, admission=READY)
     assert runner.once() == "setup_hold"
     row = ledger.get("example/project", 1)
+    event = row["history"][-1]
     assert (row["stage"], row["chain_error"]) == ("ready", False) and "redesign" not in adapters.effects
-    reason = row["history"][-1]["reason"]
-    assert reason.startswith(f"{RUNNER_FAILED}review: ") and "tests/test_example.py::test_total" in reason
+    assert event["reason"].startswith(f"{RUNNER_FAILED}review: Refusal: no reviewer gave a valid verdict")
+    assert ("tests/test_example.py::test_total" in event["reason"]) == (code == "refuted")
     assert not any(h.get("reason_code") == "review_rounds_exhausted" for h in row["history"])
+    assert event["evidence"]["invalid_verdicts"] == {code: 1}
+    assert event["evidence"]["failed_reviewers"] == [f"claude-api: {code}: review verdict refused: x"]
+    today = datetime.now(UTC).date()
+    assert ledger.daily(today)["refused_drafts"]["invalid_verdicts"] == {code: 1}
     claim = ledger.claim(60, complexities=("mid",), lane="codex", visibilities=("public", "private"))
     assert claim is not None and not claim.review_failures and not claim.failures
+    assert ledger.daily(today)["refused_drafts"]["invalid_verdicts"] == {code: 1}
+    assert ledger.daily(today - timedelta(days=1))["refused_drafts"]["invalid_verdicts"] == {}
 
 
 def adopted_runner(ledger: Ledger, adapters: Adapters) -> tuple[Issue, Runner]:
@@ -861,7 +840,6 @@ def test_review_rounds_exhausted_honors_configured_limit_and_retries_issue_deliv
     assert adapters.effects.count("review") == 1
 
 
-@pytest.mark.reason("review_unavailable")
 def test_a_refusal_off_the_closed_set_counts_as_contract_refused(ledger: Ledger) -> None:
     """An adapter response with an unknown refusal code breaks the adapter's contract."""
 
@@ -873,13 +851,23 @@ def test_a_refusal_off_the_closed_set_counts_as_contract_refused(ledger: Ledger)
             return super().invoke(step, payload)
 
     ledger.admit(issue(complexity="mid"))
-    Runner(ledger, Unknown(), lease_seconds=60, models=MODELS, admission=READY).once()
-    row = ledger.get("example/project", 1)
-    assert row["chain_error"] is True
-    assert row["history"][-1]["reason_code"] == "review_unavailable"
-    assert code("review could not produce a verdict") == "review_unavailable"
+    assert Runner(ledger, Unknown(), lease_seconds=60, models=MODELS, admission=READY).once() == "setup_hold"
     invalid = ledger.daily(datetime.now(UTC).date())["refused_drafts"]["invalid_verdicts"]
     assert invalid == {"contract_refused": 1}
+
+
+@pytest.mark.reason("review_unavailable")
+def test_a_review_unavailable_row_written_before_the_hold_still_retries(ledger: Ledger) -> None:
+    """Rows written before 2026-12-24 recorded a review with no valid verdict as `review_unavailable`;
+    such a row still routes by its code and is requeued for another draft."""
+    ledger.admit(issue(complexity="mid"))
+    claim = ledger.claim(60, complexities=("mid",), lane="codex", visibilities=("public", "private"))
+    assert claim is not None
+    ledger.advance(claim, "needs_fix", reason="review could not produce a verdict",
+                   reason_code="review_unavailable")
+    assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "review_unavailable"
+    assert code("review could not produce a verdict") == "review_unavailable"
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
 
 
 def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:

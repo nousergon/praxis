@@ -17,7 +17,7 @@ UNTESTED = {
     "invalid claim token",
     "missing exact head",
     "unregistered worktree metadata", "worktree changed after drafting",
-    "worktree metadata changed", "ReviewUnavailable",
+    "worktree metadata changed",
 }
 
 

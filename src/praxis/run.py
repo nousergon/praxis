@@ -61,7 +61,6 @@ from praxis.process import (
     UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
     Refusal,
-    RouteUnavailable,
     RunnerUnavailable,
     child_environment,
     credential_failure,
@@ -132,14 +131,19 @@ def source_lines(paths: list[Path]) -> int:
                if line.strip() and not line.lstrip().startswith("#"))
 
 
-class ReviewUnavailable(RuntimeError):
-    """Every allowed reviewer failed; the item waits with each reviewer's reason, and the count of
-    calls that yielded no verdict by reason code (`invalid_verdicts`) and the findings their tests
-    refuted (`refuted`), recorded with the chain error."""
+class ReviewUnavailable(RunnerUnavailable):
+    """No allowed reviewer gave a valid verdict: each was unreachable, failed, broke the findings
+    contract or was refuted by its own tests. Nothing judged the draft, so it is never a review
+    round (2026-12-24: a round with no verdict was counted, and an item could be sent to redesign on
+    invalid verdicts alone): the item goes back to ready uncounted, as for any runner fault, with
+    each reviewer's reason, the count of calls that yielded no verdict by reason code
+    (`invalid_verdicts`) and the findings their tests refuted (`refuted`)."""
 
     def __init__(self, failures: list[str], invalid_verdicts: dict[str, int],
                  refuted: list[dict[str, Any]] | None = None) -> None:
-        super().__init__("review could not produce a verdict")
+        nodes = sorted({str(finding.get("reproduce")) for finding in refuted or []})
+        super().__init__("no reviewer gave a valid verdict"
+                         + (f"; refuted {', '.join(nodes)}" if nodes else ""))
         self.failures = failures
         self.invalid_verdicts = invalid_verdicts
         self.refuted = refuted or []
@@ -911,17 +915,7 @@ class Runner:
                               failed_reviewers=failures, **({"invalid_verdicts": invalid} if invalid else {}),
                               **({"refuted": refuted} if refuted else {}))
                 return review
-        if failures and invalid.get("route_unavailable") == len(failures):
-            # No reviewer's model route could be reached: the runner's, never the draft's
-            # (`process.runner_fault`). The claim boundary holds the item uncounted.
-            raise RouteUnavailable("no reviewer's model route was reachable")
-        if failures and invalid.get("refuted", 0) + invalid.get("route_unavailable", 0) == len(failures):
-            # PR #199 review: every verdict left was refuted (or no reviewer was reachable), so no valid
-            # verdict judged the draft. Like an outage, it is never a round and never exhausts the
-            # item: the claim boundary holds it uncounted, the refuted nodes in its reason.
-            nodes = sorted({str(finding.get("reproduce")) for finding in refuted})
-            raise RunnerUnavailable("no review verdict survived its own tests: refuted "
-                                    + failure_tail(", ".join(nodes)))
+        # No valid verdict: never a round; the claim boundary holds the item uncounted.
         raise ReviewUnavailable(failures, invalid, refuted)
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
@@ -970,8 +964,7 @@ class Runner:
         if len(claim.review_failures) + failed >= self.review_round_limit:
             reason_code = REVIEW_EXHAUSTED
             reason = f"{REVIEW_EXHAUSTED}: {reason}"
-        self.ledger.advance(claim, "needs_fix", reason=reason, reason_code=reason_code, evidence=evidence,
-                            chain_error=reason_code == "review_unavailable")
+        self.ledger.advance(claim, "needs_fix", reason=reason, reason_code=reason_code, evidence=evidence)
         return reason
 
     @staticmethod
@@ -1255,14 +1248,7 @@ class Runner:
         if (early is not None and early.get("head") == head and early.get("passed") is True
                 and landing_red_lines(claim.specification.get("marks"), early.get("red_lines"))):
             waiver = False
-        try:
-            review = self.waived_review(claim, head) if waiver else self.review(claim, payload, reviewers)
-        except ReviewUnavailable as exc:
-            written = refused_draft({"invalid_verdicts": exc.invalid_verdicts,
-                                     "failed_reviewers": exc.failures,
-                                     **({"refuted": exc.refuted} if exc.refuted else {})}, head, branch)
-            return "needs_fix", self.refuse_review(
-                claim, written, str(exc), "review_unavailable")
+        review = self.waived_review(claim, head) if waiver else self.review(claim, payload, reviewers)
         if (review.get("family") != self.review_family
                 or (not waiver and review.get("family") == self.draft_family)
                 or review.get("verdict") != ("waived" if waiver else "pass")):
@@ -1449,8 +1435,8 @@ class Runner:
             # runner that could not run (`RunnerUnavailable`), is held the same way.
             held = ((outage is not None and (self.step not in UNCERTAIN or outage.throttled))
                     or isinstance(exc, RunnerUnavailable))
-            reason, evidence = ((f"{RUNNER_FAILED}{self.step}: {failure_summary(exc)}", None) if held
-                                else chain_error(self.step, exc))
+            reason, evidence = ((f"{RUNNER_FAILED}{self.step}: {failure_summary(exc)}",
+                                 chain_error(self.step, exc)[1]) if held else chain_error(self.step, exc))
             if held:
                 outcome = "setup_hold"
                 self.retry_at = outage.retry_at if outage is not None else None
@@ -1458,8 +1444,9 @@ class Runner:
                 if held:
                     # The one return of a runner fault (`Ledger.unclaim`), as for a setup hold: a plain
                     # item to ready, an agent job to needs_fix with its own instruction, the fault in
-                    # history where the runner-fault count reads it, never a counted failure.
-                    self.ledger.unclaim(claim, reason=reason)
+                    # history where the runner-fault count reads it, never a counted failure. A review
+                    # with no valid verdict keeps its per-reviewer evidence there for the day's report.
+                    self.ledger.unclaim(claim, reason=reason, evidence=evidence)
                 else:
                     self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True,
                                         evidence=evidence)

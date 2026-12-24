@@ -374,9 +374,10 @@ def test_a_reviewer_answering_waived_is_no_pass(ledger: Ledger) -> None:
     ledger.admit(issue(complexity="mid"))
     pool = Pool()
     pool.verdict = "waived"
-    assert run(ledger, pool) == "needs_fix"
+    # No valid verdict from any reviewer: held uncounted, never a pass and never a round.
+    assert run(ledger, pool) == "setup_hold"
     row = ledger.get("example/project", 1)
-    assert row["stage"] == "needs_fix" and "check" not in pool.effects
+    assert row["stage"] == "ready" and "check" not in pool.effects
 
 
 @pytest.mark.parametrize("waiver", [
@@ -614,7 +615,7 @@ def test_a_verdict_with_a_refuted_finding_is_invalid_even_if_other_findings_stan
 def test_a_refuted_verdict_beside_an_unreachable_reviewer_is_held_uncounted(ledger: Ledger) -> None:
     """With the only other reviewer unreachable, a refuted verdict leaves no valid verdict: the item is
     held uncounted like an outage, never a round
-    (`test_runner.test_a_refuted_verdict_on_the_last_round_never_exhausts_the_item`)."""
+    (`test_runner.test_a_round_with_no_valid_verdict_never_uses_a_round`)."""
     ledger.admit(issue(complexity="mid"))
     assert run(ledger, Refuting("unreachable")) == "setup_hold"
     row = ledger.get("example/project", 1)
