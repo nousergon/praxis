@@ -93,7 +93,7 @@ GATE_NEVER_JUDGED = r"(GateCouldNotRun: |the landing gate did not (finish before
 #: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
 #: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.
 WAITING_ON_MERGE = "waiting on merge"
-#: How many counted drafts an item gets (Brian 12-11 16:18Z question; Adviser proposal).
+#: How many counted drafts an item gets before it stops for an agent.
 ATTEMPTS = 2
 #: needs_fix actions: retry with another drafter (`LAST_DRAFTER`); exclude from ATTEMPTS;
 #: park for a person to reconcile external effects; or stop for an agent's named action.
@@ -133,8 +133,8 @@ UNBOUNDED_RECEIPT = "an own-receipts line has a receipt with neither its cost no
 #: SQL: the own calls of callsites `sources` (a text[]) started at or after a period start that had
 #: not settled by a watermark (`budget.own_calls_since`): finished at or after it, or of unknown
 #: duration (not settled as far as the record says). A call that ran across a provider's billing
-#: poll may sit in the bill and here too: counted twice, which errs high, never low (Codex on PR 200:
-#: counting only calls started after the poll dropped one that started before it and settled after).
+#: poll may sit in the bill and here too: counted twice, which errs high, never low. Counting only
+#: calls started after the poll would drop one that started before it and settled after.
 _OWN_CALL = """callsite=ANY(%s) AND started_at>=%s AND (duration_ms IS NULL
       OR started_at + duration_ms * interval '1 millisecond'>=%s)"""
 #: SQL select items: those calls each at its measured cost, else at the bound its receipt recorded
@@ -304,8 +304,8 @@ OF_TRACKER = "(%s::text IS NULL OR specification ? 'adopt' OR repo=%s)"
 #: Whether row `o` is in flight over files row `c` declares, in the same target repository: `o` is
 #: claimed, drafted, reviewed or waiting at pending_merge, or parked with an uncertain landing (a
 #: pull request may be open), and the two declare a common path. An item that declares no Files
-#: bounds no edit surface, so it overlaps every item of its repository (2026-12-22: three items that
-#: each created one test file were drafted at once and two of their pull requests could never merge).
+#: bounds no edit surface, so it overlaps every item of its repository: items that each create one
+#: test file would otherwise be drafted at once and two of their pull requests could never merge.
 #: Only the files an item may write count (`files`): its read-only base files (`inputs`, the
 #: issue's Required base files) never make it busy nor block another.
 #: `claim` skips a ready item with such a blocker; `Ledger.hold_busy` records it on the item.
@@ -544,8 +544,8 @@ def stopped(then: ActionKind, reason_code: ReasonCode, reason: str, *, adopted: 
 ACTIVE: tuple[ActiveStage, ...] = ("claimed", "drafted", "reviewed")
 NEXT: dict[ActiveStage, AdvanceStage] = {"claimed": "drafted", "drafted": "reviewed", "reviewed": "landed"}
 #: The terminal stage of an item whose base already met its acceptance: a drafter's evidenced claim
-#: that an opposite-family reviewer passed at that exact base, the issue closed with both (Brian
-#: 2026-12-11 02:26Z). Reached from `claimed`: nothing was drafted.
+#: that an opposite-family reviewer passed at that exact base, and the issue is closed with both.
+#: Reached from `claimed`: nothing was drafted.
 FOUND_DONE: Literal["found_done"] = "found_done"
 #: The terminal stage of an agent job whose split or rewrite an opposite-family reviewer passed at the
 #: exact base and whose filed issues were admitted from their stored records. Reached from
@@ -575,8 +575,7 @@ def rejected(head: str, branch: str) -> str:
     its exact head on its pushed branch. The record itself is the refusal's history evidence
     (`records.RejectedDraft`, read back as `Claim.rejected`); this text is never parsed. The findings
     cite that draft's lines, and the next drafter or agent job starts at the base, so a reason
-    without it asks for a fix to code no one can see (2026-12-15: an agent fix job stopped
-    spec_blocked asking for "the rejected head or diff")."""
+    without it asks for a fix to code no one can see."""
     return f" {head} on {branch}"
 
 
@@ -1018,8 +1017,8 @@ class Ledger:
               AND l.reason<>'withdrawn: '||r.why AND l.holder='' AND l.lease_until IS NULL
             RETURNING l.issue""", (*rows, ENGINE, WITHDRAWN))
         # A ready issue intake never admitted rests withdrawn too, so every ready issue it does not
-        # claim has its reason on the ledger (2026-12-23: an issue with no checks was refused every
-        # pass, counted and never named, so nothing said why it sat unclaimed).
+        # claim has its reason on the ledger. Else an issue with no checks is refused every pass,
+        # counted and never named, so nothing says why it sits unclaimed.
         new = self._execute("""
             INSERT INTO praxis.issue_ledger
               (repo,issue,stage,lane,owner,reason,since,updated_at,engine,history)
@@ -1489,9 +1488,8 @@ class Ledger:
         alarm see it (its wait's age kept from the failed landing). Any other answer leaves it
         parked for a person, its reconcile alarm still counting it, and it is asked about again on
         a later pass. An empty lookup is never proof that nothing was opened: GitHub may still be
-        creating a pull request whose answer timed out, or the request may have gone elsewhere
-        (2026-12-19 review), so no landing is requeued from a lookup and none is left open with
-        no record."""
+        creating a pull request whose answer timed out, or the request may have gone elsewhere, so
+        no landing is requeued from a lookup and none is left open with no record."""
         counts = {"opened": 0, "unresolved": 0}
         rows = self._execute("""
             SELECT repo,issue,receipt,claim_token,reason FROM praxis.issue_ledger
@@ -1555,8 +1553,8 @@ class Ledger:
         (`IN_FLIGHT_OVER`) why it waits, as its `hold`: code `files_busy`, the blocking item, its
         stage, its pull request, the paths both write (none when either declares no Files) and since
         when it has waited behind that blocker. Clear the hold of every other row. The one home of a
-        busy item's wait, which the console reads (2026-12-23: a
-        skipped item said nothing about why it waited). Returns the items held."""
+        busy item's wait, which the console reads: else a skipped item says nothing about why it
+        waits. Returns the items held."""
         with self._cursor() as cur:
             cur.execute("""
                 WITH busy AS (
@@ -1605,8 +1603,8 @@ class Ledger:
         waits; an answered unknown state or a missing pull number is a refusal with its reason, never
         landed. A read that raised gave no answer, so the item keeps waiting with `RECONCILE_RETRY` and its
         error class, and the next pass reads GitHub again: an outcome is only ever read, never
-        inferred from a failed read (2026-12-15: a merged pull request was parked `merge_unknown`
-        because the operator's tracker close raised after GitHub reported it merged). A read that
+        inferred from a failed read. A merged pull request is never parked `merge_unknown` because
+        the operator's tracker close raised after GitHub reported it merged. A read that
         never answers keeps the row at `pending_merge`, where the operator's stuck-merge alarm
         sees it. A row another pass read within `read_again_seconds` (or that left `pending_merge`
         since the listing) is skipped, so passes running together read each pull request once.
