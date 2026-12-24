@@ -1015,6 +1015,8 @@ class MetricsSpec(TypedDict):
     link: Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]
     #: The alert source every condition publishes under.
     source: Name
+    #: Where the ledger's whole history is published once a day (`history.publish`); absent, nowhere.
+    history: NotRequired[S3Url]
 
 
 @with_config(CLOSED)
