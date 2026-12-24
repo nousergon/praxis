@@ -488,13 +488,16 @@ def required_checks(transport: Transport, *, repo: str, branch: str) -> set[Requ
     return _required([{"context": name} for name in listed], "app_id")
 
 
-def red_checks(transport: Transport, *, repo: str, sha: str,
-               required: Collection[RequiredCheck]) -> list[str]:
-    """Terminal failures from the required producer on either GitHub result surface."""
+def check_results(transport: Transport, *, repo: str, sha: str,
+                  required: Collection[RequiredCheck]) -> tuple[list[str], set[str]]:
+    """The required checks' results at `sha`, read once from both GitHub result surfaces: the
+    contexts with a terminal failure, and the contexts a required producer reported at all (a
+    required context missing from both surfaces never ran on this head)."""
     by_context: dict[str, set[int | None]] = {}
     for context, app_id in required:
         by_context.setdefault(context, set()).add(app_id)
     red: set[str] = set()
+    reported: set[str] = set()
     path = f"/repos/{repo}/commits/{sha}"
     for run in _pages(transport, f"{path}/check-runs?filter=latest", key="check_runs"):
         if not _is_dict(run) or not isinstance(run.get("name"), str):
@@ -503,9 +506,10 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
         sources = by_context.get(name, set())
         app = run.get("app")
         app_id = app.get("id") if _is_dict(app) else None
-        if (None in sources or app_id in sources) and run.get("status") == "completed" \
-                and run.get("conclusion") not in PASSING:
-            red.add(name)
+        if None in sources or app_id in sources:
+            reported.add(name)
+            if run.get("status") == "completed" and run.get("conclusion") not in PASSING:
+                red.add(name)
     seen: set[tuple[str, str]] = set()
     app_ids: dict[str, int] = {}
     # The statuses endpoint is newest first. Check Runs carry App IDs directly. An App's
@@ -520,6 +524,8 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
         if not sources or (name, login) in seen:
             continue
         seen.add((name, login))
+        if None in sources:
+            reported.add(name)
         if status.get("state") not in ("error", "failure"):
             continue
         if None not in sources:
@@ -534,8 +540,15 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
                 app_ids[login] = app_id
             if app_ids[login] not in sources:
                 continue
+            reported.add(name)
         red.add(name)
-    return sorted(red)
+    return sorted(red), reported
+
+
+def red_checks(transport: Transport, *, repo: str, sha: str,
+               required: Collection[RequiredCheck]) -> list[str]:
+    """Terminal failures from the required producer on either GitHub result surface."""
+    return check_results(transport, repo=repo, sha=sha, required=required)[0]
 
 
 def open_check_state(transport: Transport, *, repo: str, sha: str,
@@ -771,22 +784,51 @@ def update_branch(transport: Transport, *, repo: str, number: int, head: str) ->
     return None
 
 
+def _waiting_forever(transport: Transport, *, repo: str, pull: dict[str, Any],
+                     branch: str, head: str) -> bool:
+    """Whether a `blocked` pull request waits for a required check that never reported on its head
+    (a check renamed or newly required on the base) while its head lacks that base, so no push
+    re-runs it and only an update can. A required check that ran and failed is graded as today, and
+    a head that already contains its base is never updated again."""
+    required = required_checks(transport, repo=repo, branch=branch)
+    red, reported = check_results(transport, repo=repo, sha=head, required=required)
+    if red or not any(check.context not in reported for check in required):
+        return False
+    base = pull.get("base")
+    base_sha = base.get("sha") if _is_dict(base) else None
+    if not isinstance(base_sha, str) or not SHA.fullmatch(base_sha):
+        return False
+    spec = urllib.parse.quote(f"{base_sha}...{head}", safe="/.")
+    compared = transport("GET", f"/repos/{repo}/compare/{spec}", None)
+    behind_by = compared.get("behind_by") if _is_dict(compared) else None
+    return type(behind_by) is int and behind_by > 0
+
+
 def update_behind(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
                   head: str) -> bool:
-    """Update a Praxis pull request that waits `behind` its base (2026-12-22: one sat armed for
-    auto-merge for hours behind a base that requires up-to-date branches, its required check red
-    for a cause since fixed on the base; GitHub's auto-merge never updates a branch, and with no
-    new push nothing re-ran). Only an open, non-draft pull request at its recorded `head` whose
-    `mergeable_state` is `behind` is updated, through `update_branch`. True when the head will move
-    or has moved (GitHub accepted, or a 422's fresh read shows another head): the caller then makes
-    no terminal decision from the old head's checks, and the next pass reads the new head. False
-    when nothing was asked, or GitHub refused and the head did not move: a real conflict reads
-    `dirty` and `supersede_conflict` owns it, while a stale `behind` read also answers 422, so the
-    caller grades the head as it is."""
-    source = pull.get("head")
-    if (pull.get("state") != "open" or pull.get("draft") is not False
-            or pull.get("mergeable_state") != "behind"
-            or not _is_dict(source) or source.get("sha") != head):
+    """Update a Praxis pull request that waits forever on its base: `behind` it (2026-12-22: one sat
+    armed for auto-merge for hours behind a base that requires up-to-date branches, its required
+    check red for a cause since fixed on the base; GitHub's auto-merge never updates a branch, and
+    with no new push nothing re-ran); or `blocked` with a required check that never reported on a
+    head that lacks its base (2026-12-24: nousergon-lib and krepis renamed their required checks
+    with up-to-date branches not required, so every pull request cut before the rename waited for a
+    check that would never run on its head). Only an open, non-draft pull request at its recorded
+    `head` is updated, through `update_branch`. True when the head will move or has moved (GitHub
+    accepted, or a 422's fresh read shows another head): the caller then makes no terminal decision
+    from the old head's checks, and the next pass reads the new head. False when nothing was asked,
+    or GitHub refused and the head did not move: a real conflict reads `dirty` and
+    `supersede_conflict` owns it, while a stale read also answers 422, so the caller grades the head
+    as it is."""
+    source, base = pull.get("head"), pull.get("base")
+    if (pull.get("state") != "open" or pull.get("draft") is not False or not _is_dict(source)
+            or source.get("sha") != head):
+        return False
+    state = pull.get("mergeable_state")
+    branch = base.get("ref") if _is_dict(base) else None
+    if state == "blocked" and isinstance(branch, str) and branch:
+        if not _waiting_forever(transport, repo=repo, pull=pull, branch=branch, head=head):
+            return False
+    elif state != "behind":
         return False
     return update_branch(transport, repo=repo, number=number, head=head) != head
 
