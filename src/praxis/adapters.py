@@ -29,7 +29,7 @@ from pydantic import ValidationError
 from praxis import github
 from praxis.chat import MAX_BODY_BYTES, ChatClient, Router, router_key
 from praxis.credit import CreditClient, CreditClosed
-from praxis.credit_tools import DEADLINE, SpendShareClosed
+from praxis.credit_tools import CALL_BACKSTOP, DEADLINE, GateBusy, SpendShareClosed, StepTimes
 from praxis.github import (
     API,
     ask_person,
@@ -62,6 +62,7 @@ from praxis.process import (
     REMOTE_REJECTED,
     STDOUT_BYTES,
     STEP_END,
+    STEP_GRACE,
     TAIL_CHARS,
     TEARDOWN_SECONDS,
     TEARDOWN_SHARE,
@@ -184,6 +185,9 @@ PROPOSAL_SCHEMA = json.dumps(Proposal.model_json_schema(), separators=(",", ":")
 #: The shipped review verdict schema (`records.ReviewVerdict`), given to an `events` (codex exec)
 #: reviewer as its structured-output schema (`native_call`).
 REVIEW_SCHEMA = str(resources.files("praxis") / "review_verdict.schema.json")
+#: The prompt's note on a claim that resumes a draft its busy gate never judged (`keep`).
+KEPT = ("The worktree already holds an earlier draft of this issue, kept because the landing gate was "
+        "busy and never judged it; continue from it.\n")
 #: A drafter that changed files answers the fleet review rubric for its change (`records.ChangeAnswer`),
 #: and the pull request body carries the answers (`records.pull_body`), so the fleet's rubric check
 #: passes on every pull request Praxis opens. The lines and statuses are `nousergon_lib.review_rubric`'s.
@@ -314,12 +318,16 @@ GATE_POLL_SECONDS = 0.2
 
 
 def started_run(proc: subprocess.Popen[bytes], text: bytes, limit: float,
-                deadline: float, queued: Callable[[str, float], None]) -> tuple[bytes, bytes]:
+                deadline: Callable[[float], float], queued: Callable[[str, float], None],
+                ) -> tuple[bytes, bytes]:
     """A gate's (stdout, stderr) bytes, its own `limit` charged from its GATE_STARTED line and the
-    step's `deadline` over the whole run. Queued time counts only against the deadline: at the
+    step's deadline over the whole run. Queued time counts only against the deadline: at the
     deadline a gate that has not started raises GateNotStarted, one that has raises TimeoutExpired.
-    `queued` gets the host permit wait once, as (outcome, seconds). The gate's process group is
-    killed before its output is collected, so a descendant holding a pipe cannot stall the read."""
+    `deadline` answers the step's deadline given the seconds the gate has queued so far and not yet
+    reported, since the step may grant permit wait back (`GitAdapters.extend`). `queued` gets the
+    host permit wait once, as (outcome, seconds), before the start is seen. The gate's process
+    group is killed before its output is collected, so a descendant holding a pipe cannot stall
+    the read."""
     out: list[bytes] = []
     err: list[bytes] = []
     started: list[float] = []
@@ -328,8 +336,9 @@ def started_run(proc: subprocess.Popen[bytes], text: bytes, limit: float,
     def read(stream: Iterable[bytes], into: list[bytes], watch: bool) -> None:
         for line in stream:
             if watch and not started and line.strip() == GATE_STARTED.encode():
-                started.append(time.monotonic())
-                queued("ok", started[0] - submitted)
+                at = time.monotonic()
+                queued("ok", at - submitted)
+                started.append(at)
             else:
                 into.append(line)
     readers = [threading.Thread(target=read, args=(proc.stdout, out, False), daemon=True),
@@ -341,7 +350,8 @@ def started_run(proc: subprocess.Popen[bytes], text: bytes, limit: float,
             proc.stdin.write(text)
         proc.stdin.close()
     while True:
-        end = min(deadline, started[0] + limit) if started else deadline
+        end = (min(deadline(0.0), started[0] + limit) if started
+               else deadline(time.monotonic() - submitted))
         try:
             proc.wait(timeout=max(0.0, min(end - time.monotonic(), GATE_POLL_SECONDS)))
             break
@@ -902,12 +912,28 @@ class GitAdapters:
         #: a draft or gate stops itself at (CLOSING_SECONDS), and the time no child process runs past
         #: (`command`; TEARDOWN_SECONDS). A draft lowers `cutoff` to its deadline while it drafts.
         self.deadline = self.cutoff = self.closing_cutoff = float("inf")
+        #: The grace the runner gave this step's kill (`process.STEP_GRACE`), read by `main` alone,
+        #: and what of it `extend` has not yet granted; the step's times (`credit_tools.StepTimes`);
+        #: the draft's chat client, whose per-request deadline `extend` moves too.
+        self.step_grace = self.grace = 0.0
+        self.times = StepTimes()
+        self.chat: ChatClient | None = None
+        #: When the step began, its drafter started and its closing work started (`timed`).
+        self.begun = time.monotonic()
+        self.drafter_at: float | None = None
+        self.closing_at: float | None = None
         #: The step and run its children's log lines name (`child_line`).
         self.step, self.run_id = "", ""
         #: Where the draft stands (fetch, draft, commit, push): a runner failure's stage (`draft`).
         self.at = ""
         #: Each drafted tree's gate run: what is red ("" when green), and its document's refusal code.
         self.verdicts: dict[str, tuple[str, GateRefusal | None, GateReasonCode | None, list[str]]] = {}
+        #: The trees whose gate never started (`process.GateNotStarted`), and whether the last
+        #: `draft_checks` answered for one: a draft stops there (`credit_tools.GateBusy`).
+        self.unstarted: set[str] = set()
+        self.gate_unstarted = False
+        #: The last landing gate's permit wait, in seconds (`queued`).
+        self.last_wait = 0.0
         #: Each green tree's generated files its gate run regenerated (`regenerate`), by path.
         self.regenerated: dict[str, dict[str, bytes]] = {}
         #: The test modules the draft's last green gate ran green (`draft_checks`), for its review.
@@ -932,7 +958,8 @@ class GitAdapters:
         # Its own limit, cut to the time left before `cutoff`, which falls before the runner kills
         # the step. The child leads its own process group, killed however the call ends, so no
         # descendant (a gate's test run, a background process) outlives it.
-        limit = min(timeout or self.timeout, self.cutoff - time.monotonic())
+        own = timeout or self.timeout
+        limit = min(own, self.cutoff - time.monotonic())
         name = child_name(argv, gate=deadline is not None)
         with step_log(self.run_id, self.step, name, always=deadline is not None):
             if limit <= 0:
@@ -944,7 +971,9 @@ class GitAdapters:
                     got: tuple[str | bytes, str | bytes] = (
                         proc.communicate(os.fsencode(text) if binary else text, timeout=limit)
                         if deadline is None else started_run(
-                            proc, os.fsencode(text), limit, min(deadline, self.cutoff), self.queued))
+                            proc, os.fsencode(text), own,
+                            lambda pending: min(deadline, self.cutoff) + self.granted(pending),
+                            self.queued))
                 finally:
                     kill_group(proc)
                 output, errors = (os.fsdecode(part) if isinstance(part, bytes) else part for part in got)
@@ -960,9 +989,37 @@ class GitAdapters:
         return output if raw else output.strip()
 
     def queued(self, outcome: str, seconds: float) -> None:
-        """A landing gate's wait for a host permit, as its own `child_line`."""
+        """A landing gate's wait for a host permit, as its own `child_line`, counted in the step's
+        times and granted back to the step (`extend`)."""
         if self.run_id:
             child_line(self.run_id, self.step, "landing gate permit wait", outcome, seconds)
+        self.times.gate_wait += seconds
+        self.last_wait = seconds
+        self.extend(seconds)
+
+    def timed(self) -> None:
+        """Close the step's figures (`StepTimes`) at this moment: setup up to the drafter's start
+        (the whole step, if it never started), closing work since the drafter stopped, the wall."""
+        now = time.monotonic()
+        self.times.wall = now - self.begun
+        self.times.setup = (self.drafter_at if self.drafter_at is not None else now) - self.begun
+        self.times.close = now - self.closing_at if self.closing_at is not None else 0.0
+
+    def granted(self, seconds: float) -> float:
+        """Of `seconds` of permit wait, what the step's grace left (STEP_GRACE) gives back."""
+        return min(max(seconds, 0.0), self.grace)
+
+    def extend(self, seconds: float) -> None:
+        """Move the step's deadline, cutoffs and chat client's deadline later by the part of a
+        permit wait the grace still covers: a gate queued for its host spent none of the drafter's
+        time. The runner's kill waits that grace past the step's end, so the closing reserve holds."""
+        add = self.granted(seconds)
+        self.grace -= add
+        self.deadline += add
+        self.cutoff += add
+        self.closing_cutoff += add
+        if self.chat is not None:
+            self.chat.deadline += add
 
     def client(self, name: str, payload: dict[str, Any] | None = None, *,
                deadline: float = float("inf")) -> CreditClient | ChatClient:
@@ -1245,6 +1302,8 @@ class GitAdapters:
         `regenerated`, for `regenerate`."""
         self.commit_draft(tree, base, payload, route)
         key = self.git(tree, "rev-parse", "HEAD^{tree}")
+        # Base and route are the step's own, so the tree names the verdict; a reuse is counted.
+        self.times.checks_reused += key in self.verdicts
         if key not in self.verdicts and not payload.get("job"):
             required = named_tests(payload["specification"].get("acceptance") or [])
             if required:
@@ -1277,7 +1336,9 @@ class GitAdapters:
                     "the landing gate did not finish before the draft step deadline", None, None, [])
             except GateNotStarted as exc:
                 self.verdicts[key] = (str(exc), None, exc.reason_code, [])
+                self.unstarted.add(key)
         red, self.gate_refusal, self.gate_reason_code, self.gated_tests = self.verdicts[key]
+        self.gate_unstarted = key in self.unstarted
         return red
 
     def tracked_files(self, tree: Path, directory: Path) -> dict[str, bytes]:
@@ -1321,6 +1382,48 @@ class GitAdapters:
                 "family": adoption["author_family"], "base": self.git(tree, "merge-base", base, head),
                 "target": target}
 
+    @staticmethod
+    def kept_ref(payload: dict[str, Any]) -> str:
+        """The local ref a busy gate's draft of this item is kept under (`keep`), in its repository;
+        "" for an item no safe ref names, whose draft is then not kept."""
+        tracker, issue = str(payload.get("tracker_repo") or payload["repo"]), payload.get("issue")
+        if (not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*", tracker)
+                or ".." in tracker or tracker.endswith(".lock") or type(issue) is not int):
+            return ""
+        return f"refs/praxis/kept/{tracker}/{issue}"
+
+    def keep(self, repo: Path, tree: Path, base: str, payload: dict[str, Any], route: dict[str, Any]) -> None:
+        """Keep a draft its busy gate never judged: its one draft commit (`commit_draft`) under the
+        item's local ref, which the worktree's release leaves alone. Nothing is pushed: only a draft
+        the gate passed is."""
+        head = self.commit_draft(tree, base, payload, route)
+        if head != base and (ref := self.kept_ref(payload)):
+            self.git(repo, "update-ref", ref, head)
+
+    def kept(self, repo: Path, payload: dict[str, Any]) -> str:
+        """The kept draft commit (`keep`) of this item, or "". Its ref stays until its successor is
+        safe: a draft of the item pushed (`drafting`) or kept again over it, so a claim that ends
+        early (a credit refusal, a setup failure) loses nothing."""
+        if not (ref := self.kept_ref(payload)):
+            return ""
+        # Lists the ref or nothing, so the usual absent ref is no failed child to log.
+        return self.git(repo, "for-each-ref", "--format=%(objectname)", ref)
+
+    def carried(self, repo: Path, kept: str, base: str, message: str) -> str:
+        """The kept draft carried onto `base`, the base it drafts on now: its change merged into
+        that base (`git merge-tree`, the kept draft's parent as merge base, so a base that moved
+        while the gate was busy keeps the work) as one draft commit on it; "" when they conflict,
+        and the claim starts fresh."""
+        if self.git(repo, "rev-parse", kept + "^") == base:
+            return kept
+        try:
+            tree = self.git(repo, "merge-tree", "--write-tree", f"--merge-base={kept}^", base, kept)
+        except CommandFailed as exc:
+            if exc.returncode != 1:
+                raise
+            return ""
+        return self.git(repo, "commit-tree", tree.splitlines()[0], "-p", base, "-m", message)
+
     def resume(self, payload: dict[str, Any], retry: dict[str, Any]) -> dict[str, Any] | None:
         """The pushed draft whose last review step gave no valid verdict (`run.ReviewUnavailable`),
         checked out again at its recorded head for review, with no model call; None, so it is drafted
@@ -1354,19 +1457,25 @@ class GitAdapters:
         without a credential helper was fed to the retry, whose drafter answered spec_blocked). A
         push the remote refused for its content is the draft's own failure."""
         try:
-            return self.drafting(payload)
-        except Exception as exc:
-            summary = failure_summary(exc)
-            if isinstance(exc, CommandFailed) and self.at == "push" and REMOTE_REJECTED in exc.detail:
-                return {"drafted": False, "pushed": False, "reason": "draft branch push rejected by GitHub: "
-                        + summary}
-            if not runner_fault(exc):
-                raise
-            outage = github_outage(exc)
-            return {"drafted": False, "pushed": False, "unclaim": True, "setup": self.at,
-                    "family": self.models[payload["lane"]]["family"],
-                    "reason": f"{RUNNER_FAILED}{self.at}: {summary}",
-                    **({"retry_at": outage.retry_at} if outage is not None and outage.retry_at else {})}
+            try:
+                return self.drafting(payload)
+            except Exception as exc:
+                summary = failure_summary(exc)
+                if isinstance(exc, CommandFailed) and self.at == "push" and REMOTE_REJECTED in exc.detail:
+                    return {"drafted": False, "pushed": False,
+                            "reason": "draft branch push rejected by GitHub: " + summary}
+                if not runner_fault(exc):
+                    raise
+                outage = github_outage(exc)
+                return {"drafted": False, "pushed": False, "unclaim": True, "setup": self.at,
+                        "family": self.models[payload["lane"]]["family"],
+                        "reason": f"{RUNNER_FAILED}{self.at}: {summary}",
+                        **({"retry_at": outage.retry_at} if outage is not None and outage.retry_at else {})}
+        finally:
+            # One line per draft step, whatever its outcome: where every second of it went.
+            self.timed()
+            if self.run_id:
+                log(self.run_id, "draft_step", self.times.fields(), "praxis-draft")
 
     def drafting(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.cutoff, self.at = self.deadline, "fetch"
@@ -1413,54 +1522,91 @@ class GitAdapters:
                       + bullets(GATE, [gate_line(route["check"], base)])
                       + CHANGE + NO_CHANGE
                       + self.earlier(name, failures, payload.get("review_failures")) + drafts)
-            prompt += json.dumps(payload["specification"])
+            # A draft a busy gate stopped is resumed, not started over (`keep`), on the base as it is.
+            kept = "" if job else self.kept(repo, payload)
+            start = self.carried(repo, kept, base, commit_message(payload, route)) if kept else ""
+            prompt += (KEPT if start else "") + json.dumps(payload["specification"])
             told = prompt + CLI_GATE if spec["transport"] == "cli" and not job else prompt
             if why := self.unreadable(name, payload["specification"], told):
                 return {"drafted": False, "pushed": False, "family": spec["family"],
                         "reason": f"a public-only model may not read this issue: {why}"}
             step = "worktree"
             tree.parent.mkdir(parents=True, exist_ok=True)
-            self.git(repo, "worktree", "add", "-b", branch, str(tree), base)
+            self.git(repo, "worktree", "add", "-b", branch, str(tree), start or base)
         except (CommandFailed, OSError) as exc:
             return setup(step, str(exc) if isinstance(exc, CommandFailed) else type(exc).__name__)
 
         def checks() -> str:
-            return self.shown(name, self.draft_checks(tree, base, payload, route))
+            # Its wall time less the permit wait inside it is the gate's run (`StepTimes`).
+            started, waited = time.monotonic(), self.times.gate_wait
+            self.times.checks += 1
+            try:
+                red = self.shown(name, self.draft_checks(tree, base, payload, route))
+            finally:
+                self.times.gate_run += time.monotonic() - started - (self.times.gate_wait - waited)
+            if self.gate_unstarted and not payload.get("job"):
+                raise GateBusy(self.last_wait)
+            return red
 
         files = payload["specification"]["files"]
         family = spec["family"]
+
+        def busy(exc: GateBusy) -> dict[str, Any]:
+            # The gate never started, wherever `checks` ran (a session's run_checks, a CLI's send
+            # back, the final landing check): not the drafter's failure. The work stays for the next
+            # claim (`keep`), the item goes back to ready uncounted, and the outcome is `gate_busy`.
+            self.cutoff = self.closing_cutoff
+            self.keep(repo, tree, base, payload, route)
+            self.timed()
+            return {"drafted": False, "pushed": False, "unclaim": True, "gate_busy": True, "family": family,
+                    "reason": f"{exc} ({self.times.fields()})"}
+
         why, note, answer = "", "", ""
         self.at = "draft"
+        drafting = self.drafter_at = time.monotonic()
         try:
             if spec["transport"] == "cli":
-                output = self.send_back(name, tree, told, payload, base, files, unpushable, checks)
+                try:
+                    output = self.send_back(name, tree, told, payload, base, files, unpushable, checks)
+                finally:
+                    # A session's time is the model's, less the gate it waited on and ran.
+                    self.times.model = (time.monotonic() - drafting - self.times.gate_wait
+                                        - self.times.gate_run)
+                    self.times.calls = 1
                 note = cli_note(cli_result(output, spec["output"]))
                 answer = final_answer(output, spec["output"])
             else:
                 from praxis.credit_tools import draft
                 said: list[str] = []
-                why = draft(self.client(name, payload, deadline=self.deadline), tree, payload,
-                            prompt, checks=checks,
+                client = self.client(name, payload, deadline=self.deadline)
+                self.chat = client if isinstance(client, ChatClient) else None
+                why = draft(client, tree, payload, prompt, checks=checks,
                             has_changes=lambda: bool(self.changed_paths(tree, base)),
-                            deadline=self.deadline, answer=said,
-                            missing_reason=missing_draft_reason)
+                            deadline=lambda: self.deadline, answer=said,
+                            missing_reason=missing_draft_reason, times=self.times,
+                            call_backstop=int(self.config.get("draft_call_backstop", CALL_BACKSTOP)))
                 answer = said[-1] if said else ""
         except (subprocess.TimeoutExpired, TimeoutError, URLError) as exc:
             if isinstance(exc, URLError) and not isinstance(exc.reason, TimeoutError):
                 raise
             why = DEADLINE
+        except GateBusy as exc:
+            self.closing_at = time.monotonic()
+            return busy(exc)
         except CreditClosed as exc:
             # The route or provider refused for credit. Return the item untouched and idle the lane.
             return {"drafted": False, "pushed": False, "unclaim": True, "family": family,
                     "reason": str(exc) if isinstance(exc, SpendShareClosed) else f"credit closed: {exc}"}
+        finally:
+            self.closing_at = time.monotonic()
         self.cutoff = self.closing_cutoff  # The closing work's children run to the step's end.
         self.at = "commit"
         if why.startswith(DEADLINE):
-            # Keep any earlier gate findings as evidence, outside the reason the ledger classifies.
-            outcome = {"drafted": False, "pushed": False, "family": family, "reason": DEADLINE}
-            if why != DEADLINE:
-                outcome["detail"] = why
-            return outcome
+            # The whole reason, with where the step's time went: the ledger's anchored deadline row
+            # (`ledger.REASONS`) classifies it whatever red text follows.
+            self.timed()
+            return {"drafted": False, "pushed": False, "family": family,
+                    "reason": f"{DEADLINE} ({self.times.fields()}){why[len(DEADLINE):]}"}
         why = why or self.surface(tree, base, files, unpushable, answer)
         kind, _ = no_change_line(answer)
         # A drafter that changed nothing and gave no NO-CHANGE line may have answered with its typed
@@ -1508,7 +1654,11 @@ class GitAdapters:
         if not why and self.commit_draft(tree, base, payload, route) == base:
             why = "draft produced no commit"
         refused: dict[str, GateReasonCode] = {}
-        if not why and (red := checks()):
+        try:
+            red = "" if why else checks()
+        except GateBusy as exc:
+            return busy(exc)
+        if red:
             # The runner's own gate run, whatever the drafter: nothing red is ever pushed. A refused
             # red document's code rides as a typed field the needs_fix entry records.
             why = "draft checks red: " + red.splitlines()[0]
@@ -1533,6 +1683,9 @@ class GitAdapters:
             # nothing about the item, which goes back to ready while the lane holds.
             return {"drafted": False, "pushed": False, "unclaim": True, "setup": "push", "family": family,
                     "reason": f"setup failed at the draft push: credential_helper: {unrunnable}"}
+        if kept and (ref := self.kept_ref(payload)):
+            # A draft of the item is pushed: the kept one it continued or replaced is now safe to drop.
+            self.git(repo, "update-ref", "-d", ref, kept)
         # A listed file left unchanged reached here only with the drafter's reason: the reviewer judges it.
         stated, _ = untouched(answer, files, self.changed_paths(tree, base))
         return {"head": head, "base": base, "branch": branch, "target": target, "family": family,
@@ -2196,6 +2349,8 @@ class GitAdapters:
         end = time.monotonic() + length
         self.deadline = end - reserve(CLOSING_SECONDS, CLOSING_SHARE, length)
         self.cutoff = self.closing_cutoff = end - reserve(TEARDOWN_SECONDS, TEARDOWN_SHARE, length)
+        self.grace, self.times, self.chat = self.step_grace, StepTimes(), None
+        self.begun, self.drafter_at, self.closing_at = time.monotonic(), None, None
         self.step, self.run_id = step, str(payload.get("run_id") or payload.get("claim") or "")
         match step:
             case "budget":
@@ -2398,6 +2553,8 @@ def main() -> int:
         # Only this process's runner sets it; taken out, so no child of this step inherits it.
         if (end := os.environ.pop(STEP_END, None)) is not None:
             adapters.step_end = float(end)
+        if (grace := os.environ.pop(STEP_GRACE, None)) is not None:
+            adapters.step_grace = float(grace)
         return adapters.invoke(args.step, json.load(sys.stdin))
 
     return run_step(step)

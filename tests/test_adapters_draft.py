@@ -1163,7 +1163,7 @@ def test_drafter_deadline_is_counted_on_every_session(
 
     result = adapter.invoke("draft", p)
     assert result["drafted"] is False and result["pushed"] is False
-    assert result["reason"] == DEADLINE
+    assert result["reason"].startswith(DEADLINE + " (setup_s=") and result["reason"].endswith(")")
     assert (tree / "example.txt").read_text() == "partial edit before timeout"
     first_edit = "after\n" if lane == "codex" else "credit change"
     assert gates == ([] if session == "first" else [first_edit])

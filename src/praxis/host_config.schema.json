@@ -14,6 +14,11 @@
           "title": "Credit",
           "type": "object"
         },
+        "draft_call_backstop": {
+          "minimum": 1,
+          "title": "Draft Call Backstop",
+          "type": "integer"
+        },
         "found_done_gate": {
           "title": "Found Done Gate",
           "type": "boolean"
