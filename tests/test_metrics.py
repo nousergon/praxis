@@ -233,8 +233,10 @@ def test_a_history_that_cannot_be_written_shows_nowhere(ledger: Ledger) -> None:
     tracker's text in place of an object must not stop the file, and a refused write is named on the page."""
     history._WRITTEN.clear()  # pyright: ignore[reportPrivateUsage]
     ledger.admit(issue(1))
-    ledger.execute("""UPDATE praxis.issue_ledger SET history='["moved", {"stage": "ready", "evidence": "a link"}]'""")
-    store, now, spec = Store({}), datetime.now(UTC), cast(MetricsSpec, {**SPEC, "history": f"{STORE}history.jsonl"})
+    moved = '["moved", {"stage": "ready", "evidence": "a link"}]'
+    ledger.execute("UPDATE praxis.issue_ledger SET history=%s::jsonb", (moved,))
+    store, now = Store({}), datetime.now(UTC)
+    spec: MetricsSpec = {**SPEC, "history": f"{STORE}history.jsonl"}
 
     def refuse(url: str, body: bytes) -> None:
         if url.endswith("history.jsonl"):
