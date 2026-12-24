@@ -35,7 +35,8 @@ def test_a_deleted_module_selects_every_test_that_imports_it_whatever_its_name()
     }
     assert gate.importing_tests(["src/pkg/run.py"], sources) == [
         "tests/test_alias.py", "tests/test_broken.py", "tests/test_cli.py", "tests/test_runner.py"]
-    assert gate.importing_tests(["src/pkg/__init__.py"], {"tests/test_x.py": "import pkg\n"}) == ["tests/test_x.py"]
+    package = {"tests/test_x.py": "import pkg\n"}
+    assert gate.importing_tests(["src/pkg/__init__.py"], package) == ["tests/test_x.py"]
     assert gate.importing_tests([], sources) == []
 
 
