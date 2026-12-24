@@ -48,7 +48,7 @@ from praxis.github import (
     update_parent,
 )
 from praxis.github import Transport as GitHubTransport
-from praxis.issue_spec import landing_route, readiness
+from praxis.issue_spec import landing_route, named_tests, readiness
 from praxis.ledger import RUNNER_FAILED, SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
@@ -1196,6 +1196,22 @@ class GitAdapters:
         test modules it ran green in `gated_tests`."""
         self.commit_draft(tree, base, payload, route)
         key = self.git(tree, "rev-parse", "HEAD^{tree}")
+        if key not in self.verdicts and not payload.get("job"):
+            required = named_tests(payload["specification"].get("acceptance") or [])
+            if required:
+                try:
+                    definitions = self.git(tree, "grep", "-h", "-o", "-E",
+                                           r"def test_[A-Za-z0-9_]+", "HEAD", "--", "*.py")
+                except CommandFailed as exc:
+                    if exc.returncode != 1:
+                        raise
+                    definitions = ""
+                defined = {line.removeprefix("def ") for line in definitions.splitlines()}
+                if missing := [name for name in required if name not in defined]:
+                    self.verdicts[key] = (
+                        f"named tests missing: {', '.join(missing)}\n"
+                        "Add each test the issue's Acceptance names as a def in a test file.",
+                        None, None, [])
         if key not in self.verdicts:
             try:
                 red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree)

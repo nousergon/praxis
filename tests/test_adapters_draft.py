@@ -24,11 +24,11 @@ from adapter_support import (
     red_document,
 )
 from adapter_support import no_gate as _no_gate
-from adapter_support import repository as repository
+from adapter_support import repository as _repository
 from adapter_support import stub_client as _stub_client
 from test_runner import MODELS, Adapters
 from test_runner_ledger import READY, issue, later, requeue
-from test_runner_ledger import ledger as ledger
+from test_runner_ledger import ledger as _ledger
 
 from praxis.adapters import (
     GitAdapters,
@@ -37,7 +37,68 @@ from praxis.chat import SpendLineReached
 from praxis.credit_tools import DEADLINE
 from praxis.ledger import SHA, SPEND_LINE_STOP, SPEND_SHARE_WAIT, Ledger, code
 from praxis.process import CommandFailed, Refusal
+from praxis.records import GatePassed
 from praxis.run import Runner
+
+ledger = _ledger
+repository = _repository
+
+
+def test_a_draft_missing_a_named_test_is_red_before_the_landing_gate_runs(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, _, remote = repository
+    p = payload()
+    p["specification"]["acceptance"] = ["Done when test_example_value_is_new passes."]
+    gates: list[str] = []
+
+    def gate(route: dict[str, Any], base: str, head: str, tree: Path) -> GatePassed:
+        gates.append(head)
+        return _no_gate(route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests missing: test_example_value_is_new")
+    assert result["pushed"] is False
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+    assert gates == []
+    assert adapter.gate_refusal is None and adapter.gate_reason_code is None
+    assert adapter.gated_tests == []
+
+
+@pytest.mark.parametrize("defined_at", ["draft", "base", "repair"])
+def test_a_draft_that_defines_every_named_test_reaches_the_landing_gate(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, defined_at: str,
+) -> None:
+    adapter, repo, remote = repository
+    p = payload()
+    p["specification"]["acceptance"] = ["Done when test_example_value_is_new passes."]
+    p["specification"]["files"] = ["example.txt", "tests/test_example.py"]
+    definition = "def test_example_value_is_new(): pass\n"
+    if defined_at == "base":
+        (repo / "tests").mkdir()
+        (repo / "tests/test_example.py").write_text(definition)
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", "existing test")
+        git(repo, "push", "origin", "HEAD:stage")
+    else:
+        adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+            "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
+            "Path('example.txt').write_text('after\\n'); Path('tests').mkdir(exist_ok=True); "
+            f"Path('tests/test_example.py').write_text({definition!r}) "
+            f"if {defined_at == 'draft'!r} or 'gate is red on them' in prompt else None"]
+    gates: list[str] = []
+
+    def gate(route: dict[str, Any], base: str, head: str, tree: Path) -> GatePassed:
+        gates.append(head)
+        return _no_gate(route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result
+    assert gates == [result["head"]]
+    assert git(remote, "rev-parse", result["branch"]) == result["head"]
 
 
 def test_draft_outside_issue_files_is_refused_before_push(repository: Repository) -> None:

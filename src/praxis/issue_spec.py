@@ -197,6 +197,17 @@ def replacement_form(record: Replacement) -> dict[str, object]:
 #: label: the form an agent's reviewed rewrite renders (`records.Replacement.acceptance`).
 BASE_FILES_HEADING = re.compile(rf"^[ \t]*(?:#{{1,6}}[ \t]*|\*\*){BASE_FILES}\b[^\n]*$", re.I | re.M)
 NEXT_HEADING = re.compile(r"^[ \t]*(?:#{1,6}[ \t]|\*\*[^*\n]+\*\*:?[ \t]*$)", re.M)
+NAMED_TEST = re.compile(r"(?<![\w/.-])test_\w+(?!\w|\.py\b|/)")
+
+
+def named_tests(acceptance: Sequence[str]) -> list[str]:
+    """Distinct test names declared in Acceptance, before its first subheading, in order."""
+    if not acceptance:
+        return []
+    accepted = _metadata_text(acceptance[0])
+    if nested := NEXT_HEADING.search(accepted):
+        accepted = accepted[:nested.start()]
+    return list(dict.fromkeys(NAMED_TEST.findall(accepted)))
 
 
 def required_base_files(body: str) -> list[str]:
