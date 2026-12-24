@@ -1772,6 +1772,10 @@ class GitAdapters:
         except RouteUnavailable as exc:
             # The runner's, never the draft's: the next reviewer is asked (`run.Runner.review`).
             return Refused(code="route_unavailable", detail=failure_tail(str(exc))), usage, model
+        except CreditClosed as exc:
+            # Refused for payment, as a draft's call is (`draft`): the reviewer lane's budget stop,
+            # never a fault; the next reviewer is asked (`run.Runner.review`).
+            return Refused(code="credit_closed", detail=failure_tail(str(exc))), usage, model
         except CommandFailed as exc:
             # A reviewer whose command failed yields no verdict; the next one is asked.
             return Refused(code="command_failed", detail=failure_tail(str(exc))), usage, model

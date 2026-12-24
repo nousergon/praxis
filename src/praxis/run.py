@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from itertools import combinations
 from pathlib import Path
@@ -142,6 +142,11 @@ REVIEW_FAULT_LIMIT = 3
 #: never counted. A backstop against an outage that never ends retrying one head forever, set wide:
 #: each retry waits out a setup hold (`process.PAUSES`), so it parks only after hours of outage.
 HOST_FAULT_LIMIT = 12
+#: How long admission passes a model over after its provider refused a call for payment
+#: (`credit.CreditClosed`, at a draft or a review; `Ledger.credit_closed`). A prepaid balance gives
+#: no other signal that it was topped up, so the next call after the rest is the probe: a refused
+#: call costs nothing, and an item the rest lets through keeps its pushed draft for the review.
+CREDIT_REST = timedelta(hours=1)
 
 
 class ReviewUnavailable(RunnerUnavailable):
@@ -164,6 +169,12 @@ class ReviewUnavailable(RunnerUnavailable):
         self.failures = failures
         self.invalid_verdicts = invalid_verdicts
         self.refuted = refuted or []
+
+
+class ReviewCreditClosed(ReviewUnavailable):
+    """Every reviewer asked was refused for payment (`credit_closed`): those reviewer lanes' budget
+    stop, the same as a draft's closed credit (`Runner.budget_stop`), never a review fault. The
+    pushed draft is kept for its review (`retry`), with the fault counts it already had."""
 
 
 class Adapters(Protocol):
@@ -787,11 +798,15 @@ class Runner:
         raw_credit = budget.get("credit")
         credits_map: dict[str, Any] = raw_credit if _is_dict(raw_credit) else {}
         result: dict[str, str | None] = {}
+        closed = self.ledger.credit_closed(["praxis-" + name for name in names], now - CREDIT_REST)
         for name in names:
             spec = self.models[name]
             meter = models.get(spec["meter_key"])
             if name in unavailable:
                 result[name] = f"unavailable: {unavailable[name]}"
+                continue
+            if (at := closed.get("praxis-" + name)) is not None:
+                result[name] = f"credit closed: its provider refused a call for payment at {at}"
                 continue
             meter_kind: Meter = spec["meter"]
             match meter_kind:
@@ -920,6 +935,7 @@ class Runner:
         invalid: dict[str, int] = {}
         refuted: list[dict[str, Any]] = []
         host_fault = False
+        closed = 0  # Reviewers refused for payment: their lanes' budget stop, never a fault.
         for reviewer in reviewers:
             self.review_family = self.models[reviewer]["family"]
             started = time.monotonic()
@@ -937,6 +953,9 @@ class Runner:
                     # or the command adapter contract): the next reviewer is asked, and the
                     # refusal is counted by its code.
                     failures.append(f"{reviewer}: {refused.code}: {refused.detail}")
+                    if refused.code == "credit_closed":
+                        closed += 1
+                        continue
                     invalid[refused.code] = invalid.get(refused.code, 0) + 1
                     refuted += [finding.model_dump(mode="json", exclude_none=True)
                                 for finding in refused.refuted]
@@ -956,7 +975,8 @@ class Runner:
         # No valid verdict: never a round. The claim boundary holds the item uncounted to review this
         # head again, or parks it once REVIEW_FAULT_LIMIT steps in a row gave none, or HOST_FAULT_LIMIT
         # in a row found the host unable to reproduce.
-        unavailable = ReviewUnavailable(failures, invalid, refuted)
+        budget = bool(closed) and closed == len(failures)
+        unavailable = (ReviewCreditClosed if budget else ReviewUnavailable)(failures, invalid, refuted)
         head, prior = payload.get("head"), claim.review_retry or {}
         was_pushed = bool(payload.get("branch")) and head != payload.get("base")
         pushed = pushed_draft(payload) | {"family": self.draft_family} if was_pushed else {}
@@ -964,9 +984,18 @@ class Runner:
             value = prior.get(key) if prior.get("head") == head else 0
             return value if type(value) is int else 0
         unavailable.retry = {"head": head, **pushed,
-                             "faults": prior_count("faults") + (0 if host_fault else 1),
+                             "faults": prior_count("faults") + (0 if host_fault or budget else 1),
                              "host_faults": prior_count("host_faults") + (1 if host_fault else 0)}
         raise unavailable
+
+    def budget_stop(self, claim: Claim, reason: str,
+                    review_retry: dict[str, Any] | None = None) -> tuple[str, str]:
+        """A model's budget closed, at the draft before any call or at the review
+        (`ReviewCreditClosed`): nothing about the item. It goes back where it was claimed from
+        uncounted, a pushed draft kept for its review (`review_retry`), and the lane stops at its
+        budget; admission passes a model its provider refused for payment over for CREDIT_REST."""
+        self.ledger.unclaim(claim, reason=reason, review_retry=review_retry)
+        return "budget_stop", reason
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
         """One step of a held claim: its run row, the lease check, then the adapter."""
@@ -1274,10 +1303,12 @@ class Runner:
             # worktree) failed. The item goes back to ready; a setup failure holds the lane, since
             # every claim would fail the same way, and names its step for the operator's alarm.
             reason = str(draft.get("reason") or "credit closed before a call was sent")
-            self.ledger.unclaim(claim, reason=reason)
             if type(draft.get("retry_at")) in (int, float):
                 self.retry_at = float(draft["retry_at"])
-            return ("setup_hold" if draft.get("setup") else "budget_stop"), reason
+            if not draft.get("setup"):
+                return self.budget_stop(claim, reason)
+            self.ledger.unclaim(claim, reason=reason)
+            return "setup_hold", reason
         if (draft.get("pushed") is False and not claim.job and claim.runner_faults and not claim.failures
                 and not claim.review_failures and code(str(draft.get("reason") or "")) == "spec_blocked"
                 and not any(r.startswith(RUNNER_SPEC_BLOCKED) for r in claim.runner_faults)):
@@ -1488,6 +1519,13 @@ class Runner:
             # Never write through a superseded token or claim that an uncertain merge failed.
             self.ledger.recover()
             outcome, reason = "lease_lost", "claim lost; inspect external effects"
+        except ReviewCreditClosed as stop:
+            try:
+                outcome, reason = self.budget_stop(
+                    claim, "credit closed at review: " + failure_tail("; ".join(stop.failures)), stop.retry)
+            except LostLease:
+                self.ledger.recover()
+                outcome, reason = "lease_lost", "claim lost; inspect external effects"
         except Exception as exc:  # noqa: BLE001 - claim boundary; records chain_error and releases lease.
             outage = github_outage(exc)
             # GitHub's own failure says nothing about the item: it is held uncounted like a setup

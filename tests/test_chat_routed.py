@@ -11,7 +11,7 @@ from email.message import Message
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace, TracebackType
-from typing import Any, Self, cast
+from typing import Any, ClassVar, Self, cast
 
 import pytest
 from adapter_support import Repository, git, payload
@@ -25,9 +25,10 @@ from praxis.adapters import RESOLVER_CREDENTIAL_ENV, RESOLVER_URL_ENV, GitAdapte
 from praxis.chat import CREDIT_EXHAUSTED, ROUTED, ChatClient, router_key
 from praxis.credit import CreditClosed
 from praxis.ledger import RUNNER_FAILED, Ledger
+from praxis.models import table
 from praxis.process import CommandFailed, RouteUnavailable, runner_fault
 from praxis.records import Refused
-from praxis.run import Runner
+from praxis.run import CREDIT_REST, REVIEW_FAULT_LIMIT, Runner
 from praxis.telemetry import drain
 
 #: The operator's router address and credential name, as its configuration names them.
@@ -257,6 +258,61 @@ def test_a_prepaid_row_has_no_line_and_a_spent_balance_closes_it(
     with pytest.raises(CreditClosed):
         adapter.client(LANE, {}).send([{"role": "user", "content": "x"}], run_id="r", step="draft")
     assert len(sent) == 1
+
+
+def test_a_prepaid_reviewer_whose_balance_is_spent_is_a_budget_stop_never_a_review_fault(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger,
+) -> None:
+    """A spent balance stopped the lane at a draft, but at a review it was counted as a review fault:
+    three in a row parked the item when that reviewer was its only cross-family one, and admission
+    kept offering it. At a review it is the same budget stop: the item returns to ready uncounted
+    with its pushed draft, and admission passes the reviewer over until the rest after its refused
+    call, which its receipt records; then the next call is the probe."""
+    adapter, tree, _ = repository
+    routed(adapter, monkeypatch, ROUTE)
+    adapter.models[LANE] = {**MODELS["gemini"], "meter": "prepaid"}  # reviews only
+    spent = ('litellm.BadRequestError: AnthropicException - {"error": {"message": '
+             '"Your credit balance is too low to access the Anthropic API."}}')
+    answering(monkeypatch, [], HTTPStatus.BAD_REQUEST, {"error": {"message": spent, "code": "400"}})
+
+    class Spent(Adapters):
+        resumed: ClassVar[list[object]] = []
+
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                self.resumed.append(payload.get("review_retry"))
+            if step != "review":
+                return super().invoke(step, payload)
+            self.effects.append(step)
+            refused, _, _ = adapter.ask(payload["reviewer"], tree, "review", payload, payload["head"])
+            assert isinstance(refused, Refused) and refused.code == "credit_closed"
+            return {"head": payload["head"], "family": "google", "invalid_verdict": refused.model_dump()}
+
+    ledger.admit(issue(complexity="mid"))  # Reviewed before it may land.
+    adapters = Spent()
+    runner = Runner(ledger, adapters, lease_seconds=60, admission=READY,
+                    models=table({"codex": MODELS["codex"], LANE: adapter.models[LANE]}),
+                    trace_spool=Path(adapter.config["trace_spool"]))
+    assert runner.once() == "budget_stop"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
+    assert row["reason"].startswith(f"credit closed at review: {LANE}: credit_closed: HTTP 400")
+    retry = row["history"][-1]["review_retry"]
+    assert (retry["faults"], retry["host_faults"], retry["branch"]) == (0, 0, "work/example")
+    for _ in range(REVIEW_FAULT_LIMIT):  # Passed over: never claimed, drafted or parked.
+        assert runner.once() == "budget_stop"
+    assert adapters.effects.count("draft") == 1 and adapters.effects.count("review") == 1
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+    selection = ledger.execute(
+        "SELECT budget_metrics->'selection' AS s FROM praxis.sweep_day ORDER BY day DESC LIMIT 1")[0]["s"]
+    assert selection["refusals"][LANE].startswith("credit closed: its provider refused a call for payment")
+    # After the rest the reviewer is asked again, of the kept draft: no new draft.
+    ledger.execute("UPDATE nousergon.llm_trace_v1 SET started_at=started_at-%s", (CREDIT_REST,))
+    assert runner.once() == "budget_stop"
+    assert adapters.effects.count("review") == 2 and adapters.resumed == [None, retry]
+    claim = ledger.claim(60)
+    assert claim is not None and not claim.failures and not claim.review_failures
+    assert not claim.runner_faults and claim.review_retry is not None and claim.review_retry["faults"] == 0
 
 
 def test_a_model_that_caches_on_request_is_asked_priced_and_answers_by_the_forced_tool(
