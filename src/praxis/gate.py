@@ -1097,7 +1097,11 @@ def idle(
 
 class PermitWaitExpired(RuntimeError):
     """No host permit came free within the wait: the gate never started, so it is neither red nor
-    a gate that ran out of its own time."""
+    a gate that ran out of its own time. `waited` is the seconds it queued."""
+
+    def __init__(self, message: str, waited: float) -> None:
+        super().__init__(message)
+        self.waited = waited
 
 
 #: How often a waiting gate retries the permit slots.
@@ -1136,7 +1140,8 @@ def permit(
         if waited >= wait_seconds:
             raise PermitWaitExpired(
                 f"gate_permit_wait_expired: waited {waited:.0f}s for one of {slots} host permits; "
-                "the gate did not start"
+                "the gate did not start",
+                waited,
             )
         pause(min(PERMIT_POLL_SECONDS, max(0.0, wait_seconds - waited)))
 
@@ -1208,6 +1213,7 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
     started = monotonic()
     if not re.fullmatch("[0-9a-f]{40}", base):
         return no_verdict("gate", "the gate needs the exact base commit", "gate_execution_failed")
+    head = ""
     try:
         head = command(["git", "rev-parse", "HEAD"])
         with permit(Path(settings.permits), settings.concurrency, settings.permit_wait_seconds) as waited:
@@ -1223,7 +1229,12 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
                 spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=waited)
     except PermitWaitExpired as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
-        return no_verdict("gate permit", str(exc), "gate_permit_wait_expired")
+        document = no_verdict("gate permit", str(exc), "gate_permit_wait_expired")
+        if not reproduce:
+            # Its row too, its queue the whole wait: starvation shows in `test_gate_runs`, never only
+            # as time missing from a draft (2026-12-24: a 600 s expiry lost 625 s with no row).
+            spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=exc.waited)
+        return document
     except Exception as exc:  # noqa: BLE001 - see above
         document = unjudged(exc)
     return document

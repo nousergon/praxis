@@ -26,7 +26,7 @@ from typing import Any, Protocol, cast
 from nousergon_lib import fleet_check_result
 
 from praxis import history
-from praxis.budget import Meter, dollar_meter_current, own_calls_since
+from praxis.budget import Meter, dollar_meter_current, own_calls_since, unpriced_call_usd
 from praxis.github import UNAPPROVED_MERGE
 from praxis.ledger import (
     AGENT_JOB_FAILED,
@@ -90,6 +90,8 @@ COLUMNS = {
     "last20_first_attempt": BIG, "last20_final_pct": FLOAT, "last20_first_attempt_pct": FLOAT,
     "waiting_for_person": BIG, "waiting_for_person_oldest_h": FLOAT,
     "state_bytes": BIG, "disk_freed_bytes": BIG, "disk_roots": JSONB, "family": JSONB, "alert_intake": JSONB,
+    "gate_busy": BIG, "landed_per_claim": FLOAT, "gate_busy_share": FLOAT, "gate_wait_p50_s": FLOAT,
+    "gate_wait_max_s": FLOAT, "gate_runs_per_claim": FLOAT,
 }
 #: The structured columns the page's day rows leave out: the family map, the alert intake step's
 #: report and each measured root's size and largest entries (the page's `disk` rows show the newest
@@ -125,7 +127,8 @@ PENDING_ENTERED = """coalesce((SELECT max((h->>'at')::timestamptz)
 RUNS = "FROM praxis.runs WHERE kind='issue' AND source LIKE 'praxis-%%' AND started_at>=%s AND started_at<%s"
 QUERIES = {
     "day": f"""SELECT count(*) claims, count(*) FILTER (WHERE outcome='landed') landed,
-        count(*) FILTER (WHERE outcome='needs_fix') needs_fix, sum(turns) turns_total,
+        count(*) FILTER (WHERE outcome='needs_fix') needs_fix,
+        count(*) FILTER (WHERE outcome='gate_busy') gate_busy, sum(turns) turns_total,
         max(turns) turns_max, sum(tokens_out) tokens_out_total, max(tokens_out) tokens_out_max_draft,
         max(max_turn_tokens_out) max_turn_tokens_out, max(max_request_tokens) max_request_tokens,
         sum(cost_usd) cost_usd, count(*) FILTER (WHERE coalesce(red_line,'')<>'') red_line_drafts,
@@ -169,6 +172,13 @@ QUERIES = {
     #: operator's table: absent there, its freshness is unknown).
     "gate_runs": """SELECT max(observed_at::timestamptz) newest FROM test_gate_runs
         WHERE environment='praxis'""",
+    #: The sweep day's landing gate runs (`test_gate_runs`, environment `praxis`), a permit expiry
+    #: included (`gate.judge`): how many, the seconds they held a permit (each run's time less its
+    #: queue), and their queue's median and longest wait.
+    "gate_day": """SELECT count(*) runs, coalesce(sum(seconds - coalesce(queue_seconds, 0)), 0) held_s,
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY queue_seconds) wait_p50_s, max(queue_seconds) wait_max_s
+        FROM test_gate_runs WHERE environment='praxis' AND observed_at::timestamptz>=%s
+        AND observed_at::timestamptz<%s""",
     "chain": """SELECT reason, coalesce(history->-1->'evidence'->>'gate_reason_code',
           history->-1->'evidence'->>'gate_refusal',
           'credential_' || (history->-1->'evidence'->'credential_failure'->>'outcome') || ':'
@@ -286,6 +296,10 @@ QUERIES = {
     "runner": """SELECT day, runner_metrics FROM praxis.sweep_day WHERE day<=%s
         AND runner_metrics IS NOT NULL ORDER BY day DESC LIMIT 1""",
     "line_spend": "SELECT " + OWN_CALLS,
+    #: Each spend meter's unpriced-call figure and call sources, as admission last counted them
+    #: (`Ledger.record_selection`).
+    "unpriced": """SELECT budget_metrics->'unpriced_call_usd' figures, budget_metrics->'line_sources' sources
+        FROM praxis.sweep_day WHERE budget_metrics ? 'unpriced_call_usd' ORDER BY day DESC LIMIT 1""",
     "credit": """SELECT max((evidence->>'request_bytes')::bigint) max_bytes,
         count(*) FILTER (WHERE jsonb_array_length(coalesce(evidence->'former_refusals','[]'::jsonb))>0)
           refused FROM claude_api_credit_calls WHERE started_at>=%s AND started_at<%s""",
@@ -526,14 +540,27 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     rollover = now - start < timedelta(minutes=CADENCE_MINUTES * 3 // 2)
     if runner and (runner[0]["day"] == day.isoformat() or rollover):
         flatten("runner", runner[0]["runner_metrics"], out)
-    used = out["budget_used_pct"] = budget_used(
-        meters, lambda name, start, settled: rows(
-            "line_spend", *own_calls_params(None, [f"praxis-{name}"], start, settled))[0], now)
+    # Each meter as admission read it: with the unpriced-call figure it counted (`budget.unpriced_call_usd`)
+    # and every call source that spends its line (`Runner.line_sources`), so both sum one set of receipts.
+    admitted = (rows("unpriced") or [{}])[0]
+    figures = cast(Row, admitted.get("figures") or {})
+    sources = cast(dict[str, list[str]], admitted.get("sources") or {})
+    used, unknown = budget_used(
+        {name: {**meter, "next_call_usd": figures[name]} if name in figures and meter else meter
+         for name, meter in meters.items()},
+        lambda name, start, settled, unpriced: rows("line_spend", *own_calls_params(
+            unpriced, sources.get(name) or [f"praxis-{name}"], start, settled))[0], now)
+    out["budget_used_pct"] = used
     # Every lane spent: the least-used meter is at its line. A meter with any unknown leaves it
     # unknown, since that meter may still have room; with no meter at all nothing is admitted.
     lanes = {*expected_meters, *meters}
     out["budget_least_used_pct"] = (min(used[name] for name in lanes)
                                     if lanes and lanes <= used.keys() else None)
+    # An unmeasured page names each unknown meter and why, so it says what to restore.
+    unknown |= {name: "no reading" for name in lanes - used.keys() - unknown.keys()}
+    if unknown:
+        detail["budget_used_pct"] = detail["budget_least_used_pct"] = "Unknown meters: " + "; ".join(
+            f"{name}: {why}" for name, why in sorted(unknown.items())) + "."
     finished = rows("success", ENGINE, list(ISSUE_STOPS), SUCCESS_WINDOW)[0]
     done = cast(int, finished["finished"])
     # The success rates over the newest finished items, as the sweep day's `last20_*` columns.
@@ -543,6 +570,7 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     try:
         newest = rows("gate_runs")[0]["newest"]
         out["gate_runs_age_minutes"] = minutes(now, newest) if newest else None
+        out["gate_day"] = rows("gate_day", start, end)[0]
     except Exception:  # noqa: BLE001 - the operator's table: its freshness is unknown if absent.
         pass
     try:
@@ -553,25 +581,43 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     return out, detail
 
 
-def budget_used(meters: Mapping[str, Meter], own: Callable[[str, datetime, datetime], Row],
-                now: datetime) -> dict[str, float]:
+def budget_used(meters: Mapping[str, Meter], own: Callable[[str, datetime, datetime, float | None], Row],
+                now: datetime) -> tuple[dict[str, float], dict[str, str]]:
     """Percent of each known meter used: a pace meter's reading, or a dollar line's reading plus this
     engine's own calls its reading does not yet count (`budget.own_calls_since`), each at its cost
-    or the bound its receipt recorded (`own`, `ledger.OWN_CALLS`), as admission counts them. Only a
-    call with neither leaves its meter out: one unpriced call blinded its meter for the month. A
+    or the bound its receipt recorded (`own`, `ledger.OWN_CALLS`), as admission counts them. A call
+    with neither counts at the meter's unpriced-call figure (`budget.unpriced_call_usd`, passed to
+    `own`), as admission counts it, so a receipt whose step was killed before it recorded an end or
+    bound never blinds its meter for the month (2026-12-24: `praxis-all-lanes-spent` read unmeasured
+    on such receipts). With no figure, or on a line whose only reading is its receipts (admission
+    refuses it), it leaves its meter out. A
     dollar meter admission would refuse as stale or malformed (`budget.dollar_meter_current`) is
-    left out too: unknown, never spent."""
+    left out too: unknown, never spent. Returns the readings and, for each meter left out, why."""
     used: dict[str, float] = {}
+    unknown: dict[str, str] = {}
     for name, meter in meters.items():
         line, spent = meter.get("line_usd"), meter.get("spent_usd")
         if number(meter.get("usage_percent")):
             used[name] = float(cast(float, meter["usage_percent"]))
-        elif number(line) and line and dollar_meter_current(meter, now):
-            row = own(name, datetime.fromisoformat(str(meter["period_start"])), own_calls_since(meter))
-            if row["unbounded"] == 0:
+        elif not meter:
+            unknown[name] = "no reading"
+        elif not (number(line) and line):
+            unknown[name] = "no usage percent or dollar line in its reading"
+        elif not dollar_meter_current(meter, now):
+            unknown[name] = f"reading stale or malformed (observed {meter.get('observed_at')})"
+        else:
+            unpriced = unpriced_call_usd(meter)
+            start = datetime.fromisoformat(str(meter["period_start"]))
+            row = own(name, start, own_calls_since(meter), unpriced)
+            counted = unpriced is not None and meter.get("own_receipts") is not True
+            if row["unbounded"] == 0 or counted:
                 spent_usd = float(cast(float, spent)) + float(row["calls"])
                 used[name] = 100 * spent_usd / float(cast(float, line))
-    return used
+            else:
+                unknown[name] = (f"{row['unbounded']} own call(s) with neither cost nor bound since "
+                                 f"{plain(row.get('unbounded_since'))}, and no unpriced-call figure "
+                                 "from admission")
+    return used, unknown
 
 
 @dataclass(frozen=True)
@@ -618,8 +664,9 @@ def judge(conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
         configured_budget = metric == "budget_used_pct" and expected_meters is not None
         if not configured_budget and not measured(metric, value):
             unknown.add(name)
+            text = f" {detail[metric]}" if metric in detail else ""
             fired[name + UNMEASURED, ""] = page(name + UNMEASURED, "", rule, link,
-                                                f"{metric} is unmeasured.", action)
+                                                f"{metric} is unmeasured.{text}", action)
             continue
         subjects: list[tuple[str, object, str]] = [("", value, "")]
         if isinstance(value, Mapping):
@@ -630,8 +677,9 @@ def judge(conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
                 for subject, reading in matching.items():
                     if not number(reading):
                         unknown.add(f"{name}:{subject}")
+                        text = f" {detail[metric]}" if metric in detail else ""
                         unmeasured[name, subject] = page(name + UNMEASURED, subject, rule, link,
-                                                         f"{metric} is unmeasured.", action)
+                                                         f"{metric} is unmeasured.{text}", action)
             entries = {k: cast(float, n) for k, n in matching.items() if number(n)}
             listed = " (" + ", ".join(f"{k} {n}" for k, n in sorted(entries.items())) + ")"
             subjects = ([(k, n, "") for k, n in entries.items()] if rule.get("each")
@@ -872,7 +920,15 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
     day = ledger.calendar.day(now)
     totals, credit = cast(Row, found["day"]), cast(Row, found.get("credit") or {})
     landed, spent, stale = totals["landed"], totals["cost_usd"], found.get("intake.stale needs_fix")
+    claims, gates = totals["claims"], cast(Row, found.get("gate_day") or {})
+    # The gate's share of the day it held a permit (all its permits, `gate_concurrency`, together).
+    held = gates.get("held_s")
+    elapsed = (now - ledger.calendar.bounds(day)[0]).total_seconds()
     values: Row = {
+        "landed_per_claim": landed / claims if claims else None,
+        "gate_busy_share": float(cast(float, held)) / elapsed if held is not None and elapsed > 0 else None,
+        "gate_wait_p50_s": gates.get("wait_p50_s"), "gate_wait_max_s": gates.get("wait_max_s"),
+        "gate_runs_per_claim": int(cast(int, gates["runs"])) / claims if gates and claims else None,
         **totals, "usd_per_landed": spent / landed if landed and number(spent) else None,
         "chain_errors": found["chain_errors"], "credit_max_request_bytes": credit.get("max_bytes"),
         "credit_formerly_refused": credit.get("refused"),

@@ -20,7 +20,7 @@ FailureFields = Callable[[Exception], Json]
 AUTO_ITEM = "auto"
 ROUTE_RETRY_SECONDS = 600
 PROBE_FAILED = "not run: probe --send failed"
-NO_OUTCOME = (None, "started", "budget_stop", "setup_hold", "idle", PROBE_FAILED)
+NO_OUTCOME = (None, "started", "budget_stop", "setup_hold", "gate_busy", "idle", PROBE_FAILED)
 NO_CHANGE_REASON = "draft refused before push: draft made no changes: the drafter says done"
 CANARY_CANDIDATE_LIMIT = 20
 

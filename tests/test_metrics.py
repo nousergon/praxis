@@ -300,6 +300,26 @@ def test_a_stale_billing_reading_is_unmeasured_not_spent(ledger: Ledger) -> None
     assert keys(conditions, fresh) == ["praxis-all-lanes-spent"]
 
 
+def test_an_unmeasured_budget_page_names_each_unknown_meter_and_why(ledger: Ledger) -> None:
+    """2026-12-24: `praxis-all-lanes-spent` read unmeasured with every meter file fresh, and its page
+    said only that the metric was unmeasured, so nobody could tell which meter or why. The page now
+    names each unknown meter and its cause."""
+    ledger.execute(metrics.SCHEMA)
+    now = datetime.now(UTC)
+    stale: Meter = {"line_usd": 10.0, "spent_usd": 1.0, "max_age_seconds": 3600,
+                    "period_start": (now - timedelta(days=1)).isoformat(),
+                    "period_end": (now + timedelta(days=9)).isoformat(),
+                    "observed_at": (now - timedelta(hours=2)).isoformat()}
+    found, detail = metrics.facts(ledger, now, {"bill": stale, "review": {}, "draft": {"usage_percent": 4}},
+                                  {}, expected_meters={"bill", "review", "draft", "absent"})
+    assert detail["budget_least_used_pct"] == (
+        f"Unknown meters: absent: no reading; bill: reading stale or malformed (observed "
+        f"{stale['observed_at']}); review: no reading.")
+    conditions = {"praxis-all-lanes-spent": default_conditions()["praxis-all-lanes-spent"]}
+    [row] = metrics.evaluate(conditions, found, detail, LINK)
+    assert detail["budget_least_used_pct"] in row["message"]
+
+
 def test_working_items_with_no_live_worker_fire_a_condition(ledger: Ledger) -> None:
     """2026-12-24: seven items were left claimed by slots a deploy's stop killed, and nothing paged
     until each lease would have expired hours later. A working item whose holding process is gone
@@ -1166,3 +1186,30 @@ def test_a_merge_unknown_park_is_never_silent(ledger: Ledger) -> None:
         "praxis-unannounced-stop:example/project#1 merge_unknown",
         "praxis-unannounced-stop:example/project#2 reconcile",
         "praxis-unannounced-stop:example/project#3 adopt_stopped"]
+
+
+def test_the_day_counts_gate_busy_stops_landings_per_claim_and_the_gates_permit_use(ledger: Ledger) -> None:
+    """2026-12-24: drafts lost whole permit waits to a starved landing gate and nothing on the day's
+    record showed it. The day now counts gate-busy stops apart from deadline hits, landings per
+    claim, the share of the day the gate held a permit, its queue's median and longest wait (an
+    expired wait included) and gate runs per claim."""
+    ledger.execute(metrics.SCHEMA)
+    ledger.execute("""INSERT INTO praxis.runs (run_id,key,kind,name,lane,repo,issue,started_at,last_seen,
+        source,updated_at,outcome) SELECT 'r'||n,'k','issue','n','deepinfra','example/project',n,now(),now(),
+        'praxis-deepinfra',now(),CASE WHEN n=1 THEN 'landed' ELSE 'gate_busy' END
+        FROM generate_series(1,4) n""")
+    ledger.execute("CREATE TABLE test_gate_runs (run_id text PRIMARY KEY, environment text, "
+                   "observed_at text, seconds double precision, queue_seconds double precision)")
+    ledger.execute("""INSERT INTO test_gate_runs VALUES ('a','praxis',now()::text,100,40),
+        ('b','praxis',now()::text,600,600),('c','praxis',now()::text,30,0),('d','other',now()::text,9,9)""")
+    now = datetime.now(UTC)
+    found, _ = metrics.facts(ledger, now, {}, {})
+    metrics.record(ledger, now, found)
+    day = ledger.execute("""SELECT praxis_gate_busy, praxis_landed_per_claim, praxis_gate_busy_share,
+        praxis_gate_wait_p50_s, praxis_gate_wait_max_s, praxis_gate_runs_per_claim
+        FROM praxis.sweep_day""")[0]
+    elapsed = (now - ledger.calendar.bounds(ledger.calendar.day(now))[0]).total_seconds()
+    assert (day["praxis_gate_busy"], day["praxis_landed_per_claim"]) == (3, 0.25)
+    assert day["praxis_gate_busy_share"] == pytest.approx(90 / elapsed)
+    assert (day["praxis_gate_wait_p50_s"], day["praxis_gate_wait_max_s"]) == (40.0, 600.0)
+    assert day["praxis_gate_runs_per_claim"] == 0.75
