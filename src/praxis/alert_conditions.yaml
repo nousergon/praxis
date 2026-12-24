@@ -2,6 +2,9 @@
 # measurement pass and the step measuring each metric are configured. A host file adds a condition,
 # or replaces one by name, under signals.metrics.alert_conditions: the place for any condition
 # whose action names a private fact. Each metric is one the pass emits (`records.METRICS`).
+# A condition's name is stable: it is its alert's source (`<source>:<name>`) and the key an
+# operator's alert registry reads to decide which conditions page and which are only stored;
+# Praxis routes nothing itself, so renaming one is a breaking change for that registry.
 praxis-setup-hold:
   metric: setup_holds_1h
   each: true
@@ -9,26 +12,26 @@ praxis-setup-hold:
   dedup_minutes: 60
   action: The runner itself failed at the named stage, so the items stayed ready uncounted and their
     lanes are held; fix the box's checkout, Git credential, network or tools.
-praxis-budget-80:
-  metric: budget_used_pct
-  each: true
-  at_least: 80
-  dedup_minutes: 1440
-  action: A budget meter is at 80% of its line; slow drafting on it or raise the line.
-praxis-budget-100:
-  metric: budget_used_pct
-  each: true
+praxis-all-lanes-spent:
+  metric: budget_least_used_pct
   at_least: 100
-  supersedes:
-  - praxis-budget-80
-  dedup_minutes: 1440
-  action: A budget meter is at its line; its models stop until the period resets or the line is raised.
+  dedup_minutes: 360
+  action: Every budget meter is at its line, so no model may draft or review until a period resets
+    or a line is raised; raise a line or wait for the reset. One meter at its line stops only its own
+    models, by design, and shows on the metrics page.
+  unmeasured_action: A budget meter could not be read, so whether every lane is spent is unknown;
+    restore the budget step's meter reads.
 praxis-chain-errors:
   metric: chain_24h
-  rest: true
   above: 0
   dedup_minutes: 360
-  action: Inspect the chain errors in the issue ledger and restore the failing step.
+  action: 'An item''s chain broke; the message lists each code. spot_worker_unavailable: restore the
+    off-box gate from its boot or worker phase; verdict_*: the gate''s answer disagreed with its exit;
+    gate_out_of_memory: lower gate concurrency; gate_permit_wait_expired: restore host gate permits;
+    gate_runtime_download: declare the dependency in the target repository''s dev extra;
+    gate_execution_failed or gate_step_failed: restore the package index reach, gate cache or route;
+    credential_(outcome):(reason): fix the GitHub App grants or route list, or restore its key; any
+    other text: read the item''s last ledger entry and restore the failing step.'
 praxis-lane-spent-no-landing:
   metric: lane_unlanded_usd
   each: true
@@ -95,15 +98,27 @@ item-stopped:
   each: true
   above: 0
   dedup_minutes: 1440
-  action: 'Praxis stopped on this item with no retry left and posts one comment on its tracker issue
-    saying why (the code, the writer''s or reviewer''s reason and the last review''s findings; a
-    `stop notice failed` count in the intake log line means the post is being retried). Rewrite or
-    split the issue and relabel it, or close it. issue_*: intake refused the issue''s own text before
-    any writer started; agent_job_failed or review_rounds_exhausted: its drafts and the agent job after
-    them failed.'
+  action: 'Praxis posts a stop comment with its code, reason and review findings. For needs_fix
+    (agent_job_failed or review_rounds_exhausted), it removes the ready label: rewrite or split the
+    issue, then deliberately reapply that label to start a fresh attempt and review budget, or close
+    the issue. For withdrawn, edit the issue to meet the issue contract; Praxis automatically
+    reconsiders it on its next pass. A `stop notice failed` count includes comment, label-removal
+    and paging retries.'
   unmeasured_action: Intake did not judge the tracker listing this tick (an error, an unreadable
     tracker or frozen path list); read the praxis-tick intake log line and restore it, since until
     then a stopped item cannot page.
+item-parked:
+  metric: needs_fix_24h
+  match: ^(adopt_stopped|adopt_conflicted|reconcile|claimed_done_gate_red|no_cross_family_reviewer|merge_closed|merge_unknown)$
+  above: 0
+  dedup_minutes: 360
+  action: 'An item is parked for a person with the listed code; read its reason in the issue ledger.
+    adopt_stopped: fix the adopted pull request yourself or close it; adopt_conflicted: resolve its
+    conflict, then requeue; reconcile: finish or undo the named branch, pull request or issue effect,
+    then requeue or close; claimed_done_gate_red: fix the base or reject the claim, then requeue;
+    no_cross_family_reviewer: configure a reviewer of another family for its visibility, then requeue;
+    merge_closed: read why the pull request closed, then requeue or close the issue; merge_unknown:
+    settle the named pull request by hand, then requeue or close.'
 unclaimable-agent-jobs:
   metric: runner.unclaimable_agent_jobs
   above: 0
@@ -125,12 +140,6 @@ ledger-items-lost:
   dedup_minutes: 360
   action: The ledger has fewer rows, but Praxis has no deletion path. Identify the statement that
     removed the rows and restore them.
-pending-merge-stuck:
-  metric: pending_merge_oldest_minutes
-  at_least: 4320
-  dedup_minutes: 360
-  action: Open the oldest pull request. If it merged, read the tracker close retry lines in the praxis
-    service journal and fix the close; otherwise unblock or close the pull request.
 pending-merge-armed-stuck:
   metric: pending_merge_armed_oldest_minutes
   at_least: 360
@@ -154,74 +163,26 @@ unapproved-merge:
   action: Praxis's own identity merged a pull request Praxis held for a person (a red line, or a range
     it could not classify) with no person's approval. Open each named item's pull request, review the merged change now and
     revert it if it should not have landed, then retire or requeue the parked item.
-pending-unread:
-  metric: pending_unread_seconds
-  above: 2700
+praxis-out-of-work:
+  metric: out_of_work_minutes
+  at_least: 60
+  supersedes:
+  - praxis-ready-low
   dedup_minutes: 360
-  action: A pull request awaiting GitHub has gone 45 min without a claim pass reading it, so its red
-    check or merge is not acted on. Check that serve is passing (praxis-pass log lines) and that some
-    drafting lane has a running slot to wake.
-files-busy-stuck:
-  metric: files_busy_oldest_minutes
-  at_least: 360
+  action: Nothing is ready and nothing is in flight, so Praxis is idle; file ready issues for the
+    configured routes or requeue needs_fix rows.
+praxis-ready-low:
+  metric: ready_low_minutes
+  at_least: 30
   dedup_minutes: 360
-  action: A ready item has waited 6 h behind an item in flight that writes one of its files; the
-    message names each waiting item, its blocker, the blocker's stage and pull request, and the shared
-    paths. Land, fix or close the blocker's pull request, or requeue or retire the blocker; if both
-    items must change the same file, sequence the issues with a Blocked-by line.
+  action: Fewer than five items are ready to claim; the track owner files or readies more issues
+    before the queue runs out.
 praxis-stalled:
   metric: stall_minutes
   at_least: 180
   dedup_minutes: 360
-  action: Nothing landed for 3 h. If items are ready, inspect the leading needs_fix reason and restore
-    landing; if nothing is ready, the engine is out of work, so file ready issues for the configured
-    routes or requeue the needs_fix rows.
-spot-worker-unavailable:
-  metric: chain_24h
-  match: ^spot_worker_unavailable$
-  above: 0
-  dedup_minutes: 360
-  action: Use the reported boot or worker phase or EC2 state reason to restore the off-box gate.
-gate-document-refused:
-  metric: chain_24h
-  match: ^(verdict_missing|verdict_invalid|verdict_exit_mismatch)$
-  above: 0
-  dedup_minutes: 360
-  action: Read the refused gate answer in the ledger and restore one document agreeing with the gate's
-    exit.
-gate_out_of_memory:
-  metric: chain_24h
-  match: ^gate_out_of_memory$
-  above: 0
-  dedup_minutes: 360
-  action: Read the failed gate step in the ledger, check the Praxis service memory, and reduce gate
-    concurrency if simultaneous runs exceed available memory.
-gate-permit-unavailable:
-  metric: chain_24h
-  match: ^gate_permit_wait_expired$
-  above: 0
-  dedup_minutes: 360
-  action: Inspect active gate steps and host permit wait times, then restore permit availability.
-gate-runtime-download:
-  metric: chain_24h
-  match: ^gate_runtime_download$
-  above: 0
-  dedup_minutes: 360
-  action: Declare the dependency in the target repository's dev extra, so the gate installs it before
-    its checks run offline.
-gate-execution-failed:
-  metric: chain_24h
-  match: ^(gate_execution_failed|gate_step_failed)$
-  above: 0
-  dedup_minutes: 360
-  action: Read the failed step and its diagnostic in the ledger, then restore the host's package index
-    reach, the gate cache or the route.
-adapter-value-error:
-  metric: chain_24h
-  match: 'adapter command failed: python exited 1: ValueError'
-  above: 0
-  dedup_minutes: 360
-  action: Inspect the fixed-message refusal and command output bound in the pinned Praxis adapter.
+  action: Work is ready or in flight and nothing landed for 3 h; read the leading needs_fix reason and
+    the oldest pull request at pending_merge, and restore landing.
 stale-needs-fix:
   metric: intake.stale needs_fix
   above: 0
@@ -229,95 +190,6 @@ stale-needs-fix:
   action: Read the praxis_intake log's stale needs_fix, requeued and withdrawn counts and the rows' issues;
     a row whose issue is neither listed ready nor refused needs a person to close or relabel it, otherwise
     restore the host's requeue or withdraw call.
-specification-failure-majority:
-  metric: specification_failure_pct
-  above: 50
-  dedup_minutes: 360
-  action: Inspect the shared issue specification and supply any missing evidence before retrying drafts.
-proposal-review-refused:
-  metric: needs_fix_24h
-  match: ^agent_job_failed:proposal-review-refused$
-  above: 0
-  dedup_minutes: 360
-  action: Read the review finding in the issue ledger and resolve the missing acceptance check or input.
-agent_job_failed:
-  metric: needs_fix_24h
-  match: ^agent_job_failed
-  rest: true
-  above: 0
-  dedup_minutes: 360
-  action: An agent job stopped for a reason with no alarm of its own and is parked for a person; read
-    the inner reason in the issue ledger, then fix, refile or close the issue by hand.
-spec_blocked:
-  metric: needs_fix_24h
-  match: ^(agent_job_failed:)?spec_blocked$
-  above: 0
-  dedup_minutes: 360
-  action: Read the missing input in the issue ledger and supply the producer contract, evidence, or blocking
-    decision on the issue.
-adopt_stopped:
-  metric: needs_fix_24h
-  match: ^(agent_job_failed:)?adopt_stopped$
-  above: 0
-  dedup_minutes: 360
-  action: An adopted pull request stopped with a code that would have gone to an agent; read the inner
-    code in the issue ledger, then fix the pull request yourself or close it.
-adopt_conflicted:
-  metric: needs_fix_24h
-  match: ^(agent_job_failed:)?adopt_conflicted$
-  above: 0
-  dedup_minutes: 360
-  action: GitHub could not merge the base into an adopted pull request; resolve the conflict on its branch,
-    then requeue the item.
-reconcile:
-  metric: needs_fix_24h
-  match: ^(agent_job_failed:)?reconcile$
-  above: 0
-  dedup_minutes: 360
-  action: A claim's external effect is uncertain; inspect the branch, pull request and tracker issue named
-    in the reason, finish or undo the effect, then requeue or close the item.
-claimed_done_gate_red:
-  metric: needs_fix_24h
-  match: ^(agent_job_failed:)?claimed_done_gate_red$
-  above: 0
-  dedup_minutes: 360
-  action: A drafter claimed the issue already done but the landing gate is red at the base; fix the base
-    or reject the claim, then requeue the item.
-review_rounds_exhausted:
-  metric: needs_fix_24h
-  match: ^(agent_job_failed:)?review_rounds_exhausted$
-  above: 0
-  dedup_minutes: 360
-  action: Read the failed review rounds in the issue ledger and redesign the issue before retrying it.
-no_cross_family_reviewer:
-  metric: needs_fix_24h
-  match: ^(agent_job_failed:)?no_cross_family_reviewer$
-  above: 0
-  dedup_minutes: 360
-  action: Configure a reviewer of another family that sees the item's visibility, then requeue the item.
-merge_closed:
-  metric: needs_fix_24h
-  match: ^(agent_job_failed:)?merge_closed$
-  above: 0
-  dedup_minutes: 360
-  action: A Praxis pull request was closed unmerged; read why on the pull request, then requeue the item
-    or close its issue.
-merge_unknown:
-  metric: needs_fix_24h
-  match: ^(agent_job_failed:)?merge_unknown$
-  above: 0
-  dedup_minutes: 360
-  action: Praxis could not read a pull request's state; open the pull request named in the reason, settle
-    it by hand, then requeue or close the item.
-credential-refused:
-  metric: chain_24h
-  match: ^credential_
-  each: true
-  above: 0
-  dedup_minutes: 360
-  action: 'A worker''s GitHub App token was refused or could not be minted (the key names the outcome
-    and the helper''s reason code); refused: fix the App grants or the route list in config.yaml; mint_failed:
-    restore the App key parameter or GitHub''s token endpoint.'
 credential-tick:
   metric: credential_tick
   each: true
@@ -325,13 +197,6 @@ credential-tick:
   dedup_minutes: 360
   action: A tick step's GitHub App token was refused or could not be minted (the key names the step, outcome
     and reason code); fix the App grants for the tracker, or restore the App key parameter.
-gate-runs-quarantined:
-  metric: gate_runs.quarantined
-  above: 0
-  dedup_minutes: 1440
-  action: A spooled gate run record was not a valid run record (log step gate_runs_quarantine, outcome
-    invalid_run_record); inspect the quarantined spool file under <state_root>/gate-runs/quarantine, then
-    delete it.
 gate-runs-stale:
   metric: gate_runs_age_minutes
   above: 1440

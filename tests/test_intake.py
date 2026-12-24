@@ -6,16 +6,27 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
-from test_runner_ledger import ledger as ledger
+import test_runner_ledger
 
 from praxis import github, intake, issue_spec, metrics, records
 from praxis.credit_tools import FILE_CAP_BYTES
-from praxis.ledger import ENGINE, AdmissionReason, Ledger
+from praxis.ledger import (
+    COUNTED,
+    DRAFT_ATTEMPTS,
+    ENGINE,
+    RELABEL_STOPS,
+    REVIEW_FAILURES,
+    AdmissionReason,
+    Ledger,
+    reviews_text,
+)
 from praxis.process import Refusal
 from praxis.records import Acceptance, Issue, Mark, MetricsSpec, ProposedIssue, Replacement
+
+ledger = test_runner_ledger.ledger
 
 TRACKER = "example/tracker"
 TARGET = "example/project"
@@ -206,6 +217,40 @@ def test_one_invalid_specification_cannot_starve_later_admissions_or_immediate_r
     assert ledger.get("tracker", 3)["stage"] == "ready"
 
 
+def test_a_refused_issue_is_named_with_its_code_in_the_intake_report(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    counts = run(config, ledger, listing(ready(body=BODY.replace("- `pytest -q`", ""))))
+    assert counts[intake.REFUSED] == {"tracker#1 issue_checks_missing": 1}
+    assert counts["issue_checks_missing"] == 1
+
+
+def test_the_refusal_report_never_carries_the_issue_text(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    line = "Mirror the reader in `tracker/scripts/read.py`."
+    counts = run(config, ledger, listing(ready(body=BODY + "\n\n" + line)))
+    assert counts[intake.REFUSED] == {"tracker#1 issue_foreign_repository": 1}
+    assert line in ledger.get("tracker", 1)["reason"]
+    assert "tracker/scripts/read.py" not in json.dumps(counts[intake.REFUSED])
+    assert counts["issue_foreign_repository"] == 1
+
+
+def test_an_admitted_issue_is_not_listed_as_refused(config: intake.Config, ledger: Ledger) -> None:
+    counts = run(config, ledger, listing(ready(1), ready(2, BODY.replace("- `pytest -q`", ""))))
+    assert counts[intake.REFUSED] == {"tracker#2 issue_checks_missing": 1}
+    assert counts["admitted"] == counts["issue_checks_missing"] == 1
+    assert run(config, ledger, listing(ready(1)))[intake.REFUSED] == {}
+
+
+def test_string_refusals_are_named_without_changing_their_counts(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    counts = run(config, ledger, listing(ready(1, BODY, "gate:external")))
+    assert counts[intake.REFUSED] == {"tracker#1 gated": 1}
+    assert counts["gated"] == 1
+
+
 def test_classifier_receives_target_text_labels_and_files_and_refreshes_marks(
     config: intake.Config, ledger: Ledger,
 ) -> None:
@@ -390,7 +435,7 @@ def test_contract_refuses_before_classification_and_counts_each_refusal(
     assert [entry.get("reason_code") for entry in refused["history"]] == [code]
     day = ledger.calendar.day(NOW)
     assert ledger.daily(day)["intake_contract_refusals"] == {code: 2}
-    assert ledger.publish_daily(day, package_lines=0, agent_lanes=())[
+    assert ledger.publish_daily(day, package_lines=0, agent_lanes=(), tracker_key=None)[
         "intake_contract_refusals"] == {code: 2}
 
 
@@ -772,18 +817,27 @@ def test_every_ready_issue_intake_does_not_claim_rests_withdrawn_with_its_reason
     assert ledger.get("tracker", 1)["stage"] == "ready"
 
 
-def tracker(*issues: dict[str, Any]) -> tuple[github.Transport, list[str]]:
-    """A ready listing that also lists and takes comments on the tracker's issues."""
+def tracker(*issues: dict[str, Any], deleted: list[str] | None = None) -> tuple[github.Transport, list[str]]:
+    """A mutable ready listing with comments and recorded label removals."""
     posted: list[str] = []
-    read = listing(*issues)
+    removed = deleted if deleted is not None else []
 
     def request(method: str, path: str, data: object) -> object:
+        if method == "DELETE":
+            removed.append(path)
+            parent, label = path.rsplit("/labels/", 1)
+            number = int(parent.rsplit("/", 1)[-1])
+            issue = next(issue for issue in issues if issue["number"] == number)
+            issue["labels"] = [entry for entry in issue["labels"] if entry["name"] != unquote(label)]
+            return issue["labels"]
         if "/comments" in path:
             if method == "POST":
                 assert isinstance(data, dict)
                 posted.append(str(cast(dict[str, object], data)["body"]))
                 return {"html_url": "https://example.invalid/c"}
             return [{"body": body} for body in posted]
+        read = listing(*(issue for issue in issues if {"name": READY_LABEL} in issue["labels"]))
+        assert data is None
         return read(method, path, None)
     return request, posted
 
@@ -836,7 +890,7 @@ def test_an_item_that_stops_with_no_retry_left_alerts_once_and_says_why_on_the_i
     (comment,) = posted
     assert "`review_rounds_exhausted`" in comment and reason in comment
     assert "- `src/app.py:3`: Empty input raises.\n  - trigger: an empty file" in comment
-    assert intake.STOP_ACTION in comment
+    assert intake.STOP_ACTION["needs_fix"].format(ready_label=READY_LABEL) in comment
     assert "ghp_" not in comment and "[REDACTED]" in comment
     assert sent == ["praxis:item-stopped:tracker#1 review_rounds_exhausted"]
     assert run(config, ledger, transport)[intake.STOPPED] == {} and len(posted) == 1 and len(sent) == 1
@@ -891,7 +945,8 @@ def test_the_stop_notice_lists_whole_findings_and_never_cuts_one() -> None:
 
     history = [round_of(range(1, 3), "gemini"), round_of(range(3, 60), "claude-api")]
     comment = intake.stop_comment({"reason": "review_rounds_exhausted: review did not pass",
-                                   "code": "review_rounds_exhausted", "history": history, "marker": "m"})
+                                   "stage": "needs_fix", "code": "review_rounds_exhausted",
+                                   "history": history, "marker": "m"}, READY_LABEL)
     whole = [f"- `src/m{n}.py:{n}`: finding {n} {'x' * 120}\n  - trigger: input {n}\n"
              f"  - wrong result: result {n} is wrong" for n in range(1, 60)]
     shown = [text for text in whole if text in comment]
@@ -901,7 +956,8 @@ def test_the_stop_notice_lists_whole_findings_and_never_cuts_one() -> None:
     omitted = len(whole) - len(shown)
     assert omitted > 0 and f"({omitted} more findings omitted)" in comment
     assert "That case is corr" not in comment
-    review = comment.split("The review rounds' findings:\n\n", 1)[1].split("\n\n" + intake.STOP_ACTION)[0]
+    action = intake.STOP_ACTION["needs_fix"].format(ready_label=READY_LABEL)
+    review = comment.split("The review rounds' findings:\n\n", 1)[1].split("\n\n" + action)[0]
     assert len(review) <= REVIEW_TEXT_CHARS
 
 
@@ -917,3 +973,222 @@ def test_the_omitted_findings_note_never_takes_the_text_past_its_cap() -> None:
         assert text.endswith("omitted)")
         whole = {unit for _, units in rounds for unit in units}
         assert all(line in whole for line in text.split("\n") if line.startswith("- "))
+
+
+def test_a_review_exhausted_stop_takes_off_the_ready_label_once_its_notice_posts(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    issue = ready()
+    deleted: list[str] = []
+    transport, posted = tracker(issue, deleted=deleted)
+    run(config, ledger, transport)
+    stop_for_review(ledger)
+
+    def ordered(method: str, path: str, data: dict[str, Any] | None) -> object:
+        if method == "DELETE":
+            assert len(posted) == 1
+            assert ledger.get("tracker", 1)["stop_notice"] is None
+        return transport(method, path, data)
+
+    run(config, ledger, ordered)
+    stopped = ledger.get("tracker", 1)
+    assert stopped["stage"] == "needs_fix" and issue["labels"] == []
+    assert stopped["stop_unlabelled"] == stopped["stop_notice"] == stopped["history"][-1]["at"]
+    run(config, ledger, ordered)
+    assert len(posted) == 1 and deleted == [f"/repos/{TRACKER}/issues/1/labels/{READY_LABEL}"]
+    assert ledger.get("tracker", 1)["stage"] == "needs_fix"
+
+
+def test_relabelling_a_review_exhausted_item_readmits_it_with_a_fresh_review_budget(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    issue = ready()
+    transport, posted = tracker(issue)
+    run(config, ledger, transport)
+    reason = stop_for_review(ledger)
+    ledger.execute("""UPDATE praxis.issue_ledger SET head_sha=%s,reviewed_sha=%s,
+        receipt='{"old":true}',pull=7,chain_error=true WHERE repo='tracker' AND issue=1""",
+                   ("a" * 40, "a" * 40))
+    run(config, ledger, transport)
+    old = ledger.get("tracker", 1)
+    issue["body"] = BODY.replace("src/app.py", "src/source.py").replace("Works as described.", "Fixed.")
+    assert run(config, ledger, transport).get("readmitted after relabel", 0) == 0
+    assert ledger.get("tracker", 1)["stage"] == "needs_fix"
+    issue["labels"].append({"name": READY_LABEL})
+    counts = run(config, ledger, transport)
+    assert counts["readmitted after relabel"] == 1 and counts.get("admitted", 0) == 0
+    new = ledger.get("tracker", 1)
+    assert new["stage"] == "ready" and new["reason"] == "readmitted after relabel"
+    assert new["since"] != old["since"] and new["since"] == new["updated_at"]
+    assert new["specification"]["files"] == ["src/source.py"]
+    assert "Fixed." in new["specification"]["acceptance"]
+    assert (new["head_sha"], new["reviewed_sha"], new["receipt"], new["pull"], new["chain_error"]) == (
+        "", "", {}, None, False)
+    assert new["history"][:-1] == old["history"]
+    assert new["history"][-1] == {"stage": "ready", "at": new["history"][-1]["at"],
+                                  "reason": "readmitted after relabel", "relabelled": True}
+    assert reviews_text(new["history"]) == ""
+    claim = ledger.claim(60)
+    assert claim is not None and claim.review_failures == () and claim.failures == (reason,)
+    assert len(posted) == 1
+
+
+@pytest.mark.parametrize("stop_code", RELABEL_STOPS)
+def test_a_relabelled_item_gets_its_draft_attempts_again(
+    config: intake.Config, ledger: Ledger, stop_code: str,
+) -> None:
+    issue = ready()
+    transport, _ = tracker(issue)
+    run(config, ledger, transport)
+    stop_for_review(ledger)
+    stop = ledger.get("tracker", 1)["history"][-1]
+    stop.update(reason=stop_code, reason_code=stop_code)
+    failure = {"stage": "needs_fix", "reason": "draft failed", "reason_code": "draft_failed"}
+    old = [failure, failure, stop]
+    fail(ledger, 1, stop_code, old)
+    assert intake.retry_spent(old)
+    run(config, ledger, transport)
+    assert issue["labels"] == []
+    issue["labels"].append({"name": READY_LABEL})
+    assert run(config, ledger, transport)["readmitted after relabel"] == 1
+    history = ledger.get("tracker", 1)["history"]
+    assert history[:-1] == old and not intake.retry_spent(history)
+    # Both SQL and Python start at zero; the next two draft failures consume the new budget.
+    for attempts in range(3):
+        current = history + [failure] * attempts
+        ledger.execute("UPDATE praxis.issue_ledger SET history=%s::jsonb WHERE repo='tracker' AND issue=1",
+                       (json.dumps(current),))
+        assert ledger.execute("SELECT " + DRAFT_ATTEMPTS + " AS n FROM praxis.issue_ledger",
+                              COUNTED)[0]["n"] == attempts
+        assert intake.retry_spent(current) is (attempts == 2)
+    claim = ledger.claim(60)
+    assert claim is not None and claim.failures == tuple(h["reason"] for h in history + [failure] * 2
+                                                       if h["stage"] == "needs_fix")
+
+
+@pytest.mark.parametrize("stop_code", RELABEL_STOPS)
+@pytest.mark.parametrize("marker", [None, "an older stop"])
+def test_a_stop_whose_label_was_never_taken_off_is_not_readmitted(
+    config: intake.Config, ledger: Ledger, stop_code: str, marker: str | None,
+) -> None:
+    issue = ready()
+    run(config, ledger, listing(issue))
+    stop_for_review(ledger)
+    history = ledger.get("tracker", 1)["history"]
+    history[-1].update(reason=stop_code, reason_code=stop_code)
+    fail(ledger, 1, stop_code, history)
+    ledger.execute("UPDATE praxis.issue_ledger SET stop_unlabelled=%s WHERE repo='tracker' AND issue=1",
+                   (marker,))
+    candidate = row(config, issue)
+    assert isinstance(candidate, Issue)
+    assert ledger.admit(candidate) == ""
+    assert ledger.get("tracker", 1)["stage"] == "needs_fix"
+    # Neither a stale acknowledgement nor another engine may authorize a removal marker.
+    ledger.noticed("tracker", 1, "a superseded notice", unlabelled=True)
+    assert ledger.get("tracker", 1)["stop_unlabelled"] == marker
+    ledger.execute("UPDATE praxis.issue_ledger SET engine='other' WHERE repo='tracker' AND issue=1")
+    ledger.noticed("tracker", 1, history[-1]["at"], unlabelled=True)
+    assert ledger.get("tracker", 1)["stop_unlabelled"] == marker
+
+
+def test_a_failed_label_removal_is_retried_and_does_not_readmit(
+    config: intake.Config, ledger: Ledger, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[str] = []
+    config = paging(config, sent)
+    issue = ready()
+    deleted: list[str] = []
+    transport, posted = tracker(issue, deleted=deleted)
+    run(config, ledger, transport)
+    stop_for_review(ledger)
+    logs: list[tuple[object, ...]] = []
+
+    def record_log(*args: object) -> None:
+        logs.append(args)
+
+    monkeypatch.setattr(intake, "log", record_log)
+
+    def failing(method: str, path: str, data: dict[str, Any] | None) -> object:
+        if method == "DELETE":
+            raise github.GitHubError("unavailable", status=503)
+        return transport(method, path, data)
+
+    for _ in range(2):
+        counts = run(config, ledger, failing)
+        assert counts[intake.STOP_NOTICE_FAILED] == 1
+        stopped = ledger.get("tracker", 1)
+        assert stopped["stage"] == "needs_fix"
+        assert stopped["stop_notice"] is stopped["stop_unlabelled"] is None
+    assert len(posted) == len(sent) == 1 and issue["labels"] == [{"name": READY_LABEL}]
+    assert logs == [("tracker#1", "stop_unlabel", "retry:GitHubError", "praxis-intake")] * 2
+    assert intake.STOP_NOTICE_FAILED not in run(config, ledger, transport)
+    assert len(deleted) == len(posted) == len(sent) == 1 and issue["labels"] == []
+    assert ledger.get("tracker", 1)["stage"] == "needs_fix"
+    issue["labels"].append({"name": READY_LABEL})
+    assert run(config, ledger, transport)["readmitted after relabel"] == 1
+
+
+@pytest.mark.parametrize("guard", ["engine", "holder", "lease_until", "replacement", "reason_code"])
+def test_a_matching_removal_marker_preserves_admission_guards(
+    config: intake.Config, ledger: Ledger, guard: str,
+) -> None:
+    run(config, ledger, listing(ready()))
+    stop_for_review(ledger)
+    history = ledger.get("tracker", 1)["history"]
+    ledger.noticed("tracker", 1, history[-1]["at"], unlabelled=True)
+    if guard == "reason_code":
+        history[-1]["reason_code"] = "draft_failed"
+        ledger.execute("UPDATE praxis.issue_ledger SET history=%s::jsonb", (json.dumps(history),))
+    else:
+        values = {"engine": "other", "holder": "worker", "lease_until": NOW, "replacement": "a" * 64}
+        ledger.execute(f"UPDATE praxis.issue_ledger SET {guard}=%s", (values[guard],))
+    candidate = row(config, ready())
+    assert isinstance(candidate, Issue)
+    assert ledger.admit(candidate) == ""
+    assert ledger.get("tracker", 1)["stage"] == "needs_fix"
+
+
+def test_the_withdrawn_stop_notice_does_not_ask_for_a_relabel(config: intake.Config, ledger: Ledger) -> None:
+    issue = ready(body=BODY.replace("- `pytest -q`", ""))
+    deleted: list[str] = []
+    transport, posted = tracker(issue, deleted=deleted)
+    run(config, ledger, transport)
+    assert len(posted) == 1 and intake.STOP_ACTION["withdrawn"] in posted[0]
+    assert "label" not in posted[0] and deleted == []
+    assert issue["labels"] == [{"name": READY_LABEL}]
+    issue["body"] = BODY
+    assert run(config, ledger, transport)["admitted"] == 1
+    assert ledger.get("tracker", 1)["stage"] == "ready"
+
+
+@pytest.mark.parametrize("status", [404, 403, 500, None])
+def test_removing_an_absent_label_is_successful_and_quotes_the_label(status: int | None) -> None:
+    def request(method: str, path: str, data: object) -> object:
+        assert (method, path, data) == (
+            "DELETE", f"/repos/{TRACKER}/issues/1/labels/ready%20%2F%20work", None)
+        raise github.GitHubError("failed", status=status)
+
+    if status == 404:
+        assert github.unlabel(request, TRACKER, 1, "ready / work") is None
+    else:
+        with pytest.raises(github.GitHubError):
+            github.unlabel(request, TRACKER, 1, "ready / work")
+
+
+@pytest.mark.parametrize("epochs", [("redesign_issue", "relabelled"), ("relabelled", "redesign_issue")])
+def test_review_budgets_use_the_later_redesign_or_relabel_epoch(
+    config: intake.Config, ledger: Ledger, epochs: tuple[str, str],
+) -> None:
+    run(config, ledger, listing(ready()))
+    stop_for_review(ledger)
+    review = ledger.get("tracker", 1)["history"][-1]
+    failure = {"stage": "needs_fix", "reason": "draft failed", "reason_code": "draft_failed"}
+    history = [review, {"stage": "ready", epochs[0]: True}, failure, review,
+               {"stage": "ready", epochs[1]: True}, review]
+    fail(ledger, 1, review["reason"], history)
+    rows = ledger.execute("SELECT " + REVIEW_FAILURES + " AS reviews," + DRAFT_ATTEMPTS
+                          + " AS attempts FROM praxis.issue_ledger", COUNTED)
+    assert rows[0]["reviews"] == [review["evidence"]["review_failure"]]
+    assert rows[0]["attempts"] == int(epochs[0] == "relabelled")
+    assert reviews_text(history).count("Round ") == 1
+    assert not intake.retry_spent(history)

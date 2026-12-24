@@ -58,8 +58,8 @@ principle 6 by making the rule deterministic, and principle 7 by refusing before
 ## Consequences
 
 - `python -m praxis.issue_spec schema` writes the contract's JSON Schema. Machine filers can import
-  `praxis.issue_spec.IssueContract`. Operators can use the schema to generate GitHub Issue Forms,
-  GitHub's standard format under `.github/ISSUE_TEMPLATE/*.yml` in their own repositories.
+  `praxis.issue_spec.IssueContract`. `praxis issue form` writes the same contract as a GitHub issue
+  form, GitHub's standard format under `.github/ISSUE_TEMPLATE/*.yml` in an operator's repositories.
 - Operators must bring existing ready issues through intake when adopting this contract.
 - INPUT-2 will make Praxis run the repository's own single check command. The repo owns that
   command. Praxis will stop interpreting CI workflow YAML as part of that follow-up.

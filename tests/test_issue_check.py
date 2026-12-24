@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 from test_host import CONFIG, write
 from test_intake import BODY, git
 
@@ -74,3 +75,33 @@ def test_a_filer_without_a_host_gets_yes_no_or_no_answer_each_with_its_status(
     status, text = answer(config, good, capsys)
     assert status == 2
     assert "the red-line policy is read from GitHub, so set GH_TOKEN or GITHUB_TOKEN" in text
+
+
+def test_an_issue_written_in_the_generated_form_is_admitted_and_a_stale_form_fails(
+        config: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """GitHub renders a form's answers under level-three headings: with a parser that reads only level
+    two, every issue written in the form was refused. A form edited by hand no longer matches."""
+    assert host.main(["--config", str(config), "issue", "form"]) == 0
+    text = capsys.readouterr().out
+    answers = {"Repo": "example/app", "Goal": "Handle an empty file.", "Files": "- `src/app.py`",
+               "Checks": "- `pytest -q`", "Acceptance": "- An empty file returns no rows.",
+               "Required base files": "_No response_"}
+    fields = yaml.safe_load(text)["body"]
+    assert [entry["attributes"]["label"] for entry in fields] == list(answers)
+    assert fields[0]["attributes"]["options"] == sorted(CONFIG["routes"])  # pyright: ignore[reportArgumentType]
+    written = "\n\n".join(f"### {label}\n\n{answers[label]}" for label in answers)
+    status, said = answer(config, written, capsys)
+    assert status == 0 and json.loads(said)["files"] == ["src/app.py"], said
+    # An answer is free Markdown: its own headings and bold labels end no field.
+    for at, more in (("- An empty", "### Expected behavior\n\n"), ("Handle an", "**Files:** the parser. ")):
+        assert answer(config, written.replace(at, more + at), capsys)[0] == 0
+    # A private repository's form lets a required field through empty.
+    for label in ("Files", "Checks", "Acceptance"):
+        status, said = answer(config, written.replace(answers[label], "_No response_"), capsys)
+        assert status == 1, (label, said)
+
+    form = tmp_path / "form.yml"
+    form.write_text(text)
+    assert host.main(["--config", str(config), "issue", "form", "--check", str(form)]) == 0
+    form.write_text(text.replace("Goal", "Aim"))
+    assert host.main(["--config", str(config), "issue", "form", "--check", str(form)]) == 1

@@ -489,8 +489,9 @@ def required_checks(transport: Transport, *, repo: str, branch: str) -> set[Requ
 
 
 def red_checks(transport: Transport, *, repo: str, sha: str,
-               required: Collection[RequiredCheck]) -> list[str]:
-    """Terminal failures from the required producer on either GitHub result surface."""
+               required: Collection[RequiredCheck],
+               reported: set[RequiredCheck] | None = None) -> list[str]:
+    """Terminal failures on either result surface; optionally collect requirements that reported."""
     by_context: dict[str, set[int | None]] = {}
     for context, app_id in required:
         by_context.setdefault(context, set()).add(app_id)
@@ -503,6 +504,9 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
         sources = by_context.get(name, set())
         app = run.get("app")
         app_id = app.get("id") if _is_dict(app) else None
+        if reported is not None:
+            reported.update(RequiredCheck(name, source) for source in sources
+                            if source is None or source == app_id)
         if (None in sources or app_id in sources) and run.get("status") == "completed" \
                 and run.get("conclusion") not in PASSING:
             red.add(name)
@@ -520,10 +524,12 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
         if not sources or (name, login) in seen:
             continue
         seen.add((name, login))
-        if status.get("state") not in ("error", "failure"):
+        if reported is None and status.get("state") not in ("error", "failure"):
             continue
-        if None not in sources:
-            if not (_is_dict(creator) and creator.get("type") == "Bot" and login.endswith("[bot]")):
+        matched: set[int | None] = {None} if None in sources else set()
+        bot = _is_dict(creator) and creator.get("type") == "Bot" and login.endswith("[bot]")
+        if None not in sources or (reported is not None and sources != {None} and bot):
+            if not bot:
                 continue
             if login not in app_ids:
                 slug = urllib.parse.quote(login.removesuffix("[bot]"), safe="")
@@ -532,9 +538,14 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
                 if type(app_id) is not int:
                     raise GitHubError("a required commit status producer is unreadable")
                 app_ids[login] = app_id
-            if app_ids[login] not in sources:
-                continue
-        red.add(name)
+            if app_ids[login] in sources:
+                matched.add(app_ids[login])
+        if not matched:
+            continue
+        if reported is not None:
+            reported.update(RequiredCheck(name, source) for source in matched)
+        if status.get("state") in ("error", "failure"):
+            red.add(name)
     return sorted(red)
 
 
@@ -776,8 +787,10 @@ def update_behind(transport: Transport, *, repo: str, number: int, pull: dict[st
     """Update a Praxis pull request that waits `behind` its base (2026-12-22: one sat armed for
     auto-merge for hours behind a base that requires up-to-date branches, its required check red
     for a cause since fixed on the base; GitHub's auto-merge never updates a branch, and with no
-    new push nothing re-ran). Only an open, non-draft pull request at its recorded `head` whose
-    `mergeable_state` is `behind` is updated, through `update_branch`. True when the head will move
+    new push nothing re-ran). Also update `blocked` with a required check that never reported on
+    a head that lacks its base (2026-12-24: a check rename left older heads waiting forever on
+    non-strict bases). Only an open, non-draft pull request at its recorded `head` is updated,
+    through `update_branch`. True when the head will move
     or has moved (GitHub accepted, or a 422's fresh read shows another head): the caller then makes
     no terminal decision from the old head's checks, and the next pass reads the new head. False
     when nothing was asked, or GitHub refused and the head did not move: a real conflict reads
@@ -785,9 +798,25 @@ def update_behind(transport: Transport, *, repo: str, number: int, pull: dict[st
     caller grades the head as it is."""
     source = pull.get("head")
     if (pull.get("state") != "open" or pull.get("draft") is not False
-            or pull.get("mergeable_state") != "behind"
+            or pull.get("mergeable_state") not in ("behind", "blocked")
             or not _is_dict(source) or source.get("sha") != head):
         return False
+    if pull.get("mergeable_state") == "blocked":
+        base = pull.get("base")
+        branch = base.get("ref") if _is_dict(base) else None
+        base_sha = base.get("sha") if _is_dict(base) else None
+        if (not isinstance(branch, str) or not branch
+                or not isinstance(base_sha, str) or not SHA.fullmatch(base_sha)):
+            return False
+        required = required_checks(transport, repo=repo, branch=branch)
+        reported: set[RequiredCheck] = set()
+        red_checks(transport, repo=repo, sha=head, required=required, reported=reported)
+        if not required - reported:
+            return False
+        compared = transport("GET", f"/repos/{repo}/compare/{base_sha}...{head}", None)
+        behind = compared.get("behind_by") if _is_dict(compared) else None
+        if type(behind) is not int or behind <= 0:
+            return False
     return update_branch(transport, repo=repo, number=number, head=head) != head
 
 
@@ -853,6 +882,16 @@ def comment_once(transport: Transport, tracker: str, number: int, comment: str) 
     path = f"/repos/{tracker}/issues/{number}"
     if _posted_comment(transport, path, comment) is None:
         transport("POST", f"{path}/comments", {"body": comment})
+
+
+def unlabel(transport: Transport, repo: str, number: int, label: str) -> None:
+    """Remove a label idempotently, including a retry after GitHub already removed it."""
+    try:
+        path = f"/repos/{repo}/issues/{number}/labels/{urllib.parse.quote(label, safe='')}"
+        transport("DELETE", path, None)
+    except GitHubError as exc:
+        if exc.status != 404:
+            raise
 
 
 def read_issue(transport: Transport, tracker: str, number: int) -> dict[str, Any]:

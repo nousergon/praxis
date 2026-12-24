@@ -200,7 +200,7 @@ def test_no_reviewer_waits_count_each_selection_per_lane_and_sweep_day(ledger: L
     ledger.record_selection(now - timedelta(days=1), {
         "result": "wait: no allowed drafter with an allowed reviewer",
         "drafters": ["codex"], "refusals": {"codex": None}})
-    report = ledger.publish_daily(day, package_lines=0, agent_lanes=())
+    report = ledger.publish_daily(day, package_lines=0, agent_lanes=(), tracker_key=None)
     assert report["no_reviewer_waits"] == {"codex": 2, "other": 1}
     assert ledger.daily(day - timedelta(days=1))["no_reviewer_waits"] == {"codex": 1}
 
@@ -678,21 +678,38 @@ def test_agent_jobs_no_configured_agent_lane_may_claim_are_counted_in_the_run_me
             || '{"visibility": "private"}' WHERE issue=3""")
     every: list[str] = list(COMPLEXITIES)
     public = {"jobs": every, "visibility": ["public"], "decline": ["secrets"]}
-    assert ledger.unclaimable_agent_jobs(()) == 3
-    assert ledger.unclaimable_agent_jobs((public,)) == 2  # the declined mark and the private item
+    assert ledger.unclaimable_agent_jobs((), tracker_key=None) == 3
+    # the declined mark and the private item
+    assert ledger.unclaimable_agent_jobs((public,), tracker_key=None) == 2
     private = {"jobs": every, "visibility": ["private"], "decline": []}
-    assert ledger.unclaimable_agent_jobs((public, private)) == 1
+    assert ledger.unclaimable_agent_jobs((public, private), tracker_key=None) == 1
     # A filter that takes only some complexities (a waiver's) strands the others, as claim does.
-    assert ledger.unclaimable_agent_jobs(({**public, "jobs": ["low", "mid"]},)) == 3
+    assert ledger.unclaimable_agent_jobs(({**public, "jobs": ["low", "mid"]},), tracker_key=None) == 3
     assert _must_claim(ledger, lane="codex", visibilities=("public",), declined=("secrets",),
                        jobs=COMPLEXITIES).issue == 1  # the high job is claimable, so not counted
     day = ledger.calendar.day(datetime.now(UTC))
-    report = ledger.publish_daily(day, package_lines=0, agent_lanes=(public,))
+    report = ledger.publish_daily(day, package_lines=0, agent_lanes=(public,), tracker_key=None)
     assert (report["unclaimable_agent_jobs"], report["ready"]) == (2, 0)
     with pytest.raises(ValueError, match="agent lanes"):
-        ledger.unclaimable_agent_jobs(({"jobs": every, "visibility": ["everyone"], "decline": []},))
+        ledger.unclaimable_agent_jobs(({"jobs": every, "visibility": ["everyone"], "decline": []},),
+                                      tracker_key=None)
     with pytest.raises(ValueError, match="agent lanes"):
-        ledger.unclaimable_agent_jobs(({"visibility": ["public"], "decline": []},))
+        ledger.unclaimable_agent_jobs(({"visibility": ["public"], "decline": []},), tracker_key=None)
+
+
+def test_unclaimable_agent_jobs_ignores_rows_no_one_can_claim(ledger: Ledger) -> None:
+    """2026-12-23: the stranded agent-job count read about 92 and never cleared, because it counted
+    rows the claim never takes whatever the lanes: a former tracker's agent jobs and adopted pull
+    requests. Only the configured tracker's agent jobs count, as `claim` filters them."""
+    stopped(ledger, 1)
+    stopped(ledger, 2)
+    stopped(ledger, 3)
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE praxis.issue_ledger SET repo='former/tracker' WHERE issue=2")
+        cur.execute("""UPDATE praxis.issue_ledger SET specification=specification
+            || '{"adopt": {"author_family": "f"}}' WHERE issue=3""")
+    assert ledger.unclaimable_agent_jobs((), tracker_key="example/project") == 1
+    assert ledger.unclaimable_agent_jobs((), tracker_key=None) == 2  # no tracker: every agent job
 
 
 def test_legacy_proposal_review_refusal_receives_one_repair(ledger: Ledger) -> None:

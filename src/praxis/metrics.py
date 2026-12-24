@@ -20,19 +20,24 @@ from typing import Any, Protocol, cast
 
 from nousergon_lib import fleet_check_result
 
-from praxis.budget import Meter
+from praxis.budget import Meter, dollar_meter_current, own_calls_since
 from praxis.github import UNAPPROVED_MERGE
 from praxis.ledger import (
     AGENT_JOB_FAILED,
     ENGINE,
     FILES_BUSY,
     HOLD_UNCONFIRMED,
+    IN_FLIGHT,
+    ISSUE_STOPS,
+    OF_TRACKER,
+    OWN_CALLS,
     PROPOSAL_REFUSED,
     REASONS,
     SPEND_LINE_STOPPED,
     SPEND_SHARE_WAIT,
     Ledger,
     code,
+    own_calls_params,
     review_text,
 )
 from praxis.records import METRICS, AlertCondition, MetricsSpec
@@ -45,6 +50,10 @@ SEVERITY = "critical"
 #: Needs_fix codes that mean the issue's specification failed, not the draft.
 SPECIFICATION_FAILURES = ("spec_blocked", "issue_unclear")
 PROPOSAL_REVIEW_REFUSED = "proposal-review-refused"
+#: The ready queue's floor: below it for long (`ready_low_minutes`) the track owner refills it.
+READY_FLOOR = 5
+#: How many of the newest finished items the success rates cover.
+SUCCESS_WINDOW = 20
 
 #: The sweep day's columns this pass owns (`praxis_<name>`); `record` alone writes them. The page
 #: shows each but the last two (the family map and the alert intake step report).
@@ -56,7 +65,9 @@ COLUMNS = {
     "credit_formerly_refused": BIG, "credit_former_refusals": JSONB, "red_line_drafts": BIG,
     "red_line_outcomes": JSONB, "lint_violations": BIG, "typing_violations": BIG, "cost_gate_findings": BIG,
     "intake_defaults": JSONB, "claim_to_landing_p50_s": FLOAT, "output_limit_hits": JSONB,
-    "stale_needs_fix": BIG, "pending_unread_max_s": BIG, "ledger_items": BIG,
+    "stale_needs_fix": BIG, "pending_unread_max_s": BIG, "last20_finished": BIG, "last20_landed": BIG,
+    "last20_first_attempt": BIG, "last20_final_pct": FLOAT, "last20_first_attempt_pct": FLOAT,
+    "ledger_items": BIG,
     "family": JSONB, "alert_intake": JSONB,
 }
 #: Columns that keep the day's largest reading rather than the last pass's.
@@ -120,8 +131,10 @@ QUERIES = {
         (SELECT praxis_ledger_items FROM praxis.sweep_day
          WHERE day<%s AND praxis_ledger_items IS NOT NULL ORDER BY day DESC LIMIT 1) AS previous_count
         FROM praxis.issue_ledger WHERE engine=%s""",
-    "needs_fix": """SELECT reason FROM praxis.runs WHERE kind='issue' AND source LIKE 'praxis-%%'
-        AND outcome='needs_fix' AND ended_at>=%s AND ended_at<%s""",
+    #: The items at needs_fix now that reached it in the window: one per item, as the conditions on
+    #: `needs_fix_24h` name them (counting each failed run counted an item retried twice three times).
+    "needs_fix": """SELECT reason FROM praxis.issue_ledger WHERE engine=%s AND stage='needs_fix'
+        AND done_at>=%s AND done_at<%s""",
     #: Items the chain broke on, or whose gate answered with a structured code, by that code; a
     #: refused or failed credential by `credential_<outcome>:<helper reason>` (`run.chain_error`).
     #: The landing gate's newest stored run record (`test_gate_runs`, environment `praxis`, the
@@ -134,12 +147,43 @@ QUERIES = {
             || (history->-1->'evidence'->'credential_failure'->>'reason')) code FROM praxis.issue_ledger
         WHERE engine=%s AND done_at>=%s AND done_at<%s
           AND (chain_error OR history->-1->'evidence' ?| array['gate_reason_code', 'gate_refusal'])""",
-    #: The ledger's own settlement: the newest landing, the oldest item waiting ready, and live
-    #: claims past their lease.
+    #: The ledger's own settlement: the newest landing and live claims past their lease.
     "waits": """SELECT
         (SELECT max(done_at) FROM praxis.issue_ledger WHERE engine=%s AND stage='landed') landed,
-        (SELECT min(since) FROM praxis.issue_ledger WHERE engine=%s AND stage='ready') ready,
         (SELECT count(*) FROM praxis.issue_ledger WHERE engine=%s AND lease_until<now()) past_lease""",
+    #: The configured tracker's queue now: items ready to claim (intake admits only an item some
+    #: lane may draft; a busy-file hold or a route backoff is transient, so not subtracted) and items
+    #: in flight (`ledger.IN_FLIGHT`).
+    "queue": """SELECT count(*) FILTER (WHERE stage='ready' AND holder='' AND lease_until IS NULL) ready,
+        count(*) FILTER (WHERE """ + IN_FLIGHT.format(o="o") + """) in_flight
+        FROM praxis.issue_ledger o WHERE engine=%s AND """ + OF_TRACKER,
+    #: The same two counts after each moment any item changed stage, oldest first, rebuilt from the
+    #: items' history (the one record of every stage change), so how long the queue has been empty or
+    #: short is read from the ledger, never from state the pass carries between ticks.
+    "queue_timeline": """SELECT at, sum(dr) OVER t ready, sum(dw) OVER t waiting FROM (
+          SELECT at, sum(r - coalesce(pr, 0)) dr, sum(w - coalesce(pw, 0)) dw FROM (
+            SELECT at, r, w, lag(r) OVER p pr, lag(w) OVER p pw FROM (
+              SELECT l.repo, l.issue, x.i, (x.h->>'at')::timestamptz at, (o.stage='ready')::int r,
+                (o.stage='ready' OR """ + IN_FLIGHT.format(o="o") + """)::int w
+              FROM praxis.issue_ledger l, jsonb_array_elements(l.history) WITH ORDINALITY x(h, i),
+                LATERAL (SELECT x.h->>'stage' stage, x.h->>'reason' reason) o
+              WHERE l.engine=%s AND x.h ? 'stage' AND """ + OF_TRACKER + """) e
+            WINDOW p AS (PARTITION BY repo, issue ORDER BY i)) d GROUP BY at) g
+        WINDOW t AS (ORDER BY at) ORDER BY at""",
+    #: The newest finished items (landed, found done, refiled, or stopped with no retry left
+    #: (`ledger.ISSUE_STOPS`)): how many landed, and how many landed at the first attempt (one claim,
+    #: one draft, never at needs_fix).
+    "success": """SELECT count(*) finished, count(*) FILTER (WHERE stage IN ('landed','found_done')) landed,
+        count(*) FILTER (WHERE stage IN ('landed','found_done') AND claims=1 AND drafts<=1 AND fixes=0)
+          first_attempt
+        FROM (SELECT stage,
+            (SELECT count(*) FROM jsonb_array_elements(history) h WHERE h->>'stage'='claimed') claims,
+            (SELECT count(*) FROM jsonb_array_elements(history) h WHERE h->>'stage'='drafted') drafts,
+            (SELECT count(*) FROM jsonb_array_elements(history) h WHERE h->>'stage'='needs_fix') fixes
+          FROM praxis.issue_ledger WHERE engine=%s AND (stage IN ('landed','found_done','refiled')
+            OR stage='needs_fix' AND history->-1->>'stage'='needs_fix'
+              AND history->-1->>'reason_code'=ANY(%s))
+          ORDER BY done_at DESC NULLS LAST, updated_at DESC LIMIT %s) f""",
     #: The oldest item at pending_merge, since its newest entry into that stage.
     "pending": """SELECT repo||'#'||issue item, coalesce((SELECT max((h->>'at')::timestamptz)
           FROM jsonb_array_elements(history) h WHERE h->>'stage'='pending_merge'), updated_at) entered
@@ -174,9 +218,7 @@ QUERIES = {
         ORDER BY since,item""",
     "runner": """SELECT day, runner_metrics FROM praxis.sweep_day WHERE day<=%s
         AND runner_metrics IS NOT NULL ORDER BY day DESC LIMIT 1""",
-    "line_spend": """SELECT coalesce(sum(cost_usd_estimate),0) usd,
-        count(*) - count(cost_usd_estimate) unpriced FROM nousergon.llm_trace_v1
-        WHERE callsite=%s AND started_at>=%s""",
+    "line_spend": "SELECT " + OWN_CALLS,
     "credit": """SELECT max((evidence->>'request_bytes')::bigint) max_bytes,
         count(*) FILTER (WHERE jsonb_array_length(coalesce(evidence->'former_refusals','[]'::jsonb))>0)
           refused FROM claude_api_credit_calls WHERE started_at>=%s AND started_at<%s""",
@@ -266,9 +308,24 @@ def minutes(now: datetime, since: object) -> int:
     return int((now - datetime.fromisoformat(str(since))).total_seconds() // 60)
 
 
+def held_since(timeline: list[Row], holds: Callable[[Row], bool]) -> object:
+    """Pure. The first moment of the trailing run of `timeline` moments (oldest first) for which
+    `holds` is true; the newest moment if that run is empty (the change left no stage entry); None
+    for an empty timeline."""
+    start = timeline[-1]["at"] if timeline else None
+    for moment in reversed(timeline):
+        if not holds(moment):
+            break
+        start = moment["at"]
+    return start
+
+
 def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
-          reports: Mapping[str, Mapping[str, object]]) -> tuple[dict[str, object], dict[str, str]]:
-    """The pass's facts by name, and a detail sentence for some of them."""
+          reports: Mapping[str, Mapping[str, object]], *, tracker_key: str | None = None,
+          expected_meters: Collection[str] = ()) -> tuple[dict[str, object], dict[str, str]]:
+    """The pass's facts by name, and a detail sentence for some of them. `tracker_key` is the
+    configured tracker's (`issue_spec.tracker_key`; None reads every row): a former tracker's rows
+    are history, never queue."""
     def rows(name: str, *params: object) -> list[Row]:
         return [{k: plain(v) for k, v in row.items()} for row in ledger.execute(QUERIES[name], params)]
 
@@ -298,7 +355,7 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     current, previous = cast(int, items["current_count"]), cast(int | None, items["previous_count"])
     out["ledger_items"] = current
     out["ledger_items_lost"] = max(0, previous - current) if previous is not None else 0
-    needs_fix = Counter(needs_fix_key(str(r["reason"])) for r in rows("needs_fix", *last))
+    needs_fix = Counter(needs_fix_key(str(r["reason"])) for r in rows("needs_fix", ENGINE, *last))
     out["needs_fix_24h"] = dict(needs_fix)
     out["chain_24h"] = dict(Counter(str(r["code"] or r["reason"]) for r in rows("chain", ENGINE, *last)))
     # A tick step whose GitHub token was refused or not minted (`host.tick`), by step and reason.
@@ -318,24 +375,28 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     out["setup_holds_1h"] = dict(Counter(h.split(": ", 2)[1] if ": " in h else "unknown" for h in holds))
     if holds:
         detail["setup_holds_1h"] = f"Newest: {holds[0][:400]}."
-    waits = rows("waits", ENGINE, ENGINE, ENGINE)[0]
+    waits = rows("waits", ENGINE, ENGINE)[0]
     out["claims_past_lease"] = waits["past_lease"]
-    # Nothing landed: minutes since the later of the oldest ready item and the newest landing. With
-    # nothing ready it is the time since the newest landing, so an engine out of work pages too
-    # (2026-12-22: the queue ran empty for hours with no alert); 0 on a ledger that never landed.
-    if waits["ready"]:
-        out["stall_minutes"] = min(minutes(now, waits["ready"]),
-                                   minutes(now, waits["landed"] or waits["ready"]))
-    else:
-        out["stall_minutes"] = minutes(now, waits["landed"]) if waits["landed"] else 0
-    notes: list[str] = []
-    if not waits["ready"] and waits["landed"]:
-        notes.append("Nothing is ready, so nothing new can be claimed (items in flight may still land).")
+    queue = rows("queue", ENGINE, tracker_key, tracker_key)[0]
+    timeline = rows("queue_timeline", ENGINE, tracker_key, tracker_key)
+    ready, flying = int(cast(int, queue["ready"])), int(cast(int, queue["in_flight"]))
+    # Three causes, three facts (2026-12-23: one stall condition covered an empty queue and stuck
+    # work alike). Out of work: nothing ready and nothing in flight, for this long. Short: fewer than
+    # READY_FLOOR ready, for this long. Stalled: work waits (ready or in flight) and nothing landed
+    # since the later of the newest landing and the start of this stretch of waiting work.
+    empty = held_since(timeline, lambda m: not m["waiting"]) if not ready + flying else None
+    out["out_of_work_minutes"] = minutes(now, empty) if empty else 0
+    short = held_since(timeline, lambda m: m["ready"] < READY_FLOOR) if ready < READY_FLOOR else None
+    out["ready_low_minutes"] = minutes(now, short) if short else 0
+    busy = held_since(timeline, lambda m: m["waiting"]) if ready + flying else None
+    out["stall_minutes"] = min(minutes(now, busy), minutes(now, waits["landed"] or busy)) if busy else 0
+    queue_note = f"{ready} ready, {flying} in flight; newest landing {waits['landed'] or 'never'}."
+    detail["out_of_work_minutes"] = detail["ready_low_minutes"] = queue_note
+    notes = [queue_note]
     if needs_fix:
         top = min(needs_fix, key=lambda k: (-needs_fix[k], k))
         notes.append(f"Top needs_fix reason in 24 hours: {top} ({needs_fix[top]}).")
-    if notes:
-        detail["stall_minutes"] = " ".join(notes)
+    detail["stall_minutes"] = " ".join(notes)
     for name, query in (("pending_merge_oldest_minutes", "pending"),
                         ("pending_merge_armed_oldest_minutes", "pending_armed")):
         out[name] = 0
@@ -367,8 +428,20 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     rollover = now - start < timedelta(minutes=CADENCE_MINUTES * 3 // 2)
     if runner and (runner[0]["day"] == day.isoformat() or rollover):
         flatten("runner", runner[0]["runner_metrics"], out)
-    out["budget_used_pct"] = budget_used(
-        meters, lambda name, since: rows("line_spend", f"praxis-{name}", since)[0])
+    used = out["budget_used_pct"] = budget_used(
+        meters, lambda name, start, settled: rows(
+            "line_spend", *own_calls_params(None, [f"praxis-{name}"], start, settled))[0], now)
+    # Every lane spent: the least-used meter is at its line. A meter with any unknown leaves it
+    # unknown, since that meter may still have room; with no meter at all nothing is admitted.
+    lanes = {*expected_meters, *meters}
+    out["budget_least_used_pct"] = (min(used[name] for name in lanes)
+                                    if lanes and lanes <= used.keys() else None)
+    finished = rows("success", ENGINE, list(ISSUE_STOPS), SUCCESS_WINDOW)[0]
+    done = cast(int, finished["finished"])
+    # The success rates over the newest finished items, as the sweep day's `last20_*` columns.
+    out["success"] = {**finished, **{f"{pct}_pct": round(100 * cast(int, finished[name]) / done, 1)
+                                     if done else None
+                                     for pct, name in (("final", "landed"), ("first_attempt",) * 2)}}
     try:
         newest = rows("gate_runs")[0]["newest"]
         out["gate_runs_age_minutes"] = minutes(now, newest) if newest else None
@@ -382,18 +455,24 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     return out, detail
 
 
-def budget_used(meters: Mapping[str, Meter], own: Callable[[str, str], Row]) -> dict[str, float]:
+def budget_used(meters: Mapping[str, Meter], own: Callable[[str, datetime, datetime], Row],
+                now: datetime) -> dict[str, float]:
     """Percent of each known meter used: a pace meter's reading, or a dollar line's reading plus this
-    engine's own priced calls in the line's period (`own`). A meter with any unknown is left out."""
+    engine's own calls its reading does not yet count (`budget.own_calls_since`), each at its cost
+    or the bound its receipt recorded (`own`, `ledger.OWN_CALLS`), as admission counts them. Only a
+    call with neither leaves its meter out: one unpriced call blinded its meter for the month. A
+    dollar meter admission would refuse as stale or malformed (`budget.dollar_meter_current`) is
+    left out too: unknown, never spent."""
     used: dict[str, float] = {}
     for name, meter in meters.items():
         line, spent = meter.get("line_usd"), meter.get("spent_usd")
         if number(meter.get("usage_percent")):
             used[name] = float(cast(float, meter["usage_percent"]))
-        elif number(line) and number(spent) and line:
-            row = own(name, str(meter["period_start"]))
-            if row["unpriced"] == 0:
-                used[name] = 100 * (float(cast(float, spent)) + float(row["usd"])) / float(cast(float, line))
+        elif number(line) and line and dollar_meter_current(meter, now):
+            row = own(name, datetime.fromisoformat(str(meter["period_start"])), own_calls_since(meter))
+            if row["unbounded"] == 0:
+                spent_usd = float(cast(float, spent)) + float(row["calls"])
+                used[name] = 100 * spent_usd / float(cast(float, line))
     return used
 
 
@@ -485,14 +564,15 @@ _INSTALLED: list[bool] = []
 def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Ledger,
          write: Callable[[str, bytes], None], publish: Publish, *, meters: Mapping[str, Meter],
          reports: Mapping[str, Mapping[str, object]], now: datetime,
-         expected_meters: Collection[str] | None = None) -> Row:
+         expected_meters: Collection[str] | None = None, tracker_key: str | None = None) -> Row:
     """One measurement pass: write the sweep day's columns, page every declared condition the facts
     meet, and rewrite the console page record (`write`). Returns the summary for the tick's log line."""
     if not _INSTALLED:
         ledger.execute(SCHEMA)  # ALTER takes a lock: once per process, never each tick
         _INSTALLED.append(True)
     ledger.execute(RUN_MEASURES, (ENGINE,))
-    found, detail = facts(ledger, now, meters, reports)
+    found, detail = facts(ledger, now, meters, reports, tracker_key=tracker_key,
+                          expected_meters=expected_meters or ())
     fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
              for row in evaluate(conditions, found, detail, spec["link"], expected_meters=expected_meters)]
     record(ledger, now, found)
@@ -535,7 +615,9 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
         "red_line_outcomes": found["red_lines"],
         "output_limit_hits": found["output_limit_hits"], "intake_defaults": found["intake_defaults"],
         "stale_needs_fix": stale if type(stale) is int else None,
-        "pending_unread_max_s": found["pending_unread_seconds"], "ledger_items": found["ledger_items"],
+        "pending_unread_max_s": found["pending_unread_seconds"],
+        **{f"last20_{name}": n for name, n in cast(Row, found["success"]).items()},
+        "ledger_items": found["ledger_items"],
         "family": {"families": found["families"], "budget_used_pct": found["budget_used_pct"]},
         "alert_intake": found.get("alert_intake")}
     columns = [f"praxis_{name}" for name in COLUMNS]
@@ -587,7 +669,11 @@ def page_record(ledger: Ledger, spec: MetricsSpec, now: datetime, found: Mapping
     out += policy_rows(lambda name: ledger.execute(PAGE_QUERIES[name]), now)
     at = now.isoformat()
     return {**body, "generated_utc": at, "facets": {"pane": body["check_id"]},
-            "findings": [*headline["findings"], *({"key": c["key"], "detail": c["message"]} for c in fired)],
+            # Each finding names its condition, so an alert sorter raises one alert per condition
+            # rather than folding every finding into one failed check.
+            "findings": [*({**f, "condition": f["key"]} for f in headline["findings"]),
+                         *({"key": c["key"], "condition": c["condition"], "detail": c["message"]}
+                           for c in fired)],
             "rows": [{**row, "generated_utc": at} for row in out],
             "fields": {"last_updated": {"value": at, "render": "text"}}}
 
