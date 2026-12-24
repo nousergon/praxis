@@ -1507,6 +1507,11 @@ class HostConfigSpec(TypedDict):
     #: for a person because its change is on a red line (`github.ask_person`), and never removes.
     #: Unset, no label is put on.
     ask_label: NotRequired[Text]
+    #: An existing schema in the ledger database where `qualify` exposes the ledger's read-only
+    #: dashboard views as `praxis_working` and `praxis_done` (`ledger.CONSOLE_VIEWS`). A plain,
+    #: lowercase SQL identifier; unset, none are made.
+    console_views_schema: NotRequired[Annotated[str, _Pattern(r"^[a-z_][a-z0-9_]{0,62}" + END,
+                                                              "a plain lowercase SQL identifier")]]
     #: The SSM parameter that holds the ledger DSN: its name, never its value.
     dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
     #: The GitHub App identity. Its grants are derived (`app_grants`), never written.

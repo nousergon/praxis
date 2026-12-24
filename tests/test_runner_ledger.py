@@ -2199,3 +2199,58 @@ def test_a_runner_without_a_tracker_reader_never_claims(
     else:
         assert outcome == "setup_hold" and row["stage"] == "ready"
         assert "no tracker reader: no tracker token" in canary.reason
+
+
+def test_a_held_claim_shows_in_working_now_with_its_lane_and_lease(ledger: Ledger) -> None:
+    for number in (1, 2, 3):
+        ledger.admit(issue(number))
+    held = ledger.claim(60, lane="deepseek", item="example/project#1", worker="example-host:4242")
+    assert held is not None
+    ledger.advance(_must_claim(ledger, lane="codex", item="example/project#2"), "drafted", head="a" * 40)
+    rows = ledger.execute("SELECT * FROM praxis.working_now ORDER BY issue")
+    assert [list(row) for row in rows] == [["worker", "model", "repo", "issue", "item", "stage", "since",
+                                            "lease_until", "updated_at"]] * 2
+    assert [(r["item"], r["stage"], r["model"]) for r in rows] == [
+        ("example/project#1", "claimed", "deepseek"), ("example/project#2", "drafted", "codex")]
+    assert rows[0]["worker"] == "example-host:4242"
+    lease = ledger.execute("SELECT lease_until FROM praxis.issue_ledger WHERE issue=1")[0]["lease_until"]
+    assert rows[0]["lease_until"] == lease is not None
+    ledger.install()
+    assert len(ledger.execute("SELECT 1 FROM praxis.working_now")) == 2
+
+
+def test_recently_finished_lists_the_last_twenty_terminal_items_newest_first(ledger: Ledger) -> None:
+    for number in range(1, 24):
+        ledger.admit(issue(number))
+    for number in range(1, 23):
+        ledger.advance(_must_claim(ledger, item=f"example/project#{number}"), "needs_fix",
+                       reason="checks did not pass")
+    _must_claim(ledger, item="example/project#23")
+    assert ledger.execute("SELECT count(*) n FROM praxis.issue_ledger WHERE stage='needs_fix'"
+                          " AND done_at IS NULL") == [{"n": 0}]
+    ledger.execute("UPDATE praxis.issue_ledger SET done_at=timestamptz '2026-01-01'+issue*interval '1 minute'"
+                   " WHERE stage='needs_fix'")
+    ledger.execute("UPDATE praxis.issue_ledger SET done_at=NULL,updated_at=timestamptz '2027-01-01'"
+                   " WHERE issue=22")
+    rows = ledger.execute("SELECT * FROM praxis.recently_finished")
+    assert list(rows[0]) == ["repo", "issue", "item", "stage", "finished_at"]
+    assert [r["issue"] for r in rows] == [22, *range(21, 2, -1)]
+    assert rows[0]["finished_at"] == datetime(2027, 1, 1, tzinfo=rows[0]["finished_at"].tzinfo)
+
+
+def test_console_views_schema_exposes_both_views_with_the_same_rows(ledger: Ledger) -> None:
+    ledger.execute("DROP SCHEMA IF EXISTS console_test CASCADE")
+    with pytest.raises(ValueError, match="schema console_test does not exist"):
+        ledger.install(console_views_schema="console_test")
+    assert ledger.execute("SELECT to_regnamespace('console_test') AS n") == [{"n": None}]
+    ledger.execute("CREATE SCHEMA console_test")
+    for number in (1, 2):
+        ledger.admit(issue(number))
+    _must_claim(ledger, item="example/project#1")
+    ledger.advance(_must_claim(ledger, item="example/project#2"), "needs_fix", reason="checks did not pass")
+    ledger.install(console_views_schema="console_test")
+    ledger.install(console_views_schema="console_test")
+    for console, own in (("praxis_working", "working_now"), ("praxis_done", "recently_finished")):
+        rows = ledger.execute(f"SELECT * FROM console_test.{console} ORDER BY issue")
+        assert len(rows) == 1 and rows == ledger.execute(f"SELECT * FROM praxis.{own} ORDER BY issue")
+    ledger.execute("DROP SCHEMA console_test CASCADE")
