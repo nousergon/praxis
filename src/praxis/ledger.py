@@ -2245,22 +2245,28 @@ class Ledger:
         self._execute("UPDATE praxis.issue_ledger SET hold_usd=0 WHERE claim_token=%s", (token,))
 
     def record_selection(self, now: datetime, selection: dict[str, Any],
-                         unpriced: Mapping[str, float] | None = None) -> None:
+                         unpriced: Mapping[str, float] | None = None,
+                         sources: Mapping[str, Sequence[str]] | None = None) -> None:
         """The latest pairing decision and every refusal reason, beside the day's meters; and, merged
-        by meter, the figure admission counted each meter's unpriced own calls at
-        (`budget.unpriced_call_usd`), which the measurement pass counts them at too."""
+        by meter, what admission counted each dollar line from: the figure it counted unpriced own
+        calls at (`budget.unpriced_call_usd`) and the call sources that spend the line
+        (`Runner.line_sources`), which the measurement pass counts them from too."""
         day = self.calendar.day(now)
         start, _ = self.calendar.bounds(day)
         figures = Json(dict(unpriced or {}))
+        lines = Json({key: list(found) for key, found in (sources or {}).items()})
         with self._cursor() as cur:
             cur.execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at,budget_metrics)
                 VALUES (%s,%s,'open',now(),
-                        jsonb_build_object('selection',%s::jsonb,'unpriced_call_usd',%s::jsonb))
+                        jsonb_build_object('selection',%s::jsonb,'unpriced_call_usd',%s::jsonb,
+                                           'line_sources',%s::jsonb))
                 ON CONFLICT(day) DO UPDATE SET budget_metrics=praxis.sweep_day.budget_metrics
                   || jsonb_build_object('selection',%s::jsonb,'unpriced_call_usd',
                        coalesce(praxis.sweep_day.budget_metrics->'unpriced_call_usd','{}'::jsonb)
+                       || %s::jsonb,'line_sources',
+                       coalesce(praxis.sweep_day.budget_metrics->'line_sources','{}'::jsonb)
                        || %s::jsonb)""",
-                (day, start, Json(selection), figures, Json(selection), figures))
+                (day, start, Json(selection), figures, lines, Json(selection), figures, lines))
             if selection.get("result") == "wait: no allowed drafter with an allowed reviewer":
                 refusals: dict[str, Any] = selection.get("refusals") or {}
                 for lane in dict.fromkeys(selection["drafters"]):

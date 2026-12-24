@@ -296,9 +296,10 @@ QUERIES = {
     "runner": """SELECT day, runner_metrics FROM praxis.sweep_day WHERE day<=%s
         AND runner_metrics IS NOT NULL ORDER BY day DESC LIMIT 1""",
     "line_spend": "SELECT " + OWN_CALLS,
-    #: Each spend meter's unpriced-call figure, as admission last counted it (`Ledger.record_selection`).
-    "unpriced": """SELECT budget_metrics->'unpriced_call_usd' figures FROM praxis.sweep_day
-        WHERE budget_metrics ? 'unpriced_call_usd' ORDER BY day DESC LIMIT 1""",
+    #: Each spend meter's unpriced-call figure and call sources, as admission last counted them
+    #: (`Ledger.record_selection`).
+    "unpriced": """SELECT budget_metrics->'unpriced_call_usd' figures, budget_metrics->'line_sources' sources
+        FROM praxis.sweep_day WHERE budget_metrics ? 'unpriced_call_usd' ORDER BY day DESC LIMIT 1""",
     "credit": """SELECT max((evidence->>'request_bytes')::bigint) max_bytes,
         count(*) FILTER (WHERE jsonb_array_length(coalesce(evidence->'former_refusals','[]'::jsonb))>0)
           refused FROM claude_api_credit_calls WHERE started_at>=%s AND started_at<%s""",
@@ -539,13 +540,16 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     rollover = now - start < timedelta(minutes=CADENCE_MINUTES * 3 // 2)
     if runner and (runner[0]["day"] == day.isoformat() or rollover):
         flatten("runner", runner[0]["runner_metrics"], out)
-    # Each meter as admission read it: with the unpriced-call figure it counted (`budget.unpriced_call_usd`).
-    figures = cast(Row, (rows("unpriced") or [{}])[0].get("figures") or {})
+    # Each meter as admission read it: with the unpriced-call figure it counted (`budget.unpriced_call_usd`)
+    # and every call source that spends its line (`Runner.line_sources`), so both sum one set of receipts.
+    admitted = (rows("unpriced") or [{}])[0]
+    figures = cast(Row, admitted.get("figures") or {})
+    sources = cast(dict[str, list[str]], admitted.get("sources") or {})
     used, unknown = budget_used(
         {name: {**meter, "next_call_usd": figures[name]} if name in figures and meter else meter
          for name, meter in meters.items()},
-        lambda name, start, settled, unpriced: rows(
-            "line_spend", *own_calls_params(unpriced, [f"praxis-{name}"], start, settled))[0], now)
+        lambda name, start, settled, unpriced: rows("line_spend", *own_calls_params(
+            unpriced, sources.get(name) or [f"praxis-{name}"], start, settled))[0], now)
     out["budget_used_pct"] = used
     # Every lane spent: the least-used meter is at its line. A meter with any unknown leaves it
     # unknown, since that meter may still have room; with no meter at all nothing is admitted.

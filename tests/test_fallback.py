@@ -225,12 +225,13 @@ def test_a_call_running_across_the_billing_poll_is_still_counted(ledger: Ledger)
     assert verdict["own_spent_usd"] == pytest.approx(3.0)  # across the poll and unknown; not settled
 
 
-def _receipt(ledger: Ledger, call: str, ago: str, duration: str, bound: float | None) -> None:
+def _receipt(ledger: Ledger, call: str, ago: str, duration: str, bound: float | None,
+             callsite: str = "praxis-gemini") -> None:
     record = json.dumps({"krepis": {"cost": {"bound_usd": bound}}} if bound is not None else {})
     ledger.execute(f"""INSERT INTO nousergon.llm_trace_v1
         (call_id,trace_id,span_id,started_at,duration_ms,callsite,family,cost_usd_estimate,record)
-        VALUES (%s,'t',%s,now()-interval '{ago}',{duration},'praxis-gemini','google',NULL,%s)""",
-                   (call, call, record))
+        VALUES (%s,'t',%s,now()-interval '{ago}',{duration},%s,'google',NULL,%s)""",
+                   (call, call, callsite, record))
 
 
 def _page(ledger: Ledger) -> tuple[object, str | None]:
@@ -570,6 +571,23 @@ def test_two_rows_of_one_family_overspend_their_shared_period_line(ledger: Ledge
     after = ledger.spend(gemini_meter(spent_usd=0.0), source="praxis-gemini-mid", daily_usd=20.0,
                          now=datetime.now(UTC), line_sources=runner.line_sources("gemini-mid"))
     assert after["allowed"] is False and after["reason"] == "period line reached"
+
+
+def test_the_page_sums_every_row_that_spends_a_shared_line_as_admission_does(ledger: Ledger) -> None:
+    """A second row on one meter left a killed receipt with neither cost nor bound. Admission counts
+    it (`Runner.line_sources`); the page read only the callsite named by the meter, so it showed a
+    known percentage that understated the line. Admission records the line's sources with its figure,
+    and the page sums the same receipts."""
+    models = table({**{k: dict(v) for k, v in MODELS.items()},
+                    "gemini-mid": {**MODELS["gemini"], "target": "chat-model-mid", "meter_key": "gemini"}})
+    _receipt(ledger, "a", "1 day", "NULL", None, callsite="praxis-gemini-mid")
+    runner = Runner(ledger, Pool(), lease_seconds=60, models=models, drafters=["codex"],
+                    reviewers=["gemini-mid"], admission=READY)
+    runner.refusals({"models": {"gemini": gemini_meter(spent_usd=2.0)}}, datetime.now(UTC),
+                    ["gemini", "gemini-mid"])
+    ledger.record_selection(datetime.now(UTC), {"result": "idle"}, runner.unpriced, runner.sources)
+    # (2.00 billed + 0.50 for the unpriced call by the other row) of a 10.00 line.
+    assert _page(ledger)[0] == pytest.approx(25.0)
 
 
 class Vague(Pool):
