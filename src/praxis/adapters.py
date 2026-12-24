@@ -58,6 +58,7 @@ from praxis.process import (
     GATE_NOT_STARTED,
     GATE_STARTED,
     REFUSAL_CHARS,
+    REGENERATED,
     REMOTE_REJECTED,
     STDOUT_BYTES,
     STEP_END,
@@ -886,6 +887,8 @@ class GitAdapters:
         self.at = ""
         #: Each drafted tree's gate run: what is red ("" when green), and its document's refusal code.
         self.verdicts: dict[str, tuple[str, GateRefusal | None, GateReasonCode | None, list[str]]] = {}
+        #: Each green tree's generated files its gate run regenerated (`regenerate`), by path.
+        self.regenerated: dict[str, dict[str, bytes]] = {}
         #: The test modules the draft's last green gate ran green (`draft_checks`), for its review.
         self.gated_tests: list[str] = []
         #: The refusal code of the gate run `draft_checks` last returned, if its document proved none.
@@ -1146,7 +1149,7 @@ class GitAdapters:
         return repo, tree
 
     def gate(self, route: dict[str, Any], base: str, head: str, tree: Path,
-             report: Path | None = None, reproduce: Sequence[str] = (),
+             report: Path | None = None, reproduce: Sequence[str] = (), regenerated: Path | None = None,
              ) -> tuple[CommandFailed, GateVerdict | tuple[GateRefusal, str]] | GatePassed:
         """The route's landing gate on `head`, the one command the drafter, the check step and a
         review's reproduction (`reproduce`: only those pytest nodes, `--reproduce` each) run, judged
@@ -1159,12 +1162,14 @@ class GitAdapters:
         document is never green. Its own time limit (`timeout_seconds`) runs from its start
         (GATE_STARTED), never past the step's deadline; a gate that never started raises
         GateNotStarted. `{report_log}` names the file the gate writes pytest's report-log to
-        (`ran`): `report`, else the null device."""
+        (`ran`): `report`, else the null device. With `regenerated`, the gate writes the generated
+        files its run regenerates there (`process.REGENERATED`)."""
         argv = [str(a).replace("{head}", head).replace("{base}", base)
                 .replace("{report_log}", str(report) if report else os.devnull) for a in route["check"]]
         argv += [argument for node in reproduce for argument in ("--reproduce", node)]
         try:
-            output = self.command(argv, tree, timeout=self.timeout, deadline=self.deadline)
+            output = self.command(argv, tree, timeout=self.timeout, deadline=self.deadline,
+                                  environment={REGENERATED: str(regenerated)} if regenerated else None)
             failed = CommandFailed(Path(argv[0]).name, 0, "")
         except CommandFailed as exc:
             if exc.returncode == GATE_NOT_STARTED:
@@ -1215,7 +1220,8 @@ class GitAdapters:
         red, its first line naming the red checks, then the gate's masked output for the drafter.
         One run per distinct tree: a finish after a green run_checks reuses its verdict. A red
         document refused by reason code leaves that code in `gate_refusal`; a green one leaves the
-        test modules it ran green in `gated_tests`."""
+        test modules it ran green in `gated_tests` and the generated files the run regenerated in
+        `regenerated`, for `regenerate`."""
         self.commit_draft(tree, base, payload, route)
         key = self.git(tree, "rev-parse", "HEAD^{tree}")
         if key not in self.verdicts and not payload.get("job"):
@@ -1236,7 +1242,11 @@ class GitAdapters:
                         None, None, [])
         if key not in self.verdicts:
             try:
-                red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree)
+                with tempfile.TemporaryDirectory() as scratch:
+                    red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree,
+                                    regenerated=Path(scratch))
+                    if isinstance(red, GatePassed):
+                        self.regenerated[key] = self.tracked_files(tree, Path(scratch))
                 self.verdicts[key] = (
                     ("", None, None, red.tests) if isinstance(red, GatePassed) else
                     (f"{red_detail(*red)}\n{masked(red[0].output)[-RED_CHARS:]}\n{red[0].detail}",
@@ -1248,6 +1258,26 @@ class GitAdapters:
                 self.verdicts[key] = (str(exc), None, exc.reason_code, [])
         red, self.gate_refusal, self.gate_reason_code, self.gated_tests = self.verdicts[key]
         return red
+
+    def tracked_files(self, tree: Path, directory: Path) -> dict[str, bytes]:
+        """Each file under `directory` whose path relative to it names a file the draft tracks, by
+        that path: a gate regenerates a generated file the draft already holds, never a new one."""
+        found = {path.relative_to(directory).as_posix(): path
+                 for path in directory.rglob("*") if path.is_file()}
+        tracked = set(self.names(tree, "ls-files", *(":(literal)" + path for path in found)) if found else [])
+        return {path: found[path].read_bytes() for path in sorted(tracked & found.keys())}
+
+    def regenerate(self, tree: Path, base: str, payload: dict[str, Any], route: dict[str, Any]) -> str:
+        """The draft with the generated files its green gate run regenerated written over its own and
+        committed into the one draft commit; returns HEAD. The type checker's baseline shrinks to the
+        errors the draft still has, since the repository's CI fails on an entry the code no longer
+        produces (2026-12-24: a draft with 0 errors and 14 such entries exited 3 there). The gate's
+        verdict stands for the new tree: only entries the gate's own run proved stale are gone, and
+        the check step gates the pushed head again. A generated file is no issue file, so this runs
+        after `surface`."""
+        for path, data in self.regenerated.get(self.git(tree, "rev-parse", "HEAD^{tree}"), {}).items():
+            (tree / path).write_bytes(data)
+        return self.commit_draft(tree, base, payload, route)
 
     def adopt(self, payload: dict[str, Any], adoption: dict[str, Any]) -> dict[str, Any]:
         """Prepare the existing PR's exact head for the ordinary review and gate."""
@@ -1456,7 +1486,7 @@ class GitAdapters:
             # nothing or too much: a denied tool and a model that only described the work differ.
             why += note
             return {"drafted": False, "pushed": False, "reason": why, "family": family, **refused}
-        head = self.git(tree, "rev-parse", "HEAD")
+        head = self.regenerate(tree, base, payload, route)
         self.at = "push"
         try:
             self.git(tree, "push", "origin", f"HEAD:refs/heads/{branch}")
@@ -1739,7 +1769,10 @@ class GitAdapters:
                 red = self.gate(self.route(payload)[0], payload["base"], payload["head"], tree,
                                 reproduce=rerun)
             except (CommandFailed, GateNotStarted, subprocess.TimeoutExpired, OSError) as exc:
-                return Refused(code="reproduction_could_not_run", detail=failure_tail(failure_summary(exc)))
+                # The gate's typed reason code says whose fault it was (`records.HOST_FAULT_GATE_CODES`).
+                code = exc.reason_code if isinstance(exc, (CommandFailed, GateNotStarted)) else None
+                return Refused(code="reproduction_could_not_run", detail=failure_tail(failure_summary(exc)),
+                               gate_reason_code=code)
             if not isinstance(red, GatePassed):
                 if not isinstance(red[1], GateVerdict):
                     return Refused(code="reproduction_could_not_run",

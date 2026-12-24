@@ -70,6 +70,7 @@ from praxis.models import table
 from praxis.process import (
     CREDENTIAL_PROGRAM,
     PACKAGE_DIR,
+    REGENERATED,
     UNCLASSIFIED_CHILD_FAILURE,
     Refusal,
     WorkerProcess,
@@ -256,7 +257,9 @@ class Step:
 
 
 def gate_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
-    return judge(gate_host(config, args.repo), args.base, args.reproduce)
+    regenerated = os.environ.get(REGENERATED)
+    return judge(gate_host(config, args.repo), args.base, args.reproduce,
+                 Path(regenerated) if regenerated else None)
 
 
 @dataclass(frozen=True)

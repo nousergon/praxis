@@ -137,12 +137,14 @@ class Declared:
     it configures ruff (`[tool.ruff]`, `ruff.toml` or `.ruff.toml`), the Python it type-checks for
     (`[tool.basedpyright] pythonVersion`, "" for uv's own choice from `requires-python`), and its
     basedpyright configuration (`[tool.basedpyright]`, None when it type-checks with none) with the
-    baseline file that configuration names."""
+    baseline file that configuration names, and the pinned source archive URLs it declares itself
+    (`sources`, `declared_sources`): the hosts the base chose, so only their outage is the host's."""
 
     ruff: bool
     python: str
     types: Json | None = None
     baseline: str = DEFAULT_BASELINE
+    sources: frozenset[str] = frozenset()
 
 
 def declared(base: str) -> Declared:
@@ -162,7 +164,28 @@ def declared(base: str) -> Declared:
     python = (types or {}).get("pythonVersion")
     baseline = (types or {}).get("baselineFile")
     return Declared(ruff="ruff" in tool or bool(files), python=python if isinstance(python, str) else "",
-                    types=types, baseline=baseline if isinstance(baseline, str) else DEFAULT_BASELINE)
+                    types=types, baseline=baseline if isinstance(baseline, str) else DEFAULT_BASELINE,
+                    sources=declared_sources(project))
+
+
+def declared_sources(project: Json) -> frozenset[str]:
+    """Pure. Each direct-reference URL, pin included, a `pyproject.toml` declares anywhere a draft's
+    install reads one (its dependencies, every extra, its build requirements); an entry that is no
+    requirement declares none."""
+    table = cast(Json, project.get("project") or {})
+    extras = cast(Json, table.get("optional-dependencies") or {})
+    texts = [*cast(list[object], table.get("dependencies") or []),
+             *(text for group in extras.values() for text in cast(list[object], group or [])),
+             *cast(list[object], cast(Json, project.get("build-system") or {}).get("requires") or [])]
+    found: set[str] = set()
+    for text in texts:
+        try:
+            url = Requirement(str(text)).url
+        except InvalidRequirement:
+            continue
+        if url:
+            found.add(url)
+    return frozenset(found)
 
 
 def type_checked(paths: Sequence[str], config: Json) -> list[str]:
@@ -555,6 +578,17 @@ def baseline_grew(before: str, after: str) -> bool:
     return new is None or old is None or any(n > old[k] for k, n in new.items())
 
 
+def shrunk(before: str, after: str, root: Path, path: str) -> None:
+    """Write `after`, the baseline basedpyright rewrote outside CI (its default `--baselinemode=auto`
+    drops the entries a run no longer produces, and never adds one), at its repository `path` under
+    `root` when it records fewer errors than `before` and more of none (`baseline_grew`), and only
+    inside `root`."""
+    to = root / path
+    if after != before and not baseline_grew(before, after) and to.resolve().is_relative_to(root.resolve()):
+        to.parent.mkdir(parents=True, exist_ok=True)
+        to.write_text(after)
+
+
 #: How many links `GateRunner.readable` follows from a virtualenv's interpreter to its installation.
 MAX_LINKS = 8
 #: The extras the draft is installed with when its route names none.
@@ -567,9 +601,77 @@ MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 PIN = re.compile(r"sha256=([0-9a-f]{64})")
 
 
+#: uv's own signals that the package index could not be reached, each a `Caused by:` line under its
+#: `error: Failed to fetch` (probed on uv 0.11, which exits 2 for them): a transport failure (a
+#: timeout, a refused, reset or closed connection, a DNS or proxy tunnel failure, retries spent) or
+#: the index answering 5xx or 429. Any of them is the host's or the network's (`gate_index_unreachable`),
+#: whatever else the output says: a resolution reached over a failed fetch proves nothing.
+INDEX_UNREACHABLE = re.compile(
+    r"error sending request|timed out|tcp connect error|connection (refused|reset|closed)|dns error"
+    r"|tunnel error|request failed after \d+ retr|HTTP status server error \(5\d\d|\(429 Too Many Requests\)",
+    re.IGNORECASE)
+#: uv's own signal that the requirements do not resolve on a reachable index (a package or version
+#: that does not exist, no wheel, a conflict; uv exits 1): the draft's, never the runner's.
+UNRESOLVABLE = re.compile(r"No solution found when resolving dependencies")
+
+
+#: A URL in text, shown in a finding by scheme and host only (`bare_url`).
+URL_IN_TEXT = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"<>]+", re.IGNORECASE)
+
+
+def bare_url(url: str) -> str:
+    """Pure. `url` as scheme and host only: userinfo, path, query and fragment may each carry a
+    credential (a signed query, a path-based entitlement token), so none reaches a recorded finding."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "") + (f":{parts.port}" if parts.port else "")
+    except ValueError:
+        return "<unparsable URL>"
+    return urllib.parse.urlunsplit((parts.scheme, host, "", "", ""))
+
+
+def fetch_failure(exc: BaseException) -> str:
+    """Pure. Why a fetch failed, by type and status only, never the exception's own text (which can
+    echo the address it was asked for): `HTTPError 503`, `URLError (gaierror)`, `TimeoutError`."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTPError {exc.code}"
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
+        return f"URLError ({type(exc.reason).__name__})"
+    return type(exc).__name__
+
+
 class DependencyRefused(ValueError):
     """Dependency data in the draft the gate will not fetch: not a PEP 508 requirement, or a URL
-    that is not https and pinned by `#sha256=`. A finding for the writer, never the runner's."""
+    that is not https and pinned by `#sha256=`; or requirements that do not resolve on a reachable
+    index (`UNRESOLVABLE`). A finding for the writer, never the runner's."""
+
+
+def install_failure(text: str, *, timed_out: bool = False) -> Exception:
+    """Pure. What a networked install command's failure means, from uv's own signals in its output
+    `text` (deterministic, first match; uv writes no typed error document, so like
+    `runtime_download_url` this reads its cause lines): it timed out (`INSTALL_SECONDS`; the command
+    builds nothing, `--no-build`, so only fetching takes time) or names an unreachable index
+    (`INDEX_UNREACHABLE`): the host's, `gate_index_unreachable`; the requirements do not resolve
+    (`UNRESOLVABLE`): the draft's, `DependencyRefused`; anything else: the runner's, `gate_step_failed`."""
+    tail = f"the install did not finish in {INSTALL_SECONDS}s" if timed_out else failure_tail(text)
+    if timed_out or INDEX_UNREACHABLE.search(text):
+        return GateCouldNotRun(f"the package index could not be reached: {tail}", "gate_index_unreachable",
+                               step="tests")
+    if UNRESOLVABLE.search(text):
+        return DependencyRefused(f"the draft's dependencies do not resolve: {tail}")
+    return GateCouldNotRun(f"the draft's environment could not be installed: {tail}", "gate_step_failed",
+                           step="tests")
+
+
+def unreachable(exc: BaseException) -> bool:
+    """Pure. Whether a fetch failed for the network or the server, never the request, from urllib's
+    own exception types: a timeout, a connection or protocol failure, a URLError wrapping a socket
+    error, or an HTTP 5xx or 429. A 4xx or a refused redirect is not."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code >= 500 or exc.code == 429
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, OSError)
+    return isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException))
 
 
 class _HttpsOnly(urllib.request.HTTPRedirectHandler):
@@ -593,7 +695,8 @@ def requirement(text: object) -> Requirement:
     try:
         req = Requirement(str(text))
     except InvalidRequirement as exc:
-        raise DependencyRefused(f"not a requirement specifier: {str(text)[:200]!r}") from exc
+        raise DependencyRefused("not a requirement specifier: "
+                                f"{URL_IN_TEXT.sub(lambda m: bare_url(m[0]), str(text))[:200]!r}") from exc
     if req.url is not None:
         parts = urllib.parse.urlsplit(req.url)
         if parts.scheme != "https" or not PIN.fullmatch(parts.fragment):
@@ -650,18 +753,27 @@ def archive_metadata(path: Path) -> Json:
 
 
 def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes],
-               extras: Sequence[str] = ("dev",)) -> tuple[list[str], list[Path]]:
+               extras: Sequence[str] = ("dev",), trusted: frozenset[str] = frozenset(),
+               ) -> tuple[list[str], list[Path]]:
     """What the draft's environment needs, fetched without executing anything: the index
     requirements uv installs as wheels (the draft's dependencies, its `dev` extra, its build
     backend, and each archive's own), and each pinned source archive downloaded into `sources` and
-    checked against its pin, read for its static metadata and walked in turn."""
+    checked against its pin, read for its static metadata and walked in turn.
+
+    Whose a failed fetch is follows where its URL came from, never the error's text: a URL the base
+    declares (`trusted`, `Declared.sources`), pin and all, or one an archive so declared declares in
+    turn, is the base's choice, so its host's outage is the host's (`gate_index_unreachable`). Any
+    other URL the draft added or changed, so whatever stops its fetch (a mistyped host, a 404, a
+    timeout) is the draft's `DependencyRefused`, with the URL and the error, which rerunning the
+    unchanged draft cannot fix (2026-12-24 review: a mistyped host was retried as a host fault)."""
     build = cast(Json, project.get("build-system") or {}).get("requires", ["setuptools>=40.8.0"])
-    pending = [*static_requirements(cast(Json, project.get("project") or {}), extras, "the draft"),
-               *map(requirement, cast(list[object], build))]
+    pending = [(req, req.url in trusted) for req in [
+        *static_requirements(cast(Json, project.get("project") or {}), extras, "the draft"),
+        *map(requirement, cast(list[object], build))]]
     index: dict[str, str] = {}
     archives: dict[str, Path] = {}
     while pending:
-        req = pending.pop(0)
+        req, base = pending.pop(0)
         key = canonicalize_name(req.name)
         if req.url is None:
             index.setdefault(str(req), key)
@@ -670,20 +782,27 @@ def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes],
             continue
         parts = urllib.parse.urlsplit(req.url)
         pin = cast(re.Match[str], PIN.fullmatch(parts.fragment))[1]
+        address = urllib.parse.urlunsplit(parts._replace(fragment=""))
         try:
-            body = get(urllib.parse.urlunsplit(parts._replace(fragment="")))
-        except (OSError, ValueError) as exc:
+            body = get(address)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            if not base:
+                raise DependencyRefused(
+                    f"{req.name}: the source archive the draft declares at {bare_url(address)} could not "
+                    f"be fetched: {fetch_failure(exc)}") from exc
             raise GateCouldNotRun(f"source archive for {req.name} could not be fetched: {type(exc).__name__}",
-                                  "gate_step_failed", step="tests") from exc
+                                  "gate_index_unreachable" if unreachable(exc) else "gate_step_failed",
+                                  step="tests") from exc
         if len(body) > MAX_ARCHIVE_BYTES or hashlib.sha256(body).hexdigest() != pin:
             raise DependencyRefused(f"{req.name}: the source archive does not match its #sha256= pin")
         sources.mkdir(parents=True, exist_ok=True)
         archives[key] = sources / (Path(parts.path).name or f"{key}.tar.gz")
         archives[key].write_bytes(body)
         metadata = archive_metadata(archives[key])
-        pending += static_requirements(cast(Json, metadata.get("project") or {}), req.extras, req.name)
-        pending += map(requirement, cast(list[object], cast(Json, metadata.get("build-system") or {})
-                                         .get("requires", ["setuptools>=40.8.0"])))
+        pending += [(child, base) for child in [
+            *static_requirements(cast(Json, metadata.get("project") or {}), req.extras, req.name),
+            *map(requirement, cast(list[object], cast(Json, metadata.get("build-system") or {})
+                                   .get("requires", ["setuptools>=40.8.0"])))]]
     return [text for text, key in index.items() if key not in archives], list(archives.values())
 
 
@@ -691,10 +810,14 @@ def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes],
 class GateRunner:
     """Execute a repository's gate. Its `tests` step runs the repository's own checks on the draft
     (`checks`) in a bubblewrap sandbox, in a virtualenv of its own (`install`), with uv's cache and
-    any Python it fetches under `cache`."""
+    any Python it fetches under `cache`. With `regenerated`, the type checker's baseline the draft's
+    run shrank to the errors the draft still has is written there at its repository path, for the
+    runner to commit onto the draft (`adapters.GitAdapters.regenerate`): the repository's CI never
+    rewrites its baseline and fails on an entry the code no longer produces."""
 
     cache: Path
     tools: dict[str, Path]
+    regenerated: Path | None = None
     changed_paths: ChangedPaths = field(default=changed_paths)
     fetch: Callable[[str], bytes] = field(default=lambda url: fetch(url))
 
@@ -720,8 +843,10 @@ class GateRunner:
         ruff, basedpyright on the files its configuration includes, and pytest on the tests they
         touch (`touched_tests`), in an environment with the route's `extras` (default `dev`); a
         draft that changes no Python runs none, a deleted module runs every test that imports it
-        (`importing_tests`), and one that
-        changes or deletes the configuration that judges it is red, whatever else it changes."""
+        (`importing_tests`) and basedpyright over the whole project, as the repository's CI runs it (the
+        only run that sees the importers a deletion breaks and drops the module's baseline entries),
+        and one that changes or deletes the configuration that judges it is red, whatever else it
+        changes."""
         if patterns and (found := publication_findings(diff(base, "HEAD", "--no-ext-diff", "-U0"), patterns)):
             return red("publication", "an added line carries a private deployment fact", found[:5])
         changed = self.changed_paths(base, "HEAD") if "tests" in wanted else []
@@ -740,14 +865,15 @@ class GateRunner:
                            + ", ".join(loosened), ["judging configuration"])
             lint = python if repository.ruff else []
             typed = type_checked(python, repository.types) if repository.types is not None else []
+            whole = repository.types is not None and bool(type_checked(deleted, repository.types))
             tests = touched_tests(python + deleted, lambda path: Path(path).is_file(), roots)
             if deleted:
                 candidates = [path for path in command(["git", "ls-files", "--", "*test_*.py"]).splitlines()
                               if not roots or path.startswith(roots)]
                 tests = sorted({*tests, *importing_tests(deleted, {
                     path: Path(path).read_text(encoding="utf-8", errors="replace") for path in candidates})})
-            if (lint or typed or tests) and (found := self.checks(
-                    repository, lint, typed, tests, extras or DEFAULT_EXTRAS)):
+            if (lint or typed or whole or tests) and (found := self.checks(
+                    repository, lint, typed, tests, extras or DEFAULT_EXTRAS, whole=whole)):
                 return found
             return passed([s for s in ("publication", "credentials", "tests") if s in wanted], tests=tests)
         return passed([s for s in ("publication", "credentials", "tests") if s in wanted])
@@ -786,25 +912,28 @@ class GateRunner:
         paths.add(interpreter.resolve().parent.parent)
         return sorted(p for p in paths if not any(p.is_relative_to(d) for d in SYSTEM_DIRS))
 
-    def install(self, venv: Path, python: str, extras: Sequence[str] = DEFAULT_EXTRAS) -> Path:
-        """The draft installed into a new virtualenv at `venv` on the declared `python` ("" for uv's
-        choice); returns its interpreter. Outside the sandbox, with the index and a fixed resolver
+    def install(self, venv: Path, repository: Declared, extras: Sequence[str] = DEFAULT_EXTRAS) -> Path:
+        """The draft installed into a new virtualenv at `venv` on the base's declared Python ("" for
+        uv's choice); returns its interpreter. Outside the sandbox, with the index and a fixed resolver
         configuration (`--no-config`, the operator's index), only what executes nothing: wheels for
         every index requirement (`--no-build`), and each pinned source archive downloaded and
-        hash-checked (`fetch_plan`). Inside it, offline, the archives and the draft are built and
-        installed. Dependency data the gate will not fetch raises `DependencyRefused`; anything else
+        hash-checked (`fetch_plan`, which judges a failed fetch by whether the base declares
+        its URL). Inside it, offline, the archives and the draft are built and
+        installed. Dependency data the gate will not fetch, or that does not resolve, raises
+        `DependencyRefused`; an unreachable index is the host's (`install_failure`); anything else
         that fails is the runner's."""
         try:
             project = tomllib.loads((Path.cwd() / "pyproject.toml").read_text())
         except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
             raise GateCouldNotRun("the draft has no readable pyproject.toml to install", "gate_step_failed",
                                   step="tests") from exc
-        index, archives = fetch_plan(project, venv.parent / "sources", self.fetch, extras)
+        index, archives = fetch_plan(project, venv.parent / "sources", self.fetch, extras, repository.sources)
         env = {**child_environment(INDEX_ENVIRONMENT), "UV_CACHE_DIR": str(self.cache / UV_CACHE),
                "UV_PYTHON_INSTALL_DIR": str(self.cache / PYTHON_INSTALLS)}
         default_index = os.environ.get("UV_DEFAULT_INDEX") or os.environ.get("UV_INDEX_URL") or PYPI
         interpreter = venv / "bin" / "python"
         uv = self.tools["uv"]
+        python = repository.python
         outside = [[str(uv), "venv", "--quiet", "--no-config", *(["--python", python] if python else []),
                     str(venv)]]
         if index:
@@ -814,13 +943,13 @@ class GateRunner:
             try:
                 made = subprocess.run(argv, capture_output=True, text=True, timeout=INSTALL_SECONDS,
                                       check=False, env=env, cwd=self.cache)
-            except (OSError, subprocess.TimeoutExpired) as exc:
+            except subprocess.TimeoutExpired as exc:
+                raise install_failure("", timed_out=True) from exc
+            except OSError as exc:
                 raise GateCouldNotRun(f"the draft's environment could not be installed: {type(exc).__name__}",
                                       "gate_step_failed", step="tests") from exc
             if made.returncode:
-                why = failure_tail(made.stderr + made.stdout)
-                raise GateCouldNotRun(f"the draft's environment could not be installed: {why}",
-                                      "gate_step_failed", step="tests")
+                raise install_failure(made.stderr + made.stdout)
         build_offline = [str(uv.resolve()), "pip", "install", "--quiet", "--offline", "--no-deps",
                          "--no-build-isolation", "--python", str(interpreter), *map(str, archives), "."]
         self.inside(venv, interpreter, build_offline, timeout=INSTALL_SECONDS,
@@ -848,17 +977,18 @@ class GateRunner:
         return ran
 
     def checks(self, repository: Declared, lint: list[str], typed: list[str], tests: list[str],
-               extras: Sequence[str]) -> Json | None:
+               extras: Sequence[str], *, whole: bool = False) -> Json | None:
         """The repository's own checks on the draft, sandboxed in its own environment (`install`,
-        with `extras`): `ruff check` on `lint`, basedpyright on `typed` under the repository's
-        configuration and the draft's baseline (copied out of the checkout, so a run never rewrites
-        it), then pytest on `tests`, collection errors included. Each tool is the environment's when
+        with `extras`): `ruff check` on `lint`, basedpyright on `typed` (the whole project when
+        `whole`) under the repository's configuration and the draft's baseline (copied out of the
+        checkout, so a run never rewrites it; the copy it shrinks goes to `regenerated`), then pytest
+        on `tests`, collection errors included. Each tool is the environment's when
         its extras install one, else the release's pin. Every red check is in the step's one red
         document, each with its masked output tail, so the writer repairs them in one turn; None
         when every one passes."""
         try:
             with self.environment(repository, extras) as (venv, interpreter):
-                return self.run_checks(venv, interpreter, repository, lint, typed, tests)
+                return self.run_checks(venv, interpreter, repository, lint, typed, tests, whole=whole)
         except DependencyRefused as exc:
             return red("tests", str(exc), ["dependency data"])
 
@@ -870,22 +1000,22 @@ class GateRunner:
         self.cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=RUN_PREFIX, dir=self.cache) as directory:
             venv = Path(directory) / "venv"
-            yield venv, self.install(venv, repository.python, extras)
+            yield venv, self.install(venv, repository, extras)
 
     def run_checks(self, venv: Path, interpreter: Path, repository: Declared, lint: list[str],
-                   typed: list[str], tests: list[str]) -> Json | None:
+                   typed: list[str], tests: list[str], *, whole: bool = False) -> Json | None:
         """`checks` in the installed environment."""
         def tool(name: str) -> str:
             own = interpreter.parent / name
             return str(own if own.is_file() else self.tools[name].resolve())
-        baseline = Path.cwd() / repository.baseline
-        if typed and baseline.is_file():
-            shutil.copyfile(baseline, venv / "baseline.json")
+        baseline, copy = Path.cwd() / repository.baseline, venv / "baseline.json"
+        if (typed or whole) and baseline.is_file():
+            shutil.copyfile(baseline, copy)
         runs = ([("ruff check", [tool("ruff"), "check", "--no-cache", "--force-exclude", *lint])]
                 if lint else []) + (
             [("basedpyright", [tool("basedpyright"), "--pythonpath", str(interpreter),
-                               *(["--baselinefile", str(venv / "baseline.json")] if baseline.is_file()
-                                 else []), *typed])] if typed else []) + (
+                               *(["--baselinefile", str(copy)] if baseline.is_file() else []),
+                               *([] if whole else typed)])] if typed or whole else []) + (
             [("pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
                          "--continue-on-collection-errors", *tests])] if tests else [])
         found: list[tuple[str, str]] = []
@@ -899,6 +1029,8 @@ class GateRunner:
                 found.append((check, masked(output)))
             elif result.returncode:
                 raise could_not_run("tests", result, oom_before, oom_after)
+            if check == "basedpyright" and self.regenerated is not None and copy.is_file():
+                shrunk(baseline.read_text(), copy.read_text(), self.regenerated, repository.baseline)
         if not found:
             return None
         share = RED_OUTPUT_CHARS // len(found)
@@ -1064,7 +1196,8 @@ def run_record(
                        placement=placement)
 
 
-def judge(settings: GateHost, base: str, reproduce: Sequence[str] = ()) -> Json:
+def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenerated: Path | None = None,
+          ) -> Json:
     """A routed repository's landing gate on this host, run in the draft's worktree: its one gate
     document (`exit_status` gives the command's status). Its steps are the route gate's `steps`
     (`GateRunner.run`), after one of the host's permits, and it writes GATE_STARTED once it holds a
@@ -1072,7 +1205,8 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = ()) -> Json:
     spools one `test_gate_runs` row for the runner to store (`sandbox.store`); a row that cannot be
     written never changes the verdict. Anything any step prints goes to stderr. With `reproduce`,
     it runs only those pytest nodes (`GateRunner.reproduce`) for a review step, which records the
-    outcome itself, so no landing-gate row is spooled."""
+    outcome itself, so no landing-gate row is spooled. With `regenerated`, the files the run
+    regenerates are written there (`GateRunner.regenerated`)."""
     started = monotonic()
     if not re.fullmatch("[0-9a-f]{40}", base):
         return no_verdict("gate", "the gate needs the exact base commit", "gate_execution_failed")
@@ -1084,7 +1218,7 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = ()) -> Json:
             print(GATE_STARTED, file=sys.stderr, flush=True)
             try:
                 with redirect_stdout(sys.stderr):
-                    document = finalized(steps(settings, base, reproduce))
+                    document = finalized(steps(settings, base, reproduce, regenerated))
             except Exception as exc:  # noqa: BLE001 - a gate that cannot run is a document, never red
                 document = unjudged(exc)
             if not reproduce:
@@ -1114,7 +1248,8 @@ def spool(document: Json, settings: GateHost, *, head: str, base: str, seconds: 
         print(f"praxis gate: test_gate_runs row not spooled ({type(exc).__name__})", file=sys.stderr)
 
 
-def steps(settings: GateHost, base: str, reproduce: Sequence[str] = ()) -> Json:
+def steps(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenerated: Path | None = None,
+          ) -> Json:
     """The route gate's steps, with the release's own uv and ruff. `publication` checks every added
     line against the generic and the operator's patterns; a private repository's `credentials` only
     against the generic credential patterns (`publication.CREDENTIALS`), since deployment facts
@@ -1125,7 +1260,7 @@ def steps(settings: GateHost, base: str, reproduce: Sequence[str] = ()) -> Json:
         {name: publication.PATTERNS[name] for name in publication.CREDENTIALS} if "credentials" in wanted
         else {})
     tools, _ = release_tools()
-    runner = GateRunner(Path(settings.cache), tools)
+    runner = GateRunner(Path(settings.cache), tools, regenerated=regenerated)
     if reproduce:
         return runner.reproduce(base, reproduce, gate.get("extras", DEFAULT_EXTRAS))
     return runner.run(

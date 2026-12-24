@@ -72,6 +72,7 @@ from praxis.process import (
 from praxis.records import (
     COMPLEXITIES,
     FILE_RECEIPT,
+    HOST_FAULT_GATE_CODES,
     REJECTED_DRAFT,
     RUN_REPORT,
     VISIBILITIES,
@@ -135,6 +136,11 @@ def source_lines(paths: list[Path]) -> int:
 #: How many review steps in a row may give no valid verdict at one head before the item is parked for
 #: a person (`review_unavailable`): a backstop against a reviewer that never answers validly, set wide.
 REVIEW_FAULT_LIMIT = 3
+#: How many review steps in a row at one head may find the host unable to run their reproduction
+#: (`records.HOST_FAULT_GATE_CODES`) before the item is parked for a person (`review_unavailable`),
+#: never counted. A backstop against an outage that never ends retrying one head forever, set wide:
+#: each retry waits out a setup hold (`process.PAUSES`), so it parks only after hours of outage.
+HOST_FAULT_LIMIT = 12
 
 
 class ReviewUnavailable(RunnerUnavailable):
@@ -904,10 +910,13 @@ class Runner:
         verdict its own named tests refuted, moves to the next allowed opposite-family reviewer at the
         same head, using no review round; a verdict is never re-asked. Refuted findings ride on, whole,
         as `refuted`. A reproduction the gate's sandbox could not run stops the walk: the item is held
-        uncounted like any step with no valid verdict, never judged on an unchecked finding."""
+        uncounted like any step with no valid verdict, never judged on an unchecked finding; one that
+        could not run for the host's or the network's fault (`records.HOST_FAULT_GATE_CODES`) adds
+        nothing to the REVIEW_FAULT_LIMIT count; it counts toward HOST_FAULT_LIMIT instead."""
         failures: list[str] = []
         invalid: dict[str, int] = {}
         refuted: list[dict[str, Any]] = []
+        host_fault = False
         for reviewer in reviewers:
             self.review_family = self.models[reviewer]["family"]
             started = time.monotonic()
@@ -931,7 +940,10 @@ class Runner:
                     if refused.code == "reproduction_could_not_run":
                         # A sandbox that cannot check findings cannot check the next reviewer's
                         # either: hold now, through the same retry record and fault count (PR #199
-                        # review: a bare runner fault dropped both and re-drafted every claim).
+                        # review: a bare runner fault dropped both and re-drafted every claim). A
+                        # host or network fault (the package index unreachable) is no reviewer's: it
+                        # never adds to the fault count, only to the wider HOST_FAULT_LIMIT one.
+                        host_fault = refused.gate_reason_code in HOST_FAULT_GATE_CODES
                         break
                     continue
                 review.update(seconds=time.monotonic() - started, reviewer=reviewer,
@@ -939,15 +951,20 @@ class Runner:
                               **({"refuted": refuted} if refuted else {}))
                 return review
         # No valid verdict: never a round. The claim boundary holds the item uncounted to review this
-        # head again, or parks it once REVIEW_FAULT_LIMIT steps in a row gave none.
+        # head again, or parks it once REVIEW_FAULT_LIMIT steps in a row gave none, or HOST_FAULT_LIMIT
+        # in a row found the host unable to reproduce.
         unavailable = ReviewUnavailable(failures, invalid, refuted)
         head, prior = payload.get("head"), claim.review_retry or {}
         pushed_draft = bool(payload.get("branch")) and head != payload.get("base")
         pushed = ({key: payload[key] for key in ("branch", "base", "target", "gated_tests", "untouched")
                    if key in payload}
                   | {"family": self.draft_family} if pushed_draft else {})
-        faults = prior.get("faults") if prior.get("head") == head else 0
-        unavailable.retry = {"head": head, **pushed, "faults": (faults if type(faults) is int else 0) + 1}
+        def prior_count(key: str) -> int:
+            value = prior.get(key) if prior.get("head") == head else 0
+            return value if type(value) is int else 0
+        unavailable.retry = {"head": head, **pushed,
+                             "faults": prior_count("faults") + (0 if host_fault else 1),
+                             "host_faults": prior_count("host_faults") + (1 if host_fault else 0)}
         raise unavailable
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
@@ -1478,7 +1495,8 @@ class Runner:
             # GitHub may have half done (a server error while opening its pull request) stays uncertain.
             # A model route no reviewer could reach (`RouteUnavailable`), or any other part of the
             # runner that could not run (`RunnerUnavailable`), is held the same way.
-            parked = isinstance(exc, ReviewUnavailable) and exc.retry["faults"] >= REVIEW_FAULT_LIMIT
+            parked = isinstance(exc, ReviewUnavailable) and (
+                exc.retry["faults"] >= REVIEW_FAULT_LIMIT or exc.retry["host_faults"] >= HOST_FAULT_LIMIT)
             held = ((outage is not None and (self.step not in UNCERTAIN or outage.throttled))
                     or isinstance(exc, RunnerUnavailable)) and not parked
             reason, evidence = ((f"{RUNNER_FAILED}{self.step}: {failure_summary(exc)}",
@@ -1498,6 +1516,8 @@ class Runner:
                     # The backstop: a person fixes the reviewers; never counted against the item.
                     reason = (f"review could not produce a verdict: {exc.retry['faults']} review steps in a "
                               f"row gave none at {exc.retry['head']}"
+                              + (f"; {exc.retry['host_faults']} found the host unable to reproduce"
+                                 if exc.retry["host_faults"] else "")
                               + (f": {failure_tail('; '.join(exc.failures))}" if exc.failures else ""))
                     self.ledger.advance(claim, "needs_fix", reason=reason, reason_code="review_unavailable",
                                         evidence={**(evidence or {}), "review_retry": exc.retry},
