@@ -135,6 +135,14 @@ _OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailabl
 UNCLASSIFIED_CHILD_FAILURE = "unclassified child failure"
 
 
+def exception_name(exc: BaseException) -> str:
+    """Pure. An exception's class by its module and qualified name (`krepis.alerts.AlertDeliveryError`;
+    a builtin by its bare name): code-defined, so it carries no provider text, and it names what an
+    in-process step raised where `failure_summary` could only say `UNCLASSIFIED_CHILD_FAILURE`."""
+    kind = type(exc)
+    return kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"
+
+
 def _raised_in_praxis(exc: BaseException) -> bool:
     """True when the exception's deepest traceback frame is a file in the installed praxis package.
 

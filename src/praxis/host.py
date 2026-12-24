@@ -70,10 +70,12 @@ from praxis.models import table
 from praxis.process import (
     CREDENTIAL_PROGRAM,
     PACKAGE_DIR,
+    UNCLASSIFIED_CHILD_FAILURE,
     Refusal,
     WorkerProcess,
     configured_slots,
     credential_failure,
+    exception_name,
     failure_summary,
     masked,
     memory_room,
@@ -725,7 +727,11 @@ def failure_report(exc: BaseException) -> dict[str, Any]:
     """Every tick step's failure fields: the masked summary and, when
     a GitHub App token was refused or not minted, the sanitized `credential_<outcome>:<reason>` the
     `credential-tick` condition pages."""
-    report: dict[str, Any] = {"error": failure_summary(exc)}
+    summary = failure_summary(exc)
+    # A tick step runs in this process, so what it raised is no child's: its class is named, never
+    # left as an unclassified child failure (2026-12-24: the metrics step logged only that, every tick).
+    named = exception_name(exc) if summary == UNCLASSIFIED_CHILD_FAILURE else summary
+    report: dict[str, Any] = {"error": named}
     if (credential := credential_failure(exc)) is not None:
         report["credential"] = f"{credential.code}:{credential.reason}"
     return report
@@ -768,7 +774,9 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             reports[name] = {"outcome": "ok", **run()}
         except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
             reports[name] = {"outcome": "error", **failure_report(exc)}
-        log(run_id, name, str(reports[name].get("status", reports[name]["outcome"])), "praxis-serve")
+        outcome = str(reports[name].get("status", reports[name]["outcome"]))
+        error = reports[name].get("error")
+        log(run_id, name, f"{outcome}: {error}" if outcome == "error" and error else outcome, "praxis-serve")
 
     # The landing policy classifies intake too; an unreadable one fails the tick (`policy.Unavailable`)
     # rather than admitting work unclassified.

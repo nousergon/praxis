@@ -41,6 +41,7 @@ from praxis.ledger import (
     own_calls_params,
     review_text,
 )
+from praxis.process import exception_name
 from praxis.records import METRICS, AlertCondition, MetricsSpec
 from praxis.sweep_day import run_headline
 
@@ -558,22 +559,42 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
     fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
              for row in evaluate(conditions, found, detail, spec["link"], expected_meters=expected_meters)]
     record(ledger, now, found)
-    send(spec, fired, publish)
+    refused = send(spec, fired, publish)
     write(spec["page"], json.dumps(page_record(ledger, spec, now, found, fired), default=str).encode())
     if "history" in spec:
         history.publish(ledger, spec["history"], write, now)
+    if refused:
+        raise undelivered(refused, len(fired))
     return {"conditions": len(fired), "alerts": [row["key"] for row in fired]}
 
 
-def send(spec: MetricsSpec, fired: list[Row], publish: Publish) -> None:
+def undelivered(refused: Mapping[str, str], fired: int) -> RuntimeError:
+    """The measurement pass's failure when the transport refused pages: how many, of how many, by
+    which exception class, and which conditions, so the step's log names the real error."""
+    classes = ", ".join(sorted(set(refused.values())))
+    return RuntimeError(f"alert transport refused {len(refused)} of {fired} pages ({classes}): "
+                        + ", ".join(sorted(refused)))
+
+
+def send(spec: MetricsSpec, fired: list[Row], publish: Publish) -> dict[str, str]:
     """Page each fired row under its own condition, as the alert class (the name a registry's alert
     entry and its `send` decision are looked up by) and in the source, `<spec source>:<condition>`.
     2026-12-24: with no class, the sender classified every Praxis page into one generic class, so
-    neither the alert sorter nor the send gate could tell one condition from another."""
+    neither the alert sorter nor the send gate could tell one condition from another.
+    Every row is attempted: one the transport refuses (it raises, as `krepis.alerts.publish` does
+    when every delivery surface failed) never stops the rest, nor the page record after them.
+    Returns each refused condition with its exception class (`exception_name`); the caller raises.
+    2026-12-24: one refused page raised out of the pass, unsent pages and an unwritten console page
+    after it, and the step logged only "unclassified child failure" on every tick."""
+    refused: dict[str, str] = {}
     for row in fired:
-        publish(str(row["message"]), severity=SEVERITY, source=f"{spec['source']}:{row['condition']}",
-                alert_class=str(row["condition"]), dedup_key=str(row["key"]),
-                dedup_window_min=int(row["window"]))
+        try:
+            publish(str(row["message"]), severity=SEVERITY, source=f"{spec['source']}:{row['condition']}",
+                    alert_class=str(row["condition"]), dedup_key=str(row["key"]),
+                    dedup_window_min=int(row["window"]))
+        except Exception as exc:  # noqa: BLE001 - recorded by class and raised after every row.
+            refused[str(row["key"])] = exception_name(exc)
+    return refused
 
 
 def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
@@ -585,7 +606,8 @@ def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found:
     judged = {name: rule for name, rule in conditions.items() if rule["metric"] in found}
     fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
              for row in evaluate(judged, found, {}, spec["link"])]
-    send(spec, fired, publish)
+    if refused := send(spec, fired, publish):
+        raise undelivered(refused, len(fired))
     return fired
 
 
