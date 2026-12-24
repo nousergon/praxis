@@ -457,7 +457,7 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
                    "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API),
                    "login": github_login(config["commit_identity"]),
-                   **({"ask_label": config["ask_label"]} if config.get("ask_label") else {})},
+                   **({"ask_label": label} if (label := config.get("ask_label")) else {})},
         **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
