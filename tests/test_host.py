@@ -1129,6 +1129,44 @@ def test_one_stalled_slot_among_passing_ones_or_another_lanes_record_makes_the_h
     assert not host.health(config, now=now)["slots"][1]["passed"]
 
 
+def test_an_unhealthy_beat_names_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The beat's line once named only which booleans were false, so an operator read the records
+    by hand to learn why the heartbeat stopped. Health carries one `reason`: each failing part this
+    mode judges with its fact, from the serve record, the slot views and the spool alone."""
+    _path, config, written = served(tmp_path, monkeypatch, 2)
+    now = written["at"]
+    window = host.TICK_SECONDS + config["runner"]["lease_seconds"] + host.FRESH_SECONDS
+    for slot in (0, 1):
+        run_slot(config, slot, passed=True, now=now)
+    assert host.health(config, now=now)["reason"] is None
+    run_slot(config, 1, passed=True, now=now - window - 100)
+    spool = Path(config["state_root"]) / host.GATE_RUNS
+    spool.mkdir(parents=True, exist_ok=True)
+    stranded = spool / "run.json"
+    _ = stranded.write_text("{}")
+    os.utime(stranded, (now - window - 600, now - window - 600))
+    later = written["progress_at"] + host.PROGRESS_SECONDS + 1
+    write_serve(config, at=later, progress_at=written["progress_at"])
+    metrics = FakeMetrics()
+    state = host.beat(config, metrics, now=later)
+    assert state["outcome"] == "unhealthy" and not metrics.sent
+    intake_age = later - written["progress_at"]
+    assert state["reason"] == "; ".join([
+        f"progress false: last successful intake tick {intake_age:.0f}s ago (0 failed since)",
+        f"passed false: slot m-0 has no completed pass within {window:.0f}s (last {later - now:.0f}s ago); "
+        f"slot m-1 has no completed pass within {window:.0f}s (last {later - now + window + 100:.0f}s ago)",
+        f"drained false: oldest gate-run spool file {later - now + window + 600:.0f}s old"])
+    # Each mode names only what it judges: readiness ignores passes, progress and the spool.
+    assert host.health(config, now=later, ready=True)["reason"] is None
+    stale = later + host.FRESH_SECONDS + 1
+    assert host.health(config, now=stale, ready=True)["reason"] == (
+        f"live false: serve record written {stale - later:.0f}s ago, older than {host.FRESH_SECONDS:.0f}s")
+    record = json.loads(host.serve_record(config).read_text())
+    record["credential_helpers"] = {"example/app": "gone"}
+    host.serve_record(config).write_text(json.dumps(record))
+    assert host.health(config, now=later, ready=True)["reason"] == "credential_helpers: example/app: gone"
+
+
 def test_qualify_names_each_missing_interface_and_checkout(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An incomplete installation fails here, not mid-item: a route running `tests` needs bubblewrap

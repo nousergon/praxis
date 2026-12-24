@@ -880,6 +880,37 @@ def slot_view(config: HostConfigSpec, slot: dict[str, Any], serve: int, now: flo
             "passed": fresh(passed_at, now, window)}
 
 
+def age(at: object, now: float) -> str:
+    return f"{now - at:.0f}s ago" if isinstance(at, (int, float)) else "never"
+
+
+def stale_loop(written: Mapping[str, Any], pid: int, now: float) -> str:
+    """Why `live` is false: the serve process is gone, or its record is older than FRESH_SECONDS."""
+    if not running(pid):
+        return f"serve process {pid} is not running"
+    return f"serve record written {age(written['at'], now)}, older than {FRESH_SECONDS:.0f}s"
+
+
+def intake_age(progress_at: object, now: float, written: Mapping[str, Any]) -> str:
+    """Why `progress` is false, from the serve record's own `progress_at` and `failed_ticks`."""
+    ticks = written.get("failed_ticks", 0)
+    if not isinstance(progress_at, (int, float)):
+        return f"no successful intake tick in this serve generation ({ticks} failed)"
+    return f"last successful intake tick {age(progress_at, now)} ({ticks} failed since)"
+
+
+def idle(slots: Sequence[Mapping[str, Any]], field: str, now: float, window: float = 0.0) -> str:
+    """Each slot view whose `field` is false, with its fact: no running worker of this generation,
+    or no completed pass within the window (and when its last one was)."""
+    def why(slot: Mapping[str, Any]) -> str:
+        name = f"slot {slot['lane']}-{slot['slot']}"
+        if field == "started":
+            return f"{name} has no running worker of this serve generation"
+        last = "" if slot["passed_at"] is None else f" (last {age(slot['passed_at'], now)})"
+        return f"{name} has no completed pass within {window:.0f}s{last}"
+    return "; ".join(why(slot) for slot in slots if not slot[field])
+
+
 def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = False) -> dict[str, Any]:
     """Whether the service works, from its records alone, judged for one serve generation, `pid`
     (the process that wrote the serve record; it must still run, and `progress_at` is that run's own).
@@ -893,7 +924,9 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     fresh install deploys before its first pass. Both modes also need `credential_helpers` empty: no
     routed checkout whose Git credential helper serve found unrunnable (`heal_helpers`). Unreadable
     is unknown, and unknown is never healthy. `version` is this process's installed `praxis-sweep`
-    (`praxis.__version__`, `0+unknown` when unreadable): run from a release, the version it runs."""
+    (`praxis.__version__`, `0+unknown` when unreadable): run from a release, the version it runs.
+    `reason` names each failing part this mode judges with its fact, from the records and slot
+    views alone, joined by `; ` (None when healthy), so the beat's line says why it sent nothing."""
     now = time.time() if now is None else now
     mode = "ready" if ready else "progress"
     try:
@@ -918,7 +951,20 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     # A checkout whose helper cannot run fails every push (2026-12-22): red in both modes, so a
     # deploy rolls back and the heartbeat stops, naming the repository.
     working = live and started if ready else live and progress and passed and drained
-    return {"mode": mode, "healthy": working and not refused,
+    # One reason for the journal: each failing part this mode judges, with its fact.
+    failing = [] if live else ["live false: " + stale_loop(written, pid, now)]
+    if ready and (not_started := idle(slots, "started", now)):
+        failing.append(f"started false: {not_started}")
+    if not ready and not progress:
+        failing.append(f"progress false: {intake_age(progress_at, now, written)}")
+    if not ready and (not_passed := idle(slots, "passed", now, window)):
+        failing.append(f"passed false: {not_passed}")
+    if not ready and not drained:
+        failing.append(f"drained false: oldest gate-run spool file {backlog.oldest_seconds or 0:.0f}s old")
+    if refused:
+        named = (f"{repo}: {why}" for repo, why in sorted(refused.items()))
+        failing.append("credential_helpers: " + "; ".join(named))
+    return {"mode": mode, "healthy": working and not refused, "reason": "; ".join(failing) or None,
             "credential_helpers": refused, "version": praxis.__version__,
             "pid": pid, "release": written.get("release"), "live": live, "progress": progress,
             "started": started, "passed": passed,
@@ -1254,6 +1300,8 @@ def command_parser() -> argparse.ArgumentParser:
     deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
     deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
     deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
+    deploy_step.add_argument("--retry", action="store_true",
+                             help="run again now an input whose last attempt failed")
     deploy_step.add_argument("--alarm", type=Path,
                              help="with --contract: check this CloudWatch alarm definition (JSON) against it")
     deploy_step.add_argument("--namespace",
@@ -1323,7 +1371,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.step == "deploy" and args.contract:
         return deploy.describe(load(path)["heartbeat_metric"]["namespace"], args.alarm)
     if args.step == "deploy":
-        return deploy.main(load(path), render=args.render)
+        return deploy.main(load(path), render=args.render, retry=args.retry)
     if args.step == "serve":
         signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
         return serve(path)
@@ -1358,6 +1406,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = qualify(config, path)
             if result["qualified"]:
                 Ledger(dsn(config)).install()
+            else:  # the refusal by name on stderr, the one stream a deploy's failure carries
+                print("qualify refused: " + "; ".join(result["missing"]), file=sys.stderr)
         else:
             result = STEPS[args.step].run(load(path), args)
             print(json.dumps(result, sort_keys=True))
