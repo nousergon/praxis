@@ -48,7 +48,7 @@ from praxis.github import (
     update_parent,
 )
 from praxis.github import Transport as GitHubTransport
-from praxis.issue_spec import landing_route, readiness
+from praxis.issue_spec import landing_route, named_tests, readiness
 from praxis.ledger import RUNNER_FAILED, SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
@@ -1217,6 +1217,22 @@ class GitAdapters:
         test modules it ran green in `gated_tests`."""
         self.commit_draft(tree, base, payload, route)
         key = self.git(tree, "rev-parse", "HEAD^{tree}")
+        if key not in self.verdicts and not payload.get("job"):
+            required = named_tests(payload["specification"].get("acceptance") or [])
+            if required:
+                try:
+                    definitions = self.git(tree, "grep", "-h", "-o", "-E",
+                                           r"def test_[A-Za-z0-9_]+", "HEAD", "--", "*.py")
+                except CommandFailed as exc:
+                    if exc.returncode != 1:
+                        raise
+                    definitions = ""
+                defined = {line.removeprefix("def ") for line in definitions.splitlines()}
+                if missing := [name for name in required if name not in defined]:
+                    self.verdicts[key] = (
+                        f"named tests missing: {', '.join(missing)}\n"
+                        "Add each test the issue's Acceptance names as a def in a test file.",
+                        None, None, [])
         if key not in self.verdicts:
             try:
                 red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree)
@@ -1575,10 +1591,12 @@ class GitAdapters:
     def send_back(self, name: str, tree: Path, prompt: str, payload: dict[str, Any], base: str,
                   files: list[str], unpushable: tuple[str, ...], checks: Callable[[], str]) -> str:
         """Return a CLI drafter's last output after up to `SEND_BACKS` retries on a red gate.
+        A listed file left unchanged with no stated reason is sent back with the gate's red, like
+        it, since the drafter can finish it; any other surface refusal ends the session.
         A timed-out session exits the draft before its changes can reach the gate."""
-        output = ""
+        output, unfinished = "", ""
         for attempt in range(SEND_BACKS + 1):
-            red = checks() if attempt else ""
+            red = "\n".join(part for part in (unfinished, checks()) if part) if attempt else ""
             started = time.monotonic()
             if attempt and (not red or started >= self.deadline):
                 break
@@ -1588,8 +1606,9 @@ class GitAdapters:
             if finished >= self.deadline:
                 raise TimeoutError
             answer = final_answer(output, self.models[name]["output"])
-            if (self.remaining() < finished - started
-                    or self.surface(tree, base, files, unpushable, answer)):
+            why = self.surface(tree, base, files, unpushable, answer)
+            unfinished = why if why.startswith("untouched_files") else ""
+            if self.remaining() < finished - started or (why and not unfinished):
                 break
         return output
 

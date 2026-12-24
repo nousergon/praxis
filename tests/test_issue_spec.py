@@ -10,6 +10,23 @@ APP = "example/app"
 DEFAULT_CHECKS = ["gate --base {base}"]
 
 
+@pytest.mark.parametrize(("acceptance", "expected"), [
+    (["Done when `pytest -q tests/test_host_release.py` passes with test_a_slow_start_is_kept "
+      "and tests/test_x.py::test_y passing.\n### Implementation\n- mention test_not_named"],
+     ["test_a_slow_start_is_kept", "test_y"]),
+    (["test_x.py tests/test_x.py test_folder/thing.py"], []),
+    (["test_first test_second test_first", "Issue context:\ntest_not_named"],
+     ["test_first", "test_second"]),
+    (["test_first\n```python\n# Example\ndef test_not_named(): pass\n```\n"
+      "<!-- test_hidden -->\n\n    test_indented\n\ntest_second"], ["test_first", "test_second"]),
+    ([], []),
+])
+def test_a_test_file_path_in_the_acceptance_is_not_read_as_a_named_test(
+    acceptance: list[str], expected: list[str],
+) -> None:
+    assert issue_spec.named_tests(acceptance) == expected
+
+
 def test_specification_uses_fallback_checks_when_sections_are_missing() -> None:
     body = "## Files\n`example.py`\n## Checks\n`pytest`\n## Acceptance\nWorks"
     row = issue_spec.specification(body, 1, tracker_key=TRACKER, target=APP)
