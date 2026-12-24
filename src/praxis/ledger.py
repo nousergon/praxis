@@ -533,13 +533,18 @@ def requeue_bucket(then: ActionKind) -> RequeueBucket:
             assert_never(then)
 
 
-#: Every code `REASONS` parks for a person (`requeue_bucket` "park"), derived from that one table.
-#: Each ends as an issue stop does (`intake.notify_stops`): one comment naming the code, the reason and
-#: the one action, the ready label taken off, and a relabel that readmits it for a fresh attempt.
-#: Two kinds of row are never announced, whatever their code (`ANNOUNCED_ROW`): an adopted pull
-#: request, which has no tracker issue, and an unsettled landing (`UNSETTLED_LANDING`).
+#: Parks about a pull request already opened whose state is unknown, or already merged: a readmit
+#: clears the recorded pull request, so a fresh attempt could open a second one. They keep their
+#: label and their own alarms (`item-parked`, `unapproved_merges`) and are never re-armed by a relabel.
+MERGE_STATE_PARKS: tuple[ReasonCode, ...] = ("merge_unknown", UNAPPROVED_MERGE)
+#: Every code `REASONS` parks for a person (`requeue_bucket` "park"), derived from that one table,
+#: but `MERGE_STATE_PARKS`. Each ends as an issue stop does (`intake.notify_stops`): one comment naming
+#: the code, the reason and the one action, the ready label taken off, and a relabel that readmits it
+#: for a fresh attempt. Two kinds of row are never announced, whatever their code (`ANNOUNCED_ROW`):
+#: an adopted pull request, which has no tracker issue, and an unsettled landing (`UNSETTLED_LANDING`).
 PERSON_PARKS: tuple[ReasonCode, ...] = tuple(
-    name for name, (_, then) in REASONS.items() if requeue_bucket(then) == "park")
+    name for name, (_, then) in REASONS.items()
+    if requeue_bucket(then) == "park" and name not in MERGE_STATE_PARKS)
 #: The stops a relabel re-arms once Praxis has taken the label off (`Ledger.noticed`): an intake
 #: refusal is re-read on every pass, so only needs_fix stops and parks wait for a relabel.
 RELABEL_STOPS: tuple[ReasonCode, ...] = tuple(dict.fromkeys(

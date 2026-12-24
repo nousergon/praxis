@@ -19,6 +19,7 @@ from praxis.ledger import (
     ENGINE,
     ISSUE_STOPS,
     LANDING_UNCERTAIN,
+    MERGE_STATE_PARKS,
     PERSON_PARKS,
     RELABEL_STOPS,
     REVIEW_FAILURES,
@@ -1279,6 +1280,35 @@ def test_an_uncertain_landing_is_never_readmitted_by_a_relabel(
     issue["labels"] = [{"name": READY_LABEL}]
     assert run(config, ledger, transport).get("readmitted after relabel", 0) == 0
     assert ledger.get("tracker", 1)["stage"] == "needs_fix"
+
+
+@pytest.mark.parametrize("park_code", MERGE_STATE_PARKS)
+def test_a_merge_state_park_is_never_readmitted_by_a_relabel(
+    config: intake.Config, ledger: Ledger, park_code: str,
+) -> None:
+    """A park about a pull request already opened (state unknown) or merged keeps today's behaviour
+    and its own alarm: no notice, its label stays on, and neither a relabel nor a forged removal
+    marker readmits it, since a fresh attempt could open a second pull request."""
+    issue = ready()
+    deleted: list[str] = []
+    transport, posted = tracker(issue, deleted=deleted)
+    run(config, ledger, transport)
+    reason = {"merge_unknown": "pull request state unknown: HTTP 502",
+              "unapproved_merge": "unapproved_merge: merged with no approval"}[park_code]
+    fail(ledger, 1, reason, [{"stage": "needs_fix", "at": "2029-12-31T23:00:00+00:00", "reason": reason,
+                              "reason_code": park_code}])
+    ledger.execute("""UPDATE praxis.issue_ledger SET pull=7,
+        receipt='{"branch":"praxis/run","pull":7}' WHERE repo='tracker' AND issue=1""")
+    assert park_code not in RELABEL_STOPS and ledger.stops("tracker") == []
+    assert run(config, ledger, transport)[intake.PARKED] == {}
+    assert posted == [] and deleted == [] and issue["labels"] == [{"name": READY_LABEL}]
+    issue["labels"] = []
+    run(config, ledger, transport)
+    issue["labels"] = [{"name": READY_LABEL}]
+    ledger.noticed("tracker", 1, "2029-12-31T23:00:00+00:00", unlabelled=True)
+    assert run(config, ledger, transport).get("readmitted after relabel", 0) == 0
+    parked = ledger.get("tracker", 1)
+    assert parked["stage"] == "needs_fix" and parked["pull"] == 7
 
 
 def test_every_person_park_has_one_action_that_never_asks_for_a_rewrite() -> None:

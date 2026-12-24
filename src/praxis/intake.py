@@ -88,10 +88,6 @@ PARK_ACTION: dict[ReasonCode, str] = {
                           "counted against it. Fix the reviewers named below.",
     "merge_closed": "Its pull request was closed unmerged: read why, and close the issue if the work "
                     "is not wanted.",
-    "merge_unknown": "Its pull request's state could not be read: merge or close that pull request "
-                     "by hand first, so a new attempt does not open a second one.",
-    "unapproved_merge": "Its pull request was merged with no person's approval: review the merge and "
-                        "revert it if it is wrong; close the issue if it stands.",
 }
 #: What every park notice ends with: the label is off, and adding it back re-arms the item.
 PARK_RELABEL = ("Praxis took off the `{ready_label}` label. Once that is done, add the label again: that "
