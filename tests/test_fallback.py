@@ -541,6 +541,9 @@ class Refuting(Pool):
                        if self.fault else {"code": "refuted", "refuted": [REFUTED], "detail":
                                            "review verdict refuted: tests/test_example.py::test_total"})
             return {"head": payload["head"], "family": result["family"], "invalid_verdict": refused}
+        if self.verdict_given == "unreachable":
+            return {"head": payload["head"], "family": result["family"], "invalid_verdict": {
+                "code": "route_unavailable", "detail": "model route unreachable: ConnectionRefusedError"}}
         findings = [FINDING] if self.verdict_given == "findings" else []
         return {**result, "verdict": self.verdict_given, "findings": findings}
 
@@ -568,6 +571,17 @@ def test_a_verdict_with_a_refuted_finding_is_invalid_even_if_other_findings_stan
         assert outcome == "needs_fix" and evidence["review_failure"]["findings"] == [FINDING]
     assert evidence["refuted"] == [REFUTED] and evidence["invalid_verdicts"] == {"refuted": 1}
     assert ledger.daily(datetime.now(UTC).date())["refused_drafts"]["invalid_verdicts"] == {"refuted": 1}
+
+
+def test_a_refuted_verdict_beside_an_unreachable_reviewer_is_held_uncounted(ledger: Ledger) -> None:
+    """With the only other reviewer unreachable, a refuted verdict leaves no valid verdict: the item is
+    held uncounted like an outage, never a round
+    (`test_runner.test_a_refuted_verdict_on_the_last_round_never_exhausts_the_item`)."""
+    ledger.admit(issue(complexity="mid"))
+    assert run(ledger, Refuting("unreachable")) == "setup_hold"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["chain_error"]) == ("ready", False)
+    assert "tests/test_example.py::test_total" in row["history"][-1]["reason"]
 
 
 def test_a_sandbox_fault_while_reproducing_is_a_runner_fault(ledger: Ledger) -> None:

@@ -915,6 +915,13 @@ class Runner:
             # No reviewer's model route could be reached: the runner's, never the draft's
             # (`process.runner_fault`). The claim boundary holds the item uncounted.
             raise RouteUnavailable("no reviewer's model route was reachable")
+        if failures and invalid.get("refuted", 0) + invalid.get("route_unavailable", 0) == len(failures):
+            # PR #199 review: every verdict left was refuted (or no reviewer was reachable), so no valid
+            # verdict judged the draft. Like an outage, it is never a round and never exhausts the
+            # item: the claim boundary holds it uncounted, the refuted nodes in its reason.
+            nodes = sorted({str(finding.get("reproduce")) for finding in refuted})
+            raise RunnerUnavailable("no review verdict survived its own tests: refuted "
+                                    + failure_tail(", ".join(nodes)))
         raise ReviewUnavailable(failures, invalid, refuted)
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
