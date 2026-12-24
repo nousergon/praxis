@@ -867,6 +867,10 @@ class Runner:
                 # on as `invalid_verdict`, and the runner asks the next reviewer (`Runner.review`).
                 if (refused := review_result(result, payload["head"])) is not None:
                     result = {"invalid_verdict": refused.model_dump()}
+                    # Its reason after the code, masked and bounded (2026-12-24: the log said only
+                    # `invalid:contract_refused`, and `Refused.detail` was written nowhere an
+                    # operator reads).
+                    why = failure_tail(refused.detail)
                 label = review_label(str(payload.get("reviewer", "")), result, refused)
                 return result
             answered = result.get("reason") if _is_dict(result) and result.get("pushed") is False else None
@@ -1030,6 +1034,9 @@ class Runner:
             drain(self.ledger, self.trace_spool)
         self.store_gate_runs()
         self.ledger.recover()
+        # A slot that died while serve lived (killed, out of memory) left its claim held: released
+        # now by the next pass of any slot, never at its lease's end.
+        self.ledger.release_orphans()
         rule = self.waived(datetime.now(UTC))
         self.record_policy(rule)
         names = list(dict.fromkeys(self.drafters + self.reviewers
@@ -1490,7 +1497,8 @@ class Runner:
                 elif isinstance(exc, ReviewUnavailable):
                     # The backstop: a person fixes the reviewers; never counted against the item.
                     reason = (f"review could not produce a verdict: {exc.retry['faults']} review steps in a "
-                              f"row gave none at {exc.retry['head']}")
+                              f"row gave none at {exc.retry['head']}"
+                              + (f": {failure_tail('; '.join(exc.failures))}" if exc.failures else ""))
                     self.ledger.advance(claim, "needs_fix", reason=reason, reason_code="review_unavailable",
                                         evidence={**(evidence or {}), "review_retry": exc.retry},
                                         job_failure=False)

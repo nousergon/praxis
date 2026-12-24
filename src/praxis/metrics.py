@@ -45,6 +45,7 @@ from praxis.ledger import (
     own_calls_params,
     review_text,
 )
+from praxis.process import exception_name
 from praxis.records import METRICS, AlertCondition, MetricsSpec
 from praxis.sweep_day import run_headline
 
@@ -394,6 +395,13 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         detail["setup_holds_1h"] = f"Newest: {holds[0][:400]}."
     waits = rows("waits", ENGINE, ENGINE)[0]
     out["claims_past_lease"] = waits["past_lease"]
+    # Working items whose holding process is gone (`Ledger.orphaned_claims`): serve and every slot
+    # release them at once, so any left here means that release is not running.
+    orphans = ledger.orphaned_claims()
+    out["claims_without_worker"] = len(orphans)
+    if orphans:
+        detail["claims_without_worker"] = ", ".join(
+            f"{r['repo']}#{r['issue']} ({r['stage']})" for r in orphans[:5]) + "."
     queue = rows("queue", ENGINE, tracker_key, tracker_key)[0]
     timeline = rows("queue_timeline", ENGINE, tracker_key, tracker_key)
     ready, flying = int(cast(int, queue["ready"])), int(cast(int, queue["in_flight"]))
@@ -654,13 +662,23 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
     opened = cast(list[Row], previous[0]["praxis_alerts_open"]) if previous else []
     cleared, failure = clear(spec, recovered(conditions, verdict, opened), publish)
     record(ledger, now, found)
-    raise_alerts(ledger, spec, now, fired, publish, cleared=cleared)
+    refused = raise_alerts(ledger, spec, now, fired, publish, cleared=cleared)
     write(spec["page"], json.dumps(page_record(ledger, spec, now, found, fired), default=str).encode())
     if "history" in spec:
         history.publish(ledger, spec["history"], write, now)
+    if refused:
+        raise undelivered(refused, len(fired))
     if failure is not None:
         raise failure
     return {"conditions": len(fired), "alerts": [row["key"] for row in fired], "cleared": sorted(cleared)}
+
+
+def undelivered(refused: Mapping[str, str], fired: int) -> RuntimeError:
+    """The measurement pass's failure when the transport refused pages: how many, of how many, by
+    which exception class, and which conditions, so the step's log names the real error."""
+    classes = ", ".join(sorted(set(refused.values())))
+    return RuntimeError(f"alert transport refused {len(refused)} of {fired} pages ({classes}): "
+                        + ", ".join(sorted(refused)))
 
 
 def clear(spec: MetricsSpec, rows: list[Row], publish: Publish) -> tuple[set[str], Exception | None]:
@@ -691,7 +709,7 @@ def hold(ledger: Ledger, now: datetime, paged: list[Row], cleared: Collection[st
 
 
 def raise_alerts(ledger: Ledger, spec: MetricsSpec, now: datetime, fired: list[Row], publish: Publish,
-                 *, cleared: Collection[str] = ()) -> None:
+                 *, cleared: Collection[str] = ()) -> dict[str, str]:
     """The one path a page is sent on: each fired row's key is recorded open (`hold`) before its page
     goes out, so recovery can clear every page sent; a key recorded whose page then failed is only
     cleared once more than needed. Each row pages under its own condition, as the alert class (the
@@ -699,14 +717,24 @@ def raise_alerts(ledger: Ledger, spec: MetricsSpec, now: datetime, fired: list[R
     `<spec source>:<condition>`.
     2026-12-24: with no class, the sender classified every Praxis page into one generic class, so
     neither the alert sorter nor the send gate could tell one condition from another.
+    Every row is attempted: one the transport refuses (it raises, as `krepis.alerts.publish` does
+    when every delivery surface failed) never stops the rest, nor the page record after them.
+    Returns each refused condition with its exception class (`exception_name`); the caller raises.
+    2026-12-24: one refused page raised out of the pass, unsent pages and an unwritten console page
+    after it, and the step logged only "unclassified child failure" on every tick.
     2026-12-24: a stop paged between passes (`page_now`) was never recorded open, so its alert was
     never cleared once the stop resolved."""
     hold(ledger, now, [{"key": row["key"], "source": f"{spec['source']}:{row['condition']}",
                         "condition": row["condition"], "subject": row["subject"]} for row in fired], cleared)
+    refused: dict[str, str] = {}
     for row in fired:
-        publish.publish(str(row["message"]), severity=SEVERITY, source=f"{spec['source']}:{row['condition']}",
-                alert_class=str(row["condition"]), dedup_key=str(row["key"]),
-                dedup_window_min=int(row["window"]))
+        try:
+            publish.publish(str(row["message"]), severity=SEVERITY,
+                            source=f"{spec['source']}:{row['condition']}", alert_class=str(row["condition"]),
+                            dedup_key=str(row["key"]), dedup_window_min=int(row["window"]))
+        except Exception as exc:  # noqa: BLE001 - recorded by class and raised after every row.
+            refused[str(row["key"])] = exception_name(exc)
+    return refused
 
 
 def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
@@ -719,7 +747,8 @@ def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found:
     judged = {name: rule for name, rule in conditions.items() if rule["metric"] in found}
     fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
              for row in evaluate(judged, found, {}, spec["link"])]
-    raise_alerts(ledger, spec, now, fired, publish)
+    if refused := raise_alerts(ledger, spec, now, fired, publish):
+        raise undelivered(refused, len(fired))
     return fired
 
 

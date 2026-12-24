@@ -17,7 +17,7 @@ from http import HTTPStatus
 from typing import Any, TypeGuard
 
 from praxis.credit import CreditClosed, loopback, read
-from praxis.process import RouteUnavailable
+from praxis.process import RouteUnavailable, provider_unavailable
 from praxis.telemetry import receipt
 
 
@@ -68,7 +68,8 @@ ROUTED = "litellm_proxy"
 #: The provider codes the router passes through on an HTTP 429 (`error.provider_specific_fields.code`;
 #: the router's own `error.code` is the status) that mean the provider credit is spent: the lane is
 #: out of money, never a failed draft. Any other 429 (a rate limit, `rate_limit_exceeded`; the
-#: router's cooldown after another error, `all_deployments_in_cooldown`) is an ordinary limit.
+#: router's cooldown after another error, `all_deployments_in_cooldown`) is an ordinary limit, the
+#: runner's like a server error (`process.provider_unavailable`).
 CREDIT_EXHAUSTED = frozenset({"credit_balance_exhausted", "insufficient_quota"})
 
 
@@ -294,6 +295,8 @@ class ChatClient:
                     if exc.code == HTTPStatus.TOO_MANY_REQUESTS and provider_code(exc) in CREDIT_EXHAUSTED:
                         raise CreditClosed(f"HTTP {exc.code}: the router reports the provider credit "
                                            "exhausted") from None
+                    if provider_unavailable(exc.code):
+                        raise RouteUnavailable(f"model route unavailable: HTTP {exc.code}") from None
                     raise
                 raw_usage = result.get("usage")
                 usage: dict[str, Any] = raw_usage if _is_dict(raw_usage) else {}
