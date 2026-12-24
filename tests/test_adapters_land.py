@@ -798,6 +798,22 @@ def test_a_behind_pull_request_whose_check_failed_on_its_old_head_is_updated_not
     assert UPDATE_BRANCH in github.calls and github.auto_merge is not None
 
 
+def test_a_red_required_check_sends_the_item_back_at_once(repository: Repository) -> None:
+    """2026-12-24: on a base that moved faster than the checks finished, each pass found the pull
+    request `behind` again and updated it, so its red required check waited two hours as
+    "awaiting GitHub". A head that is already a followed update merge, red on a required check, is
+    graded at once: `checks_red` naming the check, auto-merge off, no further update."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "failure"),), auto_merge_on=True)
+    github.mergeable_state = "behind"
+    adapter.github = github
+    receipt = {"repo": "example/project", "pull": 7, "auto_merge": True, "red_lines": NONE,
+               "head": "b" * 40, "followed": [{"from": "a" * 40, "to": "b" * 40}]}
+    answer = adapter.invoke("state", receipt)
+    assert answer == {"state": "checks_red", "reason": "required checks red: checks"}
+    assert UPDATE_BRANCH not in github.calls and github.auto_merge is None
+
+
 @pytest.mark.parametrize("receipt", [{"auto_merge": False},
                                      {"auto_merge": True, "red_lines": NONE, "mergeable_state": "clean"}])
 def test_a_red_line_or_up_to_date_pull_request_is_never_updated(

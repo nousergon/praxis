@@ -909,11 +909,45 @@ def test_repeated_review_faults_park_the_item_without_a_new_draft(ledger: Ledger
     row = ledger.get("example/project", 1)
     event = row["history"][-1]
     assert event["reason_code"] == needs_fix_key(row["reason"]) == "review_unavailable"
-    assert row["reason"] == f"review could not produce a verdict: 3 review steps in a row gave none at {HEAD}"
+    assert row["reason"] == (f"review could not produce a verdict: 3 review steps in a row gave none at "
+                             f"{HEAD}: claude-api: contract_refused: review verdict refused: x")
     assert event["evidence"]["review_retry"]["faults"] == REVIEW_FAULT_LIMIT
     assert event["evidence"]["invalid_verdicts"] == {"contract_refused": 1}
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
     assert ledger.execute("SELECT " + FAILURES + " AS f FROM praxis.issue_ledger", COUNTED)[0]["f"] == []
+
+
+def test_a_refused_verdict_names_its_reason_in_the_log_and_stop_comment(
+        ledger: Ledger, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-24: a reviewer's refused verdict logged and published only `invalid:contract_refused`;
+    its reason (`Refused.detail`) was written nowhere an operator reads. The review step's log line
+    quotes it, masked, the review_unavailable stop's reason names each reviewer's, and a review round's
+    findings in the stop comment list each reviewer's reason under "no reviewer gave a verdict"."""
+    import nousergon_lib.agent_heartbeat
+
+    from praxis.intake import stop_comment
+    from praxis.run import REVIEW_FAULT_LIMIT
+    lines: list[str] = []
+    def log(_run: str, step: str, said: str, _source: str) -> None:
+        lines.append(f"{step} {said}")
+    monkeypatch.setattr(nousergon_lib.agent_heartbeat, "log", log)
+    ledger.admit(issue(complexity="mid"))
+    runner = Runner(ledger, Unanswered(faults=REVIEW_FAULT_LIMIT), lease_seconds=60, models=MODELS,
+                    admission=READY)
+    for _ in range(REVIEW_FAULT_LIMIT):
+        runner.once()
+    reviewed = [line for line in lines if line.startswith("review ")]
+    assert reviewed and all(line.endswith("verdict=invalid:contract_refused findings=0: "
+                                          "review verdict refused: x") for line in reviewed)
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], code(row["reason"])) == ("needs_fix", "review_unavailable")
+    assert row["reason"].endswith(": claude-api: contract_refused: review verdict refused: x")
+    failure = {"failed_reviewers": ["claude-api: contract_refused: review verdict refused: x"]}
+    stopped = {"reason": "review_rounds_exhausted: x", "code": "review_rounds_exhausted",
+               "stage": "needs_fix", "marker": "m",
+               "history": [{"stage": "needs_fix", "evidence": {"review_failure": failure}}]}
+    assert ("- no reviewer gave a verdict\n  - claude-api: contract_refused: review verdict refused: x"
+            in stop_comment(stopped, "ready"))
 
 
 def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
