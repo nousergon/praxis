@@ -10,6 +10,15 @@ APP = "example/app"
 DEFAULT_CHECKS = ["gate --base {base}"]
 
 
+def test_a_test_file_path_in_the_acceptance_is_not_read_as_a_named_test() -> None:
+    acceptance = ["Done when `pytest -q tests/test_host_release.py` passes with "
+                  "test_a_slow_start_is_kept and tests/test_x.py::test_y passing.\n"
+                  "### Implementation\n- mention test_not_named"]
+    assert issue_spec.named_tests(acceptance) == ["test_a_slow_start_is_kept", "test_y"]
+    assert issue_spec.named_tests([]) == []
+    assert issue_spec.named_tests(["tests/test_x.py and test_x.py pass"]) == []
+
+
 def test_specification_uses_fallback_checks_when_sections_are_missing() -> None:
     body = "## Files\n`example.py`\n## Checks\n`pytest`\n## Acceptance\nWorks"
     row = issue_spec.specification(body, 1, tracker_key=TRACKER, target=APP)

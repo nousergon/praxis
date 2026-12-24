@@ -37,7 +37,50 @@ from praxis.chat import SpendLineReached
 from praxis.credit_tools import DEADLINE
 from praxis.ledger import SHA, SPEND_LINE_STOP, SPEND_SHARE_WAIT, Ledger, code
 from praxis.process import CommandFailed, Refusal
+from praxis.records import GatePassed
 from praxis.run import Runner
+
+
+def _named_test_payload(claim: str = "test-claim") -> dict[str, Any]:
+    """A payload whose Acceptance section names one test the draft must define."""
+    p = payload()
+    p["claim"] = claim
+    p["specification"] = {**p["specification"], "files": ["example.txt", "tests/test_example.py"],
+                          "acceptance": ["Done when test_example_value_is_new passes"]}
+    return p
+
+
+def test_a_draft_missing_a_named_test_is_red_before_the_landing_gate_runs(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A draft that changed source and added none of the tests its issue names still reached the
+    landing gate and model review. The test the Acceptance names and the draft does not define is a
+    deterministic red check in the draft's own gate step: nothing is pushed and the gate never runs."""
+    adapter, _, remote = repository
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "from pathlib import Path; Path('example.txt').write_text('after\\n')"]
+    gated: list[object] = []
+    monkeypatch.setattr(adapter, "gate", lambda *args: gated.append(args))
+    result = adapter.invoke("draft", _named_test_payload())
+    assert result["reason"].startswith("draft checks red: named tests missing: test_example_value_is_new")
+    assert result["pushed"] is False and gated == []
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def test_a_draft_that_defines_every_named_test_reaches_the_landing_gate(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, _, _ = repository
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        "Path('tests').mkdir(exist_ok=True); "
+        "Path('tests/test_example.py').write_text('def test_example_value_is_new(): pass\\n')"]
+    gated: list[object] = []
+    monkeypatch.setattr(adapter, "gate", lambda *args: gated.append(args) or GatePassed(
+        outcome="green", steps=["tests"]))
+    result = adapter.invoke("draft", _named_test_payload())
+    assert len(gated) == 1
+    assert result["pushed"] is True and "reason" not in result
 
 
 def test_draft_outside_issue_files_is_refused_before_push(repository: Repository) -> None:

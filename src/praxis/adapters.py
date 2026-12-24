@@ -48,7 +48,7 @@ from praxis.github import (
     update_parent,
 )
 from praxis.github import Transport as GitHubTransport
-from praxis.issue_spec import landing_route, readiness
+from praxis.issue_spec import landing_route, named_tests, readiness
 from praxis.ledger import RUNNER_FAILED, SHA, code
 from praxis.models import Meter, Transport, table
 from praxis.process import (
@@ -1197,6 +1197,9 @@ class GitAdapters:
         self.commit_draft(tree, base, payload, route)
         key = self.git(tree, "rev-parse", "HEAD^{tree}")
         if key not in self.verdicts:
+            if missing := self.missing_named_tests(tree, payload):
+                self.verdicts[key] = (missing, None, None, [])
+        if key not in self.verdicts:
             try:
                 red = self.gate(route, base, self.git(tree, "rev-parse", "HEAD"), tree)
                 self.verdicts[key] = (
@@ -1210,6 +1213,37 @@ class GitAdapters:
                 self.verdicts[key] = (str(exc), None, exc.reason_code, [])
         red, self.gate_refusal, self.gate_reason_code, self.gated_tests = self.verdicts[key]
         return red
+
+    def missing_named_tests(self, tree: Path, payload: dict[str, Any]) -> str:
+        """The acceptance's named tests (`issue_spec.named_tests`) that no `def` at the draft's head
+        defines, as the red check `named tests missing: <names>` and the line telling the drafter to
+        add each; "" when every one is defined, or for an agent job or an adopted pull request.
+
+        Requirement-to-test traceability, done before the landing gate runs and before any review:
+        a draft that changed source and added none of the tests its issue names went to review. It
+        is the ordinary red check, so it goes back to the drafter for its repair turn, and the
+        verdict is cached by tree like the gate's, so a fixed draft is judged again."""
+        if payload.get("job"):
+            return ""
+        specification = payload.get("specification")
+        declared = specification.get("acceptance") if _is_dict(specification) else None
+        acceptance = [str(item) for item in declared] if _is_list(declared) else []
+        names = named_tests(acceptance)
+        if not names:
+            return ""
+        try:
+            defined = set(re.findall(r"def\s+(test_[A-Za-z0-9_]+)",
+                                     self.git(tree, "grep", "-h", "-o", "-E",
+                                              r"def test_[A-Za-z0-9_]+", "HEAD", "--", "*.py")))
+        except CommandFailed as exc:
+            if exc.returncode != 1:  # git grep's exit 1 is "no match": no test is defined.
+                raise
+            defined = set()
+        missing = [name for name in names if name not in defined]
+        if not missing:
+            return ""
+        return (f"named tests missing: {', '.join(missing)}\n"
+                "Add each test the issue's Acceptance names as a `def` in a test file, then finish.\n")
 
     def adopt(self, payload: dict[str, Any], adoption: dict[str, Any]) -> dict[str, Any]:
         """Prepare the existing PR's exact head for the ordinary review and gate."""

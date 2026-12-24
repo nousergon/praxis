@@ -316,6 +316,26 @@ def acceptance_outside_pull_request(body: str) -> str | None:
     return next((line for line in lines if OUTSIDE_PULL_REQUEST.search(line)), None)
 
 
+#: A `test_...` name an Acceptance section names, not preceded by a word or path character (so
+#: `tests/test_x.py` and `test_x.py` are paths, not names) and not itself a path or module: a node
+#: id `tests/test_x.py::test_y` yields `test_y`.
+NAMED_TEST = re.compile(r"(?<![\w/.-])test_\w+(?!\w|\.py\b|/)")
+
+
+def named_tests(acceptance: Sequence[str]) -> list[str]:
+    """The distinct test names the declared Acceptance section names, in order of first appearance.
+
+    Read is only `acceptance[0]` (the declared Acceptance section, as `specification` keeps it), up to
+    its first subheading (`NEXT_HEADING`, as `acceptance_outside_pull_request` does) and without code
+    blocks (`_metadata_text`). A test file path is not a name (`NAMED_TEST`)."""
+    if not acceptance:
+        return []
+    accepted = _metadata_text(acceptance[0])
+    if nested := NEXT_HEADING.search(accepted):
+        accepted = accepted[:nested.start()]
+    return list(dict.fromkeys(NAMED_TEST.findall(accepted)))
+
+
 UNCLASSIFIED_MARK = "unclassified"
 OVER_TOOL_CAP_MARK = "over_tool_cap"
 
