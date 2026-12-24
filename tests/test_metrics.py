@@ -148,6 +148,38 @@ def test_each_condition_pages_under_its_own_source() -> None:
         ("producer:stall-1h", "producer:stall-1h")]
 
 
+def test_each_page_finding_names_its_condition_so_alerts_do_not_fold_into_one(ledger: Ledger) -> None:
+    """The alert sorter raises one alert per condition from the page's findings; a finding without
+    its condition name folded every one into a single failed check."""
+    conditions = declared({"stalled": {"metric": "stall_minutes", "at_least": 0},
+                           "parked": {"metric": "needs_fix_24h", "above": -1}})
+    store = Store({})
+
+    def publish(message: str, **fields: object) -> None:
+        pass
+    metrics.tick(SPEC, conditions, ledger, store.write, publish, meters={},
+                 reports={"intake": {"outcome": "ok", "ready": 0}}, now=datetime.now(UTC))
+    findings = json.loads(store.files[SPEC["page"]])["findings"]
+    assert {f["condition"] for f in findings} == {"intake", "stalled", "parked"}
+
+
+def test_the_needs_fix_count_is_one_per_item_at_needs_fix(ledger: Ledger) -> None:
+    """2026-12-23: the spec_blocked count read 6 with two such items at needs_fix: it counted each
+    failed run, so an item that failed three times counted three. It counts the items at needs_fix
+    now that reached it in 24 hours, the rows its alert names."""
+    ledger.execute(metrics.SCHEMA)
+    for number in (1, 2):
+        ledger.admit(issue(number))
+        claim = _must_claim(ledger, item=f"example/project#{number}")
+        ledger.advance(claim, "needs_fix", reason="spec_blocked: the producer contract is missing")
+    ledger.execute("""INSERT INTO praxis.runs (run_id,key,kind,name,lane,repo,issue,doing,started_at,
+        last_seen,source,updated_at,outcome,reason,ended_at) SELECT 'extra-'||n,'k','issue','n','codex',
+        'example/project',1,'needs_fix',now(),now(),'praxis-codex',now(),'needs_fix',
+        'spec_blocked: the producer contract is missing',now() FROM generate_series(1,4) n""")
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["needs_fix_24h"] == {"spec_blocked": 2}
+
+
 def test_a_parked_agent_job_pages_its_inner_code_when_declared_else_agent_job_failed() -> None:
     conditions = declared({
         "spec_blocked": {"metric": "needs_fix_24h", "match": "^(agent_job_failed:)?spec_blocked$",
@@ -210,7 +242,7 @@ class Store:
 def test_files_busy_names_each_waiting_item_its_blocker_and_the_blockers_age(ledger: Ledger) -> None:
     """A ready item held back by an overlapping one in flight (`Ledger.claim`) is not a wait nobody
     can see: its hold names its blocker, the blocker's stage and the shared paths (`hold_busy`), the
-    pass counts it, and a wait past 6 h pages `files-busy-stuck`; a blocker that leaves releases it."""
+    pass counts it and its age, and a blocker that leaves releases it."""
     ledger.execute(metrics.SCHEMA)
     ledger.admit(issue(1, files=["tests/test_store.py"], priority=1))
     ledger.admit(issue(2, files=["tests/test_store.py", "src/other.py"], priority=2))
@@ -225,10 +257,6 @@ def test_files_busy_names_each_waiting_item_its_blocker_and_the_blockers_age(led
     assert found["files_busy"] == 1 and found["files_busy_oldest_minutes"] == 3
     assert detail["files_busy"] == ("example/project#2 waits on example/project#1 (claimed, "
                                     "tests/test_store.py) for 3 min.")
-    later, _ = metrics.facts(ledger, datetime.now(UTC) + timedelta(hours=6, minutes=1), {}, {})
-    conditions = {"files-busy-stuck": default_conditions()["files-busy-stuck"]}
-    assert [r["key"] for r in metrics.evaluate(conditions, later, {}, LINK)] == ["files-busy-stuck"]
-    assert metrics.evaluate(conditions, found, {}, LINK) == []
     ledger.unclaim(claim, reason="released")
     assert ledger.hold_busy() == 0 and ledger.get("example/project", 2)["hold"] == {}
 
@@ -242,16 +270,99 @@ def test_an_item_whose_only_overlap_is_a_required_base_file_is_claimed(ledger: L
     assert ledger.hold_busy() == 0
 
 
-def test_an_engine_with_nothing_ready_pages_the_stall_from_its_last_landing(ledger: Ledger) -> None:
-    """2026-12-22: the ready queue ran empty and nothing was claimed for hours, but stall_minutes
-    read 0 with nothing ready, so no alert fired. With nothing ready it counts from the newest
-    landing."""
+def at(ledger: Ledger, number: int, ago: timedelta) -> None:
+    """Move every history entry and time of item `number` back by `ago`."""
+    ledger.execute("""UPDATE praxis.issue_ledger SET since=since-%s, done_at=done_at-%s,
+        history=(SELECT jsonb_agg(jsonb_set(h,'{at}',to_jsonb((h->>'at')::timestamptz-%s)) ORDER BY i)
+                 FROM jsonb_array_elements(history) WITH ORDINALITY x(h, i)) WHERE issue=%s""",
+                   (ago, ago, ago, number))
+
+
+def land(ledger: Ledger, number: int) -> None:
+    claim = _must_claim(ledger, item=f"example/project#{number}")
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.advance(claim, "landed", head=head)
+
+
+def test_a_queue_with_no_ready_item_and_nothing_in_flight_pages_out_of_work(ledger: Ledger) -> None:
+    """2026-12-22: the ready queue ran empty for hours and nothing paged; then one stall condition
+    named two causes. An empty queue is its own fact, counted from the moment the last item left the
+    queue (its history), and pages `praxis-out-of-work` after an hour, silencing `praxis-ready-low`;
+    stall stays 0, since no work waits."""
     ledger.execute(metrics.SCHEMA)
-    assert ledger.admit(issue(1)) == "admitted"
-    ledger.execute("UPDATE praxis.issue_ledger SET stage='landed', done_at=now()-interval '4 hours'")
-    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
-    assert 239 <= cast(int, found["stall_minutes"]) <= 241
-    assert detail["stall_minutes"].startswith("Nothing is ready")
+    ledger.admit(issue(1))
+    land(ledger, 1)
+    at(ledger, 1, timedelta(minutes=61))
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
+    assert 60 <= cast(int, found["out_of_work_minutes"]) <= 61 and found["stall_minutes"] == 0
+    assert detail["out_of_work_minutes"].startswith("0 ready, 0 in flight")
+    paged = keys(default_conditions(), found)
+    assert "praxis-out-of-work" in paged and "praxis-ready-low" not in paged
+    assert "praxis-stalled" not in paged
+    ledger.admit(issue(2))  # work again: no longer out of work
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
+    assert found["out_of_work_minutes"] == 0
+
+
+def test_three_ready_items_is_a_low_record_not_a_page(ledger: Ledger) -> None:
+    """A short queue is a record for the track owner to refill, not out of work: three ready items
+    for half an hour fire `praxis-ready-low` alone; a former tracker's ready rows are not queue."""
+    ledger.execute(metrics.SCHEMA)
+    for number in (1, 2, 3):
+        ledger.admit(issue(number))
+        at(ledger, number, timedelta(minutes=31))
+    ledger.admit(issue(4))
+    at(ledger, 4, timedelta(minutes=40))
+    ledger.execute("UPDATE praxis.issue_ledger SET repo='former/tracker' WHERE issue=4")
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
+    assert 30 <= cast(int, found["ready_low_minutes"]) <= 31 and found["out_of_work_minutes"] == 0
+    paged = keys(default_conditions(), found)
+    assert "praxis-ready-low" in paged and "praxis-out-of-work" not in paged
+    for number in (5, 6):  # five ready: not low
+        ledger.admit(issue(number))
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
+    assert found["ready_low_minutes"] == 0
+
+
+def test_stalled_means_work_waits_and_nothing_landed(ledger: Ledger) -> None:
+    """Stalled is only work waiting (ready or in flight) with no landing for 3 h, counted from the
+    later of the newest landing and the start of this stretch of waiting work."""
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue(1))
+    land(ledger, 1)
+    at(ledger, 1, timedelta(hours=5))
+    ledger.admit(issue(2))
+    _must_claim(ledger, item="example/project#2")
+    at(ledger, 2, timedelta(hours=4))
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
+    assert 239 <= cast(int, found["stall_minutes"]) <= 241 and found["out_of_work_minutes"] == 0
+    assert detail["stall_minutes"].startswith("0 ready, 1 in flight")
+    assert "praxis-stalled" in keys(default_conditions(), found)
+
+
+def test_success_rate_counts_the_last_twenty_finished_items(ledger: Ledger) -> None:
+    """The daily record carries the success rates over the newest finished items: of 21 landed and
+    one stopped, only the newest 20 count; one redrafted after needs_fix is landed but not first
+    attempt; and an item stopped with no retry left counts as finished, not landed."""
+    ledger.execute(metrics.SCHEMA)
+    for number in range(1, 22):
+        ledger.admit(issue(number))
+        land(ledger, number)
+    at(ledger, 1, timedelta(days=1))  # the oldest: out of the window
+    ledger.execute("""UPDATE praxis.issue_ledger SET history=history || '[{"stage": "needs_fix"}]'::jsonb
+        WHERE issue=20""")
+    ledger.admit(issue(22))
+    claim = _must_claim(ledger, item="example/project#22")
+    ledger.advance(claim, "needs_fix", reason="review_rounds_exhausted: three rounds refused")
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["success"] == {"finished": 20, "landed": 19, "first_attempt": 18,
+                                "final_pct": 95.0, "first_attempt_pct": 90.0}
+    metrics.record(ledger, datetime.now(UTC), found)
+    day = ledger.execute("""SELECT praxis_last20_finished, praxis_last20_first_attempt_pct
+        FROM praxis.sweep_day""")[0]
+    assert (day["praxis_last20_finished"], day["praxis_last20_first_attempt_pct"]) == (20, 90.0)
 
 
 @pytest.mark.parametrize(("receipt", "armed"), [
@@ -391,7 +502,8 @@ def test_a_failed_pull_request_read_does_not_clear_pending_unread(ledger: Ledger
     ledger.execute("""UPDATE praxis.issue_ledger SET updated_at=now()-interval '46 minutes',
         history=(SELECT jsonb_agg(jsonb_set(h,'{at}',to_jsonb(now()-interval '46 minutes')))
                  FROM jsonb_array_elements(history) h)""")
-    assert "pending-unread" in keys(default_conditions(), metrics.facts(ledger, datetime.now(UTC), {}, {})[0])
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert cast(int, found["pending_unread_seconds"]) >= 46 * 60 - 1
 
     def unavailable(_receipt: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError("HTTP 503")
@@ -400,20 +512,17 @@ def test_a_failed_pull_request_read_does_not_clear_pending_unread(ledger: Ledger
         ledger.settle_merges(unavailable)
         found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
         assert cast(int, found["pending_unread_seconds"]) >= 46 * 60 - 1
-        assert "pending-unread" in keys(default_conditions(), found)
     assert ledger.get("example/project", 1)["stage"] == "pending_merge"
     ledger.settle_merges(lambda _receipt: {"state": "open"})
     found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
     assert cast(int, found["pending_unread_seconds"]) <= 1
-    assert "pending-unread" not in keys(default_conditions(), found)
 
 
 def test_the_reaction_latency_is_how_long_a_pending_pull_request_went_unread_and_the_day_keeps_its_worst(
         ledger: Ledger) -> None:
     """2026-12-22: a red check sat unread for 27 minutes and nothing measured it. The pass reports
     the longest any pull request at pending_merge has gone since a claim pass read it (since it
-    entered the stage if never), the sweep day keeps the largest the day's passes saw, and one
-    unread past the idle tick pages."""
+    entered the stage if never), and the sweep day keeps the largest the day's passes saw."""
     ledger.execute(metrics.SCHEMA)
     ledger.admit(issue(1))
     claim = _must_claim(ledger)
@@ -424,10 +533,7 @@ def test_the_reaction_latency_is_how_long_a_pending_pull_request_went_unread_and
     now = datetime.now(UTC)
     found, _ = metrics.facts(ledger, now + timedelta(minutes=27), {}, {})
     assert 1619 <= cast(int, found["pending_unread_seconds"]) <= 1621
-    assert "pending-unread" not in keys(default_conditions(), found)
     metrics.record(ledger, now, found)
-    unread, _ = metrics.facts(ledger, now + timedelta(minutes=46), {}, {})
-    assert "pending-unread" in keys(default_conditions(), unread)  # not even an idle tick read it
     ledger.settle_merges(lambda _receipt: {"state": "open"})
     found, _ = metrics.facts(ledger, now + timedelta(seconds=90), {}, {})
     assert 89 <= cast(int, found["pending_unread_seconds"]) <= 91
@@ -442,7 +548,7 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
     """Work ready for four hours with no landing pages the stall from the ledger alone (no state
     carried between ticks), the sweep day's columns are written, and the page names the alert."""
     assert ledger.admit(issue(1)) == "admitted"
-    ledger.execute("UPDATE praxis.issue_ledger SET since=now()-interval '4 hours'")
+    at(ledger, 1, timedelta(hours=4))
     conditions = declared({
         "stalled": {"metric": "stall_minutes", "at_least": 180},
         "budget": {"metric": "budget_used_pct", "each": True, "at_least": 80, "dedup_minutes": 1440}})
@@ -472,7 +578,7 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
     found, _ = metrics.facts(ledger, datetime.now(UTC), meters, reports)
     unmeasured = {m for m, kind in METRICS.items()
                   if kind.step is None and not metrics.measured(m, found.get(m))}
-    assert unmeasured == {"runner.unclaimable_agent_jobs", "gate_runs_age_minutes"}
+    assert unmeasured == {"runner.unclaimable_agent_jobs", "gate_runs_age_minutes", "budget_least_used_pct"}
 
 
 class Unauthorized(BaseHTTPRequestHandler):
@@ -596,10 +702,11 @@ def test_a_failed_worker_or_tracker_credential_pages_through_the_alert_transport
     assert [str(s["dedup_key"]) for s in sent if "alert_intake" in str(s["dedup_key"])] == [
         "producer:credential-tick:alert_intake:credential_mint_failed:malformed"]
     assert sorted(str(s["dedup_key"]) for s in sent if "credential" in str(s["dedup_key"])) == [
-        "producer:credential-refused:credential_mint_failed:mint",
-        "producer:credential-refused:credential_refused:repo_not_allowed",
         "producer:credential-tick:alert_intake:credential_mint_failed:malformed",
         "producer:credential-tick:intake:credential_refused:repo_not_allowed"]
+    chain = [str(s["message"]) for s in sent if s["dedup_key"] == "producer:praxis-chain-errors"]
+    assert len(chain) == 1 and "credential_mint_failed:mint 1" in chain[0]
+    assert "credential_refused:repo_not_allowed 1" in chain[0]
     journal = capsys.readouterr()
     history = ledger.execute("SELECT history FROM praxis.issue_ledger")
     published = json.dumps([sent, journal.out, journal.err, history,

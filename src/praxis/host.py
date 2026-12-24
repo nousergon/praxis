@@ -308,7 +308,7 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
     return metrics.tick(measured, conditions, moment.ledger, store.write, alert_transport(),
                         meters=meters(config, moment.now)["models"], expected_meters=expected_meters,
                         reports={**moment.reports, "gate_runs": {"quarantined": quarantined(config)}},
-                        now=moment.now)
+                        now=moment.now, tracker_key=issue_spec.tracker_key(config["tracker"]))
 
 
 #: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and

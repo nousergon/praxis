@@ -62,6 +62,23 @@ def spend_meter(line: SpendLine, spent_usd: object, observed_at: object, start: 
             "period_start": start.isoformat(), "period_end": end.isoformat(), "observed_at": observed_at}
 
 
+def own_calls_since(meter: Mapping[str, Any]) -> datetime:
+    """When a dollar meter's own calls start adding to its reading. A provider's reading (a bill or
+    a rollup) already counts every call made before it was observed, so only own calls after its
+    `observed_at` add (2026-12-23: adding the month's calls to a bill that held them read the line
+    at nearly double); an own-receipts line reads zero, so every call in its period adds. A reading
+    time that is not an aware instant counts from the period start: overcounting is never headroom.
+    Admission (`Ledger.spend`) and the measurement pass (`metrics.budget_used`) both read it."""
+    start = datetime.fromisoformat(str(meter["period_start"]))
+    try:
+        observed = datetime.fromisoformat(str(meter.get("observed_at")))
+    except ValueError:
+        return start
+    if meter.get("own_receipts") is True or observed.tzinfo is None:
+        return start
+    return max(start, observed)
+
+
 def billing_meter(line: SpendLine, reading: Record, now: datetime) -> Meter:
     """Build a meter from the provider's billed cents for the current UTC calendar month."""
     cents = reading.get("total_cents")

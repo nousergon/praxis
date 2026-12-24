@@ -10,9 +10,10 @@ from test_runner import FINDING, HEAD, MODELS, Adapters
 from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
+from praxis import metrics
 from praxis.budget import spend_allowed
 from praxis.chat import route_config
-from praxis.ledger import Ledger
+from praxis.ledger import OWN_CALLS, Ledger
 from praxis.models import table
 from praxis.run import Runner, draft_order, select
 
@@ -23,7 +24,8 @@ def gemini_meter(now: datetime | None = None, **changes: object) -> dict[str, An
         "line_usd": 10.0, "reserve_usd": 0.5, "spent_usd": 1.0, "next_call_usd": 0.5,
         "period_start": (now - timedelta(days=2)).isoformat(),
         "period_end": (now + timedelta(days=20)).isoformat(),
-        "observed_at": now.isoformat(), "max_age_seconds": 600,
+        # The provider's reading, fetched before the test's own calls: they add to it.
+        "observed_at": (now - timedelta(minutes=5)).isoformat(), "max_age_seconds": 600,
     }
     return {**meter, **changes}
 
@@ -188,6 +190,25 @@ def test_gemini_own_recorded_spend_counts_against_its_line(ledger: Ledger) -> No
     assert verdict["allowed"] is False and verdict["reason"] == "period line reached"
 
 
+def test_a_provider_reading_adds_only_own_calls_made_after_it_was_fetched(ledger: Ledger) -> None:
+    """2026-12-23: admission and the metrics page added the month's own calls to a provider bill that
+    already held them, reading the line near double; and the page left a meter out for the month
+    after one unpriced call. Only calls after the reading's `fetched_at` add, an unpriced one at the
+    bound its receipt recorded, in admission and on the page alike (`budget.own_calls_since`)."""
+    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
+        (call_id,trace_id,span_id,started_at,callsite,family,cost_usd_estimate,record)
+        VALUES ('a','t','a',now()-interval '1 hour','praxis-gemini','google',4,'{}'),
+               ('b','t','b',now(),'praxis-gemini','google',1,'{}'),
+               ('c','t','c',now(),'praxis-gemini','google',NULL,
+                '{"krepis": {"cost": {"bound_usd": 0.5}}}')""")
+    meter = gemini_meter(spent_usd=2.0)
+    verdict = ledger.spend(meter, source="praxis-gemini", daily_usd=20.0, now=datetime.now(UTC))
+    assert verdict["own_spent_usd"] == pytest.approx(1.5)
+    used = metrics.budget_used({"gemini": meter}, lambda name, since: ledger.execute(
+        "SELECT " + OWN_CALLS, (None, [f"praxis-{name}"], since, [f"praxis-{name}"], since))[0])
+    assert used == {"gemini": pytest.approx(35.0)}  # (2.00 billed + 1.50 since) of a 10.00 line
+
+
 def test_a_spend_model_stops_at_its_own_daily_line(ledger: Ledger) -> None:
     ledger.execute("""INSERT INTO nousergon.llm_trace_v1
         (call_id,trace_id,span_id,started_at,callsite,family,cost_usd_estimate,record)
@@ -196,7 +217,8 @@ def test_a_spend_model_stops_at_its_own_daily_line(ledger: Ledger) -> None:
     verdict = ledger.spend(gemini_meter(spent_usd=0.0), source="praxis-gemini", daily_usd=5.0,
                            now=datetime.now(UTC))
     assert verdict["allowed"] is False and verdict["reason"] == "daily stop reached"
-    assert verdict["own_today_usd"] == pytest.approx(4.6) and verdict["own_spent_usd"] == pytest.approx(7.6)
+    # Yesterday's call is already in the provider's reading: only today's adds to the period line.
+    assert verdict["own_today_usd"] == pytest.approx(4.6) and verdict["own_spent_usd"] == pytest.approx(4.6)
     ledger.admit(issue(complexity="mid"))
     pool = Pool(stopped={"codex"})
     assert run(ledger, pool) == "budget_stop"

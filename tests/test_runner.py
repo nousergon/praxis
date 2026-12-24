@@ -1014,7 +1014,7 @@ def test_an_agent_job_no_reviewer_may_see_stays_queued_and_counted(
     adapters = JobAdapters()
     runner = Runner(ledger, adapters, lease_seconds=60, models=models, drafters=["codex"],
                     reviewers=reviewers, agents=["codex"], review_waiver=waiver, admission=READY)
-    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 1
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes(), tracker_key=None) == 1
     assert runner.once() == ("budget_stop" if reviewers == ["codex"] else "idle")
     assert "draft" not in adapters.effects
     assert (ledger.get("example/project", 1)["stage"], ledger.get("example/project", 1)["reason"]) == (
@@ -1028,7 +1028,7 @@ def test_an_agent_job_a_reviewer_may_see_is_claimable_and_not_counted(ledger: Le
                     reviewers=["claude-api"], agents=["codex"], admission=READY)
     assert runner.agent_lanes() == ({"jobs": list(COMPLEXITIES), "visibility": ["public", "private"],
                                      "decline": []},)
-    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 0
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes(), tracker_key=None) == 0
     claim = ledger.claim(60, lane="codex", complexities=(), jobs=("low",), visibilities=("public", "private"))
     assert claim is not None and claim.issue == 1
 
@@ -1040,7 +1040,8 @@ def test_adopt_stopped_an_adopted_pull_request_never_becomes_an_agent_job(ledger
     the adoption claim (no job filter) and the agent claim (no adopted rows) both refused, so the
     runner idled while `unclaimable_agent_jobs` read 0. No agent action reaches an existing pull
     request, so it parks for a person (`adopt_stopped`); and claim and the count share one
-    predicate (`agent_job`), so a legacy adopted agent job is never claimed and always counted."""
+    predicate (`agent_job`), so a legacy adopted agent job is never claimed. It is not counted
+    either: no lane could ever claim it, so counting it kept the count red for good (2026-12-23)."""
     import psycopg2
     from test_runner_ledger import DSN
 
@@ -1064,12 +1065,12 @@ def test_adopt_stopped_an_adopted_pull_request_never_becomes_an_agent_job(ledger
     assert code(row["reason"]) == "adopt_stopped"
     assert requeue(ledger, [(item.repo, item.issue)], reason="retry", before=later()) == 0
     assert ledger.get(item.repo, item.issue)["reason"] == row["reason"]
-    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 0
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes(), tracker_key=None) == 0
     with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute("UPDATE praxis.issue_ledger SET reason=%s WHERE issue=1",
                     (row["reason"].removeprefix("adopt_stopped: "),))
     assert runner.once() == "idle"
-    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 1
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes(), tracker_key=None) == 0
     assert ledger.get(item.repo, item.issue)["stage"] == "needs_fix"
 
 
@@ -1093,7 +1094,7 @@ def test_opposite_family_reviewers_unavailable_now_leave_the_agent_job_waiting(l
     assert "draft" not in adapters.effects and "review" not in adapters.effects
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["reason"]) == ("needs_fix", job)
-    assert ledger.unclaimable_agent_jobs(runner.agent_lanes()) == 0
+    assert ledger.unclaimable_agent_jobs(runner.agent_lanes(), tracker_key=None) == 0
 
 
 def test_credit_closed_before_a_call_was_sent_returns_the_item_to_ready_and_idles(ledger: Ledger) -> None:

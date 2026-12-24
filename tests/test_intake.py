@@ -390,7 +390,7 @@ def test_contract_refuses_before_classification_and_counts_each_refusal(
     assert [entry.get("reason_code") for entry in refused["history"]] == [code]
     day = ledger.calendar.day(NOW)
     assert ledger.daily(day)["intake_contract_refusals"] == {code: 2}
-    assert ledger.publish_daily(day, package_lines=0, agent_lanes=())[
+    assert ledger.publish_daily(day, package_lines=0, agent_lanes=(), tracker_key=None)[
         "intake_contract_refusals"] == {code: 2}
 
 
