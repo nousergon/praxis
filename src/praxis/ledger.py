@@ -134,20 +134,26 @@ SPEND_LINE_STOPPED: Literal["spend_line_stopped"] = "spend_line_stopped"
 UNBOUNDED_RECEIPT = "an own-receipts line has a receipt with neither its cost nor its admitted bound"
 #: SQL: the own calls of callsites `sources` (a text[]) started at or after a period start that had
 #: not settled by a watermark (`budget.own_calls_since`): finished at or after it, or of unknown
-#: duration (not settled as far as the record says). A call that ran across a provider's billing
-#: poll may sit in the bill and here too: counted twice, which errs high, never low. Counting only
-#: calls started after the poll would drop one that started before it and settled after.
+#: duration (its step killed mid-call, so its receipt never recorded an end). No reading says it is
+#: complete through a time, so an unended call is never taken as billed: it counts, at its bound or
+#: the fallback, until its period rolls past it. A call that ran across a provider's billing poll may
+#: sit in the bill and here too: counted twice, which errs high, never low. Counting only calls
+#: started after the poll would drop one that started before it and settled after.
 _OWN_CALL = """callsite=ANY(%s) AND started_at>=%s AND (duration_ms IS NULL
       OR started_at + duration_ms * interval '1 millisecond'>=%s)"""
 #: SQL select items: those calls each at its measured cost, else at the bound its receipt recorded
 #: before the call went out, else at the fallback (NULL: left out) (`calls`); and how many carry
-#: neither (`unbounded`). Parameters: `own_calls_params`. The one home of what an own call costs,
-#: for admission (`Ledger.spend`) and the measurement pass's budget reading (`metrics.budget_used`).
+#: neither (`unbounded`, which the fallback counts in `calls` when given), and the earliest of
+#: those's start (`unbounded_since`). Parameters:
+#: `own_calls_params`. The one home of what an own call costs, for admission (`Ledger.spend`) and
+#: the measurement pass's budget reading (`metrics.budget_used`).
 OWN_CALLS = """(SELECT coalesce(sum(coalesce(cost_usd_estimate,
       (record #>> '{krepis,cost,bound_usd}')::float8, %s::float8)),0)
     FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """) AS calls,
   (SELECT count(*) FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """
-    AND cost_usd_estimate IS NULL AND record #>> '{krepis,cost,bound_usd}' IS NULL) AS unbounded"""
+    AND cost_usd_estimate IS NULL AND record #>> '{krepis,cost,bound_usd}' IS NULL) AS unbounded,
+  (SELECT min(started_at) FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """
+    AND cost_usd_estimate IS NULL AND record #>> '{krepis,cost,bound_usd}' IS NULL) AS unbounded_since"""
 
 
 def own_calls_params(fallback: float | None, sources: Sequence[str], start: datetime,
@@ -155,7 +161,7 @@ def own_calls_params(fallback: float | None, sources: Sequence[str], start: date
     """Pure. `OWN_CALLS`'s parameters: the unpriced fallback, the callsites, the period start and
     the settle watermark."""
     calls = (list(sources), start, watermark)
-    return (fallback, *calls, *calls)
+    return (fallback, *calls, *calls, *calls)
 #: The unclaim reason of a draft whose held share cannot fit its first request (`credit_tools.draft`):
 #: no call was sent, so the item goes back to ready and the slot waits for the line to free.
 SPEND_SHARE_WAIT = "spend share closed before the first call"
@@ -163,6 +169,9 @@ MERGE_CONFLICTED: Literal["merge_conflicted"] = "merge_conflicted"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
+    #: A drafter out of the draft step's time (`credit_tools.DEADLINE`): counted, another model
+    #: retries. First, so the red gate text and step times its reason carries never reclassify it.
+    "draft_failed": (r"^draft refused before push: draft step deadline reached\b", RETRY),
     #: The GitHub App credential helper refused the token (`run.chain_error`): the grants or the
     #: route configuration are wrong, so every claim would fail the same way until a person fixes them.
     "credential_refused": (r"^[a-z_]+: credential_refused: ", PARK),
@@ -2146,19 +2155,19 @@ class Ledger:
         lock. Before the row's `uncapped_until` the headroom is
         unbounded (budget.spend_allowed), so a hold records nothing: there is no line to share,
         and the step's calls are still counted from their trace rows once the lines return."""
-        from praxis.budget import own_calls_since, spend_allowed
+        from praxis.budget import own_calls_since, spend_allowed, unpriced_call_usd
 
         if type(share) is not int or share < 1:
             raise ValueError("share must be a positive slot count")
         try:
             # The period line adds every own call its reading may not count yet.
-            start, bound = datetime.fromisoformat(meter["period_start"]), meter["next_call_usd"]
+            start, bound = datetime.fromisoformat(meter["period_start"]), unpriced_call_usd(meter)
             watermark = own_calls_since(meter)
             day_start, _ = self.calendar.bounds(self.calendar.day(now))
         except (KeyError, TypeError, ValueError):
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
                                  uncapped_until=uncapped_until)
-        if start.tzinfo is None or type(bound) not in (int, float):
+        if start.tzinfo is None or bound is None:
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
                                  uncapped_until=uncapped_until)
         line = sorted({source, *line_sources})
@@ -2203,16 +2212,29 @@ class Ledger:
         """Drop a claim's spend hold once its step's receipts are recorded, or the step failed."""
         self._execute("UPDATE praxis.issue_ledger SET hold_usd=0 WHERE claim_token=%s", (token,))
 
-    def record_selection(self, now: datetime, selection: dict[str, Any]) -> None:
-        """The latest pairing decision and every refusal reason, beside the day's meters."""
+    def record_selection(self, now: datetime, selection: dict[str, Any],
+                         unpriced: Mapping[str, float] | None = None,
+                         sources: Mapping[str, Sequence[str]] | None = None) -> None:
+        """The latest pairing decision and every refusal reason, beside the day's meters; and, merged
+        by meter, what admission counted each dollar line from: the figure it counted unpriced own
+        calls at (`budget.unpriced_call_usd`) and the call sources that spend the line
+        (`Runner.line_sources`), which the measurement pass counts them from too."""
         day = self.calendar.day(now)
         start, _ = self.calendar.bounds(day)
+        figures = Json(dict(unpriced or {}))
+        lines = Json({key: list(found) for key, found in (sources or {}).items()})
         with self._cursor() as cur:
             cur.execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at,budget_metrics)
-                VALUES (%s,%s,'open',now(),jsonb_build_object('selection',%s::jsonb))
+                VALUES (%s,%s,'open',now(),
+                        jsonb_build_object('selection',%s::jsonb,'unpriced_call_usd',%s::jsonb,
+                                           'line_sources',%s::jsonb))
                 ON CONFLICT(day) DO UPDATE SET budget_metrics=praxis.sweep_day.budget_metrics
-                  || jsonb_build_object('selection',%s::jsonb)""",
-                (day, start, Json(selection), Json(selection)))
+                  || jsonb_build_object('selection',%s::jsonb,'unpriced_call_usd',
+                       coalesce(praxis.sweep_day.budget_metrics->'unpriced_call_usd','{}'::jsonb)
+                       || %s::jsonb,'line_sources',
+                       coalesce(praxis.sweep_day.budget_metrics->'line_sources','{}'::jsonb)
+                       || %s::jsonb)""",
+                (day, start, Json(selection), figures, lines, Json(selection), figures, lines))
             if selection.get("result") == "wait: no allowed drafter with an allowed reviewer":
                 refusals: dict[str, Any] = selection.get("refusals") or {}
                 for lane in dict.fromkeys(selection["drafters"]):

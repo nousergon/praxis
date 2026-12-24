@@ -101,6 +101,7 @@ from praxis.records import (
     GateHost,
     HostConfigSpec,
     app_grants,
+    config_changes,
     declared_conditions,
     github_login,
     schema,
@@ -187,6 +188,9 @@ GIT_HOST = "github.com"
 
 STOP = threading.Event()
 WAKE = threading.Event()
+#: Set by SIGHUP (`systemctl reload`): serve judges the configuration `current` links now
+#: (`reloaded`) at the top of its next loop, never inside a tick.
+RELOAD = threading.Event()
 
 
 def load(path: Path) -> HostConfigSpec:
@@ -203,6 +207,66 @@ def pin(path: Path) -> DeployRelease:
     (`records.PinnedConfig`), so a newer or older release's configuration never blocks the deploy
     that installs it. The candidate release validates the whole file (`config check`, `qualify`)."""
     return validated(PINNED_CONFIG, parsed(path))["deploy"]["release"]
+
+
+def beside(directory: Path, name: str) -> dict[str, bytes]:
+    """Every file in a release's configuration directory but its configuration file `name`, by
+    relative path, with its bytes."""
+    found: dict[str, bytes] = {}
+    for entry in sorted(directory.rglob("*")):
+        relative = entry.relative_to(directory).as_posix()
+        if entry.is_file() and relative != name:
+            found[relative] = entry.read_bytes()
+    return found
+
+
+@dataclass(frozen=True)
+class Reload:
+    """Whether a worker running the configuration file `running` may take `candidate` without a
+    restart (`reload_plan`): the candidate's validated configuration and the reloadable keys that
+    changed, or the refusal that makes it a restart."""
+    config: HostConfigSpec | None
+    changed: tuple[str, ...]
+    refusal: str | None
+
+
+def reload_plan(running: Path, candidate: Path) -> Reload:
+    """The one judgement of a configuration reload, made by the deploy that sends it and by the
+    serve that takes it. The candidate is validated as at startup (`load`); it is refused when it
+    is invalid, when any restart-only key changed (`records.config_changes`), or when any other file
+    of its release's configuration directory differs from the running one's, which a running process
+    may read by path."""
+    try:
+        new = load(candidate)
+    except (OSError, ValueError) as invalid:
+        return Reload(None, (), "invalid: " + failure_summary(invalid))
+    try:
+        old = load(running)
+    except (OSError, ValueError) as unreadable_running:
+        return Reload(None, (), "running configuration unreadable: " + failure_summary(unreadable_running))
+    reloadable, restart = config_changes(old, new)
+    if restart:
+        return Reload(None, (), "restart-only keys changed: " + ", ".join(restart))
+    others = beside(running.parent, running.name), beside(candidate.parent, candidate.name)
+    if differ := sorted(name for name in others[0].keys() | others[1].keys()
+                        if others[0].get(name) != others[1].get(name)):
+        return Reload(None, (), "files beside the configuration changed: " + ", ".join(differ))
+    return Reload(new, tuple(reloadable), None)
+
+
+def reloaded(link: Path, running: Path) -> tuple[Path, dict[str, Any]]:
+    """Serve's answer to SIGHUP: the configuration file it runs from next, and the record of the
+    decision (`outcome` reloaded, refused or unchanged; the release it judged; the keys that
+    changed; the refusal's reason). `link` is the `--config` path serve was started with, resolved
+    again now; a refusal keeps `running`."""
+    candidate = Path(os.path.realpath(link))
+    decision: dict[str, Any] = {"at": time.time(), "release": str(candidate), "keys": [], "reason": None}
+    if candidate == running:
+        return running, {**decision, "outcome": "unchanged"}
+    plan = reload_plan(running, candidate)
+    if plan.refusal is not None:
+        return running, {**decision, "outcome": "refused", "reason": plan.refusal}
+    return candidate, {**decision, "outcome": "reloaded", "keys": list(plan.changed)}
 
 
 def parsed(path: Path) -> object:
@@ -498,14 +562,22 @@ def write(target: Path, text: str) -> None:
     os.replace(handle.name, target)
 
 
-def publish(config: HostConfigSpec, path: Path) -> Path:
-    """Write the derived files, atomically: the runtime document (`<state_root>/runtime.json`,
-    returned) and the App grants the credential helper reads."""
+def publish(config: HostConfigSpec, path: Path, target: Path | None = None) -> Path:
+    """Write the derived files, atomically: the runtime document (`<state_root>/runtime.json`, or
+    `target`; returned) and the App grants the credential helper reads."""
     grants = app_grants(config).model_dump(exclude_none=True)
     write(grants_file(config), yaml.safe_dump({"github_app": grants}))
-    target = Path(config["state_root"]) / "runtime.json"
+    target = target or Path(config["state_root"]) / "runtime.json"
     write(target, json.dumps(runtime(config, hook(path)), sort_keys=True))
     return target
+
+
+def pass_runtime(config: HostConfigSpec, lane: str) -> Path:
+    """The runtime document of this process's claim pass, beside its cycle report: written once at
+    the pass's start and read by its runner and every adapter child it starts (each reopens it per
+    step), and written by no other process. So a reload that serve or another slot publishes while
+    an item is in flight never changes a setting that item's steps read."""
+    return Path(config["state_root"]) / REPORTS / f"runtime-{lane}-{os.getpid()}.json"
 
 
 def gate_host(config: HostConfigSpec, repo: str) -> GateHost:
@@ -1031,19 +1103,66 @@ def beating(written: ServeRecord, seconds: float) -> Generator[None]:
 
 
 def slot_record(config: HostConfigSpec, *, slot: int, lane: str, serve: int, pid: int, passed: bool,
-                now: float) -> None:
+                now: float, release: str | None = None) -> None:
     """Logical slot `slot`'s record, `workers/<slot>.json`, written by its worker process `pid`
-    (child of serve `serve`) when its loop starts and after every pass. `passed_at` is the slot's
-    last completed pass in this serve generation: a replacement process inherits it and never
-    resets it, so restarting a failing worker cannot look like progress."""
+    (child of serve `serve`) when its loop starts, when it takes a reload, and after every pass.
+    `passed_at` is the slot's last completed pass in this serve generation: a replacement process
+    inherits it and never resets it, so restarting a failing worker cannot look like progress.
+    `release` is the configuration file its passes run from (`in_use`)."""
     path = worker_records(config) / f"{slot}.json"
     prior: dict[str, Any] = {}
     with suppress(OSError, ValueError):
         prior = json.loads(path.read_text())
     same = prior.get("serve") == serve and prior.get("lane") == lane
-    write(path, json.dumps({"slot": slot, "lane": lane, "serve": serve, "pid": pid,
+    write(path, json.dumps({"slot": slot, "lane": lane, "serve": serve, "pid": pid, "release": release,
                             "passed_at": now if passed else prior.get("passed_at") if same else None},
                            sort_keys=True))
+
+
+@dataclass
+class Slot:
+    """One worker slot's configuration file and lane, which change only at a claim boundary
+    (`claim`): never while a pass, and so a step, is in hand."""
+    config: HostConfigSpec
+    index: int
+    serve: int
+    path: Path
+    lane: str
+
+    def take(self) -> bool:
+        """Take what this slot's own serve (`serve`) now runs: the configuration file serve took on
+        a reload, loaded again as at startup (one it cannot load is refused and kept from), and the
+        lane serve now gives this slot index. Whether anything changed; an unreadable record, or
+        one another serve wrote, changes nothing."""
+        try:
+            written = json.loads(serve_record(self.config).read_text())
+            if written.get("pid") != self.serve:
+                return False
+            release = written["release"]
+            lanes = {int(entry["slot"]): str(entry["lane"]) for entry in written.get("workers", [])}
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        path = Path(release) if isinstance(release, str) and release else self.path
+        if path != self.path:
+            try:
+                _ = load(path)
+            except (OSError, ValueError) as invalid:
+                log(f"praxis-reload:{self.index}", "refused", failure_summary(invalid), "praxis-" + self.lane)
+                path = self.path
+        lane = lanes.get(self.index, self.lane)
+        if (path, lane) == (self.path, self.lane):
+            return False
+        log(f"praxis-reload:{self.index}", "reloaded", json.dumps(
+            {"slot": self.index, "release": str(path), "lane": lane, "was": self.lane}), "praxis-" + lane)
+        self.path, self.lane = path, lane
+        return True
+
+    def claim(self, run: Callable[[Path, str], str | tuple[str, float]]) -> str | tuple[str, float]:
+        """One claim pass, run with the file and lane taken at its start."""
+        if self.take():
+            slot_record(self.config, slot=self.index, lane=self.lane, serve=self.serve, pid=os.getpid(),
+                        passed=False, now=time.time(), release=str(self.path))
+        return run(self.path, self.lane)
 
 
 def running(pid: object) -> bool:
@@ -1059,11 +1178,33 @@ def running(pid: object) -> bool:
 
 
 def prune(config: HostConfigSpec, slots: Iterable[int]) -> None:
-    """Drop the records of logical slots the configuration no longer has."""
+    """Drop the records of logical slots the configuration no longer has, once their worker has
+    exited: a slot configured away by a reload finishes its item in hand first (`in_use`)."""
     keep = {str(slot) for slot in slots}
     for entry in worker_records(config).glob("*.json"):
         if entry.stem not in keep:
+            with suppress(OSError, ValueError, AttributeError):
+                if running(json.loads(entry.read_text()).get("pid")):
+                    continue
             entry.unlink(missing_ok=True)
+
+
+def in_use(config: HostConfigSpec) -> set[Path]:
+    """The release directories whose configuration a running worker process reads: serve's file
+    and each running slot's. After a reload a slot runs its item in hand from the file it started
+    with, so a deploy prunes none of these (`deploy.Deployer.prune`)."""
+    files: list[object] = []
+    with suppress(OSError, ValueError, AttributeError):
+        written = json.loads(serve_record(config).read_text())
+        if running(written.get("pid")):
+            files.append(written.get("release"))
+    for entry in worker_records(config).glob("*.json"):
+        with suppress(OSError, ValueError, AttributeError):
+            slot = json.loads(entry.read_text())
+            if running(slot.get("pid")):
+                files.append(slot.get("release"))
+    # `<release>/config/<file>`: the release is two levels up.
+    return {Path(file).parent.parent for file in files if isinstance(file, str) and file}
 
 
 def fresh(at: object, now: float, limit: float) -> bool:
@@ -1191,7 +1332,7 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
         failing.append("credential_helpers: " + "; ".join(named))
     return {"mode": mode, "healthy": working and not refused, "reason": "; ".join(failing) or None,
             "credential_helpers": refused, "version": praxis.__version__,
-            "pid": pid, "release": written.get("release"), "state": state,
+            "pid": pid, "release": written.get("release"), "reload": written.get("reload"), "state": state,
             "since": since if isinstance(since, (int, float)) else None, "live": live, "progress": progress,
             "started": started, "passed": passed,
             "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0),
@@ -1337,7 +1478,16 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     moment serve's own exits, so an exit before the drain kills each slot's item in hand
     (2026-12-24: a deploy's stop killed seven claimed items' slots in the same second). Before any
     slot starts, every claim whose holding process is gone is released (`Ledger.release_orphans`),
-    so an item a killed generation held never waits for its lease."""
+    so an item a killed generation held never waits for its lease.
+
+    SIGHUP (`systemctl reload`, the unit's `ExecReload`) is the one exception to reading only that
+    file: at the top of the next loop serve resolves the link it was started with again and takes
+    that file only when `reload_plan` finds only reloadable keys changed, keeping its file
+    otherwise; the decision is logged once and kept in the record (`reload`). Each slot takes the
+    new file, and the lane its slot index now has, at its own next claim boundary (`Slot`), so no
+    step in hand ever sees a change; every running slot is woken to reach that boundary, and a slot
+    the configuration no longer has is stopped after its item in hand."""
+    link = path
     release = os.path.realpath(path)
     path = Path(release)
     config = load(path)
@@ -1371,6 +1521,8 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     failed_ticks = 0
     workers: list[dict[str, Any]] = []
     written = ServeRecord(config)
+    last_reload: dict[str, Any] | None = None
+    retired: set[int] = set()  # the pids asked to stop because their slot was configured away
 
     def snapshot(config: HostConfigSpec, lanes: dict[int, str], held: object,
                  tick_started_at: float | None = None) -> None:
@@ -1384,14 +1536,29 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                                "pass_seconds": interval, "quiet_since": watch.since,
                                "state": "awake" if watch.since is None else "asleep",
                                "awake_since": awake_since,
-                               "credential_helpers": helpers})
+                               "credential_helpers": helpers, "reload": last_reload})
 
     try:
         while not STOP.is_set():
+            woken: list[subprocess.Popen[bytes]] = []
+            if RELOAD.is_set():
+                RELOAD.clear()
+                adopted, last_reload = reloaded(link, path)
+                log(f"praxis-reload:{int(time.time())}", last_reload["outcome"],
+                    json.dumps(last_reload, sort_keys=True), "praxis-serve")
+                # Only slots already running are woken: one started below may not yet have its
+                # SIGUSR1 handler, and it starts from the new file anyway.
+                woken = [process for process in processes.values()
+                         if process.poll() is None and process.pid not in retired] if adopted != path else []
+                path, release = adopted, str(adopted)
             config = load(path)
             document = json.loads(publish(config, path).read_text())
             lanes = dict(enumerate(configured_slots(document.get("slots", {}),
                                                     max_per_lane=MAX_SLOTS_PER_LANE)))
+            for index, process in processes.items():
+                if index not in lanes and process.poll() is None and process.pid not in retired:
+                    process.send_signal(signal.SIGTERM)  # after its item in hand, as `drain` asks
+                    retired.add(process.pid)
             held = start_workers(lanes, processes, started, size_mib=document.get("slot_memory_mib"),
                                  room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS,
                                  spawn=start)
@@ -1400,6 +1567,9 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
             # `health --ready` never waits on intake (2026-12-22: a first tick of two minutes and more
             # left the previous generation's record in place past the health window, twice).
             snapshot(config, lanes, held)
+            for process in woken:  # each takes the new file at its next claim boundary (`Slot`)
+                if process.poll() is None and process.pid not in retired:
+                    process.send_signal(signal.SIGUSR1)
             now = time.time()
             full = (grid := now // TICK_SECONDS) > last_tick
             if full or (next_pass is not None and now >= next_pass):
@@ -1454,7 +1624,8 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
         # Every exit drains, a raise included: the raise propagates once no slot is left.
         drain(processes, lambda alive: written.write(config, {
             "release": release, "workers": workers, "alive": alive, "progress_at": progress_at,
-            "failed_ticks": failed_ticks, "draining": True, "credential_helpers": helpers}))
+            "failed_ticks": failed_ticks, "draining": True, "credential_helpers": helpers,
+            "reload": last_reload}))
     return 0
 
 
@@ -1547,11 +1718,11 @@ def cycle(path: Path, lane: str) -> str | tuple[str, float]:
     """One claim pass on `lane` through the runner, with the configuration re-read; its outcome
     from the pass's typed report (`records.CycleReport`), with GitHub's retry time when it named one."""
     config = load(path)
-    runtime_path = publish(config, path)
-    if not drafts(json.loads(runtime_path.read_text()), lane):
-        return "disabled"
     report = Path(config["state_root"]) / REPORTS / f"{lane}-{os.getpid()}.json"
     report.parent.mkdir(parents=True, exist_ok=True)
+    runtime_path = publish(config, path, pass_runtime(config, lane))
+    if not drafts(json.loads(runtime_path.read_text()), lane):
+        return "disabled"
     run_with_landing(lambda _document: bind(config),
                      ["--config", str(runtime_path), "--lane", lane, "--result-file", str(report)])
     answer = CycleReport.model_validate_json(report.read_text())
@@ -1566,15 +1737,17 @@ def work_slot(path: Path, lane: str, slot: int) -> int:
     signal.signal(signal.SIGTERM, lambda _signum, _frame: (STOP.set(), WAKE.set()))
     signal.signal(signal.SIGUSR1, lambda _signum, _frame: WAKE.set())
     serve_pid, pid = os.getppid(), os.getpid()
-    slot_record(config, slot=slot, lane=lane, serve=serve_pid, pid=pid, passed=False, now=time.time())
+    held = Slot(config, slot, serve_pid, path, lane)
+    slot_record(config, slot=slot, lane=lane, serve=serve_pid, pid=pid, passed=False, now=time.time(),
+                release=str(path))
 
     def passed(outcome: str, fields: dict[str, object]) -> None:
-        slot_record(config, slot=slot, lane=lane, serve=serve_pid, pid=pid, passed=outcome != "error",
-                    now=time.time())
-        log(f"praxis-work:{lane}:{os.getpid()}", "pass", outcome + (f": {fields['error']}" if fields else ""),
-            "praxis-" + lane)
+        slot_record(config, slot=slot, lane=held.lane, serve=serve_pid, pid=pid, passed=outcome != "error",
+                    now=time.time(), release=str(held.path))
+        log(f"praxis-work:{held.lane}:{os.getpid()}", "pass",
+            outcome + (f": {fields['error']}" if fields else ""), "praxis-" + held.lane)
 
-    work(lambda: cycle(path, lane), lane=lane, stop=STOP.is_set, clear=WAKE.clear, log=passed, wait=WAKE.wait)
+    work(lambda: held.claim(cycle), lane=lane, stop=STOP.is_set, clear=WAKE.clear, log=passed, wait=WAKE.wait)
     return 0
 
 
@@ -1701,6 +1874,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return deploy.main(load(path), render=args.render, retry=args.retry)
     if args.step == "serve":
         signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
+        signal.signal(signal.SIGHUP, lambda _signum, _frame: RELOAD.set())
         return serve(path)
     if args.step == "work":
         return work_slot(path, args.lane, args.slot)

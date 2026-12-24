@@ -24,7 +24,13 @@ There is no turn, token, per-run or per-day spend line: the
 only ceiling is the credit tranche, which the custodial proxy reserves against and refuses at, failing
 closed. A draft loop ends when the model finishes with the landing gate green, or at the step's
 command timeout (`command_timeout_seconds`, less the runner's closing minute), when the needs_fix
-reason names the checks that were still red.
+reason names the checks that were still red and where the step's time went (`credit_tools.StepTimes`,
+also logged as one `draft_step` line). Two runaway backstops also end it, each named in its reason:
+`adapters.draft_call_backstop` model calls (default 250), and the same tool call with the same
+arguments five times in a row. A landing gate that never starts (its host's permits stay taken)
+ends the step at once as `gate_busy`: uncounted, the item back to ready, its draft kept under a
+local ref for the next claim to resume. The draft step's kill waits a grace past its end, so a
+gate's permit wait is not charged to the drafter.
 
 Existing repository, worktree, pacing, authority, check and landing configuration
 still applies. A `credit` model is called only through the router's `messages` command:
