@@ -72,6 +72,7 @@ from praxis.process import (
 from praxis.records import (
     COMPLEXITIES,
     FILE_RECEIPT,
+    HOST_FAULT_GATE_CODES,
     REJECTED_DRAFT,
     RUN_REPORT,
     VISIBILITIES,
@@ -900,10 +901,13 @@ class Runner:
         verdict its own named tests refuted, moves to the next allowed opposite-family reviewer at the
         same head, using no review round; a verdict is never re-asked. Refuted findings ride on, whole,
         as `refuted`. A reproduction the gate's sandbox could not run stops the walk: the item is held
-        uncounted like any step with no valid verdict, never judged on an unchecked finding."""
+        uncounted like any step with no valid verdict, never judged on an unchecked finding; one that
+        could not run for the host's or the network's fault (`records.HOST_FAULT_GATE_CODES`) adds
+        nothing to the REVIEW_FAULT_LIMIT count."""
         failures: list[str] = []
         invalid: dict[str, int] = {}
         refuted: list[dict[str, Any]] = []
+        host_fault = False
         for reviewer in reviewers:
             self.review_family = self.models[reviewer]["family"]
             started = time.monotonic()
@@ -927,7 +931,10 @@ class Runner:
                     if refused.code == "reproduction_could_not_run":
                         # A sandbox that cannot check findings cannot check the next reviewer's
                         # either: hold now, through the same retry record and fault count (PR #199
-                        # review: a bare runner fault dropped both and re-drafted every claim).
+                        # review: a bare runner fault dropped both and re-drafted every claim). A
+                        # host or network fault (the package index unreachable) is no reviewer's: it
+                        # never adds to the fault count, so it never parks the item.
+                        host_fault = refused.gate_reason_code in HOST_FAULT_GATE_CODES
                         break
                     continue
                 review.update(seconds=time.monotonic() - started, reviewer=reviewer,
@@ -942,7 +949,8 @@ class Runner:
         pushed = ({key: payload[key] for key in ("branch", "base", "target", "gated_tests")}
                   | {"family": self.draft_family} if pushed_draft else {})
         faults = prior.get("faults") if prior.get("head") == head else 0
-        unavailable.retry = {"head": head, **pushed, "faults": (faults if type(faults) is int else 0) + 1}
+        unavailable.retry = {"head": head, **pushed,
+                             "faults": (faults if type(faults) is int else 0) + (0 if host_fault else 1)}
         raise unavailable
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:

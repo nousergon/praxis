@@ -578,9 +578,52 @@ MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 PIN = re.compile(r"sha256=([0-9a-f]{64})")
 
 
+#: uv's own signals that the package index could not be reached, each a `Caused by:` line under its
+#: `error: Failed to fetch` (probed on uv 0.11, which exits 2 for them): a transport failure (a
+#: timeout, a refused, reset or closed connection, a DNS or proxy tunnel failure, retries spent) or
+#: the index answering 5xx or 429. Any of them is the host's or the network's (`gate_index_unreachable`),
+#: whatever else the output says: a resolution reached over a failed fetch proves nothing.
+INDEX_UNREACHABLE = re.compile(
+    r"error sending request|timed out|tcp connect error|connection (refused|reset|closed)|dns error"
+    r"|tunnel error|request failed after \d+ retr|HTTP status server error \(5\d\d|\(429 Too Many Requests\)",
+    re.IGNORECASE)
+#: uv's own signal that the requirements do not resolve on a reachable index (a package or version
+#: that does not exist, no wheel, a conflict; uv exits 1): the draft's, never the runner's.
+UNRESOLVABLE = re.compile(r"No solution found when resolving dependencies")
+
+
 class DependencyRefused(ValueError):
     """Dependency data in the draft the gate will not fetch: not a PEP 508 requirement, or a URL
-    that is not https and pinned by `#sha256=`. A finding for the writer, never the runner's."""
+    that is not https and pinned by `#sha256=`; or requirements that do not resolve on a reachable
+    index (`UNRESOLVABLE`). A finding for the writer, never the runner's."""
+
+
+def install_failure(text: str, *, timed_out: bool = False) -> Exception:
+    """Pure. What a networked install command's failure means, from uv's own signals in its output
+    `text` (deterministic, first match; uv writes no typed error document, so like
+    `runtime_download_url` this reads its cause lines): it timed out (`INSTALL_SECONDS`; the command
+    builds nothing, `--no-build`, so only fetching takes time) or names an unreachable index
+    (`INDEX_UNREACHABLE`): the host's, `gate_index_unreachable`; the requirements do not resolve
+    (`UNRESOLVABLE`): the draft's, `DependencyRefused`; anything else: the runner's, `gate_step_failed`."""
+    tail = f"the install did not finish in {INSTALL_SECONDS}s" if timed_out else failure_tail(text)
+    if timed_out or INDEX_UNREACHABLE.search(text):
+        return GateCouldNotRun(f"the package index could not be reached: {tail}", "gate_index_unreachable",
+                               step="tests")
+    if UNRESOLVABLE.search(text):
+        return DependencyRefused(f"the draft's dependencies do not resolve: {tail}")
+    return GateCouldNotRun(f"the draft's environment could not be installed: {tail}", "gate_step_failed",
+                           step="tests")
+
+
+def unreachable(exc: BaseException) -> bool:
+    """Pure. Whether a fetch failed for the network or the server, never the request, from urllib's
+    own exception types: a timeout, a connection or protocol failure, a URLError wrapping a socket
+    error, or an HTTP 5xx or 429. A 4xx or a refused redirect is not."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code >= 500 or exc.code == 429
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, OSError)
+    return isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException))
 
 
 class _HttpsOnly(urllib.request.HTTPRedirectHandler):
@@ -683,9 +726,10 @@ def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes],
         pin = cast(re.Match[str], PIN.fullmatch(parts.fragment))[1]
         try:
             body = get(urllib.parse.urlunsplit(parts._replace(fragment="")))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             raise GateCouldNotRun(f"source archive for {req.name} could not be fetched: {type(exc).__name__}",
-                                  "gate_step_failed", step="tests") from exc
+                                  "gate_index_unreachable" if unreachable(exc) else "gate_step_failed",
+                                  step="tests") from exc
         if len(body) > MAX_ARCHIVE_BYTES or hashlib.sha256(body).hexdigest() != pin:
             raise DependencyRefused(f"{req.name}: the source archive does not match its #sha256= pin")
         sources.mkdir(parents=True, exist_ok=True)
@@ -810,7 +854,8 @@ class GateRunner:
         configuration (`--no-config`, the operator's index), only what executes nothing: wheels for
         every index requirement (`--no-build`), and each pinned source archive downloaded and
         hash-checked (`fetch_plan`). Inside it, offline, the archives and the draft are built and
-        installed. Dependency data the gate will not fetch raises `DependencyRefused`; anything else
+        installed. Dependency data the gate will not fetch, or that does not resolve, raises
+        `DependencyRefused`; an unreachable index is the host's (`install_failure`); anything else
         that fails is the runner's."""
         try:
             project = tomllib.loads((Path.cwd() / "pyproject.toml").read_text())
@@ -832,13 +877,13 @@ class GateRunner:
             try:
                 made = subprocess.run(argv, capture_output=True, text=True, timeout=INSTALL_SECONDS,
                                       check=False, env=env, cwd=self.cache)
-            except (OSError, subprocess.TimeoutExpired) as exc:
+            except subprocess.TimeoutExpired as exc:
+                raise install_failure("", timed_out=True) from exc
+            except OSError as exc:
                 raise GateCouldNotRun(f"the draft's environment could not be installed: {type(exc).__name__}",
                                       "gate_step_failed", step="tests") from exc
             if made.returncode:
-                why = failure_tail(made.stderr + made.stdout)
-                raise GateCouldNotRun(f"the draft's environment could not be installed: {why}",
-                                      "gate_step_failed", step="tests")
+                raise install_failure(made.stderr + made.stdout)
         build_offline = [str(uv.resolve()), "pip", "install", "--quiet", "--offline", "--no-deps",
                          "--no-build-isolation", "--python", str(interpreter), *map(str, archives), "."]
         self.inside(venv, interpreter, build_offline, timeout=INSTALL_SECONDS,

@@ -439,12 +439,15 @@ VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refus
 
 
 class Refused(BaseModel):
-    """A reviewer call that yielded no verdict: its reason code and masked detail, and for a
-    `refuted` verdict the findings its tests disproved, whole."""
+    """A reviewer call that yielded no verdict: its reason code and masked detail, for a
+    `refuted` verdict the findings its tests disproved, whole, and for a reproduction that could not
+    run the landing gate's own reason code (`gate_reason_code`), which says whose fault it was
+    (`HOST_FAULT_GATE_CODES`)."""
     model_config = CONTRACT
     code: VerdictRefusal
     detail: str
     refuted: list[Finding] = []
+    gate_reason_code: GateReasonCode | None = None
 
 
 
@@ -481,6 +484,7 @@ GateRefusal = Literal["verdict_missing", "verdict_invalid", "verdict_exit_mismat
 GateReasonCode = Literal[
     GateRefusal,
     "gate_execution_failed",
+    "gate_index_unreachable",
     "gate_out_of_memory",
     "gate_permit_wait_expired",
     "gate_runtime_download",
@@ -488,6 +492,12 @@ GateReasonCode = Literal[
     "spot_worker_unavailable",
 ]
 GATE_REASON_CODES: tuple[GateReasonCode, ...] = get_args(GateReasonCode)
+#: The gate reason codes that are the host's or the network's, never the draft's, wherever the gate
+#: ran (`process.runner_fault`): `gate_index_unreachable`, the package index (or a pinned source
+#: archive's host) timed out, refused or dropped the connection, or answered 5xx or 429
+#: (`gate.install_failure`, `gate.unreachable`). Such a failure never stops, parks or counts
+#: against an item: it goes back to ready uncounted and its lane rests (`setup_hold`).
+HOST_FAULT_GATE_CODES: tuple[GateReasonCode, ...] = ("gate_index_unreachable",)
 
 
 class GateNoVerdict(BaseModel):

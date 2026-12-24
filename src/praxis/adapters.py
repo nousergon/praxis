@@ -1734,7 +1734,10 @@ class GitAdapters:
                 red = self.gate(self.route(payload)[0], payload["base"], payload["head"], tree,
                                 reproduce=rerun)
             except (CommandFailed, GateNotStarted, subprocess.TimeoutExpired, OSError) as exc:
-                return Refused(code="reproduction_could_not_run", detail=failure_tail(failure_summary(exc)))
+                # The gate's typed reason code says whose fault it was (`records.HOST_FAULT_GATE_CODES`).
+                code = exc.reason_code if isinstance(exc, (CommandFailed, GateNotStarted)) else None
+                return Refused(code="reproduction_could_not_run", detail=failure_tail(failure_summary(exc)),
+                               gate_reason_code=code)
             if not isinstance(red, GatePassed):
                 if not isinstance(red[1], GateVerdict):
                     return Refused(code="reproduction_could_not_run",

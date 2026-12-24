@@ -21,7 +21,14 @@ from pydantic import ValidationError
 
 import praxis
 from praxis.github import GitHubError
-from praxis.records import CredentialFailure, GateReasonCode, GateRefusal, GitHubOutage, StepFailure
+from praxis.records import (
+    HOST_FAULT_GATE_CODES,
+    CredentialFailure,
+    GateReasonCode,
+    GateRefusal,
+    GitHubOutage,
+    StepFailure,
+)
 
 TAIL_LINES = 8
 TAIL_CHARS = 600
@@ -373,11 +380,14 @@ def runner_fault(exc: BaseException) -> bool:
     URLError is the model call's, never the runner's; a GitHub validation or permission refusal is
     the request's. A model route the router could not resolve, or that could not be reached at all
     (`RouteUnavailable`, raised at the transport, `credit.read`), is the runner's, as is any other
-    `RunnerUnavailable`. Decided by where it failed, never by model text."""
+    `RunnerUnavailable`. So is a landing gate that could not run for a host or network fault
+    (`records.HOST_FAULT_GATE_CODES`: the package index unreachable), by the gate's typed reason
+    code. Decided by where it failed, never by model text."""
     if github_outage(exc) is not None or isinstance(exc, RunnerUnavailable):
         return True
     if isinstance(exc, CommandFailed):
-        return exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail
+        return exc.reason_code in HOST_FAULT_GATE_CODES or (
+            exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail)
     return isinstance(exc, OSError) and not isinstance(exc, urllib.error.URLError)
 
 

@@ -916,6 +916,33 @@ def test_repeated_review_faults_park_the_item_without_a_new_draft(ledger: Ledger
     assert ledger.execute("SELECT " + FAILURES + " AS f FROM praxis.issue_ledger", COUNTED)[0]["f"] == []
 
 
+def test_a_reproduction_the_package_index_could_not_serve_never_parks_the_item(ledger: Ledger) -> None:
+    """2026-12-24: a review's reproduction whose gate install timed out at the package index three
+    times parked the item (`review_unavailable`). An unreachable index is the host's
+    (`records.HOST_FAULT_GATE_CODES`): each such step goes back to ready uncounted with the lane held,
+    reviews the same head again, and never adds to the REVIEW_FAULT_LIMIT count."""
+    from praxis.run import REVIEW_FAULT_LIMIT
+
+    class IndexDown(Unanswered):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                self.retries.append(payload.get("review_retry"))
+            if step == "review" and self.faults:
+                self.faults -= 1
+                return {"head": HEAD, "family": "anthropic", "invalid_verdict": {
+                    "code": "reproduction_could_not_run", "gate_reason_code": "gate_index_unreachable",
+                    "detail": "tests could not run: the package index could not be reached: timed out"}}
+            return Adapters.invoke(self, step, payload)
+
+    ledger.admit(issue(complexity="mid"))
+    adapters = IndexDown(faults=REVIEW_FAULT_LIMIT + 1)
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
+    assert [runner.once() for _ in range(REVIEW_FAULT_LIMIT + 1)] == ["setup_hold"] * (REVIEW_FAULT_LIMIT + 1)
+    assert [r["faults"] for r in adapters.retries[1:]] == [0] * REVIEW_FAULT_LIMIT
+    assert not any(h["stage"] == "needs_fix" for h in ledger.get("example/project", 1)["history"])
+    assert runner.once() == "landed"
+
+
 def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
     ledger.admit(issue(complexity="mid"))
     Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, admission=READY).once()

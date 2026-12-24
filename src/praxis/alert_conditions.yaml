@@ -29,7 +29,8 @@ praxis-chain-errors:
     off-box gate from its boot or worker phase; verdict_*: the gate''s answer disagreed with its exit;
     gate_out_of_memory: lower gate concurrency; gate_permit_wait_expired: restore host gate permits;
     gate_runtime_download: declare the dependency in the target repository''s dev extra;
-    gate_execution_failed or gate_step_failed: restore the package index reach, gate cache or route;
+    gate_index_unreachable: restore the host''s reach to the package index (its proxy or network);
+    gate_execution_failed or gate_step_failed: restore the gate cache or route;
     credential_(outcome):(reason): fix the GitHub App grants or route list, or restore its key; any
     other text: read the item''s last ledger entry and restore the failing step.'
 praxis-lane-spent-no-landing:

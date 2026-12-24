@@ -8,6 +8,9 @@ import socket
 import subprocess
 import sys
 import tarfile
+import urllib.error
+from datetime import UTC, datetime
+from email.message import Message
 from pathlib import Path
 from typing import Any, cast
 
@@ -29,6 +32,7 @@ from praxis.process import (
     CommandFailed,
     GateCouldNotRun,
     failure_summary,
+    runner_fault,
 )
 from praxis.records import HOST_CONFIG, GateVerdict
 from praxis.run import Runner
@@ -90,11 +94,12 @@ CALC_REPO = {"pyproject.toml": PYPROJECT, "calc.py": CALC, "test_calc.py": TEST_
 
 
 def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, install: int = 0,
-            python: str = f'exec {sys.executable} "$@"') -> Path:
+            python: str = f'exec {sys.executable} "$@"',
+            stderr: str = "error: Failed to fetch: https://pypi.example.invalid/simple/calc/") -> Path:
     """The release's uv, ruff and basedpyright (`process.release_tools`): a uv whose `venv` makes
-    an environment running `python`, whose online `pip install` exits `install`, and which logs each
-    call made outside the sandbox (inside, the log is not mounted); the real ruff and basedpyright.
-    Returns the log."""
+    an environment running `python`, whose online `pip install` exits `install` writing `stderr`,
+    and which logs each call made outside the sandbox (inside, the log is not mounted); the real
+    ruff and basedpyright. Returns the log."""
     bin_dir = tmp_path / "release"
     bin_dir.mkdir()
     log = tmp_path / "uv.log"
@@ -113,7 +118,7 @@ def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, install: int = 0
         "    python.chmod(0o755)\n"
         "    sys.exit(0)\n"
         f"if {install}:\n"
-        "    print('error: Failed to fetch: https://pypi.example.invalid/simple/calc/', file=sys.stderr)\n"
+        f"    print({stderr!r}, file=sys.stderr)\n"
         f"sys.exit({install})\n")
     (bin_dir / "uv").chmod(0o755)
     for tool in ("ruff", "basedpyright"):
@@ -191,6 +196,94 @@ def test_a_gate_environment_failure_holds_the_item_uncounted(
     assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
     assert not ledger_module.retry_spent([{"stage": "needs_fix", "reason": reason}] * 3)
     assert [row["verdict"] for row in spooled(tmp_path)] == ["no-verdict"]
+
+
+#: uv 0.11's own output for each failure class, as probed against a local index (a server that never
+#: answers, one answering 503 or 429, a closed port; a missing version, a missing package).
+UV_TIMEOUT = ("error: Request failed after 3 retries in 30.2s\n"
+              "  Caused by: Failed to fetch: `https://pypi.example.invalid/simple/calc/`\n"
+              "  Caused by: error sending request for url (https://pypi.example.invalid/simple/calc/)\n"
+              "  Caused by: operation timed out")
+UV_UNREACHABLE = (
+    UV_TIMEOUT,
+    "error: Failed to fetch: `https://pypi.example.invalid/simple/calc/`\n"
+    "  Caused by: HTTP status server error (503 Service Unavailable) for url (https://pypi.example.invalid/)",
+    "error: Failed to fetch: `https://pypi.example.invalid/simple/calc/`\n"
+    "  Caused by: HTTP status client error (429 Too Many Requests) for url (https://pypi.example.invalid/)",
+    "error: Failed to fetch: `https://pypi.example.invalid/simple/calc/`\n"
+    "  Caused by: error sending request for url (https://pypi.example.invalid/simple/calc/)\n"
+    "  Caused by: client error (Connect)\n  Caused by: tcp connect error\n"
+    "  Caused by: Connection refused (os error 111)",
+)
+UV_UNRESOLVABLE = (
+    "  x No solution found when resolving dependencies:\n"
+    "  `-> Because there is no version of calc-dep==999.0 and you require calc-dep==999.0,\n"
+    "      we can conclude that your requirements are unsatisfiable.",
+    "  x No solution found when resolving dependencies:\n"
+    "  `-> Because calc-dep was not found in the package registry and you require calc-dep,\n"
+    "      we can conclude that your requirements are unsatisfiable.",
+)
+
+
+@needs_bwrap
+def test_a_package_index_timeout_is_a_runner_fault_never_a_stop(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        repository: Repository) -> None:
+    """2026-12-24: an item was parked only because the gate's networked install timed out fetching from
+    the package index. An index that times out, refuses or drops the connection, or answers 5xx or 429
+    is the host's or the network's (`gate.install_failure`, `gate_index_unreachable`): the gate could
+    not run, a runner fault (`process.runner_fault`), uncounted however often it recurs, backed off,
+    and never a finding for the drafter."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch, install=2, stderr=UV_TIMEOUT)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 2
+    out = capsys.readouterr().out
+    document = json.loads(out)
+    assert (document["could_not_run"], document["reason_code"]) == ("tests", "gate_index_unreachable")
+    assert "package index could not be reached" in document["reason"] and "timed out" in document["reason"]
+    adapter, checkout, _ = repository
+    route = {"check": [sys.executable, "-c", f"import sys; print({out.strip()!r}); sys.exit(2)"]}
+    with pytest.raises(GateCouldNotRun) as held:
+        adapter.gate(route, base, "0" * 40, checkout)
+    assert held.value.reason_code == "gate_index_unreachable" and runner_fault(held.value)
+    reason = f"check: {failure_summary(held.value)}"
+    assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
+    history = [{"stage": "needs_fix", "reason": reason, "at": "2026-12-24T00:00:00+00:00"}] * 3
+    assert not ledger_module.retry_spent(history)
+    hold = ledger_module.backoff(history, datetime(2026, 12, 24, tzinfo=UTC), "", {})
+    assert hold is not None and hold["streak"] == 3
+    for output in UV_UNREACHABLE:
+        found = gate.install_failure(output)
+        assert isinstance(found, gate.GateCouldNotRun) and found.reason_code == "gate_index_unreachable"
+    timed_out = gate.install_failure("", timed_out=True)
+    assert isinstance(timed_out, gate.GateCouldNotRun) and timed_out.reason_code == "gate_index_unreachable"
+    assert all(gate.unreachable(exc) for exc in (
+        TimeoutError(), ConnectionResetError(), urllib.error.URLError(TimeoutError()),
+        urllib.error.HTTPError("https://example.invalid/a.tar.gz", 503, "", Message(), None),
+        urllib.error.HTTPError("https://example.invalid/a.tar.gz", 429, "", Message(), None)))
+    assert not any(gate.unreachable(exc) for exc in (
+        urllib.error.HTTPError("https://example.invalid/a.tar.gz", 404, "", Message(), None),
+        urllib.error.URLError("redirect to a non-https URL refused: 302"), ValueError()))
+
+
+@needs_bwrap
+def test_a_missing_package_version_stays_the_drafts_fault(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A package or version the reachable index does not have, or requirements that conflict, is the
+    draft's (`gate.UNRESOLVABLE`): red, with uv's account for the writer to repair, counted like any
+    red check; never a runner fault the item could retry forever uncounted."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch, install=1, stderr=UV_UNRESOLVABLE[0])
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 1
+    document = emitted(capsys)
+    assert (document["failed_step"], document["failing"]) == ("tests", ["dependency data"])
+    assert "do not resolve" in document["detail"] and "calc-dep==999.0" in document["detail"]
+    for output in UV_UNRESOLVABLE:
+        assert isinstance(gate.install_failure(output), gate.DependencyRefused)
+    other = gate.install_failure("error: uv crashed")
+    assert isinstance(other, gate.GateCouldNotRun) and other.reason_code == "gate_step_failed"
 
 
 @needs_bwrap

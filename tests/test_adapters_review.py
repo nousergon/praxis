@@ -636,6 +636,8 @@ def test_a_reproduction_the_gate_could_not_run_is_the_runners_not_a_refutation(
         gate = [sys.executable, "-c", "import sys; sys.exit(1)"]
     result = reviewed(repository, monkeypatch, [FAILING_TEST], gate)
     assert result["invalid_verdict"]["code"] == "reproduction_could_not_run"
+    # The gate's own reason code rides on the refusal: it decides whether the fault was the host's.
+    assert result["invalid_verdict"]["gate_reason_code"] == ("gate_step_failed" if status else None)
 
 
 def test_a_finding_on_a_test_file_without_a_reproduce_node_is_refused() -> None:
