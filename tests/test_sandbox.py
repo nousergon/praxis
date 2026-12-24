@@ -296,8 +296,7 @@ def test_spool_preserves_exact_wire_keys_and_unknown_counts(tmp_path: Path) -> N
         "image_id": "sha256:built", "engine": "podman", "verdict": "red", "seconds": 12.5,
         "failing": ["test_x.py::test_y"], "harness": "", "queue_seconds": None, "placement": "",
         "tests_collected": 3, "tests_passed": None, "covered_statements": None, "statements": None,
-        "covered_branches": 1, "branches": 2, "install_seconds": None, "ruff_seconds": None,
-        "basedpyright_seconds": None, "pytest_seconds": None, "environment_reused": None,
+        "covered_branches": 1, "branches": 2,
     }
     assert path.name == "known-id.json"
     assert path.read_text() == json.dumps(expected, sort_keys=True) + "\n"

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 from praxis.chat import RequestTooLarge, SpendLineReached
 from praxis.credit import CreditClosed
 from praxis.ledger import SPEND_LINE_STOP, SPEND_SHARE_WAIT
+from praxis.records import GATE_PHASES
 
 if TYPE_CHECKING:
     from praxis.records import GatePhases
@@ -53,9 +54,8 @@ class StepTimes:
     gate_wait: float = 0.0
     gate_run: float = 0.0
     #: The gate runs' own phases (`records.GatePhases`), parts of `gate_run`: by phase, its seconds
-    #: summed over the step's runs; and how many runs reused their dependency environment.
+    #: summed over the step's runs.
     gate_phases: dict[str, float] = field(default_factory=dict[str, float])
-    gate_reused: int = 0
     tools: dict[str, float] = field(default_factory=dict[str, float])
     compaction: float = 0.0
     close: float = 0.0
@@ -65,11 +65,10 @@ class StepTimes:
 
     def phased(self, phases: GatePhases) -> None:
         """Add one gate run's phases (`records.GatePhases`)."""
-        for name in ("install", "ruff", "basedpyright", "pytest"):
+        for name in GATE_PHASES:
             seconds = getattr(phases, f"{name}_s")
             if seconds is not None:
                 self.gate_phases[name] = self.gate_phases.get(name, 0.0) + seconds
-        self.gate_reused += phases.environment_reused is True
 
     def tool(self, name: str, seconds: float) -> None:
         self.tools[name] = self.tools.get(name, 0.0) + seconds
@@ -84,8 +83,7 @@ class StepTimes:
                  f"checks_n={self.checks}", f"checks_reused={self.checks_reused}",
                  f"checks_wait_s={self.gate_wait:.0f}", f"checks_run_s={self.gate_run:.0f}",
                  *(f"checks_{name}_s={self.gate_phases.get(name, 0.0):.0f}"
-                   for name in ("install", "ruff", "basedpyright", "pytest")),
-                 f"checks_env_reused={self.gate_reused}",
+                   for name in GATE_PHASES),
                  f"tools_other_s={sum(self.tools.values()):.0f}",
                  *(f"{name}_s={seconds:.0f}" for name, seconds in sorted(self.tools.items())),
                  f"compact_s={self.compaction:.0f}", f"close_s={self.close:.0f}",

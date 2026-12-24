@@ -41,8 +41,7 @@ from praxis.run import Runner
 COLUMNS = ("run_id", "observed_at", "repo", "commit_sha", "base_sha", "environment", "image_input_digest",
            "image_id", "engine", "verdict", "seconds", "failing", "harness", "queue_seconds", "placement",
            "tests_collected", "tests_passed", "covered_statements", "statements", "covered_branches",
-           "branches", "install_seconds", "ruff_seconds", "basedpyright_seconds", "pytest_seconds",
-           "environment_reused")
+           "branches")
 
 
 def git(repo: Path, *args: str) -> str:
@@ -117,7 +116,6 @@ def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, install: int = 0
         "    python.parent.mkdir(parents=True)\n"
         f"    python.write_text('#!/bin/sh\\n' + {python!r} + '\\n')\n"
         "    python.chmod(0o755)\n"
-        "    (python.parent.parent / 'lib' / 'python3.12' / 'site-packages').mkdir(parents=True)\n"
         "    sys.exit(0)\n"
         f"if {install}:\n"
         f"    print({stderr!r}, file=sys.stderr)\n"
@@ -355,9 +353,8 @@ def test_a_draft_that_passes_the_repos_own_checks_proceeds(
     document = emitted(capsys)
     # The record a review reads: every test in these modules passed at this head.
     assert (document["steps"], document["tests"]) == (["publication", "tests"], ["test_calc.py"])
-    venv, environment, install = calls(log)
+    venv, install = calls(log)
     assert venv[:5] == ["venv", "--quiet", "--no-config", "--python", "3.12"]
-    assert environment[:4] == ["venv", "--quiet", "--no-config", "--relocatable"]
     assert install[:5] == ["pip", "install", "--quiet", "--no-config", "--no-build"]
     assert install[5:7] == ["--default-index", gate.PYPI]
     assert install[-2:] == ["pytest", "setuptools>=40.8.0"]
@@ -754,10 +751,10 @@ def test_a_routes_extras_are_installed_with_the_draft(
     monkeypatch.chdir(repo)
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"], "extras": ["dev", "typing"]}, base) == 0
     capsys.readouterr()
-    assert {"pytest", "types-pyyaml"} <= set(calls(log)[2])
+    assert {"pytest", "types-pyyaml"} <= set(calls(log)[1])
     log.unlink()
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"], "extras": ["typing"]}, base) == 0
-    install = calls(log)[2]
+    install = calls(log)[1]
     assert "types-pyyaml" in install and "pytest" not in install
 
 
@@ -857,7 +854,8 @@ def test_permit_wait_expired_gate_never_starts_and_spools_its_wait_as_a_could_no
     assert (row["verdict"], row["harness"].split(":")[0]) == ("no-verdict", "gate_permit_wait_expired")
     assert row["queue_seconds"] >= 1
     assert run_gate(tmp_path, "example/ops", {"steps": ["credentials"]}, base, **settings) == 0
-    assert capsys.readouterr().err.splitlines()[-1] == GATE_STARTED
+    err = capsys.readouterr().err.splitlines()
+    assert GATE_STARTED in err and '"step": "gate_run"' in err[-1]  # its start, then its one phase line
     clock = [0.0]
     with (gate.permit(tmp_path / "p", 1, 60), pytest.raises(gate.PermitWaitExpired, match="waited 60s"),
           gate.permit(tmp_path / "p", 1, 60, clock=lambda: clock[0],
@@ -929,9 +927,9 @@ def test_a_spooled_gate_run_is_stored_once_and_a_store_failure_never_stops_the_r
     ledger.execute("DROP TABLE IF EXISTS test_gate_runs")
     runner.store_gate_runs()
     assert path.exists() and '"step": "store", "outcome": "UndefinedTable"' in capsys.readouterr().err
-    types = dict.fromkeys(COLUMNS[15:21], "integer") | dict.fromkeys(COLUMNS[21:25], "double precision") | {
+    types = dict.fromkeys(COLUMNS[15:], "integer") | {
         "observed_at": "timestamptz", "failing": "jsonb", "seconds": "double precision",
-        "queue_seconds": "double precision", "environment_reused": "boolean"}
+        "queue_seconds": "double precision"}
     ledger.execute("CREATE TABLE test_gate_runs (run_id text PRIMARY KEY, "
                    + ", ".join(f"{c} {types.get(c, 'text')}" for c in COLUMNS[1:]) + ")")
     runner.store_gate_runs()
@@ -1051,145 +1049,25 @@ def test_a_signed_source_url_never_reaches_a_finding_with_its_signature() -> Non
     assert not any(part in str(malformed.value) for part in ("secret", "TOKEN42"))
 
 
-def environments(tmp_path: Path) -> list[Path]:
-    """The gate cache's published dependency environments (`gate.ENVIRONMENTS`)."""
-    root = tmp_path / "state" / host.GATE_CACHE / gate.ENVIRONMENTS
-    listed = root.iterdir() if root.is_dir() else iter(())
-    return sorted(p for p in listed if not p.name.startswith(gate.BUILD_PREFIX))
-
-
-def relocatable(log: Path) -> list[list[str]]:
-    """The dependency environment builds a run made: its `uv venv --relocatable` calls."""
-    return [call for call in calls(log) if "--relocatable" in call]
-
-
 @needs_bwrap
 def test_a_gate_runs_phases_sum_to_at_most_its_seconds(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """2026-12-24: gate runs doubled from a 17 s to a 35 s median under load, and no record said
-    whether install, ruff, basedpyright or pytest took it. Each run's document and its
-    `test_gate_runs` row carry its phases, which are parts of the run: never more than its seconds
-    less its permit wait."""
+    whether install, ruff, basedpyright or pytest took it. Each run's document carries its phases,
+    which are parts of the run: never more than its seconds less its permit wait; and its one
+    `gate_run` line on stderr, keyed by its row's run id, shows them in the host's journal."""
     repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
     release(tmp_path, monkeypatch)
     monkeypatch.chdir(repo)
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
-    phases = emitted(capsys)["phases"]
-    assert phases["environment_reused"] is False
+    captured = capsys.readouterr()
+    phases = json.loads(captured.out)["phases"]
     spent = [phases[f"{name}_s"] for name in ("install", "ruff", "basedpyright", "pytest")]
     assert all(isinstance(seconds, float) and seconds > 0 for seconds in spent), phases
     [row] = spooled(tmp_path)
-    assert [row[f"{name}_seconds"] for name in ("install", "ruff", "basedpyright", "pytest")] == [
-        round(seconds, 1) for seconds in spent]
-    assert row["environment_reused"] is False
     assert sum(spent) <= row["seconds"] - row["queue_seconds"] + 0.1
-
-
-@needs_bwrap
-def test_a_changed_pyproject_misses_the_reused_environment(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    """A second run on the same dependency declarations reuses the environment the first built and
-    reinstalls only the draft; a draft that changes `pyproject.toml` gets a new one, built as fresh."""
-    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return b + a\n"})
-    log = release(tmp_path, monkeypatch)
-    monkeypatch.chdir(repo)
-    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 0
-    assert emitted(capsys)["phases"]["environment_reused"] is False and len(relocatable(log)) == 1
-    (repo / "calc.py").write_text("def add(a, b):\n    return a + b + 0\n")
-    git(repo, "commit", "-qam", "again")
-    log.unlink()
-    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 0
-    assert emitted(capsys)["phases"]["environment_reused"] is True
-    assert not relocatable(log) and not any("--no-build" in call for call in calls(log))
-    (repo / "pyproject.toml").write_text(PYPROJECT.replace('dev = ["pytest"]', 'dev = ["pytest", "six"]'))
-    git(repo, "commit", "-qam", "dependency")
-    log.unlink()
-    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 0
-    assert emitted(capsys)["phases"]["environment_reused"] is False
-    [build] = relocatable(log)
-    assert "six" in calls(log)[calls(log).index(build) + 1] and len(environments(tmp_path)) == 2
-
-
-@needs_bwrap
-def test_a_changed_python_version_misses_the_reused_environment(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    """An environment is the exact Python it was built on: the same declarations on another Python
-    version (a host upgrade in place, a newer fetched patch) build a new one."""
-    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return b + a\n"})
-    release(tmp_path, monkeypatch)
-    monkeypatch.chdir(repo)
-    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 0
-    assert emitted(capsys)["phases"]["environment_reused"] is False
-    (tmp_path / "release").rename(tmp_path / "old-release")
-    (tmp_path / "uv.log").unlink()
-    upgraded = (f'if [ "$1" = -I ]; then echo {sys.executable}; echo "3.99.1 (upgraded)"; exit 0; fi\n'
-                f'exec {sys.executable} "$@"')
-    log = release(tmp_path, monkeypatch, python=upgraded)
-    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 0
-    assert emitted(capsys)["phases"]["environment_reused"] is False
-    assert len(relocatable(log)) == 1 and len(environments(tmp_path)) == 2
-
-
-@needs_bwrap
-def test_a_partial_environment_build_is_never_reused(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    """A build that fails leaves nothing behind, and a directory at an environment's key without its
-    completion marker (a build killed between its install and its marker, an older layout) is
-    rebuilt, never used."""
-    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return b + a\n"})
-    release(tmp_path, monkeypatch, install=1)
-    monkeypatch.chdir(repo)
-    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 2
-    assert emitted(capsys)["phases"]["environment_reused"] is None
-    root = tmp_path / "state" / host.GATE_CACHE / gate.ENVIRONMENTS
-    assert not list(root.iterdir())
-    (tmp_path / "release").rename(tmp_path / "old-release")
-    log = release(tmp_path, monkeypatch)
-    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 0
-    capsys.readouterr()
-    [built] = environments(tmp_path)
-    (built / gate.COMPLETE).unlink()
-    log.unlink()
-    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 0
-    assert emitted(capsys)["phases"]["environment_reused"] is False and len(relocatable(log)) == 1
-    assert environments(tmp_path) == [built] and gate.reusable(built, built.name)
-    assert [p.name.startswith(gate.BUILD_PREFIX + "stale-") for p in root.iterdir()].count(True) == 1
-
-
-@needs_bwrap
-def test_reuse_installs_the_drafts_own_changed_code(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    """A reused environment holds the dependencies only: each run builds the draft itself into its
-    own virtualenv, so a run never tests an earlier draft's code. The package is importable only as
-    installed (a `src` layout), so a stale install fails the second run; a dependency's script on
-    PATH runs the run's own interpreter, as in a fresh install. Real uv against the index."""
-    pyproject = ('[project]\nname = "calc"\nversion = "0"\n'
-                 '[project.optional-dependencies]\ndev = ["pytest"]\n'
-                 '[build-system]\nrequires = ["setuptools>=61"]\nbuild-backend = "setuptools.build_meta"\n'
-                 '[tool.setuptools.packages.find]\nwhere = ["src"]\n')
-    test = ("import os\nimport shutil\nimport sys\n\nfrom calc import VALUE\n\n\ndef test_value():\n"
-            "    assert VALUE == {}\n\n\ndef test_a_dependencys_script_runs_this_interpreter():\n"
-            "    script = shutil.which('pytest')\n"
-            "    assert script\n"
-            "    assert os.path.dirname(os.path.realpath(script)) == os.path.dirname(sys.executable)\n")
-    repo, base = fixture_repo(tmp_path, {"pyproject.toml": pyproject, "src/calc/__init__.py": "VALUE = 0\n",
-                                         "tests/test_calc.py": test.format(0)},
-                              {"src/calc/__init__.py": "VALUE = 1\n", "tests/test_calc.py": test.format(1)})
-    monkeypatch.delenv("UV_DEFAULT_INDEX", raising=False)
-    monkeypatch.delenv("UV_INDEX_URL", raising=False)
-    tools = {"uv": Path(sys.executable).parent / "uv"}
-    command: list[str] = []
-    monkeypatch.setattr(gate, "release_tools", lambda: (tools, command))
-    monkeypatch.chdir(repo)
-    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 0
-    assert emitted(capsys)["phases"]["environment_reused"] is False
-    for name, text in (("src/calc/__init__.py", "VALUE = 2\n"), ("tests/test_calc.py", test.format(2))):
-        (repo / name).write_text(text)
-    git(repo, "commit", "-qam", "two")
-    status = run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base)
-    document = emitted(capsys)
-    assert (status, document["phases"]["environment_reused"]) == (0, True), document
-    (repo / "tests/test_calc.py").write_text(test.format(1))
-    git(repo, "commit", "-qam", "stale")
-    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
-    assert emitted(capsys)["failing"] == ["pytest"]
+    [line] = [json.loads(text) for text in captured.err.splitlines() if '"step": "gate_run"' in text]
+    assert (line["run_id"], line["source"]) == (row["run_id"], "praxis-gate")
+    logged = dict(pair.split("=") for pair in line["outcome"].split())
+    assert logged["outcome"] == "red" and logged["install_s"] == f"{phases['install_s']:.1f}"
+    assert {"ruff_s", "basedpyright_s", "pytest_s", "run_s", "wait_s"} <= logged.keys()

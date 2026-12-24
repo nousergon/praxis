@@ -460,17 +460,18 @@ Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 class GatePhases(BaseModel):
     """Where a landing gate run's seconds went once it held its host permit (the wait is the run
-    record's `queue_seconds`): the draft's environment (`install_s`: its virtualenv, a reused or new
-    dependency environment, and the draft built into it), and each check by name. A phase that did
-    not run is null. `environment_reused` says whether the dependency environment was a reused one
-    (`gate.GateRunner.install`), null when none was made. The phases are parts of the run, so their
+    record's `queue_seconds`): the draft's environment (`install_s`, `gate.GateRunner.install`) and
+    each check by name. A phase that did not run is null. The phases are parts of the run, so their
     sum never exceeds it (2026-12-24: runs doubled under load and no record said which part)."""
     model_config = CONTRACT
     install_s: Seconds | None = None
     ruff_s: Seconds | None = None
     basedpyright_s: Seconds | None = None
     pytest_s: Seconds | None = None
-    environment_reused: bool | None = None
+
+
+#: A gate run's phases, in run order: each is `GatePhases.<name>_s`.
+GATE_PHASES = ("install", "ruff", "basedpyright", "pytest")
 
 
 class GateVerdict(BaseModel):

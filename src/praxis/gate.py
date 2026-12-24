@@ -15,15 +15,15 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import time
 import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager, redirect_stdout, suppress
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
@@ -31,11 +31,12 @@ from time import monotonic, sleep
 from typing import IO, TYPE_CHECKING, Protocol, cast
 from xml.etree import ElementTree
 
+from nousergon_lib.agent_heartbeat import log
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from pydantic import TypeAdapter, ValidationError
 
-from praxis import __version__, publication, sandbox
+from praxis import publication, sandbox
 from praxis.process import (
     GATE_NOT_STARTED,
     GATE_STARTED,
@@ -45,7 +46,7 @@ from praxis.process import (
     masked,
     release_tools,
 )
-from praxis.records import GATE_DOCUMENT, GateHost, json_sequence
+from praxis.records import GATE_DOCUMENT, GATE_PHASES, GateHost, json_sequence
 
 if TYPE_CHECKING:
     from praxis.records import GateReasonCode
@@ -820,10 +821,8 @@ class GateRunner:
     regenerated: Path | None = None
     changed_paths: ChangedPaths = field(default=changed_paths)
     fetch: Callable[[str], bytes] = field(default=lambda url: fetch(url))
-    #: The run's seconds by phase and whether its environment was reused (`records.GatePhases`).
+    #: The run's seconds by phase (`records.GatePhases`), each written as its phase ends.
     phases: Json = field(default_factory=dict[str, object])
-    #: The dependency environment the run's virtualenv layers over, once `install` has one.
-    shared: Path | None = field(default=None, init=False)
 
     def refuse_runtime_download(self, name: str, text: str) -> None:
         if url := runtime_download_url(text):
@@ -904,9 +903,8 @@ class GateRunner:
         return red("tests", "the named tests fail at this head", failing) if failing else passed(["tests"])
 
     def readable(self, interpreter: Path) -> list[Path]:
-        """What a sandboxed command reads beyond the system directories: the release (its tools),
-        each installation on the virtualenv interpreter's chain of links, and the dependency
-        environment the run's virtualenv layers over (`install`), read only."""
+        """What a sandboxed command reads beyond the system directories: the release (its tools)
+        and each installation on the virtualenv interpreter's chain of links."""
         paths = {Path(sys.prefix).resolve(), *(tool.resolve() for tool in self.tools.values())}
         link = interpreter
         for _ in range(MAX_LINKS):
@@ -915,125 +913,64 @@ class GateRunner:
             link = link.parent / os.readlink(link)
             paths.add(link.parent.parent)
         paths.add(interpreter.resolve().parent.parent)
-        if self.shared is not None:
-            paths.add(self.shared)
         return sorted(p for p in paths if not any(p.is_relative_to(d) for d in SYSTEM_DIRS))
 
     def install(self, venv: Path, repository: Declared, extras: Sequence[str] = DEFAULT_EXTRAS) -> Path:
         """The draft installed into a new virtualenv at `venv` on the base's declared Python ("" for
-        uv's choice); returns its interpreter. The draft's dependencies are a separate environment
-        under `ENVIRONMENTS`, reused across runs as uv and nox reuse one (`reusable`): keyed by
-        everything its install reads (`environment_key`), built once (`build`), and layered under
-        `venv` read only (`OVERLAY`), so no run's code can change what a later run gets. The draft
-        alone is then built offline inside the sandbox into `venv`, exactly as a fresh install builds
-        it. Dependency data the gate will not fetch, or that does not resolve, raises
+        uv's choice); returns its interpreter. Outside the sandbox, with the index and a fixed resolver
+        configuration (`--no-config`, the operator's index), only what executes nothing: wheels for
+        every index requirement (`--no-build`), and each pinned source archive downloaded and
+        hash-checked (`fetch_plan`, which judges a failed fetch by whether the base declares
+        its URL). Inside it, offline, the archives and the draft are built and
+        installed. Dependency data the gate will not fetch, or that does not resolve, raises
         `DependencyRefused`; an unreachable index is the host's (`install_failure`); anything else
         that fails is the runner's."""
         try:
-            text = (Path.cwd() / "pyproject.toml").read_bytes()
-            project = tomllib.loads(text.decode())
+            project = tomllib.loads((Path.cwd() / "pyproject.toml").read_text())
         except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
             raise GateCouldNotRun("the draft has no readable pyproject.toml to install", "gate_step_failed",
                                   step="tests") from exc
-        interpreter = venv / "bin" / "python"
-        self.outside([str(self.tools["uv"]), "venv", "--quiet", "--no-config",
-                      *(["--python", repository.python] if repository.python else []), str(venv)])
-        key = environment_key(text, extras, python_identity(venv), __version__, time.strftime("%Y-%m-%d",
-                                                                                                time.gmtime()))
-        shared = self.cache / ENVIRONMENTS / key
-        reused = reusable(shared, key)
-        if reused:
-            with suppress(OSError):  # its age is its last use (`retention.gate_cache`)
-                os.utime(shared)
-        else:
-            self.build(shared, key, project, interpreter, repository, extras)
-        self.phases["environment_reused"] = reused
-        self.shared = shared
-        overlay = f"import site; site.addsitedir({str(site_packages(shared))!r})\n"
-        (site_packages(venv) / OVERLAY).write_text(overlay)
-        expose(shared / "bin", venv / "bin")
-        self.inside(venv, interpreter, [str(self.tools["uv"].resolve()), "pip", "install", "--quiet",
-                                        "--offline", "--no-deps", "--no-build-isolation", "--python",
-                                        str(interpreter), "."],
-                    timeout=INSTALL_SECONDS, name="the draft could not be built offline",
-                    environment_only=True)
-        return interpreter
-
-    def outside(self, argv: list[str]) -> None:
-        """One networked install command, outside the sandbox: it runs no code from the draft or its
-        dependencies (`install_failure` judges its failure)."""
+        index, archives = fetch_plan(project, venv.parent / "sources", self.fetch, extras, repository.sources)
         env = {**child_environment(INDEX_ENVIRONMENT), "UV_CACHE_DIR": str(self.cache / UV_CACHE),
                "UV_PYTHON_INSTALL_DIR": str(self.cache / PYTHON_INSTALLS)}
-        try:
-            made = subprocess.run(argv, capture_output=True, text=True, timeout=INSTALL_SECONDS,
-                                  check=False, env=env, cwd=self.cache)
-        except subprocess.TimeoutExpired as exc:
-            raise install_failure("", timed_out=True) from exc
-        except OSError as exc:
-            raise GateCouldNotRun(f"the draft's environment could not be installed: {type(exc).__name__}",
-                                  "gate_step_failed", step="tests") from exc
-        if made.returncode:
-            raise install_failure(made.stderr + made.stdout)
-
-    def build(self, shared: Path, key: str, project: Json, interpreter: Path, repository: Declared,
-              extras: Sequence[str]) -> None:
-        """The draft's dependency environment, built as the fresh install did and published at
-        `shared` in one `rename(2)`: in a staging directory beside it, a relocatable virtualenv on
-        the run's own Python (`interpreter`'s); outside the sandbox, with a fixed resolver
-        configuration (`--no-config`, the operator's index), only what executes nothing: wheels for
-        every index requirement (`--no-build`), and each pinned source archive downloaded and
-        hash-checked (`fetch_plan`, which judges a failed fetch by whether the base declares its
-        URL); inside it, offline, the archives built. Its completion marker (`COMPLETE`) is written
-        last. A directory at `shared` without one (a partial build, an older layout) is set aside
-        first; one another gate published in between is kept and used. Nothing of the draft is in
-        it: the draft is the run's own (`install`)."""
-        envs = shared.parent
-        envs.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix=BUILD_PREFIX, dir=envs))
-        try:
-            index, archives = fetch_plan(project, staging / "sources", self.fetch, extras, repository.sources)
-            target = staging / "venv"
-            uv = self.tools["uv"]
-            self.outside([str(uv), "venv", "--quiet", "--no-config", "--relocatable", "--python",
-                          str(interpreter.resolve()), str(target)])
-            if python_identity(target) != python_identity(interpreter.parent.parent):
-                raise GateCouldNotRun("the dependency environment resolved another Python than the run's",
-                                      "gate_step_failed", step="tests")
-            if index:
-                default_index = os.environ.get("UV_DEFAULT_INDEX") or os.environ.get("UV_INDEX_URL") or PYPI
-                self.outside([str(uv), "pip", "install", "--quiet", "--no-config", "--no-build",
-                              "--default-index", default_index, "--python", str(target / "bin" / "python"),
-                              *index])
-            if archives:
-                self.inside(target, target / "bin" / "python",
-                            [str(uv.resolve()), "pip", "install", "--quiet", "--offline", "--no-deps",
-                             "--no-build-isolation", "--python", str(target / "bin" / "python"),
-                             *map(str, archives)],
-                            timeout=INSTALL_SECONDS, environment_only=True, readable=[staging / "sources"],
-                            name="the draft's source dependencies could not be built offline")
-            shutil.rmtree(staging / "sources", ignore_errors=True)
-            (target / COMPLETE).write_text(key + "\n")
-            if shared.exists() and not reusable(shared, key):
-                shared.rename(envs / f"{BUILD_PREFIX}stale-{time.time_ns()}")
+        default_index = os.environ.get("UV_DEFAULT_INDEX") or os.environ.get("UV_INDEX_URL") or PYPI
+        interpreter = venv / "bin" / "python"
+        uv = self.tools["uv"]
+        python = repository.python
+        outside = [[str(uv), "venv", "--quiet", "--no-config", *(["--python", python] if python else []),
+                    str(venv)]]
+        if index:
+            outside.append([str(uv), "pip", "install", "--quiet", "--no-config", "--no-build",
+                            "--default-index", default_index, "--python", str(interpreter), *index])
+        for argv in outside:
             try:
-                target.rename(shared)
-            except OSError:
-                if not reusable(shared, key):
-                    raise
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
+                made = subprocess.run(argv, capture_output=True, text=True, timeout=INSTALL_SECONDS,
+                                      check=False, env=env, cwd=self.cache)
+            except subprocess.TimeoutExpired as exc:
+                raise install_failure("", timed_out=True) from exc
+            except OSError as exc:
+                raise GateCouldNotRun(f"the draft's environment could not be installed: {type(exc).__name__}",
+                                      "gate_step_failed", step="tests") from exc
+            if made.returncode:
+                raise install_failure(made.stderr + made.stdout)
+        build_offline = [str(uv.resolve()), "pip", "install", "--quiet", "--offline", "--no-deps",
+                         "--no-build-isolation", "--python", str(interpreter), *map(str, archives), "."]
+        self.inside(venv, interpreter, build_offline, timeout=INSTALL_SECONDS,
+                    name="the draft could not be built offline", environment_only=True)
+        return interpreter
 
     def inside(self, venv: Path, interpreter: Path, argv: list[str], *, timeout: int, name: str,
-               environment_only: bool = False, readable: Sequence[Path] = (),
+               environment_only: bool = False,
                ) -> tuple[subprocess.CompletedProcess[str], int | None, int | None]:
-        """`argv` in the sandbox with only the draft's checkout and `venv` writable, and `readable`
-        beside what `readable` (the method) names. When `environment_only`, any failure is an
-        environment failure; else the caller judges it."""
+        """`argv` in the sandbox with only the draft's checkout and its virtualenv writable. When
+        `environment_only`, any failure is an environment failure; else the caller judges it."""
         env = {**SANDBOX_ENVIRONMENT, "VIRTUAL_ENV": str(venv),
                "PATH": f"{interpreter.parent}:/usr/local/bin:/usr/bin:/bin"}
         try:
+            sources = venv.parent / "sources"  # the fetched source archives (`fetch_plan`)
+            readable = [*self.readable(interpreter), *([sources] if sources.is_dir() else [])]
             ran = run_sandboxed(argv, timeout=timeout, cwd=Path.cwd(), writable=[Path.cwd(), venv],
-                                readable=[*self.readable(interpreter), *readable], env=env)
+                                readable=readable, env=env)
         except subprocess.TimeoutExpired as exc:
             raise GateCouldNotRun(f"{name} did not finish in {timeout}s", "gate_step_failed",
                                   step="tests") from exc
@@ -1117,87 +1054,11 @@ class GateRunner:
         return red("tests", "\n".join(f"== {check} ==\n{output[-share:]}" for check, output in found),
                    [check for check, _ in found])
 
+
 #: The `tests` step's cache layout under the gate's cache directory (`GateHost.cache`): uv's package
-#: cache, the Pythons uv fetches, each run's directory (its virtualenv), which a gate killed mid-run
-#: leaves behind, and the reusable dependency environments (`GateRunner.build`), each published
-#: complete, beside the staging directories a killed build leaves. `retention.gate_cache` bounds each.
-UV_CACHE, PYTHON_INSTALLS, RUN_PREFIX, ENVIRONMENTS, BUILD_PREFIX = "uv", "python", "venv-", "envs", ".build-"
-#: A dependency environment's completion marker, holding its key: written last, before it is
-#: published; a directory without it is never used (`reusable`).
-COMPLETE = ".praxis-complete"
-#: The `.pth` file in a run's virtualenv that adds its dependency environment's site-packages, the
-#: way pip's isolated build environment layers one (`site.addsitedir`, so that environment's own
-#: `.pth` files are processed too); the run's own site-packages comes first.
-OVERLAY = "praxis-gate-environment.pth"
-
-
-#: What `python_identity` asks a virtualenv's interpreter, isolated (`-I -S`: no site, no user or
-#: environment paths, so nothing installed in it runs): the real file of the Python it is made from
-#: and that Python's full version and build. A `pyvenv.cfg` names neither exactly (uv records a
-#: managed Python by its minor version's link).
-IDENTITY = "import os, sys; print(os.path.realpath(sys._base_executable)); print(sys.version)"
-
-
-def python_identity(venv: Path) -> tuple[str, str]:
-    """The exact Python a virtualenv runs (`IDENTITY`). Unreadable is a runner fault: without it no
-    environment can be matched to a run."""
-    try:
-        done = subprocess.run([str(venv / "bin" / "python"), "-I", "-S", "-c", IDENTITY], capture_output=True,
-                              text=True, timeout=60, check=False, env=child_environment())
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise GateCouldNotRun(f"the run's Python could not be identified: {type(exc).__name__}",
-                              "gate_step_failed", step="tests") from exc
-    lines = done.stdout.splitlines()
-    if done.returncode or len(lines) < 2:
-        raise GateCouldNotRun("the run's Python could not be identified: " + failure_tail(done.stderr),
-                              "gate_step_failed", step="tests")
-    return lines[0], "\n".join(lines[1:])
-
-
-def environment_key(pyproject: bytes, extras: Iterable[str], python: tuple[str, str], release: str,
-                    day: str) -> str:
-    """Pure. A dependency environment's key: everything its install reads (the draft's whole
-    `pyproject.toml`, the only file it reads, by SHA-256; the sorted extras; the exact Python;
-    Praxis's own release, which fixes uv and the install's rules) and the UTC `day`, so unpinned
-    requirements resolve afresh at least daily, as the fresh install they replace would."""
-    body = json.dumps({"pyproject": hashlib.sha256(pyproject).hexdigest(), "extras": sorted(set(extras)),
-                       "python": list(python), "release": release, "day": day}, sort_keys=True)
-    return hashlib.sha256(body.encode()).hexdigest()[:32]
-
-
-def reusable(shared: Path, key: str) -> bool:
-    """Whether the dependency environment at `shared` is complete for `key` (`COMPLETE`) and its
-    interpreter still resolves (a fetched Python retention removed leaves it dangling)."""
-    try:
-        return (shared / COMPLETE).read_text().strip() == key and os.path.exists(shared / "bin" / "python")
-    except (OSError, UnicodeError):
-        return False
-
-
-def expose(shared: Path, own: Path) -> None:
-    """Each executable of the dependency environment's `bin` in the run's own, as a fresh install
-    puts it there: a script copied, so its relocatable launcher (`uv venv --relocatable`: the
-    `python` beside the script's own path) runs the run's interpreter, which sees the draft; any
-    other file linked. What the run's virtualenv already has is kept."""
-    for entry in sorted(shared.iterdir()) if shared.is_dir() else ():
-        target = own / entry.name
-        if target.exists() or target.is_symlink() or not entry.is_file():
-            continue
-        with entry.open("rb") as stream:
-            script = stream.read(2) == b"#!"
-        if script:
-            shutil.copy2(entry, target)
-        else:
-            target.symlink_to(entry)
-
-
-def site_packages(venv: Path) -> Path:
-    """A virtualenv's one site-packages directory."""
-    found = sorted((venv / "lib").glob("python*/site-packages"))
-    if len(found) != 1:
-        raise GateCouldNotRun(f"the virtualenv has {len(found)} site-packages directories, not one",
-                              "gate_step_failed", step="tests")
-    return found[0]
+#: cache, the Pythons uv fetches, and each run's directory (its virtualenv and fetched sources),
+#: which a gate killed mid-run leaves behind. `retention.gate_cache` bounds each.
+UV_CACHE, PYTHON_INSTALLS, RUN_PREFIX = "uv", "python", "venv-"
 
 
 #: How often `idle` retries the slots it does not hold yet while it drains: far under a waiting
@@ -1336,11 +1197,10 @@ def unjudged(exc: Exception) -> Json:
 
 def run_record(
     document: Json, *, repo: str, head: str, base: str, seconds: float, queue_seconds: float | None,
-    placement: str,
+    placement: str, run_id: str | None = None,
 ) -> sandbox.RunRecord:
     """Pure but for the run id and clock. One gate run's `test_gate_runs` row (environment
-    `praxis`): the whole gate is one run, so its image columns are empty; its phase columns are the
-    document's `phases`."""
+    `praxis`): the whole gate is one run, so its image columns are empty."""
     outcome = str(document["outcome"])
     if outcome == "green":
         result: Json = {"failing": []}
@@ -1355,7 +1215,7 @@ def run_record(
                           seconds=round(seconds, 1), engine="")
     return sandbox.row(run, repo=repo.split("/")[-1], sha=head, base=base, environment="praxis",
                        queue_seconds=None if queue_seconds is None else round(queue_seconds, 1),
-                       placement=placement, phases=cast(Json, document.get("phases") or {}))
+                       placement=placement, run_id=run_id)
 
 
 def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenerated: Path | None = None,
@@ -1369,7 +1229,9 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
     it runs only those pytest nodes (`GateRunner.reproduce`) for a review step, which records the
     outcome itself, so no landing-gate row is spooled. With `regenerated`, the files the run
     regenerates are written there (`GateRunner.regenerated`). Every document a started gate emits
-    carries the run's `phases` (`records.GatePhases`), whatever its outcome."""
+    carries the run's `phases` (`records.GatePhases`), whatever its outcome, and the run writes one
+    `gate_run` line on stderr with them (`phase_fields`), keyed by its row's run id, so the host's
+    journal shows where a run's time went, a review's reproduction included."""
     started = monotonic()
     if not re.fullmatch("[0-9a-f]{40}", base):
         return no_verdict("gate", "the gate needs the exact base commit", "gate_execution_failed")
@@ -1387,8 +1249,12 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
             except Exception as exc:  # noqa: BLE001 - a gate that cannot run is a document, never red
                 found = unjudged(exc)
             document = finalized({**found, "phases": phases})
+            run_id = uuid.uuid4().hex
             if not reproduce:
-                spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=waited)
+                spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=waited,
+                      run_id=run_id)
+            log(run_id, "gate_run", phase_fields(document, seconds=monotonic() - started, waited=waited),
+                "praxis-gate")
     except PermitWaitExpired as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         document = no_verdict("gate permit", str(exc), "gate_permit_wait_expired")
@@ -1410,13 +1276,27 @@ def exit_status(document: Json) -> int:
     return OUTCOME_EXIT[str(document["outcome"])]
 
 
-def spool(document: Json, settings: GateHost, *, head: str, base: str, seconds: float, waited: float) -> None:
+def spool(document: Json, settings: GateHost, *, head: str, base: str, seconds: float, waited: float,
+          run_id: str | None = None) -> None:
     """Spool the run's row. Telemetry: a failure says so on stderr and never changes the verdict."""
     try:
         sandbox.spool(run_record(document, repo=settings.repo, head=head, base=base, seconds=seconds,
-                                 queue_seconds=waited, placement="box"), Path(settings.spool))
+                                 queue_seconds=waited, placement="box", run_id=run_id), Path(settings.spool))
     except (OSError, ValueError) as exc:
         print(f"praxis gate: test_gate_runs row not spooled ({type(exc).__name__})", file=sys.stderr)
+
+
+def phase_fields(document: Json, *, seconds: float, waited: float) -> str:
+    """Pure. A started gate run's `gate_run` line: its outcome, each phase's seconds
+    (`records.GatePhases`, `-` for one that did not run), its run's seconds and its permit wait,
+    in the `key=value` form of the draft step's line (`credit_tools.StepTimes.fields`)."""
+    phases = cast(Json, document.get("phases") or {})
+
+    def shown(value: object) -> str:
+        return f"{value:.1f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "-"
+    return " ".join([f"outcome={document['outcome']}",
+                     *(f"{name}_s={shown(phases.get(f'{name}_s'))}" for name in GATE_PHASES),
+                     f"run_s={seconds - waited:.1f}", f"wait_s={waited:.1f}"])
 
 
 def steps(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenerated: Path | None = None,

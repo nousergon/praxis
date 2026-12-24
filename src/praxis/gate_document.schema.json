@@ -18,7 +18,6 @@
           "$ref": "#/$defs/GatePhases",
           "default": {
             "basedpyright_s": null,
-            "environment_reused": null,
             "install_s": null,
             "pytest_s": null,
             "ruff_s": null
@@ -74,7 +73,6 @@
           "$ref": "#/$defs/GatePhases",
           "default": {
             "basedpyright_s": null,
-            "environment_reused": null,
             "install_s": null,
             "pytest_s": null,
             "ruff_s": null
@@ -114,7 +112,7 @@
     },
     "GatePhases": {
       "additionalProperties": false,
-      "description": "Where a landing gate run's seconds went once it held its host permit (the wait is the run\nrecord's `queue_seconds`): the draft's environment (`install_s`: its virtualenv, a reused or new\ndependency environment, and the draft built into it), and each check by name. A phase that did\nnot run is null. `environment_reused` says whether the dependency environment was a reused one\n(`gate.GateRunner.install`), null when none was made. The phases are parts of the run, so their\nsum never exceeds it (2026-12-24: runs doubled under load and no record said which part).",
+      "description": "Where a landing gate run's seconds went once it held its host permit (the wait is the run\nrecord's `queue_seconds`): the draft's environment (`install_s`, `gate.GateRunner.install`) and\neach check by name. A phase that did not run is null. The phases are parts of the run, so their\nsum never exceeds it (2026-12-24: runs doubled under load and no record said which part).",
       "properties": {
         "basedpyright_s": {
           "anyOf": [
@@ -128,18 +126,6 @@
           ],
           "default": null,
           "title": "Basedpyright S"
-        },
-        "environment_reused": {
-          "anyOf": [
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Environment Reused"
         },
         "install_s": {
           "anyOf": [
@@ -223,7 +209,6 @@
           "$ref": "#/$defs/GatePhases",
           "default": {
             "basedpyright_s": null,
-            "environment_reused": null,
             "install_s": null,
             "pytest_s": null,
             "ruff_s": null

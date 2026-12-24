@@ -209,8 +209,7 @@ VALID: dict[str, dict[str, Any]] = {
     "gate_document.schema.json": {
         "outcome": "red", "failed_step": "lint", "failing": ["t"], "detail": "d",
         "locations": [{"path": "src/a.py", "startLine": 1, "endLine": 1}], "properties": {"k": "v"},
-        "phases": {"install_s": 1.5, "ruff_s": 0.2, "basedpyright_s": 3.0, "pytest_s": 4.25,
-                   "environment_reused": True}},
+        "phases": {"install_s": 1.5, "ruff_s": 0.2, "basedpyright_s": 3.0, "pytest_s": 4.25}},
 }
 #: The other members of a tagged union whose VALID record is one member: each is mutated too.
 MEMBERS: dict[str, list[dict[str, Any]]] = {

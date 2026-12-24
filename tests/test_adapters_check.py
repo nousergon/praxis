@@ -656,7 +656,7 @@ def test_a_draft_deadline_reason_names_model_gate_wait_and_gate_run_seconds(
     from praxis.ledger import code
     adapter, _, _ = repository
     document = {**json.loads(red_document("FAILED tests/test_x.py::test_y")),
-                "phases": {"install_s": 6.4, "ruff_s": 1.2, "pytest_s": 3.0, "environment_reused": True}}
+                "phases": {"install_s": 6.4, "ruff_s": 1.2, "pytest_s": 3.0}}
     adapter.config["routes"]["example/project"]["check"] = _queued_gate(1.0, json.dumps(document), 1)
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
     # A 4-second draft after its closing reserve: write (1 s), finish (1 s), the gate (1 s queued,
@@ -690,7 +690,6 @@ def test_a_draft_deadline_reason_names_model_gate_wait_and_gate_run_seconds(
     assert {k: logged[k] for k in logged if k.startswith("checks_") and k[7:-2] in (
         "install", "ruff", "basedpyright", "pytest")} == {
         "checks_install_s": "6", "checks_ruff_s": "1", "checks_basedpyright_s": "0", "checks_pytest_s": "3"}
-    assert logged["checks_env_reused"] == "1"
 
 
 def test_time_waiting_for_the_gate_permit_does_not_count_against_the_draft_deadline(
