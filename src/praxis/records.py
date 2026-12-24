@@ -1705,7 +1705,7 @@ APPLY: Final[Mapping[str, str | Mapping[str, str]]] = MappingProxyType({
         "review_round_limit": "reload", "issue_spec": "reload", "work_policy": "reload"}),
     "adapters": MappingProxyType({
         "timeout_seconds": "reload", "step_seconds": "reload", "found_done_gate": "reload",
-        "gate_concurrency": "reload", "gate_permit_wait_seconds": "reload",
+        "gate_concurrency": "reload", "gate_permit_wait_seconds": "reload", "draft_call_backstop": "reload",
         "router_context": "restart", "router": "restart", "credit": "restart"}),
     "retention": "reload", "signals": "reload", "deploy": "restart"})
 
