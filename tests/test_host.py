@@ -769,6 +769,113 @@ def test_a_stop_drains_running_slots_before_killing(
     assert record["draining"] is True and record["release"] == str(config_file.resolve())
 
 
+@pytest.mark.parametrize("candidate", ["reloadable", "invalid", "restart-only"])
+def test_an_invalid_reloaded_config_keeps_the_old_one(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, candidate: str) -> None:
+    """SIGHUP makes serve judge the file `current` links now, as at startup. A reloadable change is
+    taken at the top of the next loop with no slot stopped, every slot woken to take it at its claim
+    boundary; a file that does not validate, or one that changes a restart-only key, is refused with
+    its reason and serve keeps the file it runs. Either way the decision is in its record."""
+    state = tmp_path / "state"
+    first, later = tmp_path / "r1", tmp_path / "r2"
+    first.mkdir()
+    later.mkdir()
+    config_file = write(first, {**CONFIG, "state_root": str(state)})
+    changed = {"reloadable": {**CONFIG, "state_root": str(state), "cadence": {"in_flight_seconds": 120}},
+               "restart-only": {**CONFIG, "state_root": str(tmp_path / "elsewhere")}}
+    if candidate == "invalid":
+        (later / "config.yaml").write_text("unknown_key: true\n")
+    else:
+        _ = write(later, changed[candidate])
+    link = tmp_path / "current"
+    link.symlink_to(first)
+    clock = SimulatedClock(5.0)
+    publish, published = host.publish, list[int]()
+
+    def relinking(config: host.HostConfigSpec, path: Path) -> Path:
+        published.append(1)
+        if len(published) == 2:  # the deploy relinks `current`, then reloads the unit
+            link.unlink()
+            link.symlink_to(later)
+            host.RELOAD.set()
+        return publish(config, path)
+
+    monkeypatch.setattr(host, "time", clock)
+    monkeypatch.setattr(host, "STOP", SimulatedStop(clock, clock.now + 30))
+    monkeypatch.setattr(host, "RELOAD", threading.Event())
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tick", lambda *_a, **_k: {"outcome": "ok"})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "publish", relinking)
+    slots: list[FakeSlot] = []
+
+    def spawn(_slot: int, _lane: str) -> FakeSlot:
+        slots.append(FakeSlot())
+        return slots[-1]
+
+    started = cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)
+    assert host.serve(link / config_file.name, spawn=started) == 0
+    record = json.loads((state / "serve.json").read_text())
+    decision = record["reload"]
+    taken = candidate == "reloadable"
+    assert record["release"] == str((later if taken else first).resolve() / "config.yaml")
+    assert decision["outcome"] == ("reloaded" if taken else "refused")
+    assert decision["release"] == str(later.resolve() / "config.yaml")
+    if taken:
+        assert decision["keys"] == ["cadence"]
+    else:
+        why = "invalid" if candidate == "invalid" else "restart-only keys changed"
+        assert decision["reason"].startswith(why)
+    # One slot, never stopped until serve's own stop; woken to take a reload only when one was taken.
+    assert len(slots) == 1 and slots[0].signals == [signal.SIGUSR1] * taken + [signal.SIGTERM]
+
+
+def test_a_reload_never_applies_mid_step(tmp_path: Path) -> None:
+    """A slot takes serve's reloaded file, and the lane serve now gives its index, only at the start
+    of a claim pass: a reload while a step is in hand changes nothing that pass reads, and the next
+    pass runs from the new file, its slot record naming it."""
+    state = tmp_path / "state"
+    config = host.load(write(tmp_path, {**CONFIG, "state_root": str(state)}))
+    old, new = tmp_path / "r1.yaml", tmp_path / "r2.yaml"
+    for path in (old, new):
+        _ = path.write_text(yaml.safe_dump({**CONFIG, "state_root": str(state)}))
+    (state / "workers").mkdir(parents=True)
+
+    def serving(release: Path, lane: str) -> None:
+        host.record(config, {"release": str(release), "workers": [{"slot": 0, "lane": lane}]})
+
+    serving(old, "m")
+    slot = host.Slot(config, 0, os.getpid(), old, "m")
+    ran: list[tuple[Path, str]] = []
+
+    def step(path: Path, lane: str) -> str:
+        ran.append((path, lane))
+        if len(ran) == 1:
+            serving(new, "r")  # serve reloads while this pass's step is in hand
+            assert slot.path == old and slot.lane == "m"
+        return "idle"
+
+    assert slot.claim(step) == "idle"
+    assert slot.claim(step) == "idle"
+    assert ran == [(old, "m"), (new, "r")]
+    written = json.loads((state / "workers/0.json").read_text())
+    assert (written["release"], written["lane"]) == (str(new), "r")
+
+
+def test_a_slot_refuses_a_reloaded_file_it_cannot_load(tmp_path: Path) -> None:
+    """A slot loads serve's file again before taking it; one that does not validate is never run."""
+    state = tmp_path / "state"
+    config = host.load(write(tmp_path, {**CONFIG, "state_root": str(state)}))
+    bad = tmp_path / "bad.yaml"
+    _ = bad.write_text("unknown_key: true\n")
+    state.mkdir()
+    host.record(config, {"release": str(bad), "workers": [{"slot": 0, "lane": "m"}]})
+    kept = tmp_path / "config.yaml"
+    slot = host.Slot(config, 0, os.getpid(), kept, "m")
+    assert slot.take() is False and slot.path == kept
+
+
 def test_serve_start_requeues_claims_of_a_worker_that_no_longer_runs(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
     """2026-12-24: seven items claimed by a killed generation's slots kept live leases (8460 s) that no

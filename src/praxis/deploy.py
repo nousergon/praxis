@@ -11,7 +11,10 @@ the worker, then activated under a write-ahead activation record (`<root>/activa
 atomically before either pointer moves): it names the release being left (`from`), the one being
 started (`to`) and the `previous` link it replaces. Then `previous` and `current` are swapped
 (each a rename over a link), the units reloaded, the worker restarted and proven healthy, and the
-record closed last. While a record is open it is the only home of the predecessor: any run that
+record closed last. A release that changes only keys a running worker takes between claims
+(`records.APPLY`, judged by `host.reload_plan`), on the same Praxis and the same rendered units, is
+activated by `systemctl reload` instead (the worker unit's `ExecReload`, SIGHUP to serve, as nginx
+and PostgreSQL reload): no slot drains, and serve's own record confirms the new file is in force. While a record is open it is the only home of the predecessor: any run that
 finds one first settles it, finishing that activation from it or, once `to` is held, rolling back
 to `from` (or removing a first install), attempting every restore step even when one fails; nothing
 is pruned until it is closed. Settling only restores a consistent host and never ends the run: the
@@ -51,7 +54,7 @@ from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Literal, TypedDict
+from typing import Any, Final, Literal, TypedDict, cast
 
 import yaml
 from nousergon_lib.host_release import deploy_lock, linked
@@ -94,6 +97,12 @@ JITTER_SECONDS: Final = 60
 BACKOFF_CAP_SECONDS: Final = 3600
 #: The worker's `ActiveState` values a steady run starts it from: stopped, or stopped by a failure.
 STOPPED: Final = frozenset({"inactive", "failed"})
+#: How long a reload may take to be confirmed (serve takes it at the top of its next loop, after any
+#: tick in hand) and how often it is looked for. The bound is a tick's own deadline
+#: (`host.TICK_DEADLINE_SECONDS`): a tick running past it is stuck, and the reload is then a failed
+#: activation, rolled back as any other.
+RELOAD_CONFIRM_SECONDS: Final = 1800.0
+RELOAD_POLL_SECONDS: Final = 5.0
 
 
 class ContractMetric(TypedDict):
@@ -155,9 +164,9 @@ def describe(namespace: str, alarm: Path | None) -> int:
 #: Directives the rendered worker unit sets itself, so an operator's `unit`/`service` cannot
 #: replace its identity, command or sandbox. Ordering and dependencies (`After`, `Requires`) add.
 SET = frozenset({"Description", "Type", "User", "Group", "WorkingDirectory", "Environment",
-                 "ExecStart", "Restart", "RestartSec", "KillMode", "LimitCORE", "NoNewPrivileges",
-                 "PrivateTmp", "ProtectSystem", "ProtectHome", "ReadWritePaths", "ProtectKernelModules",
-                 "LockPersonality", "RestrictRealtime"})
+                 "ExecStart", "ExecReload", "Restart", "RestartSec", "KillMode", "LimitCORE",
+                 "NoNewPrivileges", "PrivateTmp", "ProtectSystem", "ProtectHome", "ReadWritePaths",
+                 "ProtectKernelModules", "LockPersonality", "RestrictRealtime"})
 
 #: The release layout `build` makes, hashed into every digest: a change to what a release holds for
 #: the same inputs bumps it, so no release built under the old layout is reused.
@@ -273,6 +282,8 @@ def units(config: HostConfigSpec) -> dict[str, str]:
             f"[Service]\nType=simple\nUser={spec['user']}\nGroup={spec['group']}\nWorkingDirectory={home}\n"
             f"Environment=HOME={home} PATH={root}/current/venv/bin:{SYSTEM_PATH}\n"
             f"ExecStart={praxis} serve\nRestart=always\nRestartSec=60\n"
+            # Reload signals serve only; it takes a reloadable change between claims (`host.reloaded`).
+            "ExecReload=/bin/kill -HUP $MAINPID\n"
             # Stop signals serve only; it asks each slot to finish its item, then exit.
             f"KillMode=mixed\nLimitCORE=0\n{sandbox}ReadWritePaths={home} {config['state_root']}\n"
             f"{memory(caps.get('worker'))}{extra_service}\n[Install]\nWantedBy=multi-user.target\n"),
@@ -491,6 +502,12 @@ class Deployer:
     attempt: str | None = field(default=None, init=False)
     #: Set when the run returns an error the same input repeats (a held release).
     refused: bool = field(default=False, init=False)
+    #: How this run activated a release, `restart` or `reload`, and how long the worker took no new
+    #: claim for it (`paused_seconds`: a restart's drain and start; a reload never stops claiming);
+    #: None when it activated none. The envelope's summary and the `activate` log line carry it.
+    activation: dict[str, Any] | None = field(default=None, init=False)
+    #: The worker a reload was confirmed on (main PID, version): observed live on the release.
+    confirmed: tuple[str, str] | None = field(default=None, init=False)
 
     @property
     def spec(self) -> Deploy:
@@ -593,15 +610,76 @@ class Deployer:
         except CommandFailed as refused:  # its stderr names each missing check, route and protection
             raise CommandFailed(QUALIFY, refused.returncode, refused.detail) from refused
 
-    def activate(self, release: Path) -> None:
-        """Link the release's units through `current`, reload, and restart the worker."""
+    def link_units(self, release: Path) -> None:
         current = Path(self.spec["root"]) / "current"
         for unit in sorted(p.name for p in (release / "systemd").iterdir()):
             swap(self.units_dir / unit, current / "systemd" / unit)
         _ = self.run(["systemctl", "daemon-reload"])
+
+    def activate(self, release: Path) -> None:
+        """Link the release's units through `current`, reload, and restart the worker. The restart
+        returns once the old worker drained and the new one started: that is how long no slot
+        claimed (`activation`)."""
+        self.link_units(release)
         _ = self.run(["systemctl", "enable", WORKER, *TIMERS])
+        began = self.clock()
         _ = self.run(["systemctl", "restart", WORKER])
+        self.activation = {"mode": "restart", "paused_seconds": round(self.clock() - began, 1)}
         _ = self.run(["systemctl", "start", *TIMERS])
+
+    def reloadable(self, origin: Path | None, release: Path) -> tuple[str, ...] | None:
+        """The reloadable keys `release` changes from the running `origin`, or None when it needs a
+        restart: no origin, another virtualenv (the Praxis pin), other rendered units, or what
+        `host.reload_plan` refuses (an invalid configuration, a restart-only key, another file
+        beside it). The release is built from the same Praxis as this deployer, so its judgement is
+        the worker's own."""
+        from praxis import host
+        if origin is None or not complete(origin):
+            return None
+        if (origin / "venv").resolve() != (release / "venv").resolve():
+            return None
+        rendered = [{unit.name: unit.read_bytes() for unit in (side / "systemd").iterdir()}
+                    for side in (origin, release)]
+        if rendered[0] != rendered[1]:
+            return None
+        name = Path(self.spec["source"]["config"]).name
+        plan = host.reload_plan(origin / "config" / name, release / "config" / name)
+        if plan.refusal is not None:
+            self.log("reload", "restart", release=release.name, reason=plan.refusal)
+            return None
+        if self.run(["systemctl", "show", WORKER, "-p", "ActiveState", "--value"]) != "active":
+            return None  # nothing running to take it: started as an activation is
+        return plan.changed
+
+    def reload(self, release: Path) -> None:
+        """Ask the running worker to take `release`'s configuration (`systemctl reload`: SIGHUP to
+        serve), then confirm it from serve's own record: the same main process, live, running
+        `release`'s file. A refusal serve recorded for it, a new main process, or no confirmation
+        within `RELOAD_CONFIRM_SECONDS` fails the activation."""
+        from praxis import host
+        self.link_units(release)
+        pid = self.run(["systemctl", "show", WORKER, "-p", "MainPID", "--value"])
+        expected = str(release.resolve() / "config" / Path(self.spec["source"]["config"]).name)
+        began = self.clock()
+        _ = self.run(["systemctl", "reload", WORKER])
+        self.activation = {"mode": "reload", "paused_seconds": 0.0}
+        while True:
+            state = host.health(self.config, ready=True)
+            decided = cast(dict[str, Any], state.get("reload") or {})
+            if str(state.get("pid")) != pid:
+                raise CommandFailed(WORKER, 1, f"reload: main PID {pid} became {state.get('pid')}")
+            if state.get("live") and state.get("release") == expected:
+                version = state.get("version")
+                self.confirmed = pid, version if isinstance(version, str) and version else "unknown"
+                self.activation["confirm_seconds"] = round(self.clock() - began, 1)
+                return
+            if decided.get("release") == expected and decided.get("outcome") == "refused":
+                self.log("reload", "refused", release=release.name, reason=decided.get("reason"))
+                raise CommandFailed(WORKER, 1, f"reload refused: {decided.get('reason')}")
+            if self.clock() - began > RELOAD_CONFIRM_SECONDS:
+                self.log("reload", "unconfirmed", release=release.name, waited_seconds=RELOAD_CONFIRM_SECONDS)
+                raise CommandFailed(WORKER, 1, f"reload not confirmed in {RELOAD_CONFIRM_SECONDS:.0f}s")
+            self.sleep(RELOAD_POLL_SECONDS)
 
     def live(self, release: Path) -> tuple[str, str]:
         """The worker's main process and the `praxis-sweep` version its health names (`unknown`
@@ -672,8 +750,12 @@ class Deployer:
         release's digest: the same content can return, and its mark keeps it from activating
         again. Called only with no activation record open, so neither side of an activation is ever
         removed."""
+        from praxis import host
         root = Path(self.spec["root"])
         keep = {release for release in (linked(root / "current"), linked(root / "previous")) if release}
+        # A slot runs its item in hand from the file it started with until its claim boundary.
+        running = {release.resolve() for release in host.in_use(self.config)}
+        keep |= {release for release in (root / "releases").iterdir() if release.resolve() in running}
         for old in (root / "releases").iterdir():
             if old in keep:
                 continue
@@ -750,12 +832,14 @@ class Deployer:
                 shutil.rmtree(release, ignore_errors=True)
                 self.build(release, config, pin)
             self.qualify(release)
+            changed = self.reloadable(current, release)
             record = Activation(release, current, linked(root / "previous"),
                                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
             record.write(root)
             self.log("activation", "begin", commit=commit, release=release.name,
-                     origin=current.name if current else None)
-            if not self.settle(record):
+                     origin=current.name if current else None,
+                     mode="restart" if changed is None else "reload", keys=list(changed or ()))
+            if not self.settle(record, reload=changed is not None):
                 return "error", f"{head} failed activation and is held" + (
                     "; rollback incomplete" if Activation.read(root) is not None else "")
         elif (state := self.run(["systemctl", "show", WORKER, "-p", "ActiveState", "--value"])) in STOPPED:
@@ -767,18 +851,25 @@ class Deployer:
             self.log("worker", "started", commit=commit, release=release.name, reason=state)
             self.health(release)
         # The head's release, its worker live: the only success. The envelope names the version
-        # that release's own Praxis reports, so the console shows which release is live.
-        _, version = self.live(release)
+        # that release's own Praxis reports, so the console shows which release is live. A reload
+        # was observed live on it by its confirmation: a slot whose lane it changed may still be
+        # finishing its item in hand, which `health --ready` would read as not started.
+        _, version = self.confirmed or self.live(release)
         self.prune()
         self.log("release", "running", commit=commit, release=release.name, version=version)
-        return "ok", f"{head} running praxis-sweep {version}"
+        summary = f"{head} running praxis-sweep {version}"
+        if self.activation is not None:
+            summary += (f"; activated by {self.activation['mode']}, worker not claiming "
+                        f"{self.activation['paused_seconds']:.0f}s")
+        return "ok", summary
 
-    def settle(self, record: Activation) -> bool:
+    def settle(self, record: Activation, *, reload: bool = False) -> bool:
         """Carry an open record to a consistent host and report whether its target is active: link
-        `previous` to its origin and `current` to its target, restart onto it and prove it healthy,
-        then close it. A failure, or a target already held, is one rollback; the record closes only
-        once that rollback is complete, so an incomplete one is retried by the next run. Never the
-        run's result: that is `deploy`'s, against the head it fetched."""
+        `previous` to its origin and `current` to its target, restart onto it and prove it healthy
+        (or, for `reload`, have the running worker take it and confirm that), then close it. A
+        recovered record always restarts. A failure, or a target already held, is one rollback; the
+        record closes only once that rollback is complete, so an incomplete one is retried by the
+        next run. Never the run's result: that is `deploy`'s, against the head it fetched."""
         root, release = Path(self.spec["root"]), record.target
         name = release.name
         if not (release / ".held").exists():
@@ -786,13 +877,17 @@ class Deployer:
                 point(root / "previous", record.origin)
                 point(root / "current", release)
                 self.log("swap", "ok", release=name, previous=record.origin.name if record.origin else None)
-                self.activate(release)
-                self.health(release)
+                if reload:
+                    self.reload(release)
+                else:
+                    self.activate(release)
+                    self.health(release)
             except (CommandFailed, OSError) as failure:
-                self.log("activate", "failed", release=name, reason=failure_summary(failure))
+                self.log("activate", "failed", release=name, reason=failure_summary(failure),
+                         **(self.activation or {}))
             else:
                 Activation.close(root)
-                self.log("activate", "ok", release=name)
+                self.log("activate", "ok", release=name, **(self.activation or {}))
                 return True
         if not self.restore(record):
             Activation.close(root)
