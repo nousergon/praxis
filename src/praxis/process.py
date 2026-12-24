@@ -21,7 +21,14 @@ from pydantic import ValidationError
 
 import praxis
 from praxis.github import GitHubError
-from praxis.records import CredentialFailure, GateReasonCode, GateRefusal, GitHubOutage, StepFailure
+from praxis.records import (
+    HOST_FAULT_GATE_CODES,
+    CredentialFailure,
+    GateReasonCode,
+    GateRefusal,
+    GitHubOutage,
+    StepFailure,
+)
 
 TAIL_LINES = 8
 TAIL_CHARS = 600
@@ -259,6 +266,11 @@ GATE_NOT_STARTED = 75
 #: the runner kills it, set once by the runner (`run.CommandAdapters.command`), since monotonic time
 #: does not cross processes. The adapter cuts every child before it (TEARDOWN_SECONDS).
 STEP_END = "PRAXIS_STEP_END"
+#: The environment variable through which the draft step asks its landing gate for the generated
+#: files its run regenerates (`gate.GateRunner.regenerated`): the directory to write them under. An
+#: environment variable, not an argument, so an operator's own gate command and a drafter running
+#: the gate line it was told never see it.
+REGENERATED = "PRAXIS_REGENERATED"
 #: Seconds of a draft step kept for the adapter's closing work (commit, gate, push) after the
 #: draft deadline, and before the runner's kill (STEP_END) at which every child is cut so the
 #: adapter still writes its answer and exits. Each is at most its share of a short step
@@ -392,11 +404,14 @@ def runner_fault(exc: BaseException) -> bool:
     the request's. A model route the router could not resolve, that could not be reached at all
     (`RouteUnavailable`, raised at the transport, `credit.read`), or whose provider answered with a
     server error or a rate limit (`provider_unavailable`), is the runner's, as is any other
-    `RunnerUnavailable`. Decided by where it failed, never by model text."""
+    `RunnerUnavailable`. So is a landing gate that could not run for a host or network fault
+    (`records.HOST_FAULT_GATE_CODES`: the package index unreachable), by the gate's typed reason
+    code. Decided by where it failed, never by model text."""
     if github_outage(exc) is not None or isinstance(exc, RunnerUnavailable):
         return True
     if isinstance(exc, CommandFailed):
-        return exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail
+        return exc.reason_code in HOST_FAULT_GATE_CODES or (
+            exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail)
     return isinstance(exc, OSError) and not isinstance(exc, urllib.error.URLError)
 
 

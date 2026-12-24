@@ -52,7 +52,8 @@ def test_a_draft_missing_a_named_test_is_red_before_the_landing_gate_runs(
     p["specification"]["acceptance"] = ["Done when test_example_value_is_new passes."]
     gates: list[str] = []
 
-    def gate(route: dict[str, Any], base: str, head: str, tree: Path) -> GatePassed:
+    def gate(route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None) -> GatePassed:
         gates.append(head)
         return _no_gate(route, base, head, tree)
 
@@ -93,7 +94,8 @@ def test_a_draft_that_defines_every_named_test_reaches_the_landing_gate(
             f"if {defined_at == 'draft'!r} or 'gate is red on them' in prompt else None"]
     gates: list[str] = []
 
-    def gate(route: dict[str, Any], base: str, head: str, tree: Path) -> GatePassed:
+    def gate(route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None) -> GatePassed:
         gates.append(head)
         return _no_gate(route, base, head, tree)
 
@@ -102,6 +104,34 @@ def test_a_draft_that_defines_every_named_test_reaches_the_landing_gate(
     assert "reason" not in result
     assert gates == [result["head"]]
     assert git(remote, "rev-parse", result["branch"]) == result["head"]
+
+
+def test_a_draft_that_fixes_a_recorded_error_commits_a_smaller_baseline(repository: Repository) -> None:
+    """The repository's CI never rewrites its type checker's baseline and fails on an entry the code
+    no longer produces: a draft with 0 errors and 14 such entries exited 3 there. The baseline the
+    green gate run shrank (`process.REGENERATED`) is committed into the one draft commit before the push,
+    and is no issue file; a file the draft does not track is never added."""
+    adapter, repo, remote = repository
+    baseline = ".basedpyright/baseline.json"
+    recorded = {"files": {"./a.py": [{"code": "reportAssignmentType"}],
+                          "./b.py": [{"code": "reportCallIssue"}]}}
+    (repo / ".basedpyright").mkdir()
+    (repo / baseline).write_text(json.dumps(recorded))
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "baseline")
+    git(repo, "push", "-q", "origin", "HEAD:stage")
+    base = git(repo, "rev-parse", "HEAD")
+    shrunk = json.dumps({"files": {"./b.py": [{"code": "reportCallIssue"}]}})
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
+        "import os; from pathlib import Path; out = Path(os.environ['PRAXIS_REGENERATED']); "
+        f"(out / '.basedpyright').mkdir(); (out / {baseline!r}).write_text({shrunk!r}); "
+        f"(out / 'new.txt').write_text('x'); print({GREEN_DOCUMENT!r})"]
+    result = adapter.invoke("draft", payload())
+    assert "reason" not in result
+    assert git(remote, "show", f"{result['head']}:{baseline}") == shrunk
+    assert git(remote, "show", f"{result['head']}:example.txt") == "after"
+    assert git(remote, "rev-parse", f"{result['head']}^") == base
+    assert git(remote, "diff", "--name-only", base, result["head"]).split() == [baseline, "example.txt"]
 
 
 def test_a_listed_file_left_unchanged_is_sent_back_for_the_drafter_to_finish(
@@ -115,10 +145,7 @@ def test_a_listed_file_left_unchanged_is_sent_back_for_the_drafter_to_finish(
         "Path('example.txt').write_text('after\\n'); "
         "Path('second.txt').write_text('done\\n') if 'untouched_files' in prompt else None"]
 
-    def gate(route: dict[str, Any], base: str, head: str, tree: Path) -> GatePassed:
-        return _no_gate(route, base, head, tree)
-
-    monkeypatch.setattr(adapter, "gate", gate)
+    monkeypatch.setattr(adapter, "gate", _no_gate)
     result = adapter.invoke("draft", p)
     assert "reason" not in result
     assert git(remote, "rev-parse", result["branch"]) == result["head"]
@@ -1099,7 +1126,7 @@ def test_drafter_deadline_is_counted_on_every_session(
     gates: list[str] = []
 
     def gate(_route: dict[str, Any], _base: str, _head: str, tree: Path,
-             ) -> tuple[CommandFailed, tuple[str, str]]:
+             regenerated: Path | None = None) -> tuple[CommandFailed, tuple[str, str]]:
         gates.append((tree / "example.txt").read_text())
         return CommandFailed("gate", 1, "tests red"), ("verdict_missing", "exit 1")
 

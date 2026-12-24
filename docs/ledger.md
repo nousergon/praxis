@@ -141,7 +141,9 @@ item's specification or the operator's configuration:
   and reviews that head again under the drafter's family, with no new draft; a branch that no longer
   holds the head is drafted anew. After `run.REVIEW_FAULT_LIMIT` (3) such steps in a row at one head
   the item is parked for a person as `review_unavailable`, paged by `item-parked`, and never counted
-  against the item or its drafter.
+  against the item or its drafter. A step whose reproduction the host could not run
+  (`records.HOST_FAULT_GATE_CODES`) adds nothing to that count, only to `host_faults`, parked the
+  same way after the wider `run.HOST_FAULT_LIMIT` (12) in a row at one head.
 
 - `merge_conflicted`: GitHub reported the waiting pull request unmergeable with its base
   (`mergeable` false or `mergeable_state` dirty; null is not yet computed and waits), open or
