@@ -31,6 +31,7 @@ from praxis.github import (
     GitHubError,
     PullState,
     Transport,
+    ask_person,
     find_pull,
     held_merged,
     hold,
@@ -224,7 +225,7 @@ def policy(read_policy: PolicyReader, payload: dict[str, Any], *, root: Path, re
 
 
 def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any], *, root: Path,
-         message: str, own: str) -> dict[str, Any]:
+         message: str, own: str, ask_label: str | None = None) -> dict[str, Any]:
     """Open the reviewed draft's pull request (or find the one a lost answer opened), with its
     `Red-line:` trailer, and hand it to GitHub's auto-merge once only when `landing_red_lines`
     finds none and its required checks allow it; a red line is left open for a person, disarmed if
@@ -251,6 +252,8 @@ def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any
         opened = open_pull_request(transport, repo=repo, head=payload["branch"], base=target,
                                    title=title, body=body.strip(), complexity=complexity)
         pull, url = int(opened["number"]), str(opened["url"])
+    if lines:
+        ask_person(transport, repo, pull, ask_label)
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     pulled = cast(dict[str, Any], read) if isinstance(read, dict) else {}
     held = _held(transport, repo, pull, pulled, own) if lines and pulled.get("state") == "open" else None

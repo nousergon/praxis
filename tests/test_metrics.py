@@ -462,6 +462,36 @@ def test_an_armed_pull_request_stuck_at_pending_merge_pages_after_six_hours(
         assert found["pending_merge_armed_oldest_minutes"] == 0 and "pending-merge-armed-stuck" not in paged
 
 
+def test_red_line_pull_requests_left_for_a_person_are_counted_with_the_oldest_age_in_hours(
+        ledger: Ledger) -> None:
+    """2026-12-24: a red-line pull request Praxis left for a person waited with nothing telling anyone.
+    The pass counts those at pending_merge (a red line found, or none recorded: unclassified) with the
+    oldest one's age in hours, and the sweep day keeps both; one handed to auto-merge is not counted."""
+    ledger.execute(metrics.SCHEMA)
+    head = "a" * 40
+    receipts: list[dict[str, Any]] = [{"red_lines": [2]}, {}, {"auto_merge": True, "red_lines": []}]
+    for number, receipt in enumerate(receipts, 1):
+        ledger.admit(issue(number))
+        claim = _must_claim(ledger)
+        ledger.advance(claim, "drafted", head=head)
+        ledger.advance(claim, "reviewed", head=head)
+        ledger.pending_merge(claim, head=head, pull=number, receipt={"repo": "example/project", **receipt})
+    now = datetime.now(UTC) + timedelta(hours=5)
+    found, detail = metrics.facts(ledger, now, {}, {})
+    assert found["waiting_for_person"] == 2
+    assert 4.9 <= cast(float, found["waiting_for_person_oldest_hours"]) <= 5.1
+    assert detail["waiting_for_person"].startswith(
+        "Red-line pull requests held for a person: example/project#1, example/project#2; "
+        "oldest example/project#1")
+    metrics.record(ledger, now, found)
+    day = ledger.execute("SELECT praxis_waiting_for_person, praxis_waiting_for_person_oldest_h "
+                         "FROM praxis.sweep_day")[0]
+    assert day["praxis_waiting_for_person"] == 2 and 4.9 <= day["praxis_waiting_for_person_oldest_h"] <= 5.1
+    ledger.execute("UPDATE praxis.issue_ledger SET stage='landed' WHERE issue IN (1, 2)")
+    found, _ = metrics.facts(ledger, now, {}, {})
+    assert found["waiting_for_person"] == 0 and found["waiting_for_person_oldest_hours"] == 0.0
+
+
 def test_a_hold_github_did_not_confirm_pages_at_once(ledger: Ledger) -> None:
     """Codex on #181: a red line GitHub may still merge on its own must page, not wait out the
     three-day pending-merge alarm. A state pass whose hold GitHub did not confirm
@@ -634,7 +664,8 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
     meters = {"line": line, "draft": {}}
     reports: dict[str, dict[str, object]] = {
         "intake": {"outcome": "ok", "stale needs_fix": 2, "undraftable": {}, "stopped": {}},
-        "gate_runs": {"quarantined": 0}, "retention": {"freed_bytes": 10, "state_bytes": 4096}}
+        "gate_runs": {"quarantined": 0}, "retention": {"freed_bytes": 10, "state_bytes": 4096,
+                                                     "gate_cache": {"over_bytes": 0}}}
     summary = metrics.tick(SPEC, conditions, ledger, store.write, Alerts(publish), meters=meters,
                            reports=reports, now=datetime.now(UTC))
     assert summary["alerts"] == ["producer:budget:line", "producer:stalled"]

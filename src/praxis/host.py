@@ -54,6 +54,7 @@ from praxis import (
     github,
     intake,
     issue_spec,
+    ledger,
     metrics,
     policy,
     records,
@@ -324,7 +325,7 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
 
 def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
     """Bound Praxis's own disk use (`retention`): release claim worktrees no live claim holds,
-    prune the landing gate's cache while no gate runs, age out each configured CLI home's session
+    bound the landing gate's whole cache while no gate runs, age out each configured CLI home's session
     and log files, compact each routed checkout's Git objects once a sweep day, and age out clone
     staging directories and cycle reports; then size the state root and each configured
     `retention.measured_roots`. Its report is the tick's log line and the measurement pass's facts."""
@@ -348,9 +349,13 @@ def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str
     retention.worktrees(sweep, Path(document["native"]["worktrees"]), moment.ledger.leased_tokens,
                         config["runner"]["lease_seconds"], now, release)
     slots = config["adapters"].get("gate_concurrency", GateHost.model_fields["concurrency"].default)
-    ran = retention.gate_cache(sweep, root / GATE_CACHE, root / GATE_PERMITS, slots,
-                               day=day, now=now, max_age=max_age, binary=release_tools()[0]["uv"],
-                               max_bytes=kept.get("gate_cache_max_bytes", retention.GATE_CACHE_MAX_BYTES))
+    # Over its bound, the gate cache pass drains the gates for as long as a gate waits for a permit:
+    # the measured wait within which every normal gate run on the host ended (`records.GateHost`).
+    drain = config["adapters"].get("gate_permit_wait_seconds",
+                                   GateHost.model_fields["permit_wait_seconds"].default)
+    retention.gate_cache(sweep, root / GATE_CACHE, root / GATE_PERMITS, slots, day=day, now=now,
+                         max_age=max_age, binary=release_tools()[0]["uv"], drain_seconds=drain,
+                         max_bytes=kept.get("gate_cache_max_bytes", retention.GATE_CACHE_MAX_BYTES))
     retention.cli_logs(sweep, map(Path, kept.get("cli_homes", [])), now=now, max_age=max_age)
     retention.compact(sweep, [checkout_path(config, repo) for repo in checkouts], day=day, max_age_days=days)
     routed = {checkout_path(config, repo).name for repo in config["routes"]}
@@ -358,7 +363,7 @@ def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str
                     now=now, max_age=max_age, keep=routed)
     retention.stale(sweep, "cycle_reports", root / REPORTS, retention.CYCLE_REPORT, now=now, max_age=max_age)
     measured = map(Path, kept.get("measured_roots", []))
-    return {**sweep.report(root, list(measured)), "gate_cache": "pruned" if ran else "gate running"}
+    return sweep.report(root, list(measured))
 
 
 #: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and
@@ -456,7 +461,8 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "github": {"tracker_repo": config["tracker"], "ready_label": config["intake"]["ready_label"],
                    "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API),
-                   "login": github_login(config["commit_identity"])},
+                   "login": github_login(config["commit_identity"]),
+                   **({"ask_label": label} if (label := config.get("ask_label")) else {})},
         **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
@@ -633,7 +639,8 @@ def queue_routes(config: HostConfigSpec) -> dict[str, LandingRoute]:
         message = adapters.commit_message(payload, dict(config["routes"][repo]))
         return policy.land(redline_policy(config), repo_transport(config, repo), payload,
                            root=checkout_path(config, repo), message=message,
-                           own=github_login(config["commit_identity"]))
+                           own=github_login(config["commit_identity"]),
+                           ask_label=config.get("ask_label"))
 
     def state(payload: dict[str, Any]) -> dict[str, Any]:
         repo = str(payload["repo"])
@@ -1116,15 +1123,36 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
 REPORT_CHARS = 24_000
 
 
+def stop_reason(row: Mapping[str, Any]) -> str:
+    """Prefer the recorded code; legacy withdrawals have no failure code."""
+    return row.get("code") or ("withdrawn" if row["stage"] == "withdrawn" else ledger.code(row["reason"]))
+
+
+def report_groups(found: Mapping[str, list[dict[str, Any]]], key: str, limit: int) -> dict[str, Any]:
+    """Count each reason's stages and targets, bounding its issue list."""
+    return {why: {"count": len(listed_rows),
+                  "stages": dict(Counter(str(r["stage"]) for r in listed_rows)),
+                  "repos": dict(Counter(str(r["target"]) for r in listed_rows)),
+                  "issues": [r["issue"] if r["repo"] == key else f"{r['repo']}#{r['issue']}"
+                             for r in listed_rows][:limit],
+                  "more": max(0, len(listed_rows) - limit)}
+            for why, listed_rows in sorted(found.items())}
+
+
 def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     """Read only: every unleased ready or needs_fix row a claim would retire (`run.Admission`, the
     rule each claim applies) or never take (a former tracker's), counted by why, ledger stage and
-    target repository, with their issue numbers, in under REPORT_CHARS characters. The ledger is
-    read in a read-only transaction (`Ledger.claimable_rows`); the tracker through its one ready
+    target repository, plus stopped and withdrawn rows by reason code, with their issue numbers,
+    in under REPORT_CHARS characters. The ledger uses read-only transactions
+    (`Ledger.claimable_rows`, `Ledger.stopped_rows`); the tracker through its one ready
     listing, then one read per row not in it, with the tracker token intake already uses. An
     adopted pull request is the operator's route, never re-read."""
     key = issue_spec.tracker_key(config["tracker"])
     rows = Ledger(dsn(config)).claimable_rows()
+    stopped_rows = Ledger(dsn(config)).stopped_rows()
+    stopped: dict[str, list[dict[str, Any]]] = {}
+    for row in stopped_rows:
+        stopped.setdefault(stop_reason(row), []).append(row)
     routes: dict[str, object] = runtime(config, hook(path))["native"]["routes"]
     transport = tracker_transport(config)
     listed = {issue["number"]: issue for issue in github.issues_with_label(
@@ -1154,17 +1182,11 @@ def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
         found.setdefault(why, []).append(row)
 
     def report(limit: int) -> dict[str, Any]:
-        groups = {why: {"count": len(listed_rows),
-                        "stages": dict(Counter(str(r["stage"]) for r in listed_rows)),
-                        "repos": dict(Counter(str(r["target"]) for r in listed_rows)),
-                        "issues": [r["issue"] if r["repo"] == key else f"{r['repo']}#{r['issue']}"
-                                   for r in listed_rows][:limit],
-                        "more": max(0, len(listed_rows) - limit)}
-                  for why, listed_rows in sorted(found.items())}
         return {"tracker": key, "rows": len(rows), "unclaimable": sum(len(v) for v in found.values()),
-                "reasons": groups}
+                "reasons": report_groups(found, key, limit),
+                "stopped": {"rows": len(stopped_rows), "reasons": report_groups(stopped, key, limit)}}
 
-    limit = max((len(v) for v in found.values()), default=0)
+    limit = max((len(v) for v in (*found.values(), *stopped.values())), default=0)
     while len(json.dumps(report(limit), sort_keys=True)) >= REPORT_CHARS and limit:
         limit //= 2
     return report(limit)
@@ -1251,7 +1273,8 @@ def command_parser() -> argparse.ArgumentParser:
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
     steps.add_parser("qualify", help="check this release and install its ledger schema")
     steps.add_parser("unclaimable",
-                     help="count the ready and needs_fix rows a claim would retire (read only)")
+                     help="count rows a claim would retire, plus stopped and withdrawn rows "
+                          "by reason code (read only)")
     deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
     deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
     deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")

@@ -11,8 +11,9 @@ worker process leaves its cycle report. Each pass removes, by fixed rules and ne
 - a claim worktree whose claim the ledger does not hold (`Ledger.leased_tokens`) and that is older
   than the runner's lease, through the release step a finished claim takes;
 - with every gate permit held (`gate.idle`), so no gate is running: uv's own `uv cache prune` once a
-  sweep day, `uv cache clean` when the cache is still over its ceiling, and fetched Pythons and run
-  directories older than the configured age;
+  sweep day and fetched Pythons and run directories older than the configured age; and while the
+  whole gate cache is over its bound, in a fixed order until it is under, every leftover run
+  directory, uv's full reset (`uv cache clean`), then the fetched Pythons, each oldest first;
 - each configured CLI home's session and log files (`CLI_LOGS`) older than that age;
 - once a sweep day, each routed checkout's unreachable Git objects older than that age, by Git's own
   `git gc --prune`, holding the checkout's lock the worker slots take for its Git commands;
@@ -43,8 +44,7 @@ from praxis.process import child_environment, failure_summary, locked
 #: The default `retention.max_age_days`: a fetched Python, a leftover gate run directory and a CLI
 #: session file older than this are removed.
 MAX_AGE_DAYS = 7
-#: The default `retention.gate_cache_max_bytes`: past it, after a day's `uv cache prune`, the gate's
-#: uv cache is reset (`uv cache clean`).
+#: The default `retention.gate_cache_max_bytes`: the bound on the whole gate cache (`gate_cache`).
 GATE_CACHE_MAX_BYTES = 4 * 1024**3
 #: The directories of an agent CLI home that hold its per-call session and log files. Nothing else in
 #: a home is read, so its credentials and configuration are never removed.
@@ -81,8 +81,9 @@ CYCLE_REPORT = re.compile(r".+-[0-9]+\.json")
 def disk_bytes(path: Path, seen: set[tuple[int, int]] | None = None, device: int | None = None) -> int:
     """The bytes `path` holds on disk: every file's allocated blocks under it, each inode once (uv
     hard-links its cache into environments; `seen` carries the inodes already counted across
-    calls), never following a symlink. With `device`, nothing on another filesystem is counted or
-    entered (`du -x`). Missing is 0."""
+    calls; a directory already counted was already walked, so it is not entered again), never
+    following a symlink. With `device`, nothing on another filesystem is counted or entered
+    (`du -x`). Missing is 0."""
     seen = set() if seen is None else seen
     total = 0
     stack = [path]
@@ -94,9 +95,10 @@ def disk_bytes(path: Path, seen: set[tuple[int, int]] | None = None, device: int
             continue
         if device is not None and info.st_dev != device:
             continue
-        if (info.st_dev, info.st_ino) not in seen:
-            seen.add((info.st_dev, info.st_ino))
-            total += info.st_blocks * 512
+        if (info.st_dev, info.st_ino) in seen:
+            continue
+        seen.add((info.st_dev, info.st_ino))
+        total += info.st_blocks * 512
         if stat.S_ISDIR(info.st_mode):
             try:
                 stack.extend(Path(entry.path) for entry in os.scandir(at))
@@ -132,8 +134,9 @@ class Sweep:
         self.freed = 0
         self.leased = 0
         self.errors: list[str] = []
-        #: The uv command the gate cache pass ran, with the cache's bytes before and after it.
-        self.uv_cache: dict[str, Any] = {}
+        #: The gate cache pass's outcome, the whole cache's bytes before and after it, its bound and
+        #: the uv commands it ran (`gate_cache`).
+        self.gate_cache: dict[str, Any] = {}
 
     def take(self, kind: str, path: Path) -> None:
         try:
@@ -150,7 +153,7 @@ class Sweep:
             f"; {len(self.errors)} failed" if self.errors else "")
         state = roots[0]["bytes"] if roots and roots[0]["root"] == str(state_root) else None
         return {"status": status, "removed": dict(self.removed), "freed_bytes": self.freed,
-                "leased_kept": self.leased, "errors": self.errors, "uv_cache": self.uv_cache,
+                "leased_kept": self.leased, "errors": self.errors, "gate_cache": self.gate_cache,
                 "state_bytes": state, "roots": roots}
 
 
@@ -233,54 +236,120 @@ def uv(sweep: Sweep, binary: Path, cache: Path, command: str) -> bool:
     return not done.returncode
 
 
+def oldest(entries: Iterable[Path]) -> list[Path]:
+    """`entries` oldest first by their own modification time (never a symlink's target), then name;
+    an entry gone since it was listed is left out."""
+    dated: list[tuple[float, str, Path]] = []
+    for entry in entries:
+        with suppress(OSError):
+            dated.append((entry.lstat().st_mtime, entry.name, entry))
+    return [entry for _mtime, _name, entry in sorted(dated)]
+
+
+def discard(sweep: Sweep, kind: str, path: Path) -> None:
+    """Delete `path` (a tree, a file or a symlink, never its target) without sizing it."""
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+        sweep.removed[kind] += 1
+    except OSError as exc:
+        sweep.errors.append(f"{kind}: {type(exc).__name__}")
+
+
 def gate_cache(sweep: Sweep, cache: Path, permits: Path, slots: int, *, day: str, now: float,
-               max_age: float, max_bytes: int, binary: Path) -> bool:
-    """Bound the landing gate's cache while no gate runs (`gate.idle`): uv's own `uv cache prune` on
-    the first pass of each sweep `day`; uv's full reset, `uv cache clean`, when the cache is still
-    over `max_bytes` on a later pass of a day it was pruned (`uv cache prune` keeps every entry a
-    lock references, so distinct versions accumulate; the next gate refetches what it needs, a
-    download, never a failure); and fetched Pythons and leftover run directories older than
-    `max_age`. The permits are held only while uv runs and each chosen entry is renamed into the
-    cache's trash (`TRASH`, one atomic `rename(2)` on the same filesystem); every size reading, age
-    check and deletion is made outside the hold, and a trash a crashed pass left is emptied first.
-    Returns whether it ran; a running gate leaves it for the next pass."""
+               max_age: float, max_bytes: int, binary: Path, drain_seconds: float = 0.0) -> bool:
+    """Bound the landing gate's whole cache (`gate.UV_CACHE`, `gate.PYTHON_INSTALLS`, the
+    `gate.RUN_PREFIX` run directories and anything else in it) to `max_bytes`, removing only while
+    no gate runs (`gate.idle`), when nothing in it is in use. Each pass runs uv's own
+    `uv cache prune` on the first pass of a sweep `day` and removes the fetched Pythons and leftover
+    run directories older than `max_age`. While the whole cache is over `max_bytes` it then frees,
+    in this fixed order and only until it is under: the leftover run directories, oldest first,
+    whatever their age; uv's full reset, `uv cache clean` (`uv cache prune` keeps every entry a lock
+    references, so distinct versions accumulate; the next gate refetches what it needs, a download,
+    never a failure); then the fetched Pythons, oldest first. Every entry is sized before the hold,
+    each inode once in that order, so an entry's size is what removing it frees beyond the ones
+    before it.
+
+    Over its bound, the pass drains the gates for up to `drain_seconds` (`gate.idle`: each permit
+    is held as soon as it frees, so no new gate starts) rather than leaving the bound to a pass that
+    finds every permit free at once, which steady load may never give; under it, a running gate
+    leaves the pass to the next one. The permits are held only while uv runs and each chosen entry
+    is renamed into the cache's trash (`TRASH`, one atomic `rename(2)` on the same filesystem);
+    every size reading, age check and deletion is made outside the hold, and a trash a crashed pass
+    left is emptied first. The whole cache's bytes before and after are the pass's `gate_cache`
+    report, and a cache still over its bound after the pass is the pass's error. Returns whether
+    the permits were held."""
     if not cache.is_dir():
+        sweep.gate_cache = {"outcome": "absent", "bytes_before": 0, "bytes_after": 0,
+                            "max_bytes": max_bytes, "over_bytes": 0, "uv": []}
         return True
     trash = cache / TRASH
     for entry in sorted(trash.iterdir()) if trash.is_dir() else ():
         sweep.take("trash", entry)
+    with suppress(OSError):
+        trash.rmdir()
     stamp, uv_cache, pythons = cache / PRUNED_DAY, cache / UV_CACHE, cache / PYTHON_INSTALLS
     pruned = (stamp.read_text().strip() if stamp.is_file() else "") == day
-    before = disk_bytes(uv_cache) if uv_cache.is_dir() else 0
-    command = "" if not uv_cache.is_dir() else "clean" if pruned and before > max_bytes else (
-        "" if pruned else "prune")
-    old = [("pythons", entry) for entry in (sorted(pythons.iterdir()) if pythons.is_dir() else ())
-           if not entry.name.startswith(".") and older(entry, now, max_age)]
-    old += [("gate_runs", entry) for entry in sorted(cache.glob(RUN_PREFIX + "*"))
-            if older(entry, now, max_age)]
-    with idle(permits, slots) as free:
-        if not free:
-            return False
-        if command and uv(sweep, binary, uv_cache, command):
-            sweep.removed[f"uv_cache_{command}s"] += 1
-            stamp.write_text(day)
-        moved = list[tuple[str, Path]]()
-        for kind, entry in old:
-            trashed = trash / f"{kind}-{entry.name}-{time.time_ns()}"
-            try:
-                trash.mkdir(exist_ok=True)
-                entry.rename(trashed)
-            except OSError as exc:
-                sweep.errors.append(f"{kind}: {type(exc).__name__}")
-                continue
-            moved.append((kind, trashed))
-    for kind, trashed in moved:
-        sweep.take(kind, trashed)
-    if command:
-        after = disk_bytes(uv_cache)
-        sweep.freed += max(0, before - after)
-        sweep.uv_cache = {"command": command, "bytes_before": before, "bytes_after": after}
-    return True
+    seen: set[tuple[int, int]] = set()
+    uv_bytes = disk_bytes(uv_cache, seen)
+    runs = oldest(cache.glob(RUN_PREFIX + "*"))
+    installs = oldest(entry for entry in (pythons.iterdir() if pythons.is_dir() else ())
+                      if not entry.name.startswith("."))
+    sizes = {entry: disk_bytes(entry, seen) for entry in [*runs, *installs]}
+    before = uv_bytes + sum(sizes.values()) + disk_bytes(cache, seen)
+    aged = [(kind, entry) for kind, group in (("pythons", installs), ("gate_runs", runs))
+            for entry in group if older(entry, now, max_age)]
+    over = before > max_bytes
+    commands: list[str] = []
+    moved: list[tuple[str, Path]] = []
+    with idle(permits, slots, drain_seconds if over else 0.0) as free:
+        if free:
+            def trashed(kind: str, entry: Path) -> bool:
+                target = trash / f"{kind}-{entry.name}-{time.time_ns()}"
+                try:
+                    trash.mkdir(exist_ok=True)
+                    entry.rename(target)
+                except OSError as exc:
+                    sweep.errors.append(f"{kind}: {type(exc).__name__}")
+                    return False
+                moved.append((kind, target))
+                return True
+
+            if uv_cache.is_dir() and not pruned and uv(sweep, binary, uv_cache, "prune"):
+                commands.append("prune")
+                stamp.write_text(day)
+            left = before
+            for kind, entry in aged:
+                if trashed(kind, entry):
+                    left -= sizes[entry]
+            gone = {entry for _kind, entry in aged}
+            for entry in runs:
+                if left > max_bytes and entry not in gone and trashed("gate_runs", entry):
+                    left -= sizes[entry]
+            if left > max_bytes and uv_cache.is_dir() and uv(sweep, binary, uv_cache, "clean"):
+                commands.append("clean")
+                stamp.write_text(day)
+                left -= uv_bytes
+            for entry in installs:
+                if left > max_bytes and entry not in gone and trashed("pythons", entry):
+                    left -= sizes[entry]
+    for kind, target in moved:
+        discard(sweep, kind, target)
+    with suppress(OSError):  # emptied; one left by a failed deletion stays for the next pass
+        trash.rmdir()
+    for command in commands:
+        sweep.removed[f"uv_cache_{command}s"] += 1
+    after = disk_bytes(cache) if free else before
+    sweep.freed += max(0, before - after)
+    sweep.gate_cache = {"outcome": "bounded" if free else "gates busy", "bytes_before": before,
+                        "bytes_after": after, "max_bytes": max_bytes,
+                        "over_bytes": max(0, after - max_bytes), "uv": commands}
+    if after > max_bytes:
+        sweep.errors.append(f"gate_cache_over_bound: {after} bytes after the pass, bound {max_bytes}"
+                            + ("" if free else f"; the gates stayed busy for the {drain_seconds:.0f}s drain"))
+    return free
 
 
 def cli_logs(sweep: Sweep, homes: Iterable[Path], *, now: float, max_age: float) -> None:

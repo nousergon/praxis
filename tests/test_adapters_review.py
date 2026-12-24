@@ -60,6 +60,8 @@ def test_review_uses_exact_diff_and_records_usage(
     monkeypatch.setattr(adapter, "client", get_client)
     adapter.config["review"] = {"max_tokens": 1000}
     p["reviewer"] = "claude-api"
+    # A listed file the draft left unchanged reaches the reviewer with the drafter's reason to judge.
+    p["untouched"] = {"keep.txt": "it already holds the new value"}
     result = adapter.invoke("review", p)
     assert result["head"] == p["head"]
     assert result["family"] == "anthropic"
@@ -69,6 +71,8 @@ def test_review_uses_exact_diff_and_records_usage(
     assert body is not None
     prompt = body["messages"][0]["content"]
     assert p["head"] in prompt and "+after" in prompt and "File has the new value" in prompt
+    assert 'unchanged, each with the drafter\'s stated reason' in prompt
+    assert '{"keep.txt": "it already holds the new value"}' in prompt
     # The reviewer judges by the fleet's pass/fail rule, read from the installed library, not
     # by a praxis copy of it; the author-only answering instructions stay out.
     assert "**Real trigger:**" in review_rubric.render() and "**Real trigger:**" in prompt

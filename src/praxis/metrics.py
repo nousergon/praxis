@@ -71,6 +71,7 @@ COLUMNS = {
     "intake_defaults": JSONB, "claim_to_landing_p50_s": FLOAT, "output_limit_hits": JSONB,
     "stale_needs_fix": BIG, "pending_unread_max_s": BIG, "last20_finished": BIG, "last20_landed": BIG,
     "last20_first_attempt": BIG, "last20_final_pct": FLOAT, "last20_first_attempt_pct": FLOAT,
+    "waiting_for_person": BIG, "waiting_for_person_oldest_h": FLOAT,
     "state_bytes": BIG, "disk_freed_bytes": BIG, "disk_roots": JSONB, "family": JSONB, "alert_intake": JSONB,
     "alerts_open": JSONB,
 }
@@ -96,6 +97,9 @@ SCHEMA = "".join(f"ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS {name} {kind
     f"ADD COLUMN IF NOT EXISTS praxis_{name} {kind}" for name, kind in {**DERIVED, **COLUMNS}.items()) + ";"
 PAGE_COLUMNS = ", ".join(f"praxis_{name}" for name in [*DERIVED, *(c for c in COLUMNS if c not in UNPAGED)])
 
+#: When a row at pending_merge last entered that stage: its newest such history entry, else its update.
+PENDING_ENTERED = """coalesce((SELECT max((h->>'at')::timestamptz)
+          FROM jsonb_array_elements(history) h WHERE h->>'stage'='pending_merge'), updated_at) entered"""
 #: Every engine issue run started in [start, end).
 RUNS = "FROM praxis.runs WHERE kind='issue' AND source LIKE 'praxis-%%' AND started_at>=%s AND started_at<%s"
 QUERIES = {
@@ -188,8 +192,7 @@ QUERIES = {
               AND history->-1->>'reason_code'=ANY(%s))
           ORDER BY done_at DESC NULLS LAST, updated_at DESC LIMIT %s) f""",
     #: The oldest item at pending_merge, since its newest entry into that stage.
-    "pending": """SELECT repo||'#'||issue item, coalesce((SELECT max((h->>'at')::timestamptz)
-          FROM jsonb_array_elements(history) h WHERE h->>'stage'='pending_merge'), updated_at) entered
+    "pending": """SELECT repo||'#'||issue item, """ + PENDING_ENTERED + """
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge' ORDER BY 2 LIMIT 1""",
     #: Reaction latency: the longest any pull request at pending_merge has gone without GitHub
     #: answering a claim pass's read (`Ledger.settle_merges` stamps `answered`; a failed read stamps
@@ -201,11 +204,17 @@ QUERIES = {
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'""",
     #: The same, among Praxis's own pull requests handed to GitHub's auto-merge (no red line, no
     #: adoption): these merge with no person, so a long wait is a stuck merge, not a review.
-    "pending_armed": """SELECT repo||'#'||issue item, coalesce((SELECT max((h->>'at')::timestamptz)
-          FROM jsonb_array_elements(history) h WHERE h->>'stage'='pending_merge'), updated_at) entered
+    "pending_armed": """SELECT repo||'#'||issue item, """ + PENDING_ENTERED + """
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'
           AND receipt->>'auto_merge'='true' AND receipt->'red_lines'='[]'::jsonb
           AND NOT specification ? 'adopt' ORDER BY 2 LIMIT 1""",
+    #: Praxis's own pull requests at pending_merge held for a person because they are a red line: a
+    #: receipt whose red lines are not an empty list (`policy.landing_red_lines`: none recorded is
+    #: red line 3), oldest first. 2026-12-24: such pull requests waited with nothing telling anyone.
+    "pending_person": """SELECT repo||'#'||issue item, """ + PENDING_ENTERED + """
+        FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge' AND NOT specification ? 'adopt'
+          AND (jsonb_typeof(receipt->'red_lines') IS DISTINCT FROM 'array'
+            OR receipt->'red_lines'<>'[]'::jsonb) ORDER BY 2, 1""",
     #: Pull requests waiting at pending_merge whose last state pass could not get GitHub to confirm
     #: the hold (`github.HoldUnconfirmed`): a red line GitHub may still merge on its own.
     "hold_unconfirmed": """SELECT repo||'#'||issue item FROM praxis.issue_ledger
@@ -398,6 +407,15 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         if pending := rows(query, ENGINE):
             out[name] = minutes(now, pending[0]["entered"])
             detail[name] = f"Oldest {pending[0]['item']}, since {pending[0]['entered']}."
+    person = rows("pending_person", ENGINE)
+    out["waiting_for_person"] = len(person)
+    out["waiting_for_person_oldest_hours"] = (
+        round((now - datetime.fromisoformat(str(person[0]["entered"]))).total_seconds() / 3600, 1)
+        if person else 0.0)
+    if person:
+        detail["waiting_for_person"] = detail["waiting_for_person_oldest_hours"] = (
+            "Red-line pull requests held for a person: " + ", ".join(r["item"] for r in person[:5])
+            + f"; oldest {person[0]['item']}, since {person[0]['entered']}.")
     unconfirmed = rows("hold_unconfirmed", ENGINE, HOLD_UNCONFIRMED)
     out["merge_hold_unconfirmed"] = len(unconfirmed)
     if unconfirmed:
@@ -712,6 +730,8 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object], alerts_op
         "output_limit_hits": found["output_limit_hits"], "intake_defaults": found["intake_defaults"],
         "stale_needs_fix": stale if type(stale) is int else None,
         "pending_unread_max_s": found["pending_unread_seconds"],
+        "waiting_for_person": found["waiting_for_person"],
+        "waiting_for_person_oldest_h": found["waiting_for_person_oldest_hours"],
         # The retention pass's (`retention`): the state root's size now, the bytes it freed, and
         # each measured root's size with its largest top-level entries.
         "state_bytes": whole(found.get("retention.state_bytes")),
