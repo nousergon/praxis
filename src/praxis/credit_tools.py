@@ -1,13 +1,14 @@
 """Minimal read/edit/test loop; model output never selects an executable command."""
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter  # A request's seconds, apart from the deadline clock tests replace.
-from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
 
 from praxis.chat import RequestTooLarge, SpendLineReached
 from praxis.credit import CreditClosed
@@ -28,10 +29,14 @@ DEADLINE = "draft step deadline reached"
 #: with CALL_BACKSTOP_REASON, a counted draft failure retried by another model.
 CALL_BACKSTOP = 250
 CALL_BACKSTOP_REASON = "draft call backstop reached"
-#: The same tool call with the same arguments this many times in a row ends the draft: it is
-#: repeating itself, never converging.
+#: The same tool call with the same arguments this many times in a row, none of them with any effect
+#: (a read, a gate run, a refused call, or a write that left its file's bytes as they were), ends the
+#: draft: it is repeating itself, never converging. Identical arguments alone prove nothing: an edit
+#: that inserts text changes its file each time.
 REPEAT_BACKSTOP = 5
 REPEATING = "draft repeating itself"
+#: The tools that change the worktree: a call of one is progress when its file's bytes changed.
+MUTATIONS = frozenset({"write_file", "edit_file", "delete_file"})
 
 
 @dataclass
@@ -247,6 +252,19 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
     return "written"
 
 
+def file_digest(tree: Path, args: object) -> str | None:
+    """The sha256 of the worktree file a tool call names ("" when absent), or None when its path is
+    not a plain relative one: what a mutation's effect is judged by (`REPEAT_BACKSTOP`)."""
+    path: object = cast(dict[str, object], args).get("path") if isinstance(args, dict) else None
+    if not isinstance(path, str) or not path or Path(path).is_absolute() or ".." in Path(path).parts:
+        return None
+    target = tree / path
+    try:
+        return hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else ""
+    except OSError:
+        return None
+
+
 def over_cap(tree: Path, files: list[str]) -> str:
     """The first declared file the tool loop could never read or write whole, as "<path> (<n> B)",
     or "". Checked before the first call, so an item no turn can finish spends nothing."""
@@ -276,7 +294,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     answers it as it stands, since the step grants a gate's permit wait back) is the step's own
     timeout less the runner's closing work; past it, the draft stops with the red checks named.
     ``call_backstop`` caps the model calls (`CALL_BACKSTOP`), and the same tool call with the same
-    arguments REPEAT_BACKSTOP times in a row ends the draft (`REPEATING`); each names itself in
+    arguments REPEAT_BACKSTOP times in a row, none with any effect, ends the draft (`REPEATING`); each
+    names itself in
     ``times.backstop``. ``times`` gains each request's seconds and count, each other tool call's
     and loop check's by name, and compaction's; the gate's run and wait are the caller's, who owns ``checks``.
     ``has_changes`` checks the worktree against the base. ``answer`` collects each finish's text.
@@ -349,13 +368,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         messages.append({"role": "assistant", "content": content})
         outputs: list[dict[str, Any]] = []
         for call in calls:
-            same = json.dumps([call.get("name"), call.get("input")], sort_keys=True, default=str)
-            repeats = repeats + 1 if same == last else 1
-            last = same
-            if repeats >= REPEAT_BACKSTOP:
-                spent.backstop = "repeat"
-                name = call["name"] if call["name"] in TOOL_NAMES else "unknown_tool"
-                return f"{REPEATING}: {name} called {repeats} times in a row with the same arguments"
+            mutation = call.get("name") in MUTATIONS
+            before = file_digest(tree, call.get("input")) if mutation else None
             began = perf_counter()
             try:
                 output = execute(call["name"], call["input"], tree, payload["specification"]["files"], checks,
@@ -371,6 +385,17 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
                            perf_counter() - began)
             if call["name"] == "run_checks" and not failed:
                 red = "" if output == GREEN else output
+            same = json.dumps([call.get("name"), call.get("input")], sort_keys=True, default=str)
+            changed = mutation and not failed and before is not None
+            if changed and file_digest(tree, call.get("input")) != before:
+                last, repeats = "", 0  # Its file changed: progress, whatever the arguments.
+            else:
+                repeats, last = (repeats + 1 if same == last else 1), same
+            if repeats >= REPEAT_BACKSTOP:
+                spent.backstop = "repeat"
+                name = call["name"] if call["name"] in TOOL_NAMES else "unknown_tool"
+                return (f"{REPEATING}: {name} called {repeats} times in a row with the same arguments "
+                        "and no effect")
             outputs.append({"type": "tool_result", "tool_use_id": call["id"],
                             "content": output, "is_error": failed})
         messages.append({"role": "user", "content": outputs})

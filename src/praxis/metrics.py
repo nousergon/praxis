@@ -281,6 +281,10 @@ QUERIES = {
     "runner": """SELECT day, runner_metrics FROM praxis.sweep_day WHERE day<=%s
         AND runner_metrics IS NOT NULL ORDER BY day DESC LIMIT 1""",
     "line_spend": "SELECT " + OWN_CALLS,
+    #: The fallback an own call with neither cost nor bound counts at (`budget_used`): the least bound
+    #: a call of the line recorded this period, as admission counts one at its smallest call's bound.
+    "line_floor": """SELECT min((record #>> '{krepis,cost,bound_usd}')::float8) floor
+        FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s""",
     "credit": """SELECT max((evidence->>'request_bytes')::bigint) max_bytes,
         count(*) FILTER (WHERE jsonb_array_length(coalesce(evidence->'former_refusals','[]'::jsonb))>0)
           refused FROM claude_api_credit_calls WHERE started_at>=%s AND started_at<%s""",
@@ -518,9 +522,12 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     rollover = now - start < timedelta(minutes=CADENCE_MINUTES * 3 // 2)
     if runner and (runner[0]["day"] == day.isoformat() or rollover):
         flatten("runner", runner[0]["runner_metrics"], out)
-    used, unknown = budget_used(
-        meters, lambda name, start, settled: rows(
-            "line_spend", *own_calls_params(None, [f"praxis-{name}"], start, settled))[0], now)
+    def own(name: str, start: datetime, settled: datetime) -> Row:
+        sources = [f"praxis-{name}"]
+        floor = rows("line_floor", sources, start)[0]["floor"]
+        return {**rows("line_spend", *own_calls_params(floor, sources, start, settled))[0], "floor": floor}
+
+    used, unknown = budget_used(meters, own, now)
     out["budget_used_pct"] = used
     # Every lane spent: the least-used meter is at its line. A meter with any unknown leaves it
     # unknown, since that meter may still have room; with no meter at all nothing is admitted.
@@ -556,8 +563,12 @@ def budget_used(meters: Mapping[str, Meter], own: Callable[[str, datetime, datet
                 now: datetime) -> tuple[dict[str, float], dict[str, str]]:
     """Percent of each known meter used: a pace meter's reading, or a dollar line's reading plus this
     engine's own calls its reading does not yet count (`budget.own_calls_since`), each at its cost
-    or the bound its receipt recorded (`own`, `ledger.OWN_CALLS`), as admission counts them. Only a
-    call with neither leaves its meter out: one unpriced call blinded its meter for the month. A
+    or the bound its receipt recorded (`own`, `ledger.OWN_CALLS`), as admission counts them. A call
+    with neither counts at the line's floor (`own`'s `floor`), as admission counts it at its smallest
+    call, so a receipt whose step was killed before it recorded an end or bound never blinds its
+    meter for the month (2026-12-24: `praxis-all-lanes-spent` read unmeasured on such receipts). With
+    no floor, or on a line whose only reading is its receipts (admission refuses it), it leaves its
+    meter out. A
     dollar meter admission would refuse as stale or malformed (`budget.dollar_meter_current`) is
     left out too: unknown, never spent. Returns the readings and, for each meter left out, why."""
     used: dict[str, float] = {}
@@ -574,7 +585,8 @@ def budget_used(meters: Mapping[str, Meter], own: Callable[[str, datetime, datet
             unknown[name] = f"reading stale or malformed (observed {meter.get('observed_at')})"
         else:
             row = own(name, datetime.fromisoformat(str(meter["period_start"])), own_calls_since(meter))
-            if row["unbounded"] == 0:
+            floored = row.get("floor") is not None and meter.get("own_receipts") is not True
+            if row["unbounded"] == 0 or floored:
                 spent_usd = float(cast(float, spent)) + float(row["calls"])
                 used[name] = 100 * spent_usd / float(cast(float, line))
             else:
