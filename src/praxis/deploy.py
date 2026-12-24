@@ -15,8 +15,9 @@ record closed last. A release that changes only keys a running worker takes betw
 (`records.APPLY`, judged by `host.reload_plan`), on the same Praxis and the same rendered units, is
 activated by `systemctl reload` instead (the worker unit's `ExecReload`, SIGHUP to serve, as nginx
 and PostgreSQL reload): no slot drains, and serve's own record confirms the new file is in force.
-While a record is open it is the only home of the predecessor: any run that finds one first settles it, finishing that activation from it or, once `to` is held, rolling back
-to `from` (or removing a first install), attempting every restore step even when one fails; nothing
+While a record is open it is the only home of the predecessor: any run that finds one first
+settles it, finishing that activation from it or, once `to` is held, rolling back to `from`
+(or removing a first install), attempting every restore step even when one fails; nothing
 is pruned until it is closed. Settling only restores a consistent host and never ends the run: the
 run then reconciles to the head it fetched, and reports success in one place only, for a worker
 observed live on exactly that head's release. A run with nothing to activate whose worker is
