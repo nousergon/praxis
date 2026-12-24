@@ -2,6 +2,8 @@
 import json
 import subprocess
 import sys
+import tomllib
+from email.message import Message
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
@@ -280,7 +282,8 @@ def test_wheel_version_digest_and_source_sha_are_bound(tmp_path: Path):
     wheel = tmp_path / f"praxis_sweep-{version}-py3-none-any.whl"
     with ZipFile(wheel, "w") as archive:
         archive.writestr(f"praxis_sweep-{version}.dist-info/METADATA",
-                         f"Name: praxis-sweep\nVersion: {version}\n")
+                         f"Name: praxis-sweep\nVersion: {version}\n"
+                         f"Project-URL: Repository, https://github.com/{REPO}\n")
     manifest = wheel_binding(tmp_path, SHA)
     assert manifest["version"] == version and manifest["wheel"] == wheel.name
     (tmp_path / MANIFEST).write_text(json.dumps(manifest))
@@ -291,3 +294,66 @@ def test_wheel_version_digest_and_source_sha_are_bound(tmp_path: Path):
         archive.writestr("praxis/example.py", "print('changed after CI')")
     with pytest.raises(ValueError, match="manifest does not match"):
         verify_binding(tmp_path, SHA)
+
+
+def lock_artifacts(directory: Path, project_urls: list[str]) -> dict[str, str]:
+    version = "0.0.1.post2"
+    wheel = directory / f"praxis_sweep-{version}-py3-none-any.whl"
+    with ZipFile(wheel, "w") as archive:
+        archive.writestr(f"praxis_sweep-{version}.dist-info/METADATA",
+                         f"Name: praxis-sweep\nVersion: {version}\n"
+                         + "".join(f"Project-URL: {value}\n" for value in project_urls))
+    manifest = wheel_binding(directory, SHA)
+    (directory / MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+    (directory / release_channel.HOST_DEPS).write_text("# compiled host dependencies\n", encoding="utf-8")
+    return manifest
+
+
+def test_the_host_lock_carries_the_repository_the_wheel_declares(tmp_path: Path):
+    owner, name = "example", "renamed"
+    repository = f"https://github.com/{owner}/{name}"
+    manifest = lock_artifacts(
+        tmp_path, ["Documentation, https://example.invalid", f"Repository, {repository}"],
+    )
+    release_channel.host_lock(tmp_path, SHA)
+    assert (tmp_path / release_channel.HOST_LOCK).read_text(encoding="utf-8") == (
+        "# compiled host dependencies\n"
+        f"praxis-sweep @ {repository}/releases/download/v{manifest['version']}/{manifest['wheel']} \\\n"
+        f"    --hash=sha256:{manifest['sha256']}\n"
+    )
+
+
+def test_a_wheel_without_a_repository_url_publishes_no_lock(tmp_path: Path):
+    lock_artifacts(tmp_path, [])
+    with pytest.raises(ValueError, match=r"^the wheel declares no GitHub Repository URL$"):
+        release_channel.host_lock(tmp_path, SHA)
+    assert not (tmp_path / release_channel.HOST_LOCK).exists()
+
+
+@pytest.mark.parametrize("project_urls", [
+    [f"Repository, https://github.com/{REPO}"] * 2,
+    ["Repository", f"Repository, https://github.com/{REPO}"],
+    ["Homepage, https://github.com/example/project"],
+    ["Repository, http://github.com/example/project"],
+    ["Repository, https://example.invalid/example/project"],
+    ["Repository, https://github.com/example/project/"],
+    ["Repository, https://github.com/example/project?ref=main"],
+    ["Repository, https://github.com/example/project#main"],
+    ["Repository, https://github.com/example"],
+    ["Repository, https://github.com/example/project/extra"],
+    ["Repository, https://github.com/example/pro ject"],
+    ["Repository, "],
+])
+def test_an_ambiguous_or_invalid_repository_url_publishes_no_lock(tmp_path: Path, project_urls: list[str]):
+    lock_artifacts(tmp_path, project_urls)
+    with pytest.raises(ValueError, match=r"^the wheel declares no GitHub Repository URL$"):
+        release_channel.host_lock(tmp_path, SHA)
+    assert not (tmp_path / release_channel.HOST_LOCK).exists()
+
+
+def test_the_declared_repository_is_the_one_the_installed_package_reports():
+    project_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    project = tomllib.loads(project_path.read_text(encoding="utf-8"))
+    metadata = Message()
+    metadata["Project-URL"] = f"Repository, {project['project']['urls']['Repository']}"
+    assert release_channel.installed_releases() == release_channel.releases(metadata)

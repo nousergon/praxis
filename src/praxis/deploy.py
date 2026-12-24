@@ -53,7 +53,7 @@ from praxis.process import CommandFailed, credential_helper, failure_summary, fa
 from praxis.records import CAP_DIRECTIVES, DEPLOY_MODE, Deploy, HostConfigSpec, UnitCap, app_grants
 from praxis.records import DeployRelease as Release
 from praxis.release_channel import HOST_LOCK as LOCK
-from praxis.release_channel import RELEASES
+from praxis.release_channel import installed_releases
 
 WORKER = "praxis.service"
 DEPLOY = "praxis-deploy.service"
@@ -418,7 +418,7 @@ class Deployer:
         (each script's shebang names its directory)."""
         target = Path(self.spec["root"]) / "venvs" / release["lock_sha256"][:16]
         if not (target / ".complete").exists():
-            lock = self.fetch_url(f"{RELEASES}/v{release['version']}/{LOCK}")
+            lock = self.fetch_url(f"{installed_releases()}/v{release['version']}/{LOCK}")
             if hashlib.sha256(lock).hexdigest() != release["lock_sha256"]:
                 raise CommandFailed(LOCK, 1, f"v{release['version']} lock does not match the pinned SHA-256")
             shutil.rmtree(target, ignore_errors=True)
