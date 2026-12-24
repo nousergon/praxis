@@ -7,6 +7,7 @@ worktrees a killed slot left, the landing gate's uv cache or the agent CLI's ses
 import argparse
 import os
 import subprocess
+import threading
 import time
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
@@ -18,7 +19,7 @@ import pytest
 from test_host import CONFIG, RUNNER, write
 from test_runner_ledger import ledger as ledger
 
-from praxis import gate, host, retention
+from praxis import gate, host, metrics, records, retention
 from praxis.ledger import Ledger
 from praxis.records import Issue
 
@@ -130,31 +131,107 @@ def test_the_gate_cache_is_pruned_only_with_no_gate_running(tmp_path: Path) -> N
     assert len((tmp_path / "uv.calls").read_text().splitlines()) == 2
 
 
-def test_a_gate_cache_over_its_ceiling_is_cleaned_when_idle(tmp_path: Path) -> None:
-    """`uv cache prune` keeps every entry a lock references, so distinct dependency versions grow the
-    cache without bound: still over its ceiling on a later pass of the day it was pruned, it is
-    reset with uv's `uv cache clean`, never while a gate runs, and its bytes before and after are
-    reported."""
+def bounded(cache: Path, permits: Path, uv: Path, max_bytes: int, *, slots: int = 1,
+            drain_seconds: float = 0.0) -> tuple[bool, retention.Sweep]:
+    found = retention.Sweep()
+    return retention.gate_cache(found, cache, permits, slots, day="2026-12-24", now=time.time(),
+                                max_age=7 * DAY, max_bytes=max_bytes, binary=uv,
+                                drain_seconds=drain_seconds), found
+
+
+def big(path: Path, size: int = 256 * 1024) -> Path:
+    path.mkdir(parents=True)
+    (path / "f").write_bytes(b"x" * size)
+    return path
+
+
+def test_a_gate_cache_over_its_bound_in_run_directories_is_freed(tmp_path: Path) -> None:
+    """2026-12-24: the gate cache held 9.6 GB against a 4 GiB bound, and the pass reported it pruned
+    and freed 0 bytes: the bound read only uv's directory, so run directories younger than the age
+    never counted. The bound is on the whole cache: leftover run directories go first, oldest first
+    whatever their age, and only until the cache is under; uv's cache and the Pythons are kept."""
     cache, permits = tmp_path / "gate-cache", tmp_path / "gate-permits"
     _made(cache / gate.UV_CACHE / "wheels")
+    python = _made(cache / gate.PYTHON_INSTALLS / "cpython-3.13")
+    first = aged(big(cache / (gate.RUN_PREFIX + "b")), 3600)
+    second = aged(big(cache / (gate.RUN_PREFIX + "a")), 60)
+    (cache / retention.PRUNED_DAY).write_text("2026-12-24")
     uv = fake_uv(tmp_path)
+    before = retention.disk_bytes(cache)
+    ran, found = bounded(cache, permits, uv, before - retention.disk_bytes(first))
+    assert ran and not first.exists() and second.is_dir() and python.is_dir()
+    assert found.removed == {"gate_runs": 1} and not found.errors
+    assert not (tmp_path / "uv.calls").exists()
+    report = found.report(tmp_path)["gate_cache"]
+    assert report["outcome"] == "bounded" and report["bytes_before"] == before
+    assert report["bytes_after"] <= report["max_bytes"] and report["over_bytes"] == 0
+    assert found.freed == before - report["bytes_after"] > 0
 
-    def run(max_bytes: int) -> tuple[bool, retention.Sweep]:
-        found = retention.Sweep()
-        return retention.gate_cache(found, cache, permits, 1, day="2026-12-24", now=time.time(),
-                                    max_age=7 * DAY, max_bytes=max_bytes, binary=uv), found
 
-    run(1)  # the day's prune, which this uv leaves the cache over its ceiling after
+def test_a_gate_cache_still_over_its_bound_is_an_error(tmp_path: Path) -> None:
+    """A pass that left the cache over its bound read as healthy. In order it removes every
+    leftover run directory, resets uv's cache, then removes the fetched Pythons; what stays over
+    (here uv's reset removed nothing) is the pass's error and the packaged condition's reading."""
+    cache, permits = tmp_path / "gate-cache", tmp_path / "gate-permits"
+    _made(cache / gate.UV_CACHE / "wheels")
+    lock = cache / gate.PYTHON_INSTALLS / ".lock"
+    python = big(cache / gate.PYTHON_INSTALLS / "cpython-3.13")
+    lock.touch()
+    run = big(cache / (gate.RUN_PREFIX + "a"))
+    (cache / retention.PRUNED_DAY).write_text("2026-12-24")
+    uv = fake_uv(tmp_path)
+    ran, found = bounded(cache, permits, uv, 1)
+    assert ran and not run.exists() and not python.exists() and lock.exists()
+    assert found.removed == {"gate_runs": 1, "pythons": 1, "uv_cache_cleans": 1}
+    assert (tmp_path / "uv.calls").read_text() == f"cache clean --quiet {cache / gate.UV_CACHE}\n"
+    report = found.report(tmp_path)["gate_cache"]
+    assert report["uv"] == ["clean"] and report["over_bytes"] == report["bytes_after"] - 1 > 0
+    assert any(error.startswith("gate_cache_over_bound:") for error in found.errors)
+    facts: dict[str, object] = {}
+    metrics.flatten("retention", found.report(tmp_path), facts)
+    condition = records.default_conditions()["praxis-gate-cache-over-bound"]
+    pages = metrics.evaluate({"praxis-gate-cache-over-bound": condition}, facts, {}, "https://example.invalid")
+    assert [row["key"] for row in pages] == ["praxis-gate-cache-over-bound"]
+
+
+def test_busy_gates_do_not_starve_the_cache_bound(tmp_path: Path) -> None:
+    """A pass that found any gate running left the bound to the next pass, so gates overlapping on
+    every pass kept an over-bound cache growing. Over its bound the pass drains: it holds each
+    permit as it frees, so no new gate starts, and bounds the cache once the running gates end;
+    a gate that never ends within the drain leaves the cache over its bound, an error."""
+    cache, permits = tmp_path / "gate-cache", tmp_path / "gate-permits"
+    run = big(cache / (gate.RUN_PREFIX + "a"))
+    uv = fake_uv(tmp_path)
+    running, refused = threading.Event(), list[str]()
+
+    def busy() -> None:
+        with gate.permit(permits, 2, 0):
+            running.set()
+            time.sleep(0.5)
+
+    def late() -> None:  # a gate that asks for a permit while the pass drains
+        time.sleep(0.2)
+        try:
+            with gate.permit(permits, 2, 0):
+                pass
+        except gate.PermitWaitExpired:
+            refused.append("refused")
+
+    gates = [threading.Thread(target=busy), threading.Thread(target=late)]
+    gates[0].start()
+    running.wait()
+    gates[1].start()
+    started = time.monotonic()
+    ran, found = bounded(cache, permits, uv, 1, slots=2, drain_seconds=30)
+    for thread in gates:
+        thread.join()
+    assert ran and not run.exists() and time.monotonic() - started >= 0.2
+    assert refused == ["refused"] and found.gate_cache["outcome"] == "bounded"
     with gate.permit(permits, 1, 0):
-        ran, _found = run(1)
-    assert not ran
-    _ran, found = run(1 << 40)  # under its ceiling: nothing more
-    assert found.uv_cache == {}
-    _ran, found = run(1)
-    assert found.removed == {"uv_cache_cleans": 1} and found.uv_cache["command"] == "clean"
-    assert found.uv_cache["bytes_before"] > 0
-    calls = (tmp_path / "uv.calls").read_text().splitlines()
-    assert [line.split()[1] for line in calls] == ["prune", "clean"]
+        run = big(cache / (gate.RUN_PREFIX + "b"))
+        ran, found = bounded(cache, permits, uv, 1, drain_seconds=0.2)
+    assert not ran and run.is_dir() and found.gate_cache["outcome"] == "gates busy"
+    assert any("gates stayed busy" in error for error in found.errors)
 
 
 def test_a_cli_home_behind_a_symlink_is_never_swept(tmp_path: Path) -> None:
@@ -202,9 +279,9 @@ def test_the_permit_hold_only_renames_never_walks(tmp_path: Path, monkeypatch: p
             finally:
                 holding.clear()
 
-    def sized(path: Path) -> int:
+    def sized(path: Path, *args: Any) -> int:
         assert not holding, "a size walk under the permits"
-        return size(path)
+        return size(path, *args)
 
     def removed(path: Any, *args: Any, **kwargs: Any) -> None:
         assert not holding, "a tree deletion under the permits"
@@ -217,7 +294,7 @@ def test_the_permit_hold_only_renames_never_walks(tmp_path: Path, monkeypatch: p
                                 max_bytes=retention.GATE_CACHE_MAX_BYTES, binary=fake_uv(tmp_path))
     assert not (old_run.exists() or old_python.exists() or left.exists())
     assert found.removed == {"gate_runs": 1, "pythons": 1, "trash": 1} and found.freed > 0
-    assert not any((cache / retention.TRASH).iterdir()) and not found.errors
+    assert not (cache / retention.TRASH).exists() and not found.errors
 
 
 def _made(path: Path) -> Path:

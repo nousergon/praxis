@@ -1077,10 +1077,11 @@ METRICS: dict[str, Metric] = {
     "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
     "pending_merge_armed_oldest_minutes": Metric("number"), "pending_unread_seconds": Metric("number"),
     "merge_hold_unconfirmed": Metric("number"), "unapproved_merges": Metric("number"),
+    "waiting_for_person": Metric("number"), "waiting_for_person_oldest_hours": Metric("number"),
     "files_busy": Metric("number"), "files_busy_oldest_minutes": Metric("number"),
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
-    "retention.state_bytes": Metric("number"),
+    "retention.state_bytes": Metric("number"), "retention.gate_cache.over_bytes": Metric("number"),
     "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
     "intake.undraftable": Metric("numbers"), "intake.stopped": Metric("numbers"),
     "alert_intake.status": Metric("text", "alerts"), "alert_intake.window.current": Metric("flag", "alerts"),
@@ -1451,15 +1452,16 @@ class Retention(TypedDict):
     worktree only while its claim is leased and for the runner's lease after, and the landing gate's
     fetched Pythons and leftover per-run directories, and each agent CLI home's session and log
     files (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`), and the
-    gate's uv cache under `gate_cache_max_bytes`. A CLI home
+    gate's whole cache under `gate_cache_max_bytes`. A CLI home
     is the directory the CLI keeps its state in under the worker's home; only its session and log
     directories are ever read, so its credentials and configuration are never touched. No CLI home
     configured, none is pruned. Each pass also sizes the state root and each `measured_roots`
     directory (the worker's home, say) with its largest top-level entries; a measured root is only
     measured, never pruned."""
     max_age_days: NotRequired[Positive]
-    #: The gate's uv cache ceiling (default `retention.GATE_CACHE_MAX_BYTES`): still over it after a
-    #: day's `uv cache prune`, the cache is reset with `uv cache clean`.
+    #: The bound on the gate's whole cache (default `retention.GATE_CACHE_MAX_BYTES`): over it, the
+    #: pass removes leftover run directories, resets uv's cache, then removes fetched Pythons until
+    #: it is under (`retention.gate_cache`); still over after the pass pages.
     gate_cache_max_bytes: NotRequired[Positive]
     cli_homes: NotRequired[Annotated[list[HostPath], UNIQUE]]
     #: Directories whose size and largest top-level entries each pass reports beside the state
@@ -1495,6 +1497,10 @@ class HostConfigSpec(TypedDict):
     region: Text
     tracker: FullRepo
     github_api: NotRequired[Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]]
+    #: The label on the person's list of asks, which Praxis puts once on a pull request it holds
+    #: for a person because its change is on a red line (`github.ask_person`), and never removes.
+    #: Unset, no label is put on.
+    ask_label: NotRequired[Text]
     #: The SSM parameter that holds the ledger DSN: its name, never its value.
     dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
     #: The GitHub App identity. Its grants are derived (`app_grants`), never written.

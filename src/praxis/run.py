@@ -946,7 +946,8 @@ class Runner:
         unavailable = ReviewUnavailable(failures, invalid, refuted)
         head, prior = payload.get("head"), claim.review_retry or {}
         pushed_draft = bool(payload.get("branch")) and head != payload.get("base")
-        pushed = ({key: payload[key] for key in ("branch", "base", "target", "gated_tests")}
+        pushed = ({key: payload[key] for key in ("branch", "base", "target", "gated_tests", "untouched")
+                   if key in payload}
                   | {"family": self.draft_family} if pushed_draft else {})
         faults = prior.get("faults") if prior.get("head") == head else 0
         unavailable.retry = {"head": head, **pushed,
@@ -1281,6 +1282,9 @@ class Runner:
         head, branch = drafted(draft, self.draft_family)
         payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"),
                        gated_tests=draft.get("gated_tests") or [])
+        if isinstance(left := draft.get("untouched"), dict) and left:
+            # The listed files the draft left unchanged, each with its drafter's reason, for review.
+            payload["untouched"] = left
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
         # Shared policy or a dated drafter waiver: land on checks alone, recorded as waived, never as
         # a pass. A waiver never reaches a red line: a waived draft's exact range is checked first,
