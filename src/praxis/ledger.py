@@ -82,30 +82,21 @@ RUNNER_FAILED = "runner failed at the draft: "
 #: Leads the setup-hold reason of a drafter's spec_blocked answer to an item whose only earlier
 #: failures were the runner's (`run.Runner.carry`): requeued uncounted, once per item.
 RUNNER_SPEC_BLOCKED = RUNNER_FAILED + "spec_blocked: "
-#: A reason that is the runner's failure, not the item's (`process.runner_fault`, the one decision):
-#: a setup hold's (`setup failed ...`, `runner failed ...`), or the chain error an earlier runner wrote
-#: for its own Git process or the OS at the draft step, with or without Git's tail, unless the remote
-#: refused the push for its content (2026-12-08: a full disk; 2026-12-22: a push with no credential
-#: helper). Matched in SQL and Python: it never spends the item's retry, and a drafter never sees it.
+#: Runner faults (`process.runner_fault`), including legacy Git/OS draft errors except remote
+#: content refusals. SQL and Python exclude them from retries and drafter feedback.
 SETUP_FAILURE = (r"^(setup failed |" + RUNNER_FAILED + r"|draft: adapter command failed: python exited 1: "
                  r"(CommandFailed: git exited [0-9]{1,3}(: (?!.*" + re.escape(REMOTE_REJECTED) + r").*)?"
                  r"|(OSError|FileNotFoundError|PermissionError)(: .*)?)$)")
-#: A needs_fix whose landing gate never judged the draft: it could not run (GateCouldNotRun: a
-#: timeout, a host permit wait that expired, a crashed checker), or it ran out of the step's time or
-#: never started. Like a setup failure it says nothing about the item, so it never spends the one
-#: retry (2026-12-11: gates sharing one memory-capped service failed this way on 31 of 229 ready
-#: needs_fix rows, 14 of which had already spent their retry). A drafter that ran out of the step's
-#: time is not this: it is `credit_tools.DEADLINE`, a counted `draft_failed`.
+#: A gate that never judged the draft spends no retry. Drafter timeouts differ:
+#: `credit_tools.DEADLINE` is a counted `draft_failed`.
 GATE_NEVER_JUDGED = r"(GateCouldNotRun: |the landing gate did not (finish before|start))"
 #: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
 #: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.
 WAITING_ON_MERGE = "waiting on merge"
 #: How many counted drafts an item gets (Brian 12-11 16:18Z question; Adviser proposal).
 ATTEMPTS = 2
-#: What happens after a needs_fix, by its reason code. `RETRY`: one more draft, by a model other than
-#: the last drafter (`LAST_DRAFTER`), led by the code and its evidence. `UNCOUNTED`: the failure says
-#: nothing about the item and never counts toward ATTEMPTS. `PARK`: a person reconciles external
-#: effects first. A `TO_AGENT` action stops the item for an agent with what it should do.
+#: needs_fix actions: retry with another drafter (`LAST_DRAFTER`); exclude from ATTEMPTS;
+#: park for a person to reconcile external effects; or stop for an agent's named action.
 RETRY: Literal["retry_other_model"] = "retry_other_model"
 UNCOUNTED: Literal["uncounted"] = "uncounted"
 PARK: Literal["park"] = "park"
@@ -113,11 +104,8 @@ TO_AGENT = "to_agent"
 #: Leads the needs_fix reason of a claimed `TO_AGENT` item (an agent job, `Claim.job`) that ended
 #: without its action done: a person looks next, so an agent job never loops between lanes.
 AGENT_JOB_FAILED = "agent job failed: "
-#: Leads the needs_fix reason of an adopted pull request (`Issue.adopt`) whose action would stop it
-#: for an agent. An agent job briefs a drafter to split, rewrite or close a tracker issue in a fresh
-#: worktree at the base (`adapters.AGENT_JOB`), while an adopted item's draft step only pins the
-#: operator's existing head and the operator owns its landing route: no agent action reaches that
-#: pull request, so a person decides, with the stop it would have had after this prefix.
+#: Adopted pulls pin an operator-owned head, so tracker agent jobs (`adapters.AGENT_JOB`)
+#: cannot act on them. Prefix their stop reason for a person to decide.
 ADOPT_STOPPED = "adopt_stopped: "
 PROPOSAL_REFUSED = "proposal refused by review"
 #: Leads a pending pull request's wait reason when its state read raised instead of answering: the
@@ -125,10 +113,8 @@ PROPOSAL_REFUSED = "proposal refused by review"
 RECONCILE_RETRY = "reconcile retry: "
 #: A pending row's reason after a state pass whose hold GitHub did not confirm (`github.HoldUnconfirmed`).
 HOLD_UNCONFIRMED = RECONCILE_RETRY + HoldUnconfirmed.__name__
-#: The prefix of a review refusal of a proposal that met the contract. A proposal only reaches a
-#: reviewer after `proposal_issue` accepted it, so every such refusal is a reviewer's second opinion:
-#: it stops the item for a person (`AGENT_JOB_FAILED`), and this prefix makes it countable apart
-#: from a refusal of a proposal that broke the contract (2026-12-14: 12 of 63 needs_fix in 24 hours).
+#: Review's refusal after `proposal_issue` accepted the contract: stops for a person
+#: (`AGENT_JOB_FAILED`), counted separately from contract refusals.
 PROPOSAL_REFUSED_VALID = PROPOSAL_REFUSED + " of a contract-valid proposal: "
 #: How the runner's reason leads when review or the landing gate refuses a pushed draft: the only two
 #: refusals that write a refused draft's record (`run.Runner.refuse`, REJECTED).
@@ -137,10 +123,8 @@ CHECKS_REFUSED = "checks did not pass at the exact head"
 REVIEW_EXHAUSTED: Literal["review_rounds_exhausted"] = "review_rounds_exhausted"
 #: Prefix for a done claim whose evidence the gate could not prove.
 DONE_UNPROVEN = "done_unproven"
-#: A tool-loop draft that made at least one call and whose next call's bound no longer fits its held
-#: share of the spend line (`credit_tools.draft`). The item's first such stop says nothing about it,
-#: so it is uncounted; any later one is counted as `OTHER` (`repeat_code`), so an item that always
-#: needs more than its share spends ATTEMPTS and stops for an agent, never paid calls every day.
+#: After a call, the next bound exceeds the held share (`credit_tools.draft`). The first stop
+#: per relabel epoch is uncounted; repeats become `OTHER` and eventually exhaust ATTEMPTS.
 SPEND_LINE_STOP = "draft stopped at the admitted spend line"
 SPEND_LINE_STOPPED: Literal["spend_line_stopped"] = "spend_line_stopped"
 #: An own-receipts line's refusal: a receipt in its period carries neither its cost nor the bound
@@ -219,11 +203,8 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "review_unavailable": (r"^review could not produce a verdict", PARK),
     "merge_closed": (r"^pull request closed unmerged", PARK),
     "merge_ejected": (r"^merge queue ejected the pull request", RETRY),
-    #: GitHub reported the open pull request conflicting with its base: the state step marked it
-    #: superseded (`github.SUPERSEDED`, auto-merge off) and the item is drafted again on the
-    #: current base. Main moved under a sound draft, so the first conflict spends no attempt; a
-    #: repeat is counted (`COUNTED_ON_REPEAT`), so the attempt cap bounds an item that keeps
-    #: conflicting.
+    #: Superseded (`github.SUPERSEDED`, auto-merge off) and redrafted on the current base.
+    #: First conflict per relabel epoch is free; repeats count (`COUNTED_ON_REPEAT`).
     MERGE_CONFLICTED: (r"^" + MERGE_CONFLICTED + r": ", UNCOUNTED),
     "merge_unknown": (r"^pull request state unknown", PARK),
     #: A pull request Praxis held for a person (a red line, or a range it could not classify) that
@@ -246,12 +227,8 @@ STOP_NOTICE_WINDOW = timedelta(days=1)
 #: Uncounted codes whose cause lies outside the item the first time (a spend line, a base that moved)
 #: but in the item when it recurs: a repeat is recorded as `OTHER` (`repeat_code`), so it is counted.
 COUNTED_ON_REPEAT: tuple[ReasonCode, ...] = (SPEND_LINE_STOPPED, MERGE_CONFLICTED)
-#: A failure code whose requeue backs off: the gate never judged the draft, so the next claim fails the
-#: same way until its cause clears (2026-12-11: three items whose box gate exited 2 in its image build
-#: were re-claimed every 3.5 minutes, each claim spending calls and holding a lane slot). The item
-#: waits BACKOFF doubled per consecutive such failure, up to BACKOFF_CAP, or until the operator's
-#: environment (its pin and route configuration, `requeue_outcomes(environment=)`) differs from the one it
-#: failed under. The hold is recorded on the row (`hold`).
+#: Gates that never judged back off: BACKOFF doubles per consecutive failure up to BACKOFF_CAP.
+#: A changed pin/route (`requeue_outcomes(environment=)`) releases the row's recorded `hold`.
 BACKOFF_CODE: ReasonCode = "gate_could_not_run"
 BACKOFF, BACKOFF_CAP = timedelta(minutes=15), timedelta(hours=4)
 #: A target repository is known not to run its gate while this many of its items are held for
@@ -455,13 +432,18 @@ def reviews_text(history: object) -> str:
     return bounded_rounds(rounds)
 
 
+def relabel_epoch(entries: list[object]) -> int:
+    """Pure Python face of `RELABEL_EPOCH`: last relabelled ready index, else -1."""
+    return max((n for n, h in enumerate(entries) if _is_dict(h) and h.get("stage") == "ready"
+                and "relabelled" in h), default=-1)
+
+
 def retry_spent(history: object) -> bool:
     """Apply the attempt rule to both current and legacy failure records."""
     if not isinstance(history, list):
         return False
     entries = cast(list[object], history)
-    epoch = max((n for n, h in enumerate(entries) if _is_dict(h) and h.get("stage") == "ready"
-                 and "relabelled" in h), default=-1)
+    epoch = relabel_epoch(entries)
     return sum(
         1 for row in entries[epoch + 1:]
         if _is_dict(row) and row.get("stage") == "needs_fix"
@@ -482,14 +464,14 @@ def code(reason: str) -> ReasonCode:
 
 
 def repeat_code(reason_code: ReasonCode, history: object) -> ReasonCode:
-    """Pure. The code a needs_fix records: a `COUNTED_ON_REPEAT` code on an item whose history
-    already holds a failure matching that code's pattern (whatever code that one recorded) is
-    counted as `OTHER`; every other code is itself."""
+    """Pure. Scan after the last relabel for a needs_fix matching a `COUNTED_ON_REPEAT`
+    code's pattern (regardless of its recorded code): repeats become `OTHER`."""
     if reason_code not in COUNTED_ON_REPEAT or not isinstance(history, list):
         return reason_code
+    entries = cast(list[object], history)
     earlier = any(_is_dict(h) and h.get("stage") == "needs_fix"
                   and re.search(REASONS[reason_code][0], str(h.get("reason") or ""))
-                  for h in cast(list[object], history))
+                  for h in entries[relabel_epoch(entries) + 1:])
     return OTHER if earlier else reason_code
 
 
