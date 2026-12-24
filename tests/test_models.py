@@ -222,7 +222,7 @@ def test_a_chat_model_drafts_through_the_shared_tool_loop(
     assert draft(client, tmp_path, {"run_id": "r1", "specification": {"files": ["a.txt"]}}, "task",
                  checks=lambda: "", has_changes=lambda: True, deadline=float("inf")) == ""
     assert (tmp_path / "a.txt").read_text() == "new"
-    tools = ["read_file", "write_file", "edit_file", "run_checks"]
+    tools = ["read_file", "write_file", "edit_file", "delete_file", "run_checks"]
     assert [t["function"]["name"] for t in sent[0]["tools"]] == tools
     assert sent[1]["messages"][-1] == {"role": "tool", "tool_call_id": "w", "content": "written"}
     finals = [e for e in events if e["status"] != "started"]

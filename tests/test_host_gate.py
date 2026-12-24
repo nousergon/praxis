@@ -381,6 +381,21 @@ def test_a_config_only_or_deleting_draft_cannot_loosen_the_ruff_configuration(
     assert "ruff.toml" in emitted(capsys)["detail"]
 
 
+@needs_bwrap
+def test_a_draft_that_deletes_a_module_its_tests_still_import_is_red(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24: drafters gained delete_file. A deleted module was left out of the changed Python,
+    so a draft that deleted code a remaining test imports ran no check and was green."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"README.md": "calc\n"})
+    git(repo, "rm", "-q", "calc.py")
+    git(repo, "commit", "-qm", "delete")
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["pytest"] and "calc" in document["detail"]
+
+
 #: A module with a type error basedpyright reports (`reportAssignmentType`) and ruff and pytest pass.
 MISTYPED = 'TOTAL: int = "three"\n'
 

@@ -664,15 +664,19 @@ class GateRunner:
         the draft's changed Python files, each check the repository configures at its trusted base:
         ruff, basedpyright on the files its configuration includes, and pytest on the tests they
         touch (`touched_tests`), in an environment with the route's `extras` (default `dev`); a
-        draft that changes no Python runs none, and one that changes or deletes the configuration
-        that judges it is red, whatever else it changes."""
+        draft that changes no Python runs none, a deleted module runs its existing tests, and one that
+        changes or deletes the configuration that judges it is red, whatever else it changes."""
         if patterns and (found := publication_findings(diff(base, "HEAD", "--no-ext-diff", "-U0"), patterns)):
             return red("publication", "an added line carries a private deployment fact", found[:5])
         changed = self.changed_paths(base, "HEAD") if "tests" in wanted else []
         python = [path for path in changed if path.endswith(".py") and Path(path).is_file()]
+        # A deleted module is linted and typed by no one, but the existing tests of it still run:
+        # they are what fails when a draft deletes code something still imports.
+        deleted = [path for path in changed if path.endswith(".py") and not Path(path).is_file()
+                   and not Path(path).name.startswith("test_")]
         config = [path for path in changed if Path(path).name in {*RUFF_CONFIG_FILES, *TYPE_CONFIG_FILES,
                                                                   "pyproject.toml", "baseline.json"}]
-        if python or config:
+        if python or deleted or config:
             repository = declared(base)
             if loosened := judging_config_changed(base, changed, repository):
                 return red("tests", "the draft changes the configuration that judges it (ruff, "
@@ -680,7 +684,7 @@ class GateRunner:
                            + ", ".join(loosened), ["judging configuration"])
             lint = python if repository.ruff else []
             typed = type_checked(python, repository.types) if repository.types is not None else []
-            tests = touched_tests(python, lambda path: Path(path).is_file(), roots)
+            tests = touched_tests(python + deleted, lambda path: Path(path).is_file(), roots)
             if (lint or typed or tests) and (found := self.checks(
                     repository, lint, typed, tests, extras or DEFAULT_EXTRAS)):
                 return found

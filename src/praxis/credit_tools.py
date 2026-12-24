@@ -49,6 +49,10 @@ TOOLS: list[dict[str, Any]] = [
      "input_schema": {"type": "object", "properties": {
          "path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}},
                       "required": ["path", "old", "new"], "additionalProperties": False}},
+    {"name": "delete_file", "description": "Delete one declared issue file from the worktree; the draft "
+     "commit records the deletion.",
+     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}},
+                      "required": ["path"], "additionalProperties": False}},
     {"name": "run_checks", "description": "Run the repository's landing gate on your current changes, "
      "exactly as it will run on your commit; it returns what is red.",
      "input_schema": {"type": "object", "properties": {}, "additionalProperties": False}},
@@ -114,7 +118,8 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
             inputs: Sequence[str] = ()) -> str:
     if name == "run_checks" and args == {}:
         return checks() or GREEN
-    shapes = {"read_file": {"path"}, "write_file": {"path", "content"}, "edit_file": {"path", "old", "new"}}
+    shapes = {"read_file": {"path"}, "write_file": {"path", "content"}, "edit_file": {"path", "old", "new"},
+              "delete_file": {"path"}}
     if set(args) != shapes.get(name):
         raise ToolRefused("unsupported tool or arguments")
     path = args["path"]
@@ -136,6 +141,13 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
         if target.stat().st_size > FILE_CAP_BYTES:
             raise ToolRefused(f"file over the {FILE_CAP_BYTES} B cap for a complete read")
         return target.read_text()
+    if name == "delete_file":
+        # A declared file only, under the same path rules as write_file (2026-12-24: an issue whose
+        # acceptance was deleting six declared files ended spec_blocked, twice, for want of this tool).
+        if not target.is_file():
+            raise ToolRefused("delete_file deletes an existing file only")
+        target.unlink()
+        return "deleted"
     text = args.get("content")
     if name == "edit_file":
         old, new, current = args["old"], args["new"], target.read_text()
@@ -180,8 +192,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     if big := over_cap(tree, payload["specification"].get("files") or []):
         return f"declared file over the tool loop's {FILE_CAP_BYTES} B file cap: {big}"
     messages: list[dict[str, Any]] = [{"role": "user", "content":
-        "Work only through read_file, edit_file, write_file and run_checks. Read repository instructions, "
-        "run checks after edits, and finish with a short result.\n" + task}]
+        "Work only through read_file, edit_file, write_file, delete_file and run_checks. "
+        "Read repository instructions, run checks after edits, and finish with a short result.\n" + task}]
     red, asked = "", False
     while time.monotonic() < deadline:
         compact(messages)
