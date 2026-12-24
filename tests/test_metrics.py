@@ -170,8 +170,9 @@ def test_the_published_history_misses_a_decision_or_carries_a_token(ledger: Ledg
     for number in (1, 2):
         ledger.admit(issue(number))
     claim = _must_claim(ledger, item="example/project#1")
-    ledger.advance(claim, "drafted", head="a" * 40, evidence={"receipt": "secret", "later": {"x": "secret"}})
-    ledger.advance(claim, "needs_fix", reason="spec_blocked: \u2028 x", evidence={"verdict": "fail"})
+    ledger.advance(claim, "drafted", head="a" * 40, evidence={"receipt": "secret"})
+    ledger.advance(claim, "needs_fix", reason=f"spec_blocked: branch {claim.token}",
+                   evidence={"verdict": "fail"})
     store, now = Store({}), datetime.now(UTC)
     spec: MetricsSpec = {**SPEC, "history": f"{STORE}history.jsonl"}
     writes: list[str] = []
@@ -189,9 +190,11 @@ def test_the_published_history_misses_a_decision_or_carries_a_token(ledger: Ledg
     assert claim.token and claim.token not in text and "secret" not in text
     rows = [json.loads(line) for line in text.split("\n") if line]
     stored = [ledger.get("example/project", n)["history"] for n in (1, 2)]
-    decided = [[(h["stage"], h["at"], h.get("reason")) for h in steps] for steps in stored]
-    assert [[(h["stage"], h["at"], h.get("reason")) for h in row["history"]] for row in rows] == decided
-    assert [row["issue"] for row in rows] == [1, 2] and rows[0]["history"][-1]["verdict"] == "fail"
+    decided = [[(h["stage"], h["at"]) for h in steps] for steps in stored]
+    assert [[(h["stage"], h["at"]) for h in row["history"]] for row in rows] == decided
+    assert [row["issue"] for row in rows] == [1, 2]
+    last = rows[0]["history"][-1]
+    assert (last["code"], last["verdict"]) == ("spec_blocked", "fail")
 
 
 def test_the_needs_fix_count_is_one_per_item_at_needs_fix(ledger: Ledger) -> None:
