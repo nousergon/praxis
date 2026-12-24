@@ -615,19 +615,19 @@ INDEX_UNREACHABLE = re.compile(
 UNRESOLVABLE = re.compile(r"No solution found when resolving dependencies")
 
 
-#: A URL as it may be shown in a finding: scheme, host and path, never userinfo, query or fragment.
+#: A URL in text, shown in a finding by scheme and host only (`bare_url`).
 URL_IN_TEXT = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"<>]+", re.IGNORECASE)
 
 
 def bare_url(url: str) -> str:
-    """Pure. `url` without what may carry a credential (userinfo, query, fragment): a draft may pin
-    a short-lived signed address, so its signature never reaches a recorded finding."""
+    """Pure. `url` as scheme and host only: userinfo, path, query and fragment may each carry a
+    credential (a signed query, a path-based entitlement token), so none reaches a recorded finding."""
     try:
         parts = urllib.parse.urlsplit(url)
         host = (parts.hostname or "") + (f":{parts.port}" if parts.port else "")
     except ValueError:
         return "<unparsable URL>"
-    return urllib.parse.urlunsplit((parts.scheme, host, parts.path, "", ""))
+    return urllib.parse.urlunsplit((parts.scheme, host, "", "", ""))
 
 
 def fetch_failure(exc: BaseException) -> str:
