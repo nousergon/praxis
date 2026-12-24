@@ -98,6 +98,15 @@ class RouteUnavailable(RunnerUnavailable):
     down, its credential unreadable) or resolved a route Praxis refuses."""
 
 
+def provider_unavailable(status: int) -> bool:
+    """Deterministic: whether a model route's HTTP answer is the provider's (or router's) own
+    failure to serve the call, a server error (5xx) or a rate limit (429), so it says nothing about
+    the draft. Spent credit, which a caller names first (`CreditClosed`), is not one; any other 4xx
+    is the request's. The one decision every chat and credit transport raises `RouteUnavailable` by
+    (2026-12-24: a provider 503 mid-draft parked the item as needs_fix)."""
+    return status == 429 or 500 <= status <= 599
+
+
 #: The longest refusal message a failure summary forwards.
 REFUSAL_CHARS = 200
 
@@ -372,8 +381,9 @@ def runner_fault(exc: BaseException) -> bool:
     A push the remote refused for its content (`REMOTE_REJECTED`) is the draft's; a credential the
     helper refused or could not mint keeps its own codes (`credential_failure`); a provider's
     URLError is the model call's, never the runner's; a GitHub validation or permission refusal is
-    the request's. A model route the router could not resolve, or that could not be reached at all
-    (`RouteUnavailable`, raised at the transport, `credit.read`), is the runner's, as is any other
+    the request's. A model route the router could not resolve, that could not be reached at all
+    (`RouteUnavailable`, raised at the transport, `credit.read`), or whose provider answered with a
+    server error or a rate limit (`provider_unavailable`), is the runner's, as is any other
     `RunnerUnavailable`. Decided by where it failed, never by model text."""
     if github_outage(exc) is not None or isinstance(exc, RunnerUnavailable):
         return True
