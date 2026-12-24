@@ -594,6 +594,20 @@ def test_a_deleted_module_whose_tests_have_another_name_is_still_red(
     assert emitted(capsys)["failing"] == ["basedpyright", "pytest"]
 
 
+@needs_bwrap
+def test_a_changed_module_whose_importing_test_has_another_name_is_red(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24: a draft changed a module's signature; the test importing it, named otherwise, was
+    not selected by name, so the gate ran no test and was green where the repository's CI was red."""
+    files = {**{k: v for k, v in CALC_REPO.items() if k != "test_calc.py"}, "test_arith.py": TEST_CALC}
+    repo, base = fixture_repo(tmp_path, files, {"calc.py": "def add(a, *, b):\n    return a + b\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert "pytest" in document["failing"] and "test_arith" in document["detail"]
+
+
 #: A module with a type error basedpyright reports (`reportAssignmentType`) and ruff and pytest pass.
 MISTYPED = 'TOTAL: int = "three"\n'
 
