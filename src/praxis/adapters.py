@@ -44,7 +44,6 @@ from praxis.github import (
     merge_when_ready,
     open_check_state,
     open_pull_request,
-    open_redesign_issue,
     pull_state,
     release,
     supersede_conflict,
@@ -133,9 +132,9 @@ from praxis.verdict import VERDICT_TOOL, OutputForm, cli_rows, cli_text, envelop
 from praxis.work_policy import load as load_work_policy
 
 AdapterStep = Literal["budget", "draft", "review", "check", "land", "state", "probe", "release", "close",
-                      "file", "redesign"]
+                      "file"]
 ADAPTER_STEPS: tuple[AdapterStep, ...] = (
-    "budget", "draft", "review", "check", "land", "state", "probe", "release", "close", "file", "redesign",
+    "budget", "draft", "review", "check", "land", "state", "probe", "release", "close", "file",
 )
 
 
@@ -2272,16 +2271,6 @@ class GitAdapters:
                 "url": opened["url"], "repo": payload["repo"], "target": target,
                 "red_lines": lines, "auto_merge": not lines}
 
-    def redesign(self, payload: dict[str, Any]) -> dict[str, int]:
-        """Open a redesign in the original tracker, which intake may address by its short key."""
-        repo = payload["tracker_repo"]
-        github = self.config.get("github")
-        tracker = github.get("tracker_repo") if _is_dict(github) else None
-        if isinstance(tracker, str) and tracker.rpartition("/")[2] == repo:
-            repo = tracker
-        return open_redesign_issue(self.github_transport(), repo=repo,
-                                   original=payload["tracker_issue"], epoch=payload["review_epoch"])
-
     def state(self, payload: dict[str, Any]) -> dict[str, Any]:
         """GitHub's own state for one pending pull request: merged, closed, ejected, checks_red,
         conflicted (marked superseded here, `github.supersede_conflict`), open or unknown.
@@ -2479,8 +2468,6 @@ class GitAdapters:
                 return self.close(payload)
             case "file":
                 return self.file(payload).model_dump(mode="json")
-            case "redesign":
-                return self.redesign(payload)
             case _:
                 assert_never(step)
 
