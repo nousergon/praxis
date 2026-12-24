@@ -832,6 +832,33 @@
       "title": "PolicyCell",
       "type": "object"
     },
+    "Retention": {
+      "additionalProperties": false,
+      "description": "How long Praxis keeps what it leaves on its host (`retention.sweep`, each idle tick): a claim's\nworktree only while its claim is leased and for the runner's lease after, and the landing gate's\nfetched Pythons and leftover per-run directories, and each agent CLI home's session and log\nfiles (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`), and the\ngate's uv cache under `gate_cache_max_bytes`. A CLI home\nis the directory the CLI keeps its state in under the worker's home; only its session and log\ndirectories are ever read, so its credentials and configuration are never touched. No CLI home\nconfigured, none is pruned.",
+      "properties": {
+        "cli_homes": {
+          "items": {
+            "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Cli Homes",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "gate_cache_max_bytes": {
+          "minimum": 1,
+          "title": "Gate Cache Max Bytes",
+          "type": "integer"
+        },
+        "max_age_days": {
+          "minimum": 1,
+          "title": "Max Age Days",
+          "type": "integer"
+        }
+      },
+      "title": "Retention",
+      "type": "object"
+    },
     "Route": {
       "additionalProperties": false,
       "description": "One target repository's route. Only what differs from the default is written: the base and\ntarget branch default to `main`.",
@@ -1318,6 +1345,9 @@
       "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
       "title": "Region",
       "type": "string"
+    },
+    "retention": {
+      "$ref": "#/$defs/Retention"
     },
     "routes": {
       "minProperties": 1,

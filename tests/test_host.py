@@ -401,9 +401,19 @@ def metrics_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     return sent
 
 
+def retention_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """The `retention` tick step: its pass reads the configured CLI homes (none here)."""
+    read = list[str]()
+    sweep = host.retention.cli_logs
+    monkeypatch.setattr(host.retention, "cli_logs",
+                        lambda *a, **k: (read.append("cli homes"), sweep(*a, **k))[1])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    return read
+
+
 #: One item per registered step kind; a newly registered kind fails the tests below until it has one.
 ITEMS = {"close": close_item, "gate": gate_item, "budget": budget_item, "alert_intake": alert_intake_item,
-         "policy": policy_item, "queue": queue_item, "metrics": metrics_item}
+         "policy": policy_item, "queue": queue_item, "metrics": metrics_item,
+         "retention": retention_item}
 #: The base commit the runner fills a hook's `{base}` with.
 BASE = "0" * 40
 

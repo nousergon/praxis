@@ -628,7 +628,7 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
     meters = {"line": line, "draft": {}}
     reports: dict[str, dict[str, object]] = {
         "intake": {"outcome": "ok", "stale needs_fix": 2, "undraftable": {}, "stopped": {}},
-        "gate_runs": {"quarantined": 0}}
+        "gate_runs": {"quarantined": 0}, "retention": {"freed_bytes": 10, "state_bytes": 4096}}
     summary = metrics.tick(SPEC, conditions, ledger, store.write, publish, meters=meters, reports=reports,
                            now=datetime.now(UTC))
     assert summary["alerts"] == ["producer:budget:line", "producer:stalled"]
@@ -647,6 +647,20 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
     unmeasured = {m for m, kind in METRICS.items()
                   if kind.step is None and not metrics.measured(m, found.get(m))}
     assert unmeasured == {"runner.unclaimable_agent_jobs", "gate_runs_age_minutes", "budget_least_used_pct"}
+
+
+def test_the_day_records_the_state_size_and_every_pass_freed_bytes(ledger: Ledger) -> None:
+    """Disk growth was invisible until the host's own alarm: the day's row keeps the state root's
+    newest size and the sum of the bytes each retention pass freed; a pass whose retention step
+    failed adds nothing to the sum."""
+    def publish(message: str, **_fields: object) -> None:
+        pass
+    for freed, size in ((100, 9000), (None, None), (50, 8000)):
+        report = {} if freed is None else {"freed_bytes": freed, "state_bytes": size}
+        metrics.tick(SPEC, declared({}), ledger, Store({}).write, publish, meters={},
+                     reports={"retention": report}, now=datetime.now(UTC))
+    day = ledger.execute("SELECT praxis_state_bytes, praxis_disk_freed_bytes FROM praxis.sweep_day")[0]
+    assert (day["praxis_state_bytes"], day["praxis_disk_freed_bytes"]) == (8000, 150)
 
 
 class Unauthorized(BaseHTTPRequestHandler):
