@@ -14,6 +14,11 @@
           "title": "Credit",
           "type": "object"
         },
+        "draft_call_backstop": {
+          "minimum": 1,
+          "title": "Draft Call Backstop",
+          "type": "integer"
+        },
         "found_done_gate": {
           "title": "Found Done Gate",
           "type": "boolean"
@@ -292,7 +297,7 @@
     },
     "Cadence": {
       "additionalProperties": false,
-      "description": "How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are\nthe defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one\nwas just requeued, serve passes every `in_flight_seconds`, stretched so those passes' GitHub\ncalls stay under `github_calls_per_hour`; an idle queue keeps the idle tick. The floor is twice\nthe claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads each pull\nrequest; the ceiling is the idle tick, which every pass falls back to.",
+      "description": "How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are\nthe defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one\nwas just requeued, serve passes every `in_flight_seconds`, stretched so those passes' GitHub\ncalls stay under `github_calls_per_hour`, and backing off while only pull requests wait. The\nfloor is twice the claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads\neach pull request; the ceiling is the idle tick, which every pass falls back to. While the\nledger rests (`host.Watch`), serve asks GitHub alone every `quiet_check_seconds` whether a ready\nissue arrived, so new work is taken within that and the ledger database is never woken idle.",
       "properties": {
         "github_calls_per_hour": {
           "minimum": 1,
@@ -303,6 +308,12 @@
           "maximum": 1800,
           "minimum": 60,
           "title": "In Flight Seconds",
+          "type": "integer"
+        },
+        "quiet_check_seconds": {
+          "maximum": 1800,
+          "minimum": 30,
+          "title": "Quiet Check Seconds",
           "type": "integer"
         }
       },

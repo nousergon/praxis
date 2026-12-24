@@ -5,7 +5,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
@@ -134,20 +134,26 @@ SPEND_LINE_STOPPED: Literal["spend_line_stopped"] = "spend_line_stopped"
 UNBOUNDED_RECEIPT = "an own-receipts line has a receipt with neither its cost nor its admitted bound"
 #: SQL: the own calls of callsites `sources` (a text[]) started at or after a period start that had
 #: not settled by a watermark (`budget.own_calls_since`): finished at or after it, or of unknown
-#: duration (not settled as far as the record says). A call that ran across a provider's billing
-#: poll may sit in the bill and here too: counted twice, which errs high, never low. Counting only
-#: calls started after the poll would drop one that started before it and settled after.
+#: duration (its step killed mid-call, so its receipt never recorded an end). No reading says it is
+#: complete through a time, so an unended call is never taken as billed: it counts, at its bound or
+#: the fallback, until its period rolls past it. A call that ran across a provider's billing poll may
+#: sit in the bill and here too: counted twice, which errs high, never low. Counting only calls
+#: started after the poll would drop one that started before it and settled after.
 _OWN_CALL = """callsite=ANY(%s) AND started_at>=%s AND (duration_ms IS NULL
       OR started_at + duration_ms * interval '1 millisecond'>=%s)"""
 #: SQL select items: those calls each at its measured cost, else at the bound its receipt recorded
 #: before the call went out, else at the fallback (NULL: left out) (`calls`); and how many carry
-#: neither (`unbounded`). Parameters: `own_calls_params`. The one home of what an own call costs,
-#: for admission (`Ledger.spend`) and the measurement pass's budget reading (`metrics.budget_used`).
+#: neither (`unbounded`, which the fallback counts in `calls` when given), and the earliest of
+#: those's start (`unbounded_since`). Parameters:
+#: `own_calls_params`. The one home of what an own call costs, for admission (`Ledger.spend`) and
+#: the measurement pass's budget reading (`metrics.budget_used`).
 OWN_CALLS = """(SELECT coalesce(sum(coalesce(cost_usd_estimate,
       (record #>> '{krepis,cost,bound_usd}')::float8, %s::float8)),0)
     FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """) AS calls,
   (SELECT count(*) FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """
-    AND cost_usd_estimate IS NULL AND record #>> '{krepis,cost,bound_usd}' IS NULL) AS unbounded"""
+    AND cost_usd_estimate IS NULL AND record #>> '{krepis,cost,bound_usd}' IS NULL) AS unbounded,
+  (SELECT min(started_at) FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """
+    AND cost_usd_estimate IS NULL AND record #>> '{krepis,cost,bound_usd}' IS NULL) AS unbounded_since"""
 
 
 def own_calls_params(fallback: float | None, sources: Sequence[str], start: datetime,
@@ -155,7 +161,7 @@ def own_calls_params(fallback: float | None, sources: Sequence[str], start: date
     """Pure. `OWN_CALLS`'s parameters: the unpriced fallback, the callsites, the period start and
     the settle watermark."""
     calls = (list(sources), start, watermark)
-    return (fallback, *calls, *calls)
+    return (fallback, *calls, *calls, *calls)
 #: The unclaim reason of a draft whose held share cannot fit its first request (`credit_tools.draft`):
 #: no call was sent, so the item goes back to ready and the slot waits for the line to free.
 SPEND_SHARE_WAIT = "spend share closed before the first call"
@@ -163,6 +169,9 @@ MERGE_CONFLICTED: Literal["merge_conflicted"] = "merge_conflicted"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
+    #: A drafter out of the draft step's time (`credit_tools.DEADLINE`): counted, another model
+    #: retries. First, so the red gate text and step times its reason carries never reclassify it.
+    "draft_failed": (r"^draft refused before push: draft step deadline reached\b", RETRY),
     #: The GitHub App credential helper refused the token (`run.chain_error`): the grants or the
     #: route configuration are wrong, so every claim would fail the same way until a person fixes them.
     "credential_refused": (r"^[a-z_]+: credential_refused: ", PARK),
@@ -844,6 +853,11 @@ class Ledger:
               conn, conn.cursor(cursor_factory=RealDictCursor) as cur):
             cur.execute("SET statement_timeout='30s'")
             yield cur
+
+    def transaction(self) -> AbstractContextManager[RealDictCursor]:
+        """One transaction for a caller that must hold a row lock across work outside the database:
+        committed on a clean exit, rolled back on any exception, a process exit included."""
+        return self._cursor()
 
     def execute(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, Any]]:
         with self._cursor() as cur:
@@ -1685,16 +1699,38 @@ class Ledger:
               AND claim_token=%s AND NOT receipt ? 'pull'
             RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
-    def in_flight(self) -> dict[str, int]:
+    def in_flight(self) -> dict[str, Any]:
         """This engine's items whose next step serve must look for soon (`host.pass_seconds`):
         `working`, claimed, drafted or reviewed, whose failure waits at needs_fix for an intake pass
-        to requeue it; and `awaiting_github`, a pull request at `pending_merge` or a landing parked
-        as uncertain, which only a GitHub read moves on (`Runner.reconcile`)."""
+        to requeue it; `awaiting_github`, a pull request at `pending_merge` or a landing parked as
+        uncertain, which only a GitHub read moves on (`Runner.reconcile`); and `pulls`, each pull
+        request at `pending_merge` as `[issue repo, issue, repo, pull, head, answered]` (`answered`:
+        the newest settle request, `request_settle`, that a pass whose read began under it got
+        GitHub's answer for, `_answered`), which serve watches on GitHub alone while nothing else is
+        in flight (`host.Watch`)."""
         row = self._execute("""
             SELECT count(*) FILTER (WHERE """ + WORKING + """) working,
-              count(*) FILTER (WHERE stage IN ('pending_merge','needs_fix')) awaiting_github
+              count(*) FILTER (WHERE stage IN ('pending_merge','needs_fix')) awaiting_github,
+              coalesce(jsonb_agg(jsonb_build_array(repo,issue,coalesce(nullif(receipt->>'repo',''),repo),
+                  pull,coalesce(nullif(receipt->>'head',''),nullif(head_sha,'')),
+                  coalesce((receipt->>'answered_wake')::bigint,0))
+                ORDER BY repo,issue) FILTER (WHERE stage='pending_merge'),'[]'::jsonb) pulls
             FROM praxis.issue_ledger o WHERE engine=%s AND """ + IN_FLIGHT.format(o="o"), (ENGINE,))[0]
-        return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"])}
+        return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"]),
+                "pulls": row["pulls"]}
+
+    def request_settle(self) -> dict[tuple[str, int], int]:
+        """Ask the next pass to read every pull request at `pending_merge` again, and return each
+        row's new settle request number (`receipt.wake`) by its (repo, issue). The number only grows,
+        like a Kubernetes object's `generation`: a pass records the number its read began under
+        (`_inspected`), the read deduplication never skips a row whose request is newer than its last
+        read, and an answer counts for a request only when its read began under it (`_answered`), so
+        a pass that read GitHub before serve saw a change never answers for that change."""
+        return {(str(row["repo"]), int(row["issue"])): int(row["wake"]) for row in self._execute("""
+            UPDATE praxis.issue_ledger
+            SET receipt=receipt || jsonb_build_object('wake',coalesce((receipt->>'wake')::bigint,0)+1)
+            WHERE engine=%s AND stage='pending_merge'
+            RETURNING repo,issue,(receipt->>'wake')::bigint wake""", (ENGINE,))}
 
     def hold_busy(self) -> int:
         """Record on each ready item that `claim` skips for an item in flight over its files
@@ -1755,11 +1791,12 @@ class Ledger:
         the operator's tracker close raised after GitHub reported it merged. A read that
         never answers keeps the row at `pending_merge`, where the operator's stuck-merge alarm
         sees it. A row another pass read within `read_again_seconds` (or that left `pending_merge`
-        since the listing) is skipped, so passes running together read each pull request once.
+        since the listing) is skipped, so passes running together read each pull request once,
+        unless serve asked for a read after that one began (`request_settle`).
         Returns the count of each state acted on (open included)."""
         counts = {"merged": 0, "closed": 0, "ejected": 0, "checks_red": 0, "unknown": 0, "open": 0}
         for row in self.pending(limit):
-            if not self._inspected(row, read_again_seconds):
+            if (wake := self._inspected(row, read_again_seconds)) is None:
                 continue
             receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
             repo = str(receipt.get("repo") or row["repo"])
@@ -1776,7 +1813,7 @@ class Ledger:
                     status = inspect({**receipt, "repo": repo, "pull": pull, "adopt": adoption,
                                       "item": {"repo": row["repo"], "issue": row["issue"]}})
                     state, why = str(status.get("state", "")), str(status.get("reason") or "")
-                    self._answered(row)
+                    self._answered(row, wake)
                     if adoption and state == "merged" and status.get("head") != adoption["head"]:
                         state, why = "unknown", "merge did not verify the adopted head"
                 except Exception as exc:  # noqa: BLE001 - an unanswered read waits, never landed or parked.
@@ -1864,28 +1901,37 @@ class Ledger:
             RETURNING issue""", (head, previous, head, row["repo"], row["issue"], ENGINE,
                                  row["claim_token"], previous))
 
-    def _inspected(self, row: dict[str, Any], read_again_seconds: float) -> bool:
+    def _inspected(self, row: dict[str, Any], read_again_seconds: float) -> int | None:
         """Stamp a waiting pull request as read this pass, so the next pass reads the least recently
         read first and a page of long waits (red lines, slow checks) never starves a newer one of
-        its merge handoff. The wait's age (`updated_at`) is left alone. False, stamping nothing, when
-        a pass read it within `read_again_seconds` or it is no longer waiting under this claim: the
-        row lock makes the check and the stamp one step, so concurrent passes cannot both read it."""
-        return bool(self._execute("""
-            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('inspected',now())
+        its merge handoff, with the settle request this read begins under (`read_wake`), which it
+        returns. The wait's age (`updated_at`) is left alone. None, stamping nothing, when it is no
+        longer waiting under this claim, or a pass read it within `read_again_seconds` and serve
+        asked for no read since that one began (`request_settle`): the row lock makes the check and
+        the stamp one step, so concurrent passes cannot both read it."""
+        found = self._execute("""
+            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('inspected',now(),
+              'read_wake',coalesce((receipt->>'wake')::bigint,0))
             WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
               AND (receipt->>'inspected' IS NULL
-                   OR (receipt->>'inspected')::timestamptz <= now() - make_interval(secs => %s))
-            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"], read_again_seconds)))
+                   OR (receipt->>'inspected')::timestamptz <= now() - make_interval(secs => %s)
+                   OR coalesce((receipt->>'wake')::bigint,0) > coalesce((receipt->>'read_wake')::bigint,0))
+            RETURNING (receipt->>'read_wake')::bigint wake""",
+                              (row["repo"], row["issue"], ENGINE, row["claim_token"], read_again_seconds))
+        return int(found[0]["wake"]) if found else None
 
-    def _answered(self, row: dict[str, Any]) -> None:
-        """Stamp a waiting pull request as answered by GitHub (`receipt.answered`). `inspected` is
-        the attempt, stamped before the call to limit concurrent reads; only this one says its state
-        was read, so a failed read (a 503, a rate limit, a timeout) never reads as a fresh one in the
-        reaction latency (`metrics` `pending_unread_seconds`)."""
+    def _answered(self, row: dict[str, Any], wake: int) -> None:
+        """Stamp a waiting pull request as answered by GitHub (`receipt.answered`), and as answering
+        settle request `wake`, the one its read began under (`answered_wake`, never lowered by a
+        slower pass that began earlier). `inspected` is the attempt, stamped before the call to
+        limit concurrent reads; only this one says its state was read, so a failed read (a 503, a
+        rate limit, a timeout) never reads as a fresh one in the reaction latency (`metrics`
+        `pending_unread_seconds`) nor answers serve's request (`host.Watch`)."""
         self._execute("""
-            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('answered',now())
+            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('answered',now(),
+              'answered_wake',greatest(coalesce((receipt->>'answered_wake')::bigint,0),%s::bigint))
             WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
-            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
+            RETURNING issue""", (wake, row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
     def _answered_retry(self, row: dict[str, Any]) -> None:
         """Clear a reconciliation retry GitHub has since answered: the item waits on its merge again,
@@ -2141,19 +2187,19 @@ class Ledger:
         lock. Before the row's `uncapped_until` the headroom is
         unbounded (budget.spend_allowed), so a hold records nothing: there is no line to share,
         and the step's calls are still counted from their trace rows once the lines return."""
-        from praxis.budget import own_calls_since, spend_allowed
+        from praxis.budget import own_calls_since, spend_allowed, unpriced_call_usd
 
         if type(share) is not int or share < 1:
             raise ValueError("share must be a positive slot count")
         try:
             # The period line adds every own call its reading may not count yet.
-            start, bound = datetime.fromisoformat(meter["period_start"]), meter["next_call_usd"]
+            start, bound = datetime.fromisoformat(meter["period_start"]), unpriced_call_usd(meter)
             watermark = own_calls_since(meter)
             day_start, _ = self.calendar.bounds(self.calendar.day(now))
         except (KeyError, TypeError, ValueError):
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
                                  uncapped_until=uncapped_until)
-        if start.tzinfo is None or type(bound) not in (int, float):
+        if start.tzinfo is None or bound is None:
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
                                  uncapped_until=uncapped_until)
         line = sorted({source, *line_sources})
@@ -2209,16 +2255,29 @@ class Ledger:
         """Drop a claim's spend hold once its step's receipts are recorded, or the step failed."""
         self._execute("UPDATE praxis.issue_ledger SET hold_usd=0 WHERE claim_token=%s", (token,))
 
-    def record_selection(self, now: datetime, selection: dict[str, Any]) -> None:
-        """The latest pairing decision and every refusal reason, beside the day's meters."""
+    def record_selection(self, now: datetime, selection: dict[str, Any],
+                         unpriced: Mapping[str, float] | None = None,
+                         sources: Mapping[str, Sequence[str]] | None = None) -> None:
+        """The latest pairing decision and every refusal reason, beside the day's meters; and, merged
+        by meter, what admission counted each dollar line from: the figure it counted unpriced own
+        calls at (`budget.unpriced_call_usd`) and the call sources that spend the line
+        (`Runner.line_sources`), which the measurement pass counts them from too."""
         day = self.calendar.day(now)
         start, _ = self.calendar.bounds(day)
+        figures = Json(dict(unpriced or {}))
+        lines = Json({key: list(found) for key, found in (sources or {}).items()})
         with self._cursor() as cur:
             cur.execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at,budget_metrics)
-                VALUES (%s,%s,'open',now(),jsonb_build_object('selection',%s::jsonb))
+                VALUES (%s,%s,'open',now(),
+                        jsonb_build_object('selection',%s::jsonb,'unpriced_call_usd',%s::jsonb,
+                                           'line_sources',%s::jsonb))
                 ON CONFLICT(day) DO UPDATE SET budget_metrics=praxis.sweep_day.budget_metrics
-                  || jsonb_build_object('selection',%s::jsonb)""",
-                (day, start, Json(selection), Json(selection)))
+                  || jsonb_build_object('selection',%s::jsonb,'unpriced_call_usd',
+                       coalesce(praxis.sweep_day.budget_metrics->'unpriced_call_usd','{}'::jsonb)
+                       || %s::jsonb,'line_sources',
+                       coalesce(praxis.sweep_day.budget_metrics->'line_sources','{}'::jsonb)
+                       || %s::jsonb)""",
+                (day, start, Json(selection), figures, lines, Json(selection), figures, lines))
             if selection.get("result") == "wait: no allowed drafter with an allowed reviewer":
                 refusals: dict[str, Any] = selection.get("refusals") or {}
                 for lane in dict.fromkeys(selection["drafters"]):

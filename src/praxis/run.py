@@ -27,6 +27,7 @@ from nousergon_lib.review_policy import review_required
 from pydantic import ValidationError
 
 from praxis import issue_spec, sandbox
+from praxis.budget import unpriced_call_usd
 from praxis.github import API, GitHubError, Transport, close_landed, http_transport, read_issue
 from praxis.issue_spec import OVER_TOOL_CAP_MARK, RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.ledger import (
@@ -58,6 +59,8 @@ from praxis.process import (
     GITHUB_STEPS,
     STDOUT_BYTES,
     STEP_END,
+    STEP_GRACE,
+    STEP_SECONDS_MAX,
     UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
     Refusal,
@@ -122,9 +125,10 @@ UNCERTAIN = {"land": LANDING_UNCERTAIN,
 #: would wait at `pending_merge` with no signal. Refused at startup, never left waiting.
 NO_STATE_STEP = "land opens pull requests but no state step settles them"
 #: A claim pass reads a pending pull request only when no pass read it within this many seconds.
-#: Serve wakes every idle slot while pull requests wait (`host.tick`); without this each woken slot
-#: would read every one of them, so GitHub calls grew with the slot count. Below serve's in-flight
-#: cadence (`records.Cadence`), so each of its passes still reads each pull request once.
+#: Every slot's pass reads them, and serve wakes every eligible slot when work arrives (`host.tick`);
+#: without this each woken slot would read every one of them, so GitHub calls grew with the slot
+#: count. Below serve's in-flight cadence (`records.Cadence`), so each of its passes still reads
+#: each pull request once.
 READ_AGAIN_SECONDS = 30
 
 
@@ -257,11 +261,35 @@ class Admission:
                                         repo_org=self.tracker.split("/", 1)[0])
 
 
-def capture_stderr(proc: subprocess.Popen[bytes], timeout: int) -> bytes:
-    """Drain the stderr pipe while retaining only the last MiB."""
+#: The adapter child's structured step line (`agent_heartbeat.log`): exactly these keys.
+LOG_KEYS = frozenset({"run_id", "step", "outcome", "source"})
+
+
+def forward_lines(pending: bytearray) -> None:
+    """Write each complete structured step line in `pending` to this process's stderr, as it
+    arrives, and drop the complete lines. A child's lines were kept only for a failure's tail, so
+    on success its per-step times never reached the journal (2026-12-24: four drafts ran the whole
+    step and nobody could say where the time went). Anything else stays in the capture only."""
+    *lines, rest = bytes(pending).split(b"\n")
+    del pending[:]
+    pending.extend(rest[-STDOUT_BYTES:])
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if (_is_dict(record) and frozenset(record) == LOG_KEYS
+                and all(isinstance(v, str) for v in record.values())):
+            print(json.dumps(record), file=sys.stderr, flush=True)
+
+
+def capture_stderr(proc: subprocess.Popen[bytes], timeout: float) -> bytes:
+    """Drain the stderr pipe while retaining only the last MiB, forwarding the child's structured
+    step lines (`forward_lines`)."""
     assert proc.stderr is not None
     deadline = time.monotonic() + timeout
     captured = bytearray()
+    pending = bytearray()
     clipped = False
     while (remaining := deadline - time.monotonic()) > 0:
         if not select_fds([proc.stderr], [], [], min(remaining, 0.1))[0]:
@@ -272,6 +300,8 @@ def capture_stderr(proc: subprocess.Popen[bytes], timeout: int) -> bytes:
         if not chunk:
             break
         captured.extend(chunk)
+        pending.extend(chunk)
+        forward_lines(pending)
         if len(captured) > STDOUT_BYTES:
             del captured[:-STDOUT_BYTES]
             clipped = True
@@ -291,16 +321,21 @@ class CommandAdapters:
     Subprocess groups are killed on timeout so a child cannot continue landing.
     """
     def __init__(self, commands: dict[str, list[str]], timeout_seconds: int, *,
-                 github_token_env: str | None = None, landing: LandingCallbacks | None = None) -> None:
+                 github_token_env: str | None = None, landing: LandingCallbacks | None = None,
+                 draft_grace_seconds: int = 0) -> None:
         required = {"budget", "draft", "review", "check", "land"}
         optional = {"state", "probe", "release", "close", "file", "redesign"}
         if not required <= set(commands) <= required | optional or not all(map(argv, commands.values())):
             raise ValueError("five step argv command lists, and optionally state, probe, release, close "
                              "file and redesign, are required")
-        if not 1 <= timeout_seconds <= 3600:
+        if not 1 <= timeout_seconds <= STEP_SECONDS_MAX:
             raise ValueError("invalid command timeout")
+        if not 0 <= draft_grace_seconds <= STEP_SECONDS_MAX - timeout_seconds:
+            raise ValueError("invalid draft grace")
         self.commands = commands
         self.timeout_seconds = timeout_seconds
+        #: Seconds the draft step's kill waits past its end, for its gate's permit wait (STEP_GRACE).
+        self.draft_grace_seconds = draft_grace_seconds
         self.github_token_env = github_token_env
         self.landing = landing
         self.unclassified_child_failures = 0
@@ -342,6 +377,9 @@ class CommandAdapters:
         env = child_environment(extra)
         # The step's end, set once here: the adapter cuts its children before this kill.
         env[STEP_END] = f"{time.time() + self.timeout_seconds:.3f}"
+        grace = self.draft_grace_seconds if step == "draft" else 0
+        if grace:
+            env[STEP_GRACE] = str(grace)
         if extra and self.landing is not None:
             env[extra[0]] = self.landing.github_token(step, payload)
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as request:
@@ -351,7 +389,7 @@ class CommandAdapters:
                                   stderr=subprocess.PIPE, start_new_session=True,
                                   env=env) as proc:
                 try:
-                    captured = capture_stderr(proc, self.timeout_seconds)
+                    captured = capture_stderr(proc, self.timeout_seconds + grace)
                 finally:
                     # Kill the group on a timeout, and reap any descendant left after a clean exit.
                     with suppress(ProcessLookupError):
@@ -724,6 +762,12 @@ class Runner:
         self.retry_at: float | None = None
         #: Each dollar-line model's meter and admission time, from which a step holds its headroom.
         self.meters: dict[str, tuple[dict[str, Any], datetime]] = {}
+        #: Each spend meter's unpriced-call figure admission used this pass (`budget.unpriced_call_usd`),
+        #: recorded with the selection so the page counts those calls the same.
+        self.unpriced: dict[str, float] = {}
+        #: Each spend meter's call sources admission counted this pass (`line_sources`), recorded
+        #: with the selection so the page sums the same receipts.
+        self.sources: dict[str, tuple[str, ...]] = {}
         #: Each model's configured draft slots (`runner.slots`), among which its drafts share its line.
         self.draft_slots: Mapping[str, int] = draft_slots or {}
         self.draft_family = models[self.lane]["family"]
@@ -833,6 +877,9 @@ class Runner:
                         result[name] = None if verdict["allowed"] is True else verdict["reason"]
                         self.spend_left[name] = verdict["left_usd"] if verdict["allowed"] is True else 0.0
                         self.meters[name] = (meter, now)
+                        self.sources[spec["meter_key"]] = self.line_sources(name)
+                        if (figure := unpriced_call_usd(meter)) is not None:
+                            self.unpriced[spec["meter_key"]] = figure
                 case _:
                     assert_never(meter_kind)
         return result
@@ -1117,7 +1164,7 @@ class Runner:
                                  adopted.specification.get("marks"), rule[0])
             selection.update(result="claimed", author_family=family, reviewers_for_item=reviewers,
                              waived=waived, item=f"{adopted.repo}#{adopted.issue}")
-            self.ledger.record_selection(now, selection)
+            self.ledger.record_selection(now, selection, self.unpriced, self.sources)
             self.claimed_at = ""
             self.beat(adopted, "claimed", "working")
             return adopted, reviewers, waived
@@ -1150,7 +1197,7 @@ class Runner:
         else:
             paired = any(reviewers for _, reviewers in pairs)
             selection["result"] = "idle" if paired else "wait: no allowed drafter with an allowed reviewer"
-            self.ledger.record_selection(now, selection)
+            self.ledger.record_selection(now, selection, self.unpriced, self.sources)
             return "idle" if paired else "budget_stop"
         marks = list(claim.specification.get("marks") or [])
         reviewers = [r for r in review_chain(self.models, self.configured, self.reviewers, drafter, marks,
@@ -1160,7 +1207,7 @@ class Runner:
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers, waived=waiver,
                          item=f"{claim.repo}#{claim.issue}")
-        self.ledger.record_selection(now, selection)
+        self.ledger.record_selection(now, selection, self.unpriced, self.sources)
         self.claimed_at = ""
         self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver
@@ -1300,11 +1347,16 @@ class Runner:
         draft["seconds"] = time.monotonic() - started
         if draft.get("unclaim") is True and draft.get("pushed") is False:
             # Nothing was sent to a model: the family's budget closed, or Praxis's own setup (fetch,
-            # worktree) failed. The item goes back to ready; a setup failure holds the lane, since
-            # every claim would fail the same way, and names its step for the operator's alarm.
+            # worktree) failed; or the landing gate never started for the draft (gate busy). The item
+            # goes back to ready; a setup failure holds the lane, since every claim would fail the
+            # same way, and names its step for the operator's alarm.
             reason = str(draft.get("reason") or "credit closed before a call was sent")
             if type(draft.get("retry_at")) in (int, float):
                 self.retry_at = float(draft["retry_at"])
+            if draft.get("gate_busy") is True:
+                # The gate never started (`credit_tools.GateBusy`): uncounted, its work kept.
+                self.ledger.unclaim(claim, reason=reason)
+                return "gate_busy", reason
             if not draft.get("setup"):
                 return self.budget_stop(claim, reason)
             self.ledger.unclaim(claim, reason=reason)
@@ -1619,6 +1671,19 @@ def waiver(config: dict[str, Any], models: dict[str, dict[str, Any]],
     return config.get("review_waiver")
 
 
+def draft_grace(config: dict[str, Any], timeout: int, lease: int) -> int:
+    """Pure. The draft step's grace (`process.STEP_GRACE`): the native gate's permit wait
+    (`records.GateHost`), cut to what the fixed lease has over its four command timeouts and 60
+    seconds, so a claim never outlives its lease, and to STEP_SECONDS_MAX. None for an operator's
+    own commands, whose gate Praxis does not run."""
+    native = config.get("native")
+    if not _is_dict(native):
+        return 0
+    from praxis.records import GateHost
+    wait = native.get("gate_permit_wait_seconds", GateHost.model_fields["permit_wait_seconds"].default)
+    return max(0, min(int(wait), lease - (4 * timeout + 60), STEP_SECONDS_MAX - timeout))
+
+
 def runner(
     config: dict[str, Any], args: argparse.Namespace, *, landing: LandingCallbacks | None = None,
 ) -> Runner:
@@ -1664,7 +1729,8 @@ def runner(
     spool = config.get("native", {}).get("trace_spool")
     gate_runs = config.get("native", {}).get("gate_runs_spool")
     return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
-                  CommandAdapters(commands, timeout, github_token_env=token_env, landing=landing),
+                  CommandAdapters(commands, timeout, github_token_env=token_env, landing=landing,
+                                  draft_grace_seconds=draft_grace(config, timeout, lease)),
                   lease_seconds=lease, models=models,
                   trace_spool=Path(spool) if spool else None,
                   gate_runs=Path(gate_runs) if gate_runs else None, drafters=drafters, reviewers=reviewers,

@@ -267,6 +267,16 @@ GATE_NOT_STARTED = 75
 #: the runner kills it, set once by the runner (`run.CommandAdapters.command`), since monotonic time
 #: does not cross processes. The adapter cuts every child before it (TEARDOWN_SECONDS).
 STEP_END = "PRAXIS_STEP_END"
+#: The environment variable that carries a draft step's grace to its adapter: seconds past STEP_END
+#: at which the runner's kill falls, granted back to the draft only for time its landing gate spent
+#: waiting for a host permit (`adapters.GitAdapters.extend`). A queued gate is not the drafter's
+#: time (2026-12-24: four drafts ran the whole step and the journal could not say how much of it
+#: went to the model, the permit queue or the gate). Absent, there is none.
+STEP_GRACE = "PRAXIS_STEP_GRACE"
+#: The longest any adapter step runs, its grace included: the runner kills it by then, so no call
+#: made inside one outlives it. A receipt that never recorded its end is settled after this
+#: (`ledger.OWN_CALLS`).
+STEP_SECONDS_MAX = 3600
 #: The environment variable through which the draft step asks its landing gate for the generated
 #: files its run regenerates (`gate.GateRunner.regenerated`): the directory to write them under. An
 #: environment variable, not an argument, so an operator's own gate command and a drafter running
@@ -444,34 +454,46 @@ def configured_slots(counts: object, *, max_per_lane: int) -> list[str]:
     return [lane for lane, count in cast(dict[str, int], counts).items() for _ in range(count)]
 
 
-def seconds_until_tick(now: float, tick_seconds: float) -> float:
-    """Seconds until the next boundary on the shared tick grid."""
-    return tick_seconds - now % tick_seconds
-
-
 def wake_workers(
     processes: Mapping[int, WorkerProcess], lanes: Mapping[int, str], *,
-    ready: bool, agent_jobs: bool, agent_lanes: Collection[str], drafts: Callable[[str], bool],
+    ready: bool, agent_jobs: bool, awaiting_github: bool, agent_lanes: Collection[str],
+    drafts: Callable[[str], bool], every: bool = False,
 ) -> int:
-    """Signal eligible running slots only when intake found work."""
-    if not ready and not agent_jobs:
-        return 0
+    """Signal the running slots intake left work for: every eligible slot when an item is claimable
+    (`ready`) or an agent job is queued, and every slot on an idle tick that reached the ledger
+    (`every`: an idle slot rests until woken, so this is its one fallback pass). A pull request
+    awaiting GitHub needs one pass only, since any slot's pass settles every one of them
+    (`Runner.reconcile`): when no slot was woken for work, it wakes the lowest-numbered running
+    slot, never every slot."""
     woken = 0
     for slot, process in processes.items():
         lane = lanes.get(slot, "")
-        if process.poll() is not None or (not ready and lane not in agent_lanes):
+        if process.poll() is not None:
+            continue
+        if every:
+            woken += signalled(process)
+            continue
+        if not (ready or (agent_jobs and lane in agent_lanes)):
             continue
         try:
             eligible = drafts(lane)
         except Exception:  # noqa: BLE001 - The worker will resolve its order before claiming.
             eligible = True
         if eligible:
-            try:
-                process.send_signal(signal.SIGUSR1)
-            except (OSError, ValueError):
-                continue  # A worker that exited between poll and signal will be restarted.
-            woken += 1
+            woken += signalled(process)
+    if awaiting_github and not woken:
+        woken = next((1 for _, process in sorted(processes.items())
+                      if process.poll() is None and signalled(process)), 0)
     return woken
+
+
+def signalled(process: WorkerProcess) -> bool:
+    """Wake one slot (SIGUSR1); False when it exited between poll and signal (it is restarted)."""
+    try:
+        process.send_signal(signal.SIGUSR1)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def start_workers(
@@ -547,11 +569,12 @@ def memory_room(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/
         return 0
 
 
-#: How long a slot rests after each pass outcome: None waits for a wake, at the latest the next
-#: tick boundary, so an idle slot never contacts the ledger on a rhythm of its own; a number is a
-#: fixed pause (a setup hold, or a cooldown after an error).
+#: How long a slot rests after each pass outcome: None waits for serve's wake, so an idle slot never
+#: contacts the ledger on a rhythm of its own; a number is a fixed pause (a setup hold, a cooldown
+#: after an error, or a rest while the host's gate permits stay taken, so a slot does not claim
+#: straight into the same queue).
 PAUSES: dict[str, float | None] = {"idle": None, "disabled": None, "budget_stop": None,
-                                   "setup_hold": 900.0, "error": 60.0}
+                                   "setup_hold": 900.0, "error": 60.0, "gate_busy": 300.0}
 
 
 #: A pass's outcome and when GitHub said to call again (epoch seconds), after a pass it rate-limited.

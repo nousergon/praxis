@@ -16,9 +16,11 @@ from adapter_support import (
     WRITE,
     Repository,
     credit_model,
+    drafting,
     git,
     payload,
     red_document,
+    stub_client,
 )
 from adapter_support import repository as repository
 from test_runner import MODELS
@@ -245,9 +247,9 @@ def test_draft_checks_red_never_push_whatever_the_drafter(
         assert result["reason"].startswith("draft checks red: ")
         assert named in result["reason"]
     else:
-        assert result["reason"] == DEADLINE
-        assert result["detail"].startswith(DEADLINE + " with the landing gate red: ")
-        assert named in result["detail"]
+        assert re.match(re.escape(DEADLINE) + r" \(setup_s=\d+ .* backstop=\w+\) "
+                        "with the landing gate red: ", result["reason"])
+        assert named in result["reason"]
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
@@ -372,7 +374,7 @@ def test_a_check_run_cannot_outlive_the_draft_deadline(
     p.update(lane="chat", run_id="test-run")
     p["specification"]["complexity"] = "mid"
     result = adapter.invoke("draft", p)
-    assert result["reason"] == DEADLINE and result["pushed"] is False
+    assert result["reason"].startswith(DEADLINE + " (") and result["pushed"] is False
     pid = int(marker.read_text())
     settle = time.monotonic() + 5
     while not _gone(pid) and time.monotonic() < settle:
@@ -403,7 +405,7 @@ def test_a_git_child_cannot_outlive_the_draft_deadline(
     started = time.monotonic()
     result = adapter.invoke("draft", p)
     assert time.monotonic() - started < 10
-    assert result["reason"] == DEADLINE and result["pushed"] is False
+    assert result["reason"].startswith(DEADLINE + " (") and result["pushed"] is False
     lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
     cut = [line for line in lines if line["step"] == "draft child git commit"]
     assert len(cut) == 1 and cut[0]["run_id"] == "test-run" and cut[0]["source"] == "praxis-draft"
@@ -608,7 +610,9 @@ def test_a_gate_that_never_started_by_the_step_deadline_is_not_a_gate_timeout(
     fresh = GitAdapters(adapter.config)  # One process per step: no verdict carried from the draft above.
     fresh.step_seconds = 3
     result = fresh.invoke("draft", {**payload(), "claim": "queued-claim"})
-    assert result["reason"] == "draft checks red: the landing gate did not start before the step deadline"
+    # A draft whose gate never started stops gate busy, uncounted (`credit_tools.GateBusy`).
+    assert result["unclaim"] is True and result["gate_busy"] is True
+    assert result["reason"].startswith("gate busy: permit wait expired after ")
 
 
 def test_a_host_that_gave_up_queueing_is_a_gate_not_started_not_a_chain_error(
@@ -629,4 +633,307 @@ def test_a_host_that_gave_up_queueing_is_a_gate_not_started_not_a_chain_error(
     assert result["gate_reason_code"] == "gate_permit_wait_expired"
     fresh = GitAdapters(adapter.config)
     draft = fresh.invoke("draft", {**payload(), "claim": "queued-claim"})
-    assert draft["drafted"] is False and draft["gate_reason_code"] == "gate_permit_wait_expired"
+    assert draft["drafted"] is False and draft["gate_busy"] is True and draft["unclaim"] is True
+
+
+def _queued_gate(wait: float, document: str, status: int) -> list[str]:
+    """A landing gate that queues `wait` seconds for its host permit, then starts and answers."""
+    from praxis.process import GATE_STARTED
+    return [sys.executable, "-c",
+            f"import sys, time; time.sleep({wait}); sys.stderr.write({GATE_STARTED!r} + '\\n'); "
+            f"sys.stderr.flush(); print({document!r}); sys.exit({status})"]
+
+
+def test_a_draft_deadline_reason_names_model_gate_wait_and_gate_run_seconds(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-24: four chat drafts ran the whole 2100 s step and ended "draft step deadline
+    reached", the red gate cut from the stored reason and no inner times in the journal; the model's
+    recorded time was a fraction of the step, so nobody could say where the rest went. The reason and
+    the step's one `draft_step` line now account for the whole step (setup, model and its calls, the
+    gate's count, permit wait and run, other tools, compaction, closing), the parts summing to the
+    wall time within 1 s, the reason keeps its red/green suffix, and the ledger still counts it a
+    draft failure."""
+    from praxis.ledger import code
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = _queued_gate(
+        1.0, red_document("FAILED tests/test_x.py::test_y"), 1)
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    # A 4-second draft after its closing reserve: write (1 s), finish (1 s), the gate (1 s queued,
+    # then red), and a last finish whose answer comes back past the deadline.
+    adapter.step_seconds = 5
+    turns = iter([WRITE])
+
+    def model(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        time.sleep(1.0)
+        return next(turns, FINISH)
+
+    stub_client(adapter, monkeypatch, model)
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    found = re.fullmatch(re.escape(DEADLINE) + r" \((.*)\) with the landing gate red: tests red \| "
+                         r"FAILED tests/test_x\.py::test_y.*", result["reason"])
+    assert found is not None and result["pushed"] is False, result["reason"]
+    figures = {k: int(v) for k, v in (pair.split("=") for pair in found[1].split()) if k != "backstop"}
+    assert {k: figures[k] for k in ("model_s", "n_calls", "checks_n", "checks_wait_s")} == {
+        "model_s": 3, "n_calls": 3, "checks_n": 1, "checks_wait_s": 1}
+    # The unaccounted remainder is the wall time less every part, before whole-second rounding.
+    assert abs(figures["unaccounted_s"]) <= 1 and figures["wall_s"] >= 4
+    assert code("draft refused before push: " + result["reason"]) == "draft_failed"
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    [step] = [line for line in lines if line["step"] == "draft_step"]
+    assert step["run_id"] == "test-run" and step["source"] == "praxis-draft"
+    logged = dict(pair.split("=") for pair in step["outcome"].split())
+    assert logged["checks_n"] == "1" and abs(float(logged["unaccounted_s"])) <= 1
+
+
+def test_time_waiting_for_the_gate_permit_does_not_count_against_the_draft_deadline(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gate queued for its host's permit spent the drafter's clock: a draft whose gate waited past
+    the step's deadline ended there, never judged. The runner's kill waits the step's grace
+    (`process.STEP_GRACE`), and the wait is granted back, so the same draft lands green."""
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["check"] = _queued_gate(2.6, GREEN_DOCUMENT, 0)
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    adapter.step_seconds, adapter.step_grace = 3, 5  # A 2.4-second draft; the gate queues 2.6 s.
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result and result["head"], result
+
+
+def test_the_draft_grace_never_outlives_the_lease_or_the_longest_step() -> None:
+    """The grace the runner gives a draft step is the gate's permit wait, cut to what the fixed lease
+    holds over its four command timeouts and to the longest step: a claim never outlives its lease."""
+    from praxis.run import draft_grace
+    native = {"native": {"gate_permit_wait_seconds": 600}}
+    assert draft_grace(native, 2100, 4 * 2100 + 60 + 100) == 100
+    assert draft_grace(native, 900, 4 * 3600) == 600
+    assert draft_grace(native, 3300, 4 * 3600) == 300
+    assert draft_grace(native, 2100, 4 * 2100 + 60) == 0
+    assert draft_grace({}, 900, 4 * 3600) == 0
+
+
+def test_a_draft_whose_gate_permit_wait_expired_stops_gate_busy_and_its_next_claim_resumes_the_work(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-24: a draft's run_checks waited out the host's 600 s permit wait, and the model then
+    asked again, burning another wait. A gate that never started now ends the step at once, gate
+    busy and uncounted, the work kept under the item's local ref (never pushed); the next claim of
+    the item resumes it, told so, instead of starting over."""
+    from praxis.process import GATE_NOT_STARTED
+    adapter, repo, _ = repository
+    body = json.dumps({"outcome": "could_not_run", "could_not_run": "gate permit",
+                       "reason": "waited 600s", "reason_code": "gate_permit_wait_expired"})
+    gate_says(adapter, body, GATE_NOT_STARTED)
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    check: dict[str, Any] = {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}
+    credit_model(adapter, monkeypatch, [WRITE, check, check])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert result["unclaim"] is True and result["gate_busy"] is True and result["pushed"] is False
+    assert re.match(r"gate busy: permit wait expired after \d+s \(setup_s=.* checks_n=1 ", result["reason"])
+    kept = git(repo, "rev-parse", "refs/praxis/kept/example/project/1")
+    assert git(repo, "show", kept + ":example.txt") == "credit change"
+    adapter.invoke("release", p)
+    gate_says(adapter, GREEN_DOCUMENT, 0)
+    fresh = GitAdapters(adapter.config)  # One process per step: no verdict carried over.
+    fresh.models = adapter.models
+    seen: list[list[dict[str, Any]]] = []
+    credit_model(fresh, monkeypatch, [FINISH], seen)
+    resumed = fresh.invoke("draft", {**p, "claim": "next-claim", "run_id": "next-run"})
+    assert "reason" not in resumed and git(repo, "show", resumed["head"] + ":example.txt") == "credit change"
+    assert "kept because the landing gate was busy" in seen[0][0]["content"]
+    with pytest.raises(subprocess.CalledProcessError):
+        git(repo, "rev-parse", "--verify", "refs/praxis/kept/example/project/1")
+
+
+def test_a_runaway_draft_stops_at_the_call_backstop_and_says_so(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-24: one chat draft made 572 calls in 34 minutes, about 25 output tokens each, and never
+    finished; landed drafts used at most 103. The step stops at its configured call backstop with a
+    reason that names it, and its timing line records the hit."""
+    adapter, _, _ = repository
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    adapter.config["draft_call_backstop"] = 3
+    reads = iter(range(10))
+
+    def model(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        n = next(reads)
+        return {"stop_reason": "tool_use", "content": [{
+            "type": "tool_use", "id": f"r{n}", "name": "edit_file",
+            "input": {"path": "example.txt", "old": "x" * (n + 1), "new": "y"}}]}
+
+    stub_client(adapter, monkeypatch, model)
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert result["reason"] == "draft call backstop reached: 3 model calls without a finish"
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    [step] = [line for line in lines if line["step"] == "draft_step"]
+    assert "n_calls=3 " in step["outcome"] and step["outcome"].endswith("backstop=calls")
+
+
+def test_a_draft_repeating_itself_is_refused_at_the_fifth_identical_call(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same tool call with the same arguments five times in a row, none with any effect, never
+    converges: the step ends with "draft repeating itself", naming the tool, at the fifth."""
+    adapter, _, _ = repository
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    read = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "r", "name": "read_file",
+                                                     "input": {"path": "example.txt"}}]}
+    credit_model(adapter, monkeypatch, [read] * 6)
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert result["reason"] == ("draft repeating itself: read_file called 5 times in a row with the "
+                                "same arguments and no effect")
+
+
+def test_five_identical_mutations_that_each_changed_their_file_are_progress_not_repetition(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex on PR 234: identical arguments prove no lack of progress. An edit that inserts text
+    changes its file every time; only a call with no effect (its file's bytes unchanged) repeats."""
+    adapter, _, remote = repository
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    grow = {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "e", "name": "edit_file",
+                                                     "input": {"path": "example.txt", "old": "before",
+                                                               "new": "+before"}}]}
+    credit_model(adapter, monkeypatch, [grow] * 5 + [FINISH])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result, result
+    assert git(remote, "show", result["head"] + ":example.txt") == "+++++before"
+
+
+def test_a_cli_draft_whose_final_landing_check_found_every_permit_busy_stops_gate_busy(
+    repository: Repository,
+) -> None:
+    """Codex on PR 234: a CLI session that left less time than it took reaches the final landing
+    check without a send back; a gate that never started there escaped the gate-busy handler as a
+    chain error and lost the worktree. Every path that runs the gate stops gate busy, work kept."""
+    from praxis.process import GATE_NOT_STARTED
+    adapter, repo, _ = repository
+    adapter.models["codex"] = {**adapter.models["codex"], "draft_argv": drafting(
+        "import time; from pathlib import Path; Path('example.txt').write_text('after\\n'); time.sleep(1.4)")}
+    adapter.step_seconds = 3  # A 2.4-second draft: the 1.4-second session leaves less than it took.
+    gate_says(adapter, json.dumps({"outcome": "could_not_run", "could_not_run": "gate permit",
+                                   "reason": "waited 420s", "reason_code": "gate_permit_wait_expired"}),
+              GATE_NOT_STARTED)
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["gate_busy"] is True and result["pushed"] is False, result
+    assert "checks_n=1 " in result["reason"]
+    kept = git(repo, "rev-parse", "refs/praxis/kept/example/project/1")
+    assert git(repo, "show", kept + ":example.txt") == "after"
+
+
+def test_a_kept_draft_survives_a_resumed_claim_refused_for_credit(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex on PR 234: resuming took the only kept ref before its successor was safe, so a resumed
+    claim whose first request was refused for credit unclaimed, its release deleted the new branch,
+    and the draft was lost. The ref stays until the resumed draft is pushed."""
+    from praxis.credit import CreditClosed
+    from praxis.process import GATE_NOT_STARTED
+    adapter, repo, _ = repository
+    gate_says(adapter, json.dumps({"outcome": "could_not_run", "could_not_run": "gate permit",
+                                   "reason": "waited 600s", "reason_code": "gate_permit_wait_expired"}),
+              GATE_NOT_STARTED)
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    assert adapter.invoke("draft", p)["gate_busy"] is True
+    adapter.invoke("release", p)
+    kept = git(repo, "rev-parse", "refs/praxis/kept/example/project/1")
+
+    def closed(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        raise CreditClosed("HTTP 502: credit proxy refused admission; no upstream request sent")
+
+    refused = GitAdapters(adapter.config)
+    refused.models = adapter.models
+    stub_client(refused, monkeypatch, closed)
+    second = {**p, "claim": "second-claim", "run_id": "second-run"}
+    assert refused.invoke("draft", second)["unclaim"] is True
+    refused.invoke("release", second)
+    assert git(repo, "rev-parse", "refs/praxis/kept/example/project/1") == kept
+    gate_says(adapter, GREEN_DOCUMENT, 0)
+    landed = GitAdapters(adapter.config)
+    landed.models = adapter.models
+    credit_model(landed, monkeypatch, [FINISH])
+    third = landed.invoke("draft", {**p, "claim": "third-claim", "run_id": "third-run"})
+    assert "reason" not in third and git(repo, "show", third["head"] + ":example.txt") == "credit change"
+    with pytest.raises(subprocess.CalledProcessError):
+        git(repo, "rev-parse", "--verify", "refs/praxis/kept/example/project/1")
+
+
+def test_a_kept_draft_is_carried_onto_a_base_that_moved_while_the_gate_was_busy(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex on PR 234: an unrelated commit on the target branch during the pause after a busy gate
+    made the next claim drop the only kept draft, and a credit refusal then lost the work. The kept
+    draft survives the refusal and is carried onto the moved base when the item resumes."""
+    from praxis.credit import CreditClosed
+    from praxis.process import GATE_NOT_STARTED
+    adapter, repo, remote = repository
+    gate_says(adapter, json.dumps({"outcome": "could_not_run", "could_not_run": "gate permit",
+                                   "reason": "waited 600s", "reason_code": "gate_permit_wait_expired"}),
+              GATE_NOT_STARTED)
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    assert adapter.invoke("draft", p)["gate_busy"] is True
+    adapter.invoke("release", p)
+    kept = git(repo, "rev-parse", "refs/praxis/kept/example/project/1")
+    git(repo, "checkout", "-q", "-b", "elsewhere", "origin/stage")
+    (repo / "other.txt").write_text("unrelated\n")
+    git(repo, "add", "other.txt")
+    git(repo, "commit", "-q", "-m", "unrelated")
+    git(repo, "push", "-q", "origin", "HEAD:stage")
+    moved = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "--detach")
+
+    def closed(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        raise CreditClosed("HTTP 502: credit proxy refused admission; no upstream request sent")
+
+    refused = GitAdapters(adapter.config)
+    refused.models = adapter.models
+    stub_client(refused, monkeypatch, closed)
+    second = {**p, "claim": "second-claim", "run_id": "second-run"}
+    assert refused.invoke("draft", second)["unclaim"] is True
+    refused.invoke("release", second)
+    assert git(repo, "rev-parse", "refs/praxis/kept/example/project/1") == kept
+    gate_says(adapter, GREEN_DOCUMENT, 0)
+    landed = GitAdapters(adapter.config)
+    landed.models = adapter.models
+    seen: list[list[dict[str, Any]]] = []
+    credit_model(landed, monkeypatch, [FINISH], seen)
+    third = landed.invoke("draft", {**p, "claim": "third-claim", "run_id": "third-run"})
+    assert "reason" not in third, third
+    assert "kept because the landing gate was busy" in seen[0][0]["content"]
+    assert git(remote, "rev-parse", third["head"] + "^") == moved
+    assert git(remote, "show", third["head"] + ":example.txt") == "credit change"
+    assert git(remote, "show", third["head"] + ":other.txt") == "unrelated"
+    with pytest.raises(subprocess.CalledProcessError):
+        git(repo, "rev-parse", "--verify", "refs/praxis/kept/example/project/1")

@@ -17,7 +17,7 @@ from typing import Any, cast
 import pytest
 from adapter_support import GREEN_DOCUMENT, Repository, drafting, payload
 from adapter_support import repository as repository
-from test_host import CONFIG, FakeMetrics, run_slot, served, write
+from test_host import CONFIG, FakeMetrics, FakeStateStore, run_slot, served, write
 from test_runner_ledger import DSN, READY
 from test_runner_ledger import ledger as ledger
 from test_spend_hold import MODELS
@@ -834,11 +834,13 @@ def test_a_draft_whose_dependency_is_only_a_source_archive_installs_and_its_test
     assert (status, document.get("steps")) == (0, ["tests"]), document
 
 
-def test_permit_wait_expired_gate_never_starts_and_spools_no_run(
+def test_permit_wait_expired_gate_never_starts_and_spools_its_wait_as_a_could_not_run_row(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """2026-12-11: twelve gates ran at once in one memory budget and timed out. With every host
     permit held a gate waits, then exits GATE_NOT_STARTED (PermitWaitExpired) without its start line,
-    so the runner never charges the queue to the gate's own limit."""
+    so the runner never charges the queue to the gate's own limit. 2026-12-24: such a wait (600 s)
+    left no `test_gate_runs` row, so gate starvation never showed; it spools one, could_not_run
+    with the permit reason, its queue the wait."""
     repo, base = fixture_repo(tmp_path, {"a.txt": "a\n"}, {"a.txt": "b\n"})
     monkeypatch.chdir(repo)
     settings: dict[str, Any] = {"gate_concurrency": 1, "gate_permit_wait_seconds": 1}
@@ -847,7 +849,10 @@ def test_permit_wait_expired_gate_never_starts_and_spools_no_run(
     assert code == GATE_NOT_STARTED
     captured = capsys.readouterr()
     assert GATE_STARTED not in captured.err
-    assert json.loads(captured.out)["reason_code"] == "gate_permit_wait_expired" and not spooled(tmp_path)
+    assert json.loads(captured.out)["reason_code"] == "gate_permit_wait_expired"
+    [row] = spooled(tmp_path)
+    assert (row["verdict"], row["harness"].split(":")[0]) == ("no-verdict", "gate_permit_wait_expired")
+    assert row["queue_seconds"] >= 1
     assert run_gate(tmp_path, "example/ops", {"steps": ["credentials"]}, base, **settings) == 0
     assert capsys.readouterr().err.splitlines()[-1] == GATE_STARTED
     clock = [0.0]
@@ -1016,7 +1021,7 @@ def test_a_stranded_spool_file_makes_the_host_unhealthy_and_stops_the_heartbeat(
     assert host.health(config, now=now)["drained"]  # inside the window, a pass may still drain it
     os.utime(path, (now - window - 1, now - window - 1))
     metrics = FakeMetrics()
-    state = host.beat(config, metrics, now=now)
+    state = host.beat(config, metrics, now=now, write=FakeStateStore().write)
     assert not state["healthy"] and not state["drained"] and not metrics.sent
     assert state["spool_files"] == 1 and state["oldest_spool_age_seconds"] > window
 

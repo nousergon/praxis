@@ -385,6 +385,31 @@ def test_command_timeout_is_bounded(tmp_path: Path) -> None:
         adapter.invoke("draft", {})
 
 
+def test_an_adapter_childs_step_lines_reach_the_runners_journal_and_a_draft_gets_its_grace(
+        capfd: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24: four drafts ran the whole step and the journal held none of the adapter's inner
+    step times: the runner kept the child's stderr only for a failure's tail. Its structured step
+    lines now pass through as they arrive (anything else stays captured), and a draft step's kill
+    waits its grace (`process.STEP_GRACE`), which the child is told; no other step gets one."""
+    import sys
+
+    from praxis.run import CommandAdapters
+
+    script = ("import json, os, sys, time; print(json.dumps({'run_id': 'r', 'step': 'draft step times', "
+              "'outcome': os.environ.get('PRAXIS_STEP_GRACE', 'none'), 'source': 'praxis-draft'}), "
+              "file=sys.stderr, flush=True); print('opaque-private-prompt', file=sys.stderr); "
+              "time.sleep(1.5); print('{}')")
+    child = [sys.executable, "-c", script]
+    adapter = CommandAdapters({s: child for s in ("budget", "draft", "review", "check", "land")}, 1,
+                              draft_grace_seconds=2)
+    assert adapter.invoke("draft", {}) == {}
+    lines = capfd.readouterr().err.splitlines()
+    assert [json.loads(line)["outcome"] for line in lines] == ["2"]
+    import subprocess
+    with pytest.raises(subprocess.TimeoutExpired):
+        adapter.invoke("review", {})
+
+
 def stepped(body: str) -> str:
     """A child adapter script whose step runs `body` inside Praxis's step boundary (`run_step`),
     as `python -m praxis.adapters` does: its failure leaves as a typed record on stdout."""
