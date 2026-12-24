@@ -1046,6 +1046,53 @@ def test_out_of_scope_files_lists_the_files_and_refiles(ledger: Ledger) -> None:
         "files: outside.txt")
 
 
+UNTOUCHED_REASON = ("untouched_files: finish every listed file or say why it is untouched: 1 listed file(s) "
+                    "unchanged with no stated reason: src/old.py")
+
+
+@pytest.mark.reason("untouched_files")
+def test_a_draft_that_leaves_a_listed_file_untouched_without_a_reason_is_refused(ledger: Ledger) -> None:
+    """2026-12-24: an issue listed two modules and their tests to delete; the draft changed one README
+    line, passed review, landed and closed the issue. Such a draft is now refused before any review
+    as a counted draft failure, and the next drafter is told to finish every listed file."""
+    ledger.admit(issue())
+
+    class Unfinished(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                self.effects.append((step, list(payload["failures"])))
+                if not payload["failures"]:
+                    return {"drafted": False, "pushed": False, "family": "openai", "reason": UNTOUCHED_REASON}
+            return super().invoke(step, payload)
+
+    adapters = Unfinished()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
+    assert runner.once() == "needs_fix"
+    row = ledger.get("example/project", 1)
+    assert row["reason"] == UNTOUCHED_REASON
+    assert row["history"][-1]["reason_code"] == "untouched_files"
+    assert "review" not in adapters.effects
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+    assert runner.once() == "landed"
+    assert ("draft", [UNTOUCHED_REASON]) in adapters.effects
+
+
+def test_a_drafters_reason_for_an_untouched_listed_file_reaches_the_reviewer(ledger: Ledger) -> None:
+    ledger.admit(issue(complexity="mid"))
+    reviewed: list[object] = []
+
+    class Explained(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                return {**super().invoke(step, payload), "untouched": {"src/old.py": "already deleted"}}
+            if step == "review":
+                reviewed.append(payload.get("untouched"))
+            return super().invoke(step, payload)
+
+    assert Runner(ledger, Explained(), lease_seconds=60, models=MODELS, admission=READY).once() == "landed"
+    assert reviewed == [{"src/old.py": "already deleted"}]
+
+
 def only_an_agent_job(ledger: Ledger, visibility: str = "private") -> str:
     """Item 1 stopped for an agent at `visibility`; item 2 done: the job is all the queue holds."""
     import psycopg2

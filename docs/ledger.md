@@ -117,6 +117,10 @@ item's specification or the operator's configuration:
   the specification before the refile path.
 - `out_of_scope_files`: the draft changed files outside the issue's Files. The reason lists them, and
   the item stops for an agent rewrite so the rewritten specification declares the real edit surface.
+- `untouched_files`: the draft left a file the issue lists unchanged (a deletion counts as a change)
+  and its answer gave no `UNTOUCHED: <path>: <reason>` line for it. Checked after the draft, before the
+  gate and review. It is counted, and another model drafts the item, told to finish every listed file
+  or say why it is untouched. A stated reason passes to the reviewer, who judges it.
 - `review_rounds_exhausted` stops the original item once its failed review rounds reach the
   configured `review_round_limit` (default 2). Checks have their own routing and use none of this budget.
   The ledger records the stop before the tracker adapter opens a linked redesign issue and keeps
