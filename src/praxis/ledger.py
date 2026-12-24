@@ -219,13 +219,13 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
 }
 OTHER: ReasonCode = "draft_failed"
 #: Issue-text refusals and exhausted attempts: comment and page once (`intake.notify_stops`).
-#: Other parks wait on external effects or configuration, each with its own alarm.
+#: Other parks wait on external effects or configuration, each with its own alarm; they are announced
+#: and re-armed the same way, never paged as a stop (`PERSON_PARKS`).
 ISSUE_STOPS: tuple[ReasonCode, ...] = (
     "issue_required_field", "issue_file_missing_at_base", "issue_checks_missing", "issue_size_exceeded",
     "issue_foreign_repository", "issue_acceptance_outside_pull_request", "issue_base_inputs_missing",
     "agent_job_failed", REVIEW_EXHAUSTED,
 )
-RELABEL_STOPS = tuple(code for code in ISSUE_STOPS if code not in ADMISSION_REASONS)
 #: A stop older than this is not announced: it predates the notice, or its notice kept failing for a
 #: day while its alert paged.
 STOP_NOTICE_WINDOW = timedelta(days=1)
@@ -536,6 +536,35 @@ def requeue_bucket(then: ActionKind) -> RequeueBucket:
             return "park"
         case _:
             assert_never(then)
+
+
+#: Parks about a pull request already opened whose state is unknown, or already merged: a readmit
+#: clears the recorded pull request, so a fresh attempt could open a second one. They keep their
+#: label and their own alarms (`item-parked`, `unapproved_merges`) and are never re-armed by a relabel.
+MERGE_STATE_PARKS: tuple[ReasonCode, ...] = ("merge_unknown", UNAPPROVED_MERGE)
+#: Every code `REASONS` parks for a person (`requeue_bucket` "park"), derived from that one table,
+#: but `MERGE_STATE_PARKS`. Each ends as an issue stop does (`intake.notify_stops`): one comment naming
+#: the code, the reason and the one action, the ready label taken off, and a relabel that readmits it
+#: for a fresh attempt. Two kinds of row are never announced, whatever their code (`ANNOUNCED_ROW`):
+#: an adopted pull request, which has no tracker issue, and an unsettled landing (`UNSETTLED_LANDING`).
+PERSON_PARKS: tuple[ReasonCode, ...] = tuple(
+    name for name, (_, then) in REASONS.items()
+    if requeue_bucket(then) == "park" and name not in MERGE_STATE_PARKS)
+#: The stops a relabel re-arms once Praxis has taken the label off (`Ledger.noticed`): an intake
+#: refusal is re-read on every pass, so only needs_fix stops and parks wait for a relabel.
+RELABEL_STOPS: tuple[ReasonCode, ...] = tuple(dict.fromkeys(
+    code for code in (*ISSUE_STOPS, *PERSON_PARKS) if code not in ADMISSION_REASONS))
+#: Every code `Ledger.stops` announces on its tracker issue.
+ANNOUNCED: tuple[ReasonCode, ...] = tuple(dict.fromkeys((*ISSUE_STOPS, *RELABEL_STOPS)))
+#: A landing that may have opened a pull request nothing records: its reason says the land step's
+#: answer was lost (`LANDING_UNCERTAIN`), or its receipt is still this attempt's landing intent
+#: (`Ledger.intend_landing`; a lease that expired mid-landing). `resolve_landings` settles these by
+#: branch, so a relabel must never readmit one: a fresh attempt could open a second pull request.
+UNSETTLED_LANDING = ("(strpos(reason,'" + LANDING_UNCERTAIN + "')>0 OR receipt ? 'branch'"
+                     " AND NOT receipt ? 'pull' AND receipt->>'run'=claim_token)")
+#: A row `Ledger.stops` may announce: a tracker issue (never an adopted pull request) with no
+#: unsettled landing.
+ANNOUNCED_ROW = "(NOT specification ? 'adopt' AND NOT " + UNSETTLED_LANDING + ")"
 
 
 def stopped(then: ActionKind, reason_code: ReasonCode, reason: str, *, adopted: bool = False) -> str:
@@ -1036,18 +1065,25 @@ class Ledger:
         return len(ready) + len(failed) + len(again) + len(new)
 
     def stops(self, tracker_key: str) -> list[dict[str, Any]]:
-        """Recent, unleased ISSUE_STOPS with a comment or page still due for the latest marker.
-        Comment and page markers are independent, so each failed delivery retries alone."""
+        """Recent, unleased stops (`ANNOUNCED`, on an `ANNOUNCED_ROW`) with a comment or page still due
+        for the latest marker. Comment and page markers are independent, so each failed delivery
+        retries alone. Only ISSUE_STOPS page (`item-stopped`); a park has its own alarm, so its page is
+        never due. A park written before parks were announced has no notice, so the first pass after
+        a deploy announces it too while it is inside STOP_NOTICE_WINDOW."""
         return self._execute("""
             SELECT repo,issue,stage,reason,history->-1->>'reason_code' AS code,
               history->-1->>'at' AS marker,history,
               stop_notice IS NOT DISTINCT FROM history->-1->>'at' AS commented,
-              stop_paged IS NOT DISTINCT FROM history->-1->>'at' AS paged FROM praxis.issue_ledger
+              (stop_paged IS NOT DISTINCT FROM history->-1->>'at'
+                OR NOT history->-1->>'reason_code'=ANY(%s)) AS paged FROM praxis.issue_ledger
             WHERE engine=%s AND repo=%s AND stage IN ('needs_fix',%s) AND holder='' AND lease_until IS NULL
               AND history->-1->>'stage'=stage AND history->-1->>'reason_code'=ANY(%s)
+              AND """ + ANNOUNCED_ROW + """
               AND updated_at>=now()-%s AND (stop_notice IS DISTINCT FROM history->-1->>'at'
-                OR stop_paged IS DISTINCT FROM history->-1->>'at')
-            ORDER BY repo,issue""", (ENGINE, tracker_key, WITHDRAWN, list(ISSUE_STOPS), STOP_NOTICE_WINDOW))
+                OR stop_paged IS DISTINCT FROM history->-1->>'at'
+                  AND history->-1->>'reason_code'=ANY(%s))
+            ORDER BY repo,issue""", (list(ISSUE_STOPS), ENGINE, tracker_key, WITHDRAWN, list(ANNOUNCED),
+                                     STOP_NOTICE_WINDOW, list(ISSUE_STOPS)))
 
     def noticed(self, repo: str, issue: int, marker: str, *, paged: bool = False,
                 unlabelled: bool = False) -> None:
