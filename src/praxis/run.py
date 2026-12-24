@@ -892,8 +892,8 @@ class Runner:
         """The first listed reviewer that answers. A failed call (a usage refusal, an outage), or a
         verdict its own named tests refuted, moves to the next allowed opposite-family reviewer at the
         same head, using no review round; a verdict is never re-asked. Refuted findings ride on, whole,
-        as `refuted`. A reproduction the gate's sandbox could not run is the runner's: the item is
-        held uncounted, never judged on an unchecked finding."""
+        as `refuted`. A reproduction the gate's sandbox could not run stops the walk: the item is held
+        uncounted like any step with no valid verdict, never judged on an unchecked finding."""
         failures: list[str] = []
         invalid: dict[str, int] = {}
         refuted: list[dict[str, Any]] = []
@@ -913,12 +913,15 @@ class Runner:
                     # No verdict to keep (`adapters.GitAdapters.ask`, the one place each is decided,
                     # or the command adapter contract): the next reviewer is asked, and the
                     # refusal is counted by its code.
-                    if refused.code == "reproduction_could_not_run":
-                        raise RunnerUnavailable(f"a review finding could not be reproduced: {refused.detail}")
                     failures.append(f"{reviewer}: {refused.code}: {refused.detail}")
                     invalid[refused.code] = invalid.get(refused.code, 0) + 1
                     refuted += [finding.model_dump(mode="json", exclude_none=True)
                                 for finding in refused.refuted]
+                    if refused.code == "reproduction_could_not_run":
+                        # A sandbox that cannot check findings cannot check the next reviewer's
+                        # either: hold now, through the same retry record and fault count (PR #199
+                        # review: a bare runner fault dropped both and re-drafted every claim).
+                        break
                     continue
                 review.update(seconds=time.monotonic() - started, reviewer=reviewer,
                               failed_reviewers=failures, **({"invalid_verdicts": invalid} if invalid else {}),

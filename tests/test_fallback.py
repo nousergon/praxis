@@ -634,10 +634,22 @@ def test_a_sandbox_fault_while_reproducing_is_a_runner_fault(ledger: Ledger) -> 
     row = ledger.get("example/project", 1)
     assert [name for name, _ in pool.asked] == ["codex"]
     assert (row["stage"], row["chain_error"]) == ("ready", False)
-    assert row["history"][-1]["reason"].startswith(f"{RUNNER_FAILED}review: Refusal: a review finding")
+    assert row["history"][-1]["reason"].startswith(f"{RUNNER_FAILED}review: Refusal: no reviewer gave")
     claim = ledger.claim(60, complexities=("mid",), lane="claude-api", visibilities=("public", "private"))
     assert claim is not None and not claim.failures and not claim.review_failures
     assert len(claim.runner_faults) == 1
+
+
+def test_a_reproduction_fault_keeps_the_pushed_draft_for_a_review_only_retry(ledger: Ledger) -> None:
+    """PR #199 review: a reproduction the sandbox could not run raised a bare runner fault, which
+    dropped the review-retry record, so every later claim paid for a new draft at a head that was
+    still pushed, and the three-fault backstop never counted it. It holds through the one
+    no-valid-verdict path: the pushed head and a fault count ride to the next claim."""
+    ledger.admit(issue(complexity="mid"))
+    assert run(ledger, Refuting(fault=True)) == "setup_hold"
+    claim = ledger.claim(60, complexities=("mid",), lane="claude-api", visibilities=("public", "private"))
+    assert claim is not None and claim.review_retry is not None
+    assert claim.review_retry["faults"] == 1 and claim.review_retry.get("branch")
 
 
 def test_the_review_log_line_names_the_lane_the_verdict_and_the_finding_count(

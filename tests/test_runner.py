@@ -643,9 +643,7 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert job is not None and job.job and job.rejected == (record,)
 
 
-#: A reproduction the gate's sandbox could not run holds the item before any other reviewer is asked
-#: (`test_fallback.test_a_sandbox_fault_while_reproducing_is_a_runner_fault`).
-@pytest.mark.parametrize("code", sorted(set(get_args(VerdictRefusal)) - {"reproduction_could_not_run"}))
+@pytest.mark.parametrize("code", sorted(get_args(VerdictRefusal)))
 def test_a_round_with_no_valid_verdict_never_uses_a_round(ledger: Ledger, code: str) -> None:
     """2026-12-24: a round in which no reviewer gave a verdict was counted as a used review round, and
     PR #199 review: so was one whose only verdict its own named test refuted; on the item's last round
