@@ -20,7 +20,7 @@ def publish(ledger: Ledger, url: str, write: Callable[[str, bytes], None], now: 
         return
     items = [row["item"] for row in ledger.execute(ROWS)]
     for item in items:
-        item["history"] = [{key: value for key, value in step.items() if key != "run"} for step in item["history"]]
+        item["history"] = [{k: v for k, v in step.items() if k != "run"} for step in item["history"]]
     lines = [json.dumps(item, ensure_ascii=False) for item in items]
     write(url, "".join(line + "\n" for line in lines).encode())
     _WRITTEN[:] = [day]
