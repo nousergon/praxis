@@ -305,7 +305,7 @@ def state(transport: Transport, payload: dict[str, Any], *, root: Path, own: str
     is followed once proven in the checkout at `root` (`adapters.follow_update`) and returned for
     the ledger to record, with auto-merge handed the followed head; one waiting behind its base is
     updated before anything is decided from its old head's checks."""
-    from praxis.adapters import checkout_git, follow_update
+    from praxis.adapters import checkout_git, follow_update, followed_to
     repo, pull, head = str(payload["repo"]), int(payload["pull"]), str(payload["head"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     pulled = cast(dict[str, Any], read) if isinstance(read, dict) else {}
@@ -319,7 +319,8 @@ def state(transport: Transport, payload: dict[str, Any], *, root: Path, own: str
         followed, why = follow_update(transport, checkout_git(root), repo=repo, pull=pull, read=pulled,
                                       head=head)
         head = followed or head
-        if update_behind(transport, repo=repo, number=pull, pull=pulled, head=head):
+        if update_behind(transport, repo=repo, number=pull, pull=pulled, head=head,
+                         updated=followed is not None or followed_to(payload, head)):
             return {"state": "open", **({"head": followed} if followed else {})}
     current, reason = _landing_state(transport, repo, pull, head, pulled, own=own, held=not handed)
     if current == "merged" and not handed:

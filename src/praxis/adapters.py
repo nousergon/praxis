@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from importlib import resources
@@ -1960,7 +1960,8 @@ class GitAdapters:
                 transport, (lambda *args: self.git(root, *args)) if root else None,
                 repo=repo, pull=pull, read=read, head=reviewed)
             reviewed = followed or reviewed
-            if update_behind(transport, repo=repo, number=pull, pull=read, head=reviewed):
+            if update_behind(transport, repo=repo, number=pull, pull=read, head=reviewed,
+                             updated=followed is not None or followed_to(payload, reviewed)):
                 return {"state": "open", **({"head": followed} if followed else {})}
         expected = head if adoption else reviewed
         state = pull_state(transport, repo=repo, number=pull, expected_head=expected, pull=answer,
@@ -2115,6 +2116,12 @@ def native_adapters(config: dict[str, Any]) -> GitAdapters:
 
 #: The first Git whose `merge-tree --write-tree` computes a merge without a work tree.
 MERGE_TREE_GIT = (2, 38)
+
+
+def followed_to(receipt: Mapping[str, Any], head: str) -> bool:
+    """Pure. Whether the receipt records `head` as an update merge it followed (`Ledger._follow_head`)."""
+    moves = receipt.get("followed")
+    return isinstance(moves, list) and any(_is_dict(move) and move.get("to") == head for move in moves)
 
 
 def follow_update(transport: GitHubTransport, git: Callable[..., str] | None, *, repo: str, pull: int,
