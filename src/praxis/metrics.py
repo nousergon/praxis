@@ -8,7 +8,8 @@ host file's own (`records.declared_conditions`, validated as the file loads), an
 only code that decides whether one fires. Missing data is unknown: a registered fact the pass could
 not read, or read in another shape, pages its condition's `<name>-unmeasured`. A paged key stays
 open in the sweep day's `alerts_open` until a pass measures its condition and finds it not firing;
-that pass sends its clear once. No model call is made.
+that pass sends its clear once. Every page, on any path, is sent by `raise_alerts`, which records its
+key there first (`hold`), so no page is ever sent that recovery cannot clear. No model call is made.
 """
 from __future__ import annotations
 
@@ -79,10 +80,22 @@ COLUMNS = {
 #: report, each measured root's size and largest entries (the page's `disk` rows show the newest
 #: pass's), and the keys paged and not yet cleared (the page's `alert` rows show what fires).
 UNPAGED = frozenset({"disk_roots", "family", "alert_intake", "alerts_open"})
-#: The newest pass's open alert keys, each `{key, source, condition, subject}`; across a day boundary
-#: the previous day's row holds them.
+#: The open alert keys, each `{key, source, condition, subject}`: written only by `hold`, on every
+#: page sent and every clear; across a day boundary the previous day's row holds them.
 OPEN_ALERTS = """SELECT praxis_alerts_open FROM praxis.sweep_day WHERE praxis_alerts_open IS NOT NULL
     ORDER BY day DESC LIMIT 1"""
+#: Today's row carries the newest open set forward, then takes the keys paged and drops the ones
+#: cleared under its row lock, so a page between passes and a pass never lose each other's keys.
+CARRY_OPEN = f"""INSERT INTO praxis.sweep_day (day,day_start,status,written_at,praxis_alerts_open)
+    VALUES (%s,%s,'open',now(),coalesce(({OPEN_ALERTS}),'[]'::jsonb))
+    ON CONFLICT (day) DO UPDATE SET praxis_alerts_open=coalesce(praxis.sweep_day.praxis_alerts_open,
+      EXCLUDED.praxis_alerts_open)"""
+HOLD_OPEN = """UPDATE praxis.sweep_day SET praxis_alerts_open=(
+      SELECT coalesce(jsonb_agg(e ORDER BY e->>'key'),'[]'::jsonb) FROM (
+        SELECT DISTINCT ON (e->>'key') e FROM jsonb_array_elements(praxis_alerts_open || %s::jsonb)
+          WITH ORDINALITY AS x(e, i)
+        WHERE NOT (e->>'key' = ANY(%s::text[])) ORDER BY e->>'key', i DESC) kept)
+    WHERE day=%s"""
 #: The name an unmeasured fact pages its condition under.
 UNMEASURED = "-unmeasured"
 #: Columns that keep the day's largest reading rather than the last pass's.
@@ -616,6 +629,12 @@ def page(name: str, subject: str, rule: AlertCondition, link: str, what: str, ac
 _INSTALLED: list[bool] = []
 
 
+def install(ledger: Ledger) -> None:
+    if not _INSTALLED:
+        ledger.execute(SCHEMA)  # ALTER takes a lock: once per process, never each tick
+        _INSTALLED.append(True)
+
+
 def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Ledger,
          write: Callable[[str, bytes], None], publish: Publish, *, meters: Mapping[str, Meter],
          reports: Mapping[str, Mapping[str, object]], now: datetime,
@@ -625,9 +644,7 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
     open, and rewrite the console page record (`write`). A clear that fails stays open, so the next
     pass sends it again, and the failure is raised once the pass is written. Returns the summary for
     the tick's log line."""
-    if not _INSTALLED:
-        ledger.execute(SCHEMA)  # ALTER takes a lock: once per process, never each tick
-        _INSTALLED.append(True)
+    install(ledger)
     ledger.execute(RUN_MEASURES, (ENGINE,))
     found, detail = facts(ledger, now, meters, reports, tracker_key=tracker_key,
                           expected_meters=expected_meters or ())
@@ -636,12 +653,8 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
     previous = ledger.execute(OPEN_ALERTS)
     opened = cast(list[Row], previous[0]["praxis_alerts_open"]) if previous else []
     cleared, failure = clear(spec, recovered(conditions, verdict, opened), publish)
-    still = {str(row["key"]): row for row in opened if row["key"] not in cleared}
-    still.update({str(row["key"]): {"key": row["key"], "source": f"{spec['source']}:{row['condition']}",
-                                    "condition": row["condition"], "subject": row["subject"]}
-                  for row in fired})
-    record(ledger, now, found, [still[key] for key in sorted(still)])
-    send(spec, fired, publish)
+    record(ledger, now, found)
+    raise_alerts(ledger, spec, now, fired, publish, cleared=cleared)
     write(spec["page"], json.dumps(page_record(ledger, spec, now, found, fired), default=str).encode())
     if "history" in spec:
         history.publish(ledger, spec["history"], write, now)
@@ -668,11 +681,28 @@ def clear(spec: MetricsSpec, rows: list[Row], publish: Publish) -> tuple[set[str
     return cleared, failure
 
 
-def send(spec: MetricsSpec, fired: list[Row], publish: Publish) -> None:
-    """Page each fired row under its own condition, as the alert class (the name a registry's alert
-    entry and its `send` decision are looked up by) and in the source, `<spec source>:<condition>`.
+def hold(ledger: Ledger, now: datetime, paged: list[Row], cleared: Collection[str] = ()) -> None:
+    """Record in today's `alerts_open` each key about to be paged and drop each key cleared: the one
+    writer of the open set (`CARRY_OPEN`, `HOLD_OPEN`)."""
+    install(ledger)
+    day = ledger.calendar.day(now)
+    ledger.execute(CARRY_OPEN, (day, ledger.calendar.bounds(day)[0]))
+    ledger.execute(HOLD_OPEN, (json.dumps(paged), sorted(cleared), day))
+
+
+def raise_alerts(ledger: Ledger, spec: MetricsSpec, now: datetime, fired: list[Row], publish: Publish,
+                 *, cleared: Collection[str] = ()) -> None:
+    """The one path a page is sent on: each fired row's key is recorded open (`hold`) before its page
+    goes out, so recovery can clear every page sent; a key recorded whose page then failed is only
+    cleared once more than needed. Each row pages under its own condition, as the alert class (the
+    name a registry's alert entry and its `send` decision are looked up by) and in the source,
+    `<spec source>:<condition>`.
     2026-12-24: with no class, the sender classified every Praxis page into one generic class, so
-    neither the alert sorter nor the send gate could tell one condition from another."""
+    neither the alert sorter nor the send gate could tell one condition from another.
+    2026-12-24: a stop paged between passes (`page_now`) was never recorded open, so its alert was
+    never cleared once the stop resolved."""
+    hold(ledger, now, [{"key": row["key"], "source": f"{spec['source']}:{row['condition']}",
+                        "condition": row["condition"], "subject": row["subject"]} for row in fired], cleared)
     for row in fired:
         publish.publish(str(row["message"]), severity=SEVERITY, source=f"{spec['source']}:{row['condition']}",
                 alert_class=str(row["condition"]), dedup_key=str(row["key"]),
@@ -680,15 +710,16 @@ def send(spec: MetricsSpec, fired: list[Row], publish: Publish) -> None:
 
 
 def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found: Mapping[str, object],
-             publish: Publish) -> list[Row]:
+             publish: Publish, *, ledger: Ledger, now: datetime) -> list[Row]:
     """Page at once each declared condition on a fact in `found` that it meets, between measurement
     passes (`host.tick`: a stop as intake records it). Only conditions on these facts are judged, so
     none of the rest reads as unmeasured; the keys are the measurement pass's, so a page is never sent
-    twice in its window. Returns what was paged."""
+    twice in its window, and each is recorded open (`raise_alerts`) for a later pass to clear. Returns what
+    was paged."""
     judged = {name: rule for name, rule in conditions.items() if rule["metric"] in found}
     fired = [{**row, "key": f"{spec['source']}:{row['key']}"}
              for row in evaluate(judged, found, {}, spec["link"])]
-    send(spec, fired, publish)
+    raise_alerts(ledger, spec, now, fired, publish)
     return fired
 
 
@@ -716,8 +747,8 @@ def merged(column: str) -> str:
     return f"{column}=EXCLUDED.{column}"
 
 
-def record(ledger: Ledger, now: datetime, found: Mapping[str, object], alerts_open: list[Row]) -> None:
-    """Write the sweep day's measured columns (`COLUMNS`), with the alert keys paged and not cleared."""
+def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
+    """Write the sweep day's measured columns (`COLUMNS`) but the open alert keys, which `hold` owns."""
     day = ledger.calendar.day(now)
     totals, credit = cast(Row, found["day"]), cast(Row, found.get("credit") or {})
     landed, spent, stale = totals["landed"], totals["cost_usd"], found.get("intake.stale needs_fix")
@@ -739,8 +770,9 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object], alerts_op
         "disk_roots": disk_roots(found) or None,
         **{f"last20_{name}": n for name, n in cast(Row, found["success"]).items()},
         "family": {"families": found["families"], "budget_used_pct": found["budget_used_pct"]},
-        "alert_intake": found.get("alert_intake"), "alerts_open": alerts_open}
-    columns = [f"praxis_{name}" for name in COLUMNS]
+        "alert_intake": found.get("alert_intake")}
+    written = {name: kind for name, kind in COLUMNS.items() if name != "alerts_open"}
+    columns = [f"praxis_{name}" for name in written]
     ledger.execute(
         f"""INSERT INTO praxis.sweep_day (day,day_start,status,written_at,praxis_metrics_at,
               {",".join(columns)})
@@ -750,7 +782,7 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object], alerts_op
               {",".join(merged(c) for c in columns)}""",
         (day, ledger.calendar.bounds(day)[0], *(
             None if values.get(name) is None else json.dumps(values[name], default=str) if kind == JSONB
-            else values[name] for name, kind in COLUMNS.items())))
+            else values[name] for name, kind in written.items())))
 
 
 def page_record(ledger: Ledger, spec: MetricsSpec, now: datetime, found: Mapping[str, object],

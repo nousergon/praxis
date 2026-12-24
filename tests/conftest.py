@@ -9,6 +9,7 @@ import psycopg2
 import pytest
 from _pytest.skipping import evaluate_skip_marks, evaluate_xfail_marks
 
+from praxis import metrics
 from praxis.ledger import ReasonCode
 
 REASON_TESTS = pytest.StashKey[dict[str, set[str]]]()
@@ -27,6 +28,13 @@ def pytest_configure(config: pytest.Config) -> None:
         cur.execute(f'CREATE DATABASE "{name}"')
     conn.close()
     os.environ["PRAXIS_TEST_DSN"] = psycopg2.extensions.make_dsn(dsn, dbname=name)
+
+
+@pytest.fixture(autouse=True)
+def fresh_schema() -> None:
+    """Each test's ledger is a new schema, so the metrics columns' once-per-process install runs again
+    wherever a page is sent (`metrics.hold`), not only in the measurement pass's tests."""
+    metrics._INSTALLED.clear()  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.hookimpl(tryfirst=True)

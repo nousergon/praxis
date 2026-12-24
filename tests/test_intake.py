@@ -847,7 +847,8 @@ SPEC = cast(MetricsSpec, {"source": "praxis", "component": "praxis", "page": "p"
                           "link": "https://example.invalid"})
 
 
-def paging(config: intake.Config, sent: list[str], *, fails: list[bool] | None = None) -> intake.Config:
+def paging(config: intake.Config, ledger: Ledger, sent: list[str], *,
+           fails: list[bool] | None = None) -> intake.Config:
     """`config` paging each stop through the packaged `item-stopped` condition into `sent`, raising
     first while `fails` holds an entry."""
     def publish(message: str, **fields: object) -> None:
@@ -858,7 +859,7 @@ def paging(config: intake.Config, sent: list[str], *, fails: list[bool] | None =
 
     def page(stopped: Mapping[str, int]) -> object:
         return metrics.page_now(SPEC, records.default_conditions(), {"intake.stopped": dict(stopped)},
-                                Alerts(publish))
+                                Alerts(publish), ledger=ledger, now=datetime.now(UTC))
     return replace(config, page=page)
 
 
@@ -882,7 +883,7 @@ def test_an_item_that_stops_with_no_retry_left_alerts_once_and_says_why_on_the_i
     and nothing said so for an hour. The stop is announced once on its tracker issue, with its code,
     its reason and the last review's findings, masked, and pages once; a pass after says nothing."""
     sent: list[str] = []
-    config = paging(config, sent)
+    config = paging(config, ledger, sent)
     run(config, ledger, listing(ready()))
     reason = stop_for_review(ledger)
     transport, posted = tracker(ready())
@@ -904,7 +905,7 @@ def test_an_alert_that_fails_after_its_comment_posted_is_retried_alone(
     sent, so a page that raised was never retried. Each is recorded apart: the next pass pages again
     and never comments twice."""
     sent: list[str] = []
-    config = paging(config, sent, fails=[True])
+    config = paging(config, ledger, sent, fails=[True])
     run(config, ledger, listing(ready()))
     stop_for_review(ledger)
     transport, posted = tracker(ready())
@@ -1096,7 +1097,7 @@ def test_a_failed_label_removal_is_retried_and_does_not_readmit(
     config: intake.Config, ledger: Ledger, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sent: list[str] = []
-    config = paging(config, sent)
+    config = paging(config, ledger, sent)
     issue = ready()
     deleted: list[str] = []
     transport, posted = tracker(issue, deleted=deleted)

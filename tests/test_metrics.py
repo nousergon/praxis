@@ -46,12 +46,6 @@ MODELS = {"m": {"transport": "cli", "meter": "pace", "visibility": ["public"], "
                 "draft_argv": ["m"], "review_argv": ["m"]}}
 
 
-@pytest.fixture(autouse=True)
-def fresh_schema() -> None:
-    """Each test's ledger is a new schema, so the once-per-process column install runs again."""
-    metrics._INSTALLED.clear()  # pyright: ignore[reportPrivateUsage]
-
-
 class Alerts:
     """An alert transport (`metrics.Publish`): each page goes to `page`, each clear into `clears`."""
 
@@ -142,7 +136,7 @@ def test_an_unmeasured_or_misshapen_fact_pages_its_condition_unmeasured_never_qu
         "intake-failed", "stranded"]
 
 
-def test_each_condition_pages_under_its_own_source() -> None:
+def test_each_condition_pages_under_its_own_source(ledger: Ledger) -> None:
     """Every condition paged under the one configured source, so the alert sorter saw item-stopped,
     code faults and budget pages as one class and could not route them apart. Each page now carries
     `<source>:<condition>`, an unmeasured one its `-unmeasured` name, and the dedup key is unchanged."""
@@ -156,7 +150,8 @@ def test_each_condition_pages_under_its_own_source() -> None:
         sent.append((str(fields["source"]), str(fields["dedup_key"])))
 
     metrics.page_now(SPEC, conditions, {"stall_minutes": 61, "budget_used_pct": {"a": 90.0},
-                                        "alert_intake.status": 1}, Alerts(publish))
+                                        "alert_intake.status": 1}, Alerts(publish),
+                     ledger=ledger, now=datetime.now(UTC))
     assert sorted(sent) == [
         ("producer:budget-80", "producer:budget-80:a"),
         ("producer:intake-failed-unmeasured", "producer:intake-failed-unmeasured"),
@@ -430,7 +425,7 @@ def test_success_rate_counts_the_last_twenty_finished_items(ledger: Ledger) -> N
     found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
     assert found["success"] == {"finished": 20, "landed": 19, "first_attempt": 18,
                                 "final_pct": 95.0, "first_attempt_pct": 90.0}
-    metrics.record(ledger, datetime.now(UTC), found, [])
+    metrics.record(ledger, datetime.now(UTC), found)
     day = ledger.execute("""SELECT praxis_last20_finished, praxis_last20_first_attempt_pct
         FROM praxis.sweep_day""")[0]
     assert (day["praxis_last20_finished"], day["praxis_last20_first_attempt_pct"]) == (20, 90.0)
@@ -634,11 +629,11 @@ def test_the_reaction_latency_is_how_long_a_pending_pull_request_went_unread_and
     now = datetime.now(UTC)
     found, _ = metrics.facts(ledger, now + timedelta(minutes=27), {}, {})
     assert 1619 <= cast(int, found["pending_unread_seconds"]) <= 1621
-    metrics.record(ledger, now, found, [])
+    metrics.record(ledger, now, found)
     ledger.settle_merges(lambda _receipt: {"state": "open"})
     found, _ = metrics.facts(ledger, now + timedelta(seconds=90), {}, {})
     assert 89 <= cast(int, found["pending_unread_seconds"]) <= 91
-    metrics.record(ledger, now, found, [])
+    metrics.record(ledger, now, found)
     day = ledger.execute("SELECT praxis_pending_unread_max_s FROM praxis.sweep_day")[0]
     assert 1619 <= day["praxis_pending_unread_max_s"] <= 1621
     empty, _ = metrics.facts(ledger, now, {}, {})
@@ -726,6 +721,26 @@ def test_a_recovered_condition_is_cleared_once(ledger: Ledger) -> None:
         (["producer:stopped:a"], []),
         (["producer:quarantined", "producer:stopped:a", "producer:stopped:b"], []),
         (["producer:stopped:a"], cleared)]
+
+
+def test_an_item_stopped_page_sent_between_measurements_is_cleared_when_the_stop_resolves(
+    ledger: Ledger,
+) -> None:
+    """Codex review of PR 213: intake paged a stop at once (`page_now`), between measurement passes,
+    and never recorded its key open, so recovery, which clears only recorded keys, left the alert
+    open for good once the stop resolved before the next pass. Every page records its key on the
+    one send path; the next pass that measures the stop resolved clears it once."""
+    conditions = declared({"item-stopped": {"metric": "intake.stopped", "each": True, "above": 0}})
+    alerts = Alerts()
+    paged = metrics.page_now(SPEC, conditions, {"intake.stopped": {"tracker#1 spec_blocked": 1}}, alerts,
+                             ledger=ledger, now=datetime.now(UTC))
+    assert [row["key"] for row in paged] == ["producer:item-stopped:tracker#1 spec_blocked"]
+    for _ in range(2):
+        metrics.tick(SPEC, conditions, ledger, Store({}).write, alerts, meters={},
+                     reports={"intake": {"stopped": {}}}, now=datetime.now(UTC))
+    assert [(c["identity_key"], c["source"]) for c in alerts.clears] == [
+        ("producer:item-stopped:tracker#1 spec_blocked", "producer:item-stopped")]
+    assert ledger.execute(metrics.OPEN_ALERTS)[0]["praxis_alerts_open"] == []
 
 
 def test_an_unmeasured_condition_is_never_cleared(ledger: Ledger) -> None:

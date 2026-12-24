@@ -786,7 +786,8 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             # same dedup key, so the pass's own reading of it never pages twice.
             assert measured is not None
             return metrics.page_now(measured, declared_conditions(config.get("signals", {})),
-                                    {f"intake.{intake.STOPPED}": dict(stopped)}, alert_transport())
+                                    {f"intake.{intake.STOPPED}": dict(stopped)}, alert_transport(),
+                                    ledger=ledger, now=datetime.now(UTC))
 
         settings = replace(intake_config(config, classify), page=page if measured is not None else None)
         counts = intake.intake(settings, ledger, tracker_transport(config), environment=environment(config))
