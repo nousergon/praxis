@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import pytest
 import test_runner_ledger
 
-from praxis import github, intake, issue_spec, metrics, records
+from praxis import github, intake, issue_spec
 from praxis.credit_tools import FILE_CAP_BYTES
 from praxis.ledger import (
     COUNTED,
@@ -29,7 +29,7 @@ from praxis.ledger import (
     reviews_text,
 )
 from praxis.process import Refusal
-from praxis.records import Acceptance, Issue, Mark, MetricsSpec, ProposedIssue, Replacement
+from praxis.records import Acceptance, Issue, Mark, ProposedIssue, Replacement
 
 ledger = test_runner_ledger.ledger
 
@@ -847,25 +847,6 @@ def tracker(*issues: dict[str, Any], deleted: list[str] | None = None) -> tuple[
     return request, posted
 
 
-SPEC = cast(MetricsSpec, {"source": "praxis", "component": "praxis", "page": "p",
-                          "link": "https://example.invalid"})
-
-
-def paging(config: intake.Config, sent: list[str], *, fails: list[bool] | None = None) -> intake.Config:
-    """`config` paging each stop through the packaged `item-stopped` condition into `sent`, raising
-    first while `fails` holds an entry."""
-    def publish(message: str, **fields: object) -> None:
-        if fails:
-            fails.pop()
-            raise ConnectionError("alert transport down")
-        sent.append(str(fields["dedup_key"]))
-
-    def page(stopped: Mapping[str, int]) -> object:
-        return metrics.page_now(SPEC, records.default_conditions(), {"intake.stopped": dict(stopped)},
-                                publish)
-    return replace(config, page=page)
-
-
 def stop_for_review(ledger: Ledger) -> str:
     secret = "token=ghp_" + "a1B2" * 8
     findings = {"verdict": "findings", "reviewer_reason": f"The parser drops rows ({secret}).",
@@ -879,14 +860,13 @@ def stop_for_review(ledger: Ledger) -> str:
     return reason
 
 
-def test_an_item_that_stops_with_no_retry_left_alerts_once_and_says_why_on_the_issue(
+def test_an_item_that_stops_with_no_retry_left_says_why_once_on_the_issue(
     config: intake.Config, ledger: Ledger,
 ) -> None:
     """2026-12-23: four of five items stopped (spec_blocked from every writer, review rounds spent)
     and nothing said so for an hour. The stop is announced once on its tracker issue, with its code,
-    its reason and the last review's findings, masked, and pages once; a pass after says nothing."""
-    sent: list[str] = []
-    config = paging(config, sent)
+    its reason and the last review's findings, masked; a pass after says nothing. 2026-12-24: it
+    pages no one (`test_a_single_stopped_item_pages_no_one`)."""
     run(config, ledger, listing(ready()))
     reason = stop_for_review(ledger)
     transport, posted = tracker(ready())
@@ -897,30 +877,10 @@ def test_an_item_that_stops_with_no_retry_left_alerts_once_and_says_why_on_the_i
     assert "- `src/app.py:3`: Empty input raises.\n  - trigger: an empty file" in comment
     assert intake.STOP_ACTION["needs_fix"].format(ready_label=READY_LABEL) in comment
     assert "ghp_" not in comment and "[REDACTED]" in comment
-    assert sent == ["praxis:item-stopped:tracker#1 review_rounds_exhausted"]
-    assert run(config, ledger, transport)[intake.STOPPED] == {} and len(posted) == 1 and len(sent) == 1
+    assert run(config, ledger, transport)[intake.STOPPED] == {} and len(posted) == 1
 
 
-def test_an_alert_that_fails_after_its_comment_posted_is_retried_alone(
-    config: intake.Config, ledger: Ledger,
-) -> None:
-    """Codex review of PR 187: the stop was marked done when its comment posted, before its page was
-    sent, so a page that raised was never retried. Each is recorded apart: the next pass pages again
-    and never comments twice."""
-    sent: list[str] = []
-    config = paging(config, sent, fails=[True])
-    run(config, ledger, listing(ready()))
-    stop_for_review(ledger)
-    transport, posted = tracker(ready())
-    counts = run(config, ledger, transport)
-    assert len(posted) == 1 and sent == [] and counts[intake.STOP_NOTICE_FAILED] == 1
-    counts = run(config, ledger, transport)
-    assert len(posted) == 1 and sent == ["praxis:item-stopped:tracker#1 review_rounds_exhausted"]
-    assert intake.STOP_NOTICE_FAILED not in counts
-    assert run(config, ledger, transport)[intake.STOPPED] == {} and len(sent) == 1
-
-
-def test_a_failed_notice_is_retried_and_its_stop_still_pages(config: intake.Config, ledger: Ledger) -> None:
+def test_a_failed_notice_is_retried_until_it_posts(config: intake.Config, ledger: Ledger) -> None:
     run(config, ledger, listing(ready(body=BODY.replace("- `pytest -q`", ""))))
     counts = run(config, ledger, listing(ready(body=BODY.replace("- `pytest -q`", ""))))
     assert counts[intake.STOPPED] == {"tracker#1 issue_checks_missing": 1}
@@ -1100,8 +1060,6 @@ def test_a_stop_whose_label_was_never_taken_off_is_not_readmitted(
 def test_a_failed_label_removal_is_retried_and_does_not_readmit(
     config: intake.Config, ledger: Ledger, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sent: list[str] = []
-    config = paging(config, sent)
     issue = ready()
     deleted: list[str] = []
     transport, posted = tracker(issue, deleted=deleted)
@@ -1125,10 +1083,10 @@ def test_a_failed_label_removal_is_retried_and_does_not_readmit(
         stopped = ledger.get("tracker", 1)
         assert stopped["stage"] == "needs_fix"
         assert stopped["stop_notice"] is stopped["stop_unlabelled"] is None
-    assert len(posted) == len(sent) == 1 and issue["labels"] == [{"name": READY_LABEL}]
+    assert len(posted) == 1 and issue["labels"] == [{"name": READY_LABEL}]
     assert logs == [("tracker#1", "stop_unlabel", "retry:GitHubError", "praxis-intake")] * 2
     assert intake.STOP_NOTICE_FAILED not in run(config, ledger, transport)
-    assert len(deleted) == len(posted) == len(sent) == 1 and issue["labels"] == []
+    assert len(deleted) == len(posted) == 1 and issue["labels"] == []
     assert ledger.get("tracker", 1)["stage"] == "needs_fix"
     issue["labels"].append({"name": READY_LABEL})
     assert run(config, ledger, transport)["readmitted after relabel"] == 1
@@ -1200,9 +1158,7 @@ def test_a_lease_expiry_park_is_announced_and_a_relabel_readmits_it(
     """2026-12-24: seven items whose leases a restart orphaned sat parked `reconcile` with their
     ready label on and no notice, and removing and re-adding the label changed nothing. The park is
     announced once with its code, its reason and what to check (never a rewrite of the issue), the
-    label comes off, it never pages as a stop (`item-parked` pages it), and a relabel re-arms it."""
-    sent: list[str] = []
-    config = paging(config, sent)
+    label comes off, and a relabel re-arms it."""
     issue = ready()
     deleted: list[str] = []
     transport, posted = tracker(issue, deleted=deleted)
@@ -1215,12 +1171,12 @@ def test_a_lease_expiry_park_is_announced_and_a_relabel_readmits_it(
     assert "pull request or branch from the run exists" in comment
     assert "Rewrite" not in comment and "rewrite" not in comment.lower()
     assert intake.PARK_RELABEL.format(ready_label=READY_LABEL) in comment
-    assert deleted == [f"/repos/{TRACKER}/issues/1/labels/{READY_LABEL}"] and sent == []
+    assert deleted == [f"/repos/{TRACKER}/issues/1/labels/{READY_LABEL}"]
     parked = ledger.get("tracker", 1)
     assert parked["stop_unlabelled"] == parked["stop_notice"] == parked["history"][-1]["at"]
     assert run(config, ledger, transport).get(intake.PARKED) == {} and len(posted) == 1
     readmit_by_relabel(config, ledger, issue, transport)
-    assert len(posted) == 1 and sent == []
+    assert len(posted) == 1
 
 
 def test_a_review_unavailable_park_is_announced_and_a_relabel_readmits_it(

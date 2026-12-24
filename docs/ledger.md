@@ -33,8 +33,11 @@ files are all new while it cites base code it does not list under `Required base
 (`issue_base_inputs_missing`); the rules
 are `issue_spec.foreign_repository`, `issue_spec.acceptance_outside_pull_request` and
 `intake.validate_contract`. A stop only a rewrite resolves (`ledger.ISSUE_STOPS`: those refusals, an
-agent job that failed, review rounds spent) is announced once on its tracker issue and pages
-`item-stopped` at once (`intake.notify_stops`, recorded in `stop_notice`).
+agent job that failed, review rounds spent) is announced once on its tracker issue
+(`intake.notify_stops`, recorded in `stop_notice`), as is a park that waits on a person. Neither pages:
+only three stops or parks in a row with one code page, once, as a class (`praxis-same-reason-stops`
+on `same_reason_stop_run`). A stop or park no tracker notice reaches (an adopted pull request, an
+unsettled landing, `merge_unknown`) pages alone instead (`praxis-unannounced-stop`).
 The operator must establish that the issue is open, dependency-free and authorized before admission.
 Admission returns what it wrote: `admitted`, `adopted`, `refreshed`, or nothing. It overwrites
 only an unleased ready row: an explicit `adopt_ready=True` call may adopt a legacy row only while
@@ -150,7 +153,7 @@ item's specification or the operator's configuration:
   that head. The next claim reads it (`Claim.review_retry`, ended by any later entry but the claim)
   and reviews that head again under the drafter's family, with no new draft; a branch that no longer
   holds the head is drafted anew. After `run.REVIEW_FAULT_LIMIT` (3) such steps in a row at one head
-  the item is parked for a person as `review_unavailable`, paged by `item-parked`, and never counted
+  the item is parked for a person as `review_unavailable`, announced on its tracker issue, and never counted
   against the item or its drafter. A step whose reproduction the host could not run
   (`records.HOST_FAULT_GATE_CODES`) adds nothing to that count, only to `host_faults`, parked the
   same way after the wider `run.HOST_FAULT_LIMIT` (12) in a row at one head.
