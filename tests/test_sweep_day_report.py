@@ -53,10 +53,14 @@ def test_incomplete_landing_attribution_marks_a_measured_day_red(landed: int, dr
     assert report["summary"].endswith("; a landing names no drafter")
 
 
-def test_intake_findings_preserve_sorted_counts_and_fail_closed() -> None:
+def test_the_intake_finding_reads_the_tick_reports_own_counts() -> None:
+    """2026-12-23: the page read intake "ok: unknown" while every intake outcome was ok, because it
+    looked for a nested `counts` map the tick's intake report (`host.tick`) never carries: its counts
+    sit beside its outcome. The finding lists them, sorted, and an error fails closed."""
     metrics = {"landed": 1, "needs_fix": 0, "drafted_by": {"example/project#1": "alpha"}}
     healthy = run_headline(
-        metrics, failed=False, intake={"outcome": "ok", "counts": {"ready": 3, "admitted": 1}},
+        metrics, failed=False, intake={"outcome": "ok", "ready": 3, "admitted": 1, "woken": ["a"],
+                                       "stopped": {}},
     )
     assert healthy["status"] == "ok"
     assert healthy["findings"][-1] == {"key": "intake", "detail": "ok: admitted=1; ready=3"}

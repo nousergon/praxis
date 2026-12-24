@@ -319,7 +319,8 @@ is tied to its exact head. The moved head is followed only when it is GitHub's m
 The ledger records a followed head as the receipt's `head` (the move kept in `followed`), and the
 item keeps waiting. Any other moved head stays unknown, with its reason. An own pull request
 handed to auto-merge that waits 6 hours pages `pending-merge-armed-stuck`
-(`pending_merge_armed_oldest_minutes`); any wait of 3 days pages `pending-merge-stuck`.
+(`pending_merge_armed_oldest_minutes`); a held pull request's wait (`pending_merge_oldest_minutes`)
+is on the metrics page, since it waits on a person.
 Configure the draft command with workspace sandboxing and without network/production credentials.
 The reviewer uses the API key named by key_env and returns pass/findings with a reason.
 A review is only an input to the deterministic gates, never permission to widen authority.

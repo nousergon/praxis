@@ -68,10 +68,11 @@ def run_headline(
             report["summary"] += "; a landing names no drafter"
 
     if intake is not None:
-        counts = intake.get("counts")
+        # The tick's intake report (`host.tick`): its outcome beside its counts, each a whole number.
+        counts = {key: n for key, n in intake.items() if type(n) is int}
         details = (
-            sorted(f"{reason}={count}" for reason, count in cast(dict[str, int], counts).items())
-            if isinstance(counts, dict) else [str(intake.get("error", "unknown"))]
+            sorted(f"{reason}={count}" for reason, count in counts.items())
+            if intake.get("outcome") == "ok" else [str(intake.get("error", "unknown"))]
         )
         report["findings"].append({
             "key": "intake", "detail": f"{intake.get('outcome', 'unknown')}: " + "; ".join(details),
