@@ -67,10 +67,12 @@ COLUMNS = {
     "intake_defaults": JSONB, "claim_to_landing_p50_s": FLOAT, "output_limit_hits": JSONB,
     "stale_needs_fix": BIG, "pending_unread_max_s": BIG, "last20_finished": BIG, "last20_landed": BIG,
     "last20_first_attempt": BIG, "last20_final_pct": FLOAT, "last20_first_attempt_pct": FLOAT,
-    "family": JSONB, "alert_intake": JSONB,
+    "state_bytes": BIG, "disk_freed_bytes": BIG, "family": JSONB, "alert_intake": JSONB,
 }
 #: Columns that keep the day's largest reading rather than the last pass's.
 DAY_MAX = frozenset({"pending_unread_max_s"})
+#: Columns that add each pass's reading to the day's (the retention pass's bytes freed).
+DAY_SUM = frozenset({"disk_freed_bytes"})
 #: Stamped by `record`, or copied from the engine's daily record (`runner_metrics`).
 DERIVED = {"metrics_at": "timestamptz", "package_lines": BIG}
 SCHEMA = "".join(f"ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS {name} {kind};\n" for name, kind in (
@@ -577,6 +579,21 @@ def page_now(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], found:
     return fired
 
 
+def whole(value: object) -> int | None:
+    return value if type(value) is int else None
+
+
+def merged(column: str) -> str:
+    """How a pass's reading of `column` joins the day's: the day's largest (`DAY_MAX`), their sum
+    (`DAY_SUM`), else the newest."""
+    name, old = column.removeprefix("praxis_"), f"praxis.sweep_day.{column}"
+    if name in DAY_MAX:
+        return f"{column}=GREATEST({old},EXCLUDED.{column})"
+    if name in DAY_SUM:
+        return f"{column}=coalesce({old},0)+coalesce(EXCLUDED.{column},0)"
+    return f"{column}=EXCLUDED.{column}"
+
+
 def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
     """Write the sweep day's measured columns (`COLUMNS`)."""
     day = ledger.calendar.day(now)
@@ -591,6 +608,9 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
         "output_limit_hits": found["output_limit_hits"], "intake_defaults": found["intake_defaults"],
         "stale_needs_fix": stale if type(stale) is int else None,
         "pending_unread_max_s": found["pending_unread_seconds"],
+        # The retention pass's (`retention`): the state root's size now, and the bytes it freed.
+        "state_bytes": whole(found.get("retention.state_bytes")),
+        "disk_freed_bytes": whole(found.get("retention.freed_bytes")),
         **{f"last20_{name}": n for name, n in cast(Row, found["success"]).items()},
         "family": {"families": found["families"], "budget_used_pct": found["budget_used_pct"]},
         "alert_intake": found.get("alert_intake")}
@@ -601,8 +621,7 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
             VALUES (%s,%s,'open',now(),now(),{",".join(["%s"] * len(columns))})
             ON CONFLICT (day) DO UPDATE SET praxis_metrics_at=now(),
               praxis_package_lines=(praxis.sweep_day.runner_metrics->>'package_lines')::bigint,
-              {",".join(f"{c}=GREATEST(praxis.sweep_day.{c},EXCLUDED.{c})" if c.removeprefix("praxis_")
-                        in DAY_MAX else f"{c}=EXCLUDED.{c}" for c in columns)}""",
+              {",".join(merged(c) for c in columns)}""",
         (day, ledger.calendar.bounds(day)[0], *(
             None if values.get(name) is None else json.dumps(values[name], default=str) if kind == JSONB
             else values[name] for name, kind in COLUMNS.items())))

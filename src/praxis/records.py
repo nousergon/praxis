@@ -1032,6 +1032,7 @@ METRICS: dict[str, Metric] = {
     "files_busy": Metric("number"), "files_busy_oldest_minutes": Metric("number"),
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
+    "retention.state_bytes": Metric("number"),
     "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
     "intake.undraftable": Metric("numbers"), "intake.stopped": Metric("numbers"),
     "alert_intake.status": Metric("text", "alerts"), "alert_intake.window.current": Metric("flag", "alerts"),
@@ -1397,6 +1398,19 @@ class AdapterSettings(TypedDict):
 
 
 @with_config(CLOSED)
+class Retention(TypedDict):
+    """How long Praxis keeps what it leaves on its host (`retention.sweep`, each idle tick): a claim's
+    worktree only while its claim is leased and for the runner's lease after, and the landing gate's
+    fetched Pythons and leftover per-run directories, and each agent CLI home's session and log
+    files (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`). A CLI home
+    is the directory the CLI keeps its state in under the worker's home; only its session and log
+    directories are ever read, so its credentials and configuration are never touched. No CLI home
+    configured, none is pruned."""
+    max_age_days: NotRequired[Positive]
+    cli_homes: NotRequired[Annotated[list[HostPath], UNIQUE]]
+
+
+@with_config(CLOSED)
 class CommitIdentity(TypedDict):
     """The display name and GitHub noreply email Git uses for commits on this host."""
     name: Text
@@ -1441,6 +1455,7 @@ class HostConfigSpec(TypedDict):
     publication_patterns: NotRequired[dict[Text, Text]]
     runner: RunnerSettings
     adapters: AdapterSettings
+    retention: NotRequired[Retention]
     #: Inputs of the budget step, alert intake and measurement pass.
     signals: NotRequired[Annotated[Signals, AfterValidator(_signals)]]
     deploy: NotRequired[Annotated[Deploy, AfterValidator(_deploy)]]
