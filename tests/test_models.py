@@ -21,7 +21,7 @@ from test_runner_ledger import ledger as ledger
 from praxis.chat import MAX_BODY_BYTES, ChatClient, RequestTooLarge, answer, wire_messages
 from praxis.credit_tools import draft
 from praxis.ledger import Ledger
-from praxis.models import canary, probe, table
+from praxis.models import canary, check, probe, table
 from praxis.process import Refusal, RouteUnavailable
 from praxis.run import Runner, roles, waiver
 
@@ -55,6 +55,37 @@ def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change: dict
         table({})
     with pytest.raises(TypeError, match="not an object"):
         table({"codex": "not-a-dict"})
+
+
+HIDDEN = ["-c", "shell_environment_policy.inherit=core"]
+
+
+@pytest.mark.parametrize(("policy", "refused"), [
+    ([], True),  # Codex's default policy inherits everything
+    (["-c", "shell_environment_policy.inherit=all"], True),
+    (["-c", "shell_environment_policy.ignore_default_excludes=false"], False),  # *KEY* is a default
+    (["--config=shell_environment_policy.inherit=none"], False),
+    (["-cshell_environment_policy.exclude=['router_*']"], False),  # Codex ignores case
+    (["-c", 'shell_environment_policy.filters={ROUTER_KEY="exclude"}'], False),
+    (["-c", "shell_environment_policy.include_only=['PATH']"], False),
+    (["-c", "shell_environment_policy.exclude=['ROUTER']"], True),  # a name, not a substring
+    (["-c", "shell_environment_policy.exclude=['ROUTER[_]KEY']"], True),  # `[` is a literal
+    ([*HIDDEN, "-c", "shell_environment_policy.inherit=all"], True),  # the later override wins
+    ([*HIDDEN, "-c", "shell_environment_policy.set.ROUTER_KEY=x"], True),  # applied after excludes
+    (["-c", "shell_environment_policy={inherit='core'}"], False),
+])
+def test_a_router_key_the_commands_its_model_runs_would_inherit_refuses_the_table(
+        policy: list[str], refused: bool) -> None:
+    for step in ("draft_argv", "review_argv"):
+        row = {**MODELS["codex"], "router_key_env": {"ROUTER_KEY": "MY_CREDENTIAL"},
+               "draft_argv": ["codex", "exec", *HIDDEN, "-"], "review_argv": ["codex", "exec", *HIDDEN, "-"],
+               step: ["codex", "exec", *policy, "-"]}
+        if refused:
+            with pytest.raises(ValueError, match=rf"^model codex: router key ROUTER_KEY reaches the commands "
+                                                 rf"its model runs; {step} sets no shell_environment_policy"):
+                table({**MODELS, "codex": row})
+        else:
+            assert table({**MODELS, "codex": row})["codex"]["router_key_env"] == row["router_key_env"]
 
 
 @pytest.mark.parametrize("window", ["2026-12-17T16:00:00", "next week", 1765987200])
@@ -243,8 +274,10 @@ def test_an_agent_command_gets_the_router_key_and_does_not_start_without_it(
     monkeypatch.setitem(sys.modules, "krepis.edge_keys", SimpleNamespace(key_of="sk-{}".format))  # host extra
     adapter, _, _ = repository
     started = tmp_path / "started"
-    adapter.models["codex"].update(router_key_env={"ROUTER_KEY": "MY_CREDENTIAL"}, draft_argv=[
-        sys.executable, "-c", f"import os; open({str(started)!r}, 'w').write(os.environ['ROUTER_KEY'])"])
+    adapter.models["codex"] = check("codex", {**adapter.models["codex"], "router_key_env": {
+        "ROUTER_KEY": "MY_CREDENTIAL"}, "review_argv": ["codex", *HIDDEN], "draft_argv": [
+        sys.executable, "-c", f"import os; open({str(started)!r}, 'w').write(os.environ['ROUTER_KEY'])",
+        *HIDDEN]})
     adapter.router_key = {"ANOTHER": "invented"}.get
     with pytest.raises(RouteUnavailable, match=r"^no value for the router credential MY_CREDENTIAL$"):
         adapter.native_call("codex", tmp_path, "task", payload(), "draft")
