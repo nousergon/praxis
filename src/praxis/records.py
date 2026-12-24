@@ -1362,11 +1362,14 @@ class Cadence(TypedDict):
     """How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are
     the defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one
     was just requeued, serve passes every `in_flight_seconds`, stretched so those passes' GitHub
-    calls stay under `github_calls_per_hour`; an idle queue keeps the idle tick. The floor is twice
-    the claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads each pull
-    request; the ceiling is the idle tick, which every pass falls back to."""
+    calls stay under `github_calls_per_hour`, and backing off while only pull requests wait. The
+    floor is twice the claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads
+    each pull request; the ceiling is the idle tick, which every pass falls back to. While the
+    ledger rests (`host.Watch`), serve asks GitHub alone every `quiet_check_seconds` whether a ready
+    issue arrived, so new work is taken within that and the ledger database is never woken idle."""
     in_flight_seconds: NotRequired[Annotated[int, Field(ge=60, le=1800), BeforeValidator(_integral)]]
     github_calls_per_hour: NotRequired[Positive]
+    quiet_check_seconds: NotRequired[Annotated[int, Field(ge=30, le=1800), BeforeValidator(_integral)]]
 
 
 @with_config(CLOSED)

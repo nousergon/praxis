@@ -121,9 +121,10 @@ UNCERTAIN = {"land": LANDING_UNCERTAIN,
 #: would wait at `pending_merge` with no signal. Refused at startup, never left waiting.
 NO_STATE_STEP = "land opens pull requests but no state step settles them"
 #: A claim pass reads a pending pull request only when no pass read it within this many seconds.
-#: Serve wakes every idle slot while pull requests wait (`host.tick`); without this each woken slot
-#: would read every one of them, so GitHub calls grew with the slot count. Below serve's in-flight
-#: cadence (`records.Cadence`), so each of its passes still reads each pull request once.
+#: Every slot's pass reads them, and serve wakes every eligible slot when work arrives (`host.tick`);
+#: without this each woken slot would read every one of them, so GitHub calls grew with the slot
+#: count. Below serve's in-flight cadence (`records.Cadence`), so each of its passes still reads
+#: each pull request once.
 READ_AGAIN_SECONDS = 30
 
 

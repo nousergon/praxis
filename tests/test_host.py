@@ -574,8 +574,9 @@ class FakeSlot:
 
 def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
-    """The slot sleeps without polling the ledger, so a tick that admits and sends no wake strands
-    the item until the next boundary; one that admits nothing must not wake it."""
+    """The slot sleeps without polling the ledger, so a pass that admits and sends no wake strands
+    the item; a pass between ticks that admits nothing must not wake it. The idle tick that reaches
+    the ledger wakes every slot: it is a resting slot's one fallback pass."""
     config = host.load(write(tmp_path, CONFIG))
     document: dict[str, Any] = {**host.runtime(config, ["praxis"]), "sweep_day": {}, "draft": ["m"]}
     counts: dict[str, int] = {}
@@ -589,10 +590,12 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
-    assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
+    assert host.tick(config, document, {0: slot}, {0: "m"}, steps=False)["woken"] == 0
     counts["admitted"] = 1
-    assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 1
+    assert host.tick(config, document, {0: slot}, {0: "m"}, steps=False)["woken"] == 1
     assert slot.signals == [signal.SIGUSR1]
+    counts.clear()
+    assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 1
 
 
 class SimulatedClock:
@@ -626,17 +629,35 @@ class SimulatedStop:
 
 
 def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, clock: SimulatedClock, *,
-                    span: float, slot: Callable[[float], None] | None = None) -> list[tuple[float, bool]]:
+                    span: float, slot: Callable[[float], None] | None = None,
+                    github: Callable[[str, str, dict[str, Any] | None], object] | None = None,
+                    rests: list[tuple[float, bool, frozenset[str], int]] | None = None,
+                    runner: dict[str, object] | None = None) -> list[tuple[float, bool]]:
     """Run the real serve loop and tick over `span` simulated seconds against `ledger`, with intake
-    admitting nothing, and return each pass's simulated time and whether it ran the tick steps. A
-    woken slot runs `slot` at the simulated time it was woken."""
-    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
+    admitting nothing, and return each ledger pass's simulated time and whether it ran the tick
+    steps. A woken slot runs `slot` at the simulated time it was woken. `github` answers serve's
+    own GitHub reads (none answer without it); each pass at rest is added to `rests` with whether
+    it was the idle tick, the tick steps it ran, and the ledger connections it opened."""
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state"), "runner": runner or RUNNER})
     passes: list[tuple[float, bool]] = []
     tick = host.tick
+    opened = [0]
+    cursor = ledger._cursor  # pyright: ignore[reportPrivateUsage]
 
-    def recorded(*args: Any, steps: bool = True) -> dict[str, Any]:
-        passes.append((clock.time(), steps))
-        return tick(*args, steps=steps)
+    def counted() -> Any:
+        opened[0] += 1
+        return cursor()
+
+    monkeypatch.setattr(ledger, "_cursor", counted)
+
+    def recorded(*args: Any, steps: bool = True, **kwargs: Any) -> dict[str, Any]:
+        before = opened[0]
+        report = tick(*args, steps=steps, **kwargs)
+        if kwargs.get("resting") is None:
+            passes.append((clock.time(), steps))
+        elif rests is not None:
+            rests.append((clock.time(), steps, frozenset(kwargs["resting"]), opened[0] - before))
+        return report
 
     class WokenSlot(FakeSlot):
         def send_signal(self, sig: int, /) -> None:
@@ -654,7 +675,8 @@ def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Led
     monkeypatch.setattr(host, "tick", recorded)
     monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: github)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "repo_transport", lambda _config, _repo: github)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     assert host.serve(path, spawn=cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)) == 0
     return passes
@@ -785,8 +807,9 @@ def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
     """2026-12-22: a pull request's checks went red at 19:03Z, Praxis read it at 19:30Z and
     redrafted at 20:00Z: every step after drafting waited for serve's 30-minute tick. While a pull
-    request awaits GitHub, serve passes every `IN_FLIGHT_SECONDS` and wakes the slots, whose pass
-    reads it (`Runner.reconcile`); the red check is needs_fix, for the next pass to requeue."""
+    request awaits GitHub that serve cannot read on GitHub alone (here no GitHub answers), serve
+    passes every `IN_FLIGHT_SECONDS` and wakes a slot, whose pass reads it (`Runner.reconcile`); the
+    red check is needs_fix, for the next pass to requeue."""
     waiting(ledger)
     clock = SimulatedClock(step=5)  # the serve loop rests five simulated seconds
     red_at = clock.now + 300  # the checks go red five simulated minutes in
@@ -824,6 +847,126 @@ def test_an_idle_queue_is_not_polled_faster_than_the_idle_tick(
     assert len({at // host.TICK_SECONDS for at, _ in passes}) == len(passes)
 
 
+class QuietGitHub:
+    """GitHub as serve's look at rest reads it: the tracker's ready listing and one pull request with
+    its head's checks. A ready issue is listed from `issue_at`; the pull request merges at `merged_at`."""
+
+    def __init__(self, clock: SimulatedClock, *, issue_at: float = float("inf"),
+                 merged_at: float = float("inf")) -> None:
+        self.clock, self.issue_at, self.merged_at = clock, issue_at, merged_at
+
+    def __call__(self, _method: str, path: str, _body: dict[str, Any] | None) -> object:
+        now = self.clock.time()
+        if "/issues?" in path:
+            return [{"number": 9, "state": "open", "updated_at": "t", "labels": [{"name": "ready"}]}
+                    ] if "page=1" in path and now >= self.issue_at else []
+        if "/check-runs" in path:
+            return {"check_runs": [{"name": "tests", "status": "completed", "conclusion": "success"}]}
+        if path.endswith("/status"):
+            return {"state": "success"}
+        merged = now >= self.merged_at
+        return {"state": "closed" if merged else "open", "merged": merged, "mergeable_state": "blocked",
+                "head": {"sha": "a" * 40}}
+
+
+def test_an_idle_tick_with_no_ready_issue_makes_no_ledger_call(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """2026-12-24: the ledger database suspends after minutes without a query, and every idle tick
+    queried it, so it never slept. After one ledger pass finds nothing to do, serve asks GitHub alone
+    whether a ready issue arrived, every quiet check and on each idle tick, and opens no ledger
+    connection while none has; the idle tick still runs the alert intake, which needs no ledger."""
+    clock = SimulatedClock(step=10)
+    rests: list[tuple[float, bool, frozenset[str], int]] = []
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=3 * host.TICK_SECONDS,
+                             github=QuietGitHub(clock), rests=rests)
+    assert len(passes) == 1 and passes[0][1]  # the first tick after a start always reads the ledger
+    assert rests and all(calls == 0 for *_, calls in rests)
+    assert {steps for _, full, steps, _ in rests if full} == {host.RESTING_STEPS}
+    gaps = [later - earlier for (earlier, *_), (later, *_) in itertools.pairwise(rests)]
+    assert max(gaps) <= host.QUIET_CHECK_SECONDS + clock.step
+    record = json.loads(host.serve_record(host.load(tmp_path / "config.yaml")).read_text())
+    assert record["quiet_since"] is not None
+
+
+def test_a_ready_issue_is_picked_up_by_the_quiet_check_before_the_next_tick(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """A newly labelled issue (an alert's issue, most often) ends the rest at the next quiet check,
+    whose ledger pass runs intake at once rather than on the idle tick's grid."""
+    clock = SimulatedClock(step=10)
+    arrives = clock.now + 600
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=900,
+                             github=QuietGitHub(clock, issue_at=arrives))
+    taken = [at for at, _ in passes if at >= arrives]
+    assert taken and not any(steps for at, steps in passes if at >= arrives)
+    assert taken[0] - arrives <= host.QUIET_CHECK_SECONDS + clock.step
+
+
+def test_a_ready_issue_on_the_tracker_ends_quiet_and_runs_intake(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """A rest never outlives a change to the ready listing, and a GitHub read that fails is a change:
+    unknown runs the ledger pass, never a silent skip."""
+    config = host.load(write(tmp_path, CONFIG))
+    clock = SimulatedClock(step=10)
+    github = QuietGitHub(clock)
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: github)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    watch = host.Watch(listing=(), prints=())
+    assert watch.unchanged(config)
+    github.issue_at = clock.now
+    assert not watch.unchanged(config)
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    assert not host.Watch(listing=(), prints=()).unchanged(config)
+    assert not host.Watch().unchanged(config)  # nothing seen yet is no rest
+
+
+def test_the_first_tick_of_a_sweep_day_measures_even_when_quiet(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """A quiet day still closes: the first idle tick of a new sweep day runs the measurement step,
+    so day rows close and daily alarms can fire, and no other quiet tick does."""
+    clock = SimulatedClock(step=10)
+    boundary = (int(clock.now) // 3600 + 1) % 24  # the hour the second idle tick after the start opens
+    rests: list[tuple[float, bool, frozenset[str], int]] = []
+    serve_simulated(tmp_path, monkeypatch, ledger, clock, span=3 * host.TICK_SECONDS,
+                    github=QuietGitHub(clock), rests=rests,
+                    runner={**RUNNER, "sweep_day": {"timezone_name": "UTC", "start_hour": boundary}})
+    measured = [at for at, full, steps, _ in rests if full and "metrics" in steps]
+    assert len(measured) == 1
+    assert datetime.fromtimestamp(measured[0], UTC).hour == boundary
+
+
+def test_a_waiting_pull_request_that_did_not_change_makes_no_ledger_call(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """2026-12-24: a pull request held for a person's approval kept serve passing every 90 seconds,
+    each pass reading the ledger and waking slots. Once a slot has read it, serve looks at GitHub
+    alone, backing off toward the idle tick, and opens no ledger connection while it is unchanged."""
+    waiting(ledger)
+    clock = SimulatedClock(step=10)
+    rests: list[tuple[float, bool, frozenset[str], int]] = []
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=3 * host.TICK_SECONDS,
+                             github=QuietGitHub(clock), rests=rests)
+    assert len(passes) == 2  # the start's pass wakes a slot to read it; the next finds it unchanged
+    assert rests and all(calls == 0 for *_, calls in rests)
+    looks = [at for at, full, *_ in rests if not full]
+    gaps = [later - earlier for earlier, later in itertools.pairwise(looks)]
+    assert len(gaps) >= 2
+    assert all(later >= 2 * earlier - clock.step for earlier, later in itertools.pairwise(gaps))
+
+
+def test_a_merged_waiting_pull_request_wakes_one_slot(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """When GitHub shows the waiting pull request changed, serve's next pass reads the ledger and
+    wakes exactly one of the idle slots, whose pass settles it (`Runner.reconcile`)."""
+    waiting(ledger)
+    clock = SimulatedClock(step=10)
+    merged_at = clock.now + 700
+    woken: list[float] = []
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=1500, slot=woken.append,
+                             github=QuietGitHub(clock, merged_at=merged_at),
+                             runner={**RUNNER, "slots": {"m": 3}})
+    changed = next(at for at, _ in passes if at >= merged_at)
+    assert woken.count(changed) == 1
+    assert woken.count(passes[0][0]) == 3  # the start's idle tick wakes every slot
+
+
 def test_the_in_flight_cadence_stretches_to_keep_github_calls_within_the_hourly_budget(
         tmp_path: Path) -> None:
     """A pass reads every pull request awaiting GitHub, so a long queue of them at the in-flight
@@ -848,8 +991,28 @@ def test_the_in_flight_cadence_stretches_to_keep_github_calls_within_the_hourly_
         host.load(write(tmp_path, {**CONFIG, "cadence": {"in_flight_seconds": 10}}))
 
 
+def test_passes_back_off_while_only_pull_requests_await(tmp_path: Path) -> None:
+    """2026-12-24: a pull request held for a person's approval sat at pending_merge for hours while
+    serve passed every 90 seconds, each pass waking slots that found nothing to claim. While only
+    pull requests await GitHub each pass doubles the interval, up to the idle tick; anything working,
+    requeued or newly claimable returns to the in-flight cadence at once."""
+    config = host.load(write(tmp_path, CONFIG))
+    only_pulls = {"working": 0, "awaiting_github": 1}
+    seconds: list[float] = []
+    previous: float | None = None
+    for _ in range(7):
+        previous = host.pass_seconds(config, only_pulls, previous)
+        assert previous is not None
+        seconds.append(previous)
+    assert seconds == [90, 180, 360, 720, 1440, host.TICK_SECONDS, host.TICK_SECONDS]
+    for arrived in ({"working": 1}, {"requeued": 1}, {"admitted": 1}, {"refreshed": 2}, {"settling": True}):
+        reset = host.pass_seconds(config, {**only_pulls, **arrived}, host.TICK_SECONDS)
+        assert reset == host.IN_FLIGHT_SECONDS
+    assert host.pass_seconds(config, {"working": 0, "awaiting_github": 0}, host.TICK_SECONDS) is None
+
+
 def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger) -> None:
-    """Serve wakes every idle slot while a pull request awaits GitHub; without a shared read stamp
+    """Serve wakes every slot when work arrives, and each slot's pass reads; without a shared read stamp
     each woken slot read every pending pull request, multiplying GitHub calls by the slot count."""
     waiting(ledger)
     reads: list[int] = []
@@ -865,7 +1028,8 @@ def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger)
         to_jsonb(now() - make_interval(secs => %s)))""", (run.READ_AGAIN_SECONDS + 1,))
     ledger.settle_merges(inspect, read_again_seconds=run.READ_AGAIN_SECONDS)
     assert reads == [7, 7]
-    assert ledger.in_flight() == {"working": 0, "awaiting_github": 1}
+    assert ledger.in_flight() == {"working": 0, "awaiting_github": 1,
+                                  "pulls": [["example/project", 1, "example/project", 7, "a" * 40]]}
 
 
 def test_an_idle_slot_rests_until_woken_and_a_failed_pass_does_not_end_it() -> None:
@@ -1249,6 +1413,24 @@ def test_one_stalled_slot_among_passing_ones_or_another_lanes_record_makes_the_h
     host.slot_record(config, slot=1, lane="r", serve=os.getpid(), pid=next(FakeSlot.pids), passed=True,
                      now=now)
     assert not host.health(config, now=now)["slots"][1]["passed"]
+
+
+def test_an_asleep_praxis_is_healthy_without_slot_passes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Asleep, serve wakes no slot (`host.Watch`), so no slot passes while nothing is wrong; health
+    reports the state and owes slot passes only while awake, where a stalled slot still fails."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    now = written["at"]
+    window = host.TICK_SECONDS + config["runner"]["lease_seconds"] + host.FRESH_SECONDS
+    run_slot(config, 0, passed=True, now=now)
+    later = now + 3 * window
+    write_serve(config, at=later, progress_at=later)
+    awake = host.health(config, now=later)
+    assert awake["state"] == "awake" and not awake["healthy"] and "passed false" in awake["reason"]
+    record = json.loads(host.serve_record(config).read_text())
+    host.serve_record(config).write_text(json.dumps({**record, "quiet_since": now + 60}))
+    asleep = host.health(config, now=later)
+    assert asleep["state"] == "asleep" and asleep["healthy"]
 
 
 def test_an_unhealthy_beat_names_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

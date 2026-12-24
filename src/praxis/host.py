@@ -6,13 +6,16 @@ deployment fact once. The runner and its native adapters read the rendered runti
 (`runtime`); a hook is this command again, so no host script beside the package is needed.
 
 `serve` is the always-on service: one worker process per configured slot (`work`) and one tick that
-runs tracker intake and wakes idle slots only when intake left them work or a pull request awaits
-GitHub. Each loop it rewrites its serve record; `beat` (run by the operator's scheduler) sends the
-heartbeat only while `health` holds (live loop, recent intake, a recent completed pass on every
-slot), so any stop shows as the alarm's gap. The tick is the ledger's one rhythm: an idle slot
-makes no database contact of its own, so a scale-to-zero database sleeps between idle ticks. While
-work is in flight serve also passes between ticks (`pass_seconds`), so a red check, a merge or a
-requeue is acted on within minutes rather than at the next tick.
+runs tracker intake and wakes idle slots only when intake left them work, or one slot when a waiting
+pull request changed on GitHub. Each loop it rewrites its serve record; `beat` (run by the
+operator's scheduler) sends the heartbeat only while `health` holds (live loop, recent intake, a
+recent completed pass on every slot), so any stop shows as the alarm's gap. An idle slot makes no
+database contact of its own: it rests until serve wakes it. While work is in flight serve also
+passes between ticks (`pass_seconds`), so a red check, a merge or a requeue is acted on within
+minutes rather than at the next tick. Once a ledger pass leaves nothing to do but wait on GitHub,
+serve rests (`Watch`): it asks GitHub alone, every quiet check and on each idle tick, whether the
+ready listing or a waiting pull request changed, and touches the ledger only when one did, so a
+scale-to-zero ledger database sleeps for as long as Praxis has no work.
 """
 from __future__ import annotations
 
@@ -32,10 +35,10 @@ import threading
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, redirect_stderr, suppress
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
@@ -81,7 +84,6 @@ from praxis.process import (
     masked,
     memory_room,
     release_tools,
-    seconds_until_tick,
     start_workers,
     wake_workers,
     work,
@@ -142,6 +144,12 @@ TICK_SECONDS = 1800
 #: a fifth of a GitHub App installation's floor of 5,000.
 IN_FLIGHT_SECONDS = 90
 GITHUB_CALLS_PER_HOUR = 1000
+#: How often serve, while the ledger rests (`Watch`), asks GitHub alone whether work arrived: a newly
+#: labelled issue is taken within about two minutes, and the ledger database is never woken to learn
+#: that nothing did.
+QUIET_CHECK_SECONDS = 120
+#: The tick steps that make no ledger call, run on the idle tick while the ledger rests.
+RESTING_STEPS = frozenset({"alert_intake"})
 #: GitHub calls one pass makes beyond those per route: the ready listing (one page per 100 issues).
 PASS_CALLS = 1
 #: GitHub calls one read of a pending pull request makes at most (`adapters.GitAdapters.state`): the
@@ -750,9 +758,12 @@ def pass_seconds(config: HostConfigSpec, report: Mapping[str, Any], previous: fl
     """Pure. Seconds from a serve pass that reported `report` to the next: None while nothing is in
     flight (no item working or awaiting GitHub, none requeued), so only the idle tick passes; else
     the in-flight cadence, stretched so the pass's GitHub calls (the ready listing, a base read per
-    route, `PULL_READ_CALLS` per pull request awaiting GitHub) stay within the hourly budget, and
-    never past the idle tick. A pass that could not count its items in flight keeps `previous`:
-    unknown is neither idle nor busy."""
+    route, `PULL_READ_CALLS` per pull request awaiting GitHub) stay within the hourly budget. While
+    only pull requests await GitHub (none working, nothing requeued or newly claimable, no slot just
+    woken to settle one: `settling`), a wait a person may hold for hours, each pass doubles
+    `previous` (exponential backoff polling); anything working or arriving returns to the in-flight
+    cadence. Never past the idle tick. A pass that could not count its items in flight keeps
+    `previous`: unknown is neither idle nor busy."""
     counts = [report.get(key) for key in ("working", "awaiting_github")]
     if any(type(count) is not int for count in counts):
         return previous
@@ -760,19 +771,120 @@ def pass_seconds(config: HostConfigSpec, report: Mapping[str, Any], previous: fl
     requeued = report.get("requeued")
     if not (working or awaiting or (type(requeued) is int and requeued)):
         return None
+    arrived = report.get("settling") is True or any(
+        type(count := report.get(key)) is int and count for key in READY_COUNTS)
     cadence = config.get("cadence", {})
     calls = PASS_CALLS + len(config["routes"]) + PULL_READ_CALLS * awaiting
     budgeted = calls * 3600 / cadence.get("github_calls_per_hour", GITHUB_CALLS_PER_HOUR)
-    return float(min(max(cadence.get("in_flight_seconds", IN_FLIGHT_SECONDS), budgeted), TICK_SECONDS))
+    seconds = max(cadence.get("in_flight_seconds", IN_FLIGHT_SECONDS), budgeted)
+    if not (working or arrived) and previous is not None:
+        seconds = max(seconds, 2 * previous)
+    return float(min(seconds, TICK_SECONDS))
+
+
+def resting_seconds(config: HostConfigSpec, pulls: int, previous: float | None) -> float:
+    """Pure. Seconds to the next GitHub-only look while the ledger rests (`Watch`): the quiet check
+    when no pull request waits, else `pass_seconds`'s backoff for pull requests alone."""
+    if not pulls:
+        return float(config.get("cadence", {}).get("quiet_check_seconds", QUIET_CHECK_SECONDS))
+    return cast(float, pass_seconds(config, {"working": 0, "awaiting_github": pulls}, previous))
+
+
+def at_rest(report: Mapping[str, Any]) -> bool:
+    """Pure. Whether a ledger pass left nothing for the ledger to do until GitHub changes: it
+    succeeded, nothing is working, nothing arrived or was requeued, no agent job or stop notice
+    waits, no slot was just woken to settle a pull request (`settling`: the next pass counts what it
+    did), and everything awaiting GitHub is a pull request serve watches (`watched`)."""
+    return (report.get("outcome") == "ok" and report.get("working") == 0 and report.get("settling") is False
+            and type(report.get("watched")) is int and report.get("awaiting_github") == report["watched"]
+            and not any(report.get(key) for key in (*READY_COUNTS, "agent jobs queued",
+                                                     intake.STOP_NOTICE_FAILED, intake.TRACKER_UNREADABLE)))
+
+
+def listing_print(transport: github.Transport, tracker: str, label: str) -> tuple[tuple[int, str], ...]:
+    """The ready listing intake reads (`github.issues_with_label`), as each issue's number and when
+    it last changed: a labelled, relabelled or edited issue changes it."""
+    return tuple(sorted((int(issue["number"]), str(issue.get("updated_at")))
+                        for issue in github.issues_with_label(transport, tracker, label)))
+
+
+def pull_print(transport: github.Transport, repo: str, pull: int, head: str) -> tuple[object, ...]:
+    """What a settle reads of a waiting pull request (`Runner.reconcile`), as GitHub reports it: its
+    state, merge, head and mergeability, and its recorded head's check runs and combined status."""
+    def read(path: str) -> dict[str, Any]:
+        answer = transport("GET", f"/repos/{repo}/{path}", None)
+        if not isinstance(answer, dict):
+            raise github.GitHubError("invalid pull request read")
+        return cast(dict[str, Any], answer)
+
+    found, runs = read(f"pulls/{pull}"), read(f"commits/{head}/check-runs?per_page=100")
+    status = read(f"commits/{head}/status")
+    listed = cast(list[object], runs.get("check_runs") or [])
+    rows = [cast(dict[str, Any], run) for run in listed if isinstance(run, dict)]
+    checks = sorted((str(run.get("name")), str(run.get("status")), str(run.get("conclusion")))
+                    for run in rows)
+    source = found.get("head")
+    return (repo, pull, found.get("state"), found.get("merged"), found.get("mergeable_state"),
+            cast(dict[str, Any], source).get("sha") if isinstance(source, dict) else None,
+            tuple(checks), status.get("state"))
+
+
+@dataclass
+class Watch:
+    """Serve's view of GitHub while the ledger rests, so an idle Praxis makes no ledger call: the
+    ready listing read before the last ledger pass, each pull request that pass left waiting with
+    GitHub's state of it, and that state when a slot was last woken to settle it. A ledger pass
+    reads them (`tick`); while `at_rest` holds, a look at GitHub alone (`unchanged`) stands in for
+    the next pass until any of them changes. Any read that fails is a change: an unknown is a pass."""
+    listing: tuple[tuple[int, str], ...] | None = None
+    pulls: tuple[tuple[Any, ...], ...] = ()
+    prints: tuple[tuple[object, ...], ...] | None = None
+    settled: tuple[tuple[object, ...], ...] | None = None
+    since: float | None = None
+
+    def read_listing(self, config: HostConfigSpec) -> tuple[tuple[int, str], ...] | None:
+        try:
+            return listing_print(tracker_transport(config), config["tracker"],
+                                 config["intake"]["ready_label"])
+        except Exception:  # noqa: BLE001 - unreadable is a change, so the ledger pass runs.
+            return None
+
+    def read_pulls(self, config: HostConfigSpec,
+                   pulls: Sequence[Sequence[Any]]) -> tuple[tuple[object, ...], ...] | None:
+        """Each waiting pull request's `pull_print`; None when any is unreadable or has no pull
+        number or head recorded: unknown is a change, so a slot settles them."""
+        if any(type(pull) is not int or not isinstance(head, str) for *_, pull, head in pulls):
+            return None
+        try:
+            return tuple(pull_print(repo_transport(config, repo), repo, pull, head)
+                         for _issue_repo, _issue, repo, pull, head in pulls)
+        except Exception:  # noqa: BLE001 - unreadable is a change, so a slot settles them.
+            return None
+
+    def unchanged(self, config: HostConfigSpec) -> bool:
+        """Whether GitHub still shows what the last ledger pass left: the same ready listing and the
+        same state of every waiting pull request."""
+        return (self.listing is not None and self.read_listing(config) == self.listing
+                and self.read_pulls(config, self.pulls) == self.prints)
+
+    def busy(self, config: HostConfigSpec) -> bool:
+        """Whether the listing holds an issue other than a waiting pull request's, which intake may
+        act on by time alone (a retry's backoff, a blocker closed), so the idle tick gives it intake."""
+        tracker = issue_spec.tracker_key(config["tracker"])
+        waiting = {issue for issue_repo, issue, *_ in self.pulls if issue_repo == tracker}
+        return any(number not in waiting for number, _ in self.listing or ())
+
+
 
 
 def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[int, WorkerProcess],
-         lanes: dict[int, str], *, steps: bool = True) -> dict[str, Any]:
-    """Admit and requeue from the tracker, count the items in flight (`Ledger.in_flight`) and wake
-    the slots when intake left them claimable work or a pull request awaits GitHub (each slot's pass
-    reads it first, `Runner.reconcile`); then, with `steps` (the idle tick, not a pass between
-    ticks), each registered tick step (`STEPS`). Each step's failure is its own report and log
-    line, so one failed step never hides the next."""
+         lanes: dict[int, str], *, steps: bool = True, watch: Watch | None = None,
+         resting: Collection[str] | None = None) -> dict[str, Any]:
+    """Admit and requeue from the tracker, count the items in flight (`Ledger.in_flight`) and wake the
+    slots when intake left them claimable work, or one slot when a pull request awaits GitHub (any
+    slot's pass reads them all first, `Runner.reconcile`; `wake_workers`); then, with `steps` (the
+    idle tick, not a pass between ticks), each registered tick step (`STEPS`). Each step's failure
+    is its own report and log line, so one failed step never hides the next."""
     ledger = Ledger(os.environ[DSN_ENV], calendar=SweepCalendar(**document["sweep_day"]))
     now = datetime.now(UTC)
     run_id = f"praxis-tick:{now:%Y%m%dT%H%M}"
@@ -806,22 +918,34 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
                                     {f"intake.{intake.STOPPED}": dict(stopped)}, alert_transport())
 
         settings = replace(intake_config(config, classify), page=page if measured is not None else None)
+        listing = watch.read_listing(config) if watch else None  # before intake: what arrives later is new
         counts = intake.intake(settings, ledger, tracker_transport(config), environment=environment(config))
         flight = ledger.in_flight()
-        counts = {**counts, **flight}
-        ready = any(counts.get(name) for name in READY_COUNTS) or bool(flight["awaiting_github"])
-        woken = wake_workers(processes, lanes, ready=ready,
+        pulls = tuple(tuple(row) for row in flight.pop("pulls"))
+        prints = watch.read_pulls(config, pulls) if watch else None
+        # A slot settles the waiting pull requests only when GitHub's state of them moved since a
+        # slot last read them; else the ledger already holds what GitHub says.
+        moved = watch is None or prints is None or prints != watch.settled
+        settling = bool(flight["awaiting_github"]) and moved
+        counts = {**counts, **flight, "watched": len(prints or ()), "settling": settling}
+        woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
                              agent_jobs=bool(counts.get("agent jobs queued")),
+                             awaiting_github=settling, every=steps,
                              agent_lanes=document.get("agent_lanes") or [],
                              drafts=lambda lane: drafts(document, lane))
+        if watch is not None:
+            watch.listing, watch.pulls, watch.prints = listing, pulls, prints
+            if woken or not flight["awaiting_github"]:
+                watch.settled = prints
         return {**counts, "woken": woken}
 
-    step("intake", admit)
+    if resting is None:
+        step("intake", admit)
     for registered in STEPS.values() if steps else ():
-        if registered.scope == "tick":
+        if registered.scope == "tick" and (resting is None or registered.key in resting):
             context = argparse.Namespace(tick=Tick(now, ledger, dict(reports)))
             step(registered.key, lambda run=registered.run, context=context: run(config, context))
-    return {**reports.pop("intake"), **reports}
+    return {**reports.pop("intake", {"outcome": "ok", "resting": True}), **reports}
 
 
 def meters(config: HostConfigSpec, now: datetime | None = None) -> dict[str, Any]:
@@ -991,9 +1115,11 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     Progress (default; the paging signal): `live` (the serve loop ran within FRESH_SECONDS and no
     tick has run past TICK_DEADLINE_SECONDS),
     `progress` (an intake tick succeeded within PROGRESS_SECONDS) and `passed` (every configured
-    slot completed a pass within a tick plus a lease) and `drained` (no gate run record has waited in
-    the spool longer than that window). A started worker never counts, so restart
-    churn of a slot, or of serve itself, stops the heartbeat. Readiness (`ready`, deploy only):
+    slot completed a pass within a tick plus a lease, owed only while `awake`: `asleep`, serve rests
+    (`quiet_since`) and wakes no slot, so its live loop and quiet checks are the progress) and
+    `drained` (no gate run record has waited in the spool longer than that window); `state` names
+    which. A started worker never counts, so restart churn of a slot, or of serve itself, stops the
+    heartbeat. Readiness (`ready`, deploy only):
     `live` and `started` (every configured slot has a running worker of this generation), so a
     fresh install deploys before its first pass. Both modes also need `credential_helpers` empty: no
     routed checkout whose Git credential helper serve found unrunnable (`heal_helpers`). Unreadable
@@ -1016,8 +1142,11 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
                 "credential_helpers": None, "reason": "no readable serve record"}
     progress = fresh(progress_at, now, PROGRESS_SECONDS)
     window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
+    # Asleep (`Watch`: serve rests and wakes no slot), no slot passes, so none is owed one.
+    state = "asleep" if isinstance(written.get("quiet_since"), (int, float)) else "awake"
     slots = [slot_view(config, slot, pid, now, window) for slot in configured]
-    started, passed = all(slot["started"] for slot in slots), all(slot["passed"] for slot in slots)
+    started = all(slot["started"] for slot in slots)
+    passed = state == "asleep" or all(slot["passed"] for slot in slots)
     # Stranded telemetry: every pass that ran the gate, and every claim, drains the spool, and a
     # passing slot passes within `window`, so a file older than it is one no drain stored.
     backlog = sandbox.backlog(Path(config["state_root"]) / GATE_RUNS, now)
@@ -1031,7 +1160,7 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
         failing.append(f"started false: {not_started}")
     if not ready and not progress:
         failing.append(f"progress false: {intake_age(progress_at, now, written)}")
-    if not ready and (not_passed := idle(slots, "passed", now, window)):
+    if not ready and not passed and (not_passed := idle(slots, "passed", now, window)):
         failing.append(f"passed false: {not_passed}")
     if not ready and not drained:
         failing.append(f"drained false: oldest gate-run spool file {backlog.oldest_seconds or 0:.0f}s old")
@@ -1040,7 +1169,7 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
         failing.append("credential_helpers: " + "; ".join(named))
     return {"mode": mode, "healthy": working and not refused, "reason": "; ".join(failing) or None,
             "credential_helpers": refused, "version": praxis.__version__,
-            "pid": pid, "release": written.get("release"), "live": live, "progress": progress,
+            "pid": pid, "release": written.get("release"), "state": state, "live": live, "progress": progress,
             "started": started, "passed": passed,
             "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0),
             "drained": drained, "spool_files": backlog.files,
@@ -1185,6 +1314,8 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     last_tick, outcome = -1.0, "not run"
     interval: float | None = None
     next_pass: float | None = None
+    watch = Watch()
+    measured_day: date | None = None  # the sweep day the last `metrics` step measured
     progress_at: float | None = None
     failed_ticks = 0
     workers: list[dict[str, Any]] = []
@@ -1199,6 +1330,8 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                                "held": held, "tick": int(last_tick), "tick_outcome": outcome,
                                "tick_started_at": tick_started_at, "progress_at": progress_at,
                                "failed_ticks": failed_ticks, "draining": False, "next_pass_at": next_pass,
+                               "pass_seconds": interval, "quiet_since": watch.since,
+                               "state": "awake" if watch.since is None else "asleep",
                                "credential_helpers": helpers})
 
     try:
@@ -1221,11 +1354,24 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                 if full:
                     helpers = heal_helpers(config)
                 snapshot(config, lanes, held, tick_started_at=time.time())
+                day = SweepCalendar(**document["sweep_day"]).day(datetime.fromtimestamp(now, UTC))
+                # At rest, GitHub alone is asked whether anything changed; only a change (or an idle
+                # tick with a listed issue intake may act on by time) reaches the ledger.
+                resting = (watch.since is not None and not (full and watch.busy(config))
+                           and watch.unchanged(config))
+                if not resting:
+                    watch.since = None
                 try:
                     # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
                     with beating(written, LOOP_SECONDS):
-                        report = tick(config, document, processes, lanes, steps=full)
-                    outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
+                        report = tick(config, document, processes, lanes, steps=full, watch=watch,
+                                      resting=None if not resting else
+                                      RESTING_STEPS | {"metrics"} if day != measured_day else RESTING_STEPS)
+                    if full:
+                        measured_day = day
+                    outcome = (f"quiet since {watch.since:.0f}: ready listing and waiting pull requests"
+                               " unchanged; ledger untouched" if resting else f"{report['outcome']}")
+                    outcome += ": " + json.dumps(report, sort_keys=True)
                 except Exception as exc:
                     trace = masked("".join(traceback.format_exception(exc)))
                     logging.getLogger(__name__).exception(
@@ -1236,9 +1382,14 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                     progress_at, failed_ticks = time.time(), 0
                 else:
                     failed_ticks += 1
-                interval = pass_seconds(config, report, interval)
+                if resting or (at_rest(report) and watch.listing is not None):
+                    watch.since = watch.since or time.time()
+                    interval = resting_seconds(config, len(watch.pulls), interval)
+                else:
+                    interval = pass_seconds(config, report, interval)
                 next_pass = None if interval is None else time.time() + interval
-                log(f"praxis-tick:{int(grid)}" if full else f"praxis-pass:{int(now)}", "intake", outcome,
+                log(f"praxis-tick:{int(grid)}" if full else f"praxis-pass:{int(now)}", "intake",
+                    f"{outcome}; next pass in {'tick' if interval is None else f'{interval:.0f}s'}",
                     "praxis-serve")
                 if full:
                     last_tick = grid
@@ -1353,8 +1504,8 @@ def cycle(path: Path, lane: str) -> str | tuple[str, float]:
 
 
 def work_slot(path: Path, lane: str, slot: int) -> int:
-    """One slot: claim passes until SIGTERM, resting until SIGUSR1 (the tick's wake) or the next
-    tick boundary whenever the queue gave it nothing."""
+    """One slot: claim passes until SIGTERM, resting until SIGUSR1 (serve's wake, `wake_workers`)
+    whenever the queue gave it nothing."""
     config = load(path)
     os.environ[DSN_ENV] = dsn(config)
     signal.signal(signal.SIGTERM, lambda _signum, _frame: (STOP.set(), WAKE.set()))
@@ -1368,9 +1519,7 @@ def work_slot(path: Path, lane: str, slot: int) -> int:
         log(f"praxis-work:{lane}:{os.getpid()}", "pass", outcome + (f": {fields['error']}" if fields else ""),
             "praxis-" + lane)
 
-    work(lambda: cycle(path, lane), lane=lane, stop=STOP.is_set, clear=WAKE.clear, log=passed,
-         wait=lambda seconds: WAKE.wait(seconds_until_tick(time.time(), TICK_SECONDS) if seconds is None
-                                        else seconds))
+    work(lambda: cycle(path, lane), lane=lane, stop=STOP.is_set, clear=WAKE.clear, log=passed, wait=WAKE.wait)
     return 0
 
 
