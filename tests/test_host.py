@@ -1813,6 +1813,9 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
     assert not current.is_symlink()
     assert host.main(["--config", str(path), "qualify"]) == 0
     assert json.loads(capsys.readouterr().out) == {"qualified": True, "missing": []}
+    assert installed == []  # qualify writes nothing outside the host: a rehearsal runs it
+    assert host.main(["--config", str(path), "migrate"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"migrated": True}
     assert installed == ["console_test"]
 
     old_bin = current / "venv" / "bin"

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.metadata
 import json
 import re
 import subprocess
@@ -11,7 +10,7 @@ import time
 from email.message import Message
 from email.parser import BytesParser
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from zipfile import ZipFile
 
 MANIFEST = "praxis-wheel.json"
@@ -33,10 +32,6 @@ def releases(metadata: Message) -> str:
     ):
         raise ValueError("the wheel declares no GitHub Repository URL")
     return repositories[0] + "/releases/download"
-
-
-def installed_releases() -> str:
-    return releases(cast(Message, importlib.metadata.metadata("praxis-sweep")))
 
 
 def ensure_version_anchor() -> None:

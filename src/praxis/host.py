@@ -91,13 +91,11 @@ from praxis.process import (
 from praxis.process import credential_helper as helper_value
 from praxis.records import (
     HOST_CONFIG,
-    PINNED_CONFIG,
     PUSH_MODE,
     ROUTE_SETTINGS,
     SCHEMAS,
     TRACKER_MODE,
     CycleReport,
-    DeployRelease,
     GateHost,
     HostConfigSpec,
     app_grants,
@@ -192,17 +190,8 @@ WAKE = threading.Event()
 def load(path: Path) -> HostConfigSpec:
     """The validated host configuration at `path` (YAML or JSON), or a ValueError naming each
     failed field. A key the record does not declare, or one a mapping repeats, refuses the file.
-    The one reader of the host configuration file, beside `pin`."""
+    The one reader of the host configuration file."""
     return validated(HOST_CONFIG, parsed(path))
-
-
-def pin(path: Path) -> DeployRelease:
-    """The Praxis pin (`deploy.release`) of the host configuration at `path`, or a ValueError naming
-    each failed field. The running deployer reads a fetched configuration only through this: the
-    pin's own fields are strict, and any other key, known to this release or not, is ignored
-    (`records.PinnedConfig`), so a newer or older release's configuration never blocks the deploy
-    that installs it. The candidate release validates the whole file (`config check`, `qualify`)."""
-    return validated(PINNED_CONFIG, parsed(path))["deploy"]["release"]
 
 
 def parsed(path: Path) -> object:
@@ -431,7 +420,7 @@ def credential_helper(config: HostConfigSpec) -> str:
     """The Git `credential.helper` value for every checkout: the GitHub App helper by its Git name,
     minting push-mode tokens from the derived grants. Git finds it on the worker's PATH, which leads
     with the running release's scripts (`deploy.units`), so no stored value names a release's
-    virtualenv, which `deploy.prune` removes (2026-12-22: every draft push failed on a pruned one)."""
+    virtualenv, which the deployer prunes (2026-12-22: every draft push failed on a pruned one)."""
     return helper_value(grants_file(config), PUSH_MODE)
 
 
@@ -1620,19 +1609,13 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("beat", help="publish the heartbeat while every slot is progressing")
     steps.add_parser("health", help="whether every slot is progressing (read only)").add_argument(
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
-    steps.add_parser("qualify", help="check this release and install its ledger schema")
+    steps.add_parser("qualify", help="check this release, without a database write")
+    steps.add_parser("migrate", help="install this release's ledger schema (the deploy's last qualification)")
     steps.add_parser("unclaimable",
                      help="count rows a claim would retire, plus stopped and withdrawn rows "
                           "by reason code (read only)")
-    deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
-    deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
-    deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
-    deploy_step.add_argument("--retry", action="store_true",
-                             help="run again now an input whose last attempt failed")
-    deploy_step.add_argument("--alarm", type=Path,
-                             help="with --contract: check this CloudWatch alarm definition (JSON) against it")
-    deploy_step.add_argument("--namespace",
-                             help="with --contract and no --config: the heartbeat_metric namespace")
+    steps.add_parser("deploy", help="write this release's systemd units").add_argument(
+        "--render", type=Path, required=True, help="the directory to write them to")
     for name, step in STEPS.items():
         if step.scope == "tick":
             continue
@@ -1664,12 +1647,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.step == "config" and args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
         return 0
-    if args.step == "deploy" and (args.alarm or args.namespace) and not args.contract:
-        parser.error("--alarm and --namespace apply only to deploy --contract")
-    if args.step == "deploy" and args.namespace:
-        if args.config is not None:  # one home: with a configuration, its heartbeat namespace
-            parser.error("--namespace replaces --config; give one")
-        return deploy.describe(args.namespace, args.alarm)
     if args.config is None:
         parser.error(f"--config or ${CONFIG_ENV} is required")
     path = Path(args.config)
@@ -1695,10 +1672,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(json.dumps(result, sort_keys=True))
         return 0 if result["accepted"] else 1
-    if args.step == "deploy" and args.contract:
-        return deploy.describe(load(path)["heartbeat_metric"]["namespace"], args.alarm)
     if args.step == "deploy":
-        return deploy.main(load(path), render=args.render, retry=args.retry)
+        return deploy.render(load(path), path, args.render)
     if args.step == "serve":
         signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
         return serve(path)
@@ -1729,12 +1704,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.step == "unclaimable":
             result = unclaimable(load(path), path)
         elif args.step == "qualify":
-            config = load(path)
-            result = qualify(config, path)
-            if result["qualified"]:
-                Ledger(dsn(config)).install(console_views_schema=config.get("console_views_schema"))
-            else:  # the refusal by name on stderr, the one stream a deploy's failure carries
+            result = qualify(load(path), path)
+            if not result["qualified"]:  # by name on stderr, the one stream a deploy's failure carries
                 print("qualify refused: " + "; ".join(result["missing"]), file=sys.stderr)
+        elif args.step == "migrate":
+            # The one step of a deploy that changes something outside the host, so the deploy section
+            # lists it last and counts it in `qualify_changes`: a rehearsal leaves it out.
+            config = load(path)
+            Ledger(dsn(config)).install(console_views_schema=config.get("console_views_schema"))
+            result = {"migrated": True}
         else:
             result = STEPS[args.step].run(load(path), args)
             print(json.dumps(result, sort_keys=True))
