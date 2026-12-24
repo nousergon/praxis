@@ -137,12 +137,14 @@ class Declared:
     it configures ruff (`[tool.ruff]`, `ruff.toml` or `.ruff.toml`), the Python it type-checks for
     (`[tool.basedpyright] pythonVersion`, "" for uv's own choice from `requires-python`), and its
     basedpyright configuration (`[tool.basedpyright]`, None when it type-checks with none) with the
-    baseline file that configuration names."""
+    baseline file that configuration names, and the pinned source archive URLs it declares itself
+    (`sources`, `declared_sources`): the hosts the base chose, so only their outage is the host's."""
 
     ruff: bool
     python: str
     types: Json | None = None
     baseline: str = DEFAULT_BASELINE
+    sources: frozenset[str] = frozenset()
 
 
 def declared(base: str) -> Declared:
@@ -162,7 +164,28 @@ def declared(base: str) -> Declared:
     python = (types or {}).get("pythonVersion")
     baseline = (types or {}).get("baselineFile")
     return Declared(ruff="ruff" in tool or bool(files), python=python if isinstance(python, str) else "",
-                    types=types, baseline=baseline if isinstance(baseline, str) else DEFAULT_BASELINE)
+                    types=types, baseline=baseline if isinstance(baseline, str) else DEFAULT_BASELINE,
+                    sources=declared_sources(project))
+
+
+def declared_sources(project: Json) -> frozenset[str]:
+    """Pure. Each direct-reference URL, pin included, a `pyproject.toml` declares anywhere a draft's
+    install reads one (its dependencies, every extra, its build requirements); an entry that is no
+    requirement declares none."""
+    table = cast(Json, project.get("project") or {})
+    extras = cast(Json, table.get("optional-dependencies") or {})
+    texts = [*cast(list[object], table.get("dependencies") or []),
+             *(text for group in extras.values() for text in cast(list[object], group or [])),
+             *cast(list[object], cast(Json, project.get("build-system") or {}).get("requires") or [])]
+    found: set[str] = set()
+    for text in texts:
+        try:
+            url = Requirement(str(text)).url
+        except InvalidRequirement:
+            continue
+        if url:
+            found.add(url)
+    return frozenset(found)
 
 
 def type_checked(paths: Sequence[str], config: Json) -> list[str]:
@@ -704,18 +727,27 @@ def archive_metadata(path: Path) -> Json:
 
 
 def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes],
-               extras: Sequence[str] = ("dev",)) -> tuple[list[str], list[Path]]:
+               extras: Sequence[str] = ("dev",), trusted: frozenset[str] = frozenset(),
+               ) -> tuple[list[str], list[Path]]:
     """What the draft's environment needs, fetched without executing anything: the index
     requirements uv installs as wheels (the draft's dependencies, its `dev` extra, its build
     backend, and each archive's own), and each pinned source archive downloaded into `sources` and
-    checked against its pin, read for its static metadata and walked in turn."""
+    checked against its pin, read for its static metadata and walked in turn.
+
+    Whose a failed fetch is follows where its URL came from, never the error's text: a URL the base
+    declares (`trusted`, `Declared.sources`), pin and all, or one an archive so declared declares in
+    turn, is the base's choice, so its host's outage is the host's (`gate_index_unreachable`). Any
+    other URL the draft added or changed, so whatever stops its fetch (a mistyped host, a 404, a
+    timeout) is the draft's `DependencyRefused`, with the URL and the error, which rerunning the
+    unchanged draft cannot fix (2026-12-24 review: a mistyped host was retried as a host fault)."""
     build = cast(Json, project.get("build-system") or {}).get("requires", ["setuptools>=40.8.0"])
-    pending = [*static_requirements(cast(Json, project.get("project") or {}), extras, "the draft"),
-               *map(requirement, cast(list[object], build))]
+    pending = [(req, req.url in trusted) for req in [
+        *static_requirements(cast(Json, project.get("project") or {}), extras, "the draft"),
+        *map(requirement, cast(list[object], build))]]
     index: dict[str, str] = {}
     archives: dict[str, Path] = {}
     while pending:
-        req = pending.pop(0)
+        req, base = pending.pop(0)
         key = canonicalize_name(req.name)
         if req.url is None:
             index.setdefault(str(req), key)
@@ -724,9 +756,14 @@ def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes],
             continue
         parts = urllib.parse.urlsplit(req.url)
         pin = cast(re.Match[str], PIN.fullmatch(parts.fragment))[1]
+        address = urllib.parse.urlunsplit(parts._replace(fragment=""))
         try:
-            body = get(urllib.parse.urlunsplit(parts._replace(fragment="")))
+            body = get(address)
         except (OSError, ValueError, http.client.HTTPException) as exc:
+            if not base:
+                why = f"{type(exc).__name__}: {exc}"[:300]
+                raise DependencyRefused(f"{req.name}: the source archive the draft declares at {address} "
+                                        f"could not be fetched: {why}") from exc
             raise GateCouldNotRun(f"source archive for {req.name} could not be fetched: {type(exc).__name__}",
                                   "gate_index_unreachable" if unreachable(exc) else "gate_step_failed",
                                   step="tests") from exc
@@ -736,9 +773,10 @@ def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes],
         archives[key] = sources / (Path(parts.path).name or f"{key}.tar.gz")
         archives[key].write_bytes(body)
         metadata = archive_metadata(archives[key])
-        pending += static_requirements(cast(Json, metadata.get("project") or {}), req.extras, req.name)
-        pending += map(requirement, cast(list[object], cast(Json, metadata.get("build-system") or {})
-                                         .get("requires", ["setuptools>=40.8.0"])))
+        pending += [(child, base) for child in [
+            *static_requirements(cast(Json, metadata.get("project") or {}), req.extras, req.name),
+            *map(requirement, cast(list[object], cast(Json, metadata.get("build-system") or {})
+                                   .get("requires", ["setuptools>=40.8.0"])))]]
     return [text for text, key in index.items() if key not in archives], list(archives.values())
 
 
@@ -848,12 +886,13 @@ class GateRunner:
         paths.add(interpreter.resolve().parent.parent)
         return sorted(p for p in paths if not any(p.is_relative_to(d) for d in SYSTEM_DIRS))
 
-    def install(self, venv: Path, python: str, extras: Sequence[str] = DEFAULT_EXTRAS) -> Path:
-        """The draft installed into a new virtualenv at `venv` on the declared `python` ("" for uv's
-        choice); returns its interpreter. Outside the sandbox, with the index and a fixed resolver
+    def install(self, venv: Path, repository: Declared, extras: Sequence[str] = DEFAULT_EXTRAS) -> Path:
+        """The draft installed into a new virtualenv at `venv` on the base's declared Python ("" for
+        uv's choice); returns its interpreter. Outside the sandbox, with the index and a fixed resolver
         configuration (`--no-config`, the operator's index), only what executes nothing: wheels for
         every index requirement (`--no-build`), and each pinned source archive downloaded and
-        hash-checked (`fetch_plan`). Inside it, offline, the archives and the draft are built and
+        hash-checked (`fetch_plan`, which judges a failed fetch by whether the base declares
+        its URL). Inside it, offline, the archives and the draft are built and
         installed. Dependency data the gate will not fetch, or that does not resolve, raises
         `DependencyRefused`; an unreachable index is the host's (`install_failure`); anything else
         that fails is the runner's."""
@@ -862,12 +901,13 @@ class GateRunner:
         except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
             raise GateCouldNotRun("the draft has no readable pyproject.toml to install", "gate_step_failed",
                                   step="tests") from exc
-        index, archives = fetch_plan(project, venv.parent / "sources", self.fetch, extras)
+        index, archives = fetch_plan(project, venv.parent / "sources", self.fetch, extras, repository.sources)
         env = {**child_environment(INDEX_ENVIRONMENT), "UV_CACHE_DIR": str(self.cache / UV_CACHE),
                "UV_PYTHON_INSTALL_DIR": str(self.cache / PYTHON_INSTALLS)}
         default_index = os.environ.get("UV_DEFAULT_INDEX") or os.environ.get("UV_INDEX_URL") or PYPI
         interpreter = venv / "bin" / "python"
         uv = self.tools["uv"]
+        python = repository.python
         outside = [[str(uv), "venv", "--quiet", "--no-config", *(["--python", python] if python else []),
                     str(venv)]]
         if index:
@@ -934,7 +974,7 @@ class GateRunner:
         self.cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=RUN_PREFIX, dir=self.cache) as directory:
             venv = Path(directory) / "venv"
-            yield venv, self.install(venv, repository.python, extras)
+            yield venv, self.install(venv, repository, extras)
 
     def run_checks(self, venv: Path, interpreter: Path, repository: Declared, lint: list[str],
                    typed: list[str], tests: list[str], *, whole: bool = False) -> Json | None:

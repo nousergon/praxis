@@ -286,6 +286,60 @@ def test_a_missing_package_version_stays_the_drafts_fault(
     assert isinstance(other, gate.GateCouldNotRun) and other.reason_code == "gate_step_failed"
 
 
+#: A pinned source archive dependency at a URL; its pin is never reached when the fetch fails.
+SOURCE_URL = "https://archives.example.invalid/srcdep-0.tar.gz#sha256=" + "0" * 64
+#: How urllib reports a host name that does not resolve: a URLError wrapping the resolver's error.
+UNRESOLVED_HOST = urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+
+
+def with_source(url: str) -> str:
+    return PYPROJECT.replace('version = "0"\n', f'version = "0"\ndependencies = ["srcdep @ {url}"]\n')
+
+
+def no_host(address: str) -> bytes:
+    raise UNRESOLVED_HOST
+
+
+def test_a_draft_declared_source_that_does_not_resolve_is_the_drafters_red_finding(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24 review: a draft that added a pinned source archive on a mistyped host failed its
+    fetch with a URLError, which was read as the host's `gate_index_unreachable`, so the unchanged
+    draft was retried uncounted as a host fault no rerun could fix. A URL the base does not declare
+    is the draft's choice (`gate.fetch_plan`): any failure to fetch it is red for the drafter,
+    counted, with the URL and the error; the error's text decides nothing."""
+    typo = SOURCE_URL.replace("archives.", "archvies.")
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"pyproject.toml": with_source(typo),
+                                                   "calc.py": "def add(a, b):\n    return b + a\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.setattr(gate, "fetch", no_host)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 1
+    document = emitted(capsys)
+    assert (document["failed_step"], document["failing"]) == ("tests", ["dependency data"])
+    assert typo.split("#")[0] in document["detail"] and "Name or service not known" in document["detail"]
+    # The base's own URL at a changed pin is a URL the draft chose, as is any an archive it chose declares.
+    with pytest.raises(gate.DependencyRefused, match="the draft declares"):
+        gate.fetch_plan({"project": {"name": "calc", "dependencies": [f"srcdep @ {SOURCE_URL[:-1]}1"]}},
+                        tmp_path / "sources", no_host, trusted=frozenset({SOURCE_URL}))
+
+
+def test_an_index_outage_for_a_source_the_base_declares_stays_a_host_fault(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The other half of the rule: a source archive the base itself declares lives on a host the
+    repository chose before the draft, so an outage there, like the operator's package index
+    timing out (`test_a_package_index_timeout_is_a_runner_fault_never_a_stop`), is the host's
+    (`gate_index_unreachable`), a runner fault, never a finding for the drafter."""
+    repo, base = fixture_repo(tmp_path, {**CALC_REPO, "pyproject.toml": with_source(SOURCE_URL)},
+                              {"calc.py": "def add(a, b):\n    return b + a\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.setattr(gate, "fetch", no_host)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 2
+    document = emitted(capsys)
+    assert (document["could_not_run"], document["reason_code"]) == ("tests", "gate_index_unreachable")
+    assert gate.declared(base).sources == frozenset({SOURCE_URL})
+
+
 @needs_bwrap
 def test_a_draft_that_passes_the_repos_own_checks_proceeds(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

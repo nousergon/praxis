@@ -884,7 +884,7 @@ def test_a_review_fault_retries_the_review_not_the_draft(ledger: Ledger) -> None
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
     assert runner.once() == "setup_hold"
     retry: dict[str, Any] = {"head": HEAD, "branch": "work/example", "base": "", "target": "stage",
-                             "gated_tests": [], "family": "openai", "faults": 1}
+                             "gated_tests": [], "family": "openai", "faults": 1, "host_faults": 0}
     assert ledger.get("example/project", 1)["history"][-1]["review_retry"] == retry
     assert runner.once() == "landed"
     assert adapters.retries == [None, retry]
@@ -916,6 +916,20 @@ def test_repeated_review_faults_park_the_item_without_a_new_draft(ledger: Ledger
     assert ledger.execute("SELECT " + FAILURES + " AS f FROM praxis.issue_ledger", COUNTED)[0]["f"] == []
 
 
+class IndexDown(Unanswered):
+    """Every review's reproduction finds the package index unreachable, `faults` times."""
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if step == "draft":
+            self.retries.append(payload.get("review_retry"))
+        if step == "review" and self.faults:
+            self.faults -= 1
+            return {"head": HEAD, "family": "anthropic", "invalid_verdict": {
+                "code": "reproduction_could_not_run", "gate_reason_code": "gate_index_unreachable",
+                "detail": "tests could not run: the package index could not be reached: timed out"}}
+        return Adapters.invoke(self, step, payload)
+
+
 def test_a_reproduction_the_package_index_could_not_serve_never_parks_the_item(ledger: Ledger) -> None:
     """2026-12-24: a review's reproduction whose gate install timed out at the package index three
     times parked the item (`review_unavailable`). An unreachable index is the host's
@@ -923,24 +937,33 @@ def test_a_reproduction_the_package_index_could_not_serve_never_parks_the_item(l
     reviews the same head again, and never adds to the REVIEW_FAULT_LIMIT count."""
     from praxis.run import REVIEW_FAULT_LIMIT
 
-    class IndexDown(Unanswered):
-        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
-            if step == "draft":
-                self.retries.append(payload.get("review_retry"))
-            if step == "review" and self.faults:
-                self.faults -= 1
-                return {"head": HEAD, "family": "anthropic", "invalid_verdict": {
-                    "code": "reproduction_could_not_run", "gate_reason_code": "gate_index_unreachable",
-                    "detail": "tests could not run: the package index could not be reached: timed out"}}
-            return Adapters.invoke(self, step, payload)
-
     ledger.admit(issue(complexity="mid"))
     adapters = IndexDown(faults=REVIEW_FAULT_LIMIT + 1)
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
     assert [runner.once() for _ in range(REVIEW_FAULT_LIMIT + 1)] == ["setup_hold"] * (REVIEW_FAULT_LIMIT + 1)
     assert [r["faults"] for r in adapters.retries[1:]] == [0] * REVIEW_FAULT_LIMIT
+    assert [r["host_faults"] for r in adapters.retries[1:]] == list(range(1, REVIEW_FAULT_LIMIT + 1))
     assert not any(h["stage"] == "needs_fix" for h in ledger.get("example/project", 1)["history"])
     assert runner.once() == "landed"
+
+
+def test_a_host_fault_that_never_ends_parks_the_head_uncounted_instead_of_retrying_forever(
+        ledger: Ledger) -> None:
+    """A host fault adds nothing to REVIEW_FAULT_LIMIT, so an outage that never ended retried one
+    head forever, a reviewer call each time. HOST_FAULT_LIMIT steps in a row at one head park it for
+    a person (`review_unavailable`), never counted against the item or its drafter."""
+    from praxis.ledger import COUNTED, FAILURES
+    from praxis.run import HOST_FAULT_LIMIT
+
+    ledger.admit(issue(complexity="mid"))
+    adapters = IndexDown(faults=HOST_FAULT_LIMIT)
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
+    outcomes = [runner.once() for _ in range(HOST_FAULT_LIMIT)]
+    assert outcomes == ["setup_hold"] * (HOST_FAULT_LIMIT - 1) + ["needs_fix"]
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix" and row["history"][-1]["reason_code"] == "review_unavailable"
+    assert f"{HOST_FAULT_LIMIT} found the host unable to reproduce" in row["reason"]
+    assert ledger.execute("SELECT " + FAILURES + " AS f FROM praxis.issue_ledger", COUNTED)[0]["f"] == []
 
 
 def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:

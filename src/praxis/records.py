@@ -493,10 +493,12 @@ GateReasonCode = Literal[
 ]
 GATE_REASON_CODES: tuple[GateReasonCode, ...] = get_args(GateReasonCode)
 #: The gate reason codes that are the host's or the network's, never the draft's, wherever the gate
-#: ran (`process.runner_fault`): `gate_index_unreachable`, the package index (or a pinned source
-#: archive's host) timed out, refused or dropped the connection, or answered 5xx or 429
-#: (`gate.install_failure`, `gate.unreachable`). Such a failure never stops, parks or counts
-#: against an item: it goes back to ready uncounted and its lane rests (`setup_hold`).
+#: ran (`process.runner_fault`): `gate_index_unreachable`, the operator's package index (or the host
+#: of a pinned source archive the base declares, never one the draft added: `gate.fetch_plan`) timed
+#: out, refused or dropped the connection, or answered 5xx or 429 (`gate.install_failure`,
+#: `gate.unreachable`). Such a failure never stops or counts against an item: it goes back to ready
+#: uncounted and its lane rests (`setup_hold`); only `run.HOST_FAULT_LIMIT` in a row at one head
+#: park it for a person, uncounted.
 HOST_FAULT_GATE_CODES: tuple[GateReasonCode, ...] = ("gate_index_unreachable",)
 
 
