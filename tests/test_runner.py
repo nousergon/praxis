@@ -928,8 +928,9 @@ def test_a_refused_verdict_names_its_reason_in_the_log_and_stop_comment(
     from praxis.intake import stop_comment
     from praxis.run import REVIEW_FAULT_LIMIT
     lines: list[str] = []
-    monkeypatch.setattr(nousergon_lib.agent_heartbeat, "log",
-                        lambda run, step, said, source: lines.append(f"{step} {said}"))
+    def log(_run: str, step: str, said: str, _source: str) -> None:
+        lines.append(f"{step} {said}")
+    monkeypatch.setattr(nousergon_lib.agent_heartbeat, "log", log)
     ledger.admit(issue(complexity="mid"))
     runner = Runner(ledger, Unanswered(faults=REVIEW_FAULT_LIMIT), lease_seconds=60, models=MODELS,
                     admission=READY)
