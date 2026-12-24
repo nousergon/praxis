@@ -1183,6 +1183,19 @@ def test_a_host_with_no_provisionable_checkout_refuses_to_start(
         host.checkout(host.load(path), path)
 
 
+class FakeStateStore:
+    """The state file's store: each write kept by URL; `failing` raises as an unreachable S3 would."""
+
+    def __init__(self, *, failing: bool = False) -> None:
+        self.written: dict[str, dict[str, Any]] = {}
+        self.failing = failing
+
+    def write(self, url: str, body: bytes) -> None:
+        if self.failing:
+            raise OSError("unreachable")
+        self.written[url] = json.loads(body)
+
+
 class FakeMetrics:
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
@@ -1270,7 +1283,7 @@ def test_a_live_host_whose_intake_ticks_all_fail_is_unhealthy_and_sends_no_heart
     written = serve_until(path, monkeypatch, lambda row: row["failed_ticks"] >= host.PROGRESS_TICKS, failing)
     assert written["progress_at"] is None
     config, metrics = host.load(path), FakeMetrics()
-    state = host.beat(config, metrics, now=written["at"])
+    state = host.beat(config, metrics, now=written["at"], write=FakeStateStore().write)
     assert state["live"] and not state["progress"] and not state["healthy"] and not metrics.sent
     assert state["outcome"] == "unhealthy" and host.main(["--config", str(path), "health"]) == 1
 
@@ -1315,7 +1328,7 @@ def test_an_unreadable_red_line_policy_fails_every_intake_tick_and_the_host_goes
     assert written["progress_at"] is None
     assert "Unavailable: red-line policy unreadable (ValidationError)" in written["tick_outcome"]
     metrics = FakeMetrics()
-    state = host.beat(host.load(path), metrics, now=written["at"])
+    state = host.beat(host.load(path), metrics, now=written["at"], write=FakeStateStore().write)
     assert state["live"] and not state["progress"] and not state["healthy"] and not metrics.sent
     assert host.main(["--config", str(path), "health"]) == 1
 
@@ -1325,10 +1338,11 @@ def test_the_heartbeat_needs_a_live_loop_and_a_recent_intake(
     """Each signal alone was once read as healthy: a stuck loop, and a loop whose intake fails."""
     path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
     metrics = FakeMetrics()
-    assert host.beat(host.load(path), metrics)["reason"] == "no readable serve record" and not metrics.sent
+    unread = host.beat(host.load(path), metrics, write=FakeStateStore().write)
+    assert unread["reason"] == "no readable serve record" and not metrics.sent
     _path, config, written = served(tmp_path, monkeypatch, 1)
     run_slot(config, 0, passed=True, now=written["at"])
-    assert host.beat(config, metrics, now=written["at"])["healthy"]
+    assert host.beat(config, metrics, now=written["at"], write=FakeStateStore().write)["healthy"]
     assert metrics.sent == [{"metric": f"{FIXTURE}/Infra/praxis_heartbeat", "value": 1}]
     assert host.health(config, now=written["at"] + host.FRESH_SECONDS + 1)["live"] is False
     assert host.health(config, now=written["progress_at"] + host.PROGRESS_SECONDS + 1)["progress"] is False
@@ -1379,7 +1393,8 @@ def test_restart_churn_of_a_slot_with_no_completed_pass_suppresses_the_heartbeat
     later = now + 61
     write_serve(config, at=later, progress_at=later)
     assert host.health(config, now=later, ready=True)["healthy"]  # still started, so deployable
-    assert not host.beat(config, metrics, now=later)["healthy"] and not metrics.sent
+    beaten = host.beat(config, metrics, now=later, write=FakeStateStore().write)
+    assert not beaten["healthy"] and not metrics.sent
 
 
 def write_serve(config: Any, *, at: float, progress_at: float, pid: int | None = None) -> None:
@@ -1401,7 +1416,7 @@ def test_serve_restart_churn_suppresses_the_heartbeat(
     FakeSlot.live.add(restarted)
     write_serve(config, at=now, progress_at=now, pid=restarted)
     run_slot(config, 0, passed=False, now=now, serve=restarted)
-    state = host.beat(config, metrics, now=now)
+    state = host.beat(config, metrics, now=now, write=FakeStateStore().write)
     assert state["pid"] == restarted and state["started"] and not state["passed"] and not metrics.sent
 
 
@@ -1442,6 +1457,30 @@ def test_an_asleep_praxis_is_healthy_without_slot_passes(
     assert asleep["state"] == "asleep" and asleep["healthy"]
 
 
+def test_every_beat_writes_the_state_file_even_when_unhealthy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The console reads S3, never the ledger: each beat writes whether Praxis is awake or asleep,
+    since when, and whether it is healthy, also when it sends no heartbeat; a failed write still
+    sends the heartbeat."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    now, metrics, store = written["at"], FakeMetrics(), FakeStateStore()
+    url = f"s3://{FIXTURE}/heartbeat/{host.STATE_FILE}"
+    assert not host.beat(config, metrics, now=now, write=store.write)["healthy"] and not metrics.sent
+    assert store.written[url]["state"] == "awake" and store.written[url]["healthy"] is False
+    assert "passed false" in store.written[url]["reason"]
+    record = json.loads(host.serve_record(config).read_text())
+    host.serve_record(config).write_text(json.dumps({**record, "quiet_since": now - 60}))
+    assert host.beat(config, metrics, now=now, write=store.write)["healthy"]
+    asleep = store.written[url]
+    assert asleep["state"] == "asleep" and asleep["healthy"] is True and asleep["reason"] is None
+    assert asleep["since"] == datetime.fromtimestamp(now - 60, UTC).isoformat()
+    assert asleep["release"] == record.get("release")
+    assert asleep["at"] == datetime.fromtimestamp(now, UTC).isoformat()
+    sent = len(metrics.sent)
+    assert host.beat(config, metrics, now=now, write=FakeStateStore(failing=True).write)["healthy"]
+    assert len(metrics.sent) == sent + 1
+
+
 def test_an_unhealthy_beat_names_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The beat's line once named only which booleans were false, so an operator read the records
     by hand to learn why the heartbeat stopped. Health carries one `reason`: each failing part this
@@ -1461,7 +1500,7 @@ def test_an_unhealthy_beat_names_why(tmp_path: Path, monkeypatch: pytest.MonkeyP
     later = written["progress_at"] + host.PROGRESS_SECONDS + 1
     write_serve(config, at=later, progress_at=written["progress_at"])
     metrics = FakeMetrics()
-    state = host.beat(config, metrics, now=later)
+    state = host.beat(config, metrics, now=later, write=FakeStateStore().write)
     assert state["outcome"] == "unhealthy" and not metrics.sent
     intake_age = later - written["progress_at"]
     assert state["reason"] == "; ".join([

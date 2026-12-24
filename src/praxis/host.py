@@ -1143,7 +1143,8 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     progress = fresh(progress_at, now, PROGRESS_SECONDS)
     window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
     # Asleep (`Watch`: serve rests and wakes no slot), no slot passes, so none is owed one.
-    state = "asleep" if isinstance(written.get("quiet_since"), (int, float)) else "awake"
+    state = "asleep" if isinstance(quiet := written.get("quiet_since"), (int, float)) else "awake"
+    since = quiet if state == "asleep" else written.get("awake_since")
     slots = [slot_view(config, slot, pid, now, window) for slot in configured]
     started = all(slot["started"] for slot in slots)
     passed = state == "asleep" or all(slot["passed"] for slot in slots)
@@ -1169,21 +1170,44 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
         failing.append("credential_helpers: " + "; ".join(named))
     return {"mode": mode, "healthy": working and not refused, "reason": "; ".join(failing) or None,
             "credential_helpers": refused, "version": praxis.__version__,
-            "pid": pid, "release": written.get("release"), "state": state, "live": live, "progress": progress,
+            "pid": pid, "release": written.get("release"), "state": state,
+            "since": since if isinstance(since, (int, float)) else None, "live": live, "progress": progress,
             "started": started, "passed": passed,
             "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0),
             "drained": drained, "spool_files": backlog.files,
             "oldest_spool_age_seconds": backlog.oldest_seconds}
 
 
+#: The state file under `heartbeat_destination` the console reads (it never reads the ledger).
+STATE_FILE = "praxis/state.json"
+
+
+def state_file(state: Mapping[str, Any], now: float) -> bytes:
+    """Pure. The state file's body from a `health` answer: awake or asleep since when, healthy, the
+    failing checks, the serve release and when it was written. Nothing health does not already say."""
+    def iso(at: object) -> str | None:
+        return datetime.fromtimestamp(at, UTC).isoformat() if isinstance(at, (int, float)) else None
+
+    return json.dumps({"state": state.get("state"), "since": iso(state.get("since")),
+                       "healthy": bool(state["healthy"]), "reason": state.get("reason"),
+                       "release": state.get("release"), "at": iso(now)}, sort_keys=True).encode()
+
+
 def beat(config: HostConfigSpec, cloudwatch: object | None = None,
-         now: float | None = None) -> dict[str, Any]:
+         now: float | None = None, *, write: Callable[[str, bytes], None] | None = None) -> dict[str, Any]:
     """Publish the heartbeat, the one paging signal; no database is touched. It is sent only while
     the service is healthy (`health`), so its missing-data alarm pages for every way the host stops
     working: a dead or stuck loop, failing intake, gate run records stranded in the spool, or a slot
-    with no completed pass, however often
-    its worker or serve restarts. `health` names which."""
+    with no completed pass while awake, however often its worker or serve restarts. `health` names
+    which. Every beat, healthy or not, also writes the state file (`STATE_FILE`) the console reads;
+    a failed write is logged and never withholds the heartbeat."""
+    now = time.time() if now is None else now
     state = health(config, now)
+    url = config["heartbeat_destination"].rstrip("/") + "/" + STATE_FILE
+    try:
+        (S3(config["region"]).write if write is None else write)(url, state_file(state, now))
+    except Exception as exc:  # noqa: BLE001 - the console's file is not the paging signal.
+        log("praxis-beat", "state_file", f"error: {failure_summary(exc)}", "praxis-serve")
     if state["healthy"]:
         metric = config["heartbeat_metric"]
         client: Any = aws("cloudwatch", config["region"]) if cloudwatch is None else cloudwatch
@@ -1315,6 +1339,7 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     interval: float | None = None
     next_pass: float | None = None
     watch = Watch()
+    awake_since = time.time()  # when serve last woke: its start, or the end of its last rest
     measured_day: date | None = None  # the sweep day the last `metrics` step measured
     progress_at: float | None = None
     failed_ticks = 0
@@ -1332,6 +1357,7 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                                "failed_ticks": failed_ticks, "draining": False, "next_pass_at": next_pass,
                                "pass_seconds": interval, "quiet_since": watch.since,
                                "state": "awake" if watch.since is None else "asleep",
+                               "awake_since": awake_since,
                                "credential_helpers": helpers})
 
     try:
@@ -1359,8 +1385,8 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                 # tick with a listed issue intake may act on by time) reaches the ledger.
                 resting = (watch.since is not None and not (full and watch.busy(config))
                            and watch.unchanged(config))
-                if not resting:
-                    watch.since = None
+                if not resting and watch.since is not None:
+                    watch.since, awake_since = None, time.time()
                 try:
                     # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
                     with beating(written, LOOP_SECONDS):
