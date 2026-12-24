@@ -22,6 +22,23 @@ def test_gate_step_could_not_run_on_a_test_outside_the_repos_merge_gate_roots_is
     assert gate.touched_tests(changed[:1], lambda path: False) == ["cross-repo-checks/test_contract.py"]
 
 
+def test_a_deleted_module_selects_every_test_that_imports_it_whatever_its_name() -> None:
+    """PR #206 review: deleting `src/pkg/run.py`, whose tests live in `tests/test_runner.py`, selected
+    no test by file name, so the gate ran nothing and was green on a draft whose tests no longer import."""
+    sources = {
+        "tests/test_runner.py": "from pkg.run import Runner\n",
+        "tests/test_cli.py": "from pkg import run, other\n",
+        "tests/test_alias.py": "import pkg.run.sub as s\n",
+        "tests/test_relative.py": "from . import run\n",
+        "tests/test_other.py": "import pkg.runner\nfrom pkg import other\n",
+        "tests/test_broken.py": "def (:\n",
+    }
+    assert gate.importing_tests(["src/pkg/run.py"], sources) == [
+        "tests/test_alias.py", "tests/test_broken.py", "tests/test_cli.py", "tests/test_runner.py"]
+    assert gate.importing_tests(["src/pkg/__init__.py"], {"tests/test_x.py": "import pkg\n"}) == ["tests/test_x.py"]
+    assert gate.importing_tests([], sources) == []
+
+
 def test_publication_names_the_file_and_pattern_of_an_added_private_fact_never_the_fact() -> None:
     diff = (
         "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-BUCKET = 'old-private-marker'\n"

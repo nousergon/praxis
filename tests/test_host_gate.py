@@ -396,6 +396,20 @@ def test_a_draft_that_deletes_a_module_its_tests_still_import_is_red(
     assert document["failing"] == ["pytest"] and "calc" in document["detail"]
 
 
+def test_a_deleted_module_whose_tests_have_another_name_is_still_red(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """PR #206 review: the test of a deleted module named otherwise (`test_arith.py` for `calc.py`)
+    was not selected by name, so the gate ran no test and was green."""
+    files = {**{k: v for k, v in CALC_REPO.items() if k != "test_calc.py"}, "test_arith.py": TEST_CALC}
+    repo, base = fixture_repo(tmp_path, files, {"README.md": "calc\n"})
+    git(repo, "rm", "-q", "calc.py")
+    git(repo, "commit", "-qm", "delete")
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    assert emitted(capsys)["failing"] == ["pytest"]
+
+
 #: A module with a type error basedpyright reports (`reportAssignmentType`) and ruff and pytest pass.
 MISTYPED = 'TOTAL: int = "three"\n'
 
