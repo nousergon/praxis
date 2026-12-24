@@ -26,6 +26,7 @@
                 "verdict_invalid",
                 "verdict_exit_mismatch",
                 "gate_execution_failed",
+                "gate_index_unreachable",
                 "gate_out_of_memory",
                 "gate_permit_wait_expired",
                 "gate_runtime_download",

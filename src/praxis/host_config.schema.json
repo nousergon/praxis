@@ -55,7 +55,7 @@
     },
     "AlertCondition": {
       "additionalProperties": false,
-      "description": "One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the\nregistered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least` or\n`equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default\nevery entry), or pages each one (`each`); `rest` takes the matching entries no other condition\non the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,\nelse a generic restore action: missing data is never quiet.",
+      "description": "One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the\nregistered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least`,\n`below` or `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default\nevery entry), or pages each one (`each`); `rest` takes the matching entries no other condition\non the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,\nelse a generic restore action: missing data is never quiet.",
       "properties": {
         "above": {
           "title": "Above",
@@ -68,6 +68,10 @@
         },
         "at_least": {
           "title": "At Least",
+          "type": "number"
+        },
+        "below": {
+          "title": "Below",
           "type": "number"
         },
         "dedup_minutes": {
@@ -838,7 +842,7 @@
     },
     "Retention": {
       "additionalProperties": false,
-      "description": "How long Praxis keeps what it leaves on its host (`retention.sweep`, each idle tick): a claim's\nworktree only while its claim is leased and for the runner's lease after, and the landing gate's\nfetched Pythons and leftover per-run directories, and each agent CLI home's session and log\nfiles (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`), and the\ngate's uv cache under `gate_cache_max_bytes`. A CLI home\nis the directory the CLI keeps its state in under the worker's home; only its session and log\ndirectories are ever read, so its credentials and configuration are never touched. No CLI home\nconfigured, none is pruned. Each pass also sizes the state root and each `measured_roots`\ndirectory (the worker's home, say) with its largest top-level entries; a measured root is only\nmeasured, never pruned.",
+      "description": "How long Praxis keeps what it leaves on its host (`retention.sweep`, each idle tick): a claim's\nworktree only while its claim is leased and for the runner's lease after, and the landing gate's\nfetched Pythons and leftover per-run directories, and each agent CLI home's session and log\nfiles (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`), and the\ngate's whole cache under `gate_cache_max_bytes`. A CLI home\nis the directory the CLI keeps its state in under the worker's home; only its session and log\ndirectories are ever read, so its credentials and configuration are never touched. No CLI home\nconfigured, none is pruned. Each pass also sizes the state root and each `measured_roots`\ndirectory (the worker's home, say) with its largest top-level entries; a measured root is only\nmeasured, never pruned.",
       "properties": {
         "cli_homes": {
           "items": {
@@ -1298,11 +1302,21 @@
     "adapters": {
       "$ref": "#/$defs/AdapterSettings"
     },
+    "ask_label": {
+      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+      "title": "Ask Label",
+      "type": "string"
+    },
     "cadence": {
       "$ref": "#/$defs/Cadence"
     },
     "commit_identity": {
       "$ref": "#/$defs/CommitIdentity"
+    },
+    "console_views_schema": {
+      "pattern": "^[a-z_][a-z0-9_]{0,62}(?![\\s\\S])",
+      "title": "Console Views Schema",
+      "type": "string"
     },
     "deploy": {
       "$ref": "#/$defs/Deploy"

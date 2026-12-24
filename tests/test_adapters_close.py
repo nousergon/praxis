@@ -316,9 +316,12 @@ def test_agent_job_outside_the_drafters_complexities_is_not_refused(repository: 
     assert result["proposal"]["action"] == "split" and result["pushed"] is False
 
 
+NOT_ONE = "the answer is not one change, done claim or proposal: "
+
+
 @pytest.mark.parametrize(("answer", "wrong"), [
-    ("I could not decide.", "the answer is not one done claim or proposal: Invalid JSON"),
-    ("I split it.\n" + json.dumps(SPLIT), "the answer is not one done claim or proposal: Invalid JSON"),
+    ("I could not decide.", NOT_ONE + "Invalid JSON"),
+    ("I split it.\n" + json.dumps(SPLIT), NOT_ONE + "Invalid JSON"),
     (json.dumps({**SPLIT, "issues": SPLIT["issues"][:1]}), "a split of 1 issue(s)"),
     (json.dumps({**SPLIT, "action": "rewrite"}), "a rewrite of 2 issue(s)"),
     (json.dumps({**SPLIT, "issues": [{**SPLIT["issues"][0], "title": ""}, SPLIT["issues"][1]]}),
@@ -338,8 +341,7 @@ def test_record_shows_prose_is_not_an_acceptance_check(repository: Repository) -
     candidate = {**SPLIT["issues"][0], "acceptance": "A run record shows the total was produced"}
     _, result = agent_job(adapter, json.dumps({"action": "rewrite", "issues": [candidate]}))
     assert "proposal" not in result
-    assert result["reason"].startswith("spec_blocked: proposal: the answer is not one done claim or "
-                                       "proposal: rewrite.issues[0].acceptance")
+    assert result["reason"].startswith("spec_blocked: proposal: " + NOT_ONE + "rewrite.issues[0].acceptance")
 
 
 def test_bundled_acceptance_requires_independent_issues(repository: Repository) -> None:
@@ -347,8 +349,7 @@ def test_bundled_acceptance_requires_independent_issues(repository: Repository) 
     candidate = {**SPLIT["issues"][0], "acceptance": [row["acceptance"] for row in SPLIT["issues"]]}
     _, result = agent_job(adapter, json.dumps({"action": "rewrite", "issues": [candidate]}))
     assert "proposal" not in result
-    assert result["reason"].startswith("spec_blocked: proposal: the answer is not one done claim or "
-                                       "proposal: rewrite.issues[0].acceptance")
+    assert result["reason"].startswith("spec_blocked: proposal: " + NOT_ONE + "rewrite.issues[0].acceptance")
 
 
 @pytest.mark.parametrize(("fields", "missing"), [

@@ -31,6 +31,7 @@ from praxis.github import (
     GitHubError,
     PullState,
     Transport,
+    ask_person,
     find_pull,
     held_merged,
     hold,
@@ -45,7 +46,7 @@ from praxis.github import (
     update_behind,
 )
 from praxis.issue_spec import RED_LINE_MARK, UNCLASSIFIED_MARK
-from praxis.records import SHA, Mark
+from praxis.records import SHA, Mark, pull_body
 
 
 class Unavailable(RuntimeError):
@@ -224,7 +225,7 @@ def policy(read_policy: PolicyReader, payload: dict[str, Any], *, root: Path, re
 
 
 def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any], *, root: Path,
-         message: str, own: str) -> dict[str, Any]:
+         message: str, own: str, ask_label: str | None = None) -> dict[str, Any]:
     """Open the reviewed draft's pull request (or find the one a lost answer opened), with its
     `Red-line:` trailer, and hand it to GitHub's auto-merge once only when `landing_red_lines`
     finds none and its required checks allow it; a red line is left open for a person, disarmed if
@@ -248,9 +249,15 @@ def land(read_policy: PolicyReader, transport: Transport, payload: dict[str, Any
         pull, url = int(found_pull["pull"]), str(found_pull["url"])
         label_pull(transport, repo, pull, complexity)
     else:
+        try:
+            body = pull_body(body.strip(), payload.get("rubric"))
+        except ValueError as exc:
+            return {"head": head, "landed": False, "pushed": False, "target": target, "reason": str(exc)}
         opened = open_pull_request(transport, repo=repo, head=payload["branch"], base=target,
-                                   title=title, body=body.strip(), complexity=complexity)
+                                   title=title, body=body, complexity=complexity)
         pull, url = int(opened["number"]), str(opened["url"])
+    if lines:
+        ask_person(transport, repo, pull, ask_label)
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     pulled = cast(dict[str, Any], read) if isinstance(read, dict) else {}
     held = _held(transport, repo, pull, pulled, own) if lines and pulled.get("state") == "open" else None
@@ -305,7 +312,7 @@ def state(transport: Transport, payload: dict[str, Any], *, root: Path, own: str
     is followed once proven in the checkout at `root` (`adapters.follow_update`) and returned for
     the ledger to record, with auto-merge handed the followed head; one waiting behind its base is
     updated before anything is decided from its old head's checks."""
-    from praxis.adapters import checkout_git, follow_update
+    from praxis.adapters import checkout_git, follow_update, followed_to
     repo, pull, head = str(payload["repo"]), int(payload["pull"]), str(payload["head"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     pulled = cast(dict[str, Any], read) if isinstance(read, dict) else {}
@@ -319,7 +326,8 @@ def state(transport: Transport, payload: dict[str, Any], *, root: Path, own: str
         followed, why = follow_update(transport, checkout_git(root), repo=repo, pull=pull, read=pulled,
                                       head=head)
         head = followed or head
-        if update_behind(transport, repo=repo, number=pull, pull=pulled, head=head):
+        if update_behind(transport, repo=repo, number=pull, pull=pulled, head=head,
+                         updated=followed is not None or followed_to(payload, head)):
             return {"state": "open", **({"head": followed} if followed else {})}
     current, reason = _landing_state(transport, repo, pull, head, pulled, own=own, held=not handed)
     if current == "merged" and not handed:

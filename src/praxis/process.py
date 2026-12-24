@@ -21,7 +21,14 @@ from pydantic import ValidationError
 
 import praxis
 from praxis.github import GitHubError
-from praxis.records import CredentialFailure, GateReasonCode, GateRefusal, GitHubOutage, StepFailure
+from praxis.records import (
+    HOST_FAULT_GATE_CODES,
+    CredentialFailure,
+    GateReasonCode,
+    GateRefusal,
+    GitHubOutage,
+    StepFailure,
+)
 
 TAIL_LINES = 8
 TAIL_CHARS = 600
@@ -134,6 +141,14 @@ _KNOWN = frozenset({"JSONDecodeError", "HTTPError", "URLError", "GitHubError", "
 _OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailable", "InputFault",
                   "StaleRelease"})
 UNCLASSIFIED_CHILD_FAILURE = "unclassified child failure"
+
+
+def exception_name(exc: BaseException) -> str:
+    """Pure. An exception's class by its module and qualified name (`krepis.alerts.AlertDeliveryError`;
+    a builtin by its bare name): code-defined, so it carries no provider text, and it names what an
+    in-process step raised where `failure_summary` could only say `UNCLASSIFIED_CHILD_FAILURE`."""
+    kind = type(exc)
+    return kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"
 
 
 def _raised_in_praxis(exc: BaseException) -> bool:
@@ -252,6 +267,11 @@ GATE_NOT_STARTED = 75
 #: the runner kills it, set once by the runner (`run.CommandAdapters.command`), since monotonic time
 #: does not cross processes. The adapter cuts every child before it (TEARDOWN_SECONDS).
 STEP_END = "PRAXIS_STEP_END"
+#: The environment variable through which the draft step asks its landing gate for the generated
+#: files its run regenerates (`gate.GateRunner.regenerated`): the directory to write them under. An
+#: environment variable, not an argument, so an operator's own gate command and a drafter running
+#: the gate line it was told never see it.
+REGENERATED = "PRAXIS_REGENERATED"
 #: Seconds of a draft step kept for the adapter's closing work (commit, gate, push) after the
 #: draft deadline, and before the runner's kill (STEP_END) at which every child is cut so the
 #: adapter still writes its answer and exits. Each is at most its share of a short step
@@ -385,11 +405,14 @@ def runner_fault(exc: BaseException) -> bool:
     the request's. A model route the router could not resolve, that could not be reached at all
     (`RouteUnavailable`, raised at the transport, `credit.read`), or whose provider answered with a
     server error, a rate limit or a refusal of the key (`provider_unavailable`), is the runner's, as
-    is any other `RunnerUnavailable`. Decided by where it failed, never by model text."""
+    is any other `RunnerUnavailable`. So is a landing gate that could not run for a host or network
+    fault (`records.HOST_FAULT_GATE_CODES`: the package index unreachable), by the gate's typed reason
+    code. Decided by where it failed, never by model text."""
     if github_outage(exc) is not None or isinstance(exc, RunnerUnavailable):
         return True
     if isinstance(exc, CommandFailed):
-        return exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail
+        return exc.reason_code in HOST_FAULT_GATE_CODES or (
+            exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail)
     return isinstance(exc, OSError) and not isinstance(exc, urllib.error.URLError)
 
 
@@ -573,3 +596,49 @@ def work(cycle: Callable[[], str | Rested], *, lane: str, stop: Callable[[], boo
             rest = max(rest or 0.0, until - clock())
         if outcome in PAUSES or until is not None:
             wait(rest)
+
+
+#: Where Linux names this machine and this boot, and each process's start time (`proc(5)`).
+MACHINE_ID, BOOT_ID, PROC = Path("/etc/machine-id"), Path("/proc/sys/kernel/random/boot_id"), Path("/proc")
+
+
+def _started(pid: int, proc: Path = PROC) -> str | None:
+    """A process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), or None when no
+    such process runs or its stat is unreadable. With the boot, it tells a pid's process from any
+    later one that reuses the number."""
+    try:
+        stat = (proc / str(pid) / "stat").read_text()
+    except OSError:
+        return None
+    fields = stat[stat.rfind(")") + 2:].split()
+    return fields[19] if len(fields) > 19 and fields[19].isdigit() else None
+
+
+def process_identity(pid: int | None = None, *, machine: Path = MACHINE_ID, boot: Path = BOOT_ID,
+                     proc: Path = PROC) -> str:
+    """`<machine id>:<boot id>:<pid>:<start time>` of process `pid` (this one by default), the
+    holder a claim records (`Ledger.claim`), or "" where any part is unreadable: such a claim is
+    never judged gone (`identity_alive`) and waits for its lease, as every claim did before."""
+    pid = os.getpid() if pid is None else pid
+    try:
+        parts = [machine.read_text().strip(), boot.read_text().strip(), str(pid), _started(pid, proc)]
+    except OSError:
+        return ""
+    return ":".join(cast(list[str], parts)) if all(parts) else ""
+
+
+def identity_alive(identity: str, *, machine: Path = MACHINE_ID, boot: Path = BOOT_ID,
+                   proc: Path = PROC) -> bool | None:
+    """Whether the process `identity` (`process_identity`) still runs: False only when provably
+    gone, on this machine (another boot, or no process with that pid and start time now); None when
+    it cannot be known here (another machine, an unreadable or empty identity), never gone."""
+    held = identity.split(":")
+    if len(held) != 4 or not held[2].isdigit():
+        return None
+    try:
+        here, now = machine.read_text().strip(), boot.read_text().strip()
+    except OSError:
+        return None
+    if not here or held[0] != here:
+        return None
+    return held[1] == now and _started(int(held[2]), proc) == held[3]

@@ -54,6 +54,7 @@ from praxis import (
     github,
     intake,
     issue_spec,
+    ledger,
     metrics,
     policy,
     records,
@@ -69,10 +70,13 @@ from praxis.models import table
 from praxis.process import (
     CREDENTIAL_PROGRAM,
     PACKAGE_DIR,
+    REGENERATED,
+    UNCLASSIFIED_CHILD_FAILURE,
     Refusal,
     WorkerProcess,
     configured_slots,
     credential_failure,
+    exception_name,
     failure_summary,
     masked,
     memory_room,
@@ -253,7 +257,9 @@ class Step:
 
 
 def gate_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
-    return judge(gate_host(config, args.repo), args.base, args.reproduce)
+    regenerated = os.environ.get(REGENERATED)
+    return judge(gate_host(config, args.repo), args.base, args.reproduce,
+                 Path(regenerated) if regenerated else None)
 
 
 @dataclass(frozen=True)
@@ -332,7 +338,7 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
 
 def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
     """Bound Praxis's own disk use (`retention`): release claim worktrees no live claim holds,
-    prune the landing gate's cache while no gate runs, age out each configured CLI home's session
+    bound the landing gate's whole cache while no gate runs, age out each configured CLI home's session
     and log files, compact each routed checkout's Git objects once a sweep day, and age out clone
     staging directories and cycle reports; then size the state root and each configured
     `retention.measured_roots`. Its report is the tick's log line and the measurement pass's facts."""
@@ -356,9 +362,13 @@ def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str
     retention.worktrees(sweep, Path(document["native"]["worktrees"]), moment.ledger.leased_tokens,
                         config["runner"]["lease_seconds"], now, release)
     slots = config["adapters"].get("gate_concurrency", GateHost.model_fields["concurrency"].default)
-    ran = retention.gate_cache(sweep, root / GATE_CACHE, root / GATE_PERMITS, slots,
-                               day=day, now=now, max_age=max_age, binary=release_tools()[0]["uv"],
-                               max_bytes=kept.get("gate_cache_max_bytes", retention.GATE_CACHE_MAX_BYTES))
+    # Over its bound, the gate cache pass drains the gates for as long as a gate waits for a permit:
+    # the measured wait within which every normal gate run on the host ended (`records.GateHost`).
+    drain = config["adapters"].get("gate_permit_wait_seconds",
+                                   GateHost.model_fields["permit_wait_seconds"].default)
+    retention.gate_cache(sweep, root / GATE_CACHE, root / GATE_PERMITS, slots, day=day, now=now,
+                         max_age=max_age, binary=release_tools()[0]["uv"], drain_seconds=drain,
+                         max_bytes=kept.get("gate_cache_max_bytes", retention.GATE_CACHE_MAX_BYTES))
     retention.cli_logs(sweep, map(Path, kept.get("cli_homes", [])), now=now, max_age=max_age)
     retention.compact(sweep, [checkout_path(config, repo) for repo in checkouts], day=day, max_age_days=days)
     routed = {checkout_path(config, repo).name for repo in config["routes"]}
@@ -366,7 +376,7 @@ def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str
                     now=now, max_age=max_age, keep=routed)
     retention.stale(sweep, "cycle_reports", root / REPORTS, retention.CYCLE_REPORT, now=now, max_age=max_age)
     measured = map(Path, kept.get("measured_roots", []))
-    return {**sweep.report(root, list(measured)), "gate_cache": "pruned" if ran else "gate running"}
+    return sweep.report(root, list(measured))
 
 
 #: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and
@@ -464,7 +474,8 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "github": {"tracker_repo": config["tracker"], "ready_label": config["intake"]["ready_label"],
                    "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API),
-                   "login": github_login(config["commit_identity"])},
+                   "login": github_login(config["commit_identity"]),
+                   **({"ask_label": label} if (label := config.get("ask_label")) else {})},
         **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
@@ -641,7 +652,8 @@ def queue_routes(config: HostConfigSpec) -> dict[str, LandingRoute]:
         message = adapters.commit_message(payload, dict(config["routes"][repo]))
         return policy.land(redline_policy(config), repo_transport(config, repo), payload,
                            root=checkout_path(config, repo), message=message,
-                           own=github_login(config["commit_identity"]))
+                           own=github_login(config["commit_identity"]),
+                           ask_label=config.get("ask_label"))
 
     def state(payload: dict[str, Any]) -> dict[str, Any]:
         repo = str(payload["repo"])
@@ -726,7 +738,11 @@ def failure_report(exc: BaseException) -> dict[str, Any]:
     """Every tick step's failure fields: the masked summary and, when
     a GitHub App token was refused or not minted, the sanitized `credential_<outcome>:<reason>` the
     `credential-tick` condition pages."""
-    report: dict[str, Any] = {"error": failure_summary(exc)}
+    summary = failure_summary(exc)
+    # A tick step runs in this process, so what it raised is no child's: its class is named, never
+    # left as an unclassified child failure (2026-12-24: the metrics step logged only that, every tick).
+    named = exception_name(exc) if summary == UNCLASSIFIED_CHILD_FAILURE else summary
+    report: dict[str, Any] = {"error": named}
     if (credential := credential_failure(exc)) is not None:
         report["credential"] = f"{credential.code}:{credential.reason}"
     return report
@@ -769,7 +785,9 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             reports[name] = {"outcome": "ok", **run()}
         except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
             reports[name] = {"outcome": "error", **failure_report(exc)}
-        log(run_id, name, str(reports[name].get("status", reports[name]["outcome"])), "praxis-serve")
+        outcome = str(reports[name].get("status", reports[name]["outcome"]))
+        error = reports[name].get("error")
+        log(run_id, name, f"{outcome}: {error}" if outcome == "error" and error else outcome, "praxis-serve")
 
     # The landing policy classifies intake too; an unreadable one fails the tick (`policy.Unavailable`)
     # rather than admitting work unclassified.
@@ -780,16 +798,7 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
     classify = policy.issue_classifier(current_policy)
 
     def admit() -> dict[str, Any]:
-        measured = config.get("signals", {}).get("metrics")
-
-        def page(stopped: Mapping[str, int]) -> object:
-            # A stop pages at once, not on the idle tick's measurement pass: the same condition, its
-            # same dedup key, so the pass's own reading of it never pages twice.
-            assert measured is not None
-            return metrics.page_now(measured, declared_conditions(config.get("signals", {})),
-                                    {f"intake.{intake.STOPPED}": dict(stopped)}, alert_transport())
-
-        settings = replace(intake_config(config, classify), page=page if measured is not None else None)
+        settings = intake_config(config, classify)
         counts = intake.intake(settings, ledger, tracker_transport(config), environment=environment(config))
         flight = ledger.in_flight()
         counts = {**counts, **flight}
@@ -1133,13 +1142,29 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     (`pass_seconds`) and beat each minute. SIGTERM stops every slot
     after its item in hand, beating while they drain. Its record names the configuration file this
     process started from, resolved through any link once (`release`), so a deployer can tell an
-    older process still running from the release it linked since."""
+    older process still running from the release it linked since.
+
+    It reads only that resolved file, never the link again: a deploy relinks `current` before it
+    restarts the worker, and a loop that re-read the link loaded the next release's configuration,
+    which this release may refuse. Whatever ends the loop, a stop or a raise, the slots drain
+    before serve exits (`drain`): under `KillMode=mixed` systemd kills every process left the
+    moment serve's own exits, so an exit before the drain kills each slot's item in hand
+    (2026-12-24: a deploy's stop killed seven claimed items' slots in the same second). Before any
+    slot starts, every claim whose holding process is gone is released (`Ledger.release_orphans`),
+    so an item a killed generation held never waits for its lease."""
+    release = os.path.realpath(path)
+    path = Path(release)
     config = load(path)
     if refused := protection_refusals(config):
         log("praxis-startup", "protection", json.dumps(refused), "praxis-serve")
         raise Refusal("; ".join(refused))
     os.environ[DSN_ENV] = dsn(config)
-    release = os.path.realpath(path)
+    try:
+        released = Ledger(dsn(config)).release_orphans()
+        said = f"released {len(released)}" + (": " + ", ".join(released) if released else "")
+    except Exception as exc:  # noqa: BLE001 - every slot's pass releases them too; never blocks a start.
+        said = "error: " + failure_summary(exc)
+    log("praxis-startup", "release_orphans", said, "praxis-serve")
     # Before the first record, so the `health --ready` a deploy judges this generation by has
     # already seen every checkout's helper rewritten and resolved on this unit's PATH.
     helpers = heal_helpers(config)
@@ -1169,71 +1194,103 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                                "failed_ticks": failed_ticks, "draining": False, "next_pass_at": next_pass,
                                "credential_helpers": helpers})
 
-    while not STOP.is_set():
-        config = load(path)
-        document = json.loads(publish(config, path).read_text())
-        lanes = dict(enumerate(configured_slots(document.get("slots", {}), max_per_lane=MAX_SLOTS_PER_LANE)))
-        held = start_workers(lanes, processes, started, size_mib=document.get("slot_memory_mib"),
-                             room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS, spawn=start)
-        workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
-        # Before the tick, so this generation is live the moment its workers start: a deploy's
-        # `health --ready` never waits on intake (2026-12-22: a first tick of two minutes and more
-        # left the previous generation's record in place past the health window, twice).
-        snapshot(config, lanes, held)
-        now = time.time()
-        full = (grid := now // TICK_SECONDS) > last_tick
-        if full or (next_pass is not None and now >= next_pass):
-            if full:
-                helpers = heal_helpers(config)
-            snapshot(config, lanes, held, tick_started_at=time.time())
-            try:
-                # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
-                with beating(written, LOOP_SECONDS):
-                    report = tick(config, document, processes, lanes, steps=full)
-                outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
-            except Exception as exc:
-                trace = masked("".join(traceback.format_exception(exc)))
-                logging.getLogger(__name__).exception(
-                    "Serve tick %d failed\n%s", int(grid), trace, exc_info=False,
-                )
-                report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
-            if report["outcome"] == "ok":
-                progress_at, failed_ticks = time.time(), 0
-            else:
-                failed_ticks += 1
-            interval = pass_seconds(config, report, interval)
-            next_pass = None if interval is None else time.time() + interval
-            log(f"praxis-tick:{int(grid)}" if full else f"praxis-pass:{int(now)}", "intake", outcome,
-                "praxis-serve")
-            if full:
-                last_tick = grid
+    try:
+        while not STOP.is_set():
+            config = load(path)
+            document = json.loads(publish(config, path).read_text())
+            lanes = dict(enumerate(configured_slots(document.get("slots", {}),
+                                                    max_per_lane=MAX_SLOTS_PER_LANE)))
+            held = start_workers(lanes, processes, started, size_mib=document.get("slot_memory_mib"),
+                                 room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS,
+                                 spawn=start)
+            workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
+            # Before the tick, so this generation is live the moment its workers start: a deploy's
+            # `health --ready` never waits on intake (2026-12-22: a first tick of two minutes and more
+            # left the previous generation's record in place past the health window, twice).
             snapshot(config, lanes, held)
-        STOP.wait(LOOP_SECONDS)
+            now = time.time()
+            full = (grid := now // TICK_SECONDS) > last_tick
+            if full or (next_pass is not None and now >= next_pass):
+                if full:
+                    helpers = heal_helpers(config)
+                snapshot(config, lanes, held, tick_started_at=time.time())
+                try:
+                    # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
+                    with beating(written, LOOP_SECONDS):
+                        report = tick(config, document, processes, lanes, steps=full)
+                    outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
+                except Exception as exc:
+                    trace = masked("".join(traceback.format_exception(exc)))
+                    logging.getLogger(__name__).exception(
+                        "Serve tick %d failed\n%s", int(grid), trace, exc_info=False,
+                    )
+                    report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
+                if report["outcome"] == "ok":
+                    progress_at, failed_ticks = time.time(), 0
+                else:
+                    failed_ticks += 1
+                interval = pass_seconds(config, report, interval)
+                next_pass = None if interval is None else time.time() + interval
+                log(f"praxis-tick:{int(grid)}" if full else f"praxis-pass:{int(now)}", "intake", outcome,
+                    "praxis-serve")
+                if full:
+                    last_tick = grid
+                snapshot(config, lanes, held)
+            STOP.wait(LOOP_SECONDS)
+    finally:
+        # Every exit drains, a raise included: the raise propagates once no slot is left.
+        drain(processes, lambda alive: written.write(config, {
+            "release": release, "workers": workers, "alive": alive, "progress_at": progress_at,
+            "failed_ticks": failed_ticks, "draining": True, "credential_helpers": helpers}))
+    return 0
+
+
+def drain(processes: Mapping[int, subprocess.Popen[bytes]], beat: Callable[[int], None]) -> None:
+    """Ask every running slot to stop after its item in hand (SIGTERM), then wait until none runs,
+    calling `beat` with how many still run each loop, so a long item in hand never reads as a dead
+    service. The one way serve stops its slots."""
     for process in processes.values():
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
-    # Draining keeps the record fresh, so a long item in hand never reads as a dead service.
     while alive := sum(process.poll() is None for process in processes.values()):
-        written.write(config, {"release": release, "workers": workers, "alive": alive,
-                               "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": True,
-                               "credential_helpers": helpers})
+        beat(alive)
         time.sleep(LOOP_SECONDS)
-    return 0
 
 
 #: The unclaimable report's bound, so an operator can paste it whole (`unclaimable`).
 REPORT_CHARS = 24_000
 
 
+def stop_reason(row: Mapping[str, Any]) -> str:
+    """Prefer the recorded code; legacy withdrawals have no failure code."""
+    return row.get("code") or ("withdrawn" if row["stage"] == "withdrawn" else ledger.code(row["reason"]))
+
+
+def report_groups(found: Mapping[str, list[dict[str, Any]]], key: str, limit: int) -> dict[str, Any]:
+    """Count each reason's stages and targets, bounding its issue list."""
+    return {why: {"count": len(listed_rows),
+                  "stages": dict(Counter(str(r["stage"]) for r in listed_rows)),
+                  "repos": dict(Counter(str(r["target"]) for r in listed_rows)),
+                  "issues": [r["issue"] if r["repo"] == key else f"{r['repo']}#{r['issue']}"
+                             for r in listed_rows][:limit],
+                  "more": max(0, len(listed_rows) - limit)}
+            for why, listed_rows in sorted(found.items())}
+
+
 def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     """Read only: every unleased ready or needs_fix row a claim would retire (`run.Admission`, the
     rule each claim applies) or never take (a former tracker's), counted by why, ledger stage and
-    target repository, with their issue numbers, in under REPORT_CHARS characters. The ledger is
-    read in a read-only transaction (`Ledger.claimable_rows`); the tracker through its one ready
+    target repository, plus stopped and withdrawn rows by reason code, with their issue numbers,
+    in under REPORT_CHARS characters. The ledger uses read-only transactions
+    (`Ledger.claimable_rows`, `Ledger.stopped_rows`); the tracker through its one ready
     listing, then one read per row not in it, with the tracker token intake already uses. An
     adopted pull request is the operator's route, never re-read."""
     key = issue_spec.tracker_key(config["tracker"])
     rows = Ledger(dsn(config)).claimable_rows()
+    stopped_rows = Ledger(dsn(config)).stopped_rows()
+    stopped: dict[str, list[dict[str, Any]]] = {}
+    for row in stopped_rows:
+        stopped.setdefault(stop_reason(row), []).append(row)
     routes: dict[str, object] = runtime(config, hook(path))["native"]["routes"]
     transport = tracker_transport(config)
     listed = {issue["number"]: issue for issue in github.issues_with_label(
@@ -1263,17 +1320,11 @@ def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
         found.setdefault(why, []).append(row)
 
     def report(limit: int) -> dict[str, Any]:
-        groups = {why: {"count": len(listed_rows),
-                        "stages": dict(Counter(str(r["stage"]) for r in listed_rows)),
-                        "repos": dict(Counter(str(r["target"]) for r in listed_rows)),
-                        "issues": [r["issue"] if r["repo"] == key else f"{r['repo']}#{r['issue']}"
-                                   for r in listed_rows][:limit],
-                        "more": max(0, len(listed_rows) - limit)}
-                  for why, listed_rows in sorted(found.items())}
         return {"tracker": key, "rows": len(rows), "unclaimable": sum(len(v) for v in found.values()),
-                "reasons": groups}
+                "reasons": report_groups(found, key, limit),
+                "stopped": {"rows": len(stopped_rows), "reasons": report_groups(stopped, key, limit)}}
 
-    limit = max((len(v) for v in found.values()), default=0)
+    limit = max((len(v) for v in (*found.values(), *stopped.values())), default=0)
     while len(json.dumps(report(limit), sort_keys=True)) >= REPORT_CHARS and limit:
         limit //= 2
     return report(limit)
@@ -1360,7 +1411,8 @@ def command_parser() -> argparse.ArgumentParser:
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
     steps.add_parser("qualify", help="check this release and install its ledger schema")
     steps.add_parser("unclaimable",
-                     help="count the ready and needs_fix rows a claim would retire (read only)")
+                     help="count rows a claim would retire, plus stopped and withdrawn rows "
+                          "by reason code (read only)")
     deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
     deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
     deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
@@ -1469,7 +1521,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             config = load(path)
             result = qualify(config, path)
             if result["qualified"]:
-                Ledger(dsn(config)).install()
+                Ledger(dsn(config)).install(console_views_schema=config.get("console_views_schema"))
             else:  # the refusal by name on stderr, the one stream a deploy's failure carries
                 print("qualify refused: " + "; ".join(result["missing"]), file=sys.stderr)
         else:
