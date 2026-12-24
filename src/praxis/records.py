@@ -1087,6 +1087,7 @@ METRICS: dict[str, Metric] = {
     "retention.state_bytes": Metric("number"), "retention.gate_cache.over_bytes": Metric("number"),
     "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
     "intake.undraftable": Metric("numbers"), "same_reason_stop_run": Metric("numbers"),
+    "unannounced_stops": Metric("numbers"),
     "alert_intake.status": Metric("text", "alerts"), "alert_intake.window.current": Metric("flag", "alerts"),
     "alert_intake.refused": Metric("numbers", "alerts"),
     "alert_intake.open_per_key_max": Metric("number", "alerts"),

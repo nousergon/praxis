@@ -26,7 +26,8 @@ are `issue_spec.foreign_repository`, `issue_spec.acceptance_outside_pull_request
 agent job that failed, review rounds spent) is announced once on its tracker issue
 (`intake.notify_stops`, recorded in `stop_notice`), as is a park that waits on a person. Neither pages:
 only three stops or parks in a row with one code page, once, as a class (`praxis-same-reason-stops`
-on `same_reason_stop_run`).
+on `same_reason_stop_run`). A stop or park no tracker notice reaches (an adopted pull request, an
+unsettled landing, `merge_unknown`) pages alone instead (`praxis-unannounced-stop`).
 The operator must establish that the issue is open, dependency-free and authorized before admission.
 Admission returns what it wrote: `admitted`, `adopted`, `refreshed`, or nothing. It overwrites
 only an unleased ready row: an explicit `adopt_ready=True` call may adopt a legacy row only while

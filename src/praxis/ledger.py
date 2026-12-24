@@ -545,7 +545,8 @@ def requeue_bucket(then: ActionKind) -> RequeueBucket:
 
 #: Parks about a pull request already opened whose state is unknown, or already merged: a readmit
 #: clears the recorded pull request, so a fresh attempt could open a second one. They keep their
-#: label, `unapproved_merges` pages a merge, and they are never re-armed by a relabel.
+#: label, page alone (`praxis-unannounced-stop`; a merge, `unapproved_merges`) and are never
+#: re-armed by a relabel.
 MERGE_STATE_PARKS: tuple[ReasonCode, ...] = ("merge_unknown", UNAPPROVED_MERGE)
 #: Every code `REASONS` parks for a person (`requeue_bucket` "park"), derived from that one table,
 #: but `MERGE_STATE_PARKS`. Each ends as an issue stop does (`intake.notify_stops`): one comment naming

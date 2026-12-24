@@ -111,6 +111,18 @@ praxis-same-reason-stops:
     its code, reason and action; one item stopping pages no one. Read the named items'' reasons in the
     issue ledger and fix the shared cause (a lane, reviewer, gate or the issue contract the items
     share), then requeue them by adding the ready label again, or close them.'
+praxis-unannounced-stop:
+  metric: unannounced_stops
+  each: true
+  above: 0
+  dedup_minutes: 1440
+  action: 'An item stopped or parked where no tracker notice reaches it, so this page is its only
+    notice: an adopted pull request, a landing that may have opened a pull request, or a pull request
+    whose state is unknown. Read its reason in the issue ledger. adopt_stopped or adopt_conflicted: fix
+    the adopted pull request yourself or close it; reconcile (landing uncertain): Praxis settles it by
+    branch, or finish or undo the named branch or pull request by hand; merge_unknown: settle the named
+    pull request by hand, then requeue or close the issue. A relabel never re-arms an unsettled landing
+    or a merge_unknown park.'
 unclaimable-agent-jobs:
   metric: runner.unclaimable_agent_jobs
   above: 0

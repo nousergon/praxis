@@ -26,6 +26,8 @@ from praxis.budget import Meter, dollar_meter_current, own_calls_since
 from praxis.github import UNAPPROVED_MERGE
 from praxis.ledger import (
     AGENT_JOB_FAILED,
+    ANNOUNCED,
+    ANNOUNCED_ROW,
     ENGINE,
     FILES_BUSY,
     HOLD_UNCONFIRMED,
@@ -39,6 +41,7 @@ from praxis.ledger import (
     REASONS,
     SPEND_LINE_STOPPED,
     SPEND_SHARE_WAIT,
+    STOP_NOTICE_WINDOW,
     WITHDRAWN,
     Ledger,
     code,
@@ -61,6 +64,10 @@ SUCCESS_WINDOW = 20
 #: Every code an item stops or parks with for a person: a stop only a rewrite resolves, a park that
 #: waits on a person and a park about a pull request already opened or merged.
 STOP_CODES = tuple(dict.fromkeys((*ISSUE_STOPS, *PERSON_PARKS, *MERGE_STATE_PARKS)))
+#: The stops and parks that may have no notice home (`Ledger.stops` announces only `ANNOUNCED` codes
+#: on an `ANNOUNCED_ROW`): all of `STOP_CODES` but an unapproved merge, which pages through its own
+#: `unapproved_merges` condition.
+UNANNOUNCED_CODES = tuple(c for c in STOP_CODES if c != UNAPPROVED_MERGE)
 #: How many of the newest landings, stops and parks `same_reason_stop_run` reads; it bounds the read,
 #: never the alarm, which pages from a run of a few.
 STOP_RUN_SCAN = 50
@@ -176,6 +183,13 @@ QUERIES = {
               WHERE l.engine=%s AND x.h ? 'stage' AND """ + OF_TRACKER + """) e
             WINDOW p AS (PARTITION BY repo, issue ORDER BY i)) d GROUP BY at) g
         WINDOW t AS (ORDER BY at) ORDER BY at""",
+    #: Each current stop or park no tracker notice reaches, by `<item> <code>`: an adopted pull
+    #: request, an unsettled landing or a code `Ledger.stops` never announces (`merge_unknown`).
+    "unannounced": """SELECT repo||'#'||issue||' '||(history->-1->>'reason_code') name, 1 n
+        FROM praxis.issue_ledger WHERE engine=%s AND stage='needs_fix' AND holder='' AND lease_until IS NULL
+          AND history->-1->>'stage'=stage AND history->-1->>'reason_code'=ANY(%s)
+          AND NOT (history->-1->>'reason_code'=ANY(%s) AND """ + ANNOUNCED_ROW + """)
+          AND updated_at>=now()-%s""",
     #: The newest landings, stops and parks (`STOP_CODES`), newest first, each at the moment it
     #: reached that stage: a stop or park by its notice key, the code `Ledger.stops` announces.
     "stop_run": """SELECT repo||'#'||issue item,
@@ -404,6 +418,9 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     # The newest run of stops and parks sharing one code, unbroken by a landing or another code: one
     # item stopping pages no one (its tracker issue carries the notice); a run is a class failure.
     # Keyed by its code and its first item, so the same run pages once as it grows.
+    # A stop or park with no notice home pages alone, as its only notice.
+    out["unannounced_stops"] = counts("unannounced", ENGINE, list(UNANNOUNCED_CODES), list(ANNOUNCED),
+                                      STOP_NOTICE_WINDOW)
     events = rows("stop_run", ENGINE, WITHDRAWN, list(STOP_CODES), STOP_RUN_SCAN)
     head = events[0]["code"] if events else "landed"
     run = [] if head == "landed" else list(takewhile(lambda e: e["code"] == head, events))

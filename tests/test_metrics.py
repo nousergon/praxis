@@ -966,3 +966,24 @@ def test_a_different_reason_between_stops_breaks_the_run(ledger: Ledger) -> None
     found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
     assert found["same_reason_stop_run"] == {"review_rounds_exhausted since example/project#3": 2}
     assert same_reason_pages(ledger) == []
+
+
+def test_a_merge_unknown_park_is_never_silent(ledger: Ledger) -> None:
+    """2026-12-24: one stop no longer pages, as its tracker issue carries the notice; but a
+    merge_unknown park, an uncertain landing and an adopted pull request's park get no tracker notice,
+    so each still pages alone (`praxis-unannounced-stop`). A park the tracker notice reaches does not."""
+    from praxis.ledger import LANDING_UNCERTAIN
+    ledger.execute(metrics.SCHEMA)
+    stop_at(ledger, 1, "pull request state unknown: GitHub did not answer", 1)
+    stop_at(ledger, 2, "land step lost its answer" + LANDING_UNCERTAIN, 2)
+    stop_at(ledger, 3, "adopt_stopped: needs_fix (checks_red): the adopted pull request's checks are red", 3)
+    ledger.execute("""UPDATE praxis.issue_ledger SET specification=specification||'{"adopt": true}'
+        WHERE issue=3""")
+    stop_at(ledger, 4, "lease expired while drafting", 4)
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["same_reason_stop_run"] == {"reconcile since example/project#4": 1}
+    conditions = {"praxis-unannounced-stop": default_conditions()["praxis-unannounced-stop"]}
+    assert [row["key"] for row in metrics.evaluate(conditions, found, detail, LINK)] == [
+        "praxis-unannounced-stop:example/project#1 merge_unknown",
+        "praxis-unannounced-stop:example/project#2 reconcile",
+        "praxis-unannounced-stop:example/project#3 adopt_stopped"]
