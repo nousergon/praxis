@@ -661,9 +661,20 @@ def tick(spec: MetricsSpec, conditions: Mapping[str, AlertCondition], ledger: Le
              for row in evaluate(conditions, found, detail, spec["link"], expected_meters=expected_meters)]
     record(ledger, now, found)
     refused = send(spec, fired, publish)
-    write(spec["page"], json.dumps(page_record(ledger, spec, now, found, fired), default=str).encode())
-    if "history" in spec:
-        history.publish(ledger, spec["history"], write, now)
+    # The page names a history that could not be written: this step's log is on the host alone.
+    unwritten: Exception | None = None
+    try:
+        if "history" in spec:
+            history.publish(ledger, spec["history"], write, now)
+    except Exception as exc:  # noqa: BLE001 - named on the page, then raised.
+        unwritten = exc
+    shown = page_record(ledger, spec, now, found, fired)
+    if unwritten is not None:
+        shown["findings"].append({"key": "history", "condition": "history",
+                                  "detail": f"the history file was not written: {exception_name(unwritten)}"})
+    write(spec["page"], json.dumps(shown, default=str).encode())
+    if unwritten is not None:
+        raise unwritten
     if refused:
         raise undelivered(refused, len(fired))
     return {"conditions": len(fired), "alerts": [row["key"] for row in fired]}

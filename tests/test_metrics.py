@@ -228,6 +228,32 @@ def test_the_published_history_misses_a_decision_or_carries_a_token(ledger: Ledg
     assert (last["reason_code"], last["verdict"]) == ("spec_blocked", "fail")
 
 
+def test_a_history_that_cannot_be_written_shows_nowhere(ledger: Ledger) -> None:
+    """2026-12-24: the file was never written, and only the host's log said that the step failed. A former
+    tracker's text in place of an object must not stop the file, and a refused write is named on the page."""
+    history._WRITTEN.clear()  # pyright: ignore[reportPrivateUsage]
+    ledger.admit(issue(1))
+    moved = '["moved", {"stage": "ready", "evidence": "a link"}]'
+    ledger.execute("UPDATE praxis.issue_ledger SET history=%s::jsonb", (moved,))
+    store, now = Store({}), datetime.now(UTC)
+    spec: MetricsSpec = {**SPEC, "history": f"{STORE}history.jsonl"}
+
+    def refuse(url: str, body: bytes) -> None:
+        if url.endswith("history.jsonl"):
+            raise PermissionError("no detail of the store on the page")
+        store.write(url, body)
+
+    def publish(message: str, **fields: object) -> None:
+        pass
+    with pytest.raises(PermissionError):
+        metrics.tick(spec, {}, ledger, refuse, publish, meters={}, reports={}, now=now)
+    findings = json.loads(store.files[SPEC["page"]])["findings"]
+    assert [f["detail"] for f in findings if f["condition"] == "history"] == [
+        "the history file was not written: PermissionError"]
+    metrics.tick(spec, {}, ledger, store.write, publish, meters={}, reports={}, now=now)
+    assert json.loads(store.files[f"{STORE}history.jsonl"])["history"] == [{}, {"stage": "ready"}]
+
+
 def test_the_needs_fix_count_is_one_per_item_at_needs_fix(ledger: Ledger) -> None:
     """2026-12-23: the spec_blocked count read 6 with two such items at needs_fix: it counted each
     failed run, so an item that failed three times counted three. It counts the items at needs_fix
