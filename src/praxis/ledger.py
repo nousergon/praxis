@@ -213,7 +213,10 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     "checks_red": (r"draft checks red|^" + CHECKS_REFUSED, RETRY),
     REVIEW_EXHAUSTED: (r"^" + REVIEW_EXHAUSTED + r"\b", PARK),
     "review_findings": (r"^" + REVIEW_REFUSED, RETRY),
-    "review_unavailable": (r"^review could not produce a verdict$", RETRY),
+    #: REVIEW_FAULT_LIMIT review steps in a row gave no valid verdict at one head (`run.ReviewUnavailable`;
+    #: each before it went back to ready uncounted, to retry the review only): parked for a person to
+    #: fix the reviewers, never counted against the item or its drafter (NEVER_COUNTED).
+    "review_unavailable": (r"^review could not produce a verdict", PARK),
     "merge_closed": (r"^pull request closed unmerged", PARK),
     "merge_ejected": (r"^merge queue ejected the pull request", RETRY),
     #: GitHub reported the open pull request conflicting with its base: the state step marked it
@@ -254,8 +257,11 @@ BACKOFF, BACKOFF_CAP = timedelta(minutes=15), timedelta(hours=4)
 #: A target repository is known not to run its gate while this many of its items are held for
 #: BACKOFF_CODE: its other ready items are not claimed, so no draft is spent on a gate that cannot run.
 ROUTE_HELD = 2
+#: Parked codes that say nothing about the item or its drafter, so they never count either.
+NEVER_COUNTED: tuple[ReasonCode, ...] = ("review_unavailable",)
 #: The needs_fix reasons that never count toward an item's attempts, matched in SQL.
-NO_RETRY_SPENT = "|".join(f"({pattern})" for pattern, action in REASONS.values() if action == UNCOUNTED)
+NO_RETRY_SPENT = "|".join(f"({pattern})" for name, (pattern, action) in REASONS.items()
+                          if action == UNCOUNTED or name in NEVER_COUNTED)
 #: A relabel starts both budgets; a redesign starts only the review budget.
 RELABEL_EPOCH = ("coalesce((SELECT max(n) FROM jsonb_array_elements(history) WITH ORDINALITY e(h,n)"
                  " WHERE h->>'stage'='ready' AND h ? 'relabelled'),0)")
@@ -278,13 +284,17 @@ REJECTED = ("(SELECT coalesce(jsonb_agg(h->'evidence'->'rejected' ORDER BY n),'[
 COUNTED_FAILURE = ("h->>'stage'='needs_fix' AND coalesce(h->>'reason','') !~ %s "
                    "AND CASE WHEN h ? 'reason_code' THEN NOT h->>'reason_code'=ANY(%s) "
                    "ELSE coalesce(h->>'reason','') !~ %s END")
-UNCOUNTED_CODES = [name for name, (_, then) in REASONS.items() if then == UNCOUNTED]
+UNCOUNTED_CODES = [name for name, (_, then) in REASONS.items() if then == UNCOUNTED or name in NEVER_COUNTED]
 #: COUNTED_FAILURE's parameters, in order.
 COUNTED = (SETUP_FAILURE, UNCOUNTED_CODES, NO_RETRY_SPENT)
 #: The item's runner failures, oldest first: setup holds (`ready`) and needs_fix rows alike.
 RUNNER_FAULTS = ("(SELECT coalesce(jsonb_agg(h->>'reason' ORDER BY n),'[]'::jsonb) FROM "
                  "jsonb_array_elements(history) WITH ORDINALITY e(h,n)"
                  " WHERE h->>'stage' IN ('ready','needs_fix') AND coalesce(h->>'reason','') ~ %s)")
+#: The review retry the item's last outcome left (`Ledger.unclaim`'s `review_retry`), or NULL: any
+#: later entry but the claim itself ends it.
+REVIEW_RETRY = ("(SELECT h->'review_retry' FROM jsonb_array_elements(history) WITH ORDINALITY e(h,n)"
+                " WHERE h->>'stage'<>'claimed' ORDER BY n DESC LIMIT 1)")
 FAILURES = ("(SELECT coalesce(jsonb_agg(h->>'reason' ORDER BY n),'[]'::jsonb) FROM "
             "jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE " + COUNTED_FAILURE + ")")
 DRAFT_ATTEMPTS = ("(SELECT count(*) FROM jsonb_array_elements(history) WITH ORDINALITY e(h,n) WHERE "
@@ -722,6 +732,9 @@ class Claim:
     #: The runner's own failures in the item's history, oldest first (`RUNNER_FAULTS`): never in
     #: `failures`, read only to tell a drafter's spec_blocked answer to them (`run.Runner.carry`).
     runner_faults: tuple[str, ...] = ()
+    #: The review retry the item's last outcome left (`REVIEW_RETRY`): its pushed draft and how many
+    #: review steps in a row gave no valid verdict, or None.
+    review_retry: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1286,7 +1299,8 @@ class Ledger:
             WHERE (repo,issue)=(pick_repo,pick_issue)
             RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
               """ + FAILURES + """ AS failures,pick_job AS job,""" + REJECTED + """ AS rejected,
-              """ + REVIEW_FAILURES + """ AS review_failures,""" + RUNNER_FAULTS + """ AS runner_faults),
+              """ + REVIEW_FAILURES + """ AS review_failures,""" + RUNNER_FAULTS + """ AS runner_faults,
+              """ + REVIEW_RETRY + """ AS review_retry),
             recorded AS (
               INSERT INTO praxis.runs
                 (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
@@ -1308,7 +1322,8 @@ class Ledger:
                      rows[0]["visibility"], tuple(str(r) for r in rows[0]["failures"]),
                      rows[0]["job"], tuple(rows[0]["rejected"]),
                      tuple(rows[0]["review_failures"]),
-                     tuple(str(r) for r in rows[0]["runner_faults"])) if rows else None
+                     tuple(str(r) for r in rows[0]["runner_faults"]),
+                     rows[0]["review_retry"] if _is_dict(rows[0]["review_retry"]) else None) if rows else None
 
     def retire(self, claim: Claim, reason_code: ClaimRefusal, why: str) -> None:
         """Rest a claimed item no lane may draft now (`run.Admission`) as withdrawn, with its reason
@@ -1412,24 +1427,28 @@ class Ledger:
         if not rows:
             raise LostLease("claim lost, expired, or transition/head mismatch")
 
-    def unclaim(self, claim: Claim, *, reason: str) -> None:
+    def unclaim(self, claim: Claim, *, reason: str, evidence: dict[str, Any] | None = None,
+                review_retry: dict[str, Any] | None = None) -> None:
         """Return a claim back where it was claimed from, from any active stage: the budget closed
         before any call was sent, or the runner itself failed (`process.runner_fault`, `reason` a
-        `SETUP_FAILURE`, which history keeps for the runner-fault count). Not a failure, so it never
-        counts toward the requeue-once rule. An agent job goes back to needs_fix with its `TO_AGENT`
-        reason, for the next agent lane."""
+        `SETUP_FAILURE`, which history keeps for the runner-fault count, with its `evidence` if any,
+        and the `review_retry` its next claim reads, `Claim.review_retry`). Not a failure, so it never
+        counts toward the requeue-once rule. An agent job goes back to
+        needs_fix with its `TO_AGENT` reason, for the next agent lane."""
         if not reason.strip():
             raise ValueError("unclaim requires a reason")
         stage, why = ("needs_fix", claim.job) if claim.job else ("ready", reason)
+        entry = {"stage": stage, "reason": reason, **({"evidence": evidence} if evidence else {}),
+                 **({"review_retry": review_retry} if review_retry else {})}
         rows = self._execute("""
             UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',
               lease_until=NULL,updated_at=now(),since=now(),done_at=CASE WHEN %s THEN now() END,
-              history=history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason',%s,'run',claim_token))
+              history=history || jsonb_build_array(
+                %s::jsonb || jsonb_build_object('at',now(),'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage=ANY(%s)
-            RETURNING issue""", (stage, why, bool(claim.job), stage, reason, claim.repo, claim.issue, ENGINE,
-                                 claim.token, ENGINE, list(ACTIVE)))
+            RETURNING issue""", (stage, why, bool(claim.job), json.dumps(entry), claim.repo, claim.issue,
+                                 ENGINE, claim.token, ENGINE, list(ACTIVE)))
         if not rows:
             raise LostLease("claim lost, expired, or already settled")
 

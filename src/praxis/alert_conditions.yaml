@@ -109,7 +109,7 @@ item-stopped:
     then a stopped item cannot page.
 item-parked:
   metric: needs_fix_24h
-  match: ^(adopt_stopped|adopt_conflicted|reconcile|claimed_done_gate_red|no_cross_family_reviewer|merge_closed|merge_unknown)$
+  match: ^(adopt_stopped|adopt_conflicted|reconcile|claimed_done_gate_red|no_cross_family_reviewer|merge_closed|merge_unknown|review_unavailable)$
   above: 0
   dedup_minutes: 360
   action: 'An item is parked for a person with the listed code; read its reason in the issue ledger.
@@ -118,7 +118,9 @@ item-parked:
     then requeue or close; claimed_done_gate_red: fix the base or reject the claim, then requeue;
     no_cross_family_reviewer: configure a reviewer of another family for its visibility, then requeue;
     merge_closed: read why the pull request closed, then requeue or close the issue; merge_unknown:
-    settle the named pull request by hand, then requeue or close.'
+    settle the named pull request by hand, then requeue or close; review_unavailable: no reviewer gave a
+    valid verdict three review steps in a row at one head; read each reviewer''s reason in its
+    evidence, fix that reviewer, then requeue.'
 unclaimable-agent-jobs:
   metric: runner.unclaimable_agent_jobs
   above: 0

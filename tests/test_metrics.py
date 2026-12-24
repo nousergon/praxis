@@ -20,7 +20,7 @@ from nousergon_lib import github_app
 from test_runner_ledger import _must_claim, issue  # pyright: ignore[reportPrivateUsage]
 from test_runner_ledger import ledger as ledger
 
-from praxis import host, metrics, process
+from praxis import history, host, metrics, process
 from praxis.adapters import GitAdapters
 from praxis.budget import Meter
 from praxis.ledger import AGENT_JOB_FAILED, Ledger, ReasonCode
@@ -161,6 +161,41 @@ def test_each_page_finding_names_its_condition_so_alerts_do_not_fold_into_one(le
                  reports={"intake": {"outcome": "ok", "ready": 0}}, now=datetime.now(UTC))
     findings = json.loads(store.files[SPEC["page"]])["findings"]
     assert {f["condition"] for f in findings} == {"intake", "stalled", "parked"}
+
+
+def test_the_published_history_misses_a_decision_or_carries_a_token(ledger: Ledger) -> None:
+    """A reader without the database replays Praxis's decisions from this file, so an item or a step that
+    is not in it would never be compared; a claim's token has no business outside the database."""
+    history._WRITTEN.clear()  # pyright: ignore[reportPrivateUsage]
+    for number in (1, 2):
+        ledger.admit(issue(number))
+    claim = _must_claim(ledger, item="example/project#1")
+    ledger.advance(claim, "drafted", head="a" * 40, evidence={"receipt": "secret"})
+    ledger.advance(claim, "needs_fix", reason=f"spec_blocked: branch {claim.token}",
+                   evidence={"verdict": "fail"})
+    ledger.record_evidence("example/project", 2, {"run_id": "r1"})
+    store, now = Store({}), datetime.now(UTC)
+    spec: MetricsSpec = {**SPEC, "history": f"{STORE}history.jsonl"}
+    writes: list[str] = []
+
+    def write(url: str, body: bytes) -> None:
+        writes.append(url)
+        store.write(url, body)
+
+    def publish(message: str, **fields: object) -> None:
+        pass
+    for _ in range(2):
+        metrics.tick(spec, {}, ledger, write, publish, meters={}, reports={}, now=now)
+    assert writes.count(f"{STORE}history.jsonl") == 1
+    text = store.files[f"{STORE}history.jsonl"].decode()
+    assert claim.token and claim.token not in text and "secret" not in text
+    rows = [json.loads(line) for line in text.split("\n") if line]
+    stored = [ledger.get("example/project", n)["history"] for n in (1, 2)]
+    decided = [[(h.get("stage"), h["at"]) for h in steps] for steps in stored]
+    assert [[(h.get("stage"), h["at"]) for h in row["history"]] for row in rows] == decided
+    assert [row["issue"] for row in rows] == [1, 2]
+    last = rows[0]["history"][-1]
+    assert (last["reason_code"], last["verdict"]) == ("spec_blocked", "fail")
 
 
 def test_the_needs_fix_count_is_one_per_item_at_needs_fix(ledger: Ledger) -> None:

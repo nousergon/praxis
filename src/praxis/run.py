@@ -61,7 +61,7 @@ from praxis.process import (
     UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
     Refusal,
-    RouteUnavailable,
+    RunnerUnavailable,
     child_environment,
     credential_failure,
     failure_summary,
@@ -132,14 +132,31 @@ def source_lines(paths: list[Path]) -> int:
                if line.strip() and not line.lstrip().startswith("#"))
 
 
-class ReviewUnavailable(RuntimeError):
-    """Every allowed reviewer failed; the item waits with each reviewer's reason, and the count of
-    calls that yielded no verdict by reason code (`invalid_verdicts`), recorded with the chain error."""
+#: How many review steps in a row may give no valid verdict at one head before the item is parked for
+#: a person (`review_unavailable`): a backstop against a reviewer that never answers validly, set wide.
+REVIEW_FAULT_LIMIT = 3
 
-    def __init__(self, failures: list[str], invalid_verdicts: dict[str, int]) -> None:
-        super().__init__("review could not produce a verdict")
+
+class ReviewUnavailable(RunnerUnavailable):
+    """No allowed reviewer gave a valid verdict: each was unreachable, failed, broke the findings
+    contract or was refuted by its own tests. Nothing judged the draft, so it is never a review
+    round (2026-12-24: a round with no verdict was counted, and an item could be sent to redesign on
+    invalid verdicts alone): the item goes back to ready uncounted, as for any runner fault, with
+    each reviewer's reason, the count of calls that yielded no verdict by reason code
+    (`invalid_verdicts`) and the findings their tests refuted (`refuted`). `retry` is what its next
+    claim reads (`Ledger.unclaim`): the pushed draft, reviewed again without a new draft
+    (`Runner.carry`), and how many review steps in a row gave no valid verdict at that head."""
+
+    retry: dict[str, Any]
+
+    def __init__(self, failures: list[str], invalid_verdicts: dict[str, int],
+                 refuted: list[dict[str, Any]] | None = None) -> None:
+        nodes = sorted({str(finding.get("reproduce")) for finding in refuted or []})
+        super().__init__("no reviewer gave a valid verdict"
+                         + (f"; refuted {', '.join(nodes)}" if nodes else ""))
         self.failures = failures
         self.invalid_verdicts = invalid_verdicts
+        self.refuted = refuted or []
 
 
 class Adapters(Protocol):
@@ -362,7 +379,8 @@ def chain_error(step: str, exc: BaseException) -> tuple[str, dict[str, Any] | No
         evidence["credential_failure"] = credential.model_dump()
     reason += UNCERTAIN.get(step, "")
     if isinstance(exc, ReviewUnavailable):
-        evidence |= {"invalid_verdicts": exc.invalid_verdicts, "failed_reviewers": exc.failures}
+        evidence |= {"invalid_verdicts": exc.invalid_verdicts, "failed_reviewers": exc.failures,
+                     **({"refuted": exc.refuted} if exc.refuted else {})}
     elif isinstance(exc, CommandFailed):
         evidence |= {**({"gate_refusal": exc.gate_refusal} if exc.gate_refusal else {}),
                      **({"gate_reason_code": exc.reason_code} if exc.reason_code else {})}
@@ -402,12 +420,13 @@ VERDICT_LABELS: dict[str, str] = {"pass": "pass", "findings": "fail", "unclear":
 
 def review_label(reviewer: str, result: dict[str, Any], refused: Refused | None) -> str:
     """Pure. A review step's log label: the reviewing lane, its verdict (pass, fail, unclear, or
-    invalid with the refusal's code) and how many findings it gave."""
+    invalid with the refusal's code), how many findings it gave and how many its tests refuted."""
     findings = result.get("findings")
     count = len(cast(list[object], findings)) if refused is None and isinstance(findings, list) else 0
     verdict = (f"invalid:{refused.code}" if refused is not None
                else VERDICT_LABELS.get(str(result.get("verdict")), "unknown"))
-    return f"lane={reviewer} verdict={verdict} findings={count}"
+    refuted = f" refuted={len(refused.refuted)}" if refused is not None and refused.refuted else ""
+    return f"lane={reviewer} verdict={verdict} findings={count}{refuted}"
 
 
 def unproven(found: dict[str, Any], base: str, check: dict[str, Any] | None = None) -> DoneRefusal | None:
@@ -877,10 +896,14 @@ class Runner:
                 "complexity": claim.specification["complexity"], "drafter": self.lane}
 
     def review(self, claim: Claim, payload: dict[str, Any], reviewers: list[str]) -> dict[str, Any]:
-        """The first listed reviewer that answers. A failed call (a usage refusal, an outage)
-        moves to the next allowed opposite-family reviewer; a verdict is never re-asked."""
+        """The first listed reviewer that answers. A failed call (a usage refusal, an outage), or a
+        verdict its own named tests refuted, moves to the next allowed opposite-family reviewer at the
+        same head, using no review round; a verdict is never re-asked. Refuted findings ride on, whole,
+        as `refuted`. A reproduction the gate's sandbox could not run stops the walk: the item is held
+        uncounted like any step with no valid verdict, never judged on an unchecked finding."""
         failures: list[str] = []
         invalid: dict[str, int] = {}
+        refuted: list[dict[str, Any]] = []
         for reviewer in reviewers:
             self.review_family = self.models[reviewer]["family"]
             started = time.monotonic()
@@ -899,15 +922,28 @@ class Runner:
                     # refusal is counted by its code.
                     failures.append(f"{reviewer}: {refused.code}: {refused.detail}")
                     invalid[refused.code] = invalid.get(refused.code, 0) + 1
+                    refuted += [finding.model_dump(mode="json", exclude_none=True)
+                                for finding in refused.refuted]
+                    if refused.code == "reproduction_could_not_run":
+                        # A sandbox that cannot check findings cannot check the next reviewer's
+                        # either: hold now, through the same retry record and fault count (PR #199
+                        # review: a bare runner fault dropped both and re-drafted every claim).
+                        break
                     continue
                 review.update(seconds=time.monotonic() - started, reviewer=reviewer,
-                              failed_reviewers=failures, **({"invalid_verdicts": invalid} if invalid else {}))
+                              failed_reviewers=failures, **({"invalid_verdicts": invalid} if invalid else {}),
+                              **({"refuted": refuted} if refuted else {}))
                 return review
-        if failures and invalid.get("route_unavailable") == len(failures):
-            # No reviewer's model route could be reached: the runner's, never the draft's
-            # (`process.runner_fault`). The claim boundary holds the item uncounted.
-            raise RouteUnavailable("no reviewer's model route was reachable")
-        raise ReviewUnavailable(failures, invalid)
+        # No valid verdict: never a round. The claim boundary holds the item uncounted to review this
+        # head again, or parks it once REVIEW_FAULT_LIMIT steps in a row gave none.
+        unavailable = ReviewUnavailable(failures, invalid, refuted)
+        head, prior = payload.get("head"), claim.review_retry or {}
+        pushed_draft = bool(payload.get("branch")) and head != payload.get("base")
+        pushed = ({key: payload[key] for key in ("branch", "base", "target", "gated_tests")}
+                  | {"family": self.draft_family} if pushed_draft else {})
+        faults = prior.get("faults") if prior.get("head") == head else 0
+        unavailable.retry = {"head": head, **pushed, "faults": (faults if type(faults) is int else 0) + 1}
+        raise unavailable
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
         """One step of a held claim: its run row, the lease check, then the adapter."""
@@ -955,8 +991,7 @@ class Runner:
         if len(claim.review_failures) + failed >= self.review_round_limit:
             reason_code = REVIEW_EXHAUSTED
             reason = f"{REVIEW_EXHAUSTED}: {reason}"
-        self.ledger.advance(claim, "needs_fix", reason=reason, reason_code=reason_code, evidence=evidence,
-                            chain_error=reason_code == "review_unavailable")
+        self.ledger.advance(claim, "needs_fix", reason=reason, reason_code=reason_code, evidence=evidence)
         return reason
 
     @staticmethod
@@ -1198,6 +1233,13 @@ class Runner:
                 and len(claim.review_failures) >= self.review_round_limit):
             return "needs_fix", self.refuse_review(
                 claim, {}, "redesign required before another review", REVIEW_EXHAUSTED, failed=False)
+        retry = claim.review_retry or {}
+        if retry.get("branch") and not claim.job:
+            # The last review step gave no valid verdict on this pushed draft: review it again at its
+            # head, under its own drafter's family, with no new draft (`adapters.GitAdapters.resume`).
+            payload["review_retry"] = retry
+            self.draft_family = str(retry.get("family"))
+            reviewers = [r for r in reviewers if self.models[r]["family"] != self.draft_family]
         started = time.monotonic()
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started
@@ -1229,7 +1271,8 @@ class Runner:
             # An agent job splits, rewrites or closes the issue; it never lands a draft of its own.
             return "needs_fix", self.fail(claim, draft, reason="an agent job may not push a draft")
         head, branch = drafted(draft, self.draft_family)
-        payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"))
+        payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"),
+                       gated_tests=draft.get("gated_tests") or [])
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
         # Shared policy or a dated drafter waiver: land on checks alone, recorded as waived, never as
         # a pass. A waiver never reaches a red line: a waived draft's exact range is checked first,
@@ -1239,13 +1282,7 @@ class Runner:
         if (early is not None and early.get("head") == head and early.get("passed") is True
                 and landing_red_lines(claim.specification.get("marks"), early.get("red_lines"))):
             waiver = False
-        try:
-            review = self.waived_review(claim, head) if waiver else self.review(claim, payload, reviewers)
-        except ReviewUnavailable as exc:
-            written = refused_draft({"invalid_verdicts": exc.invalid_verdicts,
-                                     "failed_reviewers": exc.failures}, head, branch)
-            return "needs_fix", self.refuse_review(
-                claim, written, str(exc), "review_unavailable")
+        review = self.waived_review(claim, head) if waiver else self.review(claim, payload, reviewers)
         if (review.get("family") != self.review_family
                 or (not waiver and review.get("family") == self.draft_family)
                 or review.get("verdict") != ("waived" if waiver else "pass")):
@@ -1428,11 +1465,13 @@ class Runner:
             # GitHub's own failure says nothing about the item: it is held uncounted like a setup
             # failure, never fed to a drafter, and the lane rests until GitHub's retry time. A landing
             # GitHub may have half done (a server error while opening its pull request) stays uncertain.
-            # A model route no reviewer could reach (`RouteUnavailable`) is held the same way.
+            # A model route no reviewer could reach (`RouteUnavailable`), or any other part of the
+            # runner that could not run (`RunnerUnavailable`), is held the same way.
+            parked = isinstance(exc, ReviewUnavailable) and exc.retry["faults"] >= REVIEW_FAULT_LIMIT
             held = ((outage is not None and (self.step not in UNCERTAIN or outage.throttled))
-                    or isinstance(exc, RouteUnavailable))
-            reason, evidence = ((f"{RUNNER_FAILED}{self.step}: {failure_summary(exc)}", None) if held
-                                else chain_error(self.step, exc))
+                    or isinstance(exc, RunnerUnavailable)) and not parked
+            reason, evidence = ((f"{RUNNER_FAILED}{self.step}: {failure_summary(exc)}",
+                                 chain_error(self.step, exc)[1]) if held else chain_error(self.step, exc))
             if held:
                 outcome = "setup_hold"
                 self.retry_at = outage.retry_at if outage is not None else None
@@ -1440,8 +1479,17 @@ class Runner:
                 if held:
                     # The one return of a runner fault (`Ledger.unclaim`), as for a setup hold: a plain
                     # item to ready, an agent job to needs_fix with its own instruction, the fault in
-                    # history where the runner-fault count reads it, never a counted failure.
-                    self.ledger.unclaim(claim, reason=reason)
+                    # history where the runner-fault count reads it, never a counted failure. A review
+                    # with no valid verdict keeps its per-reviewer evidence there for the day's report.
+                    self.ledger.unclaim(claim, reason=reason, evidence=evidence, review_retry=(
+                        exc.retry if isinstance(exc, ReviewUnavailable) else None))
+                elif isinstance(exc, ReviewUnavailable):
+                    # The backstop: a person fixes the reviewers; never counted against the item.
+                    reason = (f"review could not produce a verdict: {exc.retry['faults']} review steps in a "
+                              f"row gave none at {exc.retry['head']}")
+                    self.ledger.advance(claim, "needs_fix", reason=reason, reason_code="review_unavailable",
+                                        evidence={**(evidence or {}), "review_retry": exc.retry},
+                                        job_failure=False)
                 else:
                     self.ledger.advance(claim, "needs_fix", reason=reason, chain_error=True,
                                         evidence=evidence)
