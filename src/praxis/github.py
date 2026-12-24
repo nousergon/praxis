@@ -6,6 +6,7 @@ import base64
 import binascii
 import http.client
 import json
+import logging
 import re
 import time
 import urllib.error
@@ -173,6 +174,25 @@ def label_pull(transport: Transport, repo: str, number: int, complexity: object)
         names = _label_names(transport("POST", path, {"labels": [label]}))
     if [name for name in names if name.startswith(COMPLEXITY_LABEL_PREFIX)] != [label]:
         raise GitHubError("pull request complexity label is missing or ambiguous")
+
+
+def ask_person(transport: Transport, repo: str, number: int, label: str | None) -> str:
+    """Put the operator's ask label (`github.ask_label`) on a pull request Praxis holds for a person,
+    so it appears on that person's list of asks; no label configured, nothing is called. Adding a
+    label never removes one, and nothing here ever takes it off. Never raises: a failure is logged
+    with its reason and returned, and never changes the hold. Returns "" once attached."""
+    if not label:
+        return ""
+    try:
+        names = _label_names(transport("POST", f"/repos/{repo}/issues/{number}/labels",
+                                       {"labels": [label]}))
+        reason = "" if label in names else "GitHub did not attach it"
+    except GitHubError as exc:
+        reason = f"{exc} ({exc.status})" if exc.status else str(exc)
+    if reason:
+        logging.getLogger(__name__).warning("ask_label repo=%s pull=%s outcome=failed reason=%s",
+                                            repo, number, reason)
+    return reason
 
 
 def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, title: str,

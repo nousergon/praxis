@@ -194,6 +194,15 @@ credential-tick:
   dedup_minutes: 360
   action: A tick step's GitHub App token was refused or could not be minted (the key names the step, outcome
     and reason code); fix the App grants for the tracker, or restore the App key parameter.
+praxis-gate-cache-over-bound:
+  metric: retention.gate_cache.over_bytes
+  above: 0
+  dedup_minutes: 360
+  action: The landing gate's cache is still over retention.gate_cache_max_bytes after the retention pass
+    (the praxis-tick retention log line's gate_cache and errors say why, such as gates busy through the
+    drain); free what else fills the cache or raise the bound before the host's disk fills.
+  unmeasured_action: The retention pass did not size the landing gate's cache; restore the retention
+    tick step.
 gate-runs-stale:
   metric: gate_runs_age_minutes
   above: 1440
