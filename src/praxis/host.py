@@ -456,7 +456,8 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "github": {"tracker_repo": config["tracker"], "ready_label": config["intake"]["ready_label"],
                    "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API),
-                   "login": github_login(config["commit_identity"])},
+                   "login": github_login(config["commit_identity"]),
+                   **({"ask_label": config["ask_label"]} if config.get("ask_label") else {})},
         **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
@@ -633,7 +634,8 @@ def queue_routes(config: HostConfigSpec) -> dict[str, LandingRoute]:
         message = adapters.commit_message(payload, dict(config["routes"][repo]))
         return policy.land(redline_policy(config), repo_transport(config, repo), payload,
                            root=checkout_path(config, repo), message=message,
-                           own=github_login(config["commit_identity"]))
+                           own=github_login(config["commit_identity"]),
+                           ask_label=config.get("ask_label"))
 
     def state(payload: dict[str, Any]) -> dict[str, Any]:
         repo = str(payload["repo"])

@@ -32,6 +32,7 @@ from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE, SpendShareClosed
 from praxis.github import (
     API,
+    ask_person,
     find_pull,
     held_merged,
     hold,
@@ -1923,10 +1924,17 @@ class GitAdapters:
         lines = landing_red_lines(payload["specification"].get("marks"), found)
         message = commit_message(payload, route)
         body = message + ("\n" + trailer(lines) if lines else "")
+        transport = self.github_transport()
         opened = open_pull_request(
-            self.github_transport(), repo=payload["repo"], head=payload["branch"], base=target,
+            transport, repo=payload["repo"], head=payload["branch"], base=target,
             title=message.splitlines()[0], body=body,
             complexity=payload["specification"].get("complexity"))
+        if lines:
+            # Held for a person: on their list of asks (`github.ask_person`), whatever its answer.
+            settings = self.config.get("github")
+            label = settings.get("ask_label") if _is_dict(settings) else None
+            ask_person(transport, payload["repo"], opened["number"],
+                       label if isinstance(label, str) else None)
         # The state step hands it to GitHub only when it asks to merge.
         return {"head": payload["head"], "pending_merge": True, "pull": opened["number"],
                 "url": opened["url"], "repo": payload["repo"], "target": target,

@@ -1486,6 +1486,10 @@ class HostConfigSpec(TypedDict):
     region: Text
     tracker: FullRepo
     github_api: NotRequired[Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]]
+    #: The label on the person's list of asks, which Praxis puts once on a pull request it holds
+    #: for a person because its change is on a red line (`github.ask_person`), and never removes.
+    #: Unset, no label is put on.
+    ask_label: NotRequired[Text]
     #: The SSM parameter that holds the ledger DSN: its name, never its value.
     dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
     #: The GitHub App identity. Its grants are derived (`app_grants`), never written.

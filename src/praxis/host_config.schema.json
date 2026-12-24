@@ -1299,6 +1299,11 @@
     "adapters": {
       "$ref": "#/$defs/AdapterSettings"
     },
+    "ask_label": {
+      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+      "title": "Ask Label",
+      "type": "string"
+    },
     "cadence": {
       "$ref": "#/$defs/Cadence"
     },
