@@ -88,6 +88,15 @@ def router_key(name: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def litellm_key(read: Callable[[str], str | None], name: str) -> str:
+    """The router credential `name` as the router's LiteLLM takes it from a caller on its own host, for
+    an agent command that calls it directly. No value: no call, and the runner's fault."""
+    value = read(name)
+    if not value or any(c.isspace() for c in value):
+        raise RouteUnavailable(f"no value for the router credential {name}")
+    return str(importlib.import_module("krepis.edge_keys").key_of(value))
+
+
 def routed(route: dict[str, Any], router: Router | None) -> tuple[str, dict[str, str]]:
     """A routed target's base address and its authorization, only at the operator's router."""
     if router is None:

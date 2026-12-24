@@ -8,7 +8,7 @@ from argparse import Namespace
 from email.message import Message
 from http import HTTPStatus
 from pathlib import Path
-from types import TracebackType
+from types import SimpleNamespace, TracebackType
 from typing import Any, NoReturn, Self
 
 import pytest
@@ -22,7 +22,7 @@ from praxis.chat import MAX_BODY_BYTES, ChatClient, RequestTooLarge, answer, wir
 from praxis.credit_tools import draft
 from praxis.ledger import Ledger
 from praxis.models import canary, probe, table
-from praxis.process import Refusal
+from praxis.process import Refusal, RouteUnavailable
 from praxis.run import Runner, roles, waiver
 
 ROUTE: dict[str, Any] = {
@@ -45,6 +45,8 @@ def agent(reply: dict[str, Any]) -> list[str]:
     {"visibility": []}, {"prompt": "file"}, {"output": "xml"}, {"review_argv": []},
     {"decline": ["Red Line"]}, {"decline": ["red_line", "red_line"]}, {"decline": "red_line"},
     {"thinking": "low"},  # a cli row has no chat body to carry it
+    {"router_key_env": {"ROUTER_AUTH": "MY_CREDENTIAL"}},  # the agent's own commands would see it
+    {"router_key_env": {"ROUTER_KEY": "/a/path"}}, {"router_key_env": {}},
     {"reasoning_effort": "low"},  # replaced by `thinking`; never dropped in silence
 ])
 def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change: dict[str, object]) -> None:
@@ -235,6 +237,22 @@ def test_probe_refuses_an_agent_command_not_installed(repository: Repository) ->
     adapter.models["codex"]["review_argv"] = ["no-such-agent-command"]
     with pytest.raises(Refusal, match=r"^agent command not installed$"):
         adapter.invoke("probe", {"model": "codex", "run_id": "probe-1", "claim": "probe-1"})
+
+
+def test_an_agent_command_gets_the_router_key_and_does_not_start_without_it(
+        repository: Repository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "krepis.edge_keys", SimpleNamespace(key_of="sk-{}".format))  # host extra
+    adapter, _, _ = repository
+    started = tmp_path / "started"
+    adapter.models["codex"].update(router_key_env={"ROUTER_KEY": "MY_CREDENTIAL"}, draft_argv=[
+        sys.executable, "-c", f"import os; open({str(started)!r}, 'w').write(os.environ['ROUTER_KEY'])"])
+    adapter.router_key = {"ANOTHER": "invented"}.get
+    with pytest.raises(RouteUnavailable, match=r"^no value for the router credential MY_CREDENTIAL$"):
+        adapter.native_call("codex", tmp_path, "task", payload(), "draft")
+    assert not started.exists()
+    adapter.router_key = {"MY_CREDENTIAL": "invented"}.get
+    adapter.native_call("codex", tmp_path, "task", payload(), "draft")
+    assert started.read_text() == "sk-invented"
 
 
 def test_probe_makes_one_verdict_round_trip_only_when_asked(repository: Repository) -> None:

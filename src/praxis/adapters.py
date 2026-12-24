@@ -27,7 +27,7 @@ from nousergon_lib.agent_heartbeat import log
 from pydantic import ValidationError
 
 from praxis import github
-from praxis.chat import MAX_BODY_BYTES, ChatClient, Router, router_key
+from praxis.chat import MAX_BODY_BYTES, ChatClient, Router, litellm_key, router_key
 from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import DEADLINE, SpendShareClosed
 from praxis.github import (
@@ -969,10 +969,13 @@ class GitAdapters:
             at = len(argv) - (argv[-1:] == ["-"])
             argv[at:at] = ["--output-schema", REVIEW_SCHEMA]
         argv += [prompt] if spec["prompt"] == "arg" else []
+        environment = {variable: litellm_key(self.router_key, credential)
+                       for variable, credential in spec.get("router_key_env", {}).items()}
         emit = Spool(Path(self.config["trace_spool"])).emit
         with receipt(emit, run_id=payload.get("run_id", payload["claim"]), source="praxis-" + name,
                      family=spec["family"], step=step, granularity="cli-session", model=None) as event:
-            output = self.command(argv, tree, "" if spec["prompt"] == "arg" else prompt, timeout=timeout)
+            output = self.command(argv, tree, "" if spec["prompt"] == "arg" else prompt,
+                                  environment=environment, timeout=timeout)
             try:
                 rows = cli_rows(output, spec["output"])
             except ValueError:
