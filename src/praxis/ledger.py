@@ -48,8 +48,8 @@ ReasonCode = Literal[
     AdmissionReason, ClaimRefusal,
     "adopt_stopped", "agent_job_failed", "reconcile", "setup_failed", "gate_could_not_run", "token_limit",
     "issue_unclear", "found_done_refused", "claimed_done_gate_red", "done_unproven", "spec_blocked",
-    "out_of_scope_files", "no_cross_family_reviewer", "checks_red", "review_rounds_exhausted",
-    "review_findings", "review_unavailable",
+    "out_of_scope_files", "untouched_files", "no_cross_family_reviewer", "checks_red",
+    "review_rounds_exhausted", "review_findings", "review_unavailable",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
     "credential_refused", "credential_mint_failed", "spend_line_stopped", "merge_conflicted",
     "unapproved_merge",
@@ -191,6 +191,11 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     #: A draft changed files outside the issue's Files: the specification needs the full edit surface,
     #: so an agent rewrites it for the refile path with the changed files named.
     "out_of_scope_files": (r"^out_of_scope_files\b", "to_agent: rewrite"),
+    #: A draft left a file the issue lists unchanged and gave no reason for it (`adapters.untouched`):
+    #: the issue is sound, the draft unfinished, so another model drafts it, told to finish every
+    #: listed file or say why it is untouched (2026-12-24: a draft that deleted none of four listed
+    #: files landed and closed its issue).
+    "untouched_files": (r"^untouched_files\b", RETRY),
     #: The item has no reviewer of another family: drafting it could only spend calls on a review that
     #: cannot pass, so the claim refuses before any draft. A person configures the reviewer.
     "no_cross_family_reviewer": (r"^no_cross_family_reviewer\b", PARK),

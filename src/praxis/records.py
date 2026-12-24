@@ -1067,6 +1067,7 @@ METRICS: dict[str, Metric] = {
     "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
     "pending_merge_armed_oldest_minutes": Metric("number"), "pending_unread_seconds": Metric("number"),
     "merge_hold_unconfirmed": Metric("number"), "unapproved_merges": Metric("number"),
+    "waiting_for_person": Metric("number"), "waiting_for_person_oldest_hours": Metric("number"),
     "files_busy": Metric("number"), "files_busy_oldest_minutes": Metric("number"),
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
@@ -1486,6 +1487,10 @@ class HostConfigSpec(TypedDict):
     region: Text
     tracker: FullRepo
     github_api: NotRequired[Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]]
+    #: The label on the person's list of asks, which Praxis puts once on a pull request it holds
+    #: for a person because its change is on a red line (`github.ask_person`), and never removes.
+    #: Unset, no label is put on.
+    ask_label: NotRequired[Text]
     #: The SSM parameter that holds the ledger DSN: its name, never its value.
     dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
     #: The GitHub App identity. Its grants are derived (`app_grants`), never written.
