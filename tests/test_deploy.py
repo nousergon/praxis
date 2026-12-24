@@ -4,6 +4,7 @@ They take the worker's identity and the release root from the deployer's own `de
 through its loader, and Praxis's additions from `systemd`; what they render is what that deployer
 accepts, and each unit carries its own memory cap."""
 import json
+import os
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -11,7 +12,7 @@ import pytest
 import yaml
 from nousergon_lib import host_deploy
 from nousergon_lib.host_release import Refused, Units
-from test_host import CONFIG
+from test_host import CONFIG, write
 
 from praxis import deploy, host
 from praxis.process import failure_summary
@@ -116,9 +117,62 @@ def test_the_worker_unit_takes_its_identity_from_config_and_keeps_its_sandbox(tm
     assert "User=worker\nGroup=worker\n" in worker and "Slice=batch.slice\n" in worker
     assert "ProtectSystem=strict\n" in worker and "NoNewPrivileges=yes\n" in worker
     assert f"PATH={fake.root}/current/venv/bin:{deploy.SYSTEM_PATH}\n" in worker
-    fake.systemd["service"] = {"ProtectSystem": "no"}
-    with pytest.raises(ValueError, match="ProtectSystem"):
-        _ = fake.units()
+    for directive in ("ProtectSystem", "ExecReload"):
+        fake.systemd["service"] = {directive: "no"}
+        with pytest.raises(ValueError, match=directive):
+            _ = fake.units()
+
+
+def test_the_worker_reloads_by_sighup_to_serve_alone(tmp_path: Path) -> None:
+    """`systemctl reload` reaches serve, which takes a reloadable change between claims."""
+    worker = Host(tmp_path).units()[deploy.WORKER]
+    assert "ExecReload=/bin/kill -HUP $MAINPID\nKillMode=mixed\n" in worker
+
+
+def test_the_shared_deployer_accepts_praxis_reload_check_and_in_use_as_its_reload(tmp_path: Path) -> None:
+    fake = Host(tmp_path)
+    fake.section["reload"] = {
+        "check": [PRAXIS, "--config", "{config}", "reload-check", "--running", "{origin}"],
+        "in_use": [PRAXIS, "--config", "{config}", "in-use"], "seconds": 1800}
+    host_deploy.check(fake.write(), host_deploy.load(fake.path))
+
+
+@pytest.mark.parametrize("change", ["reloadable", "restart-only", "file beside"])
+def test_reload_check_admits_only_what_serve_would_take_by_reload(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], change: str) -> None:
+    """The deployer asks the candidate release the same question serve answers on SIGHUP
+    (`host.reload_plan`), so a reload it sends is never one serve refuses."""
+    running, candidate = tmp_path / "r1", tmp_path / "r2"
+    running.mkdir()
+    candidate.mkdir()
+    base = {**CONFIG, "state_root": str(tmp_path / "state")}
+    old = write(running, base)
+    new = write(candidate, {"reloadable": {**base, "cadence": {"in_flight_seconds": 120}},
+                            "restart-only": {**base, "state_root": str(tmp_path / "elsewhere")},
+                            "file beside": base}[change])
+    if change == "file beside":
+        _ = (candidate / "policy.yaml").write_text("x: 1\n")
+    status = host.main(["--config", str(new), "reload-check", "--running", str(old)])
+    answer = json.loads(capsys.readouterr().out)
+    assert (status, answer["reloadable"]) == ((0, True) if change == "reloadable" else (1, False))
+    assert answer["keys"] == (["cadence"] if change == "reloadable" else [])
+
+
+def test_in_use_prints_the_release_each_running_worker_process_reads(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The shared deployer prunes none of these: a slot finishes its item in hand from the
+    release it started on, after serve took a reload."""
+    state = tmp_path / "state"
+    (state / "workers").mkdir(parents=True)
+    path = write(tmp_path, {**CONFIG, "state_root": str(state)})
+    releases = tmp_path / "releases"
+    _ = (state / "serve.json").write_text(json.dumps(
+        {"pid": os.getpid(), "release": str(releases / "new" / "config" / "config.yaml")}))
+    for slot, (release, pid) in enumerate([("old", os.getpid()), ("gone", 2**22 + 1)]):
+        _ = (state / "workers" / f"{slot}.json").write_text(json.dumps(
+            {"pid": pid, "release": str(releases / release / "config" / "config.yaml")}))
+    assert host.main(["--config", str(path), "in-use"]) == 0
+    assert capsys.readouterr().out == f"{releases / 'new'}\n{releases / 'old'}\n"
 
 
 @pytest.mark.parametrize("caps", [CAPS, {"worker": CAPS["worker"]}, None], ids=["all", "worker only", "none"])

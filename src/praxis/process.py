@@ -260,6 +260,16 @@ GATE_NOT_STARTED = 75
 #: the runner kills it, set once by the runner (`run.CommandAdapters.command`), since monotonic time
 #: does not cross processes. The adapter cuts every child before it (TEARDOWN_SECONDS).
 STEP_END = "PRAXIS_STEP_END"
+#: The environment variable that carries a draft step's grace to its adapter: seconds past STEP_END
+#: at which the runner's kill falls, granted back to the draft only for time its landing gate spent
+#: waiting for a host permit (`adapters.GitAdapters.extend`). A queued gate is not the drafter's
+#: time (2026-12-24: four drafts ran the whole step and the journal could not say how much of it
+#: went to the model, the permit queue or the gate). Absent, there is none.
+STEP_GRACE = "PRAXIS_STEP_GRACE"
+#: The longest any adapter step runs, its grace included: the runner kills it by then, so no call
+#: made inside one outlives it. A receipt that never recorded its end is settled after this
+#: (`ledger.OWN_CALLS`).
+STEP_SECONDS_MAX = 3600
 #: The environment variable through which the draft step asks its landing gate for the generated
 #: files its run regenerates (`gate.GateRunner.regenerated`): the directory to write them under. An
 #: environment variable, not an argument, so an operator's own gate command and a drafter running
@@ -553,10 +563,11 @@ def memory_room(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/
 
 
 #: How long a slot rests after each pass outcome: None waits for serve's wake, so an idle slot never
-#: contacts the ledger on a rhythm of its own; a number is a fixed pause (a setup hold, or a
-#: cooldown after an error).
+#: contacts the ledger on a rhythm of its own; a number is a fixed pause (a setup hold, a cooldown
+#: after an error, or a rest while the host's gate permits stay taken, so a slot does not claim
+#: straight into the same queue).
 PAUSES: dict[str, float | None] = {"idle": None, "disabled": None, "budget_stop": None,
-                                   "setup_hold": 900.0, "error": 60.0}
+                                   "setup_hold": 900.0, "error": 60.0, "gate_busy": 300.0}
 
 
 #: A pass's outcome and when GitHub said to call again (epoch seconds), after a pass it rate-limited.

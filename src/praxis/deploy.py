@@ -9,7 +9,10 @@ loader. What Praxis adds is in its own `systemd` section: directives for the wor
 unit's memory cap (`records.Systemd`).
 
 The units: `praxis.service`, the worker, whose stop asks each slot to finish its item in hand (so a
-restart drains it within `TimeoutStopSec`); `praxis-deploy.service` and its timer, which run the
+restart drains it within `TimeoutStopSec`) and whose `ExecReload` sends serve SIGHUP, so a release
+that changes only reloadable keys (`records.APPLY`, judged by `host.reload_plan`) is taken between
+claims, never drained: the operator's `deploy.reload` points the shared deployer at `praxis
+reload-check` and `praxis in-use`; `praxis-deploy.service` and its timer, which run the
 shared deployer from the `current` release every five minutes; `praxis-beat.service` and its
 timer, the liveness heartbeat.
 """
@@ -35,9 +38,9 @@ PERIOD_SECONDS: Final = 300
 #: Directives the rendered worker unit sets itself, so an operator's `systemd.unit`/`service` cannot
 #: replace its identity, command or sandbox. Ordering and dependencies (`After`, `Requires`) add.
 SET = frozenset({"Description", "Type", "User", "Group", "WorkingDirectory", "Environment",
-                 "ExecStart", "Restart", "RestartSec", "KillMode", "LimitCORE", "NoNewPrivileges",
-                 "PrivateTmp", "ProtectSystem", "ProtectHome", "ReadWritePaths", "ProtectKernelModules",
-                 "LockPersonality", "RestrictRealtime"})
+                 "ExecStart", "ExecReload", "Restart", "RestartSec", "KillMode", "LimitCORE",
+                 "NoNewPrivileges", "PrivateTmp", "ProtectSystem", "ProtectHome", "ReadWritePaths",
+                 "ProtectKernelModules", "LockPersonality", "RestrictRealtime"})
 
 
 def memory(cap: UnitCap | None) -> str:
@@ -68,6 +71,8 @@ def units(config: HostConfigSpec, path: Path) -> dict[str, str]:
             f"[Service]\nType=simple\nUser={spec.user}\nGroup={spec.group}\nWorkingDirectory={home}\n"
             f"Environment=HOME={home} PATH={root}/current/venv/bin:{SYSTEM_PATH}\n"
             f"ExecStart={praxis} serve\nRestart=always\nRestartSec=60\n"
+            # Reload signals serve only; it takes a reloadable change between claims (`host.reloaded`).
+            "ExecReload=/bin/kill -HUP $MAINPID\n"
             # Stop signals serve only; it asks each slot to finish its item, then exit.
             f"KillMode=mixed\nLimitCORE=0\n{sandbox}ReadWritePaths={home} {config['state_root']}\n"
             f"{memory(caps.get('worker'))}{extra_service}\n[Install]\nWantedBy=multi-user.target\n"),
