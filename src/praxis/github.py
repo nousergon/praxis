@@ -884,6 +884,16 @@ def comment_once(transport: Transport, tracker: str, number: int, comment: str) 
         transport("POST", f"{path}/comments", {"body": comment})
 
 
+def unlabel(transport: Transport, repo: str, number: int, label: str) -> None:
+    """Remove a label idempotently, including a retry after GitHub already removed it."""
+    try:
+        path = f"/repos/{repo}/issues/{number}/labels/{urllib.parse.quote(label, safe='')}"
+        transport("DELETE", path, None)
+    except GitHubError as exc:
+        if exc.status != 404:
+            raise
+
+
 def read_issue(transport: Transport, tracker: str, number: int) -> dict[str, Any]:
     """Read one tracker issue from GitHub."""
     issue = transport("GET", f"/repos/{tracker}/issues/{number}", None)
