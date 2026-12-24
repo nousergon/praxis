@@ -1690,16 +1690,38 @@ class Ledger:
               AND claim_token=%s AND NOT receipt ? 'pull'
             RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
-    def in_flight(self) -> dict[str, int]:
+    def in_flight(self) -> dict[str, Any]:
         """This engine's items whose next step serve must look for soon (`host.pass_seconds`):
         `working`, claimed, drafted or reviewed, whose failure waits at needs_fix for an intake pass
-        to requeue it; and `awaiting_github`, a pull request at `pending_merge` or a landing parked
-        as uncertain, which only a GitHub read moves on (`Runner.reconcile`)."""
+        to requeue it; `awaiting_github`, a pull request at `pending_merge` or a landing parked as
+        uncertain, which only a GitHub read moves on (`Runner.reconcile`); and `pulls`, each pull
+        request at `pending_merge` as `[issue repo, issue, repo, pull, head, answered]` (`answered`:
+        the newest settle request, `request_settle`, that a pass whose read began under it got
+        GitHub's answer for, `_answered`), which serve watches on GitHub alone while nothing else is
+        in flight (`host.Watch`)."""
         row = self._execute("""
             SELECT count(*) FILTER (WHERE """ + WORKING + """) working,
-              count(*) FILTER (WHERE stage IN ('pending_merge','needs_fix')) awaiting_github
+              count(*) FILTER (WHERE stage IN ('pending_merge','needs_fix')) awaiting_github,
+              coalesce(jsonb_agg(jsonb_build_array(repo,issue,coalesce(nullif(receipt->>'repo',''),repo),
+                  pull,coalesce(nullif(receipt->>'head',''),nullif(head_sha,'')),
+                  coalesce((receipt->>'answered_wake')::bigint,0))
+                ORDER BY repo,issue) FILTER (WHERE stage='pending_merge'),'[]'::jsonb) pulls
             FROM praxis.issue_ledger o WHERE engine=%s AND """ + IN_FLIGHT.format(o="o"), (ENGINE,))[0]
-        return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"])}
+        return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"]),
+                "pulls": row["pulls"]}
+
+    def request_settle(self) -> dict[tuple[str, int], int]:
+        """Ask the next pass to read every pull request at `pending_merge` again, and return each
+        row's new settle request number (`receipt.wake`) by its (repo, issue). The number only grows,
+        like a Kubernetes object's `generation`: a pass records the number its read began under
+        (`_inspected`), the read deduplication never skips a row whose request is newer than its last
+        read, and an answer counts for a request only when its read began under it (`_answered`), so
+        a pass that read GitHub before serve saw a change never answers for that change."""
+        return {(str(row["repo"]), int(row["issue"])): int(row["wake"]) for row in self._execute("""
+            UPDATE praxis.issue_ledger
+            SET receipt=receipt || jsonb_build_object('wake',coalesce((receipt->>'wake')::bigint,0)+1)
+            WHERE engine=%s AND stage='pending_merge'
+            RETURNING repo,issue,(receipt->>'wake')::bigint wake""", (ENGINE,))}
 
     def hold_busy(self) -> int:
         """Record on each ready item that `claim` skips for an item in flight over its files
@@ -1760,11 +1782,12 @@ class Ledger:
         the operator's tracker close raised after GitHub reported it merged. A read that
         never answers keeps the row at `pending_merge`, where the operator's stuck-merge alarm
         sees it. A row another pass read within `read_again_seconds` (or that left `pending_merge`
-        since the listing) is skipped, so passes running together read each pull request once.
+        since the listing) is skipped, so passes running together read each pull request once,
+        unless serve asked for a read after that one began (`request_settle`).
         Returns the count of each state acted on (open included)."""
         counts = {"merged": 0, "closed": 0, "ejected": 0, "checks_red": 0, "unknown": 0, "open": 0}
         for row in self.pending(limit):
-            if not self._inspected(row, read_again_seconds):
+            if (wake := self._inspected(row, read_again_seconds)) is None:
                 continue
             receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
             repo = str(receipt.get("repo") or row["repo"])
@@ -1781,7 +1804,7 @@ class Ledger:
                     status = inspect({**receipt, "repo": repo, "pull": pull, "adopt": adoption,
                                       "item": {"repo": row["repo"], "issue": row["issue"]}})
                     state, why = str(status.get("state", "")), str(status.get("reason") or "")
-                    self._answered(row)
+                    self._answered(row, wake)
                     if adoption and state == "merged" and status.get("head") != adoption["head"]:
                         state, why = "unknown", "merge did not verify the adopted head"
                 except Exception as exc:  # noqa: BLE001 - an unanswered read waits, never landed or parked.
@@ -1869,28 +1892,37 @@ class Ledger:
             RETURNING issue""", (head, previous, head, row["repo"], row["issue"], ENGINE,
                                  row["claim_token"], previous))
 
-    def _inspected(self, row: dict[str, Any], read_again_seconds: float) -> bool:
+    def _inspected(self, row: dict[str, Any], read_again_seconds: float) -> int | None:
         """Stamp a waiting pull request as read this pass, so the next pass reads the least recently
         read first and a page of long waits (red lines, slow checks) never starves a newer one of
-        its merge handoff. The wait's age (`updated_at`) is left alone. False, stamping nothing, when
-        a pass read it within `read_again_seconds` or it is no longer waiting under this claim: the
-        row lock makes the check and the stamp one step, so concurrent passes cannot both read it."""
-        return bool(self._execute("""
-            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('inspected',now())
+        its merge handoff, with the settle request this read begins under (`read_wake`), which it
+        returns. The wait's age (`updated_at`) is left alone. None, stamping nothing, when it is no
+        longer waiting under this claim, or a pass read it within `read_again_seconds` and serve
+        asked for no read since that one began (`request_settle`): the row lock makes the check and
+        the stamp one step, so concurrent passes cannot both read it."""
+        found = self._execute("""
+            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('inspected',now(),
+              'read_wake',coalesce((receipt->>'wake')::bigint,0))
             WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
               AND (receipt->>'inspected' IS NULL
-                   OR (receipt->>'inspected')::timestamptz <= now() - make_interval(secs => %s))
-            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"], read_again_seconds)))
+                   OR (receipt->>'inspected')::timestamptz <= now() - make_interval(secs => %s)
+                   OR coalesce((receipt->>'wake')::bigint,0) > coalesce((receipt->>'read_wake')::bigint,0))
+            RETURNING (receipt->>'read_wake')::bigint wake""",
+                              (row["repo"], row["issue"], ENGINE, row["claim_token"], read_again_seconds))
+        return int(found[0]["wake"]) if found else None
 
-    def _answered(self, row: dict[str, Any]) -> None:
-        """Stamp a waiting pull request as answered by GitHub (`receipt.answered`). `inspected` is
-        the attempt, stamped before the call to limit concurrent reads; only this one says its state
-        was read, so a failed read (a 503, a rate limit, a timeout) never reads as a fresh one in the
-        reaction latency (`metrics` `pending_unread_seconds`)."""
+    def _answered(self, row: dict[str, Any], wake: int) -> None:
+        """Stamp a waiting pull request as answered by GitHub (`receipt.answered`), and as answering
+        settle request `wake`, the one its read began under (`answered_wake`, never lowered by a
+        slower pass that began earlier). `inspected` is the attempt, stamped before the call to
+        limit concurrent reads; only this one says its state was read, so a failed read (a 503, a
+        rate limit, a timeout) never reads as a fresh one in the reaction latency (`metrics`
+        `pending_unread_seconds`) nor answers serve's request (`host.Watch`)."""
         self._execute("""
-            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('answered',now())
+            UPDATE praxis.issue_ledger SET receipt=receipt || jsonb_build_object('answered',now(),
+              'answered_wake',greatest(coalesce((receipt->>'answered_wake')::bigint,0),%s::bigint))
             WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
-            RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
+            RETURNING issue""", (wake, row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
     def _answered_retry(self, row: dict[str, Any]) -> None:
         """Clear a reconciliation retry GitHub has since answered: the item waits on its merge again,
