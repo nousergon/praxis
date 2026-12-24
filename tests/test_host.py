@@ -1612,6 +1612,50 @@ def test_the_unclaimable_report_counts_rows_a_claim_would_retire_writing_nothing
     assert len(json.dumps(report)) < host.REPORT_CHARS
 
 
+def test_the_unclaimable_report_counts_stopped_and_withdrawn_rows_by_reason_code_writing_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    from test_runner_ledger import issue as item
+
+    for number in range(1, 5):
+        ledger.admit(replace(item(number), repo="tracker", target_repo="example/app"))
+    for number, reason in enumerate(("draft checks red: tests", "draft checks red: tests",
+                                     "pull request closed unmerged: https://github.example/pull/7"), 1):
+        claim = ledger.claim(60, complexities=("low",), item=f"tracker#{number}")
+        assert claim is not None and claim.issue == number
+        ledger.advance(claim, "needs_fix", reason=reason)
+    assert ledger.withdraw({("tracker", 4): "issue_required_field: acceptance missing"},
+                           environment="test", now=datetime.now(UTC)) == 1
+
+    def tracker(method: str, path: str, body: object) -> object:
+        assert method == "GET", "the report writes nothing"
+        assert "?" in path, "every stopped issue is already in the ready listing"
+        return [{"number": number, "state": "open", "labels": [{"name": "ready"}],
+                 "body": "Repo: app\n"} for number in range(1, 5)]
+
+    monkeypatch.setattr(host, "dsn", lambda _config: ledger.dsn)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: tracker)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    path = write(tmp_path, CONFIG)
+    before = ledger.execute("SELECT * FROM praxis.issue_ledger ORDER BY repo,issue")
+    report = host.unclaimable(host.load(path), path)
+    assert ledger.execute("SELECT * FROM praxis.issue_ledger ORDER BY repo,issue") == before
+    assert (report["rows"], report["unclaimable"], report["reasons"]) == (3, 0, {})
+    assert report["stopped"] == {"rows": 4, "reasons": {
+        "checks_red": {"count": 2, "stages": {"needs_fix": 2}, "repos": {"example/app": 2},
+                       "issues": [1, 2], "more": 0},
+        "issue_required_field": {"count": 1, "stages": {"withdrawn": 1}, "repos": {"example/app": 1},
+                                 "issues": [4], "more": 0},
+        "merge_closed": {"count": 1, "stages": {"needs_fix": 1}, "repos": {"example/app": 1},
+                         "issues": [3], "more": 0}}}
+    assert len(json.dumps(report)) < host.REPORT_CHARS
+
+
+def test_a_withdrawn_row_without_a_code_is_counted_as_withdrawn_not_draft_failed() -> None:
+    assert host.stop_reason({"stage": "withdrawn", "reason": "withdrawn: closed",
+                             "code": None}) == "withdrawn"
+    assert host.stop_reason({"stage": "needs_fix", "reason": "pull request closed unmerged: x",
+                             "code": None}) == "merge_closed"
+
+
 @pytest.mark.parametrize("own", [None, "example/alerts"], ids=["host_tracker", "own_tracker"])
 def test_moving_the_work_tracker_never_refiles_every_firing_alert(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: str | None) -> None:
