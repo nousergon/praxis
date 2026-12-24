@@ -169,7 +169,9 @@ def test_the_published_history_misses_a_decision_or_carries_a_lease(ledger: Ledg
     history._WRITTEN.clear()  # pyright: ignore[reportPrivateUsage]
     for number in (1, 2):
         ledger.admit(issue(number))
-    ledger.advance(_must_claim(ledger, item="example/project#1"), "needs_fix", reason="spec_blocked: \u2028 x")
+    claim = _must_claim(ledger, item="example/project#1")
+    ledger.advance(claim, "drafted", head="a" * 40)
+    ledger.advance(claim, "needs_fix", reason="spec_blocked: \u2028 x")
     store, now = Store({}), datetime.now(UTC)
     spec: MetricsSpec = {**SPEC, "history": f"{STORE}history.jsonl"}
     writes: list[str] = []
@@ -183,9 +185,12 @@ def test_the_published_history_misses_a_decision_or_carries_a_lease(ledger: Ledg
     for _ in range(2):
         metrics.tick(spec, {}, ledger, write, publish, meters={}, reports={}, now=now)
     assert writes.count(f"{STORE}history.jsonl") == 1
-    rows = [json.loads(line) for line in store.files[f"{STORE}history.jsonl"].decode().split("\n") if line]
-    assert [(row["issue"], row["history"]) for row in rows] == [
-        (n, ledger.get("example/project", n)["history"]) for n in (1, 2)]
+    text = store.files[f"{STORE}history.jsonl"].decode()
+    assert claim.token and claim.token not in text
+    rows = [json.loads(line) for line in text.split("\n") if line]
+    kept = [[{k: v for k, v in step.items() if k != "run"} for step in ledger.get("example/project", n)["history"]]
+            for n in (1, 2)]
+    assert [(row["issue"], row["history"]) for row in rows] == [(1, kept[0]), (2, kept[1])]
     assert not {"receipt", "claim_token", "holder", "lease_until"} & rows[0].keys()
 
 

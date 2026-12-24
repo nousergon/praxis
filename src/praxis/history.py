@@ -6,7 +6,8 @@ from datetime import date, datetime
 
 from praxis.ledger import Ledger
 
-#: A row without what says nothing about a decision: its call receipts and its lease.
+#: A row without what says nothing about a decision: its call receipts and its lease. A step's `run` is the
+#: claim's token too.
 ROWS = """SELECT to_jsonb(l) - ARRAY['receipt','claim_token','holder','lease_until'] AS item
     FROM praxis.issue_ledger l ORDER BY repo,issue"""
 _WRITTEN: list[date] = []
@@ -17,6 +18,9 @@ def publish(ledger: Ledger, url: str, write: Callable[[str, bytes], None], now: 
     day = ledger.calendar.day(now)
     if day in _WRITTEN:
         return
-    lines = [json.dumps(row["item"], ensure_ascii=False) for row in ledger.execute(ROWS)]
+    items = [row["item"] for row in ledger.execute(ROWS)]
+    for item in items:
+        item["history"] = [{key: value for key, value in step.items() if key != "run"} for step in item["history"]]
+    lines = [json.dumps(item, ensure_ascii=False) for item in items]
     write(url, "".join(line + "\n" for line in lines).encode())
     _WRITTEN[:] = [day]
