@@ -306,6 +306,10 @@ LANDING_UNCERTAIN = "; landing uncertain; reconcile remote before retry"
 #: rule (`IN_FLIGHT_OVER`), serve's wake count (`Ledger.in_flight`) and the measurement pass's queue.
 IN_FLIGHT = """({o}.stage IN ('claimed','drafted','reviewed','pending_merge')
            OR {o}.stage='needs_fix' AND strpos({o}.reason,'""" + LANDING_UNCERTAIN + """')>0)"""
+#: Whether a row is free of any claim: no holder and no lease. A claim picks only such a row, and a
+#: row that fails it is held by a live claim, whose worktree the host's retention never removes
+#: (`Ledger.leased_tokens`).
+UNLEASED = "holder='' AND lease_until IS NULL"
 #: SQL with two `%s` parameters, both the configured tracker's key (`issue_spec.tracker_key`) or
 #: None: the row is that tracker's, or an adopted pull request (keyed by its own repository). A row
 #: admitted under a former tracker stays as history: no claim takes it and no count reads it.
@@ -1257,7 +1261,7 @@ class Ledger:
                    ELSE jsonb_build_object('passed',%s::jsonb) END)
             FROM (SELECT repo AS pick_repo,issue AS pick_issue,
                 CASE WHEN stage='needs_fix' THEN reason ELSE '' END AS pick_job FROM praxis.issue_ledger c
-              WHERE engine=%s AND holder='' AND lease_until IS NULL
+              WHERE engine=%s AND """ + UNLEASED + """
                 AND (stage='ready' AND (%s OR """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
                        OR %s AND """ + no_drafter("%s::jsonb") + """)
                        AND """ + lane_takes("%s::text[]", "%s::text[]", "%s::text[]") + """
@@ -1326,6 +1330,12 @@ class Ledger:
                                  claim.job, claim.repo, claim.issue, ENGINE, claim.token, ENGINE))
         if not rows:
             raise LostLease("claim lost, expired, or already past drafting")
+
+    def leased_tokens(self) -> frozenset[str]:
+        """The claim token of every row a live claim holds, whatever its engine (`UNLEASED`, the claim
+        pick's own test, negated): each names a worktree a slot may be using (`adapters.context`)."""
+        return frozenset(str(row["claim_token"]) for row in self._execute(
+            "SELECT claim_token FROM praxis.issue_ledger WHERE claim_token<>'' AND NOT (" + UNLEASED + ")"))
 
     def claimable_rows(self) -> list[dict[str, Any]]:
         """Read only, in a read-only transaction: every unleased row a claim or a requeue may act on
