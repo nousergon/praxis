@@ -1126,14 +1126,15 @@ class MetricsSpec(TypedDict):
 @with_config(CLOSED)
 class AlertCondition(TypedDict):
     """One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the
-    registered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least` or
-    `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default
+    registered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least`,
+    `below` or `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default
     every entry), or pages each one (`each`); `rest` takes the matching entries no other condition
     on the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,
     else a generic restore action: missing data is never quiet."""
     metric: Name
     above: NotRequired[float]
     at_least: NotRequired[float]
+    below: NotRequired[float]
     equals: NotRequired[str | bool | int]
     match: NotRequired[Text]
     each: NotRequired[bool]
@@ -1166,8 +1167,7 @@ METRICS: dict[str, Metric] = {
     "credential_tick": Metric("numbers"), "lane_unlanded_usd": Metric("numbers"),
     "lane_spend_stops_24h": Metric("numbers"),
     "claims_past_lease": Metric("number"), "claims_without_worker": Metric("number"),
-    "stall_minutes": Metric("number"),
-    "out_of_work_minutes": Metric("number"), "ready_low_minutes": Metric("number"),
+    "stall_minutes": Metric("number"), "completed_prev_day": Metric("number"),
     "budget_least_used_pct": Metric("number"),
     "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
     "pending_merge_armed_oldest_minutes": Metric("number"), "pending_unread_seconds": Metric("number"),
@@ -1178,27 +1178,30 @@ METRICS: dict[str, Metric] = {
     "runner.unclaimable_agent_jobs": Metric("number"),
     "retention.state_bytes": Metric("number"), "retention.gate_cache.over_bytes": Metric("number"),
     "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
-    "intake.undraftable": Metric("numbers"), "intake.stopped": Metric("numbers"),
+    "intake.undraftable": Metric("numbers"), "same_reason_stop_run": Metric("numbers"),
+    "unannounced_stops": Metric("numbers"),
     "alert_intake.status": Metric("text", "alerts"), "alert_intake.window.current": Metric("flag", "alerts"),
     "alert_intake.refused": Metric("numbers", "alerts"),
     "alert_intake.open_per_key_max": Metric("number", "alerts"),
     "alert_intake.legacy_open": Metric("number", "alerts"),
 }
+#: The comparisons a condition makes, exactly one each.
+COMPARISONS = ("above", "at_least", "below", "equals")
 #: The comparisons and map selectors each shape admits.
 _SHAPE_KEYS: dict[MetricShape, frozenset[str]] = {
-    "number": frozenset({"above", "at_least"}),
-    "numbers": frozenset({"above", "at_least", "match", "each", "rest"}),
+    "number": frozenset({"above", "at_least", "below"}),
+    "numbers": frozenset({"above", "at_least", "below", "match", "each", "rest"}),
     "text": frozenset({"equals"}), "flag": frozenset({"equals"})}
 _EQUALS: dict[MetricShape, type] = {"text": str, "flag": bool}
 
 
 def _condition(spec: AlertCondition) -> AlertCondition:
-    if sum(key in spec for key in ("above", "at_least", "equals")) != 1:
-        raise ValueError("a condition compares with exactly one of above, at_least or equals")
+    if sum(key in spec for key in COMPARISONS) != 1:
+        raise ValueError("a condition compares with exactly one of above, at_least, below or equals")
     metric = METRICS.get(spec["metric"])
     if metric is None:
         raise ValueError(f"a condition names {spec['metric']}, which the measurement pass never emits")
-    extra = {"above", "at_least", "equals", "match", "each", "rest"} & set(spec) - _SHAPE_KEYS[metric.shape]
+    extra = {*COMPARISONS, "match", "each", "rest"} & set(spec) - _SHAPE_KEYS[metric.shape]
     if extra or ("equals" in spec and type(spec["equals"]) is not _EQUALS[metric.shape]):
         raise ValueError(f"a condition compares {spec['metric']}, a {metric.shape}, in a way it cannot hold")
     try:
@@ -1596,6 +1599,11 @@ class HostConfigSpec(TypedDict):
     #: for a person because its change is on a red line (`github.ask_person`), and never removes.
     #: Unset, no label is put on.
     ask_label: NotRequired[Text]
+    #: An existing schema in the ledger database where `qualify` exposes the ledger's read-only
+    #: dashboard views as `praxis_working` and `praxis_done` (`ledger.CONSOLE_VIEWS`). A plain,
+    #: lowercase SQL identifier; unset, none are made.
+    console_views_schema: NotRequired[Annotated[str, _Pattern(r"^[a-z_][a-z0-9_]{0,62}" + END,
+                                                              "a plain lowercase SQL identifier")]]
     #: The SSM parameter that holds the ledger DSN: its name, never its value.
     dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
     #: The GitHub App identity. Its grants are derived (`app_grants`), never written.

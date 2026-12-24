@@ -944,7 +944,7 @@ def test_a_draft_resumed_after_review_unavailable_lands_with_its_rubric_and_unto
 @pytest.mark.reason("review_unavailable")
 def test_repeated_review_faults_park_the_item_without_a_new_draft(ledger: Ledger) -> None:
     """The backstop (`run.REVIEW_FAULT_LIMIT`): review steps that keep giving no valid verdict at one
-    head park the item for a person (`review_unavailable`, paged by the item-parked alert) with the
+    head park the item for a person (`review_unavailable`, announced on its tracker issue) with the
     reviewers' evidence, after one draft and no other; never counted against the item or its drafter."""
     from praxis.ledger import COUNTED, FAILURES
     from praxis.metrics import needs_fix_key

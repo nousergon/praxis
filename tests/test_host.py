@@ -82,6 +82,15 @@ def write(tmp_path: Path, config: dict[str, object]) -> Path:
     return path
 
 
+@pytest.mark.parametrize("schema", ["Console", "console.views", "1console", "con sole", ""])
+def test_a_console_views_schema_that_is_not_a_plain_identifier_is_refused(
+        tmp_path: Path, schema: str) -> None:
+    with pytest.raises(ValueError, match="console_views_schema"):
+        host.load(write(tmp_path, {**CONFIG, "console_views_schema": schema}))
+    loaded = host.load(write(tmp_path, {**CONFIG, "console_views_schema": "console_test"}))
+    assert loaded.get("console_views_schema") == "console_test"
+
+
 def test_red_line_policy_paths_are_route_local(tmp_path: Path) -> None:
     config = {**CONFIG, "routes": {"example/app": {"policy_file": "gate/policy.yaml",
                                                   "authority_inventory": "gate/authority.json"}}}
@@ -465,6 +474,8 @@ def condition(**row: object) -> dict[str, object]:
     ("full", {"c": condition(metric="stall_minutes")}),
     ("full", {"c": condition(metric="chain_24h", above=0, match="(")}),
     ("full", {"c": condition(metric="intake.outcome", above=0)}),
+    ("full", {"c": condition(metric="intake.outcome", below=1)}),
+    ("full", {"c": condition(metric="stall_minutes", above=0, below=1)}),
     ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["never-declared"])}),
     ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["c"])}),
     ("full", {"a": condition(metric="stall_minutes", above=0, supersedes=["b"]),
@@ -1392,7 +1403,7 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
     for field, value in COMMIT_IDENTITY.items():
         subprocess.run(["git", "-C", str(checkout_root), "config", f"user.{field}", value], check=True)
     path = write(release / "config", {**CONFIG, "state_root": str(tmp_path), "runner": runner,
-                                     "routes": {repo: {}},
+                                     "routes": {repo: {}}, "console_views_schema": "console_test",
                                      "interfaces": {"router_registry": str(registry)}})
     def policy_ready(_config: host.HostConfigSpec, _repo: str) -> None:
         pass
@@ -1405,8 +1416,10 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
     def dsn(_config: host.HostConfigSpec) -> str:
         return "unused"
 
-    def install(_ledger: host.Ledger) -> None:
-        pass
+    installed: list[str | None] = []
+
+    def install(_ledger: host.Ledger, *, console_views_schema: str | None = None) -> None:
+        installed.append(console_views_schema)
 
     monkeypatch.setattr(host, "dsn", dsn)
     monkeypatch.setattr(host.Ledger, "install", install)
@@ -1414,6 +1427,7 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
     assert not current.is_symlink()
     assert host.main(["--config", str(path), "qualify"]) == 0
     assert json.loads(capsys.readouterr().out) == {"qualified": True, "missing": []}
+    assert installed == ["console_test"]
 
     old_bin = current / "venv" / "bin"
     old_bin.mkdir(parents=True)

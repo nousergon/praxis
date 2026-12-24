@@ -648,7 +648,7 @@ def as_worker(machine: Host, monkeypatch: pytest.MonkeyPatch, missing: Callable[
     monkeypatch.setattr(host.adapters, "checkout", checkout)
     monkeypatch.setattr(host, "qualify", qualify)
     monkeypatch.setattr(host, "dsn", lambda _config: "unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host.Ledger, "install", lambda _ledger: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.Ledger, "install", lambda _ledger, **_: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     run = machine.run
 
     def worker(argv: Sequence[str]) -> str:
@@ -765,7 +765,7 @@ def test_deploy_installs_ledger_schema_before_swap(tmp_path: Path, monkeypatch: 
     fail = False
     dsn = "test-worker-dsn"
 
-    def install(ledger: host.Ledger) -> None:
+    def install(ledger: host.Ledger, *, console_views_schema: str | None = None) -> None:
         assert ledger.dsn == dsn
         installs.append(Host.built_from(current))
         if fail:

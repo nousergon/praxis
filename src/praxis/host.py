@@ -796,16 +796,7 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
     classify = policy.issue_classifier(current_policy)
 
     def admit() -> dict[str, Any]:
-        measured = config.get("signals", {}).get("metrics")
-
-        def page(stopped: Mapping[str, int]) -> object:
-            # A stop pages at once, not on the idle tick's measurement pass: the same condition, its
-            # same dedup key, so the pass's own reading of it never pages twice.
-            assert measured is not None
-            return metrics.page_now(measured, declared_conditions(config.get("signals", {})),
-                                    {f"intake.{intake.STOPPED}": dict(stopped)}, alert_transport())
-
-        settings = replace(intake_config(config, classify), page=page if measured is not None else None)
+        settings = intake_config(config, classify)
         counts = intake.intake(settings, ledger, tracker_transport(config), environment=environment(config))
         flight = ledger.in_flight()
         counts = {**counts, **flight}
@@ -1528,7 +1519,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             config = load(path)
             result = qualify(config, path)
             if result["qualified"]:
-                Ledger(dsn(config)).install()
+                Ledger(dsn(config)).install(console_views_schema=config.get("console_views_schema"))
             else:  # the refusal by name on stderr, the one stream a deploy's failure carries
                 print("qualify refused: " + "; ".join(result["missing"]), file=sys.stderr)
         else:

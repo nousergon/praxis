@@ -12,6 +12,7 @@ from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
 from uuid import uuid4
 
 import psycopg2
+from psycopg2 import sql as pgsql
 from psycopg2.extras import Json, RealDictCursor
 from pydantic import ValidationError
 
@@ -223,16 +224,15 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     UNAPPROVED_MERGE: (r"^" + UNAPPROVED_MERGE + r": ", PARK),
 }
 OTHER: ReasonCode = "draft_failed"
-#: Issue-text refusals and exhausted attempts: comment and page once (`intake.notify_stops`).
-#: Other parks wait on external effects or configuration, each with its own alarm; they are announced
-#: and re-armed the same way, never paged as a stop (`PERSON_PARKS`).
+#: Issue-text refusals and exhausted attempts: comment once (`intake.notify_stops`). Other parks wait
+#: on external effects or configuration; they are announced and re-armed the same way (`PERSON_PARKS`).
 ISSUE_STOPS: tuple[ReasonCode, ...] = (
     "issue_required_field", "issue_file_missing_at_base", "issue_checks_missing", "issue_size_exceeded",
     "issue_foreign_repository", "issue_acceptance_outside_pull_request", "issue_base_inputs_missing",
     "agent_job_failed", REVIEW_EXHAUSTED,
 )
 #: A stop older than this is not announced: it predates the notice, or its notice kept failing for a
-#: day while its alert paged.
+#: day.
 STOP_NOTICE_WINDOW = timedelta(days=1)
 #: Uncounted codes whose cause lies outside the item the first time (a spend line, a base that moved)
 #: but in the item when it recurs: a repeat is recorded as `OTHER` (`repeat_code`), so it is counted.
@@ -551,7 +551,8 @@ def requeue_bucket(then: ActionKind) -> RequeueBucket:
 
 #: Parks about a pull request already opened whose state is unknown, or already merged: a readmit
 #: clears the recorded pull request, so a fresh attempt could open a second one. They keep their
-#: label and their own alarms (`item-parked`, `unapproved_merges`) and are never re-armed by a relabel.
+#: label, page alone (`praxis-unannounced-stop`; a merge, `unapproved_merges`) and are never
+#: re-armed by a relabel.
 MERGE_STATE_PARKS: tuple[ReasonCode, ...] = ("merge_unknown", UNAPPROVED_MERGE)
 #: Every code `REASONS` parks for a person (`requeue_bucket` "park"), derived from that one table,
 #: but `MERGE_STATE_PARKS`. Each ends as an issue stop does (`intake.notify_stops`): one comment naming
@@ -598,6 +599,9 @@ FOUND_DONE: Literal["found_done"] = "found_done"
 REFILED: Literal["refiled"] = "refiled"
 #: Each sweep day's terminal outcomes.
 TERMINAL: tuple[TerminalStage, ...] = ("landed", FOUND_DONE, REFILED, "needs_fix")
+#: Whether a row is held by a worker that is working on it now: claimed, drafted or reviewed
+#: (`ACTIVE`). Serve's `working` count (`Ledger.in_flight`) and the `praxis.working_now` view.
+WORKING = "stage IN (" + ",".join(f"'{s}'" for s in ACTIVE) + ")"
 
 
 def previous_stages(stage: AdvanceStage) -> list[ActiveStage]:
@@ -722,7 +726,6 @@ ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS pull integer;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS replacement text;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_notice text;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_unlabelled text;
-ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS stop_paged text;
 ALTER TABLE praxis.issue_ledger ADD COLUMN IF NOT EXISTS claimed_by text NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS praxis.sweep_day (
  day date PRIMARY KEY, day_start timestamptz NOT NULL, status text NOT NULL, written_at timestamptz NOT NULL);
@@ -733,6 +736,30 @@ ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS intake_contract_refusals j
 CREATE TABLE IF NOT EXISTS praxis.replacement (
  key text PRIMARY KEY, record jsonb NOT NULL, recorded_at timestamptz NOT NULL DEFAULT now());
 """
+#: Read-only views for an operator dashboard, over this engine's rows: no write and no wake-up.
+#: They read `praxis.runs` (`telemetry.SCHEMA`), so `install` runs them after it.
+#: `working_now`: each item a worker holds now (`WORKING`). `worker` is the holding process
+#: (`claimed_by`), `model` the claiming lane, the lane of the run the claim opened (`runs.lane` for
+#: `run_id = claim_token`; the ledger's `holder` is the engine, not the lane). A reader judges a held
+#: lease past `lease_until` as not responding.
+#: `recently_finished`: the 20 items that most recently reached a `TERMINAL` stage, newest first.
+#: `finished_at` is `done_at`, which every move to landed, found_done or refiled sets, and a move to
+#: needs_fix sets on most paths; where a needs_fix move leaves it unset (a pull request the runner
+#: settled as not merged), the row's `updated_at`, the time of that move.
+VIEWS = ("""
+CREATE OR REPLACE VIEW praxis.working_now AS
+SELECT l.claimed_by AS worker, r.lane AS model, l.repo, l.issue, l.repo||'#'||l.issue AS item,
+  l.stage, l.since, l.lease_until, l.updated_at
+FROM praxis.issue_ledger l LEFT JOIN praxis.runs r ON l.claim_token<>'' AND r.run_id=l.claim_token
+WHERE l.engine='""" + ENGINE + "' AND l." + WORKING + """;
+CREATE OR REPLACE VIEW praxis.recently_finished AS
+SELECT repo, issue, repo||'#'||issue AS item, stage, coalesce(done_at,updated_at) AS finished_at
+FROM praxis.issue_ledger
+WHERE engine='""" + ENGINE + "' AND stage IN (" + ",".join(f"'{s}'" for s in TERMINAL) + """)
+ORDER BY finished_at DESC, repo, issue LIMIT 20;
+""")
+#: The console's names for the views (`Ledger.install`'s `console_views_schema`), each over its view.
+CONSOLE_VIEWS = (("praxis_working", "working_now"), ("praxis_done", "recently_finished"))
 
 
 class LostLease(RuntimeError):
@@ -825,11 +852,24 @@ class Ledger:
 
     _execute = execute
 
-    def install(self) -> None:
-        """Add columns only; preserve existing stages, rows, leases and callers."""
+    def install(self, *, console_views_schema: str | None = None) -> None:
+        """Add columns only; preserve existing stages, rows, leases and callers. With
+        `console_views_schema` (`records.HostConfigSpec`), also expose the read-only views in that
+        existing schema, as `praxis_working` and `praxis_done`; a schema that does not exist is
+        refused by name, never created."""
         self._execute(SCHEMA)
         from praxis.telemetry import SCHEMA as telemetry_schema
         self._execute(telemetry_schema)
+        self._execute(VIEWS)
+        if console_views_schema is None:
+            return
+        with self._cursor() as cur:
+            cur.execute("SELECT 1 FROM pg_namespace WHERE nspname=%s", (console_views_schema,))
+            if cur.fetchone() is None:
+                raise ValueError(f"console_views_schema: schema {console_views_schema} does not exist")
+            for name, source in CONSOLE_VIEWS:
+                cur.execute(pgsql.SQL("CREATE OR REPLACE VIEW {}.{} AS SELECT * FROM praxis.{}").format(
+                    pgsql.Identifier(console_views_schema), pgsql.Identifier(name), pgsql.Identifier(source)))
 
     def record_run(self, claim: Claim, *, lane: str, step: str, reason: str = "",
                    terminal: bool = False, reviewer: str = "", family: str = "",
@@ -1077,32 +1117,23 @@ class Ledger:
         return len(ready) + len(failed) + len(again) + len(new)
 
     def stops(self, tracker_key: str) -> list[dict[str, Any]]:
-        """Recent, unleased stops (`ANNOUNCED`, on an `ANNOUNCED_ROW`) with a comment or page still due
-        for the latest marker. Comment and page markers are independent, so each failed delivery
-        retries alone. Only ISSUE_STOPS page (`item-stopped`); a park has its own alarm, so its page is
-        never due. A park written before parks were announced has no notice, so the first pass after
-        a deploy announces it too while it is inside STOP_NOTICE_WINDOW."""
+        """Recent, unleased stops (`ANNOUNCED`, on an `ANNOUNCED_ROW`) whose comment is still due for
+        the latest marker. A park written before parks were announced has no notice, so the first
+        pass after a deploy announces it too while it is inside STOP_NOTICE_WINDOW."""
         return self._execute("""
             SELECT repo,issue,stage,reason,history->-1->>'reason_code' AS code,
-              history->-1->>'at' AS marker,history,
-              stop_notice IS NOT DISTINCT FROM history->-1->>'at' AS commented,
-              (stop_paged IS NOT DISTINCT FROM history->-1->>'at'
-                OR NOT history->-1->>'reason_code'=ANY(%s)) AS paged FROM praxis.issue_ledger
+              history->-1->>'at' AS marker,history FROM praxis.issue_ledger
             WHERE engine=%s AND repo=%s AND stage IN ('needs_fix',%s) AND holder='' AND lease_until IS NULL
               AND history->-1->>'stage'=stage AND history->-1->>'reason_code'=ANY(%s)
               AND """ + ANNOUNCED_ROW + """
-              AND updated_at>=now()-%s AND (stop_notice IS DISTINCT FROM history->-1->>'at'
-                OR stop_paged IS DISTINCT FROM history->-1->>'at'
-                  AND history->-1->>'reason_code'=ANY(%s))
-            ORDER BY repo,issue""", (list(ISSUE_STOPS), ENGINE, tracker_key, WITHDRAWN, list(ANNOUNCED),
-                                     STOP_NOTICE_WINDOW, list(ISSUE_STOPS)))
+              AND updated_at>=now()-%s AND stop_notice IS DISTINCT FROM history->-1->>'at'
+            ORDER BY repo,issue""", (ENGINE, tracker_key, WITHDRAWN, list(ANNOUNCED), STOP_NOTICE_WINDOW))
 
-    def noticed(self, repo: str, issue: int, marker: str, *, paged: bool = False,
-                unlabelled: bool = False) -> None:
-        """Acknowledge this stop's comment, removal and/or page unless a newer entry replaced it."""
-        columns = {"stop_paged" if paged else "stop_notice": marker}
+    def noticed(self, repo: str, issue: int, marker: str, *, unlabelled: bool = False) -> None:
+        """Acknowledge this stop's comment and label removal unless a newer entry replaced it."""
+        columns = {"stop_notice": marker}
         if unlabelled:
-            columns.update(stop_notice=marker, stop_unlabelled=marker)
+            columns.update(stop_unlabelled=marker)
         self._execute("UPDATE praxis.issue_ledger SET " + ",".join(c + "=%s" for c in columns) + """
             WHERE repo=%s AND issue=%s AND engine=%s AND history->-1->>'at'=%s""",
                       (*columns.values(), repo, issue, ENGINE, marker))
@@ -1660,7 +1691,7 @@ class Ledger:
         to requeue it; and `awaiting_github`, a pull request at `pending_merge` or a landing parked
         as uncertain, which only a GitHub read moves on (`Runner.reconcile`)."""
         row = self._execute("""
-            SELECT count(*) FILTER (WHERE stage IN ('claimed','drafted','reviewed')) working,
+            SELECT count(*) FILTER (WHERE """ + WORKING + """) working,
               count(*) FILTER (WHERE stage IN ('pending_merge','needs_fix')) awaiting_github
             FROM praxis.issue_ledger o WHERE engine=%s AND """ + IN_FLIGHT.format(o="o"), (ENGINE,))[0]
         return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"])}
