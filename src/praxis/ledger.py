@@ -146,6 +146,30 @@ SPEND_LINE_STOPPED: Literal["spend_line_stopped"] = "spend_line_stopped"
 #: An own-receipts line's refusal: a receipt in its period carries neither its cost nor the bound
 #: it was admitted at, so the line's spend is unknown (`Ledger.spend`).
 UNBOUNDED_RECEIPT = "an own-receipts line has a receipt with neither its cost nor its admitted bound"
+#: SQL: the own calls of callsites `sources` (a text[]) started at or after a period start that had
+#: not settled by a watermark (`budget.own_calls_since`): finished at or after it, or of unknown
+#: duration (not settled as far as the record says). A call that ran across a provider's billing
+#: poll may sit in the bill and here too: counted twice, which errs high, never low (Codex on PR 200:
+#: counting only calls started after the poll dropped one that started before it and settled after).
+_OWN_CALL = """callsite=ANY(%s) AND started_at>=%s AND (duration_ms IS NULL
+      OR started_at + duration_ms * interval '1 millisecond'>=%s)"""
+#: SQL select items: those calls each at its measured cost, else at the bound its receipt recorded
+#: before the call went out, else at the fallback (NULL: left out) (`calls`); and how many carry
+#: neither (`unbounded`). Parameters: `own_calls_params`. The one home of what an own call costs,
+#: for admission (`Ledger.spend`) and the measurement pass's budget reading (`metrics.budget_used`).
+OWN_CALLS = """(SELECT coalesce(sum(coalesce(cost_usd_estimate,
+      (record #>> '{krepis,cost,bound_usd}')::float8, %s::float8)),0)
+    FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """) AS calls,
+  (SELECT count(*) FROM nousergon.llm_trace_v1 WHERE """ + _OWN_CALL + """
+    AND cost_usd_estimate IS NULL AND record #>> '{krepis,cost,bound_usd}' IS NULL) AS unbounded"""
+
+
+def own_calls_params(fallback: float | None, sources: Sequence[str], start: datetime,
+                     watermark: datetime) -> tuple[object, ...]:
+    """Pure. `OWN_CALLS`'s parameters: the unpriced fallback, the callsites, the period start and
+    the settle watermark."""
+    calls = (list(sources), start, watermark)
+    return (fallback, *calls, *calls)
 #: The unclaim reason of a draft whose held share cannot fit its first request (`credit_tools.draft`):
 #: no call was sent, so the item goes back to ready and the slot waits for the line to free.
 SPEND_SHARE_WAIT = "spend share closed before the first call"
@@ -277,6 +301,15 @@ LAST_DRAFTER = ("(SELECT r.lane FROM praxis.runs r WHERE r.run_id=(SELECT h->>'r
 #: anything, is already on GitHub. Only these landings are resolved by branch; a lease that expired
 #: mid-landing may still be opening one, so it stays parked for a person.
 LANDING_UNCERTAIN = "; landing uncertain; reconcile remote before retry"
+#: Whether row `o` is in flight: claimed, drafted, reviewed or waiting at pending_merge, or parked
+#: with an uncertain landing (a pull request may be open). The one in-flight predicate: the busy-file
+#: rule (`IN_FLIGHT_OVER`), serve's wake count (`Ledger.in_flight`) and the measurement pass's queue.
+IN_FLIGHT = """({o}.stage IN ('claimed','drafted','reviewed','pending_merge')
+           OR {o}.stage='needs_fix' AND strpos({o}.reason,'""" + LANDING_UNCERTAIN + """')>0)"""
+#: SQL with two `%s` parameters, both the configured tracker's key (`issue_spec.tracker_key`) or
+#: None: the row is that tracker's, or an adopted pull request (keyed by its own repository). A row
+#: admitted under a former tracker stays as history: no claim takes it and no count reads it.
+OF_TRACKER = "(%s::text IS NULL OR specification ? 'adopt' OR repo=%s)"
 #: Whether row `o` is in flight over files row `c` declares, in the same target repository: `o` is
 #: claimed, drafted, reviewed or waiting at pending_merge, or parked with an uncertain landing (a
 #: pull request may be open), and the two declare a common path. An item that declares no Files
@@ -286,8 +319,7 @@ LANDING_UNCERTAIN = "; landing uncertain; reconcile remote before retry"
 #: issue's Required base files) never make it busy nor block another.
 #: `claim` skips a ready item with such a blocker; `Ledger.hold_busy` records it on the item.
 IN_FLIGHT_OVER = """({o}.engine={c}.engine AND ({o}.repo,{o}.issue)<>({c}.repo,{c}.issue)
-      AND ({o}.stage IN ('claimed','drafted','reviewed','pending_merge')
-           OR {o}.stage='needs_fix' AND strpos({o}.reason,'""" + LANDING_UNCERTAIN + """')>0)
+      AND """ + IN_FLIGHT + """
       AND coalesce(nullif({o}.specification->>'target_repo',''),{o}.repo)
         =coalesce(nullif({c}.specification->>'target_repo',''),{c}.repo)
       AND (jsonb_array_length(coalesce({o}.specification->'files','[]'::jsonb))=0
@@ -1239,7 +1271,7 @@ class Ledger:
                      AND coalesce(h.specification->>'target_repo',h.repo)
                        =coalesce(c.specification->>'target_repo',c.repo))<%s
                 AND (%s::text IS NULL OR repo||'#'||issue=%s)
-                AND (%s::text IS NULL OR specification ? 'adopt' OR repo=%s)
+                AND """ + OF_TRACKER + """
                 AND NOT (stage='ready' AND EXISTS (SELECT 1 FROM praxis.issue_ledger f WHERE """
                 + IN_FLIGHT_OVER.format(o="f", c="c") + """))
               ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1) p
@@ -1496,9 +1528,7 @@ class Ledger:
         row = self._execute("""
             SELECT count(*) FILTER (WHERE stage IN ('claimed','drafted','reviewed')) working,
               count(*) FILTER (WHERE stage IN ('pending_merge','needs_fix')) awaiting_github
-            FROM praxis.issue_ledger WHERE engine=%s
-              AND (stage IN ('claimed','drafted','reviewed','pending_merge')
-                   OR stage='needs_fix' AND strpos(reason,%s)>0)""", (ENGINE, LANDING_UNCERTAIN))[0]
+            FROM praxis.issue_ledger o WHERE engine=%s AND """ + IN_FLIGHT.format(o="o"), (ENGINE,))[0]
         return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"])}
 
     def hold_busy(self) -> int:
@@ -1506,7 +1536,7 @@ class Ledger:
         (`IN_FLIGHT_OVER`) why it waits, as its `hold`: code `files_busy`, the blocking item, its
         stage, its pull request, the paths both write (none when either declares no Files) and since
         when it has waited behind that blocker. Clear the hold of every other row. The one home of a
-        busy item's wait, which the console and the `files-busy-stuck` alarm read (2026-12-23: a
+        busy item's wait, which the console reads (2026-12-23: a
         skipped item said nothing about why it waited). Returns the items held."""
         with self._cursor() as cur:
             cur.execute("""
@@ -1870,34 +1900,37 @@ class Ledger:
             result[k] for k in ("unresolved", "chain_errors", "expired_leases")))
         return result
 
-    def unclaimable_agent_jobs(self, lanes: tuple[dict[str, list[str]], ...]) -> int:
-        """Agent jobs (needs_fix rows whose reason leads with `TO_AGENT`) that no agent-job filter
-        may ever claim: `lanes` is every (`jobs` complexities, `visibility`, `decline`) filter an
-        agent lane passes `claim` for agent jobs (`Runner.agent_lanes`: the reviewer routing `pick`
-        applies), and a job counts when `agent_job`, the predicate `claim` itself applies, admits it
-        under none (an adopted pull request stopped `TO_AGENT` before `ADOPT_STOPPED` always
-        counts). A hold or backoff is transient, so it is not counted. With
-        no filter every agent job is stranded."""
+    def unclaimable_agent_jobs(self, lanes: tuple[dict[str, list[str]], ...], *,
+                               tracker_key: str | None) -> int:
+        """Agent jobs of the configured tracker (`OF_TRACKER`) that no agent-job filter may ever
+        claim: `lanes` is every (`jobs` complexities, `visibility`, `decline`) filter an agent lane
+        passes `claim` for agent jobs (`Runner.agent_lanes`: the reviewer routing `pick` applies), and
+        a job counts when `agent_job`, the predicate `claim` itself applies, admits it under none.
+        Only a row some lane could be configured to claim counts: a former tracker's row or an adopted
+        pull request (`ADOPT_STOPPED`) is never claimed whatever the lanes, so counting it kept the
+        count red for good (2026-12-23: about 92, never clearing). A hold or backoff is transient, so
+        it is not counted. With no filter every agent job is stranded."""
         if not all(set(lane) == {"jobs", "visibility", "decline"} and words(lane["jobs"], COMPLEXITIES)
                    and words(lane["visibility"], VISIBILITIES) and marks(lane["decline"]) for lane in lanes):
             raise ValueError("invalid agent lanes")
         return self._execute("""
             SELECT count(*) AS n FROM praxis.issue_ledger
-            WHERE engine=%s AND stage='needs_fix' AND starts_with(reason,%s) AND NOT EXISTS (
+            WHERE engine=%s AND """ + _AGENT_JOB + " AND " + OF_TRACKER + """ AND NOT EXISTS (
               SELECT 1 FROM jsonb_array_elements(%s::jsonb) o
               WHERE """ + agent_job(lane_field("jobs"), lane_field("visibility"),
                                     lane_field("decline")) + """)
-            """, (ENGINE, TO_AGENT, json.dumps([dict(lane) for lane in lanes])))[0]["n"]
+            """, (ENGINE, tracker_key, tracker_key, json.dumps([dict(lane) for lane in lanes])))[0]["n"]
 
-    def publish_daily(self, day: date, *, package_lines: int,
-                      agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, Any]:
+    def publish_daily(self, day: date, *, package_lines: int, agent_lanes: tuple[dict[str, list[str]], ...],
+                      tracker_key: str | None) -> dict[str, Any]:
         """Write to the shared nightly table without replacing another producer's columns.
-        `agent_lanes` (`Runner.agent_lanes`: every agent-job filter the routing allows) has no
-        default: the stranded agent-job count (`unclaimable_agent_jobs`) is only true against them."""
+        `agent_lanes` (`Runner.agent_lanes`: every agent-job filter the routing allows) and
+        `tracker_key` (`Runner.tracker_key`) have no default: the stranded agent-job count
+        (`unclaimable_agent_jobs`) is only true against the lanes and tracker the claim uses."""
         if package_lines < 0:
             raise ValueError("line counts must be measured nonnegative integers")
         report = {**self.daily(day), "package_lines": package_lines,
-                  "unclaimable_agent_jobs": self.unclaimable_agent_jobs(agent_lanes)}
+                  "unclaimable_agent_jobs": self.unclaimable_agent_jobs(agent_lanes, tracker_key=tracker_key)}
         start, _ = self.calendar.bounds(day)
         self._execute("""
             INSERT INTO praxis.sweep_day (day,day_start,status,written_at,runner_metrics)
@@ -1943,12 +1976,14 @@ class Ledger:
         lock. Before the row's `uncapped_until` the headroom is
         unbounded (budget.spend_allowed), so a hold records nothing: there is no line to share,
         and the step's calls are still counted from their trace rows once the lines return."""
-        from praxis.budget import spend_allowed
+        from praxis.budget import own_calls_since, spend_allowed
 
         if type(share) is not int or share < 1:
             raise ValueError("share must be a positive slot count")
         try:
+            # The period line adds every own call its reading may not count yet.
             start, bound = datetime.fromisoformat(meter["period_start"]), meter["next_call_usd"]
+            watermark = own_calls_since(meter)
             day_start, _ = self.calendar.bounds(self.calendar.day(now))
         except (KeyError, TypeError, ValueError):
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
@@ -1963,18 +1998,12 @@ class Ledger:
                 own: list[float] = []
                 holds = 0.0  # The last query's: `source`'s own live holds.
                 unbounded = 0
-                for since, sources in ((start, line), (day_start, [source])):
-                    # A call counts at its measured cost, else at the bound it was admitted at, which its
-                    # receipt recorded before the call went out; a receipt with neither, at `bound`.
-                    cur.execute("""SELECT (SELECT coalesce(sum(coalesce(cost_usd_estimate,
-                            (record #>> '{krepis,cost,bound_usd}')::float8, %s)),0)
-                          FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s) AS calls,
-                        (SELECT count(*) FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s
-                          AND cost_usd_estimate IS NULL
-                          AND record #>> '{krepis,cost,bound_usd}' IS NULL) AS unbounded,
+                for since, settled, sources in ((start, watermark, line), (day_start, day_start, [source])):
+                    # A receipt with neither cost nor recorded bound counts at `bound`.
+                    cur.execute("""SELECT """ + OWN_CALLS + """,
                         (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
                           WHERE hold_source=ANY(%s) AND lease_until>now()) AS holds""",
-                                (bound, sources, since, sources, since, sources))
+                                (*own_calls_params(bound, sources, since, settled), sources))
                     row = cur.fetchone()
                     holds = float(row["holds"]) if row is not None else 0.0
                     own.append(float(row["calls"]) + holds if row is not None else 0.0)

@@ -310,7 +310,7 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
     return metrics.tick(measured, conditions, moment.ledger, store.write, alert_transport(),
                         meters=meters(config, moment.now)["models"], expected_meters=expected_meters,
                         reports={**moment.reports, "gate_runs": {"quarantined": quarantined(config)}},
-                        now=moment.now)
+                        now=moment.now, tracker_key=issue_spec.tracker_key(config["tracker"]))
 
 
 #: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and
@@ -1184,11 +1184,14 @@ def command_parser() -> argparse.ArgumentParser:
     steps = parser.add_subparsers(dest="step", required=True)
     config_step = steps.add_parser("config", help="validate, render or describe the host configuration")
     config_step.add_argument("action", choices=("check", "render", "schema"))
-    issue_step = steps.add_parser("issue", help="whether intake would admit an issue, before it is filed")
-    issue_step.add_argument("action", choices=("check",))
-    issue_step.add_argument("body", type=Path, help="the issue's text, or - for standard input")
-    issue_step.add_argument("--title", default="")
-    issue_step.add_argument("--label", action="append", default=[], help="a label it will carry; repeatable")
+    issues = steps.add_parser("issue", help="check an issue before it is filed, or write its form"
+                              ).add_subparsers(dest="action", required=True)
+    check_step = issues.add_parser("check", help="whether intake would admit an issue with this text")
+    check_step.add_argument("body", type=Path, help="the issue's text, or - for standard input")
+    check_step.add_argument("--title", default="")
+    check_step.add_argument("--label", action="append", default=[], help="a label it will carry; repeatable")
+    issues.add_parser("form", help="print GitHub's issue form for this configuration").add_argument(
+        "--check", type=Path, help="compare this file with the form instead; exit 1 when they differ")
     steps.add_parser("serve", help="the always-on service: worker slots, the intake tick and the beat")
     work_step = steps.add_parser("work", help="one worker slot (started by serve)")
     work_step.add_argument("--lane", required=True)
@@ -1251,6 +1254,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         # One home for the region: every AWS client here and in each child reads it from this.
         region = load(path)["region"]
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = region
+    if args.step == "issue" and args.action == "form":
+        form = issue_spec.issue_template(tuple(load(path)["routes"]))
+        if args.check is None:
+            sys.stdout.write(form)
+            return 0
+        if args.check.is_file() and args.check.read_bytes() == form.encode():
+            return 0
+        print(f"{args.check} is not the current form; write it with `praxis issue form`", file=sys.stderr)
+        return 1
     if args.step == "issue":
         try:
             body = sys.stdin.read() if str(args.body) == "-" else args.body.read_text(encoding="utf-8")

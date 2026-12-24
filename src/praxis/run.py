@@ -1776,7 +1776,7 @@ def main(
     metrics = ledger.publish_daily(
         ledger.calendar.day(datetime.now(UTC)),
         package_lines=source_lines(sorted(Path(__file__).parent.glob("*.py"))),
-        agent_lanes=run.agent_lanes())
+        agent_lanes=run.agent_lanes(), tracker_key=run.tracker_key)
     spool = run.gate_backlog
     if spool is not None:
         metrics = {**metrics, "spool_files": spool.files, "oldest_spool_age_seconds": spool.oldest_seconds}

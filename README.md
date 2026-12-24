@@ -77,6 +77,9 @@ which it clones into a temporary folder. It writes nothing to GitHub. Exit
 status: 0 admitted; 1 refused, with the code and the offending line; 2 it could not be checked, which
 says nothing about the text. The version above is the one the host runs, so both give one answer.
 
+`praxis issue form` prints the GitHub issue form for the same rules. `--check FILE` fails when a
+repository's copy differs.
+
 ## Development
 
 ```bash
