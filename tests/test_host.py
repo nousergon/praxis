@@ -22,6 +22,7 @@ from typing import Any, ClassVar, cast
 import pytest
 import yaml
 from nousergon_lib.github_app import CredentialConfig
+from test_metrics import Alerts
 from test_runner_ledger import ledger as ledger
 from test_runner_ledger import waiting
 
@@ -398,7 +399,7 @@ def metrics_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     def publish(message: str, **_fields: object) -> None:
         sent.append(message)
 
-    monkeypatch.setattr(host, "alert_transport", lambda: publish)
+    monkeypatch.setattr(host, "alert_transport", lambda: Alerts(publish))
     return sent
 
 

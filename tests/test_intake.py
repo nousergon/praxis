@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 import test_runner_ledger
+from test_metrics import Alerts
 
 from praxis import github, intake, issue_spec, metrics, records
 from praxis.credit_tools import FILE_CAP_BYTES
@@ -857,7 +858,7 @@ def paging(config: intake.Config, sent: list[str], *, fails: list[bool] | None =
 
     def page(stopped: Mapping[str, int]) -> object:
         return metrics.page_now(SPEC, records.default_conditions(), {"intake.stopped": dict(stopped)},
-                                publish)
+                                Alerts(publish))
     return replace(config, page=page)
 
 

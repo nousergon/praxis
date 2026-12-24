@@ -301,8 +301,9 @@ def quarantined(config: HostConfigSpec) -> int:
 
 
 def alert_transport() -> metrics.Publish:
-    """The fleet's alert transport (`krepis.alerts.publish`, the host extra), imported on first use."""
-    return cast(metrics.Publish, importlib.import_module("krepis.alerts").publish)
+    """The fleet's alert transport (`krepis.alerts`: `publish` and `publish_clear`, the host extra),
+    imported on first use."""
+    return cast(metrics.Publish, importlib.import_module("krepis.alerts"))
 
 
 def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
