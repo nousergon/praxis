@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol, TypeGuard
 
@@ -49,6 +49,10 @@ TOOLS: list[dict[str, Any]] = [
      "input_schema": {"type": "object", "properties": {
          "path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}},
                       "required": ["path", "old", "new"], "additionalProperties": False}},
+    {"name": "delete_file", "description": "Delete one declared issue file from the worktree; the draft "
+     "commit records the deletion.",
+     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}},
+                      "required": ["path"], "additionalProperties": False}},
     {"name": "run_checks", "description": "Run the repository's landing gate on your current changes, "
      "exactly as it will run on your commit; it returns what is red.",
      "input_schema": {"type": "object", "properties": {}, "additionalProperties": False}},
@@ -110,19 +114,22 @@ def compact(messages: list[dict[str, Any]]) -> int:
     return elided
 
 
-def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], checks: Callable[[], str]) -> str:
+def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], checks: Callable[[], str],
+            inputs: Sequence[str] = ()) -> str:
     if name == "run_checks" and args == {}:
         return checks() or GREEN
-    shapes = {"read_file": {"path"}, "write_file": {"path", "content"}, "edit_file": {"path", "old", "new"}}
+    shapes = {"read_file": {"path"}, "write_file": {"path", "content"}, "edit_file": {"path", "old", "new"},
+              "delete_file": {"path"}}
     if set(args) != shapes.get(name):
         raise ToolRefused("unsupported tool or arguments")
     path = args["path"]
-    readable = set(files) | {"AGENTS.md", "README.md", "pyproject.toml"}
+    # The issue's required base files are read, never written (`records.Issue.inputs`).
+    readable = set(files) | set(inputs) | {"AGENTS.md", "README.md", "pyproject.toml"}
     # No declared files: any worktree path; the route's gate is the bound.
     if (not isinstance(path, str) or (files and path not in (readable if name == "read_file" else set(files)))
             or Path(path).is_absolute() or any(p in ("..", ".git") for p in Path(path).parts)):
-        raise ToolRefused("tool path outside declared files (read_file also reads AGENTS.md, README.md, "
-                          "pyproject.toml)")
+        raise ToolRefused("tool path outside declared files (read_file also reads the required base "
+                          "files, AGENTS.md, README.md, pyproject.toml)")
     root = tree.resolve()
     candidate = root / path
     if any(p.is_symlink() for p in (candidate, *candidate.parents) if p != root and p.is_relative_to(root)):
@@ -134,6 +141,13 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
         if target.stat().st_size > FILE_CAP_BYTES:
             raise ToolRefused(f"file over the {FILE_CAP_BYTES} B cap for a complete read")
         return target.read_text()
+    if name == "delete_file":
+        # A declared file only, under the same path rules as write_file (2026-12-24: an issue whose
+        # acceptance was deleting six declared files ended spec_blocked, twice, for want of this tool).
+        if not target.is_file():
+            raise ToolRefused("delete_file deletes an existing file only")
+        target.unlink()
+        return "deleted"
     text = args.get("content")
     if name == "edit_file":
         old, new, current = args["old"], args["new"], target.read_text()
@@ -178,8 +192,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     if big := over_cap(tree, payload["specification"].get("files") or []):
         return f"declared file over the tool loop's {FILE_CAP_BYTES} B file cap: {big}"
     messages: list[dict[str, Any]] = [{"role": "user", "content":
-        "Work only through read_file, edit_file, write_file and run_checks. Read repository instructions, "
-        "run checks after edits, and finish with a short result.\n" + task}]
+        "Work only through read_file, edit_file, write_file, delete_file and run_checks. "
+        "Read repository instructions, run checks after edits, and finish with a short result.\n" + task}]
     red, asked = "", False
     while time.monotonic() < deadline:
         compact(messages)
@@ -228,7 +242,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
         outputs: list[dict[str, Any]] = []
         for call in calls:
             try:
-                output = execute(call["name"], call["input"], tree, payload["specification"]["files"], checks)
+                output = execute(call["name"], call["input"], tree, payload["specification"]["files"], checks,
+                                 payload["specification"].get("inputs") or ())
                 failed = False
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 # A rule's refusal says which rule; any other error is its name only, never host diagnostics.

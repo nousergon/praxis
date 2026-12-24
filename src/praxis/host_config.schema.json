@@ -28,6 +28,9 @@
           "title": "Gate Permit Wait Seconds",
           "type": "integer"
         },
+        "router": {
+          "$ref": "#/$defs/RouterSettings"
+        },
         "router_context": {
           "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
           "title": "Router Context",
@@ -180,6 +183,11 @@
           "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
           "title": "Registry",
           "type": "string"
+        },
+        "tracker": {
+          "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
+          "title": "Tracker",
+          "type": "string"
         }
       },
       "required": [
@@ -277,6 +285,25 @@
         "lines"
       ],
       "title": "BudgetInputs",
+      "type": "object"
+    },
+    "Cadence": {
+      "additionalProperties": false,
+      "description": "How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are\nthe defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one\nwas just requeued, serve passes every `in_flight_seconds`, stretched so those passes' GitHub\ncalls stay under `github_calls_per_hour`; an idle queue keeps the idle tick. The floor is twice\nthe claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads each pull\nrequest; the ceiling is the idle tick, which every pass falls back to.",
+      "properties": {
+        "github_calls_per_hour": {
+          "minimum": 1,
+          "title": "Github Calls Per Hour",
+          "type": "integer"
+        },
+        "in_flight_seconds": {
+          "maximum": 1800,
+          "minimum": 60,
+          "title": "In Flight Seconds",
+          "type": "integer"
+        }
+      },
+      "title": "Cadence",
       "type": "object"
     },
     "CommitIdentity": {
@@ -510,6 +537,14 @@
           "title": "Priority Labels",
           "type": "array"
         },
+        "readable_repos": {
+          "items": {
+            "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Readable Repos",
+          "type": "array"
+        },
         "ready_label": {
           "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
           "title": "Ready Label",
@@ -549,9 +584,9 @@
       "additionalProperties": false,
       "description": "What another installer puts on the host and Praxis only calls: named here, checked by\nqualification, never installed or imported by Praxis.",
       "properties": {
-        "gate_toolchain": {
+        "router_registry": {
           "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Gate Toolchain",
+          "title": "Router Registry",
           "type": "string"
         },
         "services": {
@@ -564,9 +599,32 @@
         }
       },
       "required": [
-        "gate_toolchain"
+        "router_registry"
       ],
       "title": "Interfaces",
+      "type": "object"
+    },
+    "IssueSpecSettings": {
+      "additionalProperties": false,
+      "description": "How issue bodies are read. `generated_files` maps repository-relative path patterns of\ngenerated files (`PurePosixPath.match`) to the note a drafter reads instead of editing one, for\nfiles the target repository does not mark linguist-generated; intake leaves them out of an\nitem before its marks are computed. `preparer_heading` is the heading of a prepared body.",
+      "properties": {
+        "generated_files": {
+          "patternProperties": {
+            "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Generated Files",
+          "type": "object"
+        },
+        "preparer_heading": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Preparer Heading",
+          "type": "string"
+        }
+      },
+      "title": "IssueSpecSettings",
       "type": "object"
     },
     "JsonValue": {},
@@ -600,6 +658,15 @@
           "minLength": 1,
           "title": "Lane",
           "type": "string"
+        },
+        "review_first": {
+          "items": {
+            "pattern": "^(?:[a-z][a-z0-9_-]{0,31})(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Review First",
+          "type": "array",
+          "uniqueItems": true
         },
         "visibility": {
           "items": {
@@ -640,6 +707,11 @@
         "component": {
           "minLength": 1,
           "title": "Component",
+          "type": "string"
+        },
+        "history": {
+          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
+          "title": "History",
           "type": "string"
         },
         "link": {
@@ -765,6 +837,42 @@
       "title": "PolicyCell",
       "type": "object"
     },
+    "Retention": {
+      "additionalProperties": false,
+      "description": "How long Praxis keeps what it leaves on its host (`retention.sweep`, each idle tick): a claim's\nworktree only while its claim is leased and for the runner's lease after, and the landing gate's\nfetched Pythons and leftover per-run directories, and each agent CLI home's session and log\nfiles (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`), and the\ngate's uv cache under `gate_cache_max_bytes`. A CLI home\nis the directory the CLI keeps its state in under the worker's home; only its session and log\ndirectories are ever read, so its credentials and configuration are never touched. No CLI home\nconfigured, none is pruned. Each pass also sizes the state root and each `measured_roots`\ndirectory (the worker's home, say) with its largest top-level entries; a measured root is only\nmeasured, never pruned.",
+      "properties": {
+        "cli_homes": {
+          "items": {
+            "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Cli Homes",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "gate_cache_max_bytes": {
+          "minimum": 1,
+          "title": "Gate Cache Max Bytes",
+          "type": "integer"
+        },
+        "max_age_days": {
+          "minimum": 1,
+          "title": "Max Age Days",
+          "type": "integer"
+        },
+        "measured_roots": {
+          "items": {
+            "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Measured Roots",
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "title": "Retention",
+      "type": "object"
+    },
     "Route": {
       "additionalProperties": false,
       "description": "One target repository's route. Only what differs from the default is written: the base and\ntarget branch default to `main`.",
@@ -811,8 +919,18 @@
     },
     "RouteGate": {
       "additionalProperties": false,
-      "description": "A route's landing gate (`gate.host`), run on this host: its steps in gate order and the test\nroots CI collects.",
+      "description": "A route's landing gate (`gate.host`), run on this host: its steps in gate order, the test\nroots CI collects, and the extras the draft is installed with (default `dev`): the ones the\nrepository's own CI installs, so its checks see the same environment.",
       "properties": {
+        "extras": {
+          "items": {
+            "pattern": "^[a-z0-9]+(?:[-_.][a-z0-9]+)*(?![\\s\\S])",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Extras",
+          "type": "array",
+          "uniqueItems": true
+        },
         "steps": {
           "items": {
             "enum": [
@@ -840,6 +958,28 @@
         "steps"
       ],
       "title": "RouteGate",
+      "type": "object"
+    },
+    "RouterSettings": {
+      "additionalProperties": false,
+      "description": "The router a routed `chat` target is called through (`chat.Router`): its OpenAI-compatible\nbase address, which the resolver is given and its resolved route must name, and the name of\nPraxis's own router credential, which the resolver admits the route with and the call sends.\nThe router owns where that name is kept; its value never enters configuration.",
+      "properties": {
+        "base_url": {
+          "pattern": "^(?:https://[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000/?#@]+|http://(?:localhost|127\\.0\\.0\\.1|\\[::1\\])(?::[0-9]+)?)(?:/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000?#]*)?(?![\\s\\S])",
+          "title": "Base Url",
+          "type": "string"
+        },
+        "credential_secret": {
+          "pattern": "^[A-Za-z0-9_]{1,128}(?![\\s\\S])",
+          "title": "Credential Secret",
+          "type": "string"
+        }
+      },
+      "required": [
+        "base_url",
+        "credential_secret"
+      ],
+      "title": "RouterSettings",
       "type": "object"
     },
     "RunnerSettings": {
@@ -896,14 +1036,7 @@
           "type": "integer"
         },
         "issue_spec": {
-          "additionalProperties": {
-            "$ref": "#/$defs/JsonValue"
-          },
-          "propertyNames": {
-            "minLength": 1
-          },
-          "title": "Issue Spec",
-          "type": "object"
+          "$ref": "#/$defs/IssueSpecSettings"
         },
         "lease_seconds": {
           "minimum": 1,
@@ -1003,7 +1136,7 @@
     },
     "SpendLine": {
       "additionalProperties": false,
-      "description": "One model row's monthly dollar line (UTC calendar month) and where its reading is published.\n`provider_billing` reads one object of the provider's billed cents for the month;\n`expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line.",
+      "description": "One model row's monthly dollar line (UTC calendar month) and where its reading is published.\n`provider_billing` reads one object of the provider's billed cents for the month;\n`expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line;\n`own_receipts` reads nothing outside Praxis: valid only where Praxis's own receipts are the whole\nspend on the line, one routed chat row on Praxis's exclusive router credential (`_own_receipts`),\nso no other consumer spends on it and the row's receipts are the whole reading.",
       "properties": {
         "max_age_hours": {
           "exclusiveMinimum": 0,
@@ -1034,7 +1167,8 @@
         "source": {
           "enum": [
             "provider_billing",
-            "expense_rollup"
+            "expense_rollup",
+            "own_receipts"
           ],
           "title": "Source",
           "type": "string"
@@ -1042,7 +1176,6 @@
       },
       "required": [
         "source",
-        "reading",
         "monthly_line_usd",
         "reserve_usd",
         "max_age_hours"
@@ -1166,6 +1299,9 @@
     "adapters": {
       "$ref": "#/$defs/AdapterSettings"
     },
+    "cadence": {
+      "$ref": "#/$defs/Cadence"
+    },
     "commit_identity": {
       "$ref": "#/$defs/CommitIdentity"
     },
@@ -1223,6 +1359,9 @@
       "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
       "title": "Region",
       "type": "string"
+    },
+    "retention": {
+      "$ref": "#/$defs/Retention"
     },
     "routes": {
       "minProperties": 1,

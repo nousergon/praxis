@@ -5,61 +5,39 @@ from pathlib import Path
 import pytest
 
 from praxis import gate
-from praxis.records import GATE_DOCUMENT, GateNoVerdict
 
 
 def test_touched_file_gate_runs_changed_and_sibling_tests() -> None:
-    tools = Path("/toolchain/bin")
     present = {"scripts/test_first.py", "tests/test_second.py"}
-    steps = gate.gate_steps(
-        ["scripts/first.py", "scripts/second.py", "scripts/test_new.py", "README.md"],
-        present.__contains__,
-        tools,
-    )
-    assert steps == [
-        (
-            "tests",
-            [
-                "/toolchain/bin/python",
-                "-m",
-                "pytest",
-                "-q",
-                "-x",
-                "-p",
-                "no:cacheprovider",
-                "scripts/test_first.py",
-                "scripts/test_new.py",
-                "tests/test_second.py",
-            ],
-        )
-    ]
-    assert gate.gate_steps(["docs/a.md"], present.__contains__, tools) == []
+    changed = ["scripts/first.py", "scripts/second.py", "scripts/test_new.py", "README.md"]
+    assert gate.touched_tests(changed, present.__contains__) == [
+        "scripts/test_first.py", "scripts/test_new.py", "tests/test_second.py"]
+    assert gate.touched_tests(["docs/a.md"], present.__contains__) == []
 
 
 def test_gate_step_could_not_run_on_a_test_outside_the_repos_merge_gate_roots_is_not_selected() -> None:
-    tools = Path("/toolchain/bin")
     changed = ["cross-repo-checks/test_contract.py", "scripts/test_x.py", "strategy/arm.yaml"]
-    steps = gate.gate_steps(changed, lambda path: False, tools, ("scripts/", "tests/"))
-    assert steps == [
-        (
-            "tests",
-            [
-                "/toolchain/bin/python",
-                "-m",
-                "pytest",
-                "-q",
-                "-x",
-                "-p",
-                "no:cacheprovider",
-                "scripts/test_x.py",
-            ],
-        )
-    ]
-    assert gate.gate_steps(changed[:1], lambda path: False, tools, ("scripts/", "tests/")) == []
-    assert (
-        gate.gate_steps(changed[:1], lambda path: False, tools)[0][1][-1]
-        == "cross-repo-checks/test_contract.py"
-    )
+    assert gate.touched_tests(changed, lambda path: False, ("scripts/", "tests/")) == ["scripts/test_x.py"]
+    assert gate.touched_tests(changed[:1], lambda path: False, ("scripts/", "tests/")) == []
+    assert gate.touched_tests(changed[:1], lambda path: False) == ["cross-repo-checks/test_contract.py"]
+
+
+def test_a_deleted_module_selects_every_test_that_imports_it_whatever_its_name() -> None:
+    """PR #206 review: deleting `src/pkg/run.py`, whose tests live in `tests/test_runner.py`, selected
+    no test by file name, so the gate ran nothing and was green on a draft whose tests no longer import."""
+    sources = {
+        "tests/test_runner.py": "from pkg.run import Runner\n",
+        "tests/test_cli.py": "from pkg import run, other\n",
+        "tests/test_alias.py": "import pkg.run.sub as s\n",
+        "tests/test_relative.py": "from . import run\n",
+        "tests/test_other.py": "import pkg.runner\nfrom pkg import other\n",
+        "tests/test_broken.py": "def (:\n",
+    }
+    assert gate.importing_tests(["src/pkg/run.py"], sources) == [
+        "tests/test_alias.py", "tests/test_broken.py", "tests/test_cli.py", "tests/test_runner.py"]
+    package = {"tests/test_x.py": "import pkg\n"}
+    assert gate.importing_tests(["src/pkg/__init__.py"], package) == ["tests/test_x.py"]
+    assert gate.importing_tests([], sources) == []
 
 
 def test_publication_names_the_file_and_pattern_of_an_added_private_fact_never_the_fact() -> None:
@@ -148,24 +126,3 @@ def test_memory_killed_classifies_only_by_exit_status_signal_and_cgroup_oom_coun
     )
     assert str(message) == "no tests ran | gate step tests could not run (exit 4)"
     assert "oom_kill counter unknown for gate step tests" in capsys.readouterr().err
-
-
-def check_refusal(error: gate.GateCouldNotRun, code: str) -> None:
-    result = GATE_DOCUMENT.validate_python(gate.no_verdict(error.step, str(error), error.reason_code))
-    assert isinstance(result, GateNoVerdict)
-    assert result.reason_code == code
-
-
-def test_gate_python_version_mismatch_uses_the_repository_declaration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "pyproject.toml").write_text('[tool.basedpyright]\npythonVersion = "3.12"\n')
-
-    def read(argv: list[str]) -> str:
-        return (tmp_path / "pyproject.toml").read_text() if argv[0] == "git" else "3.11"
-
-    monkeypatch.setattr(gate, "command", read)
-    with pytest.raises(gate.GateCouldNotRun, match=r"expected Python 3\.12.*3\.11") as caught:
-        gate.require_gate_python(tmp_path / "bin" / "python", "base")
-    check_refusal(caught.value, "gate_python_version_mismatch")

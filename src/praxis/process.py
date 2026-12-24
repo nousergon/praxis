@@ -4,6 +4,8 @@ import json
 import logging
 import os
 import re
+import shlex
+import shutil
 import signal
 import sys
 import traceback
@@ -11,14 +13,15 @@ import urllib.error
 from collections.abc import Callable, Collection, Generator, Mapping, MutableMapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from typing import Protocol, TypeVar, cast
 
 from nousergon_lib.github_app import CredentialError
 from pydantic import ValidationError
 
 import praxis
-from praxis.records import CredentialFailure, GateReasonCode, GateRefusal, StepFailure
+from praxis.github import GitHubError
+from praxis.records import CredentialFailure, GateReasonCode, GateRefusal, GitHubOutage, StepFailure
 
 TAIL_LINES = 8
 TAIL_CHARS = 600
@@ -59,6 +62,16 @@ def masked(text: str) -> str:
     return _OPAQUE.sub(_opaque, text)
 
 
+#: The longest reason Praxis quotes outside the ledger: a stop notice, a step's log line.
+REASON_CHARS = 1500
+
+
+def quoted_reason(reason: str) -> str:
+    """A reason as Praxis quotes it outside the ledger: masked whole, then cut to `REASON_CHARS`."""
+    reason = masked(reason)
+    return reason if len(reason) <= REASON_CHARS else reason[:REASON_CHARS - 3] + "..."
+
+
 def failure_tail(text: str) -> str:
     """The last lines of a failed child's stderr, credentials masked, bounded for one log line."""
     text = masked(text)
@@ -75,8 +88,23 @@ class Refusal(ValueError):
     """
 
 
+class RunnerUnavailable(Refusal):
+    """Something the runner itself needs could not run. It is the runner's, never the draft's
+    (`runner_fault`): the item goes back to ready uncounted and the lane holds."""
+
+
+class RouteUnavailable(RunnerUnavailable):
+    """The router could not give a model a route Praxis may call: its resolver failed (the router
+    down, its credential unreadable) or resolved a route Praxis refuses."""
+
+
 #: The longest refusal message a failure summary forwards.
 REFUSAL_CHARS = 200
+
+
+def refusal_name(exc: BaseException) -> str:
+    """What a recorded refusal names: a `Refusal`'s own fixed message, else only the error's class."""
+    return str(exc)[:REFUSAL_CHARS] if isinstance(exc, Refusal) and str(exc) else type(exc).__name__
 #: The largest stdout any child may write: a larger one is refused by its size, never cut.
 STDOUT_BYTES = 1024 * 1024
 #: Programs whose failed stderr tail a failure summary forwards: Praxis's own tools, never a model CLI.
@@ -134,7 +162,8 @@ def failure_summary(exc: BaseException) -> str:
         return f"{kind} status={exc.code}"
     if kind == "GitHubError":
         status = getattr(exc, "status", None)
-        return f"{kind} status={status}" if type(status) is int else kind
+        limited = " rate_limited" if getattr(exc, "throttled", False) is True else ""
+        return f"{kind} status={status}{limited}" if type(status) is int else kind
     if _raised_in_praxis(exc):
         # Praxis's own fixed message (e.g. "stdout over limit: 1048577 bytes"); masked and bounded.
         message = failure_tail(str(exc))[:REFUSAL_CHARS]
@@ -153,7 +182,8 @@ def run_step(step: Callable[[], object]) -> int:
         refused = exc.gate_refusal if isinstance(exc, CommandFailed) else None
         reason = exc.reason_code if isinstance(exc, (CommandFailed, GateNotStarted)) else None
         sys.stdout.write(StepFailure(failure=failure_summary(exc), gate_refusal=refused, reason_code=reason,
-                                     credential=credential_failure(exc)).model_dump_json(exclude_none=True)
+                                     credential=credential_failure(exc),
+                                     github=github_outage(exc)).model_dump_json(exclude_none=True)
                          + "\n")
         return 1
     sys.stdout.write(json.dumps(result) + "\n")
@@ -171,8 +201,11 @@ class CommandFailed(RuntimeError):
 
     def __init__(self, program: str, returncode: int, detail: str, *,
                  gate_refusal: GateRefusal | None = None, reason_code: GateReasonCode | None = None,
-                 credential: CredentialFailure | None = None, stderr_tail: str = "") -> None:
+                 credential: CredentialFailure | None = None, stderr_tail: str = "",
+                 github: GitHubOutage | None = None) -> None:
         self.program, self.returncode, self.detail = program, returncode, detail
+        #: GitHub's own failure, when the child's GitHub call was rate-limited or failed on GitHub's side.
+        self.github: GitHubOutage | None = github
         self.gate_refusal: GateRefusal | None = gate_refusal
         self.reason_code: GateReasonCode | None = reason_code
         #: The credential helper's refusal or failed mint, when a Git command's token was the cause.
@@ -233,14 +266,48 @@ GITHUB_STEPS = frozenset({"land", "state", "file", "redesign"})
 
 
 def release_tools() -> tuple[dict[str, Path], list[str]]:
-    """The release's measure executables and router argv, from the running interpreter's venv.
+    """The release's own executables (the measures' tools, and the landing gate's uv, ruff and
+    basedpyright) and router argv, from the running interpreter's venv.
 
     Keep the interpreter path as invoked: resolving its symlink can leave the venv.
     """
     bin_dir = Path(sys.executable).parent
-    return {name: bin_dir / name for name in ("ruff", "basedpyright", "python")}, [
+    return {name: bin_dir / name for name in ("ruff", "basedpyright", "python", "uv")}, [
         sys.executable, "-m", "krepis.router",
     ]
+
+
+#: The GitHub App credential helper the release installs. Git runs a `credential.helper` value that
+#: is neither absolute nor `!`-led as `git credential-<value>`, found on PATH (gitcredentials(7)),
+#: so a stored value names no release's directory and no pruned release can leave it dangling.
+CREDENTIAL_PROGRAM = "git-credential-github-app"
+
+
+def credential_helper(grants: Path, mode: str) -> str:
+    """The one `credential.helper` value Praxis gives Git: the App helper by its Git name, reading
+    `grants` in `mode`, resolved on the PATH of the process that runs Git."""
+    return shlex.join([CREDENTIAL_PROGRAM.removeprefix("git-credential-"), "--config", str(grants),
+                       "--mode", mode])
+
+
+def helper_program(value: str, path: str | None = None) -> Path | None:
+    """Pure but for the file system. The executable Git runs for a `credential.helper` value, found
+    as Git finds it (a `!` shell snippet's first word, an absolute path, else `git-credential-<name>`
+    on `path`, default this process's PATH), or None when there is none to run."""
+    try:
+        words = shlex.split(value.removeprefix("!"))
+    except ValueError:
+        return None
+    if not words:
+        return None
+    program = words[0]
+    if value.startswith("!") and "/" not in program:
+        found = shutil.which(program, path=path)
+    elif value.startswith("!") or Path(program).is_absolute():
+        found = program if os.path.isfile(program) and os.access(program, os.X_OK) else None
+    else:
+        found = shutil.which("git-credential-" + program, path=path)
+    return Path(found) if found else None
 
 
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
@@ -276,6 +343,37 @@ def credential_failure(exc: BaseException) -> CredentialFailure | None:
     if isinstance(exc, CredentialError):  # the helper's own sanitized pair; never the message
         return CredentialFailure(outcome=exc.outcome, reason=exc.reason)
     return None
+
+
+#: How Git reports a push the remote refused for what was pushed (a protected-branch rule, a ruleset
+#: or a pre-receive policy on the diff): the one mark that a failed push is the draft's, not the runner's.
+REMOTE_REJECTED = "[remote rejected]"
+
+
+def github_outage(exc: BaseException) -> GitHubOutage | None:
+    """GitHub's own failure behind a step's failure (`GitHubError.outage`), raised here or reported
+    by a child step (`CommandFailed.github`); None for any other failure."""
+    if isinstance(exc, CommandFailed):
+        return exc.github
+    return exc.outage if isinstance(exc, GitHubError) else None
+
+
+def runner_fault(exc: BaseException) -> bool:
+    """Deterministic: whether a failure raised in Praxis's own step code is the runner's, so it says
+    nothing about the draft. That is Praxis's own Git process failing (a fetch, a commit, or a push
+    that never reached or never authenticated to the remote), the OS (a missing tool, a full disk),
+    or GitHub's API refusing a call for its rate limit or failing on its side (`github_outage`).
+    A push the remote refused for its content (`REMOTE_REJECTED`) is the draft's; a credential the
+    helper refused or could not mint keeps its own codes (`credential_failure`); a provider's
+    URLError is the model call's, never the runner's; a GitHub validation or permission refusal is
+    the request's. A model route the router could not resolve, or that could not be reached at all
+    (`RouteUnavailable`, raised at the transport, `credit.read`), is the runner's, as is any other
+    `RunnerUnavailable`. Decided by where it failed, never by model text."""
+    if github_outage(exc) is not None or isinstance(exc, RunnerUnavailable):
+        return True
+    if isinstance(exc, CommandFailed):
+        return exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail
+    return isinstance(exc, OSError) and not isinstance(exc, urllib.error.URLError)
 
 
 @contextmanager
@@ -416,17 +514,35 @@ PAUSES: dict[str, float | None] = {"idle": None, "disabled": None, "budget_stop"
                                    "setup_hold": 900.0, "error": 60.0}
 
 
-def work(cycle: Callable[[], str], *, lane: str, stop: Callable[[], bool],
+#: A pass's outcome and when GitHub said to call again (epoch seconds), after a pass it rate-limited.
+Rested = tuple[str, float]
+
+
+def work(cycle: Callable[[], str | Rested], *, lane: str, stop: Callable[[], bool],
          wait: Callable[[float | None], object], clear: Callable[[], None],
-         log: Callable[[str, dict[str, object]], None]) -> None:
+         log: Callable[[str, dict[str, object]], None], clock: Callable[[], float] = time) -> None:
     """One worker slot: run a claim pass, then the next at once when it carried work, or rest per
-    `PAUSES`. `clear` runs before each pass, so a wake sent during a pass ends the rest after it.
-    A failed pass records a summary and logs a masked traceback."""
+    `PAUSES`. `clear` runs before each pass, so a wake sent during a pass ends the rest after it; `stop` is
+    read again after each clear.
+    A pass that names GitHub's retry time sets a deadline no wake ends: until it, the slot only waits
+    (a wake re-arms the wait), so no pass calls GitHub before GitHub said to; only `stop` ends it
+    sooner. A failed pass records a summary and logs a masked traceback."""
+    deadline: float | None = None
     while not stop():
+        # Shutdown sets STOP then WAKE; a clear can discard that wake, so STOP is read again after
+        # every clear, before any wait or pass, and a shutdown never waits out a rest.
         clear()
+        if stop():
+            break
+        if deadline is not None and (left := deadline - clock()) > 0:
+            wait(left)
+            continue
+        deadline = None
         fields: dict[str, object] = {}
+        until: float | None = None
         try:
-            outcome = cycle()
+            answer = cycle()
+            outcome, until = (answer, None) if isinstance(answer, str) else answer
         except Exception as exc:
             trace = masked("".join(traceback.format_exception(exc)))
             logging.getLogger(__name__).exception(
@@ -434,5 +550,9 @@ def work(cycle: Callable[[], str], *, lane: str, stop: Callable[[], bool],
             )
             outcome, fields["error"] = "error", failure_summary(exc)
         log(outcome, fields)
-        if outcome in PAUSES:
-            wait(PAUSES[outcome])
+        rest = PAUSES.get(outcome)
+        if until is not None:
+            deadline = until
+            rest = max(rest or 0.0, until - clock())
+        if outcome in PAUSES or until is not None:
+            wait(rest)

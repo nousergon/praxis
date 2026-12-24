@@ -16,6 +16,7 @@
         "base": "<base>",
         "branch": "praxis/<claim>",
         "family": "openai",
+        "gated_tests": [],
         "head": "<head>",
         "seconds": "<duration>",
         "target": "stage",
@@ -109,13 +110,15 @@
         "check": {
           "head": "<head>",
           "measures": {},
-          "passed": true
+          "passed": true,
+          "red_lines": []
         },
         "receipt": {
           "auto_merge": true,
           "head": "<head>",
           "pending_merge": true,
           "pull": 7,
+          "red_lines": [],
           "repo": "example/project",
           "target": "stage",
           "url": "https://github.example.test/example/project/pull/7"
@@ -135,11 +138,13 @@
     }
   ],
   "receipt": {
+    "answered": "<time>",
     "auto_merge": true,
     "head": "<head>",
     "inspected": "<time>",
     "pending_merge": true,
     "pull": 7,
+    "red_lines": [],
     "repo": "example/project",
     "target": "stage",
     "url": "https://github.example.test/example/project/pull/7"

@@ -25,7 +25,7 @@ from praxis.adapters import (
     GitAdapters,
     ran,
 )
-from praxis.process import CommandFailed
+from praxis.records import GatePassed
 from praxis.run import unproven
 
 
@@ -500,9 +500,9 @@ def test_found_done_gate_green_refuses_a_moved_current_base(
         move()
     elif when == "during_gate":
         def gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path,
-                 report: Path | None = None) -> CommandFailed | None:
+                 report: Path | None = None) -> GatePassed:
             move()
-            return None
+            return GatePassed(outcome="green", steps=["tests"])
         monkeypatch.setattr(adapter, "gate", gate)
     check = adapter.invoke("check", p)
     if when == "before_close":

@@ -33,11 +33,11 @@ jobs:
     env:
       PRAXIS_TEST_DSN: postgresql://test:test@localhost:5432/praxis_test
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Build and install the wheel under test
@@ -47,6 +47,14 @@ jobs:
           python src/praxis/release_channel.py record-wheel dist "$GITHUB_SHA"
           wheel=(dist/*.whl)
           python -m pip install "${wheel[0]}[dev]"
+      - name: Install bubblewrap, the landing gate's sandbox
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends bubblewrap
+          # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor; a host runs bwrap
+          # with them allowed, so the sandbox tests do too. The probe proves it before any test.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --unshare-all --die-with-parent --ro-bind / / true
       - run: ruff check .
       - run: basedpyright
       - name: Golden runner proof
@@ -70,7 +78,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python src/praxis/release_channel.py verify-wheel dist "$GITHUB_SHA"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           name: praxis-wheel-${{ github.run_attempt }}

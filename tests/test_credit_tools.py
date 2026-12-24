@@ -33,6 +33,32 @@ def test_edit_and_test_loop_changes_only_declared_files(tmp_path: Path) -> None:
     assert checks == [True, True]
 
 
+def test_a_writer_reads_the_issues_required_base_files_and_may_never_write_one(tmp_path: Path) -> None:
+    """2026-12-23: a writer limited to its declared files could not read the modules its new code
+    calls and stopped spec_blocked. It reads the issue's Required base files (`inputs`) and is
+    refused when it writes one."""
+    from praxis.credit_tools import draft
+    (tmp_path / "base.py").write_text("def contract() -> int: ...")
+    calls = [("read", "read_file", {"path": "base.py"}),
+             ("write", "write_file", {"path": "base.py", "content": "changed"})]
+    replies: list[dict[str, Any]] = [
+        {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": i, "name": n, "input": a}]}
+        for i, n, a in calls] + [{"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}]
+    results: list[object] = []
+
+    class Api:
+        def send(self, messages: list[dict[str, Any]], **kwargs: object) -> dict[str, Any]:
+            if len(messages) > 1:
+                results.append(messages[-1]["content"][0]["content"])
+            return replies.pop(0)
+
+    draft(Api(), tmp_path, {"run_id": "run", "specification": {"files": ["new.py"], "inputs": ["base.py"]}},
+          "task", checks=lambda: "", has_changes=lambda: True, deadline=float("inf"))
+    assert results[0] == "def contract() -> int: ..."
+    assert str(results[1]).startswith("ToolRefused: tool path outside declared files")
+    assert (tmp_path / "base.py").read_text() == "def contract() -> int: ..."
+
+
 @pytest.mark.parametrize("path", ["../outside", ".git/config", "/tmp/outside", "other.py"])
 def test_tool_refuses_undeclared_paths(tmp_path: Path, path: str) -> None:
     from praxis.credit_tools import execute
@@ -50,6 +76,23 @@ def test_no_declared_files_bounds_tools_by_the_worktree_only(tmp_path: Path, pat
     assert execute("read_file", {"path": "any/new.py"}, tmp_path, [], lambda: "ok") == "x"
     with pytest.raises(ValueError):
         execute("write_file", {"path": path, "content": "bad"}, tmp_path, [], lambda: "ok")
+
+
+def test_api_drafter_cannot_delete_an_undeclared_file(tmp_path: Path) -> None:
+    """delete_file has write_file's scope: a required base file, an undeclared file, a path out of
+    the worktree and a directory are refused, and each stays."""
+    from praxis.credit_tools import ToolRefused, execute
+    for name in ("declared.py", "base.py", "other.py"):
+        (tmp_path / name).write_text(name)
+    (tmp_path / "pkg").mkdir()
+    for path in ("base.py", "other.py", "../outside", ".git/config", str(tmp_path / "other.py")):
+        with pytest.raises(ToolRefused, match="outside declared files"):
+            execute("delete_file", {"path": path}, tmp_path, ["declared.py", "pkg"], lambda: "",
+                    inputs=["base.py"])
+    with pytest.raises(ToolRefused, match="existing file only"):
+        execute("delete_file", {"path": "pkg"}, tmp_path, ["declared.py", "pkg"], lambda: "")
+    assert execute("delete_file", {"path": "declared.py"}, tmp_path, ["declared.py"], lambda: "") == "deleted"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["base.py", "other.py", "pkg"]
 
 
 def test_symlink_cannot_escape_tree(tmp_path: Path) -> None:
@@ -289,8 +332,8 @@ def test_compaction_keeps_the_task_and_the_latest_exchange_and_every_call_id() -
 
 REFUSAL_CASES: list[tuple[str, list[str], str]] = [
     ("big.py", [], "ToolRefused: file over the 150000 B cap for a complete read"),
-    ("other.py", ["example.py"], "ToolRefused: tool path outside declared files (read_file also reads "
-                                 "AGENTS.md, README.md, pyproject.toml)"),
+    ("other.py", ["example.py"], "ToolRefused: tool path outside declared files (read_file also reads the "
+                                 "required base files, AGENTS.md, README.md, pyproject.toml)"),
     ("missing.py", [], "FileNotFoundError"),  # a host error: its name only
 ]
 

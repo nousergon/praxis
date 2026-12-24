@@ -62,6 +62,42 @@ def spend_meter(line: SpendLine, spent_usd: object, observed_at: object, start: 
             "period_start": start.isoformat(), "period_end": end.isoformat(), "observed_at": observed_at}
 
 
+def own_calls_since(meter: Mapping[str, Any]) -> datetime:
+    """The settle watermark of a dollar meter's own calls: every own call in the period that had not
+    settled by it adds to the reading (`ledger.OWN_CALLS`). A provider's reading (a bill or a rollup)
+    counts calls settled before it was observed, so its `observed_at` (2026-12-23: adding the
+    month's calls to a bill that held them read the line near double); a call running across the
+    poll may then count twice, erring high. An own-receipts line reads zero, so its period start. A
+    reading time that is not an aware instant gives the period start: overcounting is never
+    headroom. Admission (`Ledger.spend`) and the measurement pass (`metrics.budget_used`) read it."""
+    start = datetime.fromisoformat(str(meter["period_start"]))
+    try:
+        observed = datetime.fromisoformat(str(meter.get("observed_at")))
+    except ValueError:
+        return start
+    if meter.get("own_receipts") is True or observed.tzinfo is None:
+        return start
+    return max(start, observed)
+
+
+def dollar_meter_current(meter: Mapping[str, Any], now: datetime) -> bool:
+    """Whether a dollar meter's reading may be used at `now`: its line, spend and max age known, its
+    period an aware span holding `now`, and its reading no older than its max age. The one freshness
+    rule of admission (`spend_allowed`) and the measurement pass (`metrics.budget_used`): a stale or
+    malformed reading is unknown, never a spend figure (Codex on PR 200: a retained bill read as
+    current on the page after its collector stopped)."""
+    try:
+        if not all(_nonneg_number(meter.get(k)) for k in ("line_usd", "spent_usd", "max_age_seconds")):
+            return False
+        start, end, observed = (datetime.fromisoformat(str(meter[k])) for k in (
+            "period_start", "period_end", "observed_at"))
+    except (KeyError, ValueError):
+        return False
+    if any(t.tzinfo is None for t in (start, end, observed, now)) or end <= start:
+        return False
+    return start <= now < end and 0 <= (now - observed).total_seconds() <= meter["max_age_seconds"]
+
+
 def billing_meter(line: SpendLine, reading: Record, now: datetime) -> Meter:
     """Build a meter from the provider's billed cents for the current UTC calendar month."""
     cents = reading.get("total_cents")
@@ -81,6 +117,16 @@ def rollup_meter(line: SpendLine, rollup: object, now: datetime) -> Meter:
     if doc.get("period") != period or row is None or row.get("status") != "ok":
         return {}
     return spend_meter(line, row.get("mtd_cost_usd"), doc.get("as_of"), *_month_bounds(now.year, now.month))
+
+
+def own_receipts_meter(line: SpendLine, now: datetime) -> Meter:
+    """A line on Praxis's exclusive credential (`records._own_receipts`): no other consumer spends on
+    it, so its reading of others' spend is zero, observed now. The row's own spend is its receipts'
+    `cost_usd_estimate` in the period, which admission adds from the trace table (`Ledger.spend`),
+    an unpriced call at the bound its receipt recorded; a receipt with neither, or an unreadable
+    trace table, leaves the row stopped there (`own_receipts` marks the meter for that refusal)."""
+    meter = spend_meter(line, 0.0, now.isoformat(), *_month_bounds(now.year, now.month))
+    return {**meter, "own_receipts": True} if meter else meter
 
 
 def credit_start(snapshot: Record, line: CreditLine) -> str | None:
@@ -112,10 +158,13 @@ def host_meters(inputs: BudgetInputs, store: Store, now: datetime) -> dict[str, 
     start = credit_start(credit, inputs["credit"])
     result = meters(read(inputs["plan_usage"]), credit, start, inputs["pacing"])
     for name, line in inputs["lines"].items():
-        if line["source"] == "provider_billing":
-            result[name] = billing_meter(line, read(line["reading"]), now)
-        else:
-            result[name] = rollup_meter(line, read(f"{line['reading']}{now:%Y-%m}.json"), now)
+        match line["source"]:
+            case "provider_billing":
+                result[name] = billing_meter(line, read(line.get("reading", "")), now)
+            case "expense_rollup":
+                result[name] = rollup_meter(line, read(f"{line.get('reading', '')}{now:%Y-%m}.json"), now)
+            case "own_receipts":
+                result[name] = own_receipts_meter(line, now)
     return result
 
 
@@ -188,7 +237,7 @@ def spend_allowed(meter: dict[str, Any], own_spent: float | None, now: datetime,
             return result
         if daily_usd is None:
             daily_usd = line / ((end - start).total_seconds() / 86400)
-        if not (start <= now < end and 0 <= (now - observed).total_seconds() <= age and nxt > 0):
+        if not (dollar_meter_current(meter, now) and nxt > 0):
             return result
         if uncapped_until is not None and uncapped_until.tzinfo is None:
             return result

@@ -2,9 +2,10 @@
   "$defs": {
     "Finding": {
       "additionalProperties": false,
-      "description": "A review finding in SARIF form, with an optional reporting identifier.",
+      "description": "One concrete defect a review found, in SARIF form: where it is, what triggers it and the\nwrong result it gives, with an optional reporting identifier. A point checked and found correct\nis not a finding.",
       "properties": {
         "locations": {
+          "description": "Where the defect is: each a path changed in the diff or present at the head, and its lines; a finding is concrete only with a location whose startLine is 1 or more.",
           "items": {
             "$ref": "#/$defs/Location"
           },
@@ -14,6 +15,18 @@
         "message": {
           "title": "Message",
           "type": "string"
+        },
+        "reproduce": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the wrong result is a failing test or check, the pytest node id that fails at this head; required when a location is test code.",
+          "title": "Reproduce"
         },
         "ruleId": {
           "anyOf": [
@@ -25,12 +38,25 @@
             }
           ],
           "title": "Ruleid"
+        },
+        "trigger": {
+          "description": "The input or state that triggers the defect.",
+          "title": "Trigger",
+          "type": "string"
+        },
+        "wrong_result": {
+          "description": "What goes wrong when it is triggered.",
+          "title": "Wrong Result",
+          "type": "string"
         }
       },
       "required": [
         "message",
         "locations",
-        "ruleId"
+        "trigger",
+        "wrong_result",
+        "ruleId",
+        "reproduce"
       ],
       "title": "Finding",
       "type": "object"

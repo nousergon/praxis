@@ -1,10 +1,12 @@
 """The operator's host configuration: one file, every host path and hook derived from it."""
+import argparse
 import base64
 import io
 import itertools
 import json
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -12,6 +14,8 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -19,16 +23,19 @@ import pytest
 import yaml
 from nousergon_lib.github_app import CredentialConfig
 from test_runner_ledger import ledger as ledger
+from test_runner_ledger import waiting
 
-from praxis import adapters, gate, host, metrics
+from praxis import adapters, gate, host, metrics, run
 from praxis.adapters import checkout
 from praxis.ledger import Ledger
-from praxis.process import PAUSES, Refusal, memory_room, work
+from praxis.models import table
+from praxis.process import CREDENTIAL_PROGRAM, PAUSES, Refusal, memory_room, work
 from praxis.records import (
     PUSH_PERMISSIONS,
     ROUTE_SETTINGS,
     AppIdentity,
     CommitIdentity,
+    Mark,
     Route,
     app_grants,
     declared_conditions,
@@ -57,13 +64,16 @@ CONFIG: dict[str, object] = {
     "heartbeat_destination": f"s3://{FIXTURE}/heartbeat/",
     "heartbeat_metric": {"namespace": f"{FIXTURE}/Infra", "name": "praxis_heartbeat"},
     "intake": {"ready_label": "ready", "priority_labels": ["P0", "P1"], "stale_after_hours": 48},
-    "interfaces": {"gate_toolchain": "/srv/toolchain/bin"},
+    "interfaces": {"router_registry": "/srv/router/registry.yaml"},
     "routes": {"example/app": {"public": True, "gate": {"steps": ["publication"]}},
                "example/ops": {"base": "develop", "queue": True}},
     "excluded": {"example/trading": "propose-only"},
     "runner": RUNNER,
     "adapters": {"timeout_seconds": 840},
 }
+
+
+INTERFACES = cast(dict[str, str], CONFIG["interfaces"])
 
 
 def write(tmp_path: Path, config: dict[str, object]) -> Path:
@@ -86,7 +96,6 @@ def test_a_worker_reads_its_models_draft_slots_from_the_host_config(
     else, every draft would again hold the whole line and starve the slots started beside it."""
     import argparse
 
-    from praxis import run
     path = write(tmp_path, {**CONFIG, "runner": {**RUNNER, "slots": {"m": 3}}})
     monkeypatch.setenv(host.DSN_ENV, "postgresql://")
     document = host.runtime(host.load(path), ["praxis"])
@@ -98,15 +107,121 @@ def test_a_worker_reads_its_models_draft_slots_from_the_host_config(
 def test_config_check_builds_the_runner_and_adapters_exactly_as_they_start(
         tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """A file that passes the check but that a worker refuses at start would fail on the host."""
-    path = write(tmp_path, CONFIG)
+    both = {"visibility": ["public", "private"]}
+    covered = {**CONFIG, "runner": {**RUNNER, "models": {
+        "m": {**ROW, **both, "family": "f", "draft": ["low", "mid", "high"]},
+        "r": {**ROW, **both, "family": "g"}}}}
+    path = write(tmp_path, covered)
     assert host.main(["--config", str(path), "config", "check"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"valid": True, "routes": 2, "lanes": ["m"]}
+    assert json.loads(capsys.readouterr().out) == {"valid": True, "routes": 2, "lanes": ["m"],
+                                                   "uncovered": []}
     native = host.runtime(host.load(path), ["praxis"])["native"]
     assert native["repositories"]["example/ops"] == "/srv/praxis/repos/ops"
     assert native["public_repos"] == ["example/app"] and native["timeout_seconds"] == 840
     short = write(tmp_path, {**CONFIG, "runner": {**RUNNER, "lease_seconds": 600}})
     assert host.main(["--config", str(short), "config", "check"]) == 1
     assert "lease must cover all four command timeouts" in capsys.readouterr().err
+
+
+def test_the_resolver_reads_the_operators_router_registry_never_a_state_root_default(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The router's own registry file is the one home of its rows: a host that names none is
+    refused, and the native adapters pass exactly the named file and the router's address and
+    credential name. A router address in the clear off this host, or a credential name that is not an
+    identifier, is refused."""
+    router = {"base_url": "https://router.example.test:8443", "credential_secret": "FIXTURE_CONSUMER"}
+    path = write(tmp_path, {**CONFIG, "adapters": {"timeout_seconds": 840, "router": router}})
+    native = host.runtime(host.load(path), ["praxis"])["native"]
+    assert native["router_registry"] == INTERFACES["router_registry"]
+    assert native["router"] == router
+    missing = write(tmp_path, {**CONFIG, "interfaces": {"services": []}})
+    assert host.main(["--config", str(missing), "config", "check"]) == 1
+    assert "interfaces.router_registry: Field required" in capsys.readouterr().err
+    remote = write(tmp_path, {**CONFIG, "adapters": {"timeout_seconds": 840, "router": {
+        **router, "base_url": "http://router.example.test"}}})
+    assert host.main(["--config", str(remote), "config", "check"]) == 1
+    assert "a router address is https, or http to this host's loopback" in capsys.readouterr().err
+    path_name = write(tmp_path, {**CONFIG, "adapters": {"timeout_seconds": 840, "router": {
+        **router, "credential_secret": "/fixture/router/key"}}})
+    assert host.main(["--config", str(path_name), "config", "check"]) == 1
+    assert "a router credential is named by an identifier" in capsys.readouterr().err
+
+
+def own_receipts_host(tmp_path: Path, rows: dict[str, dict[str, Any]], router: bool = True) -> Path:
+    """A host whose `own` dollar line reads only Praxis's own receipts, read by `rows`."""
+    line = {"source": "own_receipts", "monthly_line_usd": 20.0, "reserve_usd": 0.0, "max_age_hours": 1}
+    budget = {"pacing": {"pace_cap_percent": 80, "pace_hours": 120, "daily_allowance_points": 7},
+              "plan_usage": f"s3://{FIXTURE}/plan.json",
+              "credit": {"snapshot": f"s3://{FIXTURE}/credit.json", "ceiling_microusd": 1,
+                         "period_start_day": 1},
+              "lines": {"own": line}}
+    adapters: dict[str, object] = {"timeout_seconds": 840}
+    if router:
+        adapters["router"] = {"base_url": "https://router.example.test", "credential_secret": "FIXTURE"}
+    models = {**cast(dict[str, Any], RUNNER["models"]), **rows}
+    return write(tmp_path, {**CONFIG, "signals": {"budget": budget}, "adapters": adapters,
+                            "runner": {**RUNNER, "models": models}})
+
+
+CHAT_ROW = {"family": "h", "transport": "chat", "meter": "spend", "meter_key": "own",
+            "visibility": ["public"], "target": "routed-model", "provider": "litellm", "max_tokens": 8192}
+
+
+@pytest.mark.parametrize(("rows", "router"), [
+    ({"a": CHAT_ROW, "b": CHAT_ROW}, True),
+    ({"a": {**CHAT_ROW, "transport": "credit"}}, True),
+    ({"a": CHAT_ROW}, False),
+    ({}, True),
+])
+def test_own_receipts_on_a_shared_line_or_off_the_routers_credential_is_refused(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], rows: dict[str, dict[str, Any]],
+        router: bool) -> None:
+    """Praxis's own receipts are the whole spend only on a line one routed chat row reads on Praxis's
+    own router credential; on a shared line each row would spend the other's credit unseen."""
+    host.load(own_receipts_host(tmp_path, {"a": CHAT_ROW}))
+    assert host.main(["--config", str(own_receipts_host(tmp_path, rows, router)), "config", "check"]) == 1
+    assert "own_receipts line own must be the spend line of exactly one chat row" in capsys.readouterr().err
+
+
+def test_config_check_names_every_combination_no_drafter_or_reviewer_covers(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-22: nothing showed which items the configured lanes could never carry: an item no
+    drafter takes waits forever, and one that needs a review no other family may give is never
+    reviewed. `config check` walks every complexity, visibility and set of the marks Praxis sets,
+    and refuses naming each combination no drafter, or no other-family reviewer where one is
+    needed, covers. A red line needs one at every complexity."""
+    both = {"visibility": ["public", "private"]}
+    marks = ["red_line", "unclassified", "over_tool_cap"]
+    models = {"codex": {**ROW, **both, "family": "openai", "draft": ["high"]},
+              "deepinfra": {**ROW, **both, "family": "deepseek", "draft": ["low", "mid"], "decline": marks},
+              "claude-api": {**ROW, **both, "family": "anthropic", "decline": ["over_tool_cap"]}}
+    runner = {**RUNNER, "models": models, "draft": ["deepinfra", "codex"], "review": ["codex", "claude-api"],
+              "slots": {"deepinfra": 1, "codex": 1}}
+    path = write(tmp_path, {**CONFIG, "runner": runner})
+    assert host.main(["--config", str(path), "config", "check"]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    named = error.removeprefix("uncovered combinations: ").split("; ")
+    sets = ["red_line", "unclassified", "over_tool_cap", "red_line+unclassified", "red_line+over_tool_cap",
+            "unclassified+over_tool_cap", "red_line+unclassified+over_tool_cap"]
+    undrafted = [f"{c}/{v}/{m}: no drafter may draft it"
+                 for c in ("low", "mid") for v in ("public", "private") for m in sets]
+    # A reviewer reads the diff alone, so `over_tool_cap` never stops claude-api reviewing codex's draft.
+    assert sorted(named) == sorted(undrafted) and len(named) == 28
+    # The fallback chain deepinfra -> codex -> claude-api, reviewed in reverse, covers every combination.
+    chain = {"deepinfra": models["deepinfra"],
+             "codex": {**ROW, **both, "family": "openai", "draft": ["low", "mid", "high"]},
+             "claude-api": {**ROW, **both, "family": "anthropic", "draft": ["low", "mid", "high"],
+                            "review_first": ["red_line"]}}
+    covered = {**runner, "models": chain, "draft": ["deepinfra", "codex", "claude-api"],
+               "slots": {"deepinfra": 1, "codex": 1, "claude-api": 1}}
+    path = write(tmp_path, {**CONFIG, "runner": covered})
+    assert host.main(["--config", str(path), "config", "check"]) == 0
+    assert json.loads(capsys.readouterr().out)["uncovered"] == []
+    # A red line is never review-free: a low red line with no other-family reviewer is uncovered.
+    alone = run.coverage_gaps(table({"d": {**ROW, **both, "family": "f", "draft": ["low"]}}), ["d"], [])
+    assert [gap for gap in alone if gap.startswith("low/")] == [
+        f"low/{v}/{m}: needs review and no other-family reviewer may review it"
+        for v in ("public", "private") for m in sets if "red_line" in m or "unclassified" in m]
 
 
 def test_config_check_refuses_a_missing_commit_identity(
@@ -122,7 +237,7 @@ def test_config_check_refuses_a_missing_commit_identity(
 @pytest.mark.parametrize("key", ["measure_tools", "router_command"])
 def test_config_check_names_the_removed_release_tool_key(
         tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str) -> None:
-    path = write(tmp_path, {**CONFIG, "interfaces": {"gate_toolchain": str(tmp_path), key: "obsolete"}})
+    path = write(tmp_path, {**CONFIG, "interfaces": {**INTERFACES, key: "obsolete"}})
     assert host.main(["--config", str(path), "config", "check"]) == 1
     result = json.loads(capsys.readouterr().err)
     assert result["valid"] is False and f"interfaces.{key}: Extra inputs are not permitted" in result["error"]
@@ -158,7 +273,7 @@ def close_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
         calls.append(f"{method} {route}")
         return {"number": 7, "state": "closed"}
 
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     request = {"repo": "tracker", "issue": 7, "comment": "done"}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
     return calls
@@ -180,7 +295,8 @@ def queue_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     """A queue route's pull request for the `queue` step's state read, against a fake GitHub."""
     calls: list[str] = []
 
-    def state(transport: object, payload: dict[str, Any]) -> dict[str, Any]:
+    def state(transport: object, payload: dict[str, Any], *, root: Path, own: str) -> dict[str, Any]:
+        assert own == "fixture[bot]"  # Praxis's own login, read from its commit identity
         calls.append(str(payload["pull"]))
         return {"state": "open"}
     monkeypatch.setattr(host.policy, "state", state)
@@ -199,7 +315,8 @@ def gate_item(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
                     "commit", "-q", "--allow-empty", "-m", "draft"], check=True)
     monkeypatch.chdir(worktree)
 
-    def steps(_settings: object, base: str) -> dict[str, object]:
+    def steps(_settings: object, base: str, reproduce: object) -> dict[str, object]:
+        assert reproduce == []
         calls.append(base)
         return gate.passed(["publication"])
 
@@ -269,7 +386,7 @@ def alert_intake_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[
     def transport(_method: str, _route: str, _body: object = None) -> object:
         return []
 
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: transport)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     return store.reads
 
 
@@ -285,9 +402,19 @@ def metrics_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     return sent
 
 
+def retention_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
+    """The `retention` tick step: its pass reads the configured CLI homes (none here)."""
+    read = list[str]()
+    sweep = host.retention.cli_logs
+    monkeypatch.setattr(host.retention, "cli_logs",
+                        lambda *a, **k: (read.append("cli homes"), sweep(*a, **k))[1])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    return read
+
+
 #: One item per registered step kind; a newly registered kind fails the tests below until it has one.
 ITEMS = {"close": close_item, "gate": gate_item, "budget": budget_item, "alert_intake": alert_intake_item,
-         "policy": policy_item, "queue": queue_item, "metrics": metrics_item}
+         "policy": policy_item, "queue": queue_item, "metrics": metrics_item,
+         "retention": retention_item}
 #: The base commit the runner fills a hook's `{base}` with.
 BASE = "0" * 40
 
@@ -445,7 +572,7 @@ class FakeSlot:
 
 
 def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
     """The slot sleeps without polling the ledger, so a tick that admits and sends no wake strands
     the item until the next boundary; one that admits nothing must not wake it."""
     config = host.load(write(tmp_path, CONFIG))
@@ -456,14 +583,167 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
         return dict(counts)
 
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", intake)
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
     counts["admitted"] = 1
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 1
     assert slot.signals == [signal.SIGUSR1]
+
+
+class SimulatedClock:
+    """`host.time` on simulated seconds that pass only when the serve loop rests, `step` seconds a
+    rest (`SimulatedStop`), so the loop's real cadence runs deterministically, whatever the wall
+    clock or the machine's load."""
+
+    def __init__(self, step: float, start: float = 1_800_000_007.0) -> None:
+        self.step, self.start, self.now = step, start, start
+
+    def time(self) -> float:
+        return self.now
+
+    @staticmethod
+    def sleep(seconds: float) -> None:
+        pass
+
+
+class SimulatedStop:
+    """`host.STOP`: each rest advances `clock` by its step; set once the clock reaches `end`."""
+
+    def __init__(self, clock: SimulatedClock, end: float) -> None:
+        self.clock, self.end = clock, end
+
+    def is_set(self) -> bool:
+        return self.clock.now >= self.end
+
+    def wait(self, _seconds: float) -> bool:
+        self.clock.now += self.clock.step
+        return self.is_set()
+
+
+def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, clock: SimulatedClock, *,
+                    span: float, slot: Callable[[float], None] | None = None) -> list[tuple[float, bool]]:
+    """Run the real serve loop and tick over `span` simulated seconds against `ledger`, with intake
+    admitting nothing, and return each pass's simulated time and whether it ran the tick steps. A
+    woken slot runs `slot` at the simulated time it was woken."""
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
+    passes: list[tuple[float, bool]] = []
+    tick = host.tick
+
+    def recorded(*args: Any, steps: bool = True) -> dict[str, Any]:
+        passes.append((clock.time(), steps))
+        return tick(*args, steps=steps)
+
+    class WokenSlot(FakeSlot):
+        def send_signal(self, sig: int, /) -> None:
+            super().send_signal(sig)
+            if sig == signal.SIGUSR1 and slot is not None:
+                slot(clock.time())
+
+    def spawn(_slot: int, _lane: str) -> FakeSlot:
+        return WokenSlot()
+
+    monkeypatch.setattr(host, "time", clock)
+    monkeypatch.setattr(host, "STOP", SimulatedStop(clock, clock.now + span))
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tick", recorded)
+    monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    assert host.serve(path, spawn=cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)) == 0
+    return passes
+
+
+def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """2026-12-22: a pull request's checks went red at 19:03Z, Praxis read it at 19:30Z and
+    redrafted at 20:00Z: every step after drafting waited for serve's 30-minute tick. While a pull
+    request awaits GitHub, serve passes every `IN_FLIGHT_SECONDS` and wakes the slots, whose pass
+    reads it (`Runner.reconcile`); the red check is needs_fix, for the next pass to requeue."""
+    waiting(ledger)
+    clock = SimulatedClock(step=5)  # the serve loop rests five simulated seconds
+    red_at = clock.now + 300  # the checks go red five simulated minutes in
+    read: list[tuple[float, str]] = []
+
+    def slot_pass(now: float) -> None:
+        state = "checks_red" if now >= red_at else "open"
+        # A real slot reads at most once per `run.READ_AGAIN_SECONDS` of the ledger's own clock; the
+        # simulated minutes here pass in milliseconds, so that limit is proven on its own below.
+        ledger.settle_merges(lambda _receipt: {"state": state, "reason": "required checks red: tests"},
+                             read_again_seconds=0)
+        read.append((now, state))
+
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=540, slot=slot_pass)
+    first_red = next(at for at, state in read if state == "checks_red")
+    assert first_red - red_at <= host.IN_FLIGHT_SECONDS + clock.step
+    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+    between = [at for at, steps in passes if not steps]
+    limit = host.IN_FLIGHT_SECONDS + clock.step  # a pass falls due between two rests
+    assert between and all(later - earlier <= limit for earlier, later in itertools.pairwise(
+        [at for at, _ in passes if at <= first_red]))
+    # Once nothing is in flight (the pass after the read counts none) the passes between ticks stop.
+    assert len([at for at, steps in passes if not steps and at > first_red]) <= 1
+
+
+def test_an_idle_queue_is_not_polled_faster_than_the_idle_tick(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """Nothing in flight: serve passes only on its idle tick's grid, running the tick steps each
+    time, so a scale-to-zero ledger sleeps between ticks and GitHub sees no extra reads."""
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, SimulatedClock(step=60),
+                             span=3 * host.TICK_SECONDS)
+    assert passes and all(steps for _, steps in passes)
+    # The start, then one pass per boundary of the 30-minute grid: never two in one grid period.
+    assert 3 <= len(passes) <= 4
+    assert len({at // host.TICK_SECONDS for at, _ in passes}) == len(passes)
+
+
+def test_the_in_flight_cadence_stretches_to_keep_github_calls_within_the_hourly_budget(
+        tmp_path: Path) -> None:
+    """A pass reads every pull request awaiting GitHub, so a long queue of them at the in-flight
+    cadence would spend an installation's hourly rate limit; the cadence stretches instead, never
+    past the idle tick, and a pass that could not count its work keeps the cadence it had."""
+    config = host.load(write(tmp_path, CONFIG))
+    routes = len(config["routes"])
+    assert host.pass_seconds(config, {"working": 0, "awaiting_github": 0}, 90.0) is None
+    assert host.pass_seconds(config, {"working": 0, "awaiting_github": 0, "requeued": 1}, None) == 90
+    assert host.pass_seconds(config, {"working": 1, "awaiting_github": 1}, None) == host.IN_FLIGHT_SECONDS
+    many = {"working": 0, "awaiting_github": 20}
+    stretched = host.pass_seconds(config, many, None)
+    assert stretched is not None and stretched > host.IN_FLIGHT_SECONDS
+    calls = host.PASS_CALLS + routes + host.PULL_READ_CALLS * 20
+    assert calls * 3600 / stretched == pytest.approx(host.GITHUB_CALLS_PER_HOUR)
+    assert host.pass_seconds(config, {"working": 0, "awaiting_github": 10_000}, None) == host.TICK_SECONDS
+    assert host.pass_seconds(config, {"outcome": "error"}, 90.0) == 90.0
+    tuned = host.load(write(tmp_path, {**CONFIG, "cadence": {"in_flight_seconds": 60,
+                                                             "github_calls_per_hour": 4000}}))
+    assert host.pass_seconds(tuned, {"working": 1, "awaiting_github": 1}, None) == 60
+    with pytest.raises(ValueError, match="in_flight_seconds"):
+        host.load(write(tmp_path, {**CONFIG, "cadence": {"in_flight_seconds": 10}}))
+
+
+def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger) -> None:
+    """Serve wakes every idle slot while a pull request awaits GitHub; without a shared read stamp
+    each woken slot read every pending pull request, multiplying GitHub calls by the slot count."""
+    waiting(ledger)
+    reads: list[int] = []
+
+    def inspect(receipt: dict[str, Any]) -> dict[str, Any]:
+        reads.append(receipt["pull"])
+        return {"state": "open"}
+
+    for _ in range(3):
+        ledger.settle_merges(inspect, read_again_seconds=run.READ_AGAIN_SECONDS)
+    assert reads == [7]
+    ledger.execute("""UPDATE praxis.issue_ledger SET receipt=jsonb_set(receipt,'{inspected}',
+        to_jsonb(now() - make_interval(secs => %s)))""", (run.READ_AGAIN_SECONDS + 1,))
+    ledger.settle_merges(inspect, read_again_seconds=run.READ_AGAIN_SECONDS)
+    assert reads == [7, 7]
+    assert ledger.in_flight() == {"working": 0, "awaiting_github": 1}
 
 
 def test_an_idle_slot_rests_until_woken_and_a_failed_pass_does_not_end_it() -> None:
@@ -672,15 +952,15 @@ def served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots: int) -> tuple
 
     monkeypatch.setattr(host, "running", running)
     written = serve_until(path, monkeypatch, lambda row: row["progress_at"] is not None,
-                          lambda *_args: {"outcome": "ok", "admitted": 0})
+                          lambda *_args, **_kwargs: {"outcome": "ok", "admitted": 0})
     return path, host.load(path), written
 
 
-def raising(*_args: object) -> dict[str, object]:
+def raising(*_args: object, **_kwargs: object) -> dict[str, object]:
     raise Refusal("ledger unreachable")
 
 
-def reporting(*_args: object) -> dict[str, object]:
+def reporting(*_args: object, **_kwargs: object) -> dict[str, object]:
     return {"outcome": "error", "error": "Refusal: tracker unreadable"}
 
 
@@ -720,7 +1000,7 @@ def test_an_unreadable_red_line_policy_fails_every_intake_tick_and_the_host_goes
     def repo_transport(config: host.HostConfigSpec, repo: str) -> host.github.Transport:
         return send
 
-    def tracker_transport(config: host.HostConfigSpec) -> host.github.Transport:
+    def tracker_transport(config: host.HostConfigSpec, repo: str | None = None) -> host.github.Transport:
         return send
 
     def intake(config: host.intake.Config, *args: object, **kwargs: object) -> dict[str, int]:
@@ -851,12 +1131,20 @@ def test_one_stalled_slot_among_passing_ones_or_another_lanes_record_makes_the_h
 
 def test_qualify_names_each_missing_interface_and_checkout(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An incomplete installation fails here, not mid-item."""
+    """An incomplete installation fails here, not mid-item: a route running `tests` needs bubblewrap
+    able to create user namespaces as this identity."""
     monkeypatch.setattr(sys, "executable", str(tmp_path / "bin" / "python"))
+    monkeypatch.setattr(host, "sandbox_refusal", lambda: "user namespaces are unavailable: denied")
     path = write(tmp_path, CONFIG)
     answer = host.qualify(host.load(path), path)
     assert answer["qualified"] is False
-    assert {"gate_toolchain", "measure_tools.ruff"} <= set(answer["missing"])
+    assert {"router_registry", "measure_tools.ruff", "measure_tools.uv"} <= set(answer["missing"])
+    assert not [m for m in answer["missing"] if m.startswith("sandbox")]
+    tested = json.loads(json.dumps(CONFIG))
+    tested["routes"]["example/app"]["gate"]["steps"].append("tests")
+    path = write(tmp_path, tested)
+    refused = host.qualify(host.load(path), path)["missing"]
+    assert "sandbox: user namespaces are unavailable: denied" in refused
     assert "checkout example/app: configured checkout is not a readable repository" in answer["missing"]
 
 
@@ -870,7 +1158,7 @@ def repository(root: Path, origin: str) -> Path:
 def release_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     bin_dir = tmp_path / "venvs" / "lock" / "bin"
     bin_dir.mkdir(parents=True)
-    for name in ("ruff", "basedpyright", "python", "git-credential-github-app"):
+    for name in ("ruff", "basedpyright", "python", "uv", "git-credential-github-app"):
         (bin_dir / name).touch(mode=0o755)
     monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
     return bin_dir
@@ -889,12 +1177,14 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
     runner = {**RUNNER, "models": {"m": {**ROW, "family": "f", "draft": ["low"], **agent},
                                   "r": {**ROW, "family": "g", **agent}}}
     repo = "example/app"
+    registry = tmp_path / "registry.yaml"
+    registry.write_text("")
     checkout_root = repository(tmp_path / "repos" / "app", host.checkout_url(repo))
     for field, value in COMMIT_IDENTITY.items():
         subprocess.run(["git", "-C", str(checkout_root), "config", f"user.{field}", value], check=True)
     path = write(release / "config", {**CONFIG, "state_root": str(tmp_path), "runner": runner,
                                      "routes": {repo: {}},
-                                     "interfaces": {"gate_toolchain": str(tmp_path)}})
+                                     "interfaces": {"router_registry": str(registry)}})
     def policy_ready(_config: host.HostConfigSpec, _repo: str) -> None:
         pass
 
@@ -975,13 +1265,15 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
         tmp_path: Path, release_bin: Path) -> None:
     """The box platform another installer owns (an agent CLI, the egress proxy) and the landing
     inputs fail the deploy's qualification instead of the first item that needs them. A program
-    that is present but not executable, or a toolchain that is a file, is as unusable as a missing
-    one: existence alone would qualify an installation whose first item then fails."""
+    that is present but not executable, or a registry that is a directory, is as unusable as a
+    missing one: existence alone would qualify an installation whose first item then fails."""
     root = tmp_path / "state"
     tools = tmp_path / "tools"
     tools.mkdir()
     (tools / "agent").touch(mode=0o755)
     (tools / "unusable").touch(mode=0o644)
+    registry = tmp_path / "registry"  # a directory: no registry file the resolver can read
+    registry.mkdir()
     app = repository(root / "repos" / "app", host.checkout_url("example/app"))
     ops = repository(root / "repos" / "ops", host.checkout_url("example/other"))
     for checkout_root in (app, ops):
@@ -991,20 +1283,21 @@ def test_qualify_refuses_a_missing_or_unusable_program_a_stopped_service_and_unr
     agent = {"draft_argv": [str(tools / "agent")], "review_argv": [str(tools / "agent")]}
     models = {"m": {**runner["models"]["m"], **agent, "review_argv": [str(tmp_path / "gone")]},
               "r": {**runner["models"]["r"], **agent, "review_argv": [str(tools / "unusable")]}}
-    interfaces = {"gate_toolchain": str(release_bin / "ruff"),
+    interfaces = {"router_registry": str(registry),
                   "services": ["proxy.service"]}
     config = {**CONFIG, "state_root": str(root), "runner": {**runner, "models": models},
               "interfaces": interfaces}
     path = write(tmp_path, config)
     answer = host.qualify(host.load(path), path, is_active=lambda unit: False)
-    assert answer["missing"] == ["model m.review_argv", "model r.review_argv", "gate_toolchain",
+    assert answer["missing"] == ["model m.review_argv", "model r.review_argv", "router_registry",
                                  "checkout example/ops: configured checkout has a different origin",
                                  "service proxy.service"]
     subprocess.run(["git", "-C", str(root / "repos" / "ops"), "remote", "set-url", "origin",
                     host.checkout_url("example/ops")], check=True)
     for row in models.values():
         row["review_argv"] = [str(tools / "agent")]
-    interfaces["gate_toolchain"] = str(tools)
+    registry.rmdir()
+    registry.write_text("")
     answer = host.qualify(host.load(write(tmp_path, config)), path, is_active=lambda unit: True)
     assert answer["qualified"] is False and answer["missing"][0].startswith("landing: ")
 
@@ -1023,7 +1316,8 @@ class Unreadable:
 
 
 def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unreadable_store(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        ledger: Ledger) -> None:
     """The budget meters and the alert intake ran nowhere on the host: the runner read no meter and
     no alert was ever filed. A store the host cannot read is unknown spend and a red intake report
     with its log line, never headroom or a quiet log."""
@@ -1032,8 +1326,9 @@ def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unrea
     assert host.main(["--config", str(path), "budget"]) == 0
     assert json.loads(capsys.readouterr().out) == {"models": {"draft": {}, "review": {}, "m": {}}}
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host, "tracker_transport", lambda _config: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     document: dict[str, Any] = {**host.runtime(host.load(path), ["praxis"]), "sweep_day": {}}
     report = host.tick(host.load(path), document, {}, {})
     assert report["outcome"] == "ok" and report["alert_intake"]["status"] == "error"
@@ -1109,3 +1404,283 @@ def test_startup_refuses_a_route_whose_classic_protection_the_app_cannot_read(
                for reason in host.protection_refusals(host.load(path)))
     with pytest.raises(host.Refusal, match="protection example/app/main"):
         host.serve(path)
+
+
+def release_venv(root: Path, name: str) -> Path:
+    """A release virtualenv whose scripts hold the GitHub App credential helper."""
+    scripts = root / "venvs" / name / "bin"
+    scripts.mkdir(parents=True)
+    (scripts / CREDENTIAL_PROGRAM).write_text("#!/bin/sh\nexit 0\n")
+    (scripts / CREDENTIAL_PROGRAM).chmod(0o755)
+    return scripts
+
+
+def link_current(root: Path, name: str) -> None:
+    """Point `current/venv` at release `name`'s virtualenv, as an activation does."""
+    (root / "current").mkdir(exist_ok=True)
+    (root / "current" / "venv").unlink(missing_ok=True)
+    (root / "current" / "venv").symlink_to(root / "venvs" / name, target_is_directory=True)
+
+
+def helper_values(root: Path) -> list[str]:
+    return subprocess.run(["git", "-C", str(root), "config", "--local", "--get-all", "credential.helper"],
+                          capture_output=True, text=True, check=True).stdout.splitlines()
+
+
+def test_a_pruned_release_venv_never_breaks_a_checkouts_credential_helper(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-22: every draft push failed because each checkout stored the helper's absolute path
+    in the release virtualenv that provisioned it, which `deploy.prune` removed two releases later.
+    The stored value names the helper by its Git name; the worker's PATH resolves it through
+    `current`, so a pruned virtualenv cannot leave it dangling."""
+    deploy_root = tmp_path / "deploy"
+    config = host.load(write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")}))
+    stale = release_venv(deploy_root, "old") / CREDENTIAL_PROGRAM
+    release_venv(deploy_root, "a")
+    link_current(deploy_root, "a")
+    monkeypatch.setenv("PATH", f"{deploy_root / 'current' / 'venv' / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    checkout = repository(host.checkout_path(config, "example/app"), host.checkout_url("example/app"))
+    subprocess.run(["git", "-C", str(checkout), "config", "credential.helper", f"{stale} --mode push"],
+                   check=True)
+    shutil.rmtree(stale.parent.parent)  # the provisioning release is pruned
+    assert adapters.helper_refusal(checkout).endswith(str(stale))  # the incident, before the rewrite
+    assert host.heal_helpers(config) == {}
+    assert helper_values(checkout) == ["", host.credential_helper(config)]
+    assert not host.credential_helper(config).startswith("/")
+    release_venv(deploy_root, "b")  # two more releases, and the one that provisioned it pruned
+    link_current(deploy_root, "b")
+    shutil.rmtree(deploy_root / "venvs" / "a")
+    assert adapters.helper_refusal(checkout) == "" and host.heal_helpers(config) == {}
+
+
+def test_a_stale_absolute_credential_helper_is_rewritten_before_serves_first_record(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The self-heal runs in serve before the record a deploy's `health --ready` judges, so a fresh
+    activation over checkouts an older release configured is ready, never rolled back."""
+    scripts = release_venv(tmp_path / "deploy", "a")
+    monkeypatch.setenv("PATH", f"{scripts}{os.pathsep}{os.environ['PATH']}")
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state"),
+                            "runner": {**RUNNER, "slots": {}}})
+    config = host.load(path)
+    checkout = repository(host.checkout_path(config, "example/app"), host.checkout_url("example/app"))
+    subprocess.run(["git", "-C", str(checkout), "config", "credential.helper",
+                    f"{tmp_path / 'venvs' / 'pruned' / 'bin' / CREDENTIAL_PROGRAM} --mode push"], check=True)
+    monkeypatch.setattr(host, "running", lambda pid: pid == os.getpid())  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    first: list[dict[str, Any]] = []
+
+    def recorded(row: dict[str, Any]) -> bool:
+        first.append(first[0] if first else {**row, "helpers": helper_values(checkout)})
+        return True
+
+    written = serve_until(path, monkeypatch, recorded,
+                          lambda *_args, **_kwargs: {"outcome": "ok", "admitted": 0})
+    assert first[0]["credential_helpers"] == {}
+    assert first[0]["helpers"] == ["", host.credential_helper(config)]
+    assert host.health(config, now=written["at"], ready=True)["healthy"]
+
+
+def test_a_slow_first_tick_never_hides_the_new_generation_from_the_deployer(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-22: serve wrote its first record only after its first tick, whose alert intake alone
+    ran for minutes; the deployer read the record at `health_seconds`, still saw the previous
+    generation's pid and held the release. The record is written once the workers start, before
+    any tick, so `health --ready` judges this generation while the tick still runs."""
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
+    config = host.load(path)
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "heal_helpers", lambda _config: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    ticking, release = threading.Event(), threading.Event()
+
+    def blocked_tick(*_args: object, **_kwargs: object) -> dict[str, object]:
+        ticking.set()
+        release.wait(20)
+        return {"outcome": "ok", "admitted": 0}
+
+    def spawn(slot: int, lane: str) -> FakeSlot:
+        # A started worker writes its slot record at once (`work_slot`); this one runs in-process.
+        host.slot_record(config, slot=slot, lane=lane, serve=os.getpid(), pid=os.getpid(), passed=False,
+                         now=time.time())
+        return FakeSlot()
+
+    monkeypatch.setattr(host, "tick", blocked_tick)
+    serving = threading.Thread(target=host.serve, args=(path,), kwargs={"spawn": spawn})
+    serving.start()
+    try:
+        assert ticking.wait(10), "the first tick never started"
+        state: dict[str, Any] = {}
+        deadline = time.monotonic() + 3
+        while not state.get("healthy") and time.monotonic() < deadline:
+            state = host.health(config, ready=True)
+            time.sleep(0.01)
+        assert not release.is_set()  # the first tick is still running
+        assert state["healthy"] and state["pid"] == os.getpid() and state["started"]
+        assert state["progress_at"] is None  # readiness, not progress: no tick has finished
+    finally:
+        release.set()
+        host.STOP.set()
+        serving.join(10)
+        host.STOP.clear()
+    assert not serving.is_alive()
+
+
+def test_health_fails_naming_the_repo_whose_configured_credential_helper_does_not_resolve(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Health once checked the helper beside the running interpreter, not the one checkouts were
+    configured with, so it stayed green while every push failed. Serve resolves each checkout's
+    helper on its own PATH; one that does not resolve fails both modes and names the repository,
+    so a deploy rolls back and the heartbeat stops."""
+    tools = tmp_path / "tools"  # the worker's PATH: Git, and no helper
+    tools.mkdir()
+    (tools / "git").symlink_to(str(shutil.which("git")))
+    monkeypatch.setenv("PATH", str(tools))
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state"),
+                            "runner": {**RUNNER, "slots": {}}})
+    config = host.load(path)
+    repository(host.checkout_path(config, "example/app"), host.checkout_url("example/app"))
+    monkeypatch.setattr(host, "running", lambda pid: pid == os.getpid())  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    written = serve_until(path, monkeypatch, lambda row: row["progress_at"] is not None,
+                          lambda *_args, **_kwargs: {"outcome": "ok", "admitted": 0})
+    why = "credential.helper does not resolve to an executable: github-app"
+    assert written["credential_helpers"] == {"example/app": why}
+    for ready in (True, False):
+        state = host.health(config, now=written["at"], ready=ready)
+        assert not state["healthy"] and state["credential_helpers"] == {"example/app": why}
+    record = json.loads(host.serve_record(config).read_text())
+    del record["credential_helpers"]  # a record that never checked is unknown, never healthy
+    host.serve_record(config).write_text(json.dumps(record))
+    assert not host.health(config, now=written["at"], ready=True)["healthy"]
+
+
+def test_intake_reads_generated_files_from_the_one_issue_spec_setting(tmp_path: Path) -> None:
+    """Generated files are named once, in the runner's `issue_spec`: intake leaves them out of an
+    item's files before its marks from that same setting, so a baseline listed there never marks an
+    item over the tool cap and no second intake list can drift from it."""
+    note = "generated: fix the typing in the listed files"
+    runner = {**RUNNER, "issue_spec": {"generated_files": {".basedpyright/baseline.json": note}}}
+    config = host.load(write(tmp_path, {**CONFIG, "runner": runner}))
+    def unmarked(_repo: str, _files: list[str], _title: str, _body: str, _labels: list[str]) -> list[Mark]:
+        return []
+
+    built = host.intake_config(config, classify=unmarked)
+    assert built.generated_files == {".basedpyright/baseline.json": note}
+    with pytest.raises(ValueError):  # the closed intake schema refuses a second home
+        host.load(write(tmp_path, {**CONFIG, "intake": {**cast(dict[str, object], CONFIG["intake"]),
+                                                        "generated_files": {"x": note}}}))
+
+
+def test_the_unclaimable_report_counts_rows_a_claim_would_retire_writing_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """The operator's read-only count, before a round, of the rows a claim would retire (the claim's
+    own rule, `run.Admission`) or never take (a former tracker's), by why, stage, repository and
+    issue, bounded for pasting."""
+    from test_runner_ledger import issue as item
+
+    def admitted(number: int, *, key: str = "tracker", target: str = "example/app") -> None:
+        ledger.admit(replace(item(number), repo=key, target_repo=target))
+
+    admitted(1)  # open and ready: claimable
+    admitted(2)  # closed
+    admitted(3)  # open, its ready label gone
+    admitted(4, target="example/ops")  # a route without a landing gate
+    admitted(5, key="former")  # a former tracker's row
+    answers: dict[int, tuple[str, list[str]]] = {
+        1: ("open", ["ready"]), 2: ("closed", ["ready"]), 3: ("open", [])}
+
+    def tracker(method: str, path: str, body: object) -> object:
+        assert method == "GET", "the report writes nothing"
+        if "?" in path:
+            return [{"number": 1, "state": "open", "labels": [{"name": "ready"}], "body": "Repo: app\n"}]
+        number = int(path.rsplit("/", 1)[1])
+        state, labels = answers[number]
+        return {"number": number, "state": state, "labels": [{"name": n} for n in labels],
+                "body": "Repo: app\n"}
+
+    monkeypatch.setattr(host, "dsn", lambda _config: ledger.dsn)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: tracker)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    path = write(tmp_path, CONFIG)
+    before = ledger.execute("SELECT repo,issue,stage,updated_at FROM praxis.issue_ledger ORDER BY 1,2")
+    report = host.unclaimable(host.load(path), path)
+    assert ledger.execute(
+        "SELECT repo,issue,stage,updated_at FROM praxis.issue_ledger ORDER BY 1,2") == before
+    assert (report["tracker"], report["rows"], report["unclaimable"]) == ("tracker", 5, 4)
+    reasons = report["reasons"]
+    assert {why: group["issues"] for why, group in reasons.items()} == {
+        "closed": [2], "unlabelled": [3], "no_landing_route": [4], "other_tracker": ["former#5"]}
+    assert reasons["no_landing_route"]["repos"] == {"example/ops": 1}
+    assert reasons["closed"]["stages"] == {"ready": 1}
+    assert len(json.dumps(report)) < host.REPORT_CHARS
+
+
+def test_the_unclaimable_report_counts_stopped_and_withdrawn_rows_by_reason_code_writing_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    from test_runner_ledger import issue as item
+
+    for number in range(1, 5):
+        ledger.admit(replace(item(number), repo="tracker", target_repo="example/app"))
+    for number, reason in enumerate(("draft checks red: tests", "draft checks red: tests",
+                                     "pull request closed unmerged: https://github.example/pull/7"), 1):
+        claim = ledger.claim(60, complexities=("low",), item=f"tracker#{number}")
+        assert claim is not None and claim.issue == number
+        ledger.advance(claim, "needs_fix", reason=reason)
+    assert ledger.withdraw({("tracker", 4): "issue_required_field: acceptance missing"},
+                           environment="test", now=datetime.now(UTC)) == 1
+
+    def tracker(method: str, path: str, body: object) -> object:
+        assert method == "GET", "the report writes nothing"
+        assert "?" in path, "every stopped issue is already in the ready listing"
+        return [{"number": number, "state": "open", "labels": [{"name": "ready"}],
+                 "body": "Repo: app\n"} for number in range(1, 5)]
+
+    monkeypatch.setattr(host, "dsn", lambda _config: ledger.dsn)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: tracker)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    path = write(tmp_path, CONFIG)
+    before = ledger.execute("SELECT * FROM praxis.issue_ledger ORDER BY repo,issue")
+    report = host.unclaimable(host.load(path), path)
+    assert ledger.execute("SELECT * FROM praxis.issue_ledger ORDER BY repo,issue") == before
+    assert (report["rows"], report["unclaimable"], report["reasons"]) == (3, 0, {})
+    assert report["stopped"] == {"rows": 4, "reasons": {
+        "checks_red": {"count": 2, "stages": {"needs_fix": 2}, "repos": {"example/app": 2},
+                       "issues": [1, 2], "more": 0},
+        "issue_required_field": {"count": 1, "stages": {"withdrawn": 1}, "repos": {"example/app": 1},
+                                 "issues": [4], "more": 0},
+        "merge_closed": {"count": 1, "stages": {"needs_fix": 1}, "repos": {"example/app": 1},
+                         "issues": [3], "more": 0}}}
+    assert len(json.dumps(report)) < host.REPORT_CHARS
+
+
+def test_a_withdrawn_row_without_a_code_is_counted_as_withdrawn_not_draft_failed() -> None:
+    assert host.stop_reason({"stage": "withdrawn", "reason": "withdrawn: closed",
+                             "code": None}) == "withdrawn"
+    assert host.stop_reason({"stage": "needs_fix", "reason": "pull request closed unmerged: x",
+                             "code": None}) == "merge_closed"
+
+
+@pytest.mark.parametrize("own", [None, "example/alerts"], ids=["host_tracker", "own_tracker"])
+def test_moving_the_work_tracker_never_refiles_every_firing_alert(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: str | None) -> None:
+    """The alert intake keys its condition issues by the markers on the issues it lists, so moving
+    the host's `tracker` would file every firing condition again on the new one. An alert intake
+    that names its own tracker keeps listing, filing and closing there, with a token for it."""
+    alerts_spec = {**SIGNALS["alerts"], **({"tracker": own} if own else {})}
+    config = host.load(write(tmp_path, {**CONFIG, "signals": {**SIGNALS, "alerts": alerts_spec}}))
+    where = own or "example/tracker"
+    minted: list[tuple[str, str]] = []
+    listed: list[str] = []
+
+    def token(_config: host.HostConfigSpec, mode: str, repo: str) -> str:
+        minted.append((mode, repo))
+        return "test-token"
+
+    def intake(spec: object, *, tracker: host.github.IssueTracker, **_kwargs: object) -> dict[str, Any]:
+        listed.append(tracker.repo)
+        return {}
+
+    monkeypatch.setattr(host, "token", token)
+    monkeypatch.setattr(host, "S3", lambda _region: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.alerts, "intake", intake)
+    moment = host.Tick(datetime.now(UTC), cast(Ledger, None), {})
+    host.alert_intake_step(config, argparse.Namespace(tick=moment))
+    assert listed == [where] and minted == [(host.TRACKER_MODE, where)]
+    grants = app_grants(config).model_dump(exclude_none=True)["modes"][host.TRACKER_MODE]["repositories"]
+    assert grants == (["tracker", "alerts"] if own else ["tracker"])

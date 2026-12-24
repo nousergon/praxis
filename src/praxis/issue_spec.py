@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
-from typing import Annotated, cast
+from typing import Annotated, Any, Literal, cast
 
+import yaml
 from markdown_it import MarkdownIt
 from pydantic import BaseModel, Field, model_validator
 
@@ -31,6 +33,11 @@ ISSUE_CONTEXT = "Issue context:\n"
 # extensions that do not change where a block starts.
 MARKDOWN = MarkdownIt("commonmark").enable("table")
 SECTIONS = ("Files", "Checks", "Acceptance")
+BASE_FILES = "Required base files"
+#: The fields of the GitHub issue form, in its order (`issue_template`).
+FORM_FIELDS = ("Repo", "Goal", *SECTIONS, BASE_FILES)
+#: What GitHub writes for a form field left empty.
+NO_ANSWER = "_No response_"
 CODE = ("fence", "code_block")
 ISSUE_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
 # The source text of a bold label at the start of a line, its colon, and the spaces after it.
@@ -80,11 +87,20 @@ class IssueContract(BaseModel):
     """The parsed issue form required for draft admission."""
 
     model_config = CONTRACT
-    repo: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
-    files: Annotated[list[IssueFile], Field(min_length=1)]
-    checks: Annotated[list[Text], Field(min_length=1)]
-    acceptance: Annotated[list[Text], Field(min_length=1)]
+    repo: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", description=(
+        "The one repository whose files this changes."))]
+    files: Annotated[list[IssueFile], Field(min_length=1, description=(
+        "Each file this changes, one per line in backticks. Add (create) after a file that does not "
+        "exist yet."))]
+    checks: Annotated[list[Text], Field(min_length=1, description=(
+        "Each command that must pass, one per line in backticks."))]
+    acceptance: Annotated[list[Text], Field(min_length=1, description=(
+        "What is true when this is done. The pull request alone must show it: nothing that happens "
+        "after a merge or a deploy."))]
     size: IssueSize
+    #: The base files a drafter reads and never changes (`required_base_files`).
+    inputs: Annotated[list[RelativePath], Field(description=(
+        "Existing files the writer must read but not change, one per line in backticks."))] = []
 
     @model_validator(mode="after")
     def consistent_surface(self) -> IssueContract:
@@ -95,7 +111,8 @@ class IssueContract(BaseModel):
 
     def ledger_item(self, tracker_key: str, number: int, complexity: Complexity, files: list[str]) -> Issue:
         return Issue(repo=tracker_key, issue=number, target_repo=self.repo, complexity=complexity,
-                     files=files, checks=self.checks, acceptance=self.acceptance, visibility="private")
+                     files=files, checks=self.checks, acceptance=self.acceptance, visibility="private",
+                     inputs=self.inputs)
 
 
 def _checks(prepared: dict[str, str]) -> list[str]:
@@ -133,8 +150,37 @@ def issue_form(body: str, repo: str) -> dict[str, object]:
         # Keep malformed declarations for Pydantic to refuse, including duplicate Size lines.
         estimate = int(value) if len(sizes) == 1 and re.fullmatch(r"[0-9]{1,9}", value) else sizes
     return {"repo": repo, "files": files, "checks": _checks(prepared), "acceptance": acceptance,
-            "size": {"file_count": len(files), "estimate": estimate}}
+            "size": {"file_count": len(files), "estimate": estimate}, "inputs": required_base_files(body)}
 
+
+
+#: The form's name in GitHub's template chooser.
+FORM_NAME = "Work for Praxis"
+
+
+def issue_template(repositories: Sequence[str]) -> str:
+    """GitHub's issue form (`.github/ISSUE_TEMPLATE/*.yml`) for the contract: its headings are the ones
+    the parser reads and its help is the contract's own field descriptions. GitHub renders each answer
+    under a level-three heading, which `_form_headings` reads."""
+    def field(kind: str, label: str, help_text: str | None, *, required: bool = True,
+              **attributes: object) -> dict[str, object]:
+        shown = {"description": help_text} if help_text else {}
+        return {"type": kind, "attributes": {"label": label, **shown, **attributes},
+                "validations": {"required": required}}
+
+    contract = IssueContract.model_fields
+    document = {
+        "name": FORM_NAME,
+        "description": "One change to one repository, written so that a pull request alone can finish it.",
+        "body": [
+            field("dropdown", "Repo", contract["repo"].description, options=sorted(repositories)),
+            field("textarea", "Goal", "What is wrong or missing, why it matters, and what to do about it."),
+            *(field("textarea", name, contract[name.lower()].description) for name in SECTIONS),
+            field("textarea", BASE_FILES, contract["inputs"].description, required=False),
+        ],
+    }
+    return ("# Generated by `praxis issue form`; change the contract in Praxis, not this file.\n"
+            + yaml.safe_dump(document, sort_keys=False, allow_unicode=True, width=110))
 
 
 def replacement_form(record: Replacement) -> dict[str, object]:
@@ -143,15 +189,142 @@ def replacement_form(record: Replacement) -> dict[str, object]:
     created = set(record.created_files or ())
     files = [{"path": path, "create": path in created} for path in spec["files"]]
     return {"repo": record.repo, "files": files, "checks": spec["checks"],
-            "acceptance": spec["acceptance"], "size": {"file_count": len(files)}}
+            "acceptance": spec["acceptance"], "size": {"file_count": len(files)},
+            "inputs": list(record.issue.inputs)}
 
 
-def asks_merge(specification: Mapping[str, object]) -> bool:
-    """Whether a landing asks GitHub to merge its pull request: every one but a red line, whose
-    pull request stays open for a person."""
-    marks = specification.get("marks")
-    listed: list[object] = list(cast(list[object], marks)) if isinstance(marks, list) else []
-    return RED_LINE_MARK not in listed
+#: The heading of the base files a drafter reads but never changes, at any heading level or as a bold
+#: label: the form an agent's reviewed rewrite renders (`records.Replacement.acceptance`).
+BASE_FILES_HEADING = re.compile(rf"^[ \t]*(?:#{{1,6}}[ \t]*|\*\*){BASE_FILES}\b[^\n]*$", re.I | re.M)
+NEXT_HEADING = re.compile(r"^[ \t]*(?:#{1,6}[ \t]|\*\*[^*\n]+\*\*:?[ \t]*$)", re.M)
+NAMED_TEST = re.compile(r"(?<![\w/.-])test_\w+(?!\w|\.py\b|/)")
+
+
+def named_tests(acceptance: Sequence[str]) -> list[str]:
+    """Distinct test names declared in Acceptance, before its first subheading, in order."""
+    if not acceptance:
+        return []
+    accepted = _metadata_text(acceptance[0])
+    if nested := NEXT_HEADING.search(accepted):
+        accepted = accepted[:nested.start()]
+    return list(dict.fromkeys(NAMED_TEST.findall(accepted)))
+
+
+def required_base_files(body: str) -> list[str]:
+    """The paths listed under the issue's `Required base files` heading, up to the next heading;
+    [] when it has none. Comments and code blocks are not read (`_metadata_text`)."""
+    text = _metadata_text(body.replace("\r\n", "\n"))
+    found: list[str] = []
+    for heading in BASE_FILES_HEADING.finditer(text):
+        rest = text[heading.end():]
+        end = NEXT_HEADING.search(rest)
+        found += file_paths(rest[:end.start()] if end else rest)
+    return list(dict.fromkeys(found))
+
+
+#: A repository an issue's text names. A GitHub address of a repository other than an issue,
+#: pull request or discussion page (those name context, not code); an `<organization>/<name>`
+#: reference in the tracker's own organization that is not an issue reference (`#<n>`); or a known
+#: repository's short name leading a path (`<name>/<path>`, as in "port from <name>/scripts/x.py").
+GITHUB_URL = re.compile(r"https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(/[a-z]+)?")
+CONTEXT_PAGES = frozenset({"/issues", "/pull", "/pulls", "/discussions"})
+#: Lines that name a repository for a reason other than reading its code: the Repo line and the
+#: Blocked-by line.
+NAMING_LINES = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?:Repo|Blocked[- ]by)\b", re.I)
+#: An acceptance line whose result only exists outside the pull request: after it merges, deploys or
+#: is released, in a deployed environment (in or to production, a production run, its data or
+#: traffic), live, or on a later scheduled run. A pull request's landing gate can prove none of these,
+#: so no draft can meet it. Matched case-insensitively, whole words. "Production" alone is never
+#: enough: the production code, or a production change to it, is what a pull request holds
+#: (2026-12-23: an item was refused for rerunning a test "after the production change").
+OUTSIDE_PULL_REQUEST = re.compile(
+    r"(?i)\b(?:after (?:the |this |it |its )?(?:pr |pull request |change )?(?:is |has been |was )?"
+    r"(?:merg|deploy|releas|roll(?:ed)? ?out|ship)\w*"
+    r"|post-(?:merge|deploy\w*|release)"
+    r"|once (?:the |this |it )?(?:pr |pull request |change )?(?:is |has been )?"
+    r"(?:merged|deployed|released|shipped|live)\b"
+    r"|(?:is|are|been|was|were|gets?) deployed\b"
+    r"|(?:in|on|against|to|into) (?:the )?production\b(?!\s*(?:-\s*)?(?:code|change|module|file|path|source"
+    r"|logic|class|function|tree|repo|implementation)s?\b)"
+    r"|production (?:run|deploy\w*|data|traffic|environment|host|database)s?\b"
+    r"|(?:goes|go|is|are|went|be) live\b"
+    r"|live (?:run|data|traffic|system|environment|account|service|host)s?\b"
+    r"|next (?:scheduled |nightly |daily |production )?run\b)")
+DONE_LINE = re.compile(r"(?i)\bdone (?:means|when)\b")
+
+
+def _lines(text: str) -> Iterator[str]:
+    yield from (" ".join(line.split()) for line in text.splitlines() if line.strip())
+
+
+def _holds(own: Collection[str], path: str) -> bool:
+    """Whether a repository with the files `own` holds `path`: a file, a glob over its files, a folder,
+    or a new name in a folder it has."""
+    folder = path.rstrip("/").rpartition("/")[0] + "/"
+    return any(found == path or found.startswith(folder) or fnmatchcase(found, path) for found in own)
+
+
+def foreign_repository(body: str, *, target: str, readable: Collection[str], repo_org: str,
+                       known: Collection[str],
+                       own: Callable[[], Collection[str]]) -> tuple[str, str] | None:
+    """The first repository other than `target` and the `readable` ones that the issue names (see
+    `GITHUB_URL`), with the line that names it, or None. A writer reads only the target's checkout,
+    so code it is told to port or call from elsewhere is out of its reach. `known` holds the full
+    names of the operator's repositories, whose short names lead a path. Such a path is the target's own
+    when its base has it (`own` reads the base's files), as in a repository with a folder per product
+    named like the product's repository (2026-12-23: an issue naming its own files there was refused),
+    or when it is a declared file named in Files or Checks. A declared file proves nothing elsewhere:
+    prose may name the same path as the code to port. Everything the text alone decides is decided
+    before `own` is called, so a failed read never hides it. Comments, code blocks, and the Repo and
+    Blocked-by lines are not read."""
+    allowed = {name.lower() for repo in (target, *readable) for name in (repo, repo.rsplit("/", 1)[-1])}
+    org = re.compile(r"(?<![\w./-])" + re.escape(repo_org) + r"/([A-Za-z0-9_.-]+)", re.I)
+    lines = [line for line in _lines(_metadata_text(body)) if not NAMING_LINES.match(line)]
+    for line in lines:
+        named = [f"{m[1]}/{m[2].removesuffix('.git')}" for m in GITHUB_URL.finditer(line)
+                 if m[3] not in CONTEXT_PAGES]
+        named += [f"{repo_org}/{m[1].rstrip('.')}" for m in org.finditer(line)
+                  if not line[m.end():].startswith("#")]
+        for repo in named:
+            if repo.lower() not in allowed and repo.rsplit("/", 1)[-1].lower() not in allowed:
+                return repo, line
+    short = sorted({repo.rsplit("/", 1)[-1].lower() for repo in known} - allowed, key=len, reverse=True)
+    if not short:
+        return None
+    pathed = re.compile(r"(?<![\w./-])(" + "|".join(map(re.escape, short)) + r")/[\w.*-][\w./*-]*", re.I)
+    prepared, _ = _sections(body)
+    declared = set(file_paths(_entries(prepared.get("Files", ""))))
+    declaring = {line for name in ("Files", "Checks") for line in _lines(prepared.get(name, ""))}
+    for line in lines:
+        for match in pathed.finditer(line):
+            path = match[0].rstrip(".")
+            if not (line in declaring and path in declared) and not _holds(own(), path):
+                return match[1], line
+    return None
+
+
+def cited_paths(body: str) -> list[str]:
+    """The backticked tokens the issue's prose cites, outside its Files and Checks sections (what it
+    edits and what it runs), comments and code blocks, in order: the base files a writer is told
+    about (`intake.validate_contract`)."""
+    prepared, context = _sections(body)
+    text = _metadata_text("\n".join([prepared.get("Acceptance", ""), *context]))
+    return list(dict.fromkeys(re.findall(r"`([^`\s]+)`", text)))
+
+
+def acceptance_outside_pull_request(body: str) -> str | None:
+    """The first acceptance line that needs something outside the pull request (`OUTSIDE_PULL_REQUEST`),
+    or None. Read are the Acceptance section's own lines, up to its first subheading (a nested
+    `### Implementation` says how, not what is accepted), and every line saying what done means or
+    when it is done, that line alone; background prose may talk about production without making it
+    the result."""
+    prepared, context = _sections(body)
+    accepted = _metadata_text(prepared.get("Acceptance", ""))
+    if nested := NEXT_HEADING.search(accepted):
+        accepted = accepted[:nested.start()]
+    lines = [*_lines(accepted),
+             *(line for line in _lines(_metadata_text("".join(context))) if DONE_LINE.search(line))]
+    return next((line for line in lines if OUTSIDE_PULL_REQUEST.search(line)), None)
 
 
 UNCLASSIFIED_MARK = "unclassified"
@@ -173,9 +346,9 @@ def refile_reference(body: str) -> re.Match[str] | None:
     return REFILE_MARKER.search(body) if body.count(REFILE_PREFIX) == 1 else None
 
 
-def _headings(body: str) -> Iterator[tuple[int, int, str, bool]]:
+def _headings(body: str, tag: str = "h2") -> Iterator[tuple[int, int, str, bool]]:
     """Yield each top-level section heading as GitHub renders it: its start, where its content
-    starts, its name, and whether it is a level-two heading rather than a bold label.
+    starts, its name, and whether it is a heading (of level `tag`) rather than a bold label.
 
     A bold label opens a line of a top-level paragraph, as `**Files:**` or `**Files**:`; the rest of
     that line is the section's content.
@@ -191,7 +364,7 @@ def _headings(body: str) -> Iterator[tuple[int, int, str, bool]]:
         first, last = token.map
         inline = tokens[index + 1]
         if token.type == "heading_open":
-            if token.tag == "h2":
+            if token.tag == tag:
                 yield starts[first], starts[last], inline.content.strip(), True
             continue
         line, children = first, [child for child in inline.children or [] if child.content or
@@ -204,6 +377,17 @@ def _headings(body: str) -> Iterator[tuple[int, int, str, bool]]:
                   and [c.type for c in children[at + 1:at + 3]] == ["text", "strong_close"]
                   and (label := LABEL.match(lines[line]))):
                 yield starts[line], starts[line] + label.end(), children[at + 1].content.strip(), False
+
+
+def _form_headings(body: str) -> list[tuple[int, int, str, bool]]:
+    """The field headings of an issue written in the GitHub form, or none for any other body. The form
+    renders every field, in order, so only the next field's own label ends an answer: an answer is free
+    Markdown and may hold headings and bold labels itself."""
+    found: list[tuple[int, int, str, bool]] = []
+    for heading in _headings(body, "h3"):
+        if len(found) < len(FORM_FIELDS) and heading[3] and heading[2] == FORM_FIELDS[len(found)]:
+            found.append(heading)
+    return found if len(found) == len(FORM_FIELDS) else []
 
 
 def _entries(text: str) -> str:
@@ -221,14 +405,15 @@ def _sections(body: str, preparer_heading: str | None = None) -> tuple[dict[str,
     """Split a body into its prepared sections and the surrounding prose, in order."""
     # CommonMark line endings, so that block line numbers index these lines.
     body = ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
-    headings = list(_headings(body))
+    headings = _form_headings(body) or list(_headings(body))
     context = [body[:headings[0][0]] if headings else body]
     prepared: dict[str, str] = {}
     for index, (start, content, title, is_heading) in enumerate(headings):
         end = headings[index + 1][0] if index + 1 < len(headings) else len(body)
         name = title.removesuffix(":")
         if name in SECTIONS:
-            prepared.setdefault(name, body[content:end].strip())
+            text = body[content:end].strip()
+            prepared.setdefault(name, "" if text == NO_ANSWER else text)
         elif preparer_heading and is_heading and name.startswith(preparer_heading):
             context.append(body[content:end])
         else:
@@ -272,13 +457,9 @@ def specification(
         acceptance = [prose or ("Satisfy the issue's declared checks." if prepared else "")]
 
     files = file_paths(_entries(prepared.get("Files", "")))
-    patterns = generated_files or {}
-    generated = {
-        path: [note for pattern, note in patterns.items() if PurePosixPath(path).match(pattern)]
-        for path in files
-    }
-    editable = [path for path in files if not generated[path]]
-    acceptance += dict.fromkeys(note for notes in generated.values() for note in notes)
+    notes = generated(files, generated_files or {})
+    editable = [path for path in files if not notes[path]]
+    acceptance += dict.fromkeys(note for found in notes.values() for note in found)
     checks = _checks(prepared)
     defaults: list[str] = []
     if record_defaults:
@@ -297,6 +478,14 @@ def specification(
         acceptance=acceptance,
         defaults=tuple(defaults),
     ).validate()
+
+
+def generated(files: list[str], patterns: Mapping[str, str]) -> dict[str, list[str]]:
+    """Each file's notes from the generated-file `patterns` it matches (`PurePosixPath.match`):
+    a file with any is generated, so a drafter reads the note instead of editing it. The one home of
+    that match, for parsed specifications and intake alike."""
+    return {path: [note for pattern, note in patterns.items() if PurePosixPath(path).match(pattern)]
+            for path in files}
 
 
 def file_paths(text: str) -> list[str]:
@@ -319,6 +508,73 @@ def repo_lines(body: str, *, repo_org: str) -> set[str]:
         for prefix in REPO_LINES
         for repo in re.findall(prefix + name, text, re.I | re.M)
     }
+
+
+def tracker_key(tracker: str) -> str:
+    """The ledger key of the configured tracker `owner/name`: its name. Intake keys every row it
+    admits by it, and a claim takes only rows under it (`Ledger.claim`), so a row admitted under a
+    former tracker stays history and is never drafted."""
+    owner, _, name = tracker.partition("/")
+    if not owner or not name or "/" in name:
+        raise ValueError("the tracker is a full owner/name repository")
+    return name
+
+
+#: An issue's readiness as intake reads it (`readiness`): `ready`, or why it is not.
+Readiness = Literal["ready", "closed", "unlabelled", "gated", "pull_request"]
+#: Why a claimed item may never be drafted now (`Runner.claim`): its issue is not ready
+#: (`readiness`), its issue now names another target repository than its row (`claim_refusal`),
+#: or its target has no landing route (`landing_route`). Each retires the row with this code.
+ClaimRefusal = Literal["issue_not_ready", "target_changed", "no_landing_route"]
+
+
+def readiness(issue: Mapping[str, Any], ready_label: str) -> Readiness:
+    """The one rule for whether a tracker issue is ready work: an open issue, not a pull request,
+    carrying `ready_label` and no `gate:` label. Intake admits by it (`intake.intake_row`), every
+    claim re-reads it (`claim_refusal`) and the authority check refuses a head by it
+    (`adapters.policy`). Labels that are not named objects are no labels (fail closed)."""
+    raw: object = issue.get("labels")
+    listed: list[object] = cast(list[object], raw) if isinstance(raw, list) else []
+    labels = [str(cast(dict[str, object], row).get("name")) for row in listed if isinstance(row, dict)]
+    if "pull_request" in issue:
+        return "pull_request"
+    if str(issue.get("state") or "").lower() != "open":
+        return "closed"
+    if ready_label not in labels:
+        return "unlabelled"
+    if any(label.startswith("gate:") for label in labels):
+        return "gated"
+    return "ready"
+
+
+def landing_route(route: object) -> bool:
+    """Whether a runtime route (`host.runtime`) can land a draft: a base and a target branch and a
+    landing gate. The draft step refuses a repository without one (`adapters.GitAdapters.route`), and
+    a claim retires an item whose target has none (`no_landing_route`)."""
+    if not isinstance(route, dict):
+        return False
+    found = cast(dict[str, object], route)
+    check: object = found.get("check")
+    return (all(isinstance(found.get(key), str) and found[key] for key in ("base", "target"))
+            and isinstance(check, list) and len(cast(list[object], check)) > 0)
+
+
+def claim_refusal(issue: Mapping[str, Any], *, target: str, ready_label: str,
+                  repo_org: str) -> tuple[ClaimRefusal, str] | None:
+    """Why the claimed item of tracker issue `issue`, whose row targets `target`, may not be
+    drafted, or None: the issue is not ready (`readiness`), or it no longer names `target` on its
+    one Repo line (`repo_lines`, the rule intake derived the target by). A replacement's target is
+    its stored record's, so only its readiness is read again."""
+    state = readiness(issue, ready_label)
+    if state != "ready":
+        return "issue_not_ready", state
+    body = str(issue.get("body") or "")
+    if REFILE_PREFIX in body:
+        return None
+    named = repo_lines(body, repo_org=repo_org)
+    if named != {target.rsplit("/", 1)[-1].lower()}:
+        return "target_changed", f"the issue names {', '.join(sorted(named)) or 'no repository'}"
+    return None
 
 
 def blockers(body: str, *, tracker_key: str) -> set[int]:

@@ -56,6 +56,8 @@ def test_a_claimless_pass_publishes_the_daily_record(
         def once(self) -> str:
             return "idle"
 
+        tracker_key = None
+
         def agent_lanes(self) -> tuple[dict[str, list[str]], ...]:
             return ()
 
@@ -64,7 +66,8 @@ def test_a_claimless_pass_publishes_the_daily_record(
         return Claimless()
 
     def record_day(self: Ledger, day: date, *, package_lines: int,
-                   agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, object]:
+                   agent_lanes: tuple[dict[str, list[str]], ...],
+                   tracker_key: str | None) -> dict[str, object]:
         """`publish_daily`'s signature, recording the day it would have written."""
         published.append(day)
         return {"unclaimable_agent_jobs": 1}
@@ -146,6 +149,7 @@ def test_a_worker_pass_writes_its_report_as_one_typed_document(
         lane = "codex"
         reason = "review did not pass"
         trace_spool = None
+        retry_at = None
         gate_backlog = None
         ledger = Ledger("postgres://unused-lazy")
         adapters = run_mod.CommandAdapters(
@@ -159,6 +163,8 @@ def test_a_worker_pass_writes_its_report_as_one_typed_document(
                     raise
             return "needs_fix"
 
+        tracker_key = None
+
         def agent_lanes(self) -> tuple[dict[str, list[str]], ...]:
             return ()
 
@@ -166,7 +172,7 @@ def test_a_worker_pass_writes_its_report_as_one_typed_document(
         return Pass()
 
     def no_day(self: Ledger, day: date, *, package_lines: int,
-               agent_lanes: tuple[dict[str, list[str]], ...]) -> dict[str, object]:
+               agent_lanes: tuple[dict[str, list[str]], ...], tracker_key: str | None) -> dict[str, object]:
         return {}
 
     monkeypatch.setattr(run_mod, "runner", bare_runner)

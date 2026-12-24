@@ -53,6 +53,33 @@ decides, from recorded facts only.
 | `docs/` | Notes on each part: [the issue ledger lease](docs/ledger.md) |
 | `scripts/` | Repository checks run in CI |
 
+## Host requirements
+
+A host runs the release's hash-locked virtualenv (the `host` extra) and, for any route whose
+landing gate runs `tests`, the system package **bubblewrap** (`bwrap`; every flag Praxis uses
+exists in 0.10) with unprivileged user namespaces available to the worker. Every line a draft
+wrote runs inside it, with no network and nothing of the worker's home, state or environment;
+`praxis qualify` refuses a host where `bwrap --unshare-all` cannot run.
+
+## Before filing an issue
+
+`praxis issue check` says whether intake would admit an issue, and why not, before anyone files it.
+It runs intake's own rules, so a script that files issues and a person get the answer the sweep gives.
+
+```bash
+version=$(yq .deploy.release.version praxis/config.yaml)
+uvx --from "git+https://github.com/nousergon/praxis@v$version" praxis \
+  --config praxis/config.yaml issue check body.md --title "What to change" --label complexity:low
+```
+
+It needs the host configuration, `GH_TOKEN`, and Git credentials that can read the target repository,
+which it clones into a temporary folder. It writes nothing to GitHub. Exit
+status: 0 admitted; 1 refused, with the code and the offending line; 2 it could not be checked, which
+says nothing about the text. The version above is the one the host runs, so both give one answer.
+
+`praxis issue form` prints the GitHub issue form for the same rules. `--check FILE` fails when a
+repository's copy differs.
+
 ## Development
 
 ```bash

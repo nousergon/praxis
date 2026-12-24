@@ -28,11 +28,11 @@ from adapter_support import (
     red_document,
 )
 from adapter_support import no_gate as _no_gate
-from adapter_support import repository as repository
+from adapter_support import repository as _repository
 from adapter_support import stub_client as _stub_client
 from test_runner import MODELS, Adapters
-from test_runner_ledger import issue, later, requeue
-from test_runner_ledger import ledger as ledger
+from test_runner_ledger import READY, issue, later, requeue
+from test_runner_ledger import ledger as _ledger
 
 from praxis.adapters import (
     GitAdapters,
@@ -41,7 +41,68 @@ from praxis.chat import SpendLineReached
 from praxis.credit_tools import DEADLINE
 from praxis.ledger import SHA, SPEND_LINE_STOP, SPEND_SHARE_WAIT, Ledger, code
 from praxis.process import CommandFailed, Refusal
+from praxis.records import GatePassed
 from praxis.run import Runner
+
+ledger = _ledger
+repository = _repository
+
+
+def test_a_draft_missing_a_named_test_is_red_before_the_landing_gate_runs(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, _, remote = repository
+    p = payload()
+    p["specification"]["acceptance"] = ["Done when test_example_value_is_new passes."]
+    gates: list[str] = []
+
+    def gate(route: dict[str, Any], base: str, head: str, tree: Path) -> GatePassed:
+        gates.append(head)
+        return _no_gate(route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests missing: test_example_value_is_new")
+    assert result["pushed"] is False
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+    assert gates == []
+    assert adapter.gate_refusal is None and adapter.gate_reason_code is None
+    assert adapter.gated_tests == []
+
+
+@pytest.mark.parametrize("defined_at", ["draft", "base", "repair"])
+def test_a_draft_that_defines_every_named_test_reaches_the_landing_gate(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, defined_at: str,
+) -> None:
+    adapter, repo, remote = repository
+    p = payload()
+    p["specification"]["acceptance"] = ["Done when test_example_value_is_new passes."]
+    p["specification"]["files"] = ["example.txt", "tests/test_example.py"]
+    definition = "def test_example_value_is_new(): pass\n"
+    if defined_at == "base":
+        (repo / "tests").mkdir()
+        (repo / "tests/test_example.py").write_text(definition)
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", "existing test")
+        git(repo, "push", "origin", "HEAD:stage")
+    else:
+        adapter.models["codex"]["draft_argv"] = drafting(
+            "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
+            "Path('example.txt').write_text('after\\n'); Path('tests').mkdir(exist_ok=True); "
+            f"Path('tests/test_example.py').write_text({definition!r}) "
+            f"if {defined_at == 'draft'!r} or 'gate is red on them' in prompt else None")
+    gates: list[str] = []
+
+    def gate(route: dict[str, Any], base: str, head: str, tree: Path) -> GatePassed:
+        gates.append(head)
+        return _no_gate(route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result
+    assert gates == [result["head"]]
+    assert git(remote, "rev-parse", result["branch"]) == result["head"]
 
 
 def test_draft_outside_issue_files_is_refused_before_push(repository: Repository) -> None:
@@ -164,6 +225,27 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(
     # The credit drafter gets the same edit surface as every drafter, not a bare specification.
     assert "Change only these files" in sent[0] and "- example.txt" in sent[0]
     assert git(repo, "show", result["head"] + ":example.txt") == "credit change"
+    assert (repo / "example.txt").read_text() == "before\n"
+
+
+def test_api_drafter_can_delete_a_declared_file(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-24: an issue whose acceptance was deleting its declared files ended spec_blocked on
+    both API drafters ("needs an authorized file-deletion tool"). delete_file removes a declared
+    file, and the draft commit records the deletion as the CLI lanes' shell deletions are."""
+    adapter, repo, _ = repository
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    replies: list[dict[str, Any]] = [
+        {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "rm", "name": "delete_file",
+            "input": {"path": "example.txt"}}]},
+        FINISH,
+    ]
+    _stub_client(adapter, monkeypatch, lambda messages: replies.pop(0))
+    result = adapter.invoke("draft", p)
+    assert git(repo, "diff", "--name-status", result["head"] + "^", result["head"]) == "D\texample.txt"
     assert (repo / "example.txt").read_text() == "before\n"
 
 
@@ -451,6 +533,93 @@ def test_setup_failed_before_a_model_call_returns_the_item_unpushed(repository: 
     assert not marker.exists()
 
 
+def test_a_checkout_whose_credential_helper_cannot_run_is_a_setup_hold_before_any_model_call(
+        repository: Repository) -> None:
+    """2026-12-22: a checkout's helper named a pruned virtualenv, and two CLI drafts that hit it ended
+    spec_blocked, an infrastructure failure charged to the item. It is the lane's setup: the item
+    goes back to ready, the lane holds, and no drafter runs."""
+    adapter, repo, _ = repository
+    marker = repo.parent / "drafter-ran"
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')"]
+    pruned = repo.parent / "venvs" / "pruned" / "bin" / "git-credential-github-app"
+    git(repo, "config", "credential.helper", f"{pruned} --mode push")
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["pushed"] is False and result["setup"] == "credential_helper"
+    assert result["reason"] == ("setup failed before a model call: credential_helper: "
+                                f"credential.helper does not resolve to an executable: {pruned}")
+    assert not marker.exists()
+
+
+def test_a_draft_push_failing_on_a_missing_credential_helper_is_a_setup_hold_not_an_item_failure(
+        repository: Repository) -> None:
+    """A helper that vanishes while a draft runs (a release pruned mid-item) fails the push; that
+    says nothing about the item, so the draft is unclaimed as setup, never needs_fix."""
+    adapter, repo, _ = repository
+    helper = repo.parent / "bin" / "git-credential-github-app"
+    helper.parent.mkdir()
+    helper.write_text("#!/bin/sh\nexit 0\n")
+    helper.chmod(0o755)
+    git(repo, "config", "credential.helper", f"{helper} --mode push")
+    git(repo, "config", "remote.origin.pushurl", str(repo.parent / "unreachable.git"))
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        f"Path({str(helper)!r}).unlink()")
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["pushed"] is False and result["setup"] == "push"
+    assert result["reason"] == ("setup failed at the draft push: credential_helper: "
+                                f"credential.helper does not resolve to an executable: {helper}")
+
+
+def test_a_push_failing_for_a_runner_fault_is_a_setup_hold_never_fed_to_the_next_drafter(
+        repository: Repository, ledger: Ledger) -> None:
+    """2026-12-22: a draft push failed on the runner's own Git (its credential helper was gone), the
+    item went needs_fix with that push error, and its retry's drafter, told it as a prior failure,
+    answered spec_blocked. A push that never reached the remote is the runner's: the item goes back
+    to ready uncounted, the lane holds under the stage's name, and no drafter ever reads it."""
+    adapter, repo, remote = repository
+    git(repo, "config", "remote.origin.pushurl", str(repo.parent / "unreachable.git"))
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["pushed"] is False and result["setup"] == "push"
+    assert result["reason"].startswith("runner failed at the draft: push: CommandFailed: git exited 128: ")
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+    assert code(result["reason"]) == "setup_failed"
+
+    class Pushless(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return dict(result) if step == "draft" else super().invoke(step, payload)
+
+    ledger.admit(issue())
+    run = Runner(ledger, Pushless(), lease_seconds=60, models=MODELS, admission=READY)
+    assert run.once() == "setup_hold" and run.reason == result["reason"]
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "ready" and not [h for h in row["history"] if h["stage"] == "needs_fix"]
+    claim = ledger.claim(60, lane="claude-api")
+    assert claim is not None and claim.failures == () and claim.runner_faults == (result["reason"],)
+
+
+def test_a_push_the_remote_rejects_for_its_content_stays_a_draft_failure(repository: Repository) -> None:
+    """A remote's policy on the pushed diff (a pre-receive hook, a protected-branch rule) refuses the
+    draft, not the runner: it is the draft's needs_fix, never a setup hold."""
+    adapter, _, remote = repository
+    hook = remote / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'policy refuses this diff' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    result = adapter.invoke("draft", payload())
+    assert "unclaim" not in result and result["pushed"] is False
+    assert result["reason"].startswith("draft branch push rejected by GitHub: CommandFailed: git exited 1: ")
+    assert "[remote rejected]" in result["reason"] and code(result["reason"]) == "draft_failed"
+
+
+def test_a_missing_drafting_tool_is_a_setup_hold_not_an_item_failure(repository: Repository) -> None:
+    """A drafter CLI the box does not have fails before any model ran: the runner's fault, held."""
+    adapter, repo, _ = repository
+    adapter.models["codex"]["draft_argv"] = [str(repo.parent / "missing-cli")]
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["setup"] == "draft"
+    assert result["reason"] == "runner failed at the draft: draft: FileNotFoundError"
+
+
 def test_parallel_slots_take_the_checkout_lock_in_turn(tmp_path: Path) -> None:
     import threading
     import time
@@ -502,7 +671,7 @@ def test_a_credit_drafter_whose_credit_closed_returns_the_item_unpushed(
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
-class _Replay(Adapters):
+class Replay(Adapters):
     """The runner's adapters, whose draft step answers with a real adapter's draft result."""
 
     def __init__(self, draft: dict[str, Any]) -> None:
@@ -548,7 +717,8 @@ def test_a_draft_refused_before_its_first_call_is_unclaimed_not_needs_fix(
     # Its own reason, never "credit closed": the provider refused nothing.
     assert result["unclaim"] is True and result["reason"] == SPEND_SHARE_WAIT
     ledger.admit(issue())
-    assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "budget_stop"
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS,
+                  admission=READY).once() == "budget_stop"
     row = ledger.get("example/project", 1)
     assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
     assert _spend_stops(ledger) == {"codex:spend_share_wait": 1}
@@ -563,7 +733,8 @@ def test_a_draft_stopped_at_the_line_after_calls_is_uncounted(
     result = _spend_line_draft(repository, monkeypatch, [WRITE])
     assert result["reason"] == SPEND_LINE_STOP and "unclaim" not in result
     ledger.admit(issue())
-    assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS,
+                  admission=READY).once() == "needs_fix"
     assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "spend_line_stopped"
     assert _spend_stops(ledger) == {"codex:spend_line_stopped": 1}
     keys = [("example/project", 1)]
@@ -907,7 +1078,7 @@ def test_drafter_deadline_is_counted_on_every_session(
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
     ledger.admit(issue())
-    runner = Runner(ledger, adapter, lease_seconds=60, models=MODELS)
+    runner = Runner(ledger, adapter, lease_seconds=60, models=MODELS, admission=READY)
     claim = ledger.claim(60)
     assert claim is not None and len(claim.failures) == 0
     recorded = runner.refused(claim, "draft", result)
@@ -1052,7 +1223,8 @@ def test_a_draft_that_changed_files_without_a_passing_rubric_is_refused_before_p
     assert result["pushed"] is False and result["reason"].startswith("rubric_incomplete: ")
     assert git(remote, "branch", "--list", "praxis/*") == ""
     ledger.admit(issue())
-    assert Runner(ledger, _Replay(result), lease_seconds=60, models=MODELS).once() == "needs_fix"
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS,
+                  admission=READY).once() == "needs_fix"
     assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "rubric_incomplete"
 
 

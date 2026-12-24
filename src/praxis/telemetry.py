@@ -111,7 +111,10 @@ def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
                       "max_turn_output_tokens": event.get("max_turn_output_tokens"),
                       "route": {"fallback_used": False},
                       "cost": {"usd_estimate": event.get("cost_usd"),
-                               "basis": "custodial policy times reported usage"}}}
+                               "basis": "custodial policy times reported usage",
+                               # The request's admitted bound, written before the call: what an
+                               # unpriced call costs at most (`Ledger.spend` counts it so).
+                               "bound_usd": event.get("bound_usd")}}}
     if error:
         row["error"] = {"type": error}
     ledger.execute("""INSERT INTO nousergon.llm_trace_v1

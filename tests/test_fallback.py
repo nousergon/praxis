@@ -1,17 +1,19 @@
 """Ordered drafter and reviewer lists: first allowed wins, never same family, unknown stops."""
+import json
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
 import pytest
-from test_runner import HEAD, MODELS, Adapters
-from test_runner_ledger import issue
+from test_runner import FINDING, HEAD, MODELS, Adapters
+from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
+from praxis import metrics
 from praxis.budget import spend_allowed
 from praxis.chat import route_config
-from praxis.ledger import Ledger
+from praxis.ledger import OWN_CALLS, Ledger, own_calls_params
 from praxis.models import table
 from praxis.run import Runner, draft_order, select
 
@@ -22,7 +24,8 @@ def gemini_meter(now: datetime | None = None, **changes: object) -> dict[str, An
         "line_usd": 10.0, "reserve_usd": 0.5, "spent_usd": 1.0, "next_call_usd": 0.5,
         "period_start": (now - timedelta(days=2)).isoformat(),
         "period_end": (now + timedelta(days=20)).isoformat(),
-        "observed_at": now.isoformat(), "max_age_seconds": 600,
+        # The provider's reading, fetched before the test's own calls: they add to it.
+        "observed_at": (now - timedelta(minutes=5)).isoformat(), "max_age_seconds": 600,
     }
     return {**meter, **changes}
 
@@ -79,7 +82,7 @@ def run(
 ) -> str:
     return Runner(
         ledger, pool, lease_seconds=60, models=models if models is not None else MODELS,
-        drafters=list(drafters), reviewers=list(reviewers), review_waiver=review_waiver,
+        drafters=list(drafters), reviewers=list(reviewers), review_waiver=review_waiver, admission=READY
     ).once()
 
 
@@ -114,7 +117,7 @@ def test_codex_usage_refusal_mid_item_moves_to_gemini(ledger: Ledger) -> None:
 def test_findings_are_never_reshopped_to_another_reviewer(ledger: Ledger) -> None:
     ledger.admit(issue(complexity="mid"))
     pool = Pool()
-    pool.verdict, pool.findings = "findings", [{"message": "a blocking finding", "locations": []}]
+    pool.verdict, pool.findings = "findings", [{**FINDING, "message": "a blocking finding"}]
     assert run(ledger, pool) == "needs_fix"
     assert pool.reviews == ["codex"]
 
@@ -187,15 +190,51 @@ def test_gemini_own_recorded_spend_counts_against_its_line(ledger: Ledger) -> No
     assert verdict["allowed"] is False and verdict["reason"] == "period line reached"
 
 
+def test_a_provider_reading_adds_only_own_calls_made_after_it_was_fetched(ledger: Ledger) -> None:
+    """2026-12-23: admission and the metrics page added the month's own calls to a provider bill that
+    already held them, reading the line near double; and the page left a meter out for the month
+    after one unpriced call. Only calls after the reading's `fetched_at` add, an unpriced one at the
+    bound its receipt recorded, in admission and on the page alike (`budget.own_calls_since`)."""
+    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
+        (call_id,trace_id,span_id,started_at,duration_ms,callsite,family,cost_usd_estimate,record)
+        VALUES ('a','t','a',now()-interval '1 hour',1000,'praxis-gemini','google',4,'{}'),
+               ('b','t','b',now(),1000,'praxis-gemini','google',1,'{}'),
+               ('c','t','c',now(),1000,'praxis-gemini','google',NULL,
+                '{"krepis": {"cost": {"bound_usd": 0.5}}}')""")
+    meter = gemini_meter(spent_usd=2.0)
+    verdict = ledger.spend(meter, source="praxis-gemini", daily_usd=20.0, now=datetime.now(UTC))
+    assert verdict["own_spent_usd"] == pytest.approx(1.5)
+    used = metrics.budget_used({"gemini": meter}, lambda name, start, settled: ledger.execute(
+        "SELECT " + OWN_CALLS, own_calls_params(None, [f"praxis-{name}"], start, settled))[0],
+        datetime.now(UTC))
+    assert used == {"gemini": pytest.approx(35.0)}  # (2.00 billed + 1.50 since) of a 10.00 line
+
+
+def test_a_call_running_across_the_billing_poll_is_still_counted(ledger: Ledger) -> None:
+    """Codex on PR 200: a call started before the provider's billing poll and settled after it may
+    be missing from the bill, and counting only calls started after the poll dropped it too, so a
+    near-full line admitted another call against an understated total. Every call not settled by the
+    poll counts (an unknown duration too); one settled before it is the bill's."""
+    ledger.execute("""INSERT INTO nousergon.llm_trace_v1
+        (call_id,trace_id,span_id,started_at,duration_ms,callsite,family,cost_usd_estimate,record)
+        VALUES ('a','t','a',now()-interval '10 minutes',420000,'praxis-gemini','google',1,'{}'),
+               ('b','t','b',now()-interval '20 minutes',60000,'praxis-gemini','google',4,'{}'),
+               ('c','t','c',now()-interval '30 minutes',NULL,'praxis-gemini','google',2,'{}')""")
+    verdict = ledger.spend(gemini_meter(spent_usd=2.0), source="praxis-gemini", daily_usd=20.0,
+                           now=datetime.now(UTC))
+    assert verdict["own_spent_usd"] == pytest.approx(3.0)  # across the poll and unknown; not settled
+
+
 def test_a_spend_model_stops_at_its_own_daily_line(ledger: Ledger) -> None:
     ledger.execute("""INSERT INTO nousergon.llm_trace_v1
-        (call_id,trace_id,span_id,started_at,callsite,family,cost_usd_estimate,record)
-        VALUES ('a','t','a',now(),'praxis-gemini','google',4.6,'{}'),
-               ('b','t','b',now()-interval '1 day','praxis-gemini','google',3,'{}')""")
+        (call_id,trace_id,span_id,started_at,duration_ms,callsite,family,cost_usd_estimate,record)
+        VALUES ('a','t','a',now(),1000,'praxis-gemini','google',4.6,'{}'),
+               ('b','t','b',now()-interval '1 day',1000,'praxis-gemini','google',3,'{}')""")
     verdict = ledger.spend(gemini_meter(spent_usd=0.0), source="praxis-gemini", daily_usd=5.0,
                            now=datetime.now(UTC))
     assert verdict["allowed"] is False and verdict["reason"] == "daily stop reached"
-    assert verdict["own_today_usd"] == pytest.approx(4.6) and verdict["own_spent_usd"] == pytest.approx(7.6)
+    # Yesterday's call is already in the provider's reading: only today's adds to the period line.
+    assert verdict["own_today_usd"] == pytest.approx(4.6) and verdict["own_spent_usd"] == pytest.approx(4.6)
     ledger.admit(issue(complexity="mid"))
     pool = Pool(stopped={"codex"})
     assert run(ledger, pool) == "budget_stop"
@@ -335,9 +374,10 @@ def test_a_reviewer_answering_waived_is_no_pass(ledger: Ledger) -> None:
     ledger.admit(issue(complexity="mid"))
     pool = Pool()
     pool.verdict = "waived"
-    assert run(ledger, pool) == "needs_fix"
+    # No valid verdict from any reviewer: held uncounted, never a pass and never a round.
+    assert run(ledger, pool) == "setup_hold"
     row = ledger.get("example/project", 1)
-    assert row["stage"] == "needs_fix" and "check" not in pool.effects
+    assert row["stage"] == "ready" and "check" not in pool.effects
 
 
 @pytest.mark.parametrize("waiver", [
@@ -367,7 +407,7 @@ def test_off_expired_or_malformed_waiver_means_review_first(ledger: Ledger, waiv
     ledger.admit(issue(complexity="mid"))
     pool = Pool(stopped={"codex", "gemini"})
     runner = Runner(ledger, pool, lease_seconds=60, models=MODELS,
-                    drafters=["claude-api"], reviewers=["codex", "gemini"])
+                    drafters=["claude-api"], reviewers=["codex", "gemini"], admission=READY)
     object.__setattr__(runner, "review_waiver", waiver)
     assert runner.once() == "budget_stop"
     assert "draft" not in pool.effects
@@ -391,7 +431,7 @@ def test_gemini_route_must_be_direct_loopback_egress_with_prices() -> None:
     for changes in bad_changes:
         with pytest.raises(ValueError):
             route_config({**route, **changes}, "gemini")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="router did not resolve a direct loopback egress route"):
         route_config(route, "another-provider")
 
 
@@ -457,7 +497,7 @@ def test_two_rows_of_one_family_overspend_their_shared_period_line(ledger: Ledge
         (call_id,trace_id,span_id,started_at,callsite,family,cost_usd_estimate,record)
         VALUES ('a','t','a',now(),'praxis-gemini','google',8.2,'{}')""")
     runner = Runner(ledger, Pool(), lease_seconds=60, models=models, drafters=["codex"],
-                    reviewers=["gemini-mid"])
+                    reviewers=["gemini-mid"], admission=READY)
     assert runner.line_sources("gemini-mid") == ("praxis-gemini", "praxis-gemini-mid")
     # 10.00 line - 0.90 other readers - 8.20 by the other row - 0.50 next call < 0.50 reserve.
     refusals = runner.refusals({"models": {"gemini": gemini_meter(spent_usd=0.9)}},
@@ -479,3 +519,146 @@ def test_two_rows_of_one_family_overspend_their_shared_period_line(ledger: Ledge
     after = ledger.spend(gemini_meter(spent_usd=0.0), source="praxis-gemini-mid", daily_usd=20.0,
                          now=datetime.now(UTC), line_sources=runner.line_sources("gemini-mid"))
     assert after["allowed"] is False and after["reason"] == "period line reached"
+
+
+class Vague(Pool):
+    """2026-12-23: the first reviewer (codex) answers a findings verdict that names no concrete defect:
+    it argued each suspected point was correct. `findings` is what the second (gemini) answers."""
+
+    def __init__(self, verdict: str = "pass", findings: list[dict[str, Any]] | None = None) -> None:
+        super().__init__()
+        self.second = (verdict, findings or [])
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        result = super().invoke(step, payload)
+        if step != "review":
+            return result
+        if payload["reviewer"] == "codex":
+            return {**result, "verdict": "findings", "findings": [{
+                "message": "One real failure found. That case is correct; that is the intended behaviour",
+                "trigger": "none", "wrong_result": "none", "locations": []}]}
+        return {**result, "verdict": self.second[0], "findings": self.second[1]}
+
+
+def test_a_fail_verdict_without_a_concrete_finding_is_invalid_and_uses_no_round(ledger: Ledger) -> None:
+    """2026-12-23: a findings verdict with no finding at a file and line spent a review round on a
+    sound draft. It is no verdict (`contract_refused`): the next reviewer is asked, and it is counted
+    with the invalid verdicts, never as a round."""
+    ledger.admit(issue(complexity="mid"))
+    assert run(ledger, Vague()) == "landed"
+    row = ledger.get("example/project", 1)
+    reviewed = next(h for h in row["history"] if h["stage"] == "reviewed")["evidence"]
+    assert reviewed["reviewer"] == "gemini" and reviewed["invalid_verdicts"] == {"contract_refused": 1}
+    assert reviewed["failed_reviewers"][0].startswith(
+        "codex: contract_refused: review verdict refused: a findings verdict locates")
+    assert not any("review_failure" in (h.get("evidence") or {}) for h in row["history"])
+
+
+#: A finding whose named test passed at the head (`adapters.GitAdapters.refuted`).
+REFUTED: dict[str, Any] = {**FINDING, "reproduce": "tests/test_example.py::test_total"}
+
+
+class Refuting(Pool):
+    """The first reviewer's (codex) verdict is refuted by its own named test, or its reproduction
+    could not run (`fault`); the second (gemini) answers `verdict`. The draft's gate ran a test module
+    green, which each reviewer is given."""
+
+    def __init__(self, verdict: str = "pass", fault: bool = False) -> None:
+        super().__init__()
+        self.verdict_given, self.fault = verdict, fault
+        self.asked: list[tuple[str, object]] = []
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        result = super().invoke(step, payload)
+        if step == "draft":
+            return {**result, "gated_tests": ["tests/test_example.py"]}
+        if step != "review":
+            return result
+        self.asked.append((payload["reviewer"], payload["gated_tests"]))
+        if payload["reviewer"] == "codex":
+            refused = ({"code": "reproduction_could_not_run", "detail": "the landing gate did not start"}
+                       if self.fault else {"code": "refuted", "refuted": [REFUTED], "detail":
+                                           "review verdict refuted: tests/test_example.py::test_total"})
+            return {"head": payload["head"], "family": result["family"], "invalid_verdict": refused}
+        if self.verdict_given == "unreachable":
+            return {"head": payload["head"], "family": result["family"], "invalid_verdict": {
+                "code": "route_unavailable", "detail": "model route unreachable: ConnectionRefusedError"}}
+        findings = [FINDING] if self.verdict_given == "findings" else []
+        return {**result, "verdict": self.verdict_given, "findings": findings}
+
+
+@pytest.mark.parametrize("verdict", ["pass", "findings"])
+def test_a_verdict_with_a_refuted_finding_is_invalid_even_if_other_findings_stand(
+        ledger: Ledger, verdict: str) -> None:
+    """2026-12-23: a review said a test failed when the gate had run it green at that head, and the
+    item spent its last review round on it. A verdict any of whose named tests does not fail is no
+    verdict (`refuted`): it uses no review round and never becomes a pass by dropping the finding; the
+    next allowed reviewer decides at the same head, given the draft's gate record. The refuted findings
+    stay in the history, whole, and the day's report counts the verdict under `invalid_verdicts`."""
+    ledger.admit(issue(complexity="mid"))
+    pool = Refuting(verdict)
+    outcome = run(ledger, pool)
+    row = ledger.get("example/project", 1)
+    assert pool.asked == [("codex", ["tests/test_example.py"]), ("gemini", ["tests/test_example.py"])]
+    assert row["history"][2]["evidence"]["gated_tests"] == ["tests/test_example.py"]
+    if verdict == "pass":
+        evidence = next(h for h in row["history"] if h["stage"] == "reviewed")["evidence"]
+        assert outcome == "landed" and evidence["reviewer"] == "gemini"
+        assert not any("review_failure" in (h.get("evidence") or {}) for h in row["history"])
+    else:
+        evidence = row["history"][-1]["evidence"]
+        assert outcome == "needs_fix" and evidence["review_failure"]["findings"] == [FINDING]
+    assert evidence["refuted"] == [REFUTED] and evidence["invalid_verdicts"] == {"refuted": 1}
+    assert ledger.daily(datetime.now(UTC).date())["refused_drafts"]["invalid_verdicts"] == {"refuted": 1}
+
+
+def test_a_refuted_verdict_beside_an_unreachable_reviewer_is_held_uncounted(ledger: Ledger) -> None:
+    """With the only other reviewer unreachable, a refuted verdict leaves no valid verdict: the item is
+    held uncounted like an outage, never a round
+    (`test_runner.test_a_round_with_no_valid_verdict_never_uses_a_round`)."""
+    ledger.admit(issue(complexity="mid"))
+    assert run(ledger, Refuting("unreachable")) == "setup_hold"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["chain_error"]) == ("ready", False)
+    assert "tests/test_example.py::test_total" in row["history"][-1]["reason"]
+
+
+def test_a_sandbox_fault_while_reproducing_is_a_runner_fault(ledger: Ledger) -> None:
+    """A reproduction the landing gate's sandbox could not run proves nothing about the finding or
+    the draft: it is the runner's (`process.RunnerUnavailable`), so the item goes back to ready
+    uncounted and the lane holds; no other reviewer is asked on a sandbox that cannot check findings."""
+    from praxis.ledger import RUNNER_FAILED
+    ledger.admit(issue(complexity="mid"))
+    pool = Refuting(fault=True)
+    assert run(ledger, pool) == "setup_hold"
+    row = ledger.get("example/project", 1)
+    assert [name for name, _ in pool.asked] == ["codex"]
+    assert (row["stage"], row["chain_error"]) == ("ready", False)
+    assert row["history"][-1]["reason"].startswith(f"{RUNNER_FAILED}review: Refusal: no reviewer gave")
+    claim = ledger.claim(60, complexities=("mid",), lane="claude-api", visibilities=("public", "private"))
+    assert claim is not None and not claim.failures and not claim.review_failures
+    assert len(claim.runner_faults) == 1
+
+
+def test_a_reproduction_fault_keeps_the_pushed_draft_for_a_review_only_retry(ledger: Ledger) -> None:
+    """PR #199 review: a reproduction the sandbox could not run raised a bare runner fault, which
+    dropped the review-retry record, so every later claim paid for a new draft at a head that was
+    still pushed, and the three-fault backstop never counted it. It holds through the one
+    no-valid-verdict path: the pushed head and a fault count ride to the next claim."""
+    ledger.admit(issue(complexity="mid"))
+    assert run(ledger, Refuting(fault=True)) == "setup_hold"
+    claim = ledger.claim(60, complexities=("mid",), lane="claude-api", visibilities=("public", "private"))
+    assert claim is not None and claim.review_retry is not None
+    assert claim.review_retry["faults"] == 1 and claim.review_retry.get("branch")
+
+
+def test_the_review_log_line_names_the_lane_the_verdict_and_the_finding_count(
+    ledger: Ledger, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """2026-12-23: the review step's log line named neither the reviewer nor what it answered."""
+    ledger.admit(issue(complexity="mid"))
+    assert run(ledger, Vague("findings", [FINDING, FINDING])) == "needs_fix"
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    assert [line["outcome"] for line in lines if line["step"] == "review example/project#1"] == [
+        "ok lane=codex verdict=invalid:contract_refused findings=0",
+        "ok lane=gemini verdict=fail findings=2"]

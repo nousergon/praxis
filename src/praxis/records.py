@@ -186,6 +186,9 @@ class LaneScope(TypedDict):
     visibility: Annotated[list[Visibility], UNIQUE, Field(min_length=1)]
     #: Any sequence, as the model table's Python entry point has always accepted a tuple here.
     decline: NotRequired[Annotated[Sequence[Mark], UNIQUE]]
+    #: Marks whose items this lane is the first reviewer of (e.g. `red_line`), ahead of the reversed
+    #: drafting order (`run.review_chain`). `decline` binds a reviewer too: it never reviews such an item.
+    review_first: NotRequired[Annotated[list[Mark], UNIQUE]]
 
 
 @with_config(CLOSED)
@@ -264,6 +267,10 @@ class Issue:
     adopt: Adoption | None = None
     #: The tracker marker travels through intake and is stored only in the ledger key column.
     replacement: str | None = None
+    #: Base files a drafter reads but never changes: the issue's `Required base files`
+    #: (`issue_spec.required_base_files`). A writer otherwise reads only `files` and the
+    #: repository's instructions (`credit_tools.execute`).
+    inputs: Sequence[RelativePath] = ()
 
     @classmethod
     def from_refile(cls, repo: str, issue: int, key: str) -> Issue:
@@ -277,6 +284,9 @@ class Issue:
         del values["replacement"]
         if self.adopt is None:
             del values["adopt"]
+        if not self.inputs:
+            # An item with no base inputs keeps the specification it was stored with.
+            del values["inputs"]
         return values
 
     def validate(self) -> Issue:
@@ -329,17 +339,50 @@ class Location(BaseModel):
         return self
 
 
+#: The most tests one verdict may name to reproduce its findings (`Finding.reproduce`), each run
+#: under the landing gate's per-check time limit (`adapters.GitAdapters.refuted`).
+MAX_REPRODUCE = 5
+
+
+def is_test_code(path: str) -> bool:
+    """Pure. Whether a repository path is test code, as pytest lays it out: under a top-level
+    `tests/`, or a `test_*.py`, `*_test.py` or `conftest.py` module anywhere."""
+    name = path.rsplit("/", 1)[-1]
+    return (path.startswith("tests/") or name == "conftest.py"
+            or (name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))))
+
+
 class Finding(BaseModel):
-    """A review finding in SARIF form, with an optional reporting identifier."""
+    """One concrete defect a review found, in SARIF form: where it is, what triggers it and the
+    wrong result it gives, with an optional reporting identifier. A point checked and found correct
+    is not a finding."""
     ruleId: str | None = None
     message: Text
-    locations: list[Location]
+    locations: list[Location] = Field(description=(
+        "Where the defect is: each a path changed in the diff or present at the head, and its "
+        "lines; a finding is concrete only with a location whose startLine is 1 or more."))
+    trigger: Text = Field(description="The input or state that triggers the defect.")
+    wrong_result: Text = Field(description="What goes wrong when it is triggered.")
+    #: 2026-12-23: a finding that a test fails, false at a head where the gate had run that test
+    #: green, spent an item's last review round. A failing test is checked, never taken on trust:
+    #: Praxis runs this node at the head, and a node that passes or does not exist refutes it.
+    reproduce: NodeId | None = Field(default=None, description=(
+        "When the wrong result is a failing test or check, the pytest node id that fails at this "
+        "head; required when a location is test code."))
+
+    @property
+    def lines(self) -> list[Location]:
+        """Every location naming a line (startLine 1 or more): where the finding is concrete. A
+        finding may cite several, such as a generated copy where the failure shows and the source
+        line that causes it; any one of them makes it concrete."""
+        return [location for location in self.locations if location.startLine >= 1]
 
     @staticmethod
     def wire_fields(schema: dict[str, Any]) -> None:
         # Strict structured outputs represent an optional value as required and nullable.
-        schema["properties"]["ruleId"].pop("default", None)
-        schema["required"].append("ruleId")
+        for optional in ("ruleId", "reproduce"):
+            schema["properties"][optional].pop("default", None)
+            schema["required"].append(optional)
 
     model_config: ClassVar[ConfigDict] = {**CONTRACT, "json_schema_extra": wire_fields}
 
@@ -362,6 +405,21 @@ class ReviewVerdict(BaseModel):
         if self.verdict == "findings" and not self.findings:
             raise ValueError("a findings verdict gives at least one finding")
         context: dict[str, object] = info.context or {}
+        # 2026-12-23: a findings verdict that argued each suspected point was correct and named no
+        # defect spent a review round on a sound draft. A failing review of code names at least one
+        # concrete defect, at a file and line; a proposal is text, so its findings have no line.
+        if (self.verdict == "findings" and context.get("proposal") is not True
+                and not any(finding.lines for finding in self.findings)):
+            raise PydanticCustomError("unlocated_findings",
+                                      "a findings verdict locates at least one finding at a file and line")
+        if any(finding.reproduce is None and any(is_test_code(place.path) for place in finding.locations)
+               for finding in self.findings):
+            raise PydanticCustomError("unreproducible_findings",
+                                      "a finding located in test code names the test that fails (reproduce)")
+        if len({finding.reproduce for finding in self.findings} - {None}) > MAX_REPRODUCE:
+            raise PydanticCustomError("unreproducible_findings",
+                                      "a verdict names at most {most} tests to reproduce",
+                                      {"most": MAX_REPRODUCE})
         expected = context.get("head")
         if expected is None or (self.head != expected and
                                 not (self.head is None and context.get("head_bound") is True)):
@@ -372,15 +430,24 @@ class ReviewVerdict(BaseModel):
 #: Why a reviewer call yielded no verdict (`adapters.GitAdapters.ask`, the one place each is decided):
 #: the agent command failed (a CLI that rejects its output schema exits here), the transport's
 #: envelope was malformed (no completed answer, a reply of the wrong shape), the answer broke the
-#: findings contract, or it named another head. The runner counts each (`invalid_verdicts`).
-VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head"]
+#: findings contract, or it named another head; or the reviewer's model route could not be resolved
+#: or reached (`process.RouteUnavailable`, the runner's: when no reviewer was reachable the item is
+#: held uncounted, `run.Runner.review`). A verdict whose named test (`Finding.reproduce`) passes or
+#: does not exist at the head is `refuted`: a refuted finding never turns a verdict into a pass, so
+#: the whole verdict is none and another reviewer decides. A reproduction the landing gate's sandbox
+#: could not run is the runner's (`reproduction_could_not_run`: the item is held uncounted).
+#: The runner counts each (`invalid_verdicts`).
+VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head",
+                         "route_unavailable", "refuted", "reproduction_could_not_run"]
 
 
 class Refused(BaseModel):
-    """A reviewer call that yielded no verdict: its reason code and masked detail."""
+    """A reviewer call that yielded no verdict: its reason code and masked detail, and for a
+    `refuted` verdict the findings its tests disproved, whole."""
     model_config = CONTRACT
     code: VerdictRefusal
     detail: str
+    refuted: list[Finding] = []
 
 
 
@@ -403,6 +470,8 @@ class GatePassed(BaseModel):
     model_config = CONTRACT
     outcome: Literal["green"]
     steps: Annotated[list[Text], Field(min_length=1)]
+    #: The test modules the `tests` step ran green at this head: every test in them passed there.
+    tests: list[RelativePath] = []
     properties: dict[str, object] = {}
 
 
@@ -417,7 +486,6 @@ GateReasonCode = Literal[
     "gate_execution_failed",
     "gate_out_of_memory",
     "gate_permit_wait_expired",
-    "gate_python_version_mismatch",
     "gate_runtime_download",
     "gate_step_failed",
     "spot_worker_unavailable",
@@ -455,16 +523,28 @@ class CredentialFailure(BaseModel):
         return f"credential_{self.outcome}"
 
 
+class GitHubOutage(BaseModel):
+    """GitHub's own failure to answer a call (`github.GitHubError.outage`): a rate limit (429, or 403
+    with GitHub's rate-limit headers) or a server error (5xx), with when GitHub says to call again
+    (`retry-after`, else `x-ratelimit-reset`) as epoch seconds, when it said. Never the item's."""
+    model_config = CONTRACT
+    status: Annotated[int, Field(ge=400, le=599)]
+    throttled: bool
+    retry_at: float | None = None
+
+
 class StepFailure(BaseModel):
     """A child adapter step that failed, as its whole stdout (`process.run_step`): the failure's
     summary from the exception object (`process.failure_summary`), never read from stderr, and the
-    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`), and
-    the credential helper's refusal when a Git command's token was refused or not minted."""
+    landing gate's refusal code when its document proved no outcome (`process.CommandFailed`), the
+    credential helper's refusal when a Git command's token was refused or not minted, and GitHub's
+    own failure when a GitHub call was refused for its rate limit or failed on GitHub's side."""
     model_config = CONTRACT
     failure: str
     gate_refusal: GateRefusal | None = None
     reason_code: GateReasonCode | None = None
     credential: CredentialFailure | None = None
+    github: GitHubOutage | None = None
 
 
 class DoneClaim(BaseModel):
@@ -616,7 +696,8 @@ class Replacement(BaseModel):
         policy = self.policy or ReplacementPolicy()
         return Issue(repo=repo, issue=issue, target_repo="" if self.repo == repo else self.repo,
                      visibility=policy.visibility, complexity=policy.complexity,
-                     priority=policy.priority, marks=policy.marks, **self.specification())
+                     priority=policy.priority, marks=policy.marks, inputs=list(self.issue.inputs),
+                     **self.specification())
 
 
 class FiledIssue(BaseModel):
@@ -754,6 +835,9 @@ class CycleReport(BaseModel):
     #: The landing gate run spool after the pass's last drain: its files and the oldest one's age.
     spool_files: int | None = None
     oldest_spool_age_seconds: float | None = None
+    #: When GitHub said to call again, as epoch seconds, after a pass it rate-limited: the slot rests
+    #: until then (`process.work`).
+    retry_at: float | None = None
 
 
 #: What `praxis-run --result-file PATH` writes: one document, told apart by `kind`.
@@ -808,22 +892,31 @@ ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer", "policy_file"
 
 #: The steps a route's landing gate runs on this host (`gate.GateRunner`), each one that no CI run can
 #: stand in for: `publication` and `credentials` scan the draft before it is pushed, since a pushed
-#: fact or secret is already public or exposed when CI sees it, and `tests` runs the touched tests
-#: before a push (the drafter's own loop) and a done claim's cited tests, which open no pull request
-#: for CI to run on. What CI runs is graded by the target branch's own required checks
-#: (`github.required_checks`), never a list here.
+#: fact or secret is already public or exposed when CI sees it, and `tests` runs the repository's own
+#: fast checks on the draft before a push, so a draft its CI would refuse goes back to its writer
+#: (the drafter's own loop) instead of becoming a red pull request, and on a done claim, which opens
+#: no pull request for CI to run on: ruff where the repository configures it, over the changed Python
+#: files, and pytest over the tests they touch, in a virtualenv installed from the draft's own
+#: `pyproject.toml`, every draft-written line under bubblewrap (`gate.GateRunner`). What CI runs is
+#: graded by the target branch's own required checks (`github.required_checks`), never a list here.
 GateStep = Literal["publication", "credentials", "tests"]
 #: A directory prefix in the repository: it ends in `/`, since `tests` would also select `tests_old/`.
 RootPath = Annotated[str, _Pattern(rf"^(?=[\s\S]*/{END})" + RELATIVE_PATH[1:],
                                    "test roots must be repository-relative directories ending in /")]
 
 
+#: A package extra's name, as PEP 685 normalises it.
+Extra = Annotated[str, _Pattern(r"^[a-z0-9]+(?:[-_.][a-z0-9]+)*" + END, "extras are normalised names")]
+
+
 @with_config(CLOSED)
 class RouteGate(TypedDict):
-    """A route's landing gate (`gate.host`), run on this host: its steps in gate order and the test
-    roots CI collects."""
+    """A route's landing gate (`gate.host`), run on this host: its steps in gate order, the test
+    roots CI collects, and the extras the draft is installed with (default `dev`): the ones the
+    repository's own CI installs, so its checks see the same environment."""
     steps: Annotated[list[GateStep], UNIQUE, Field(min_length=1)]
     test_roots: NotRequired[list[RootPath]]
+    extras: NotRequired[Annotated[list[Extra], UNIQUE, Field(min_length=1)]]
 
 
 @with_config(CLOSED)
@@ -858,7 +951,9 @@ class AppIdentity(TypedDict):
 class Interfaces(TypedDict):
     """What another installer puts on the host and Praxis only calls: named here, checked by
     qualification, never installed or imported by Praxis."""
-    gate_toolchain: HostPath
+    #: The model registry file the router itself runs from, passed to its resolver, so Praxis
+    #: resolves exactly the router's rows. Its one home: no path under `state_root` stands in for it.
+    router_registry: HostPath
     #: systemd units another installer runs that the worker needs active (e.g. the egress proxy).
     services: NotRequired[list[Text]]
 
@@ -891,9 +986,12 @@ class CreditLine(TypedDict):
 class SpendLine(TypedDict):
     """One model row's monthly dollar line (UTC calendar month) and where its reading is published.
     `provider_billing` reads one object of the provider's billed cents for the month;
-    `expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line."""
-    source: Literal["provider_billing", "expense_rollup"]
-    reading: S3Url
+    `expense_rollup` reads `<reading>YYYY-MM.json`, a cost rollup whose `provider` row is the line;
+    `own_receipts` reads nothing outside Praxis: valid only where Praxis's own receipts are the whole
+    spend on the line, one routed chat row on Praxis's exclusive router credential (`_own_receipts`),
+    so no other consumer spends on it and the row's receipts are the whole reading."""
+    source: Literal["provider_billing", "expense_rollup", "own_receipts"]
+    reading: NotRequired[S3Url]
     provider: NotRequired[Name]
     monthly_line_usd: Usd
     reserve_usd: Usd
@@ -904,7 +1002,9 @@ class SpendLine(TypedDict):
 def _spend_line(line: SpendLine) -> SpendLine:
     if (line["source"] == "expense_rollup") != ("provider" in line):
         raise ValueError("an expense rollup line names its provider row, and only it does")
-    if line["source"] == "expense_rollup" and not line["reading"].endswith("/"):
+    if (line["source"] == "own_receipts") == ("reading" in line):
+        raise ValueError("an own_receipts line reads no published object, and every other line does")
+    if line["source"] == "expense_rollup" and not line.get("reading", "").endswith("/"):
         raise ValueError("an expense rollup reading is a prefix ending in /")
     return line
 
@@ -946,6 +1046,10 @@ class AlertIntakeSpec(TypedDict):
     exceptions: Annotated[list[AlertKey], Field(default_factory=list[AlertKey])]
     #: False reports what the pass would file, reopen and close, and writes nothing.
     apply: bool
+    #: The repository the condition issues live on, when not the host's `tracker`. Their keys are
+    #: read from the issues there, so moving the work tracker without this files every firing
+    #: condition again on the new one; naming the old one keeps them.
+    tracker: NotRequired[FullRepo]
 
 
 def _prefixes(spec: AlertIntakeSpec) -> AlertIntakeSpec:
@@ -970,6 +1074,8 @@ class MetricsSpec(TypedDict):
     link: Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]
     #: The alert source every condition publishes under.
     source: Name
+    #: Where the ledger's whole history is published once a day (`history.publish`); absent, nowhere.
+    history: NotRequired[S3Url]
 
 
 @with_config(CLOSED)
@@ -1015,11 +1121,17 @@ METRICS: dict[str, Metric] = {
     "credential_tick": Metric("numbers"), "lane_unlanded_usd": Metric("numbers"),
     "lane_spend_stops_24h": Metric("numbers"),
     "claims_past_lease": Metric("number"), "stall_minutes": Metric("number"),
+    "out_of_work_minutes": Metric("number"), "ready_low_minutes": Metric("number"),
+    "budget_least_used_pct": Metric("number"),
     "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
-    "files_busy": Metric("number"),
+    "pending_merge_armed_oldest_minutes": Metric("number"), "pending_unread_seconds": Metric("number"),
+    "merge_hold_unconfirmed": Metric("number"), "unapproved_merges": Metric("number"),
+    "files_busy": Metric("number"), "files_busy_oldest_minutes": Metric("number"),
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
+    "retention.state_bytes": Metric("number"),
     "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
+    "intake.undraftable": Metric("numbers"), "intake.stopped": Metric("numbers"),
     "alert_intake.status": Metric("text", "alerts"), "alert_intake.window.current": Metric("flag", "alerts"),
     "alert_intake.refused": Metric("numbers", "alerts"),
     "alert_intake.open_per_key_max": Metric("number", "alerts"),
@@ -1248,6 +1360,25 @@ class Deploy(TypedDict):
     caps: NotRequired[Caps]
 
 
+#: The one part of a fetched host configuration the running deployer reads: its own fields' rules
+#: are strict, every other key is ignored. A newer release may add or require keys this release does
+#: not know; refusing them here would leave no configuration both releases accept, so a pin could
+#: never deploy itself and a revert would deadlock the same way. The candidate release's own
+#: `config check` and `qualify` validate the whole file before it can activate.
+PIN_READ = ConfigDict(extra="ignore", strict=True)
+
+
+@with_config(PIN_READ)
+class PinnedDeploy(TypedDict):
+    release: DeployRelease
+
+
+@with_config(PIN_READ)
+class PinnedConfig(TypedDict):
+    """A host configuration as the running deployer reads it: `deploy.release` and nothing else."""
+    deploy: PinnedDeploy
+
+
 def _deploy(spec: Deploy) -> Deploy:
     clash = sorted(set(CAP_DIRECTIVES.values()) & spec.get("service", {}).keys())
     if clash and "worker" in spec.get("caps", {}):
@@ -1266,6 +1397,21 @@ class IntakeSettings(TypedDict):
     frozen_list: NotRequired[RelativePath]
     frozen_adoption_note: NotRequired[Text]
     max_issue_size: NotRequired[Positive]
+    #: Repositories besides an issue's target whose code every writer can read, so an issue may name
+    #: them (`issue_spec.foreign_repository`); every other repository an issue names refuses it.
+    readable_repos: NotRequired[list[FullRepo]]
+
+
+@with_config(CLOSED)
+class Cadence(TypedDict):
+    """How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are
+    the defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one
+    was just requeued, serve passes every `in_flight_seconds`, stretched so those passes' GitHub
+    calls stay under `github_calls_per_hour`; an idle queue keeps the idle tick. The floor is twice
+    the claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads each pull
+    request; the ceiling is the idle tick, which every pass falls back to."""
+    in_flight_seconds: NotRequired[Annotated[int, Field(ge=60, le=1800), BeforeValidator(_integral)]]
+    github_calls_per_hour: NotRequired[Positive]
 
 
 @with_config(CLOSED)
@@ -1286,6 +1432,16 @@ Settings = dict[Name, JsonValue]
 
 
 @with_config(CLOSED)
+class IssueSpecSettings(TypedDict):
+    """How issue bodies are read. `generated_files` maps repository-relative path patterns of
+    generated files (`PurePosixPath.match`) to the note a drafter reads instead of editing one, for
+    files the target repository does not mark linguist-generated; intake leaves them out of an
+    item before its marks are computed. `preparer_heading` is the heading of a prepared body."""
+    preparer_heading: NotRequired[Text]
+    generated_files: NotRequired[dict[Text, Text]]
+
+
+@with_config(CLOSED)
 class RunnerSettings(TypedDict):
     """The runner's settings. The key set is closed here; each value's rules stay with its owner
     (`run.runner`, `models.table`, `work_policy.load`, `budget`), which `praxis config check` runs."""
@@ -1303,8 +1459,26 @@ class RunnerSettings(TypedDict):
     canary: NotRequired[list[Settings]]
     review_waiver: NotRequired[Settings]
     review_round_limit: NotRequired[Positive]
-    issue_spec: NotRequired[Settings]
+    issue_spec: NotRequired[IssueSpecSettings]
     work_policy: NotRequired[WorkPolicy]
+
+
+#: A router's OpenAI-compatible base address: HTTPS, or plain HTTP only to this host's loopback, so
+#: the router key never crosses a network in the clear.
+RouterUrl = Annotated[str, _Pattern(
+    rf"^(?:https://[^{BLANKS}/?#@]+|http://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?)"
+    rf"(?:/[^{BLANKS}?#]*)?{END}", "a router address is https, or http to this host's loopback")]
+
+
+@with_config(CLOSED)
+class RouterSettings(TypedDict):
+    """The router a routed `chat` target is called through (`chat.Router`): its OpenAI-compatible
+    base address, which the resolver is given and its resolved route must name, and the name of
+    Praxis's own router credential, which the resolver admits the route with and the call sends.
+    The router owns where that name is kept; its value never enters configuration."""
+    base_url: RouterUrl
+    credential_secret: Annotated[str, _Pattern(r"^[A-Za-z0-9_]{1,128}" + END,
+                                               "a router credential is named by an identifier")]
 
 
 @with_config(CLOSED)
@@ -1316,7 +1490,30 @@ class AdapterSettings(TypedDict):
     gate_concurrency: NotRequired[Positive]
     gate_permit_wait_seconds: NotRequired[Positive]
     router_context: NotRequired[Text]
+    router: NotRequired[RouterSettings]
     credit: NotRequired[Settings]
+
+
+@with_config(CLOSED)
+class Retention(TypedDict):
+    """How long Praxis keeps what it leaves on its host (`retention.sweep`, each idle tick): a claim's
+    worktree only while its claim is leased and for the runner's lease after, and the landing gate's
+    fetched Pythons and leftover per-run directories, and each agent CLI home's session and log
+    files (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`), and the
+    gate's uv cache under `gate_cache_max_bytes`. A CLI home
+    is the directory the CLI keeps its state in under the worker's home; only its session and log
+    directories are ever read, so its credentials and configuration are never touched. No CLI home
+    configured, none is pruned. Each pass also sizes the state root and each `measured_roots`
+    directory (the worker's home, say) with its largest top-level entries; a measured root is only
+    measured, never pruned."""
+    max_age_days: NotRequired[Positive]
+    #: The gate's uv cache ceiling (default `retention.GATE_CACHE_MAX_BYTES`): still over it after a
+    #: day's `uv cache prune`, the cache is reset with `uv cache clean`.
+    gate_cache_max_bytes: NotRequired[Positive]
+    cli_homes: NotRequired[Annotated[list[HostPath], UNIQUE]]
+    #: Directories whose size and largest top-level entries each pass reports beside the state
+    #: root's (`retention.measure`); only measured, never pruned.
+    measured_roots: NotRequired[Annotated[list[HostPath], UNIQUE]]
 
 
 @with_config(CLOSED)
@@ -1327,6 +1524,13 @@ class CommitIdentity(TypedDict):
         r"^(?:[0-9]+\+[A-Za-z0-9-]+(?:\[bot\])?|[A-Za-z0-9-]+)@users\.noreply\.github\.com" + END,
         "must be a GitHub noreply address",
     )]
+
+
+def github_login(identity: CommitIdentity) -> str:
+    """Praxis's own GitHub login, read from its commit identity's noreply address: `<id>+<login>@`
+    (an App's `<slug>[bot]`), or the older `<login>@`. GitHub attributes what this host's App does
+    (auto-merge, a merge-queue entry, a merge) to that login, so a hold compares actors with it."""
+    return identity["email"].partition("@")[0].rpartition("+")[2]
 
 
 @with_config(CLOSED)
@@ -1348,6 +1552,7 @@ class HostConfigSpec(TypedDict):
     heartbeat_destination: Annotated[str, _Pattern(rf"^s3://[a-z0-9.-]+/[^{BLANKS}]*{END}")]
     heartbeat_metric: HeartbeatMetric
     intake: IntakeSettings
+    cadence: NotRequired[Cadence]
     interfaces: Interfaces
     routes: Annotated[dict[FullRepo, Route], Field(min_length=1)]
     #: Repositories intake never targets, each with the reason.
@@ -1356,6 +1561,7 @@ class HostConfigSpec(TypedDict):
     publication_patterns: NotRequired[dict[Text, Text]]
     runner: RunnerSettings
     adapters: AdapterSettings
+    retention: NotRequired[Retention]
     #: Inputs of the budget step, alert intake and measurement pass.
     signals: NotRequired[Annotated[Signals, AfterValidator(_signals)]]
     deploy: NotRequired[Annotated[Deploy, AfterValidator(_deploy)]]
@@ -1372,8 +1578,25 @@ def _worker_room(config: HostConfigSpec) -> None:
                          f"{SERVE_ALLOWANCE} serve allowance")
 
 
+def _own_receipts(config: HostConfigSpec) -> None:
+    """An `own_receipts` line counts only Praxis's own receipts, so it is valid only where those are
+    the whole spend: exactly one model row reads it, and that row is a `chat` row on the configured
+    router credential, which is Praxis's alone. A line two rows share would let either spend the
+    other's credit unseen, and a row off the router has no credential Praxis owns."""
+    lines = config.get("signals", {}).get("budget", {}).get("lines", {})
+    for line, spec in lines.items():
+        if spec["source"] != "own_receipts":
+            continue
+        rows = [row for name, row in config["runner"]["models"].items()
+                if row.get("meter") == "spend" and row.get("meter_key", name) == line]
+        if len(rows) != 1 or rows[0].get("transport") != "chat" or "router" not in config["adapters"]:
+            raise ValueError(f"own_receipts line {line} must be the spend line of exactly one chat row "
+                             "on the router's credential")
+
+
 def _host(config: HostConfigSpec) -> HostConfigSpec:
     _worker_room(config)
+    _own_receipts(config)
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")
@@ -1403,6 +1626,11 @@ TRACKER_PERMISSIONS = {"issues": "write"}
 DEPLOY_PERMISSIONS = {"contents": "read"}
 
 
+def alert_tracker(config: HostConfigSpec) -> str:
+    """Where the alert intake files its condition issues: its own `tracker`, else the host's."""
+    return config.get("signals", {}).get("alerts", {}).get("tracker") or config["tracker"]
+
+
 def app_grants(config: HostConfigSpec) -> CredentialConfig:
     """The App credential configuration, derived once from the validated host: the push mode may
     mint only for the routed repositories, the tracker mode only for the tracker, and the deploy
@@ -1411,7 +1639,8 @@ def app_grants(config: HostConfigSpec) -> CredentialConfig:
     modes = {PUSH_MODE: {"permissions": PUSH_PERMISSIONS,
                          "repositories": [repo.split("/")[1] for repo in config["routes"]]},
              TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
-                            "repositories": [config["tracker"].split("/")[1]]}}
+                            "repositories": list(dict.fromkeys(
+                                repo.split("/")[1] for repo in (config["tracker"], alert_tracker(config))))}}
     if "deploy" in config:
         source = config["deploy"]["source"]["repository"]
         modes[DEPLOY_MODE] = {"permissions": DEPLOY_PERMISSIONS, "repositories": [source.split("/")[1]]}
@@ -1420,14 +1649,15 @@ def app_grants(config: HostConfigSpec) -> CredentialConfig:
 
 class GateHost(BaseModel):
     """What one routed repository's landing gate reads on its host (`gate.host`), derived from the
-    host configuration (`host.gate_host`): the route's gate, the shared toolchain, the host-wide
-    permits, the run spool and the operator's publication patterns. The permit count and wait are
-    backstops: two concurrent gates and seven minutes held every normal run on the shared host
-    (2026-12-11, 60 run records); past them a gate refuses as never started."""
+    host configuration (`host.gate_host`): the route's gate, the `tests` step's cache (uv's package
+    cache, any Python it fetches, and each draft's virtualenv), the host-wide permits, the run
+    spool and the operator's publication patterns. The permit count and wait are backstops: two
+    concurrent gates and seven minutes held every normal run on the shared host (2026-12-11, 60 run
+    records); past them a gate refuses as never started."""
     model_config = CLOSED
     repo: FullRepo
     gate: RouteGate
-    toolchain: HostPath
+    cache: HostPath
     permits: HostPath
     spool: HostPath
     patterns: dict[Text, Text] = Field(default_factory=dict[str, str])
@@ -1455,6 +1685,7 @@ REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
 GATE_DOCUMENT: TypeAdapter[GateVerdict | GatePassed | GateNoVerdict] = TypeAdapter(GateDocument)
 RUN_REPORT: TypeAdapter[ProbeReport | CanaryReport | CycleReport] = TypeAdapter(RunReport)
 HOST_CONFIG: TypeAdapter[HostConfigSpec] = TypeAdapter(HostConfig)
+PINNED_CONFIG: TypeAdapter[PinnedConfig] = TypeAdapter(PinnedConfig)
 SIGNALS: TypeAdapter[Signals] = TypeAdapter(Signals)
 
 

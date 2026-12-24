@@ -7,7 +7,7 @@ import psycopg2
 import psycopg2.extras
 from test_fallback import Pool
 from test_runner import MODELS
-from test_runner_ledger import issue
+from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.ledger import Issue, Ledger
@@ -42,7 +42,7 @@ def run(
         models=models if models is not None else MODELS,
         drafters=["claude-api"],
         reviewers=["codex", "gemini"],
-        publish=publish,
+        publish=publish, admission=READY
     ).once()
 
 

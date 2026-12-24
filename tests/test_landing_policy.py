@@ -1,12 +1,81 @@
 import subprocess
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
+from adapter_support import FakeGitHub
 
-from praxis.adapters import policy, red_line
+from praxis.adapters import policy
+from praxis.github import RequiredCheck, red_checks, update_behind
+from praxis.policy import findings
 
 BASE = "a" * 40
+HEAD = "b" * 40
+
+
+class WaitingGitHub(FakeGitHub):
+    """The existing update-branch fake serving the example/app repository."""
+
+    def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        if path.startswith("/repos/example/app/compare/"):
+            self.calls.append((method, path, body))
+            return self.compares.get(path.rsplit("/compare/", 1)[1], {})
+        if method == "PUT" and path == "/repos/example/app/pulls/7/update-branch":
+            self.calls.append((method, path, body))
+            return {}
+        return super().__call__(method, path, body)
+
+
+def waiting_pull() -> dict[str, Any]:
+    return {"state": "open", "draft": False, "mergeable_state": "blocked",
+            "head": {"sha": HEAD}, "base": {"ref": "main", "sha": BASE}}
+
+
+def test_a_required_check_renamed_on_the_base_updates_the_waiting_branch() -> None:
+    github = WaitingGitHub(rules=("pytest (py3.12)",), runs=(("pytest", "success"),))
+    github.compares[f"{BASE}...{HEAD}"] = {"behind_by": 2}
+    assert update_behind(github, repo="example/app", number=7, pull=waiting_pull(), head=HEAD)
+    updates = [call for call in github.calls if call[0] == "PUT"]
+    assert updates == [("PUT", "/repos/example/app/pulls/7/update-branch", {"expected_head_sha": HEAD})]
+
+
+@pytest.mark.parametrize("behind", [0, None, "2", True, -1])
+def test_a_head_already_containing_its_base_is_not_updated_again(behind: object) -> None:
+    github = WaitingGitHub(rules=("pytest (py3.12)",), runs=(("pytest", "success"),))
+    github.compares[f"{BASE}...{HEAD}"] = {"behind_by": behind}
+    assert not update_behind(github, repo="example/app", number=7, pull=waiting_pull(), head=HEAD)
+    assert not [call for call in github.calls if call[0] == "PUT"]
+
+
+def test_a_failed_required_check_is_not_an_update() -> None:
+    github = WaitingGitHub(rules=("pytest (py3.12)",), runs=(("pytest (py3.12)", "failure"),))
+    github.compares[f"{BASE}...{HEAD}"] = {"behind_by": 2}
+    assert not update_behind(github, repo="example/app", number=7, pull=waiting_pull(), head=HEAD)
+    assert not [call for call in github.calls if call[0] == "PUT" or "/compare/" in call[1]]
+
+
+@pytest.mark.parametrize("state", ["pending", "success", "failure"])
+@pytest.mark.parametrize("app_id", [None, 42])
+def test_a_required_commit_status_is_not_mistaken_for_a_missing_check(state: str, app_id: int | None) -> None:
+    github = WaitingGitHub(rules=("checks",))
+    github.compares[f"{BASE}...{HEAD}"] = {"behind_by": 2}
+
+    def transport(method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        if "/rules/branches/" in path:
+            return [{"type": "required_status_checks", "parameters": {"required_status_checks": [
+                {"context": "checks", "integration_id": app_id}]}}]
+        if "/statuses?" in path:
+            return [{"context": "checks", "state": state,
+                     "creator": {"login": "example-ci[bot]", "type": "Bot"}}]
+        if path == "/apps/example-ci":
+            return {"id": 42}
+        return github(method, path, body)
+
+    assert not update_behind(transport, repo="example/app", number=7, pull=waiting_pull(), head=HEAD)
+    assert not [call for call in github.calls if call[0] == "PUT" or "/compare/" in call[1]]
+    red = red_checks(transport, repo="example/app", sha=HEAD, required={RequiredCheck("checks", app_id)})
+    assert red == (["checks"] if state == "failure" else [])
 
 
 def git(root: Path, *args: str) -> str:
@@ -32,14 +101,8 @@ def test_a_red_line_change_is_authorised_and_reported(
         git(root, "add", "example.py")
         git(root, "commit", "-qm", version)
         heads.append(git(root, "rev-parse", "HEAD"))
-    first, second, head = heads
-    inspected: list[str] = []
+    head = heads[-1]
     hold: str | None = None
-
-    def classify(path: Path, repo: str, sha: str) -> str:
-        assert (path, repo) == (root, "project")
-        inspected.append(sha)
-        return "review required" if sha != first else ""
 
     def declared_hold(repo: str, now: datetime) -> str | None:
         assert repo == "project" and now.tzinfo is not None
@@ -53,11 +116,10 @@ def test_a_red_line_change_is_authorised_and_reported(
         return dict(policy({"repo": "example/project", "base": base, "head": head,
                             "tracker_repo": "example/tracker", "tracker_issue": 1},
                            root=root, ready_label="ready:work",
-                           finding=red_line(root, "example/project", base, head, classify),
+                           finding="review required" if head != base else "",
                            declared_hold=declared_hold, read_issue=read_issue))
 
     assert check(head) == {"head": head, "allowed": True, "red_line": "review required"}
-    assert inspected == [first, second]
     hold = "operator hold"
     assert check(head)["allowed"] is False
     hold = None
@@ -100,5 +162,5 @@ def test_red_line_requires_exact_commits_before_running_git(
     tmp_path: Path, base: object, head: object,
 ) -> None:
     with pytest.raises(ValueError, match="exact commit required"):
-        red_line(tmp_path, "example/project", base, head,
-                 lambda root, repo, sha: pytest.fail("invalid head was classified"))
+        findings(lambda repo, sha: pytest.fail("policy read for an invalid range"), tmp_path,
+                 "example/project", str(base), str(head))

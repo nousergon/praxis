@@ -25,7 +25,7 @@ from adapter_support import no_gate as _no_gate
 from adapter_support import repository as repository
 from adapter_support import stub_client as _stub_client
 from test_runner import MODELS, Adapters
-from test_runner_ledger import later, requeue
+from test_runner_ledger import READY, later, requeue
 from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import (
@@ -302,7 +302,7 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
 
     def run(lane: str, **kwargs: Any) -> str:
         return Runner(ledger, _WaivedRedRun(adapter, flag), lease_seconds=60, models=models, drafters=[lane],
-                      reviewers=["codex"], review_waiver=waiver, **kwargs).once()
+                      reviewers=["codex"], review_waiver=waiver, **kwargs, admission=READY).once()
 
     assert run("claude-api") == "needs_fix"
     row = ledger.get("example/project", 1)

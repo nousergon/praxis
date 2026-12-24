@@ -14,7 +14,17 @@ Stages are ready, claimed, drafted, reviewed, pending_merge, needs_fix, landed, 
 and withdrawn.
 Tracker intake validates the [issue admission contract](decisions/2026-12-20-issue-admission-contract.md)
 before classification or enqueueing. The sweep-day report counts contract refusals under
-`intake_contract_refusals`.
+`intake_contract_refusals`. Every ready issue intake does not admit rests `withdrawn` with its
+reason, a contract refusal's history entry with its `reason_code`, including an issue that never had a
+row, so no ready issue is skipped silently. Intake refuses, by fixed rules before any writer starts,
+an issue that names a repository its writer cannot read (`issue_foreign_repository`), whose acceptance
+needs a result outside the pull request (`issue_acceptance_outside_pull_request`), or whose declared
+files are all new while it cites base code it does not list under `Required base files`
+(`issue_base_inputs_missing`); the rules
+are `issue_spec.foreign_repository`, `issue_spec.acceptance_outside_pull_request` and
+`intake.validate_contract`. A stop only a rewrite resolves (`ledger.ISSUE_STOPS`: those refusals, an
+agent job that failed, review rounds spent) is announced once on its tracker issue and pages
+`item-stopped` at once (`intake.notify_stops`, recorded in `stop_notice`).
 The operator must establish that the issue is open, dependency-free and authorized before admission.
 Admission returns what it wrote: `admitted`, `adopted`, `refreshed`, or nothing. It overwrites
 only an unleased ready row: an explicit `adopt_ready=True` call may adopt a legacy row only while
@@ -124,9 +134,16 @@ item's specification or the operator's configuration:
   same issue for reruns with the same original and epoch.
   The replacement issue begins with a fresh budget. An adopted PR can resume at a new exact head
   through `refresh_adopted(..., redesign_issue=...)` using the recorded replacement issue number.
-- `review_unavailable` records a review step that could not produce a verdict. Transport and
-  contract refusals for individual reviewer calls are counted separately under `invalid_verdicts`.
-  Reviewer explanations and findings are stored in history evidence.
+- A review step in which no reviewer gave a valid verdict (each unreachable, failed, off the
+  findings contract, or refuted by its own named test) is never a review round: the item goes back
+  to ready uncounted, as a runner fault, with each reviewer's reason and the counts under
+  `invalid_verdicts` in its history, and a `review_retry` entry naming its pushed draft (head,
+  branch, base, target, drafter family, gated tests) and how many such steps in a row it has had at
+  that head. The next claim reads it (`Claim.review_retry`, ended by any later entry but the claim)
+  and reviews that head again under the drafter's family, with no new draft; a branch that no longer
+  holds the head is drafted anew. After `run.REVIEW_FAULT_LIMIT` (3) such steps in a row at one head
+  the item is parked for a person as `review_unavailable`, paged by `item-parked`, and never counted
+  against the item or its drafter.
 
 - `merge_conflicted`: GitHub reported the waiting pull request unmergeable with its base
   (`mergeable` false or `mergeable_state` dirty; null is not yet computed and waits), open or
@@ -298,6 +315,25 @@ list in Praxis's configuration. A branch that requires none is refused as unknow
 handed to auto-merge, since GitHub would merge it unchecked. A read that raised answered nothing: the item keeps waiting with
 `reconcile retry: <error class>` as its reason and the next pass reads GitHub again, so an
 outcome is always read, never inferred from a failed read.
+GitHub's auto-merge never updates a branch. So when an own pull request that was handed to
+auto-merge (no red line, no adoption) waits `behind` a base that requires up-to-date branches,
+the state step updates it. It uses GitHub's update-branch, pinned to the recorded head
+(`github.update_behind`, the same `update_branch` call adoption uses), and it does this before
+any terminal decision based on the old head's checks. That old head's red check may come from a
+cause the base has since fixed. A red line is never updated or followed, because its approval
+is tied to its exact head. The moved head is followed only when it is GitHub's merge
+(`adapters.follow_update`), which is checked in two ways:
+
+- Provenance: the commit has exactly two parents, the first is the recorded head, and the base
+  contains the second (`github.update_parent`).
+- Content: in the repository's checkout, `git merge-tree --write-tree` (Git 2.38 or later)
+  merges the two parents cleanly into exactly the moved head's tree.
+
+The ledger records a followed head as the receipt's `head` (the move kept in `followed`), and the
+item keeps waiting. Any other moved head stays unknown, with its reason. An own pull request
+handed to auto-merge that waits 6 hours pages `pending-merge-armed-stuck`
+(`pending_merge_armed_oldest_minutes`); a held pull request's wait (`pending_merge_oldest_minutes`)
+is on the metrics page, since it waits on a person.
 Configure the draft command with workspace sandboxing and without network/production credentials.
 The reviewer uses the API key named by key_env and returns pass/findings with a reason.
 A review is only an input to the deterministic gates, never permission to widen authority.

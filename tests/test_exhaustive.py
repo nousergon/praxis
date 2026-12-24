@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
+from test_runner_ledger import READY
 
 from praxis.adapters import GitAdapters
 from praxis.ledger import Claim, Ledger, previous_stages, requeue_bucket
@@ -50,7 +51,8 @@ def test_runner_refusals_rejects_unknown_meter() -> None:
             "meter_key": "m", "draft": ["low"], "visibility": ["public"], "decline": [],
         },
     }
-    runner = Runner(Ledger("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models)
+    runner = Runner(Ledger("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models,
+                    admission=READY)
     with pytest.raises(AssertionError):
         runner.refusals({}, datetime.now(UTC), ["m"])
 
@@ -66,7 +68,8 @@ def test_runner_refused_rejects_unknown_step() -> None:
             "meter_key": "m", "draft": ["low"], "visibility": ["public"], "decline": [],
         },
     }
-    runner = Runner(Ledger("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models)
+    runner = Runner(Ledger("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models,
+                    admission=READY)
     bad_step: Any = "review"
     with pytest.raises(AssertionError):
         runner.refused(_claim(), bad_step, {"pushed": False, "reason": "nope"})
@@ -85,7 +88,8 @@ def test_runner_settle_rejects_unknown_settled_kind() -> None:
             "meter_key": "m", "draft": ["low"], "visibility": ["public"], "decline": [],
         },
     }
-    runner = Runner(Ledger("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models)
+    runner = Runner(Ledger("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models,
+                    admission=READY)
     bad_kind: Any = "duplicate"
     with pytest.raises(KeyError):
         runner.settle(bad_kind, _claim(), {}, {}, [])

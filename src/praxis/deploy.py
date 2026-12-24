@@ -1,9 +1,12 @@
 """`praxis deploy`: reconcile this host with the operator's configuration repository (GitOps pull).
 
-A release is `<root>/releases/<commit>`: the configuration directory from that commit, the systemd
-units that commit's Praxis renders, and `venv`, a link to the virtualenv built once per Praxis host
-lock. The lock is a Praxis release asset (`LOCK`: every transitive pin with its hash, the wheel's
-own included); the configuration pins only its version and SHA-256. A new release is qualified as
+A release is `<root>/releases/<digest>`, content-addressed as Nix store paths and container image
+digests are: `digest` is the SHA-256 of exactly what the release is built from, the configuration
+directory and the Praxis pin in it, so a commit to the configuration repository that changes
+neither names the running release and changes nothing on the host. A release holds that directory,
+the systemd units its Praxis renders, and `venv`, a link to the virtualenv built once per Praxis
+host lock. The lock is a Praxis release asset (`LOCK`: every transitive pin with its hash, the
+wheel's own included); the configuration pins only its version and SHA-256. A new release is qualified as
 the worker, then activated under a write-ahead activation record (`<root>/activation.json`, written
 atomically before either pointer moves): it names the release being left (`from`), the one being
 started (`to`) and the `previous` link it replaces. Then `previous` and `current` are swapped
@@ -13,35 +16,44 @@ finds one first settles it, finishing that activation from it or, once `to` is h
 to `from` (or removing a first install), attempting every restore step even when one fails; nothing
 is pruned until it is closed. Settling only restores a consistent host and never ends the run: the
 run then reconciles to the head it fetched, and reports success in one place only, for a worker
-observed live on exactly that head's release. Each step writes one JSON line; each run publishes
-the signals `contract` names.
+observed live on exactly that head's release. A run with nothing to activate whose worker is
+inactive or failed (a stop job, such as one a `Requires=` dependency's restart propagates, is never
+undone by `Restart=`) starts it once and proves it healthy as an activation does. Each step writes
+one JSON line naming the commit fetched and the release digest; each run publishes the signals
+`contract` names, a started worker included.
+
+The deployer is the running release, and the configuration it fetches may be written for a newer
+or older one. So it reads one thing from that file, the pin (`deploy.release`, `host.pin`), and
+ignores every other key: a field outside the pin never blocks a deploy. The candidate release
+validates the whole file as the worker (`config check`, `qualify`) before it can activate, where an
+unknown key is still a refusal.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import importlib
 import json
 import os
-import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
 import urllib.request
-from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, TypedDict
 
 import yaml
+from nousergon_lib.host_release import deploy_lock, linked
 
-from praxis.process import CommandFailed, failure_summary, failure_tail
+from praxis.process import CommandFailed, credential_helper, failure_summary, failure_tail
 from praxis.records import CAP_DIRECTIVES, DEPLOY_MODE, Deploy, HostConfigSpec, UnitCap, app_grants
 from praxis.records import DeployRelease as Release
 from praxis.release_channel import HOST_LOCK as LOCK
-from praxis.release_channel import RELEASES
+from praxis.release_channel import installed_releases
 
 WORKER = "praxis.service"
 DEPLOY = "praxis-deploy.service"
@@ -52,10 +64,14 @@ TIMERS = (TIMER, BEAT_TIMER)
 #: The signals each run publishes, owned here; an operator's registry row and alarm are checked
 #: against `contract` (`praxis deploy --contract`). A restart waits for the worker to drain, so a
 #: healthy deploy can run past the timer's five minutes; the envelope is stale only past
-#: `INTERVAL_MINUTES`. `METRIC` is sent only for a run that ends with the head observed live.
+#: `INTERVAL_MINUTES`. `METRIC` is sent only for a run that ends with the head observed live. A run
+#: that had to start a worker it found inactive says so once, as the envelope's `worker_started`
+#: finding.
 CHECK_ID: Final = "praxis_deploy"
 INTERVAL_MINUTES: Final = 90
 METRIC: Final = "praxis_deploy_ok"
+#: The worker's `ActiveState` values a steady run starts it from: stopped, or stopped by a failure.
+STOPPED: Final = frozenset({"inactive", "failed"})
 
 
 class ContractMetric(TypedDict):
@@ -121,6 +137,49 @@ SET = frozenset({"Description", "Type", "User", "Group", "WorkingDirectory", "En
                  "PrivateTmp", "ProtectSystem", "ProtectHome", "ReadWritePaths", "ProtectKernelModules",
                  "LockPersonality", "RestrictRealtime"})
 
+#: The release layout `build` makes, hashed into every digest: a change to what a release holds for
+#: the same inputs bumps it, so no release built under the old layout is reused.
+LAYOUT: Final = b"praxis-release/1"
+#: A release name's length: a SHA-256 hex digest, never a 40-character commit.
+DIGEST_LENGTH: Final = hashlib.sha256().digest_size * 2
+#: Not part of a release: a configuration directory at the checkout's root never carries the
+#: repository's own metadata, which changes on every fetch.
+EXCLUDED: Final = frozenset({".git"})
+
+
+def ignored(_directory: str, names: list[str]) -> set[str]:
+    """`shutil.copytree`'s ignore callback: the names `EXCLUDED` keeps out of a release."""
+    return {name for name in names if name in EXCLUDED}
+
+
+def digest(folder: Path, pin: Release) -> str:
+    """Pure. The release's content address: the SHA-256 over `LAYOUT`, the Praxis pin (version and
+    lock SHA-256: the virtualenv and the Praxis that renders the units) and every entry `build`
+    copies from `folder` (relative path, kind, executable bit, file bytes), in sorted order and
+    length-prefixed so no two trees share an encoding. Symlinks are followed, as the copy follows
+    them."""
+    hasher = hashlib.sha256()
+
+    def frame(value: bytes) -> None:
+        hasher.update(len(value).to_bytes(8, "big") + value)
+    for value in (LAYOUT, pin["version"].encode(), pin["lock_sha256"].encode()):
+        frame(value)
+
+    def walk(directory: Path, relative: str) -> None:
+        names = sorted(name for name in os.listdir(directory) if name not in EXCLUDED)
+        for name in names:
+            path, entry = directory / name, f"{relative}{name}"
+            if path.is_dir():
+                frame(b"d" + entry.encode())
+                walk(path, entry + "/")
+            else:
+                executable = b"x" if path.stat().st_mode & stat.S_IXUSR else b"-"
+                frame(b"f" + executable + entry.encode())
+                frame(path.read_bytes())
+    walk(folder, "")
+    return hasher.hexdigest()
+
+
 #: One reconciliation at a time per host: a run holds `<root>/.deploy.lock` from the fetch through
 #: rollback and pruning. Another run waits this long (a healthy deploy can drain the worker for most
 #: of an hour), then exits `BUSY` (sysexits EX_TEMPFAIL) without publishing: the holder publishes.
@@ -128,7 +187,8 @@ LOCK_WAIT_SECONDS: Final = 3600.0
 BUSY: Final = 75
 
 Run = Callable[[Sequence[str]], str]
-Publish = Callable[[str, str], None]
+#: Publish a run's status, summary and the reason it started an inactive worker (None: it did not).
+Publish = Callable[[str, str, str | None], None]
 
 
 def run_command(argv: Sequence[str]) -> str:
@@ -140,14 +200,15 @@ def run_command(argv: Sequence[str]) -> str:
 
 
 def publisher(config: HostConfigSpec) -> Publish:
-    """The run's two signals, as `contract` names them: the check envelope the console renders, and,
-    for a run that ends with main running, one `METRIC` datapoint in the heartbeat namespace. An
-    off-host alarm on that metric's absence pages for a deploy that fails or stops running, even
-    with the host down."""
-    def publish(status: str, summary: str) -> None:
+    """The run's signals, as `contract` names them: the check envelope the console renders (a
+    started worker is its `worker_started` finding), and, for a run that ends with main running, one
+    `METRIC` datapoint in the heartbeat namespace. An off-host alarm on that metric's absence pages
+    for a deploy that fails or stops running, even with the host down."""
+    def publish(status: str, summary: str, started: str | None) -> None:
         from nousergon_lib.fleet_check_result import emit_result  # pyright: ignore[reportUnknownVariableType]
+        findings = [] if started is None else [{"key": "worker_started", "detail": started}]
         _ = emit_result(check_id=CHECK_ID, label="Praxis deploy", status=status, summary=summary,
-                        cadence_minutes=INTERVAL_MINUTES)
+                        cadence_minutes=INTERVAL_MINUTES, findings=findings)
         if status == "ok":
             boto3: Any = importlib.import_module("boto3")
             boto3.client("cloudwatch", region_name=config["region"]).put_metric_data(
@@ -212,6 +273,14 @@ def units(config: HostConfigSpec) -> dict[str, str]:
                 "[Timer]\nOnBootSec=2min\nOnUnitInactiveSec=5min\nRandomizedDelaySec=30\n\n"
                 "[Install]\nWantedBy=timers.target\n"),
     }
+
+
+def complete(release: Path) -> bool:
+    """Whether `release` holds everything `build` stages: its configuration, its rendered units and
+    a virtualenv link that still resolves (prune removes the venv of a release it keeps only as a
+    held mark)."""
+    return ((release / "config").is_dir() and (release / "systemd").is_dir()
+            and (release / "venv" / "bin").is_dir())
 
 
 def swap(link: Path, target: Path) -> None:
@@ -290,10 +359,6 @@ class Activation:
         sync(root)
 
 
-def linked(link: Path) -> Path | None:
-    return link.resolve() if link.is_symlink() else None
-
-
 def download(url: str) -> bytes:
     with urllib.request.urlopen(url, timeout=60) as response:
         return bytes(response.read())
@@ -313,30 +378,19 @@ class Deployer:
     #: The directory of the running Praxis's scripts: the credential helper that fetches comes from it.
     bin: Path = field(default_factory=lambda: Path(sys.executable).parent)
     run_id: str = field(default_factory=lambda: "praxis-deploy:" + time.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    #: Why this run started the worker (its `ActiveState`), or None when it started none.
+    started: str | None = field(default=None, init=False)
 
     @property
     def spec(self) -> Deploy:
         return section(self.config)
 
-    @contextmanager
-    def locked(self, wait: float = LOCK_WAIT_SECONDS) -> Generator[bool]:
+    def locked(self, wait: float = LOCK_WAIT_SECONDS) -> AbstractContextManager[bool]:
         """Hold the host's deploy lock (`flock`, released when the process ends however it ends);
         yields False when another run kept it for `wait` seconds."""
         root = Path(self.spec["root"])
         root.mkdir(parents=True, exist_ok=True)
-        with (root / ".deploy.lock").open("a") as handle:
-            deadline = time.monotonic() + wait
-            while True:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    if time.monotonic() < deadline:
-                        time.sleep(1)
-                        continue
-                    yield False
-                    return
-                yield True
-                return
+        return deploy_lock(root, shared=False, wait=wait)
 
     def log(self, step: str, outcome: str, **fields: object) -> None:
         print(json.dumps({"component": "praxis_deploy", "run_id": self.run_id, "step": step,
@@ -347,7 +401,7 @@ class Deployer:
         (each script's shebang names its directory)."""
         target = Path(self.spec["root"]) / "venvs" / release["lock_sha256"][:16]
         if not (target / ".complete").exists():
-            lock = self.fetch_url(f"{RELEASES}/v{release['version']}/{LOCK}")
+            lock = self.fetch_url(f"{installed_releases()}/v{release['version']}/{LOCK}")
             if hashlib.sha256(lock).hexdigest() != release["lock_sha256"]:
                 raise CommandFailed(LOCK, 1, f"v{release['version']} lock does not match the pinned SHA-256")
             shutil.rmtree(target, ignore_errors=True)
@@ -367,25 +421,33 @@ class Deployer:
         grants = Path(self.spec["root"]) / "github-app.yaml"  # the derived grants, deploy mode included
         derived = app_grants(self.config).model_dump(exclude_none=True)
         host.write(grants, yaml.safe_dump({"github_app": derived}))
-        helper = shlex.join([str(self.bin / "git-credential-github-app"), "--config", str(grants),
-                             "--mode", DEPLOY_MODE])
+        # The helper by its Git name, as every checkout stores it; this unit's PATH does not lead
+        # with a release, so the fetch puts the running one's scripts first.
+        path = os.pathsep.join([str(self.bin), os.environ.get("PATH", os.defpath)])
         if not Path(repo, ".git").exists():
             _ = self.run(["git", "init", "--quiet", repo])
-        _ = self.run(["git", "-C", repo, "-c", "credential.helper=", "-c", f"credential.helper=!{helper}",
+        _ = self.run(["env", f"PATH={path}", "git", "-C", repo, "-c", "credential.helper=",
+                      "-c", f"credential.helper={credential_helper(grants, DEPLOY_MODE)}",
                       "-c", "credential.useHttpPath=true", "fetch", "--quiet",
                       f"https://github.com/{source['repository']}.git", source.get("branch", "main")])
         _ = self.run(["git", "-C", repo, "checkout", "--quiet", "--force", "--detach", "FETCH_HEAD"])
         return self.run(["git", "-C", repo, "rev-parse", "HEAD"])
 
-    def build(self, release: Path) -> None:
-        """Stage the release from the checkout and render its units with its own Praxis."""
+    def source(self) -> tuple[Path, Release]:
+        """The fetched configuration file and the Praxis pin it declares: what a release is built from.
+        Only the pin is read from it (`host.pin`); where it is, and every other fact this run uses,
+        comes from the running configuration."""
         from praxis import host
         source = self.spec["source"]
         config = Path(source["checkout"]) / source["config"]
+        return config, host.pin(config)
+
+    def build(self, release: Path, config: Path, pin: Release) -> None:
+        """Stage the release from the checkout and render its units with its own Praxis."""
         staged = release.with_name(release.name + ".new")
         shutil.rmtree(staged, ignore_errors=True)
-        _ = shutil.copytree(config.parent, staged / "config")
-        (staged / "venv").symlink_to(self.venv(section(host.load(config))["release"]))
+        _ = shutil.copytree(config.parent, staged / "config", ignore=ignored)
+        (staged / "venv").symlink_to(self.venv(pin))
         _ = self.run([*self.praxis(staged), "deploy", "--render", str(staged / "systemd")])
         _ = staged.rename(release)
 
@@ -410,8 +472,9 @@ class Deployer:
         _ = self.run(["systemctl", "restart", WORKER])
         _ = self.run(["systemctl", "start", *TIMERS])
 
-    def live(self, release: Path) -> str:
-        """The worker's main process, observed now on `release`: systemd reports the unit active,
+    def live(self, release: Path) -> tuple[str, str]:
+        """The worker's main process and the `praxis-sweep` version its health names (`unknown`
+        when the report names none), observed now on `release`: systemd reports the unit active,
         and the running release's `praxis health --ready` exits 0 for that process's generation: its
         `pid` is the unit's MainPID, so the liveness and the started slots it found were written by
         this activation's serve and its workers, never by an earlier one. Readiness, not progress: a
@@ -425,23 +488,24 @@ class Deployer:
         try:
             state = json.loads(report)
             generation, running = str(state["pid"]), state["release"]
-        except (ValueError, KeyError, TypeError):
-            generation = running = None
+            version = state.get("version")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            generation = running = version = None
         if generation != pid:
             raise CommandFailed(WORKER, 1, f"health is for generation {generation}, not main PID {pid}")
         expected = str(release.resolve() / "config" / Path(self.spec["source"]["config"]).name)
         if running != expected:
             raise StaleRelease(WORKER, 1, f"the worker runs {running}, not {expected}")
-        return pid
+        return pid, version if isinstance(version, str) and version else "unknown"
 
     def health(self, release: Path) -> None:
         """The restarted worker is live on `release`, and still on the same main process after the
         window."""
         window = self.spec.get("health_seconds", 120)
         self.sleep(window)
-        first = self.live(release)
+        first, _ = self.live(release)
         self.sleep(window)
-        if self.live(release) != first:
+        if self.live(release)[0] != first:
             raise CommandFailed(WORKER, 1, "the worker restarted during the health window")
 
     def restore(self, record: Activation) -> list[str]:
@@ -472,13 +536,28 @@ class Deployer:
         return errors
 
     def prune(self) -> None:
-        """Remove every release and virtualenv the links no longer name; called only with no
-        activation record open, so neither side of an activation is ever removed."""
+        """Remove every release and virtualenv the links no longer name, whatever the release's name
+        (one named by commit before releases were content-addressed included), except a held
+        release's digest: the same content can return, and its mark keeps it from activating
+        again. Called only with no activation record open, so neither side of an activation is ever
+        removed."""
         root = Path(self.spec["root"])
         keep = {release for release in (linked(root / "current"), linked(root / "previous")) if release}
         for old in (root / "releases").iterdir():
-            if old not in keep:
-                shutil.rmtree(old)
+            if old in keep:
+                continue
+            if len(old.name) == DIGEST_LENGTH and (old / ".held").exists():
+                # Only the mark is kept: its venv is pruned below, so a release whose hold is
+                # cleared is incomplete and `deploy` builds it again (`complete`).
+                for entry in old.iterdir():
+                    if entry.name == ".held":
+                        continue
+                    if entry.is_symlink() or not entry.is_dir():
+                        entry.unlink()
+                    else:
+                        shutil.rmtree(entry)
+                continue
+            shutil.rmtree(old)
         venvs = {(release / "venv").resolve() for release in keep}
         for old in (root / "venvs").iterdir():
             if old not in venvs:
@@ -487,36 +566,52 @@ class Deployer:
     def deploy(self) -> tuple[str, str]:
         """One reconciliation to the fetched head: the envelope status and summary. An open
         activation record is settled first; it never ends the run, which then reconciles to the
-        head. The one `ok` is returned only for the worker observed live on the head's release."""
+        head. With nothing to activate, an inactive or failed worker is started (`started`) and
+        proven healthy. The one `ok` is returned only for the worker observed live on the head's
+        release."""
         commit = self.fetch()
         root = Path(self.spec["root"])
         if (open_record := Activation.read(root)) is not None:
-            self.log("activation", "recover", commit=open_record.target.name,
+            self.log("activation", "recover", commit=commit, release=open_record.target.name,
                      started_at=open_record.started_at,
                      origin=open_record.origin.name if open_record.origin else None)
             _ = self.settle(open_record)
             if Activation.read(root) is not None:
                 return "error", (f"activation of {open_record.target.name[:12]} still open: "
                                  f"rollback incomplete")
-        release = root / "releases" / commit
+        config, pin = self.source()
+        release = root / "releases" / digest(config.parent, pin)
+        head = f"{commit[:12]} (release {release.name[:12]})"
         if (release / ".held").exists():
-            self.log("release", "held", commit=commit)
-            return "error", f"{commit[:12]} held after a failed activation"
+            self.log("release", "held", commit=commit, release=release.name)
+            return "error", f"{head} held after a failed activation"
         if (current := linked(root / "current")) != release:
-            if not release.exists():
-                self.build(release)
+            if not complete(release):
+                shutil.rmtree(release, ignore_errors=True)
+                self.build(release, config, pin)
             self.qualify(release)
             record = Activation(release, current, linked(root / "previous"),
                                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
             record.write(root)
-            self.log("activation", "begin", commit=commit, origin=current.name if current else None)
+            self.log("activation", "begin", commit=commit, release=release.name,
+                     origin=current.name if current else None)
             if not self.settle(record):
-                return "error", f"{commit[:12]} failed activation and is held" + (
+                return "error", f"{head} failed activation and is held" + (
                     "; rollback incomplete" if Activation.read(root) is not None else "")
-        _ = self.live(release)  # the head's release, its worker live: the only success
+        elif (state := self.run(["systemctl", "show", WORKER, "-p", "ActiveState", "--value"])) in STOPPED:
+            # Nothing to activate, yet the worker is down: a stop job (a `Requires=` dependency
+            # restarted, an operator's stop) that `Restart=` never undoes. Started once, then held
+            # to the activation's health proof; a failed unit's cause stays in its journal.
+            _ = self.run(["systemctl", "start", WORKER])
+            self.started = state
+            self.log("worker", "started", commit=commit, release=release.name, reason=state)
+            self.health(release)
+        # The head's release, its worker live: the only success. The envelope names the version
+        # that release's own Praxis reports, so the console shows which release is live.
+        _, version = self.live(release)
         self.prune()
-        self.log("release", "running", commit=commit)
-        return "ok", f"{commit[:12]} running"
+        self.log("release", "running", commit=commit, release=release.name, version=version)
+        return "ok", f"{head} running praxis-sweep {version}"
 
     def settle(self, record: Activation) -> bool:
         """Carry an open record to a consistent host and report whether its target is active: link
@@ -525,19 +620,19 @@ class Deployer:
         once that rollback is complete, so an incomplete one is retried by the next run. Never the
         run's result: that is `deploy`'s, against the head it fetched."""
         root, release = Path(self.spec["root"]), record.target
-        commit = release.name
+        name = release.name
         if not (release / ".held").exists():
             try:
                 point(root / "previous", record.origin)
                 point(root / "current", release)
-                self.log("swap", "ok", commit=commit, previous=record.origin.name if record.origin else None)
+                self.log("swap", "ok", release=name, previous=record.origin.name if record.origin else None)
                 self.activate(release)
                 self.health(release)
             except (CommandFailed, OSError) as failure:
-                self.log("activate", "failed", commit=commit, reason=failure_summary(failure))
+                self.log("activate", "failed", release=name, reason=failure_summary(failure))
             else:
                 Activation.close(root)
-                self.log("activate", "ok", commit=commit)
+                self.log("activate", "ok", release=name)
                 return True
         if not self.restore(record):
             Activation.close(root)
@@ -566,5 +661,5 @@ def main(config: HostConfigSpec, *, render: Path | None, publish: Publish | None
             deployer.log("deploy", "failed", reason=failure_summary(failure))
             summary = f"deploy failed: {type(failure).__name__}"
         finally:
-            (publish or publisher(config))(status, summary)
+            (publish or publisher(config))(status, summary, deployer.started)
     return 0 if status == "ok" else 1

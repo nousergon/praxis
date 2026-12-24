@@ -36,19 +36,16 @@ def commands(command: list[str]) -> dict[str, list[str]]:
     return dict.fromkeys(("budget", "draft", "review", "check", "land", "state"), command)
 
 
-def test_github_push_refusal_is_a_counted_draft_failure() -> None:
-    detail = "CommandFailed: git exited 1: ! [remote rejected] HEAD -> draft (workflow permission)"
-    failure = StepFailure(failure=detail).model_dump_json()
-    adapter = CommandAdapters(commands([sys.executable, "-c", f"print({failure!r}); raise SystemExit(1)"]), 5)
-    assert adapter.invoke("draft", {}) == {
-        "drafted": False, "pushed": False, "reason": "draft branch push rejected by GitHub: " + detail,
-    }
-    with pytest.raises(CommandFailed):
-        adapter.invoke("check", {})
-    failure = StepFailure(failure="CommandFailed: git exited 128: could not read Username").model_dump_json()
-    adapter.commands["draft"] = [sys.executable, "-c", f"print({failure!r}); raise SystemExit(128)"]
-    with pytest.raises(CommandFailed):
-        adapter.invoke("draft", {})
+def test_a_failed_draft_child_is_a_chain_error_whatever_git_said() -> None:
+    """The parent never reads a draft child's Git text: whether a push failed for the draft or the
+    runner is the draft step's own decision (`adapters.GitAdapters.draft`, `process.runner_fault`)."""
+    for detail in ("CommandFailed: git exited 1: ! [remote rejected] HEAD -> draft (workflow permission)",
+                   "CommandFailed: git exited 128: could not read Username"):
+        failure = StepFailure(failure=detail).model_dump_json()
+        child = [sys.executable, "-c", f"print({failure!r}); raise SystemExit(1)"]
+        adapter = CommandAdapters(commands(child), 5)
+        with pytest.raises(CommandFailed):
+            adapter.invoke("draft", {})
 
 
 def test_native_file_child_uses_the_configured_tracker_write_token(
@@ -155,7 +152,7 @@ runpy.run_module("praxis.adapters", run_name="__main__")
         token, TRACKER, unexpected_transport)) == 0
 
 
-def test_land_refreshes_policy_and_state_refuses_missing_classification(
+def test_land_refreshes_policy_and_state_reads_a_recovered_landing_from_github(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     allowed = False
@@ -178,11 +175,9 @@ def test_land_refreshes_policy_and_state_refuses_missing_classification(
     allowed = True
     assert adapter.invoke("land", {"repo": REPO}) == {"pending_merge": True}
     assert adapter.invoke("state", {"repo": REPO, "branch": "example", "target": "main"}) == {}
+    # A landing recovered without its classification is read from GitHub like any other: its
+    # receipt records no red lines, so the route's state step never hands it to GitHub's merge.
     pending: dict[str, Any] = {"repo": REPO, "pull": 1, "item": {"repo": TRACKER, "issue": 7}}
-    assert adapter.invoke("state", pending) == {
-        "state": "unknown", "reason": "queue landing recovered without its classification",
-    }
-    pending["reviewed_red_line"] = False
     assert adapter.invoke("state", pending) == {"state": "open"}
     closed = True
     assert adapter.invoke("state", pending) == {"state": "merged"}

@@ -15,7 +15,7 @@ import pytest
 from adapter_support import Repository, payload
 from adapter_support import repository as repository
 from test_runner import MODELS, Adapters
-from test_runner_ledger import issue
+from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.chat import MAX_BODY_BYTES, ChatClient, RequestTooLarge, answer, wire_messages
@@ -222,7 +222,7 @@ def test_a_chat_model_drafts_through_the_shared_tool_loop(
     assert draft(client, tmp_path, {"run_id": "r1", "specification": {"files": ["a.txt"]}}, "task",
                  checks=lambda: "", has_changes=lambda: True, deadline=float("inf")) == ""
     assert (tmp_path / "a.txt").read_text() == "new"
-    tools = ["read_file", "write_file", "edit_file", "run_checks"]
+    tools = ["read_file", "write_file", "edit_file", "delete_file", "run_checks"]
     assert [t["function"]["name"] for t in sent[0]["tools"]] == tools
     assert sent[1]["messages"][-1] == {"role": "tool", "tool_call_id": "w", "content": "written"}
     finals = [e for e in events if e["status"] != "started"]
@@ -260,7 +260,7 @@ def test_probe_reports_the_stop_and_sends_nothing_while_stopped(ledger: Ledger) 
             return super().invoke(step, payload)
 
     adapters = Probed()
-    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS)
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
     assert probe(runner, "codex", True) == {
         "model": "codex", "route": "resolved", "sent": True, "stop": "allowed", "ok": True}
     report = probe(runner, "gemini", True)
@@ -561,7 +561,7 @@ def test_every_step_carries_the_admitted_headroom(ledger: Ledger) -> None:
             seen.append((step, payload.get("spend_left_usd")))
             return super().invoke(step, payload)
 
-    runner = Runner(ledger, Seen(), lease_seconds=60, models=MODELS)
+    runner = Runner(ledger, Seen(), lease_seconds=60, models=MODELS, admission=READY)
     runner.spend_left = {"gemini": 0.2}
     runner.invoke("budget", {"lane": "codex", "models": ["codex"]})
     assert seen == [("budget", {"gemini": 0.2})]
@@ -579,7 +579,8 @@ class Canaried(Adapters):
 def test_a_runner_with_an_item_claims_only_that_item(ledger: Ledger) -> None:
     ledger.admit(issue(1))
     ledger.admit(issue(2))
-    runner = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, item="example/project#2")
+    runner = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, item="example/project#2",
+                    admission=READY)
     assert runner.once() == "landed"
     assert ledger.get("example/project", 1)["stage"] == "ready"
     assert ledger.get("example/project", 2)["stage"] == "landed"
@@ -589,7 +590,8 @@ def test_a_canary_sends_a_probe_then_lands_its_one_item(ledger: Ledger) -> None:
     ledger.admit(issue(1))
     ledger.admit(issue(2))
     adapters = Canaried()
-    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, item="example/project#2")
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, item="example/project#2",
+                    admission=READY)
     report = canary(runner, "codex")
     assert (report["canary"], report["ok"], report["sent"]) == ("landed", True, True)
     assert ("probe", True) in adapters.effects and ledger.get("example/project", 1)["stage"] == "ready"
@@ -599,7 +601,7 @@ def test_a_canary_whose_probe_is_stopped_claims_nothing(ledger: Ledger) -> None:
     ledger.admit(issue(1))
     adapters = Canaried()
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, reviewers=["gemini"],
-                    item="example/project#1")
+                    item="example/project#1", admission=READY)
     report = canary(runner, "gemini")
     assert report["canary"] == "not run: probe --send failed" and report["ok"] is False
     assert ("probe", False) in adapters.effects and "draft" not in adapters.effects
