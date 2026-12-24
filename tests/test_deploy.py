@@ -343,3 +343,18 @@ def test_a_worker_cap_also_set_in_the_service_map_is_refused(tmp_path: Path, dir
         _ = validated(HOST_CONFIG, fake.document)
     fake.systemd["caps"] = {"deploy": CAPS["deploy"]}  # only the worker has a service map
     assert f"{directive}=4G" in fake.units()[deploy.WORKER]
+
+
+@pytest.mark.parametrize("unreadable", ["serve.json", "workers/1.json"])
+def test_in_use_refuses_on_an_unreadable_record_so_the_deployer_prunes_nothing(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], unreadable: str) -> None:
+    """A record it could not read was skipped, so the list looked whole and prune could remove a
+    release a slot still read."""
+    state = tmp_path / "state"
+    (state / "workers").mkdir(parents=True)
+    path = write(tmp_path, {**CONFIG, "state_root": str(state)})
+    _ = (state / "serve.json").write_text(json.dumps({"pid": os.getpid(), "release": "/r/new/config/c.yaml"}))
+    _ = (state / unreadable).write_text("{not json")
+    assert host.main(["--config", str(path), "in-use"]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and "in-use" in err

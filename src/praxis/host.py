@@ -1181,17 +1181,23 @@ def prune(config: HostConfigSpec, slots: Iterable[int]) -> None:
 def in_use(config: HostConfigSpec) -> set[Path]:
     """The release directories whose configuration a running worker process reads: serve's file
     and each running slot's. After a reload a slot runs its item in hand from the file it started
-    with, so a deploy prunes none of these (`praxis in-use`, the shared deployer's `deploy.reload.in_use`)."""
+    with, so a deploy prunes none of these (`praxis in-use`, the shared deployer's `deploy.reload.in_use`).
+    A record that exists but cannot be read raises: a partial list would let prune remove a release
+    a slot still reads, and the deployer prunes nothing when this fails. A record removed while it
+    is read was a stopped process's."""
     files: list[object] = []
-    with suppress(OSError, ValueError, AttributeError):
-        written = json.loads(serve_record(config).read_text())
-        if running(written.get("pid")):
-            files.append(written.get("release"))
-    for entry in worker_records(config).glob("*.json"):
-        with suppress(OSError, ValueError, AttributeError):
-            slot = json.loads(entry.read_text())
-            if running(slot.get("pid")):
-                files.append(slot.get("release"))
+    for path in (serve_record(config), *sorted(worker_records(config).glob("*.json"))):
+        try:
+            written = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as unreadable:
+            raise ValueError(f"{path.name}: unreadable record") from unreadable
+        if not isinstance(written, dict):
+            raise ValueError(f"{path.name}: unreadable record")  # noqa: TRY004 - one refusal for both
+        record = cast(dict[str, Any], written)
+        if running(record.get("pid")):
+            files.append(record.get("release"))
     # `<release>/config/<file>`: the release is two levels up.
     return {Path(file).parent.parent for file in files if isinstance(file, str) and file}
 
@@ -1206,16 +1212,20 @@ def fresh(at: object, now: float, limit: float) -> bool:
 def slot_view(config: HostConfigSpec, slot: dict[str, Any], serve: int, now: float,
               window: float) -> dict[str, Any]:
     """One configured slot judged for serve generation `serve`: `started` (its worker of this
-    generation runs) and `passed` (it completed a pass inside the window). A record of another
-    generation or lane is no record."""
+    generation runs) and `passed` (it completed a pass of this lane inside the window). A record of
+    another generation is no record. One of this generation on another lane is a slot a reload moved
+    while it finished its item in hand (`Slot.take` moves it at its next claim): it is started, so a
+    deploy's readiness never rolls back a reload serve took, but its passes are not this lane's
+    (`lane_pending` names the lane it still runs)."""
     entry: dict[str, Any] = {}
     with suppress(OSError, ValueError):
         entry = json.loads((worker_records(config) / f"{slot['slot']}.json").read_text())
-    if entry.get("serve") != serve or entry.get("lane") != slot["lane"]:
+    if entry.get("serve") != serve:
         entry = {}
-    passed_at = entry.get("passed_at")
+    pending = entry.get("lane") if entry and entry.get("lane") != slot["lane"] else None
+    passed_at = None if pending else entry.get("passed_at")
     return {**slot, "pid": entry.get("pid"), "passed_at": passed_at, "started": running(entry.get("pid")),
-            "passed": fresh(passed_at, now, window)}
+            "passed": fresh(passed_at, now, window), "lane_pending": pending}
 
 
 def age(at: object, now: float) -> str:
@@ -1858,7 +1868,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                           "reason": plan.refusal}))
         return 0 if plan.refusal is None else 1
     if args.step == "in-use":
-        sys.stdout.write("".join(f"{release}\n" for release in sorted(in_use(load(path)))))
+        try:
+            using = in_use(load(path))
+        except (OSError, ValueError) as unknown:  # a partial list is no answer: the deployer prunes nothing
+            print(json.dumps({"step": args.step, "error": failure_summary(unknown)}), file=sys.stderr)
+            return 1
+        sys.stdout.write("".join(f"{release}\n" for release in sorted(using)))
         return 0
     if args.step == "serve":
         signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())

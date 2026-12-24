@@ -1665,6 +1665,26 @@ def test_ready_passes_on_a_fresh_start_while_progress_health_fails_until_the_fir
     assert host.health(config, now=now)["healthy"]
 
 
+def test_a_slot_a_reload_moved_while_it_finishes_its_item_is_ready_but_owes_its_new_lanes_pass(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reload that changed `runner.slots` moved a slot to another lane while it ran an item; its
+    record keeps the old lane until its next claim. Readiness read that record as no worker, so the
+    deployer rolled back and held a release serve had taken, whenever the item outlasted the health
+    window."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    now = written["at"]
+    pid = next(FakeSlot.pids)
+    FakeSlot.live.add(pid)
+    host.slot_record(config, slot=0, lane="old-lane", serve=os.getpid(), pid=pid, passed=True, now=now)
+    ready = host.health(config, now=now, ready=True)
+    assert ready["healthy"] and ready["slots"][0]["lane_pending"] == "old-lane"
+    progress = host.health(config, now=now)
+    assert not progress["healthy"] and not progress["slots"][0]["passed"]
+    host.slot_record(config, slot=0, lane="old-lane", serve=next(FakeSlot.pids), pid=pid, passed=True,
+                     now=now)
+    assert not host.health(config, now=now, ready=True)["healthy"]  # another generation's is no record
+
+
 def test_restart_churn_of_a_slot_with_no_completed_pass_suppresses_the_heartbeat_after_one_progress_window(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Each replacement worker once opened a fresh grace window, so a slot restarting forever kept
