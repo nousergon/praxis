@@ -188,8 +188,8 @@ def test_the_published_history_misses_a_decision_or_carries_a_lease(ledger: Ledg
     text = store.files[f"{STORE}history.jsonl"].decode()
     assert claim.token and claim.token not in text
     rows = [json.loads(line) for line in text.split("\n") if line]
-    kept = [[{k: v for k, v in step.items() if k != "run"} for step in ledger.get("example/project", n)["history"]]
-            for n in (1, 2)]
+    stored = [ledger.get("example/project", n)["history"] for n in (1, 2)]
+    kept = [[{k: v for k, v in step.items() if k != "run"} for step in steps] for steps in stored]
     assert [(row["issue"], row["history"]) for row in rows] == [(1, kept[0]), (2, kept[1])]
     assert not {"receipt", "claim_token", "holder", "lease_until"} & rows[0].keys()
 
