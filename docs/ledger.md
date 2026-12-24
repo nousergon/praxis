@@ -131,8 +131,13 @@ item's specification or the operator's configuration:
 - A review step in which no reviewer gave a valid verdict (each unreachable, failed, off the
   findings contract, or refuted by its own named test) is never a review round: the item goes back
   to ready uncounted, as a runner fault, with each reviewer's reason and the counts under
-  `invalid_verdicts` in its history. `review_unavailable` is only on rows written before
-  2026-12-24, when such a step was counted.
+  `invalid_verdicts` in its history, and a `review_retry` entry naming its pushed draft (head,
+  branch, base, target, drafter family, gated tests) and how many such steps in a row it has had at
+  that head. The next claim reads it (`Claim.review_retry`, ended by any later entry but the claim)
+  and reviews that head again under the drafter's family, with no new draft; a branch that no longer
+  holds the head is drafted anew. After `run.REVIEW_FAULT_LIMIT` (3) such steps in a row at one head
+  the item is parked for a person as `review_unavailable`, paged by `item-parked`, and never counted
+  against the item or its drafter.
 
 - `merge_conflicted`: GitHub reported the waiting pull request unmergeable with its base
   (`mergeable` false or `mergeable_state` dirty; null is not yet computed and waits), open or

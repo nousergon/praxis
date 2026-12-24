@@ -30,7 +30,7 @@ from praxis.adapters import (
 from praxis.credit import CreditClient
 from praxis.ledger import Ledger
 from praxis.models import Transport
-from praxis.process import STDOUT_BYTES
+from praxis.process import STDOUT_BYTES, CommandFailed
 from praxis.records import (
     LINE_MAX,
     REVIEW_VERDICT_SCHEMA,
@@ -658,3 +658,20 @@ def test_a_finding_on_a_test_file_without_a_reproduce_node_is_refused() -> None:
     assert [p for p in ("tests/data/x.json", "pkg/test_a.py", "pkg/a_test.py", "pkg/conftest.py",
                         "src/tests.py", "src/testing.py", "docs/tests/a.md") if is_test_code(p)] == [
         "tests/data/x.json", "pkg/test_a.py", "pkg/a_test.py", "pkg/conftest.py"]
+
+
+def test_a_review_retry_checks_out_the_pushed_draft_without_a_model_call(repository: Repository) -> None:
+    """A review step with no valid verdict leaves its pushed draft (`run.ReviewUnavailable.retry`): the
+    next claim's draft step checks out that head again and calls no model. A branch that no longer
+    holds the head is drafted anew."""
+    adapter, _, _ = repository
+    first = payload()
+    drafted = adapter.invoke("draft", first)
+    adapter.invoke("release", {"repo": first["repo"], "claim": first["claim"]})
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
+    retry = {key: drafted[key] for key in ("head", "branch", "base", "target", "family")}
+    resumed = adapter.invoke("draft", {**payload(), "claim": "retry-claim", "review_retry": retry})
+    assert resumed == {**retry, "gated_tests": []}
+    with pytest.raises(CommandFailed, match="exited 3"):  # The drafter was called.
+        adapter.invoke("draft", {**payload(), "claim": "moved-claim",
+                                 "review_retry": {**retry, "head": "b" * 40}})

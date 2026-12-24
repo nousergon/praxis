@@ -1232,6 +1232,26 @@ class GitAdapters:
                 "family": adoption["author_family"], "base": self.git(tree, "merge-base", base, head),
                 "target": target}
 
+    def resume(self, payload: dict[str, Any], retry: dict[str, Any]) -> dict[str, Any] | None:
+        """The pushed draft whose last review step gave no valid verdict (`run.ReviewUnavailable`),
+        checked out again at its recorded head for review, with no model call; None, so it is drafted
+        anew, when its branch no longer holds that head."""
+        head, branch = retry.get("head"), retry.get("branch")
+        if not isinstance(head, str) or not SHA.fullmatch(head) or not isinstance(branch, str) \
+                or not branch.startswith("praxis/"):
+            return None
+        repo, tree = self.context(payload)
+        if tree.exists():
+            raise Refusal("claim worktree already exists; inspect it before retry")
+        ref = f"refs/heads/{branch}"
+        if self.git(repo, "ls-remote", "origin", ref).split()[:1] != [head]:
+            return None
+        self.git(repo, "fetch", "origin", ref)
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        self.git(repo, "worktree", "add", "--detach", str(tree), head)
+        return {"head": head, "branch": branch, "base": retry.get("base"), "target": retry.get("target"),
+                "family": retry.get("family"), "gated_tests": retry.get("gated_tests") or []}
+
     def draft(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Every drafter, one contract: the model drafts, the runner commits and runs the route's
         landing gate, and only a green draft is pushed. A drafter that can continue (the tool loop)
@@ -1261,6 +1281,8 @@ class GitAdapters:
         self.cutoff, self.at = self.deadline, "fetch"
         if adoption := payload["specification"].get("adopt"):
             return self.adopt(payload, adoption)
+        if _is_dict(retry := payload.get("review_retry")) and (resumed := self.resume(payload, retry)):
+            return resumed
         name = payload["lane"]
         spec = self.models[name]
         job = str(payload.get("job") or "")

@@ -856,18 +856,65 @@ def test_a_refusal_off_the_closed_set_counts_as_contract_refused(ledger: Ledger)
     assert invalid == {"contract_refused": 1}
 
 
-@pytest.mark.reason("review_unavailable")
-def test_a_review_unavailable_row_written_before_the_hold_still_retries(ledger: Ledger) -> None:
-    """Rows written before 2026-12-24 recorded a review with no valid verdict as `review_unavailable`;
-    such a row still routes by its code and is requeued for another draft."""
+class Unanswered(Adapters):
+    """A reviewer that answers no valid verdict for its first `faults` review steps (each off the
+    findings contract), then `verdict`; each draft step's `review_retry`, as the runner sent it."""
+
+    def __init__(self, faults: int, verdict: str = "pass") -> None:
+        super().__init__(verdict)
+        self.faults = faults
+        self.retries: list[Any] = []
+
+    def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if step == "draft":
+            self.retries.append(payload.get("review_retry"))
+        if step == "review" and self.faults:
+            self.faults -= 1
+            self.effects.append(step)
+            return {"head": HEAD, "family": "anthropic",
+                    "invalid_verdict": {"code": "contract_refused", "detail": "review verdict refused: x"}}
+        return super().invoke(step, payload)
+
+
+def test_a_review_fault_retries_the_review_not_the_draft(ledger: Ledger) -> None:
+    """PR #199 review: a review step with no valid verdict went back to ready uncounted, and the next
+    claim paid for a new draft though nothing about the reviewer changed. The step records its pushed
+    draft (`Ledger.unclaim`'s `review_retry`): the next claim reviews that head again, under its own
+    drafter's family, with no new draft (`adapters.GitAdapters.resume`)."""
     ledger.admit(issue(complexity="mid"))
-    claim = ledger.claim(60, complexities=("mid",), lane="codex", visibilities=("public", "private"))
-    assert claim is not None
-    ledger.advance(claim, "needs_fix", reason="review could not produce a verdict",
-                   reason_code="review_unavailable")
-    assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "review_unavailable"
-    assert code("review could not produce a verdict") == "review_unavailable"
-    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+    adapters = Unanswered(faults=1)
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
+    assert runner.once() == "setup_hold"
+    retry: dict[str, Any] = {"head": HEAD, "branch": "work/example", "base": "", "target": "stage",
+                             "gated_tests": [], "family": "openai", "faults": 1}
+    assert ledger.get("example/project", 1)["history"][-1]["review_retry"] == retry
+    assert runner.once() == "landed"
+    assert adapters.retries == [None, retry]
+    row = ledger.get("example/project", 1)
+    assert row["reviewed_sha"] == HEAD and not any("review_retry" in h for h in row["history"][-5:])
+
+
+@pytest.mark.reason("review_unavailable")
+def test_repeated_review_faults_park_the_item_without_a_new_draft(ledger: Ledger) -> None:
+    """The backstop (`run.REVIEW_FAULT_LIMIT`): review steps that keep giving no valid verdict at one
+    head park the item for a person (`review_unavailable`, paged by the item-parked alert) with the
+    reviewers' evidence, after one draft and no other; never counted against the item or its drafter."""
+    from praxis.ledger import COUNTED, FAILURES
+    from praxis.metrics import needs_fix_key
+    from praxis.run import REVIEW_FAULT_LIMIT
+    ledger.admit(issue(complexity="mid"))
+    adapters = Unanswered(faults=REVIEW_FAULT_LIMIT)
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
+    assert [runner.once() for _ in range(REVIEW_FAULT_LIMIT)] == ["setup_hold"] * 2 + ["needs_fix"]
+    assert adapters.retries[0] is None and [r["faults"] for r in adapters.retries[1:]] == [1, 2]
+    assert adapters.effects.count("review") == REVIEW_FAULT_LIMIT
+    row = ledger.get("example/project", 1)
+    event = row["history"][-1]
+    assert event["reason_code"] == needs_fix_key(row["reason"]) == "review_unavailable"
+    assert event["evidence"]["review_retry"]["faults"] == REVIEW_FAULT_LIMIT
+    assert event["evidence"]["invalid_verdicts"] == {"contract_refused": 1}
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
+    assert ledger.execute("SELECT " + FAILURES + " AS f FROM praxis.issue_ledger", COUNTED)[0]["f"] == []
 
 
 def test_daily_metrics_come_from_terminal_records(ledger: Ledger) -> None:
