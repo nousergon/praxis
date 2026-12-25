@@ -84,6 +84,90 @@ def test_a_draft_missing_a_named_test_is_red_before_the_landing_gate_runs(
     assert adapter.gated_tests == []
 
 
+#: A failed review round as the ledger keeps it (`Claim.review_failures`): one finding, its test given.
+NAMED_FINDING: dict[str, Any] = {
+    "message": "an empty input totals one", "trigger": "an empty input", "wrong_result": "total 1, not 0",
+    "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1}],
+    "test": "test_an_empty_input_totals_zero"}
+
+
+def test_a_redraft_without_the_test_named_for_a_review_finding_is_refused(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25: a redraft failed review on the defect the round before had named, until the item's
+    review rounds ran out. Each finding's named test is a required test of the next draft, refused
+    by the named-test check before the landing gate runs."""
+    adapter, _, remote = repository
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests missing: test_an_empty_input_totals_zero")
+    assert result["pushed"] is False and gates == []
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+@pytest.mark.parametrize(("finding", "name"), [
+    (NAMED_FINDING, "test_an_empty_input_totals_zero"),
+    ({**{k: v for k, v in NAMED_FINDING.items() if k != "test"}, "ruleId": "Empty-Input"},
+     "test_review_empty_input")])
+def test_a_redraft_is_told_the_test_each_review_finding_names_and_lands_with_it(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, finding: dict[str, Any], name: str,
+) -> None:
+    """The drafter is told each required name, the reviewer's own or one derived from the finding's
+    identifier; a draft that defines it reaches the landing gate."""
+    adapter, _, _ = repository
+    p = payload()
+    p["specification"]["files"] = ["example.txt", "tests/test_example.py"]
+    p["review_failures"] = [{"verdict": "findings", "findings": [finding]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
+        "Path('example.txt').write_text('after\\n'); Path('tests').mkdir(exist_ok=True); "
+        f"Path('tests/test_example.py').write_text('def {name}(): pass\\n') if {name!r} in prompt else None")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result
+    assert gates == [result["head"]]
+
+
+def test_a_review_finding_that_names_no_test_does_not_block_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    """A finding with no test name and no identifier fails open, alone: the draft reaches the landing
+    gate, and the drafter logs how many findings named no test."""
+    adapter, _, _ = repository
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [
+        {k: v for k, v in NAMED_FINDING.items() if k != "test"}]}]
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result and gates == [result["head"]]
+    logged = [json.loads(line) for line in capfd.readouterr().err.splitlines() if line.startswith("{")]
+    assert any(line.get("step") == "review_finding_unnamed" for line in logged)
+
+
 @pytest.mark.parametrize("defined_at", ["draft", "base", "repair"])
 def test_a_draft_that_defines_every_named_test_reaches_the_landing_gate(
     repository: Repository, monkeypatch: pytest.MonkeyPatch, defined_at: str,

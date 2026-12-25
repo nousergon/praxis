@@ -52,7 +52,7 @@ from praxis.github import (
 )
 from praxis.github import Transport as GitHubTransport
 from praxis.issue_spec import landing_route, named_tests, readiness
-from praxis.ledger import RUNNER_FAILED, SHA, THROTTLED_DEADLINE, code, throttle_uncounted
+from praxis.ledger import RUNNER_FAILED, SHA, THROTTLED_DEADLINE, code, finding_tests, throttle_uncounted
 from praxis.models import Meter, Transport, table
 from praxis.process import (
     CLOSING_SECONDS,
@@ -210,6 +210,9 @@ CHANGE = ("If you change files, your whole final answer is one JSON object, noth
           + "The rubric:\n"
           + "".join(f"- {line.id} {line.title}. {line.text}\n" for line in review_rubric.LINES))
 #: The reviewer's view of the listed files a draft left unchanged: each with the drafter's reason.
+#: The tests earlier review rounds' findings named, which this draft had to define (`finding_brief`).
+NAMED_FINDINGS = ("Regression tests earlier review rounds named, which this draft defines; when a finding "
+                  "repeats one of their defects, give its name again as the finding's test:\n")
 UNTOUCHED_REVIEW = ("Listed files this diff leaves unchanged, each with the drafter's stated reason; a "
                     "reason that does not hold under the acceptance is a finding: ")
 #: Why a prose `NO-CHANGE: done` line closes nothing.
@@ -258,6 +261,9 @@ SEND_BACK = ("\nYour previous session's changes are in this worktree, and the ru
 EARLIER = ("An earlier draft of this issue failed; its changes are not in this worktree. Fix the cause; "
            "do not repeat it. Each failure, as its code and evidence:\n")
 FAILURE_CHARS = 1500
+FINDING_TESTS = ("Each earlier review finding names a regression test. Add each as a def with exactly "
+                 "this name in a test file, failing on the defect the finding describes and passing "
+                 "once it is fixed; the landing gate refuses a draft that lacks one:\n")
 #: An agent job (`ledger.Claim.job`): an item stopped for an agent, briefed with its stop instead of
 #: the implementation task. It changes no file. It closes the issue through a typed done claim
 #: (NO_CHANGE), or proposes replacement issues (PROPOSAL) that a reviewer of another family
@@ -1229,6 +1235,21 @@ class GitAdapters:
         return bullets(EARLIER, [f"failed {reason} (evidence withheld from a public-only model: {why})"
                                  for reason, _ in reasons])
 
+    def finding_brief(self, name: str, payload: dict[str, Any]) -> str:
+        """The tests the earlier review rounds' findings require of this draft (`ledger.finding_tests`,
+        FINDING_TESTS), which the landing gate refuses a draft without (`draft_checks`). A finding
+        that names no test fails open, alone, and its count is logged. A public-only model gets the
+        names only when they pass the publication check; the gate's red line names them either way
+        (`shown`)."""
+        names, unnamed = finding_tests(payload.get("review_failures"))
+        if unnamed:
+            log(str(payload.get("run_id", "")), "review_finding_unnamed",
+                f"{unnamed} review finding(s) name no test; not required", "praxis-draft")
+        note = bullets(FINDING_TESTS, names)
+        if not note or "private" in self.models[name]["visibility"] or not (why := sent(note, self.config)):
+            return note
+        return f"{FINDING_TESTS}- (names withheld from a public-only model: {why})\n"
+
     def rejected_changes(self, name: str, repo: Path, base: str, recorded: object) -> str:
         """Deterministic. The brief on each refused pushed draft in the item's history (REJECTED):
         its changes against the base, read with fixed Git commands in the parent repository, so a
@@ -1460,8 +1481,11 @@ class GitAdapters:
         # Base and route are the step's own, so the tree names the verdict; a reuse is counted.
         self.times.checks_reused += key in self.verdicts
         if key not in self.verdicts and not payload.get("job"):
-            required = named_tests(payload["specification"].get("acceptance") or [],
-                                   payload["specification"].get("checks") or [])
+            # The tests the issue names, then those its failed review rounds' findings name.
+            required = list(dict.fromkeys(
+                named_tests(payload["specification"].get("acceptance") or [],
+                            payload["specification"].get("checks") or [])
+                + finding_tests(payload.get("review_failures"))[0]))
             if required:
                 try:
                     definitions = self.git(tree, "grep", "-h", "-o", "-E",
@@ -1474,7 +1498,8 @@ class GitAdapters:
                 if missing := [name for name in required if name not in defined]:
                     self.verdicts[key] = (
                         f"named tests missing: {', '.join(missing)}\n"
-                        "Add each test the issue's Acceptance or Checks name as a def in a test file.",
+                        "Add each test the issue's Acceptance or Checks, or an earlier review finding, "
+                        "name as a def in a test file.",
                         None, None, [])
         if key not in self.verdicts:
             try:
@@ -1701,7 +1726,8 @@ class GitAdapters:
                       + bullets(UNPUSHABLE, list(unpushable))
                       + bullets(GATE, [gate_line(route["check"], base)])
                       + CHANGE + NO_CHANGE
-                      + self.earlier(name, failures, payload.get("review_failures")) + drafts)
+                      + self.earlier(name, failures, payload.get("review_failures"))
+                      + self.finding_brief(name, payload) + drafts)
             # A draft a busy gate stopped is resumed, not started over (`keep`), on the base as it is.
             kept = "" if job else self.kept(repo, payload)
             start = self.carried(repo, kept, base, commit_message(payload, route)) if kept else ""
@@ -2052,6 +2078,7 @@ class GitAdapters:
                   f"Head: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
                   + gate_facts(*ran)
+                  + bullets(NAMED_FINDINGS, finding_tests(payload.get("review_failures"))[0])
                   + (UNTOUCHED_REVIEW + json.dumps(left) + "\n" if _is_dict(left := payload.get("untouched"))
                      and left else "") + f"Diff:\n{diff}")
         if why := self.unreadable(name, payload["specification"], prompt):
