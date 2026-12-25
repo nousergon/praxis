@@ -39,6 +39,7 @@ from praxis.github import (
     notify_withdrawn,
     read_issue,
     tracker_closed,
+    unarmed_open,
 )
 from praxis.issue_spec import OVER_TOOL_CAP_MARK, RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.ledger import (
@@ -394,12 +395,15 @@ class CommandAdapters:
                 callbacks.tracker_transport, callbacks.tracker_repo,
                 repo=repo, pull=pull, item_tracker=str(item["repo"]), issue=int(item["issue"])):
             return {"state": "open"}
-        if answer.get("state") == "open" and item and not isinstance(answer.get("handoff"), str):
-            # An open, unmerged pull request whose tracker issue closed is withdrawn so it frees its
-            # files (`Ledger.settle_merges`); a person's handoff of it is left to that person.
+        if answer.get("state") == "open" and item:
+            # An open pull request whose tracker issue closed is withdrawn so it frees its files
+            # (`Ledger.settle_merges`), only once GitHub reports it unmerged, auto-merge off and out
+            # of the merge queue (`github.unarmed_open`): one armed or queued, by Praxis or a
+            # person, will still land, so it keeps waiting to be settled and recorded.
             why = tracker_closed(callbacks.tracker_transport, callbacks.tracker_repo,
                                  item_tracker=str(item["repo"]), issue=int(item["issue"]))
-            if why is not None:
+            if why is not None and callbacks.repo_transport is not None and unarmed_open(
+                    callbacks.repo_transport(repo), repo=repo, number=pull):
                 return {"state": "tracker_closed", "reason": why}
         return answer
 
@@ -1641,7 +1645,15 @@ class Runner:
         landing = getattr(self.adapters, "landing", None)
         if isinstance(landing, LandingCallbacks):
             for row in self.ledger.follow_ups():
-                if follow_up(landing, row):
+                # One row's failure (a transport or token error) is logged and left due; the other
+                # due rows still run this pass.
+                try:
+                    done = follow_up(landing, row)
+                except Exception as exc:  # noqa: BLE001 - retried by the next pass, never fatal.
+                    log(f"{row['repo']}#{row['issue']}", "follow_up", f"retry:{type(exc).__name__}",
+                        "praxis-tracker")
+                    continue
+                if done:
                     self.ledger.noticed(str(row["repo"]), int(row["issue"]), str(row["marker"]))
         return {**settled, **{f"landing_{key}": count for key, count in resolved.items()}}
 

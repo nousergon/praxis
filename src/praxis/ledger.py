@@ -1925,7 +1925,8 @@ class Ledger:
                 counts[state] += self._settle_merge(row, "needs_fix", why, state)
             elif state == TRACKER_CLOSED:
                 counts.setdefault(state, 0)
-                counts[state] += self._settle_merge(row, WITHDRAWN, TRACKER_CLOSED_REASON + why, state)
+                counts[state] += self._settle_merge(row, WITHDRAWN, TRACKER_CLOSED_REASON + why, state,
+                                                    withdrawn=TRACKER_CLOSED)
             elif state == "merged":
                 # A held pull request a person merged is landed with their login (`held_merged`).
                 by = status.get("merged_by")
@@ -2046,9 +2047,11 @@ class Ledger:
             AND engine=%s AND claim_token=%s""", (repo, issue, ENGINE, token))
         return found[0]["history"] if found else None
 
-    def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str) -> int:
-        """Move one pending row to its settled stage and record the reason and its run outcome."""
-        reason_code = code(why) if stage == "needs_fix" else TRACKER_CLOSED if stage == WITHDRAWN else None
+    def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str, *,
+                      withdrawn: ReasonCode | None = None) -> int:
+        """Move one pending row to its settled stage and record the reason and its run outcome: a
+        needs_fix reason's code (`code`), or the `withdrawn` code its caller withdrew it with."""
+        reason_code = code(why) if stage == "needs_fix" else withdrawn if stage == WITHDRAWN else None
         if reason_code in COUNTED_ON_REPEAT:
             history = self._history(row["repo"], row["issue"], row["claim_token"])
             reason_code = repeat_code(reason_code, history)

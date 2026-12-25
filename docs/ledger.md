@@ -175,7 +175,9 @@ current base. The first conflict spends no attempt; a repeat is recorded as `dra
 - `tracker_closed` (a withdrawal, not a needs_fix reason): the tracker issue of a pull request
   still open and unmerged at `pending_merge` was closed or is gone, for example when a reviewed
   rewrite replaced it. The state read also reads the tracker issue
-  (`github.tracker_closed`; a person's handoff of the pull request is left). The row is withdrawn with
+  (`github.tracker_closed`). Only a pull request GitHub reports open, unmerged, with auto-merge off
+  and not in its merge queue is withdrawn (`github.unarmed_open`): one armed or queued, by Praxis
+  or a person, still lands, so its row keeps waiting to be settled and recorded. The row is withdrawn with
   this code, out of flight, so it no longer holds its files from a ready item, such as the
   replacement itself (system-ops#464). Its receipt and pull are kept, and it is never counted
   against the item or its drafter. Praxis does not close the pull request, since no merged pull

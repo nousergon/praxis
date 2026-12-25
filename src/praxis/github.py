@@ -1027,13 +1027,21 @@ ISSUE_GONE = (404, 410)
 BRANCH_PREFIX = "praxis/"
 #: The title of every pull request Praxis opens leads with this, then the item (`draft_title`).
 DRAFT_TITLE = "Implement "
-#: An issue a tracker comment names: a link to it on the tracker, or a bare `#N`.
-ISSUE_REFERENCE = re.compile(r"(?:/issues/|(?<![\w/])#)([1-9][0-9]*)\b")
 
 
 def item_ref(tracker: str, issue: int) -> str:
     """Pure. How a draft names its tracker item, `<tracker name>-I<issue>`, in its title and trailer."""
     return f"{tracker.split('/')[-1]}-I{issue}"
+
+
+def issue_references(tracker: str, text: str) -> set[int]:
+    """Pure. The issues of `tracker` that `text` names: a link to one (`<tracker>/issues/N`),
+    `<tracker>#N`, the tracker's own `<name>-IN` form (`item_ref`), or a bare `#N`. Another
+    repository's issue is not the tracker's, so it is not named."""
+    name = re.escape(tracker.split("/")[-1])
+    whole = re.escape(tracker)
+    pattern = rf"(?:{whole}/issues/|{whole}#|(?<![\w/.-]){name}-I|(?<![\w/])#)([1-9][0-9]*)\b"
+    return {int(number) for number in re.findall(pattern, text)}
 
 
 def draft_title(tracker: str, issue: int) -> str:
@@ -1071,7 +1079,7 @@ def tracker_closed(transport: Transport, tracker: str, *, item_tracker: str, iss
         if read.get("state") != "closed":
             return None
         last = _last_comment(transport, path, read.get("comments"))
-        named = sorted({int(n) for n in ISSUE_REFERENCE.findall(last)} - {number})
+        named = sorted(issue_references(tracker, last) - {number})
     except Exception as exc:  # noqa: BLE001 - an unread issue leaves the pull request's own state.
         if isinstance(exc, GitHubError) and exc.status in ISSUE_GONE:
             return f"tracker issue {tracker}#{number} is gone (HTTP {exc.status})"
@@ -1079,6 +1087,25 @@ def tracker_closed(transport: Transport, tracker: str, *, item_tracker: str, iss
         return None
     replaced = f"; replaced by {', '.join(f'{tracker}#{n}' for n in named)}" if named else ""
     return f"tracker issue {tracker}#{number} is closed{replaced}"
+
+
+def unarmed_open(transport: Transport, *, repo: str, number: int) -> bool:
+    """Whether GitHub reports pull request `number` open, unmerged, with auto-merge off and not in
+    its branch's merge queue, by anyone: Praxis's own arming or queueing, or a person's. Only such
+    a pull request's row may be withdrawn `tracker_closed`; an armed or queued one will still land,
+    so its landing must still be settled and recorded. A read that fails, or an answer that does
+    not say, is logged and answers False: the row keeps waiting and the next pass reads again."""
+    from nousergon_lib.agent_heartbeat import log
+
+    try:
+        read = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+        if (not _is_dict(read) or read.get("state") != "open" or read.get("merged") is not False
+                or read.get("merged_at") or "auto_merge" not in read or read["auto_merge"] is not None):
+            return False
+        return _merge_queue_entry(transport, repo, number)[0] != "queued"
+    except Exception as exc:  # noqa: BLE001 - an unread pull request is never withdrawn.
+        log(f"{repo}#{number}", "unarmed_open_read", f"retry:{type(exc).__name__}", "praxis-tracker")
+        return False
 
 
 def notify_withdrawn(transport: Transport, *, repo: str, pull: int, reason: str) -> bool:
@@ -1111,13 +1138,17 @@ def close_earlier_drafts(transport: Transport, *, repo: str, pull: int, item_tra
     body = (f"Closed by Praxis: https://github.com/{repo}/pull/{pull} merged for "
             f"{item_ref(item_tracker, issue)}.")
     try:
+        # Every page is listed before anything is closed: a close shifts later pages, which would
+        # skip a draft read page by page.
+        drafts: list[int] = []
         for row in list(_pages(transport, f"/repos/{repo}/pulls?state=open")):
             head = row.get("head") if _is_dict(row) else None
             number = row.get("number") if _is_dict(row) else None
             ref = head.get("ref") if _is_dict(head) else None
-            if (not _is_dict(row) or type(number) is not int or number == pull or row.get("title") != title
-                    or not isinstance(ref, str) or not ref.startswith(BRANCH_PREFIX)):
-                continue
+            if (_is_dict(row) and type(number) is int and number != pull and row.get("title") == title
+                    and isinstance(ref, str) and ref.startswith(BRANCH_PREFIX)):
+                drafts.append(number)
+        for number in drafts:
             comment_once(transport, repo, number, body)
             transport("PATCH", f"/repos/{repo}/pulls/{number}", {"state": "closed"})
     except Exception as exc:  # noqa: BLE001 - a failed close is retried; it never moves the row.
