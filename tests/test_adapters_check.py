@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -709,7 +710,7 @@ def test_a_draft_deadline_reason_names_model_gate_wait_and_gate_run_seconds(
     lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
     [step] = [line for line in lines if line["step"] == "draft_step"]
     assert step["run_id"] == "test-run" and step["source"] == "praxis-draft"
-    logged = dict(pair.split("=") for pair in step["outcome"].split())
+    logged = dict(pair.split("=", 1) for pair in shlex.split(step["outcome"]))
     assert logged["checks_n"] == "1" and abs(float(logged["unaccounted_s"])) <= 1
     assert {k: logged[k] for k in logged if k.startswith("checks_") and k[7:-2] in (
         "install", "ruff", "basedpyright", "pytest")} == {
@@ -810,7 +811,7 @@ def test_a_runaway_draft_stops_at_the_call_backstop_and_says_so(
     assert result["reason"] == "draft call backstop reached: 3 model calls without a finish"
     lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
     [step] = [line for line in lines if line["step"] == "draft_step"]
-    assert "n_calls=3 " in step["outcome"] and step["outcome"].endswith("backstop=calls")
+    assert "n_calls=3 " in step["outcome"] and " backstop=calls " in step["outcome"]
 
 
 def test_a_draft_repeating_itself_is_refused_at_the_fifth_identical_call(
@@ -1056,7 +1057,7 @@ def test_a_gate_killed_at_the_deadline_keeps_its_finished_phases(
         "timeout", "pytest", "2.4", "-")
     assert float(gate["pytest_s"]) > 0.5
     [step] = [line for line in lines if line["step"] == "draft_step"]
-    logged = dict(pair.split("=") for pair in step["outcome"].split())
+    logged = dict(pair.split("=", 1) for pair in shlex.split(step["outcome"]))
     assert logged["checks_install_s"] == "2" and int(logged["checks_pytest_s"]) >= 1
 
 

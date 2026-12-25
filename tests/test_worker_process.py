@@ -1,9 +1,10 @@
 import signal
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 
-from praxis.process import configured_slots, start_workers, wake_workers
+from praxis.process import configured_slots, cpu_throttled_usec, start_workers, wake_workers
 
 
 @dataclass
@@ -111,3 +112,33 @@ def test_memory_refusal_does_not_start_the_restart_clock() -> None:
     assert check(mib) == 0
     assert processes[0].exit_code is None
     assert started == {0: 190, 1: 130}
+
+
+def cgroup_tree(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A fake cgroup v2 mount and /proc mapping this process to its service group."""
+    root, proc = tmp_path / "cgroup", tmp_path / "proc"
+    (proc / "self").mkdir(parents=True)
+    (proc / "self" / "cgroup").write_text("0::/praxis.slice/praxis.service\n")
+    group = root / "praxis.slice" / "praxis.service"
+    group.mkdir(parents=True)
+    return root, proc, group
+
+
+def test_cpu_throttled_usec_reads_this_processes_cgroup(tmp_path: Path) -> None:
+    """A draft starved under the service's CPUQuota needs its own cgroup's throttled time."""
+    root, proc, group = cgroup_tree(tmp_path)
+    (root / "praxis.slice" / "cpu.stat").write_text("throttled_usec 1\n")
+    (group / "cpu.stat").write_text("usage_usec 900\nnr_periods 10\nnr_throttled 4\nthrottled_usec 2500\n")
+    assert cpu_throttled_usec(root, proc) == 2500
+
+
+def test_a_missing_cpu_stat_is_unknown_not_zero(tmp_path: Path) -> None:
+    """Read as 0, an unreadable counter would grade every throttled deadline as the item's."""
+    root, proc, group = cgroup_tree(tmp_path)
+    assert cpu_throttled_usec(root, proc) is None
+    (group / "cpu.stat").write_text("usage_usec 900\nnr_periods 0\n")
+    assert cpu_throttled_usec(root, proc) is None
+    (group / "cpu.stat").write_text("throttled_usec -3\n")
+    assert cpu_throttled_usec(root, proc) is None
+    (proc / "self" / "cgroup").write_text("1:name=systemd:/\n")
+    assert cpu_throttled_usec(root, proc) is None
