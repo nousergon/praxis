@@ -1432,7 +1432,8 @@ class Runner:
                                    "specification": claim.specification, "lane": self.lane,
                                    "run_id": claim.token, "draft_family": self.draft_family,
                                    "failures": list(claim.failures), "job": claim.job,
-                                   "rejected": list(claim.rejected)}
+                                   "rejected": list(claim.rejected),
+                                   "runner_faults": list(claim.runner_faults)}
         payload["review_failures"] = list(claim.review_failures)
         if (not claim.job and review_required(claim.specification.get("complexity"))
                 and len(claim.review_failures) >= self.review_round_limit):

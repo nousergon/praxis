@@ -1355,7 +1355,7 @@ def _capped(unit: str) -> WrapValidator:
     """A unit's cap validator: no key but `high` and `max`, then `high <= max`, the unit's floor and
     the ceiling, all compared as bytes."""
     def check(value: object, handler: ValidatorFunctionWrapHandler) -> UnitCap:
-        _unknown(value, tuple(CAP_DIRECTIVES), f"deploy.caps.{unit}")
+        _unknown(value, tuple(CAP_DIRECTIVES), f"systemd.caps.{unit}")
         cap = cast(UnitCap, handler(value))
         high, top = size_bytes(cap["high"]), size_bytes(cap["max"])
         if high > top:
@@ -1379,15 +1379,15 @@ class UnitCap(TypedDict):
 
 @with_config(CLOSED)
 class UnitCaps(TypedDict):
-    """The memory caps rendered into each unit `praxis deploy` installs; a unit without one renders
-    none."""
+    """The memory caps rendered into each unit `praxis deploy --render` writes; a unit without one
+    renders none."""
     worker: NotRequired[Annotated[UnitCap, _capped("worker")]]
     deploy: NotRequired[Annotated[UnitCap, _capped("deploy")]]
     beat: NotRequired[Annotated[UnitCap, _capped("beat")]]
 
 
 def _units(value: object) -> object:
-    _unknown(value, tuple(UnitCaps.__annotations__), "deploy.caps")
+    _unknown(value, tuple(UnitCaps.__annotations__), "systemd.caps")
     return value
 
 
@@ -1395,68 +1395,22 @@ Caps = Annotated[UnitCaps, BeforeValidator(_units)]
 
 
 @with_config(CLOSED)
-class DeploySource(TypedDict):
-    """The operator's configuration repository: fetched by `praxis deploy`, checked out on the host."""
-    repository: FullRepo
-    branch: NotRequired[Text]
-    checkout: HostPath
-    #: This host configuration file, inside the checkout. The App reads the repository in the
-    #: derived `deploy` mode (`app_grants`).
-    config: RelativePath
-
-
-@with_config(CLOSED)
-class DeployRelease(TypedDict):
-    """The Praxis release a host runs: its version and the SHA-256 of its published host lock
-    (`praxis-host.lock`), which pins every transitive package by hash, the wheel's own included."""
-    version: Annotated[str, _Pattern(r"^[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$")]
-    lock_sha256: Annotated[str, _Pattern(r"^[0-9a-f]{64}$")]
-
-
-@with_config(CLOSED)
-class Deploy(TypedDict):
-    """How `praxis deploy` installs this host: the one definition of the worker's identity, the
-    release root (`releases/`, `venvs/`, `current`, `previous`, `activation.json`)
-    and the units rendered from them."""
-    user: Name
-    group: Name
-    #: The worker's home and working directory.
-    home: HostPath
-    root: HostPath
-    #: The interpreter each release's virtualenv is built with.
-    python: HostPath
-    release: DeployRelease
-    source: DeploySource
-    #: How long the restarted worker must stay up, on one main process, before a release counts.
-    health_seconds: NotRequired[Annotated[int, Field(ge=0)]]
-    #: Directives added to the worker unit's [Unit] and [Service] sections (dependencies, slice,
-    #: memory and stop bounds). A directive Praxis sets itself is refused (`deploy.SET`), and the
-    #: memory directives a `caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`).
+class Systemd(TypedDict):
+    """What Praxis adds to the units it renders (`praxis deploy --render`), beside the `deploy`
+    section that `nousergon_lib.host_deploy` owns and validates: directives for the worker unit's
+    [Unit] and [Service] sections (dependencies, slice, CPU and stop bounds) and each unit's memory
+    cap. A directive Praxis sets itself is refused (`deploy.SET`), and the memory directives a
+    `caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`). `deploy_paths` are
+    further paths the deploy unit may write, each skipped where absent: while a host's cutover from
+    Praxis's own deployer is open, either deployer may run under the other's loaded unit, and that
+    deployer fetched into a checkout outside the release root."""
     unit: NotRequired[dict[SystemdKey, Text]]
     service: NotRequired[dict[SystemdKey, Text]]
     caps: NotRequired[Caps]
+    deploy_paths: NotRequired[list[HostPath]]
 
 
-#: The one part of a fetched host configuration the running deployer reads: its own fields' rules
-#: are strict, every other key is ignored. A newer release may add or require keys this release does
-#: not know; refusing them here would leave no configuration both releases accept, so a pin could
-#: never deploy itself and a revert would deadlock the same way. The candidate release's own
-#: `config check` and `qualify` validate the whole file before it can activate.
-PIN_READ = ConfigDict(extra="ignore", strict=True)
-
-
-@with_config(PIN_READ)
-class PinnedDeploy(TypedDict):
-    release: DeployRelease
-
-
-@with_config(PIN_READ)
-class PinnedConfig(TypedDict):
-    """A host configuration as the running deployer reads it: `deploy.release` and nothing else."""
-    deploy: PinnedDeploy
-
-
-def _deploy(spec: Deploy) -> Deploy:
+def _systemd(spec: Systemd) -> Systemd:
     clash = sorted(set(CAP_DIRECTIVES.values()) & spec.get("service", {}).keys())
     if clash and "worker" in spec.get("caps", {}):
         raise ValueError("caps.worker and service both set " + ", ".join(clash))
@@ -1631,7 +1585,7 @@ class HostConfigSpec(TypedDict):
     #: for a person because its change is on a red line (`github.ask_person`), and never removes.
     #: Unset, no label is put on.
     ask_label: NotRequired[Text]
-    #: An existing schema in the ledger database where `qualify` exposes the ledger's read-only
+    #: An existing schema in the ledger database where `migrate` exposes the ledger's read-only
     #: dashboard views as `praxis_working` and `praxis_done` (`ledger.CONSOLE_VIEWS`). A plain,
     #: lowercase SQL identifier; unset, none are made.
     console_views_schema: NotRequired[Annotated[str, _Pattern(r"^[a-z_][a-z0-9_]{0,62}" + END,
@@ -1656,17 +1610,19 @@ class HostConfigSpec(TypedDict):
     retention: NotRequired[Retention]
     #: Inputs of the budget step, alert intake and measurement pass.
     signals: NotRequired[Annotated[Signals, AfterValidator(_signals)]]
-    deploy: NotRequired[Annotated[Deploy, AfterValidator(_deploy)]]
+    #: The shared deployer's section (`nousergon_lib.host_deploy.Deploy`), validated by it, never here.
+    deploy: NotRequired[dict[str, Any]]
+    systemd: NotRequired[Annotated[Systemd, AfterValidator(_systemd)]]
 
 
 def _worker_room(config: HostConfigSpec) -> None:
     """A worker cap leaves room for the serve process and one slot of `runner.slot_memory_mib`:
     below it the first slot is throttled (`high`) or killed (`max`). `high` is held to the room, and
     `max`, never below `high`, holds it too."""
-    cap = config.get("deploy", {}).get("caps", {}).get("worker")
+    cap = config.get("systemd", {}).get("caps", {}).get("worker")
     room = config["runner"]["slot_memory_mib"] * 1024**2 + size_bytes(SERVE_ALLOWANCE)
     if cap is not None and size_bytes(cap["high"]) < room:
-        raise ValueError(f"deploy.caps.worker: high is below runner.slot_memory_mib plus the "
+        raise ValueError(f"systemd.caps.worker: high is below runner.slot_memory_mib plus the "
                          f"{SERVE_ALLOWANCE} serve allowance")
 
 
@@ -1700,11 +1656,9 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")
-    source = [config["deploy"]["source"]["repository"]] if "deploy" in config else []
-    owners = {repo.split("/")[0] for repo in [*config["routes"], config["tracker"], *source]}
+    owners = {repo.split("/")[0] for repo in [*config["routes"], config["tracker"]]}
     if owners != {config["github_app"]["owner"]}:
-        raise ValueError("every routed repository, the tracker and the deploy source must belong to "
-                         "the GitHub App owner")
+        raise ValueError("every routed repository and the tracker must belong to the GitHub App owner")
     app_grants(config)
     if config["routes"].keys() & config.get("excluded", {}).keys():
         raise ValueError("an excluded repository has a route")
@@ -1742,7 +1696,7 @@ APPLY: Final[Mapping[str, str | Mapping[str, str]]] = MappingProxyType({
         "timeout_seconds": "reload", "step_seconds": "reload", "found_done_gate": "reload",
         "gate_concurrency": "reload", "gate_permit_wait_seconds": "reload", "draft_call_backstop": "reload",
         "router_context": "restart", "router": "restart", "credit": "restart"}),
-    "retention": "reload", "signals": "reload", "deploy": "restart"})
+    "retention": "reload", "signals": "reload", "deploy": "restart", "systemd": "restart"})
 
 
 def config_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> tuple[list[str], list[str]]:
@@ -1766,12 +1720,11 @@ def config_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> tuple[list
     compare(old, new, APPLY, "")
     return reloadable, restart
 #: The GitHub App modes a host uses, and the exact permissions each grants.
-PUSH_MODE, TRACKER_MODE, DEPLOY_MODE = "push", "tracker", "deploy"
+PUSH_MODE, TRACKER_MODE = "push", "tracker"
 PUSH_PERMISSIONS = {
     "contents": "write", "workflows": "write", "pull_requests": "write", "checks": "read", "statuses": "read",
 }
 TRACKER_PERMISSIONS = {"issues": "write"}
-DEPLOY_PERMISSIONS = {"contents": "read"}
 
 
 def alert_tracker(config: HostConfigSpec) -> str:
@@ -1781,17 +1734,13 @@ def alert_tracker(config: HostConfigSpec) -> str:
 
 def app_grants(config: HostConfigSpec) -> CredentialConfig:
     """The App credential configuration, derived once from the validated host: the push mode may
-    mint only for the routed repositories, the tracker mode only for the tracker, and the deploy
-    mode only to read the deploy source."""
+    mint only for the routed repositories and the tracker mode only for the tracker."""
     app = config["github_app"]
     modes = {PUSH_MODE: {"permissions": PUSH_PERMISSIONS,
                          "repositories": [repo.split("/")[1] for repo in config["routes"]]},
              TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
                             "repositories": list(dict.fromkeys(
                                 repo.split("/")[1] for repo in (config["tracker"], alert_tracker(config))))}}
-    if "deploy" in config:
-        source = config["deploy"]["source"]["repository"]
-        modes[DEPLOY_MODE] = {"permissions": DEPLOY_PERMISSIONS, "repositories": [source.split("/")[1]]}
     return CredentialConfig.model_validate({"region": config["region"], **app, "modes": modes})
 
 
@@ -1833,7 +1782,6 @@ REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
 GATE_DOCUMENT: TypeAdapter[GateVerdict | GatePassed | GateNoVerdict] = TypeAdapter(GateDocument)
 RUN_REPORT: TypeAdapter[ProbeReport | CanaryReport | CycleReport] = TypeAdapter(RunReport)
 HOST_CONFIG: TypeAdapter[HostConfigSpec] = TypeAdapter(HostConfig)
-PINNED_CONFIG: TypeAdapter[PinnedConfig] = TypeAdapter(PinnedConfig)
 SIGNALS: TypeAdapter[Signals] = TypeAdapter(Signals)
 
 
