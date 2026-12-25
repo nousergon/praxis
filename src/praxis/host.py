@@ -1009,7 +1009,7 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
         settings = intake_config(config, classify)
         listing = watch.read_listing(config) if watch else None  # before intake: what arrives later is new
         counts = intake.intake(settings, ledger, tracker_transport(config), environment=environment(config))
-        flight = ledger.in_flight()
+        flight = ledger.in_flight(settings.tracker_key)
         # Runs ended with no ending record (the write failed in every slot's pass, or no slot passed):
         # serve writes them itself, with no slot to wake, and stays off rest until none is left
         # (`at_rest`), so each idle tick retries them; counted in `in_flight`'s one statement.

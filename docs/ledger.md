@@ -210,7 +210,7 @@ check; otherwise a fixed line says the gate is red and its output was withheld.
 Claims use one atomic UPDATE with FOR UPDATE SKIP LOCKED. A random claim token fences every transition.
 Each claim first takes a transaction advisory lock in its own statement, so claims run one at a
 time and each sees the previous one committed. A ready item is not claimed while an item of the same
-target repository that declares a common file (or either declares none) is claimed, drafted,
+tracker (or an adopted pull request) and target repository that declares a common file (or either declares none) is claimed, drafted,
 reviewed, at pending_merge, or parked with an uncertain landing. It waits without spending an
 attempt, and the measurement pass reports it as `files_busy`, naming each blocker, its stage and
 its age.
