@@ -12,16 +12,6 @@ Only rows with `engine = 'praxis-run'` can be claimed by this implementation.
 
 Stages are ready, claimed, drafted, reviewed, pending_merge, needs_fix, landed, found_done, refiled
 and withdrawn.
-Two read-only views serve an operator dashboard from the ledger alone, with no write and no
-wake-up. `praxis.working_now` lists each item a worker holds now (claimed, drafted or reviewed):
-`worker` (the holding process, `claimed_by`), `model` (the claiming lane, from the claim's run),
-`repo`, `issue`, `item`, `stage`, `since`, `lease_until` and `updated_at`. A reader judges a held
-lease past `lease_until` as not responding. `praxis.recently_finished` lists the 20 items that most
-recently reached a terminal stage, newest first: `repo`, `issue`, `item`, `stage` and `finished_at`
-(`done_at`, or `updated_at` where a needs_fix move left `done_at` unset).
-With the host configuration's `console_views_schema` set, `migrate` also exposes them in that
-existing schema as `praxis_working` and `praxis_done`; a missing schema is refused by name, never
-created.
 Tracker intake validates the [issue admission contract](decisions/2026-12-20-issue-admission-contract.md)
 before classification or enqueueing. The sweep-day report counts contract refusals under
 `intake_contract_refusals`. Every ready issue intake does not admit rests `withdrawn` with its
