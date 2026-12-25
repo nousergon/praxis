@@ -90,7 +90,8 @@ SETUP_FAILURE = (r"^(setup failed |" + RUNNER_FAILED + r"|draft: adapter command
                  r"(CommandFailed: git exited [0-9]{1,3}(: (?!.*" + re.escape(REMOTE_REJECTED) + r").*)?"
                  r"|(OSError|FileNotFoundError|PermissionError)(: .*)?)$)")
 #: A gate that never judged the draft spends no retry. Drafter timeouts differ:
-#: `credit_tools.DEADLINE` is a counted `draft_failed`.
+#: `credit_tools.DEADLINE` is a counted `draft_failed`, unless this process's cgroup was CPU-throttled
+#: for `adapters.THROTTLED_SHARE` of the step: that deadline is the runner's, a SETUP_FAILURE.
 GATE_NEVER_JUDGED = r"(GateCouldNotRun: |the landing gate did not (finish before|start))"
 #: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
 #: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.

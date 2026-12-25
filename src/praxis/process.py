@@ -559,14 +559,32 @@ def working_set(group: Path) -> int:
     return current if found is None else max(0, current - int(found[1]))
 
 
+def own_cgroup(cgroup_root: Path, proc: Path) -> Path:
+    """This process's cgroup v2 directory: the `0::` row of its `/proc/self/cgroup` under the
+    mount. Raises OSError or StopIteration when either is unreadable or the row is missing."""
+    rows = (proc / "self" / "cgroup").read_text().splitlines()
+    line = next(row for row in rows if row.startswith("0::"))
+    return cgroup_root / line.removeprefix("0::").strip("/")
+
+
+def cpu_throttled_usec(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc")) -> int | None:
+    """Microseconds the kernel has throttled this process's cgroup v2 under its `cpu.max`
+    (systemd's `CPUQuota=`): the `throttled_usec` row of its `cpu.stat`. A missing file, row or
+    field, or a malformed one, is unknown: None, never 0."""
+    try:
+        stat = (own_cgroup(cgroup_root, proc) / "cpu.stat").read_text()
+    except (OSError, ValueError, StopIteration):
+        return None
+    found = re.search(r"(?m)^throttled_usec ([0-9]+)$", stat)
+    return None if found is None else int(found[1])
+
+
 def memory_room(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc")) -> int:
     """Bytes a new slot may use: the least headroom of this process's cgroup v2 and each ancestor
     that sets `memory.max` (systemd's `MemoryMax=` on the service or its `Slice=`), less its
     `working_set`, bounded by the kernel's `MemAvailable`. Unknown is no room."""
     try:
-        rows = (proc / "self" / "cgroup").read_text().splitlines()
-        line = next(row for row in rows if row.startswith("0::"))
-        group = cgroup_root / line.removeprefix("0::").strip("/")
+        group = own_cgroup(cgroup_root, proc)
         found = re.search(r"(?m)^MemAvailable:[ \t]+([0-9]+) kB$", (proc / "meminfo").read_text())
         if found is None:
             return 0

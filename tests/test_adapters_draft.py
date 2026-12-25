@@ -1,7 +1,10 @@
 """The draft step: drafters, their sessions, spend lines and no-change reasons, on real Git repositories."""
 import json
+import re
+import shlex
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -39,7 +42,7 @@ from praxis.adapters import (
 )
 from praxis.chat import SpendLineReached
 from praxis.credit_tools import DEADLINE
-from praxis.ledger import SHA, SPEND_LINE_STOP, SPEND_SHARE_WAIT, Ledger, code
+from praxis.ledger import SETUP_FAILURE, SHA, SPEND_LINE_STOP, SPEND_SHARE_WAIT, Ledger, code
 from praxis.process import CommandFailed, Refusal
 from praxis.records import GatePassed
 from praxis.run import Runner
@@ -1338,3 +1341,61 @@ def test_rubric_evidence_carrying_a_private_fact_never_reaches_a_public_pull_req
     assert result["reason"] == ("rubric_incomplete: the rubric evidence fails the publication check "
                                 "(private: publication check found box path in the prompt)")
     assert BOX not in result["reason"] and git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def deadline_throttled(repository: Repository, monkeypatch: pytest.MonkeyPatch, share: float | None,
+                       p: dict[str, Any]) -> dict[str, Any]:
+    """A CLI draft that reaches its step deadline while this process's cgroup was CPU-throttled for
+    `share` of the step's wall time so far (None: `cpu.stat` unreadable)."""
+    adapter, _, _ = repository
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    original = adapter.command
+
+    def command(argv: list[str], cwd: Path, text: str = "", **kwargs: Any) -> str:
+        if argv == SEND_BACK_DRAFTER:
+            time.sleep(0.05)
+            raise subprocess.TimeoutExpired(["drafter"], 1.0)
+        return original(argv, cwd, text, **kwargs)
+
+    def throttled() -> int | None:
+        return None if share is None else int((time.monotonic() - adapter.begun) * share * 1_000_000)
+
+    monkeypatch.setattr(adapter, "command", command)
+    monkeypatch.setattr("praxis.adapters.cpu_throttled_usec", throttled)
+    return adapter.invoke("draft", p)
+
+
+def test_a_deadline_under_cpu_throttling_never_spends_the_attempt(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that starved the draft of CPU spent the item's attempt at the step deadline. Throttled
+    for 40 % of the step, the deadline is the runner's: a setup hold, uncounted."""
+    result = deadline_throttled(repository, monkeypatch, 0.4, payload())
+    assert re.search(SETUP_FAILURE, result["reason"]), result["reason"]
+    assert result["reason"].startswith(f"setup failed at the draft: {DEADLINE} under CPU throttling (")
+    assert (result["unclaim"], result["setup"], result["pushed"]) == (True, "draft", False)
+
+
+@pytest.mark.parametrize("share", [0.05, None])
+def test_a_deadline_on_an_unthrottled_host_is_still_counted(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, share: float | None,
+) -> None:
+    """A drafter that loops on a healthy host is still counted; so is one whose throttling is
+    unknown (fail closed)."""
+    result = deadline_throttled(repository, monkeypatch, share, payload())
+    assert result["reason"].startswith(DEADLINE + " (setup_s=") and "unclaim" not in result
+    assert code("draft refused before push: " + result["reason"]) == "draft_failed"
+
+
+def test_the_draft_log_line_names_the_issue_and_reason(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A deadline in the journal could not be paired with its item: the draft step's one line
+    carries the tracker issue and the outcome reason."""
+    p = payload()
+    p.update(run_id="test-run", tracker_issue=7)
+    result = deadline_throttled(repository, monkeypatch, 0.05, p)
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    [step] = [line for line in lines if line["step"] == "draft_step"]
+    logged = dict(pair.split("=", 1) for pair in shlex.split(step["outcome"]))
+    assert (logged["issue"], logged["reason"]) == ("7", result["reason"])
