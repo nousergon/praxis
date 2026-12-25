@@ -220,7 +220,7 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
     if (not isinstance(path, str)
             or not (editable(path, files, tests) or (name == "read_file" and path in readable))
             or Path(path).is_absolute() or any(p in ("..", ".git") for p in Path(path).parts)):
-        raise ToolRefused("tool path outside declared files (and any test file when review findings name "
+        raise ToolRefused("tool path outside declared files (and any test module when review findings name "
                           "tests; read_file also reads the required base files, AGENTS.md, README.md, "
                           "pyproject.toml)")
     root = tree.resolve()

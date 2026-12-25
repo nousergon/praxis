@@ -209,6 +209,92 @@ def test_a_review_finding_test_in_a_source_module_does_not_satisfy_the_redraft(
     assert gates == []
 
 
+#: Text that spells a finding's test without defining it: a string literal and a comment.
+SPELLED = ('TEXT = "def test_an_empty_input_totals_zero(): pass"\n'
+           "# def test_an_empty_input_totals_zero(): pass\n")
+
+
+def test_a_def_in_a_base_string_or_comment_does_not_block_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a textual match counted `def test_*` in a string literal the base
+    held as a base test, so a finding naming it could never be satisfied and the item stuck. Only a
+    parsed function definition counts: a draft adding the real test reaches the landing gate."""
+    adapter, repo, _ = repository
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_strings.py").write_text(SPELLED)
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "a test module that spells the name")
+    git(repo, "push", "origin", "main:stage")
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        "Path('tests/test_example.py').write_text("
+        "'class TestEmpty:\\n    def test_an_empty_input_totals_zero(self): pass\\n')")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result and gates == [result["head"]]
+
+
+def test_a_finding_test_only_in_a_draft_comment_or_string_is_missing(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a new test module spelling the finding's test only in a comment
+    or a string passed the named-test check, so the gate went green without the regression test."""
+    adapter, _, _ = repository
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        f"Path('tests').mkdir(exist_ok=True); Path('tests/test_example.py').write_text({SPELLED!r})")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests missing: test_an_empty_input_totals_zero")
+    assert gates == []
+
+
+def test_a_finding_test_outside_the_gate_test_roots_does_not_satisfy_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a test module outside the roots the repository's CI collects
+    (`gate.test_roots`) satisfied a finding's test though no run ever collects it."""
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["gate"] = {"steps": ["tests"], "test_roots": ["tests/"]}
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        "Path('test_example.py').write_text('def test_an_empty_input_totals_zero(): pass\\n')")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests not added by this draft: test_an_empty_input_totals_zero")
+    assert gates == []
+
+
 def test_two_review_findings_of_one_rule_require_distinct_tests() -> None:
     """2026-12-25 (PR #254 review): a name derived from `ruleId` alone was shared by two findings of
     one rule, so the second redraft passed on the first's test. Each derived name carries the item

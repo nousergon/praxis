@@ -350,7 +350,7 @@ def test_compaction_keeps_the_task_and_the_latest_exchange_and_every_call_id() -
 
 REFUSAL_CASES: list[tuple[str, list[str], str]] = [
     ("big.py", [], "ToolRefused: file over the 150000 B cap for a complete read"),
-    ("other.py", ["example.py"], "ToolRefused: tool path outside declared files (and any test file when "
+    ("other.py", ["example.py"], "ToolRefused: tool path outside declared files (and any test module when "
                                  "review findings name tests; read_file also reads the required base files, "
                                  "AGENTS.md, README.md, pyproject.toml)"),
     ("missing.py", [], "FileNotFoundError"),  # a host error: its name only

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import dataclasses
 import json
 import math
@@ -109,6 +110,7 @@ from praxis.records import (
     REJECTED_DRAFTS,
     REPORT_LINE,
     RUBRIC_INCOMPLETE,
+    TEST_NAME,
     ChangeAnswer,
     CommitIdentity,
     DoneCheck,
@@ -1501,15 +1503,8 @@ class GitAdapters:
                 named_tests(payload["specification"].get("acceptance") or [],
                             payload["specification"].get("checks") or []) + findings))
             if required:
-                try:
-                    definitions = self.git(tree, "grep", "-h", "-o", "-E",
-                                           r"def test_[A-Za-z0-9_]+", "HEAD", "--", "*.py")
-                except CommandFailed as exc:
-                    if exc.returncode != 1:
-                        raise
-                    definitions = ""
-                defined = {line.removeprefix("def ") for line in definitions.splitlines()}
-                drafted: set[str] = self.drafted_tests(tree, base) if findings else set()
+                defined = self.defined_tests(tree, "HEAD")
+                drafted: set[str] = self.drafted_tests(tree, base, route) if findings else set()
                 if missing := [name for name in required if name not in defined]:
                     self.verdicts[key] = (
                         f"named tests missing: {', '.join(missing)}\n"
@@ -1521,8 +1516,8 @@ class GitAdapters:
                     self.verdicts[key] = (
                         f"named tests not added by this draft: {', '.join(stale)}\n"
                         "Add each test an earlier review finding names, under a name the base does not "
-                        "define, in a test module (test_*.py or *_test.py), failing on the defect the "
-                        "finding describes.",
+                        "define, in a test module (test_*.py or *_test.py) under the test roots the "
+                        "gate collects, failing on the defect the finding describes.",
                         None, None, [])
         if key not in self.verdicts:
             try:
@@ -1547,28 +1542,55 @@ class GitAdapters:
         self.gate_unstarted = key in self.unstarted
         return red
 
-    def drafted_tests(self, tree: Path, base: str) -> set[str]:
-        """Deterministic. The test functions the draft commit adds: each `def test_*` name a test
-        module (`records.is_test_module`, what pytest collects) defines at HEAD and no test module
-        defines anywhere in the base tree. A def in a source module, which pytest never runs, adds
-        none. 2026-12-25 (PR #254 review): a review finding's test was satisfied by a def the base
-        already had, and then by one in a declared source module."""
-        def defined(commit: str) -> set[str]:
-            try:
-                found = self.git(tree, "grep", "-z", "-o", "-E", r"def test_[A-Za-z0-9_]+", commit,
-                                 "--", "*.py", raw=True)
-            except CommandFailed as exc:
-                if exc.returncode != 1:
-                    raise
-                return set()
-            names: set[str] = set()
-            for line in found.splitlines():
-                place, _, match = line.partition("\0")
-                if is_test_module(place.removeprefix(f"{commit}:")):
-                    names.add(match.removeprefix("def "))
-            return names
+    def defined_tests(self, tree: Path, commit: str, module: Callable[[str], bool] | None = None) -> set[str]:
+        """Deterministic. The test functions `commit` defines: `git grep` shortlists the `*.py` files
+        whose text holds `def test_*` (`records.TEST_NAME`), and each one `module` accepts is parsed;
+        only a real function or async function named test_* at module level or in a `Test*` class
+        body, as pytest collects them, counts. A def in a string or a comment, or in a file that does
+        not parse, counts none. 2026-12-25 (PR #254 review): a textual match counted a def in a
+        string literal the base held, so a finding naming it could never be satisfied, and one in a
+        comment the draft added, so the gate went green without the test."""
+        try:
+            listed = self.git(tree, "grep", "-l", "-z", "-E", "def[[:space:]]+" + TEST_NAME.pattern, commit,
+                              "--", "*.py", raw=True)
+        except CommandFailed as exc:
+            if exc.returncode != 1:
+                raise
+            return set()
 
-        return defined("HEAD") - defined(base)
+        def collected(body: list[ast.stmt]) -> Iterable[str]:
+            for node in body:
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                    if TEST_NAME.fullmatch(node.name):
+                        yield node.name
+                elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                    yield from collected(node.body)
+
+        names: set[str] = set()
+        for place in filter(None, listed.split("\0")):
+            path = place.removeprefix(f"{commit}:")
+            if module is not None and not module(path):
+                continue
+            try:
+                names.update(collected(ast.parse(self.git(tree, "show", f"{commit}:{path}", raw=True)).body))
+            except (SyntaxError, ValueError):
+                continue
+        return names
+
+    def drafted_tests(self, tree: Path, base: str, route: dict[str, Any]) -> set[str]:
+        """Deterministic. The test functions the draft commit adds (`defined_tests`): each one a test
+        module (`records.is_test_module`, what pytest collects) under the gate's test roots (the
+        route's `gate.test_roots`, every path when it names none) defines at HEAD and no such module
+        defines anywhere in the base tree. A def in a source module, which pytest never runs, or in a
+        test module outside the roots CI collects, adds none. 2026-12-25 (PR #254 review): a review
+        finding's test was satisfied by a def the base already had, and then by one in a declared
+        source module."""
+        roots = tuple(route.get("gate", {}).get("test_roots", []))
+
+        def collected(path: str) -> bool:
+            return is_test_module(path) and (not roots or path.startswith(roots))
+
+        return self.defined_tests(tree, "HEAD", collected) - self.defined_tests(tree, base, collected)
 
     def tracked_files(self, tree: Path, directory: Path) -> dict[str, bytes]:
         """Each file under `directory` whose path relative to it names a file the draft tracks, by
