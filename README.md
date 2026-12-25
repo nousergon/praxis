@@ -115,30 +115,18 @@ The separate `v<version>` release tags leave version discovery unchanged. Use a
 full clone with tags when building from Git. On an untagged clone, run
 `python src/praxis/release_channel.py ensure-version-anchor` before building.
 
-The release workflow uses `nousergon_lib.review_policy` and the merged PR's complexity
-label to determine whether it needs a review record. When policy allows a waiver, the
-workflow records the waived PR number in the run log and release notes. Praxis labels
+The release workflow applies the merge gate's own review rule to the merged PR. A PR
+whose complexity label `nousergon_lib.merge_policy.review_required` waives releases as
+it is, and the run log and release notes record the waived PR number. Praxis labels
 the PRs it opens from the work item's complexity.
 
-When review is required, the reviewing agent captures the full PR head SHA and reviews that commit from
-a different model family than the author. With the development dependencies
-installed, the agent uses its local credential helper to mint a ne-groomer App
-installation token scoped to this repository with **Pull requests: write**.
-Supply it as `GH_TOKEN` when running the posting command from the checkout root.
-The schema-validated policy lists the trusted bot and allowed model families.
-[Release policy](.github/release-policy.json)
-
-```sh
-python -m praxis.release_review OWNER/REPO FULL_SHA post PR_NUMBER verdict.json \
-  --author-family AUTHOR_FAMILY --reviewer-family REVIEWER_FAMILY
-```
-
-The command checks the verdict against the shipped schema, checks the current
-GitHub PR head, and submits a COMMENT review on that commit. If the landed tree
-differs from the reviewed tree, review the exact landed SHA and run the command
-with that SHA on the merged PR. The release workflow verifies GitHub's association
-between the landed commit and the merged PR. After posting a landed-commit
-verdict, rerun the release workflow for that main push.
+Any other PR releases only when its landed tree is its head's tree and
+`nousergon_lib.merge_policy.reviewed_at` passes: the newest `PASS at head <sha>` or
+`FAIL at head <sha>` comment at that exact head, written by a person with write access,
+is a PASS. App comments do not count. The release notes link to that comment. A refusal
+names one reason: `not_one_merged_pull`, `landed_tree_differs`, `no_pass_at_head`,
+`non_pass_verdict` or `permission_unreadable`. A refused change ships with the next
+reviewed merge.
 
 For one-time owner setup, select **Enable release immutability** in
 **Settings → General → Releases**.

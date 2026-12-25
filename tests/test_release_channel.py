@@ -20,74 +20,124 @@ SHA = "a" * 40
 HEAD = "b" * 40
 OLD = "c" * 40
 REPO = "example/project"
-PUBLISHER = "reviewer[bot]"
-PUBLISHERS = {PUBLISHER}
-FAMILIES = {"openai", "anthropic"}
-URL = "https://github.com/example/project/pull/7#pullrequestreview-12"
+URL = "https://github.com/example/project/pull/7#issuecomment-12"
+WRITER, OUTSIDER = "maintainer", "drive-by"
 
 
-def record(head: str = HEAD, author: str = "openai", reviewer: str = "anthropic",
-           verdict: str = "pass") -> dict[str, Any]:
-    return {"author_family": author, "reviewer_family": reviewer,
-            "review_verdict": {"head": head, "verdict": verdict, "reason": "Reviewed", "findings": []}}
+def comment(body: str, login: str = WRITER, kind: str = "User", url: str = URL) -> dict[str, Any]:
+    return {"user": {"login": login, "type": kind}, "body": body, "html_url": url}
 
 
-def submitted(body: str, commit: str = HEAD, login: str = PUBLISHER) -> dict[str, Any]:
-    return {"state": "COMMENTED", "user": {"login": login}, "submitted_at": "2026-01-01T00:00:00Z",
-            "html_url": URL, "commit_id": commit, "body": body}
+def verified(*comments: dict[str, Any], head: str = HEAD, landed_tree: str = "shared",
+             labels: tuple[str, ...] = ("complexity:mid",),
+             writers: frozenset[str] = frozenset({WRITER})) -> str:
+    """`release_review.release_review` over fixed GitHub answers: one PR merged at SHA with `head`."""
+    root = f"repos/{REPO}"
+    responses: dict[str, object] = {
+        f"{root}/commits/{SHA}/pulls?per_page=100": [[{"number": 7, "merge_commit_sha": SHA}]],
+        f"{root}/pulls/7": {"number": 7, "merge_commit_sha": SHA, "merged_at": "2026-01-01T00:00:00Z",
+                            "head": {"sha": head}, "base": {"ref": "main", "repo": {"full_name": REPO}},
+                            "labels": [{"name": label} for label in labels]},
+        f"{root}/git/commits/{head}": {"tree": {"sha": "shared"}},
+        f"{root}/git/commits/{SHA}": {"tree": {"sha": landed_tree}},
+        f"{root}/issues/7/comments?per_page=100": [list(comments)],
+    }
+
+    def github(path: str, *, paginate: bool = False) -> object:
+        assert paginate == ("per_page" in path)
+        if path.startswith(f"{root}/collaborators/"):
+            login = path.split("/")[-2]
+            return {"permission": "write" if login in writers else "read"}
+        return responses[path]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(release_review, "gh_api", github)
+        return release_review.release_review(REPO, SHA, release_review.judge(REPO))
 
 
-def pass_review(*reviews: dict[str, Any], same_tree: bool = True) -> str:
-    return release_review.pass_review(reviews, sha=SHA, head=HEAD, same_tree=same_tree,
-                                      publishers=PUBLISHERS, families=FAMILIES)
+def refused(reason: str, *comments: dict[str, Any], **kwargs: Any) -> None:
+    with pytest.raises(release_review.Refused) as caught:
+        verified(*comments, **kwargs)
+    assert caught.value.reason == reason
 
 
-def test_only_trusted_fenced_comment_is_release_evidence():
-    good = submitted(release_review.fenced(record()))
-    assert pass_review(good) == URL
-    with pytest.raises(ValueError, match="missing exact-SHA"):
-        pass_review({**good, "state": "APPROVED"}, submitted(good["body"], login="untrusted"),
-                    submitted("PASS"))
+def test_the_newest_writer_pass_at_the_exact_head_releases_and_links_that_comment() -> None:
+    older = "https://github.com/example/project/pull/7#issuecomment-1"
+    newer = comment(f"PASS at head {HEAD}\n\nnotes")
+    assert verified(comment(f"PASS at head {HEAD}", url=older), newer) == URL
 
 
-def test_missing_verdict_is_refused():
-    with pytest.raises(ValueError, match="missing exact-SHA"):
-        pass_review()
+def test_no_comment_is_refused() -> None:
+    refused("no_pass_at_head")
 
 
-@pytest.mark.parametrize("login", ["repository-owner", "other-app[bot]"])
-def test_unlisted_publisher_verdict_is_ignored(login: str) -> None:
-    policy = release_review.load_policy(release_review.POLICY_PATH)
-    assert policy["review_publishers"] == ["ne-groomer[bot]"]
-    with pytest.raises(ValueError, match="missing exact-SHA"):
-        release_review.pass_review(
-            [submitted(release_review.fenced(record()), login=login)], sha=SHA, head=HEAD, same_tree=True,
-            publishers=policy["review_publishers"], families=policy["families"],
-        )
+def test_a_pass_at_a_different_head_is_refused() -> None:
+    refused("no_pass_at_head", comment(f"PASS at head {OLD}"))
 
 
-def test_stale_verdict_is_refused():
-    with pytest.raises(ValueError, match="missing exact-SHA"):
-        pass_review(submitted(release_review.fenced(record(OLD)), commit=OLD))
-    with pytest.raises(ValueError, match="stale verdict SHA"):
-        pass_review(submitted(release_review.fenced(record(OLD))))
+def test_a_fail_newer_than_the_pass_is_refused() -> None:
+    refused("non_pass_verdict", comment(f"PASS at head {HEAD}"), comment(f"FAIL at head {HEAD}"))
 
 
-def test_same_family_verdict_is_refused():
-    with pytest.raises(ValueError, match="same-family"):
-        pass_review(submitted(release_review.fenced(record(reviewer="openai"))))
+def test_a_pass_from_an_identity_without_write_access_is_refused() -> None:
+    refused("no_pass_at_head", comment(f"PASS at head {HEAD}", login=OUTSIDER))
 
 
-def test_changed_tree_requires_review_of_landed_sha():
-    with pytest.raises(ValueError, match="missing exact-SHA"):
-        pass_review(submitted(release_review.fenced(record())), same_tree=False)
-    assert pass_review(submitted(release_review.fenced(record(SHA))), same_tree=False) == URL
+def test_an_outsiders_fail_does_not_override_a_writers_pass() -> None:
+    assert verified(comment(f"PASS at head {HEAD}"), comment(f"FAIL at head {HEAD}", login=OUTSIDER)) == URL
 
 
-def test_a_current_non_pass_verdict_refuses_publication_even_with_a_pass():
-    with pytest.raises(ValueError, match="non-PASS"):
-        pass_review(submitted(release_review.fenced(record())),
-                    submitted(release_review.fenced(record(verdict="unclear"))))
+def test_an_app_comment_never_clears_a_release_even_with_write_access() -> None:
+    refused("no_pass_at_head", comment(f"PASS at head {HEAD}", login="robot[bot]", kind="Bot"),
+            writers=frozenset({"robot[bot]"}))
+
+
+def test_a_verdict_not_on_the_first_line_is_not_a_verdict() -> None:
+    refused("no_pass_at_head", comment(f"Looks fine.\nPASS at head {HEAD}"))
+
+
+def test_a_landed_tree_that_differs_from_the_reviewed_head_is_refused() -> None:
+    refused("landed_tree_differs", comment(f"PASS at head {HEAD}"), landed_tree="changed")
+    refused("landed_tree_differs", comment(f"PASS at head {SHA}"), landed_tree="changed")
+
+
+def test_a_pass_at_the_landed_commit_counts_when_it_is_the_head() -> None:
+    assert verified(comment(f"PASS at head {SHA}"), head=SHA) == URL
+
+
+def test_unreadable_write_access_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    def github(path: str, *, paginate: bool = False) -> object:
+        raise subprocess.CalledProcessError(1, ["gh", "api", path])
+
+    monkeypatch.setattr(release_review, "gh_api", github)
+    with pytest.raises(release_review.Refused) as caught:
+        release_review.judge(REPO)("someone")
+    assert caught.value.reason == "permission_unreadable"
+
+
+def test_a_main_commit_with_no_single_merged_pull_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    def github(path: str, *, paginate: bool = False) -> object:
+        return [list[object]()]
+
+    monkeypatch.setattr(release_review, "gh_api", github)
+    with pytest.raises(release_review.Refused) as caught:
+        release_review.release_review(REPO, SHA, release_review.judge(REPO))
+    assert caught.value.reason == "not_one_merged_pull"
+
+
+@pytest.mark.parametrize("labels,waived", [
+    (["complexity:low"], True),
+    ([], False),
+    (["complexity:mid"], False),
+    (["complexity:high"], False),
+    (["complexity:low", "complexity:mid"], False),
+    (["complexity:unknown"], False),
+])
+def test_only_a_review_free_complexity_releases_without_a_review(labels: list[str], waived: bool) -> None:
+    if waived:
+        assert verified(labels=tuple(labels)) == "waived: [7]"
+    else:
+        refused("no_pass_at_head", labels=tuple(labels))
 
 
 def test_mutable_release_deletes_release_and_tag_and_fails_job(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -131,110 +181,6 @@ def test_immutable_release_still_requires_exact_tag_and_wheel(monkeypatch: pytes
         release_channel.verify_release(REPO, OLD, tag, "wheel", "sha256:test")
     with pytest.raises(ValueError, match="does not contain the published tested wheel"):
         release_channel.verify_release(REPO, SHA, tag, "wheel", "sha256:wrong")
-
-
-def test_committed_release_policy_matches_schema() -> None:
-    release_review.load_policy(release_review.POLICY_PATH)
-
-
-@pytest.mark.parametrize("invalid", [
-    {"families": ["openai"]},
-    {"families": ["openai", "openai"]},
-    {"families": ["openai", "anthropic\n"]},
-    {"review_publishers": []},
-    {"review_publishers": ["operator"]},
-    {"review_publishers": ["--operator"]},
-    {"review_publishers": ["Operator"]},
-    {"unexpected": []},
-])
-def test_malformed_release_policy_is_refused(tmp_path: Path, invalid: dict[str, list[str]]) -> None:
-    path = tmp_path / "release-policy.json"
-    policy = {"families": sorted(FAMILIES), "review_publishers": sorted(PUBLISHERS), **invalid}
-    path.write_text(json.dumps(policy))
-    with pytest.raises(ValueError, match="does not match the release policy schema"):
-        release_review.load_policy(path)
-
-
-def test_verdict_command_posts_comment_on_exact_commit(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[str, dict[str, Any] | None]] = []
-
-    def github(path: str, *, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        calls.append((path, body))
-        if body is None:
-            return {"state": "open", "head": {"sha": HEAD}}
-        return {"state": "COMMENTED", "commit_id": HEAD, "html_url": URL}
-
-    monkeypatch.setattr(release_review, "gh_api", github)
-    assert release_review.post_record(REPO, 7, HEAD, record(), FAMILIES) == URL
-    assert calls[-1] == (f"repos/{REPO}/pulls/7/reviews",
-                         {"commit_id": HEAD, "event": "COMMENT", "body": release_review.fenced(record())})
-    with pytest.raises(ValueError, match="stale PR head"):
-        release_review.post_record(REPO, 7, OLD, record(OLD), FAMILIES)
-    with pytest.raises(ValueError, match="same-family"):
-        release_review.post_record(REPO, 7, HEAD, record(reviewer="openai"), FAMILIES)
-    malformed = record()
-    malformed["review_verdict"].pop("findings")
-    with pytest.raises(ValueError, match="shipped schema"):
-        release_review.post_record(REPO, 7, HEAD, malformed, FAMILIES)
-    assert len([body for _, body in calls if body is not None]) == 1
-
-
-def test_release_review_requires_github_association_and_checks_trees(monkeypatch: pytest.MonkeyPatch) -> None:
-    root = f"repos/{REPO}"
-    responses: dict[str, object] = {
-        f"{root}/commits/{SHA}/pulls?per_page=100": [[{"number": 7, "merge_commit_sha": SHA}]],
-        f"{root}/pulls/7": {"number": 7, "merge_commit_sha": SHA, "merged_at": "2026-01-01T00:00:00Z",
-                            "head": {"sha": HEAD}, "base": {"ref": "main", "repo": {"full_name": REPO}}},
-        f"{root}/git/commits/{HEAD}": {"tree": {"sha": "shared"}},
-        f"{root}/git/commits/{SHA}": {"tree": {"sha": "shared"}},
-        f"{root}/pulls/7/reviews?per_page=100": [[submitted(release_review.fenced(record()))]],
-    }
-
-    def github(path: str, *, paginate: bool = False) -> object:
-        assert paginate == ("per_page" in path)
-        return responses[path]
-
-    monkeypatch.setattr(release_review, "gh_api", github)
-    assert release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES) == URL
-    responses[f"{root}/git/commits/{SHA}"] = {"tree": {"sha": "changed"}}
-    with pytest.raises(ValueError, match="missing exact-SHA"):
-        release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES)
-    responses[f"{root}/commits/{SHA}/pulls?per_page=100"] = [[]]
-    with pytest.raises(ValueError, match="associated PR"):
-        release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES)
-
-
-@pytest.mark.parametrize("labels,waived", [
-    (["complexity:low"], True),
-    ([], False),
-    (["complexity:mid"], False),
-    (["complexity:high"], False),
-    (["complexity:low", "complexity:mid"], False),
-    (["complexity:unknown"], False),
-])
-def test_release_without_a_review_record_verifies_only_for_review_free_complexity(
-    monkeypatch: pytest.MonkeyPatch, labels: list[str], waived: bool,
-) -> None:
-    root = f"repos/{REPO}"
-    responses: dict[str, object] = {
-        f"{root}/commits/{SHA}/pulls?per_page=100": [[{"number": 7, "merge_commit_sha": SHA}]],
-        f"{root}/pulls/7": {"number": 7, "merge_commit_sha": SHA, "merged_at": "2026-01-01T00:00:00Z",
-                            "head": {"sha": SHA}, "base": {"ref": "main", "repo": {"full_name": REPO}},
-                            "labels": [{"name": label} for label in labels]},
-    }
-    if not waived:
-        responses[f"{root}/pulls/7/reviews?per_page=100"] = [[]]
-
-    def github(path: str, *, paginate: bool = False) -> object:
-        assert paginate == ("per_page" in path)
-        return responses[path]
-
-    monkeypatch.setattr(release_review, "gh_api", github)
-    if waived:
-        assert release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES) == "waived: [7]"
-    else:
-        with pytest.raises(ValueError, match="missing exact-SHA cross-family PASS"):
-            release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES)
 
 
 def test_green_run_requires_exact_main_commit_and_green_checks_job():
