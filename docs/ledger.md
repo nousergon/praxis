@@ -173,6 +173,14 @@ item's specification or the operator's configuration:
 current base. The first conflict spends no attempt; a repeat is recorded as `draft_failed`, so
   the attempt cap stops an item that keeps conflicting.
 
+- `base_checks_red`: a pending pull request's required checks are red and every red one failed
+  outside the change, red on its base commit too or before the change's code ran
+  (`github.outside_change`). It leads the pull request's needs_fix reason. The first occurrence per
+  relabel epoch is not counted against the item, and a repeat is (`COUNTED_ON_REPEAT`), since the
+  failure is not the draft's. The daily report measures it per target repository as
+  `base_checks_red_24h`, and the packaged condition `praxis-base-checks-red` pages, naming the red
+  checks.
+
 - `tracker_closed` (a withdrawal, not a needs_fix reason): the tracker issue of a pull request
   still open and unmerged at `pending_merge` was closed or is gone, for example when a reviewed
   rewrite replaced it. The state read also reads the tracker issue
