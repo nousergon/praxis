@@ -65,6 +65,18 @@
           ],
           "title": "Ruleid"
         },
+        "test": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The name of the regression test the next draft must add: one that fails on this defect, named for the failure it prevents (test_...). When the defect repeats one an earlier round named, give that name again.",
+          "title": "Test"
+        },
         "trigger": {
           "description": "The input or state that triggers the defect.",
           "title": "Trigger",
@@ -82,7 +94,8 @@
         "trigger",
         "wrong_result",
         "ruleId",
-        "reproduce"
+        "reproduce",
+        "test"
       ],
       "title": "Finding",
       "type": "object"
