@@ -66,6 +66,21 @@ def test_tool_refuses_undeclared_paths(tmp_path: Path, path: str) -> None:
         execute("write_file", {"path": path, "content": "bad"}, tmp_path, ["example.py"], lambda: "ok")
 
 
+def test_review_finding_tests_open_test_files_to_the_write_tool_and_nothing_else(tmp_path: Path) -> None:
+    """2026-12-25 (PR #254 review): an item whose review findings require regression tests, with
+    only source files listed, could not create the test. Required finding tests widen the write
+    surface to test files (`ledger.editable`), never to other undeclared paths."""
+    from praxis.credit_tools import execute
+    with pytest.raises(ValueError):
+        execute("write_file", {"path": "tests/test_example.py", "content": "x"}, tmp_path, ["example.py"],
+                lambda: "ok")
+    assert execute("write_file", {"path": "tests/test_example.py", "content": "def test_x(): pass\n"},
+                   tmp_path, ["example.py"], lambda: "ok", tests=True) == "written"
+    with pytest.raises(ValueError):
+        execute("write_file", {"path": "other.py", "content": "bad"}, tmp_path, ["example.py"], lambda: "ok",
+                tests=True)
+
+
 @pytest.mark.parametrize("path", ["../outside", ".git/config", "/tmp/outside"])
 def test_no_declared_files_bounds_tools_by_the_worktree_only(tmp_path: Path, path: str) -> None:
     """An empty Files list declares no edit surface (the route's gate is the bound): any worktree
@@ -332,8 +347,9 @@ def test_compaction_keeps_the_task_and_the_latest_exchange_and_every_call_id() -
 
 REFUSAL_CASES: list[tuple[str, list[str], str]] = [
     ("big.py", [], "ToolRefused: file over the 150000 B cap for a complete read"),
-    ("other.py", ["example.py"], "ToolRefused: tool path outside declared files (read_file also reads the "
-                                 "required base files, AGENTS.md, README.md, pyproject.toml)"),
+    ("other.py", ["example.py"], "ToolRefused: tool path outside declared files (and any test file when "
+                                 "review findings name tests; read_file also reads the required base files, "
+                                 "AGENTS.md, README.md, pyproject.toml)"),
     ("missing.py", [], "FileNotFoundError"),  # a host error: its name only
 ]
 

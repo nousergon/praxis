@@ -1,6 +1,7 @@
 """One durable issue state machine; no deployment facts or model calls."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -37,6 +38,7 @@ from praxis.records import (
     Replacement,
     ReplacementRefusal,
     ReplacementRefused,
+    is_test_code,
     validated,
 )
 from praxis.sweep_day import SweepCalendar
@@ -499,41 +501,60 @@ def reviews_text(history: object) -> str:
     return bounded_rounds(rounds)
 
 
-def finding_test(finding: object) -> str | None:
-    """Pure. The regression test a review finding requires of the next draft: the name the reviewer
-    gave (`records.Finding.test`), else one derived from its reporting identifier (`ruleId`), as
-    `test_review_<id>`; None when it has neither. Read from the stored finding, so it is the same
-    name in every later round."""
+def finding_test(finding: object, issue: object) -> str | None:
+    """Pure. The regression test a review finding of item `issue` requires of the next draft: the
+    name the reviewer gave (`records.Finding.test`), else one derived from its reporting identifier
+    (`ruleId`), the item and a short hash of the finding itself (rule, locations, message, wrong
+    result), as `test_review_<id>_<issue>_<hash>`; None when it has neither. A `ruleId` is a rule,
+    not a defect: 2026-12-25 (PR #254 review), a name from it alone was shared by two findings of one
+    rule, and the second redraft passed on the first's test. Read from the stored finding, so it is
+    the same name in every later round."""
     if not _is_dict(finding):
         return None
     if isinstance(given := finding.get("test"), str) and TEST_NAME.fullmatch(given):
         return given
     slug = re.sub(r"[^a-z0-9]+", "_", str(finding.get("ruleId") or "").lower()).strip("_")
-    return f"test_review_{slug}" if slug else None
+    if not slug:
+        return None
+    instance = json.dumps([finding.get(key) for key in ("ruleId", "locations", "message", "wrong_result")],
+                          sort_keys=True, default=str)
+    number = re.sub(r"[^0-9]", "", str(issue)) or "0"
+    return f"test_review_{slug}_{number}_{hashlib.sha256(instance.encode()).hexdigest()[:8]}"
 
 
-def finding_tests(failures: object) -> tuple[list[str], int]:
-    """Pure. The tests an item's failed review rounds (`Claim.review_failures`, oldest first) require
-    of its next draft, in order and distinct (`finding_test`), and how many findings name none: those
-    fail open, one finding at a time, and the drafter logs their count."""
+def finding_tests(failures: object, issue: object) -> tuple[list[str], int]:
+    """Pure. The tests item `issue`'s failed review rounds (`Claim.review_failures`, oldest first)
+    require of its next draft, in order and distinct (`finding_test`), and how many findings name
+    none: those fail open, one finding at a time, and the drafter logs their count."""
     names: list[str] = []
     unnamed = 0
     for failure in cast(list[object], failures) if isinstance(failures, list) else []:
         found = failure.get("findings") if _is_dict(failure) else None
         for finding in cast(list[object], found) if isinstance(found, list) else []:
-            if (name := finding_test(finding)) is None:
+            if (name := finding_test(finding, issue)) is None:
                 unnamed += 1
             elif name not in names:
                 names.append(name)
     return names, unnamed
 
 
-def repeated_finding(failures: object) -> bool:
-    """Pure. Whether a later review round failed on a finding whose test an earlier round had already
-    named (`finding_test`): the redraft carried that test, and review still found the defect."""
+def editable(path: str, files: Sequence[str], tests: bool) -> bool:
+    """Pure. Whether a draft may change `path`: the one edit surface the draft prompt states, the
+    credit write tool enforces and the surface check refuses outside of. No declared files: any path
+    (the route's gate is the bound); else each declared file, and, when the item's review findings
+    require regression tests (`tests`, `finding_tests`), any test code (`records.is_test_code`).
+    2026-12-25 (PR #254 review): an issue listing only source files left a redraft no file in
+    which to add the test its finding required."""
+    return not files or path in files or (tests and is_test_code(path))
+
+
+def repeated_finding(failures: object, issue: object) -> bool:
+    """Pure. Whether a later review round of item `issue` failed on a finding whose test an earlier
+    round had already named (`finding_test`): the redraft carried that test, and review still found
+    the defect."""
     seen: set[str] = set()
     for failure in cast(list[object], failures) if isinstance(failures, list) else []:
-        names = set(finding_tests([failure])[0])
+        names = set(finding_tests([failure], issue)[0])
         if names & seen:
             return True
         seen |= names
@@ -2187,8 +2208,8 @@ class Ledger:
         """Sweep-day outcomes for claims made by this engine, never draft counts as output."""
         start, end = self.calendar.bounds(day)
         rows = self._execute("""
-            SELECT l.repo||'#'||l.issue item,coalesce(r.lane,'unknown') drafter,stage,chain_error,history,
-                   specification->'adopt'->>'author_family' author_family
+            SELECT l.repo||'#'||l.issue item,l.issue,coalesce(r.lane,'unknown') drafter,stage,chain_error,
+                   history, specification->'adopt'->>'author_family' author_family
             FROM praxis.issue_ledger l LEFT JOIN praxis.runs r ON r.run_id=l.claim_token
             WHERE engine=%s AND EXISTS (
               SELECT 1 FROM jsonb_array_elements(history) h
@@ -2221,7 +2242,7 @@ class Ledger:
         result["gate_refusals"] = dict(Counter(validated(GATE_REFUSAL, row["code"]) for row in refusals))
         # Items whose later review round failed on a finding an earlier round had named a test for.
         result["repeated_review_findings"] = sum(repeated_finding(
-            [e["review_failure"] for e in review_rounds(r["history"])]) for r in rows)
+            [e["review_failure"] for e in review_rounds(r["history"])], r["issue"]) for r in rows)
         result[REVIEW_EXHAUSTED] = self._execute("""
             SELECT count(*) AS n FROM praxis.issue_ledger, jsonb_array_elements(history) h
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s

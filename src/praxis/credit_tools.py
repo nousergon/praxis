@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
 
 from praxis.chat import RequestTooLarge, SpendLineReached
 from praxis.credit import CreditClosed
-from praxis.ledger import SPEND_LINE_STOP, SPEND_SHARE_WAIT
+from praxis.ledger import SPEND_LINE_STOP, SPEND_SHARE_WAIT, editable, finding_tests
 from praxis.records import GATE_PHASES
 
 if TYPE_CHECKING:
@@ -206,7 +206,7 @@ def compact(messages: list[dict[str, Any]]) -> int:
 
 
 def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], checks: Callable[[], str],
-            inputs: Sequence[str] = ()) -> str:
+            inputs: Sequence[str] = (), tests: bool = False) -> str:
     if name == "run_checks" and args == {}:
         return checks() or GREEN
     shapes = {"read_file": {"path"}, "write_file": {"path", "content"}, "edit_file": {"path", "old", "new"},
@@ -216,11 +216,13 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
     path = args["path"]
     # The issue's required base files are read, never written (`records.Issue.inputs`).
     readable = set(files) | set(inputs) | {"AGENTS.md", "README.md", "pyproject.toml"}
-    # No declared files: any worktree path; the route's gate is the bound.
-    if (not isinstance(path, str) or (files and path not in (readable if name == "read_file" else set(files)))
+    # The draft's edit surface (`ledger.editable`): no declared files, any worktree path.
+    if (not isinstance(path, str)
+            or not (editable(path, files, tests) or (name == "read_file" and path in readable))
             or Path(path).is_absolute() or any(p in ("..", ".git") for p in Path(path).parts)):
-        raise ToolRefused("tool path outside declared files (read_file also reads the required base "
-                          "files, AGENTS.md, README.md, pyproject.toml)")
+        raise ToolRefused("tool path outside declared files (and any test file when review findings name "
+                          "tests; read_file also reads the required base files, AGENTS.md, README.md, "
+                          "pyproject.toml)")
     root = tree.resolve()
     candidate = root / path
     if any(p.is_symlink() for p in (candidate, *candidate.parents) if p != root and p.is_relative_to(root)):
@@ -303,6 +305,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     reason, or the follow-up prompt to send once."""
     if big := over_cap(tree, payload["specification"].get("files") or []):
         return f"declared file over the tool loop's {FILE_CAP_BYTES} B file cap: {big}"
+    # Review findings that require tests widen the write surface to test files (`ledger.editable`).
+    tests = bool(finding_tests(payload.get("review_failures"), payload.get("issue"))[0])
     messages: list[dict[str, Any]] = [{"role": "user", "content":
         "Work only through read_file, edit_file, write_file, delete_file and run_checks. "
         "Read repository instructions, run checks after edits, and finish with a short result.\n" + task}]
@@ -373,7 +377,7 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
             began = perf_counter()
             try:
                 output = execute(call["name"], call["input"], tree, payload["specification"]["files"], checks,
-                                 payload["specification"].get("inputs") or ())
+                                 payload["specification"].get("inputs") or (), tests)
                 failed = False
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 # A rule's refusal says which rule; any other error is its name only, never host diagnostics.

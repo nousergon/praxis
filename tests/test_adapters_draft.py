@@ -51,6 +51,8 @@ from praxis.ledger import (
     THROTTLED_DEADLINE,
     Ledger,
     code,
+    finding_test,
+    finding_tests,
 )
 from praxis.process import CommandFailed, Refusal
 from praxis.records import GatePassed
@@ -115,23 +117,27 @@ def test_a_redraft_without_the_test_named_for_a_review_finding_is_refused(
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
+RULED_FINDING = {**{k: v for k, v in NAMED_FINDING.items() if k != "test"}, "ruleId": "Empty-Input"}
+
+
 @pytest.mark.parametrize(("finding", "name"), [
-    (NAMED_FINDING, "test_an_empty_input_totals_zero"),
-    ({**{k: v for k, v in NAMED_FINDING.items() if k != "test"}, "ruleId": "Empty-Input"},
-     "test_review_empty_input")])
-def test_a_redraft_is_told_the_test_each_review_finding_names_and_lands_with_it(
+    (NAMED_FINDING, "test_an_empty_input_totals_zero"), (RULED_FINDING, finding_test(RULED_FINDING, 1))])
+def test_a_redraft_adds_each_review_finding_test_in_a_test_file_the_issue_does_not_list(
     repository: Repository, monkeypatch: pytest.MonkeyPatch, finding: dict[str, Any], name: str,
 ) -> None:
-    """The drafter is told each required name, the reviewer's own or one derived from the finding's
-    identifier; a draft that defines it reaches the landing gate."""
+    """2026-12-25 (PR #254 review): with only a source file listed, a redraft could not add the test
+    its finding required without changing a file outside Files. The drafter is told each required
+    name, the reviewer's own or one derived from the finding, and that it may add test files; a
+    draft that defines it in one reaches the landing gate."""
     adapter, _, _ = repository
     p = payload()
-    p["specification"]["files"] = ["example.txt", "tests/test_example.py"]
+    p["specification"]["files"] = ["example.txt"]
     p["review_failures"] = [{"verdict": "findings", "findings": [finding]}]
     adapter.models["codex"]["draft_argv"] = drafting(
         "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
         "Path('example.txt').write_text('after\\n'); Path('tests').mkdir(exist_ok=True); "
-        f"Path('tests/test_example.py').write_text('def {name}(): pass\\n') if {name!r} in prompt else None")
+        f"Path('tests/test_example.py').write_text('def {name}(): pass\\n') "
+        f"if {name!r} in prompt and 'any test file' in prompt else None")
     gates: list[str] = []
 
     def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
@@ -143,6 +149,45 @@ def test_a_redraft_is_told_the_test_each_review_finding_names_and_lands_with_it(
     result = adapter.invoke("draft", p)
     assert "reason" not in result
     assert gates == [result["head"]]
+
+
+def test_a_review_finding_test_already_in_the_base_does_not_satisfy_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a finding's test was satisfied by a def the base already had, so a
+    redraft passed the gate without a test for its defect. The draft must add or change it."""
+    adapter, repo, _ = repository
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_example.py").write_text("def test_an_empty_input_totals_zero():\n    pass\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "an earlier test")
+    git(repo, "push", "origin", "main:stage")
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests not added by this draft: test_an_empty_input_totals_zero")
+    assert result["pushed"] is False and gates == []
+
+
+def test_two_review_findings_of_one_rule_require_distinct_tests() -> None:
+    """2026-12-25 (PR #254 review): a name derived from `ruleId` alone was shared by two findings of
+    one rule, so the second redraft passed on the first's test. Each derived name carries the item
+    and the finding instance, and is the same in every later round."""
+    other = {**RULED_FINDING, "locations": [{"path": "example.txt", "startLine": 2, "endLine": 2}]}
+    names, unnamed = finding_tests([{"findings": [RULED_FINDING]}, {"findings": [other]}], 1)
+    assert unnamed == 0 and len(names) == 2 and names[0] != names[1]
+    assert all(name.startswith("test_review_empty_input_1_") for name in names)
+    assert finding_test(RULED_FINDING, 2) != names[0]
+    assert finding_test(dict(RULED_FINDING), 1) == names[0]
 
 
 def test_a_review_finding_that_names_no_test_does_not_block_the_redraft(
