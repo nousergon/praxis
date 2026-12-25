@@ -84,6 +84,9 @@ def units(config: HostConfigSpec, path: Path) -> dict[str, str]:
             # The command Praxis's own deployer's unit ran, byte for byte: whichever of the two units
             # systemd has loaded, it starts the deployer of the release `current` names (`host.main`).
             f"[Service]\nType=oneshot\nExecStart={praxis} deploy\n"
+            # Whatever the run's end, systemd then loads the deploy unit `current` leads to, so a
+            # handover back to Praxis's own deployer never runs it in this unit's definition.
+            "ExecStopPost=-/usr/bin/systemctl daemon-reload\n"
             # A restart waits for the worker to drain its slots.
             "TimeoutStartSec=2h\nCacheDirectory=praxis-deploy\nEnvironment=HOME=/var/cache/praxis-deploy\n"
             # Qualification runs as the worker: its checkouts are in the home and the state root.

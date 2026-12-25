@@ -104,6 +104,7 @@ def test_the_deploy_unit_runs_the_command_of_the_replaced_deployers_unit_with_it
     current = f"{fake.root}/current"
     replaced = f"ExecStart={current}/venv/bin/praxis --config {current}/config/config.yaml deploy\n"
     assert replaced in unit
+    assert "ExecStopPost=-/usr/bin/systemctl daemon-reload\n" in unit  # never outlives a run
     replaced_writes = {str(fake.root), "/srv/config-checkout", "/etc/systemd/system", str(fake.home),
                        CONFIG["state_root"]}
     writes = next(line for line in unit.splitlines() if line.startswith("ReadWritePaths="))
@@ -367,7 +368,7 @@ def test_a_worker_cap_also_set_in_the_service_map_is_refused(tmp_path: Path, dir
     assert f"{directive}=4G" in fake.units()[deploy.WORKER]
 
 
-@pytest.mark.parametrize("unreadable", ["serve.json", "workers/1.json"])
+@pytest.mark.parametrize("unreadable", ["serve.json", "workers/1.json", "running, no release"])
 def test_in_use_refuses_on_an_unreadable_record_so_the_deployer_prunes_nothing(
         tmp_path: Path, capsys: pytest.CaptureFixture[str], unreadable: str) -> None:
     """A record it could not read was skipped, so the list looked whole and prune could remove a
@@ -376,7 +377,10 @@ def test_in_use_refuses_on_an_unreadable_record_so_the_deployer_prunes_nothing(
     (state / "workers").mkdir(parents=True)
     path = write(tmp_path, {**CONFIG, "state_root": str(state)})
     _ = (state / "serve.json").write_text(json.dumps({"pid": os.getpid(), "release": "/r/new/config/c.yaml"}))
-    _ = (state / unreadable).write_text("{not json")
+    if unreadable == "running, no release":  # a partial list too: skipped, it looked whole
+        _ = (state / "workers/1.json").write_text(json.dumps({"pid": os.getpid()}))
+    else:
+        _ = (state / unreadable).write_text("{not json")
     assert host.main(["--config", str(path), "in-use"]) == 1
     out, err = capsys.readouterr()
     assert out == "" and "in-use" in err

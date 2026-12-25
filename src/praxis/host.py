@@ -1187,7 +1187,7 @@ def in_use(config: HostConfigSpec) -> set[Path]:
     A record that exists but cannot be read raises: a partial list would let prune remove a release
     a slot still reads, and the deployer prunes nothing when this fails. A record removed while it
     is read was a stopped process's."""
-    files: list[object] = []
+    files: list[str] = []
     for path in (serve_record(config), *sorted(worker_records(config).glob("*.json"))):
         try:
             written = json.loads(path.read_text())
@@ -1199,9 +1199,12 @@ def in_use(config: HostConfigSpec) -> set[Path]:
             raise ValueError(f"{path.name}: unreadable record")  # noqa: TRY004 - one refusal for both
         record = cast(dict[str, Any], written)
         if running(record.get("pid")):
-            files.append(record.get("release"))
+            release = record.get("release")
+            if not isinstance(release, str) or not release:  # a running process whose file is unknown
+                raise ValueError(f"{path.name}: a running process names no release")
+            files.append(release)
     # `<release>/config/<file>`: the release is two levels up.
-    return {Path(file).parent.parent for file in files if isinstance(file, str) and file}
+    return {Path(file).parent.parent for file in files}
 
 
 def fresh(at: object, now: float, limit: float) -> bool:
