@@ -528,7 +528,8 @@ def tracker_key(tracker: str) -> str:
 Readiness = Literal["ready", "closed", "unlabelled", "gated", "pull_request"]
 #: Why a claimed item may never be drafted now (`Runner.claim`): its issue is not ready
 #: (`readiness`), its issue now names another target repository than its row (`claim_refusal`),
-#: or its target has no landing route (`landing_route`). Each retires the row with this code.
+#: or its target is not a route a draft may be written for (`draft_route`). Each retires the row
+#: with this code.
 ClaimRefusal = Literal["issue_not_ready", "target_changed", "no_landing_route"]
 
 
@@ -554,13 +555,20 @@ def readiness(issue: Mapping[str, Any], ready_label: str) -> Readiness:
 def landing_route(route: object) -> bool:
     """Whether a runtime route (`host.runtime`) can land a draft: a base and a target branch and a
     landing gate. The draft step refuses a repository without one (`adapters.GitAdapters.route`), and
-    a claim retires an item whose target has none (`no_landing_route`)."""
+    a route a draft may be written for needs one (`draft_route`)."""
     if not isinstance(route, dict):
         return False
     found = cast(dict[str, object], route)
     check: object = found.get("check")
     return (all(isinstance(found.get(key), str) and found[key] for key in ("base", "target"))
             and isinstance(check, list) and len(cast(list[object], check)) > 0)
+
+
+def draft_route(route: object) -> bool:
+    """Whether an item may be drafted for a runtime route: it can land (`landing_route`) and is not
+    `review_only`, whose pull requests are only reviewed. A claim retires any other item
+    (`no_landing_route`)."""
+    return landing_route(route) and not cast(dict[str, object], route).get("review_only")
 
 
 def claim_refusal(issue: Mapping[str, Any], *, target: str, ready_label: str,
