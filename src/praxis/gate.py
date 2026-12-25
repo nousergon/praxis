@@ -19,6 +19,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
@@ -30,6 +31,7 @@ from time import monotonic, sleep
 from typing import IO, TYPE_CHECKING, Protocol, cast
 from xml.etree import ElementTree
 
+from nousergon_lib.agent_heartbeat import log
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from pydantic import TypeAdapter, ValidationError
@@ -41,7 +43,9 @@ from praxis.process import (
     child_environment,
     failure_summary,
     failure_tail,
+    gate_run_fields,
     masked,
+    phase_line,
     release_tools,
 )
 from praxis.records import GATE_DOCUMENT, GateHost, json_sequence
@@ -819,6 +823,8 @@ class GateRunner:
     regenerated: Path | None = None
     changed_paths: ChangedPaths = field(default=changed_paths)
     fetch: Callable[[str], bytes] = field(default=lambda url: fetch(url))
+    #: The run's seconds by phase (`records.GatePhases`), each written as its phase ends.
+    phases: Json = field(default_factory=dict[str, object])
 
     def refuse_runtime_download(self, name: str, text: str) -> None:
         if url := runtime_download_url(text):
@@ -889,8 +895,9 @@ class GateRunner:
                 report = venv / f"reproduce-{index}.xml"
                 argv = [str(interpreter), "-m", "pytest", "-q", "-p", "no:cacheprovider",
                         f"--junitxml={report}", "--", node]
-                result, oom_before, oom_after = self.inside(venv, interpreter, argv, timeout=CHECK_SECONDS,
-                                                            name="pytest")
+                with self.phase("pytest"):
+                    result, oom_before, oom_after = self.inside(
+                        venv, interpreter, argv, timeout=CHECK_SECONDS, name="pytest")
                 if result.returncode not in (0, 1, 4, 5):
                     raise could_not_run("tests", result, oom_before, oom_after)
                 if result.returncode == 1 or (result.returncode and junit_failed(report)):
@@ -994,11 +1001,27 @@ class GateRunner:
     def environment(self, repository: Declared, extras: Sequence[str],
                     ) -> Generator[tuple[Path, Path], None, None]:
         """The draft installed into a virtualenv of its own under the cache (`install`): (its
-        directory, its interpreter), removed afterwards."""
+        directory, its interpreter), removed afterwards. Its seconds are the run's `install_s`."""
         self.cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=RUN_PREFIX, dir=self.cache) as directory:
             venv = Path(directory) / "venv"
-            yield venv, self.install(venv, repository, extras)
+            with self.phase("install"):
+                interpreter = self.install(venv, repository, extras)
+            yield venv, interpreter
+
+    @contextmanager
+    def phase(self, name: str) -> Generator[None, None, None]:
+        """Add the block's seconds to the run's `<name>_s` (`records.GatePhases`), however it ends,
+        and say on stderr as it starts and ends (`process.GATE_PHASE`), so a run killed inside it
+        still leaves its watcher the phases before it and this one's start."""
+        print(phase_line(name), file=sys.stderr, flush=True)
+        started = monotonic()
+        try:
+            yield
+        finally:
+            key, seconds = f"{name}_s", monotonic() - started
+            self.phases[key] = round(cast(float, self.phases.get(key, 0.0)) + seconds, 3)
+            print(phase_line(name, seconds), file=sys.stderr, flush=True)
 
     def run_checks(self, venv: Path, interpreter: Path, repository: Declared, lint: list[str],
                    typed: list[str], tests: list[str], *, whole: bool = False) -> Json | None:
@@ -1009,17 +1032,19 @@ class GateRunner:
         baseline, copy = Path.cwd() / repository.baseline, venv / "baseline.json"
         if (typed or whole) and baseline.is_file():
             shutil.copyfile(baseline, copy)
-        runs = ([("ruff check", [tool("ruff"), "check", "--no-cache", "--force-exclude", *lint])]
+        runs = ([("ruff check", "ruff", [tool("ruff"), "check", "--no-cache", "--force-exclude", *lint])]
                 if lint else []) + (
-            [("basedpyright", [tool("basedpyright"), "--pythonpath", str(interpreter),
-                               *(["--baselinefile", str(copy)] if baseline.is_file() else []),
-                               *([] if whole else typed)])] if typed or whole else []) + (
-            [("pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
-                         "--continue-on-collection-errors", *tests])] if tests else [])
+            [("basedpyright", "basedpyright",
+              [tool("basedpyright"), "--pythonpath", str(interpreter),
+               *(["--baselinefile", str(copy)] if baseline.is_file() else []),
+               *([] if whole else typed)])] if typed or whole else []) + (
+            [("pytest", "pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
+                                   "--continue-on-collection-errors", *tests])] if tests else [])
         found: list[tuple[str, str]] = []
-        for check, argv in runs:
-            result, oom_before, oom_after = self.inside(venv, interpreter, argv, timeout=CHECK_SECONDS,
-                                                        name=check)
+        for check, phase, argv in runs:
+            with self.phase(phase):
+                result, oom_before, oom_after = self.inside(venv, interpreter, argv, timeout=CHECK_SECONDS,
+                                                            name=check)
             output = result.stdout + result.stderr
             if result.returncode:
                 self.refuse_runtime_download("tests", output)
@@ -1178,7 +1203,7 @@ def unjudged(exc: Exception) -> Json:
 
 def run_record(
     document: Json, *, repo: str, head: str, base: str, seconds: float, queue_seconds: float | None,
-    placement: str,
+    placement: str, run_id: str | None = None,
 ) -> sandbox.RunRecord:
     """Pure but for the run id and clock. One gate run's `test_gate_runs` row (environment
     `praxis`): the whole gate is one run, so its image columns are empty."""
@@ -1196,11 +1221,11 @@ def run_record(
                           seconds=round(seconds, 1), engine="")
     return sandbox.row(run, repo=repo.split("/")[-1], sha=head, base=base, environment="praxis",
                        queue_seconds=None if queue_seconds is None else round(queue_seconds, 1),
-                       placement=placement)
+                       placement=placement, run_id=run_id)
 
 
 def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenerated: Path | None = None,
-          ) -> Json:
+          run_id: str | None = None) -> Json:
     """A routed repository's landing gate on this host, run in the draft's worktree: its one gate
     document (`exit_status` gives the command's status). Its steps are the route gate's `steps`
     (`GateRunner.run`), after one of the host's permits, and it writes GATE_STARTED once it holds a
@@ -1209,8 +1234,17 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
     written never changes the verdict. Anything any step prints goes to stderr. With `reproduce`,
     it runs only those pytest nodes (`GateRunner.reproduce`) for a review step, which records the
     outcome itself, so no landing-gate row is spooled. With `regenerated`, the files the run
-    regenerates are written there (`GateRunner.regenerated`)."""
+    regenerates are written there (`GateRunner.regenerated`). Every document a started gate emits
+    carries the run's `phases` (`records.GatePhases`), whatever its outcome, and the run writes one
+    `gate_run` line on stderr with them (`process.gate_run_fields`), keyed by its row's run id, which
+    its watcher passes to the host's journal (`adapters.GateWatch`), so the journal shows where a
+    run's time went, a review's reproduction included. Each phase also says on stderr as it starts
+    and ends (`process.GATE_PHASE`), for a run killed before its document. The run's id is
+    `run_id`, the one its caller allocated (`process.GATE_RUN_ID`), or a new one, fixed before the
+    permit wait and any phase, so a run killed before its row is written by its caller under the
+    same id."""
     started = monotonic()
+    run_id = run_id or uuid.uuid4().hex
     if not re.fullmatch("[0-9a-f]{40}", base):
         return no_verdict("gate", "the gate needs the exact base commit", "gate_execution_failed")
     head = ""
@@ -1220,20 +1254,28 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
             if waited >= 1:
                 print(f"praxis gate: waited {waited:.0f}s for a landing-gate permit", file=sys.stderr)
             print(GATE_STARTED, file=sys.stderr, flush=True)
+            phases: Json = {}
             try:
                 with redirect_stdout(sys.stderr):
-                    document = finalized(steps(settings, base, reproduce, regenerated))
+                    found = steps(settings, base, reproduce, regenerated, phases)
             except Exception as exc:  # noqa: BLE001 - a gate that cannot run is a document, never red
-                document = unjudged(exc)
+                found = unjudged(exc)
+            document = finalized({**found, "phases": phases})
             if not reproduce:
-                spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=waited)
+                spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=waited,
+                      run_id=run_id)
+            phased = cast(Json, document.get("phases") or {})
+            log(run_id, "gate_run", gate_run_fields(str(document["outcome"]), phased,
+                                                    run_s=monotonic() - started - waited, wait_s=waited),
+                "praxis-gate")
     except PermitWaitExpired as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         document = no_verdict("gate permit", str(exc), "gate_permit_wait_expired")
         if not reproduce:
             # Its row too, its queue the whole wait: starvation shows in `test_gate_runs`, never only
             # as time missing from a draft (2026-12-24: a 600 s expiry lost 625 s with no row).
-            spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=exc.waited)
+            spool(document, settings, head=head, base=base, seconds=monotonic() - started, waited=exc.waited,
+                  run_id=run_id)
         return document
     except Exception as exc:  # noqa: BLE001 - see above
         document = unjudged(exc)
@@ -1248,28 +1290,31 @@ def exit_status(document: Json) -> int:
     return OUTCOME_EXIT[str(document["outcome"])]
 
 
-def spool(document: Json, settings: GateHost, *, head: str, base: str, seconds: float, waited: float) -> None:
+def spool(document: Json, settings: GateHost, *, head: str, base: str, seconds: float, waited: float,
+          run_id: str) -> None:
     """Spool the run's row. Telemetry: a failure says so on stderr and never changes the verdict."""
     try:
         sandbox.spool(run_record(document, repo=settings.repo, head=head, base=base, seconds=seconds,
-                                 queue_seconds=waited, placement="box"), Path(settings.spool))
+                                 queue_seconds=waited, placement="box", run_id=run_id), Path(settings.spool))
     except (OSError, ValueError) as exc:
         print(f"praxis gate: test_gate_runs row not spooled ({type(exc).__name__})", file=sys.stderr)
 
 
 def steps(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenerated: Path | None = None,
-          ) -> Json:
+          phases: Json | None = None) -> Json:
     """The route gate's steps, with the release's own uv and ruff. `publication` checks every added
     line against the generic and the operator's patterns; a private repository's `credentials` only
     against the generic credential patterns (`publication.CREDENTIALS`), since deployment facts
-    belong there."""
+    belong there. The run's phases are written into `phases` as each one ends (`GateRunner.phases`),
+    so a step that raises still leaves the ones before it."""
     gate = settings.gate
     wanted = gate["steps"]
     patterns = publication.operator_patterns(settings.patterns) if "publication" in wanted else (
         {name: publication.PATTERNS[name] for name in publication.CREDENTIALS} if "credentials" in wanted
         else {})
     tools, _ = release_tools()
-    runner = GateRunner(Path(settings.cache), tools, regenerated=regenerated)
+    runner = GateRunner(Path(settings.cache), tools, regenerated=regenerated,
+                        phases=phases if phases is not None else {})
     if reproduce:
         return runner.reproduce(base, reproduce, gate.get("extras", DEFAULT_EXTRAS))
     return runner.run(

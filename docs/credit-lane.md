@@ -138,8 +138,8 @@ legacy `complexities` setting from operator configuration.
 
 Praxis delegates the complexity decision to `nousergon_lib.review_policy`.
 Items classified as review-free can land on passing checks even with prior review failures.
-For review-required items, exhausting the review-round limit triggers a redesign under a drafter
-waiver as well. Praxis records a waiver as `waived` in `praxis.runs.reviewer` and records the
+For review-required items, exhausting the review-round limit stops the item for a person under a
+drafter waiver as well. Praxis records a waiver as `waived` in `praxis.runs.reviewer` and records the
 complexity and drafter in the review evidence. The authority check still holds red-line merges
 for owner approval. The release workflow uses the shared policy and the merged PR's complexity label.
 

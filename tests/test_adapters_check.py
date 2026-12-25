@@ -26,6 +26,7 @@ from adapter_support import repository as repository
 from test_runner import MODELS
 
 from praxis.adapters import (
+    GateWatch,
     GitAdapters,
 )
 from praxis.credit_tools import DEADLINE
@@ -297,12 +298,13 @@ def test_the_drafter_check_and_the_landing_gate_run_one_command(
         timeout: float | None = None,
         deadline: float | None = None,
         raw: bool = False,
+        watch: GateWatch | None = None,
     ) -> str:
         if argv[0] == "gate-tool":
             ran.append(argv)
             return GREEN_DOCUMENT
         return original(argv, cwd, text, environment=environment, timeout=timeout, deadline=deadline,
-                        raw=raw)
+                        raw=raw, watch=watch)
 
     monkeypatch.setattr(adapter, "command", command)
     credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
@@ -332,11 +334,12 @@ def test_the_landing_gate_did_not_finish_before_the_draft_step_deadline(
         timeout: float | None = None,
         deadline: float | None = None,
         raw: bool = False,
+        watch: GateWatch | None = None,
     ) -> str:
         if argv[0] == "gate-tool":
             raise subprocess.TimeoutExpired(argv, timeout if timeout is not None else adapter.timeout)
         return original(argv, cwd, text, environment=environment, timeout=timeout, deadline=deadline,
-                        raw=raw)
+                        raw=raw, watch=watch)
 
     monkeypatch.setattr(adapter, "command", command)
     adapter.config["routes"]["example/project"]["check"] = ["gate-tool"]
@@ -653,11 +656,12 @@ def test_a_draft_deadline_reason_names_model_gate_wait_and_gate_run_seconds(
     the step's one `draft_step` line now account for the whole step (setup, model and its calls, the
     gate's count, permit wait and run, other tools, compaction, closing), the parts summing to the
     wall time within 1 s, the reason keeps its red/green suffix, and the ledger still counts it a
-    draft failure."""
+    draft failure. The gate's run is split by the phases its document reports (`records.GatePhases`)."""
     from praxis.ledger import code
     adapter, _, _ = repository
-    adapter.config["routes"]["example/project"]["check"] = _queued_gate(
-        1.0, red_document("FAILED tests/test_x.py::test_y"), 1)
+    document = {**json.loads(red_document("FAILED tests/test_x.py::test_y")),
+                "phases": {"install_s": 6.4, "ruff_s": 1.2, "pytest_s": 3.0}}
+    adapter.config["routes"]["example/project"]["check"] = _queued_gate(1.0, json.dumps(document), 1)
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
     # A 4-second draft after its closing reserve: write (1 s), finish (1 s), the gate (1 s queued,
     # then red), and a last finish whose answer comes back past the deadline.
@@ -687,6 +691,9 @@ def test_a_draft_deadline_reason_names_model_gate_wait_and_gate_run_seconds(
     assert step["run_id"] == "test-run" and step["source"] == "praxis-draft"
     logged = dict(pair.split("=") for pair in step["outcome"].split())
     assert logged["checks_n"] == "1" and abs(float(logged["unaccounted_s"])) <= 1
+    assert {k: logged[k] for k in logged if k.startswith("checks_") and k[7:-2] in (
+        "install", "ruff", "basedpyright", "pytest")} == {
+        "checks_install_s": "6", "checks_ruff_s": "1", "checks_basedpyright_s": "0", "checks_pytest_s": "3"}
 
 
 def test_time_waiting_for_the_gate_permit_does_not_count_against_the_draft_deadline(
@@ -937,3 +944,170 @@ def test_a_kept_draft_is_carried_onto_a_base_that_moved_while_the_gate_was_busy(
     assert git(remote, "show", third["head"] + ":other.txt") == "unrelated"
     with pytest.raises(subprocess.CalledProcessError):
         git(repo, "rev-parse", "--verify", "refs/praxis/kept/example/project/1")
+
+
+def _phased_gate(document: str | None, *, ended: tuple[tuple[str, float], ...], running: str = "",
+                 said: str = "", given: Path | None = None) -> list[str]:
+    """A landing gate that starts, says each of its `ended` phases started and ended after its
+    seconds (`process.GATE_PHASE`), then `said`, and answers `document` green; or, given a phase
+    `running`, starts it and runs on until it is killed. With `given`, it first appends the run id
+    it was given (`process.GATE_RUN_ID`) to that file, one per line."""
+    from praxis.process import GATE_RUN_ID, GATE_STARTED, phase_line
+    lines = [GATE_STARTED, *(line for name, seconds in ended
+                             for line in (phase_line(name), phase_line(name, seconds)))]
+    lines += [phase_line(running)] if running else []
+    tail = "time.sleep(30)" if running else f"print({document!r})"
+    record = (f"open({str(given)!r}, 'a').write(os.environ[{GATE_RUN_ID!r}] + chr(10)); "
+              if given else "")
+    return [sys.executable, "-c",
+            f"import os, sys, time; {record}sys.stderr.write({chr(10).join(lines) + chr(10) + said!r}); "
+            f"sys.stderr.flush(); {tail}"]
+
+
+def test_a_draft_gate_run_line_reaches_the_host_log(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-24: a green draft gate wrote its `gate_run` line to the adapter's stderr pipe, and the
+    adapter kept only its stdout, so the line never reached the host's journal. The adapter passes
+    the gate's own line on, once, to its stderr, where the runner forwards a structured line
+    (`run.forward_lines`); the gate's progress lines stay out of it."""
+    from praxis.run import LOG_KEYS
+    adapter, _, _ = repository
+    ran = json.dumps({"run_id": "gate-run-1", "step": "gate_run", "source": "praxis-gate",
+                      "outcome": "outcome=green install_s=2.0 ruff_s=- basedpyright_s=- pytest_s=1.0"})
+    document = json.dumps({**json.loads(GREEN_DOCUMENT), "phases": {"install_s": 2.0, "pytest_s": 1.0}})
+    adapter.config["routes"]["example/project"]["check"] = _phased_gate(
+        document, ended=(("install", 2.0), ("pytest", 1.0)), said=ran + "\n")
+    credit_model(adapter, monkeypatch, [WRITE, FINISH])
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    assert "head" in adapter.invoke("draft", p)
+    err = capsys.readouterr().err
+    lines = [json.loads(line) for line in err.splitlines() if line.startswith("{")]
+    [line] = [line for line in lines if line["step"] == "gate_run"]
+    assert line == json.loads(ran) and frozenset(line) == LOG_KEYS
+    assert "praxis-gate: phase" not in err
+
+
+def test_a_gate_killed_at_the_deadline_keeps_its_finished_phases(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-24: a gate still in a check at the draft deadline was killed before it wrote its
+    document or its `gate_run` line, so the draft reported gate time with zero phase seconds. The
+    phases it ended still count, the one it was in counts for the seconds it ran, and one `gate_run`
+    line (outcome `timeout`) names that phase, under the gate run's own id, never the draft's."""
+    adapter, _, _ = repository
+    given = Path(adapter.config["gate_runs_spool"]).parent / "given-ids"
+    adapter.config["routes"]["example/project"]["check"] = _phased_gate(
+        None, ended=(("install", 2.4),), running="pytest", given=given)
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    adapter.step_seconds = 3  # A 2.4-second draft: the gate is killed in its pytest phase.
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert result["pushed"] is False, result
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    [ran] = [line for line in lines if line["step"] == "gate_run"]
+    [gate_run_id] = given.read_text().split()
+    assert (ran["run_id"], ran["source"]) == (gate_run_id, "praxis-gate")
+    row = json.loads((Path(adapter.config["gate_runs_spool"]) / f"{gate_run_id}.json").read_text())
+    assert (row["run_id"], row["verdict"]) == (gate_run_id, "no-verdict")
+    gate = dict(pair.split("=") for pair in ran["outcome"].split())
+    assert (gate["outcome"], gate["timed_out"], gate["install_s"], gate["ruff_s"]) == (
+        "timeout", "pytest", "2.4", "-")
+    assert float(gate["pytest_s"]) > 0.5
+    [step] = [line for line in lines if line["step"] == "draft_step"]
+    logged = dict(pair.split("=") for pair in step["outcome"].split())
+    assert logged["checks_install_s"] == "2" and int(logged["checks_pytest_s"]) >= 1
+
+
+def test_a_draft_step_sums_each_phase_over_its_gate_runs() -> None:
+    """Two gate runs in one draft step (two distinct trees): its `draft_step` line shows each
+    phase's seconds summed over both, never only the last run's."""
+    from praxis.credit_tools import StepTimes
+    from praxis.records import GatePhases
+    times = StepTimes()
+    times.phased(GatePhases(install_s=1.4, pytest_s=2.0))
+    times.phased(GatePhases(install_s=1.4, ruff_s=0.6))
+    logged = dict(pair.split("=") for pair in times.fields().split())
+    assert {k: logged[f"checks_{k}_s"] for k in ("install", "ruff", "basedpyright", "pytest")} == {
+        "install": "3", "ruff": "1", "basedpyright": "0", "pytest": "2"}
+
+
+def test_a_gate_killed_at_the_deadline_leaves_its_own_gate_run_record(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-24: a gate killed mid-pytest was logged under the draft step's id, before it had a
+    gate-run id or a `test_gate_runs` row, so its line joined no record, and two such gates in one
+    step shared one id. Each gate run gets its own id before it starts (`process.GATE_RUN_ID`); a
+    killed one leaves its `gate_run` line and its row (no-verdict, its phases so far) under that id;
+    a review's reproduction, which spools no row (`gate.judge`), leaves only its line."""
+    from praxis import sandbox
+    adapter, checkout, _ = repository
+    spool = Path(adapter.config["gate_runs_spool"])
+    given = spool.parent / "given-ids"
+    route = {"check": _phased_gate(None, ended=(("install", 2.4),), running="pytest", given=given)}
+    adapter.timeout = 1  # Each gate is killed 1 s after its start, in its pytest phase.
+    base = "1" * 40
+    for reproduce in ((), (), ("tests/test_x.py::test_y",)):
+        with pytest.raises(subprocess.TimeoutExpired):
+            adapter.gate("example/project", route, base, "0" * 40, checkout, reproduce=reproduce)
+    ids = given.read_text().split()
+    assert len(set(ids)) == 3
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    assert [line["run_id"] for line in lines if line["step"] == "gate_run"] == ids
+    rows = {path.stem: sandbox.RunRecord.model_validate_json(path.read_text())
+            for path in spool.glob("*.json")}
+    assert sorted(rows) == sorted(ids[:2])
+    for run_id in ids[:2]:
+        row = rows[run_id]
+        assert (row.verdict, row.commit_sha, row.base_sha, row.repo) == (
+            "no-verdict", "0" * 40, base, "project")
+        assert row.queue_seconds is not None and row.seconds >= row.queue_seconds + 0.9
+        fields = dict(pair.split("=") for pair in row.harness.split(": ", 1)[1].split())
+        assert (fields["outcome"], fields["timed_out"], fields["install_s"]) == ("timeout", "pytest", "2.4")
+        assert float(fields["pytest_s"]) > 0.5
+
+
+def test_a_killed_gates_row_never_replaces_the_row_the_gate_wrote_first(tmp_path: Path) -> None:
+    """A gate killed just after it spooled its own row: the step's stand-in row for the same run id
+    is refused, so the gate's own outcome stands, as the store keeps the first row of a run id."""
+    from praxis import gate, sandbox
+    def row(outcome: str) -> sandbox.RunRecord:
+        return gate.run_record({"outcome": outcome, "steps": ["tests"], "properties": {},
+                                "could_not_run": "deadline", "reason": "outcome=timeout"},
+                               repo="example/app", head="0" * 40, base="1" * 40, seconds=3.0,
+                               queue_seconds=0.0, placement="box", run_id="the-run")
+    path = sandbox.spool(row("green"), tmp_path)
+    with pytest.raises(FileExistsError):
+        sandbox.spool(row("could_not_run"), tmp_path)
+    assert json.loads(path.read_text())["verdict"] == "green"
+    assert [p.name for p in tmp_path.iterdir()] == ["the-run.json"]
+
+
+def test_a_gate_killed_after_its_own_gate_run_line_gets_no_second_outcome(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A gate writes its row, then its `gate_run` line, then exits: a deadline in that gap left the
+    run with its own outcome and a stand-in `timeout` line under the same id. Once the gate's line is
+    passed on, the kill adds its phases to the step and nothing else: one run, one outcome."""
+    adapter, _, _ = repository
+    spool = Path(adapter.config["gate_runs_spool"])
+    watch = GateWatch()
+    own = json.dumps({"run_id": watch.run_id, "step": "gate_run", "source": "praxis-gate",
+                      "outcome": "outcome=green run_s=2.0"})
+    assert watch.seen(b"praxis-gate: phase pytest started")
+    other = json.dumps({"run_id": "another-run", "step": "gate_run", "source": "praxis-gate",
+                        "outcome": "outcome=red"})
+    assert watch.seen(other.encode()) and not watch.reported  # Only its own run's line counts.
+    assert watch.seen(own.encode())
+    adapter.killed_gate(watch, "example/project", "0" * 40, "1" * 40, spooled=True)
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    assert [line["outcome"] for line in lines if line["step"] == "gate_run"] == [
+        "outcome=red", "outcome=green run_s=2.0"]
+    assert not list(spool.glob("*.json"))
+    assert adapter.times.fields()  # The phases still count in the step's times.

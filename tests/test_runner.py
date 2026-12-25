@@ -84,8 +84,6 @@ class Adapters:
                     "findings": self.findings}
         if step == "check":
             return {"head": payload.get("head", HEAD), "passed": self.checks, "red_lines": self.red_lines}
-        if step == "redesign":
-            return {"issue": payload["tracker_issue"] + 100}
         if step == "land":
             adoption = payload.get("specification", {}).get("adopt")
             return {"head": payload.get("head", HEAD), "pending_merge": True,
@@ -682,7 +680,7 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
 def test_a_round_with_no_valid_verdict_never_uses_a_round(ledger: Ledger, code: str) -> None:
     """2026-12-24: a round in which no reviewer gave a verdict was counted as a used review round, and
     PR #199 review: so was one whose only verdict its own named test refuted; on the item's last round
-    either sent it to redesign on invalid verdicts alone. Whatever way every reviewer call yields no
+    either exhausted its review rounds on invalid verdicts alone. Whatever way every reviewer call yields no
     valid verdict (`records.VerdictRefusal`), nothing judged the draft: the item goes back to ready
     uncounted (`run.ReviewUnavailable`, a `process.RunnerUnavailable`), never `review_rounds_exhausted`,
     with each reviewer's reason and the counts, which the day's report shows once under
@@ -705,7 +703,7 @@ def test_a_round_with_no_valid_verdict_never_uses_a_round(ledger: Ledger, code: 
     assert runner.once() == "setup_hold"
     row = ledger.get("example/project", 1)
     event = row["history"][-1]
-    assert (row["stage"], row["chain_error"]) == ("ready", False) and "redesign" not in adapters.effects
+    assert (row["stage"], row["chain_error"]) == ("ready", False)
     assert event["reason"].startswith(f"{RUNNER_FAILED}review: Refusal: no reviewer gave a valid verdict")
     assert ("tests/test_example.py::test_total" in event["reason"]) == (code == "refuted")
     assert not any(h.get("reason_code") == "review_rounds_exhausted" for h in row["history"])
@@ -795,7 +793,7 @@ def test_an_adoptions_failed_land_is_never_reconciled_as_a_landing_it_opened(led
     assert ledger.get(item.repo, item.issue)["stage"] == "needs_fix"
 
 
-def test_review_rounds_exhausted_refuses_round_three_and_opens_one_redesign(ledger: Ledger) -> None:
+def test_review_rounds_exhausted_refuses_round_three_and_a_new_head_does_not_rearm_it(ledger: Ledger) -> None:
     adapters = Adapters(verdict="findings")
     item, runner = adopted_runner(ledger, adapters)
     key = (item.repo, item.issue)
@@ -813,24 +811,12 @@ def test_review_rounds_exhausted_refuses_round_three_and_opens_one_redesign(ledg
     assert runner.once() == "needs_fix"
     event = ledger.get(*key)["history"][-1]
     assert event["reason_code"] == "review_rounds_exhausted"
-    assert event["evidence"]["redesign_issue"] == item.issue + 100
+    # Parked for a person: neither a requeue nor a new adopted head starts another review budget.
     assert ledger.refresh_adopted(*key, HEAD, "d" * 40) == 0
     assert requeue(ledger, [key], reason="retry", before=later()) == 0
     assert runner.once() == "idle"
     assert adapters.effects.count("review") == 2
-    assert adapters.effects.count("redesign") == ledger.daily(today)["review_rounds_exhausted"] == 1
-
-    # A new item starts fresh, as does an adopted head explicitly tied to its recorded redesign.
-    replacement = dataclasses.replace(issue(complexity="mid"), issue=item.issue + 100)
-    ledger.admit(replacement)
-    adapters.verdict, adapters.findings = "pass", []
-    assert runner.once() == "landed"
-    assert ledger.refresh_adopted(*key, HEAD, "d" * 40, redesign_issue=999) == 0
-    assert ledger.refresh_adopted(*key, HEAD, "d" * 40, redesign_issue=replacement.issue) == 1
-    adapters.reviewed_head = "d" * 40
-    assert runner.once() == "landed"
-    assert ledger.get(*key)["reviewed_sha"] == "d" * 40
-    assert adapters.effects.count("review") == 4
+    assert ledger.daily(today)["review_rounds_exhausted"] == 1
 
 
 @pytest.mark.reason("checks_red")
@@ -845,32 +831,38 @@ def test_checks_red_and_one_failed_review_do_not_exhaust_review_rounds(ledger: L
     assert runner.once() == "needs_fix"
     assert ledger.get(*key)["history"][-1]["reason_code"] == "review_findings"
     assert requeue(ledger, [key], reason="retry", before=later()) == 1
-    assert "redesign" not in adapters.effects
     assert ledger.daily(ledger.calendar.day(datetime.now(UTC)))["review_rounds_exhausted"] == 0
 
 
 @pytest.mark.reason("review_rounds_exhausted")
-def test_review_rounds_exhausted_honors_configured_limit_and_retries_issue_delivery(ledger: Ledger) -> None:
-    class Interrupted(Adapters):
-        failed = False
-
-        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
-            if step == "redesign" and not self.failed:
-                self.failed = True
-                raise OSError("tracker temporarily unavailable")
-            return super().invoke(step, payload)
+def test_exhausted_review_rounds_return_the_item_to_a_person_with_the_findings(ledger: Ledger) -> None:
+    """2026-12-24: an item whose review budget was spent got a new tracker issue, "Redesign #N after
+    failed review rounds", that carried none of the findings and fed the queue again, so one item
+    could be redesigned twice and whoever picked it up had to dig for why. Another model round will
+    not help: the item itself stops for a person, at the configured limit, opening no issue. Its one
+    tracker notice, on the original issue, carries the last round's findings (`file:line` and
+    message); only a relabel re-arms it."""
+    from praxis import intake
 
     ledger.admit(issue(complexity="mid"))
-    adapters = Interrupted(verdict="findings")
+    adapters = Adapters(verdict="findings")
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, review_round_limit=1, admission=READY)
     assert runner.once() == "needs_fix"
-    row = ledger.get("example/project", 1)
-    assert row["chain_error"] is True
-    assert row["history"][-1]["reason_code"] == "review_rounds_exhausted"
-    assert row["history"][-1]["evidence"]["redesign_error"] == "OSError"
     assert runner.once() == "idle"
-    assert ledger.get("example/project", 1)["history"][-1]["evidence"]["redesign_issue"] == 101
+    row = ledger.get("example/project", 1)
+    event = row["history"][-1]
+    assert (row["stage"], row["chain_error"], event["reason_code"]) == (
+        "needs_fix", False, "review_rounds_exhausted")
+    assert code(event["reason"]) == "review_rounds_exhausted"
+    assert "redesign_issue" not in event["evidence"] and "redesign_error" not in event["evidence"]
     assert adapters.effects.count("review") == 1
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
+    (stop,) = ledger.stops("example/project")
+    assert (stop["issue"], stop["code"]) == (1, "review_rounds_exhausted")
+    comment = intake.stop_comment(stop, "ready")
+    assert "`review_rounds_exhausted`" in comment
+    assert "- `src/example.py:3`: one blocking finding\n  - trigger: an empty input" in comment
+    assert intake.STOP_ACTION["needs_fix"].format(ready_label="ready") in comment
 
 
 def test_a_refusal_off_the_closed_set_counts_as_contract_refused(ledger: Ledger) -> None:
@@ -2117,11 +2109,10 @@ def test_a_native_github_step_gets_the_token_and_no_model_step_does(monkeypatch:
     monkeypatch.setenv("TEST_TRACKER_TOKEN", "test-credential")
     command = [sys.executable, "-c",
                "import os,json; print(json.dumps({'available': 'TEST_TRACKER_TOKEN' in os.environ}))"]
-    steps = ("budget", "draft", "review", "check", "land", "state", "probe", "release", "close", "file",
-             "redesign")
+    steps = ("budget", "draft", "review", "check", "land", "state", "probe", "release", "close", "file")
     adapters = CommandAdapters(dict.fromkeys(steps, command), 5, github_token_env="TEST_TRACKER_TOKEN")
     assert {step for step in steps if adapters.invoke(step, {}) == {"available": True}} == {
-        "land", "state", "file", "redesign"}
+        "land", "state", "file"}
 
 
 def test_the_github_steps_are_exactly_the_adapter_steps_that_call_github() -> None:
@@ -2161,7 +2152,7 @@ def test_review_rounds_exhausted_stops_a_ready_item_with_legacy_review_failures(
     event = ledger.get(*key)["history"][-1]
     assert event["reason_code"] == "review_rounds_exhausted"
     assert code(event["reason"]) == "review_rounds_exhausted"
-    assert event["evidence"] == {"redesign_issue": 101}
+    assert event["evidence"] == {}
     assert "draft" not in adapters.effects and "review" not in adapters.effects
 
 
@@ -2175,8 +2166,8 @@ def test_review_rounds_exhausted_stops_a_review_required_item_under_a_drafter_wa
     assert runner.once() == "needs_fix"
     event = ledger.get(*key)["history"][-1]
     assert event["reason_code"] == "review_rounds_exhausted"
-    assert event["evidence"] == {"redesign_issue": 101}
-    assert adapters.effects == ["budget", "redesign"]
+    assert event["evidence"] == {}
+    assert adapters.effects == ["budget"]
 
 
 def test_review_free_item_lands_with_exhausted_legacy_review_failures(ledger: Ledger) -> None:

@@ -457,6 +457,25 @@ class Refused(BaseModel):
 
 
 
+Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+class GatePhases(BaseModel):
+    """Where a landing gate run's seconds went once it held its host permit (the wait is the run
+    record's `queue_seconds`): the draft's environment (`install_s`, `gate.GateRunner.install`) and
+    each check by name. A phase that did not run is null. The phases are parts of the run, so their
+    sum never exceeds it (2026-12-24: runs doubled under load and no record said which part)."""
+    model_config = CONTRACT
+    install_s: Seconds | None = None
+    ruff_s: Seconds | None = None
+    basedpyright_s: Seconds | None = None
+    pytest_s: Seconds | None = None
+
+
+#: A gate run's phases, in run order: each is `GatePhases.<name>_s`.
+GATE_PHASES = ("install", "ruff", "basedpyright", "pytest")
+
+
 class GateVerdict(BaseModel):
     """A red landing gate's document (exit 1): the step that failed and what it found.
     `properties` is the SARIF property bag: a gate's own extras ride there and Praxis reads none."""
@@ -467,6 +486,7 @@ class GateVerdict(BaseModel):
     detail: str = ""
     locations: list[Location] = []
     properties: dict[str, object] = {}
+    phases: GatePhases = GatePhases()
 
 
 class GatePassed(BaseModel):
@@ -478,6 +498,7 @@ class GatePassed(BaseModel):
     #: The test modules the `tests` step ran green at this head: every test in them passed there.
     tests: list[RelativePath] = []
     properties: dict[str, object] = {}
+    phases: GatePhases = GatePhases()
 
 
 #: Why a gate's stdout proved no outcome (`adapters.gate_document`): it wrote no document, a document
@@ -515,6 +536,7 @@ class GateNoVerdict(BaseModel):
     could_not_run: Text
     reason: str
     reason_code: GateReasonCode | None = None
+    phases: GatePhases = GatePhases()
 
 
 #: A landing gate's whole stdout, told apart by its explicit `outcome` tag (a discriminated union,
@@ -1684,6 +1706,54 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
 
 
 HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
+#: How a running worker takes a change to each host configuration key, the one classification
+#: (`config_changes`), as nginx and PostgreSQL split reloadable settings from restart-only ones.
+#: `reload`: read again between claims, so a reload (SIGHUP, `systemctl reload`) applies it at the
+#: next claim boundary: slots and the drafting and review orders, limits and backstops, pacing,
+#: intake policy and the signals' thresholds and alert conditions. `restart`: fixed for a process's
+#: life (where state, credentials, routes, units and paths live, the release, and every model row
+#: or adapter that names an argv or interpreter), so a change to one restarts the worker. A nested
+#: mapping classifies a section's own keys. `test_every_host_config_key_is_classified` holds every
+#: key of `HostConfigSpec` here, so a new key must choose.
+APPLY: Final[Mapping[str, str | Mapping[str, str]]] = MappingProxyType({
+    "state_root": "restart", "region": "restart", "tracker": "restart", "github_api": "restart",
+    "ask_label": "reload", "console_views_schema": "restart", "dsn_parameter": "restart",
+    "github_app": "restart", "commit_identity": "restart", "heartbeat_destination": "restart",
+    "heartbeat_metric": "restart", "intake": "reload", "cadence": "reload", "interfaces": "restart",
+    "routes": "restart", "excluded": "reload", "publication_patterns": "reload",
+    "runner": MappingProxyType({
+        "command_timeout_seconds": "reload", "lease_seconds": "reload", "sweep_day": "reload",
+        "models": "restart", "draft": "reload", "review": "reload", "slots": "reload",
+        "slot_memory_mib": "reload", "drain_grace_seconds": "reload", "draft_until": "reload",
+        "agent_lanes": "reload", "canary": "reload", "review_waiver": "reload",
+        "review_round_limit": "reload", "issue_spec": "reload", "work_policy": "reload"}),
+    "adapters": MappingProxyType({
+        "timeout_seconds": "reload", "step_seconds": "reload", "found_done_gate": "reload",
+        "gate_concurrency": "reload", "gate_permit_wait_seconds": "reload", "draft_call_backstop": "reload",
+        "router_context": "restart", "router": "restart", "credit": "restart"}),
+    "retention": "reload", "signals": "reload", "deploy": "restart"})
+
+
+def config_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Pure. The keys whose value differs between two validated host configurations, as dotted
+    names split by `APPLY`: (reloadable, restart-only). A key `APPLY` does not name is restart-only:
+    unknown is never reloadable."""
+    reloadable: list[str] = []
+    restart: list[str] = []
+
+    def compare(left: Mapping[str, Any], right: Mapping[str, Any], table: Mapping[str, Any],
+                prefix: str) -> None:
+        for key in sorted(left.keys() | right.keys()):
+            if left.get(key) == right.get(key):
+                continue
+            how = table.get(key, "restart")
+            if isinstance(how, Mapping):
+                compare(left.get(key) or {}, right.get(key) or {}, cast(Mapping[str, Any], how),
+                        f"{prefix}{key}.")
+            else:
+                (reloadable if how == "reload" else restart).append(prefix + key)
+    compare(old, new, APPLY, "")
+    return reloadable, restart
 #: The GitHub App modes a host uses, and the exact permissions each grants.
 PUSH_MODE, TRACKER_MODE, DEPLOY_MODE = "push", "tracker", "deploy"
 PUSH_PERMISSIONS = {
