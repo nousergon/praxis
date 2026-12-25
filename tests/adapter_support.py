@@ -4,7 +4,8 @@ Real local Git repositories exercise landing, not mocked Git return values."""
 import json
 import subprocess
 import sys
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -12,11 +13,14 @@ import pytest
 from nousergon_lib.pr_rubric import IDS
 from test_runner import MODELS
 
+from praxis import adapters, chat, credit_tools
 from praxis.adapters import (
+    GateWatch,
     GitAdapters,
 )
 from praxis.chat import ROUTED, ChatClient, Router
 from praxis.github import GitHubError
+from praxis.process import CLOSING_SECONDS, CLOSING_SHARE, TEARDOWN_SECONDS, TEARDOWN_SHARE, reserve
 from praxis.records import GatePassed
 
 Repository = tuple[GitAdapters, Path, Path]
@@ -25,6 +29,67 @@ Repository = tuple[GitAdapters, Path, Path]
 RUBRIC: dict[str, dict[str, str]] = {
     name: {"status": "met", "evidence": f"tests/test_example.py checks line {name}"} for name in IDS}
 CHANGED = json.dumps({"action": "change", "rubric": RUBRIC})
+
+
+#: The stderr line by which a fake landing gate says simulated seconds pass (`StepClock`).
+CLOCK_LINE = "praxis-test: clock +"
+
+
+class StepClock:
+    """The clocks a step reads (`time` in `praxis.adapters`, `praxis.credit_tools` and `praxis.chat`,
+    and the drafter's request timer), on simulated seconds that pass only when the test says so
+    (`skip`) or a fake landing gate does (`passes`). A step's deadline, a gate's own limit and its
+    permit wait then fall at a known point of the step, whatever the machine's load: 2026-12-25, a
+    test that raced a 2.4-second step against real Git and gate processes failed under parallel
+    load (praxis#232). A gate's line is taken in order with its other stderr lines (`GateWatch.seen`),
+    so a phase it says started before the seconds pass is charged them. With `running`, real time
+    passes as well, for a child that only a real timeout ends (a Git hook)."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, running: bool = False) -> None:
+        self.running, self.skipped = running, 0.0
+        self.base_monotonic, self.base_time = time.monotonic(), time.time()
+        for module in (adapters, credit_tools, chat):
+            monkeypatch.setattr(module, "time", self)
+        monkeypatch.setattr(credit_tools, "perf_counter", self.monotonic)
+        seen = GateWatch.seen
+
+        def seen_or_passes(watch: GateWatch, line: bytes) -> bool:
+            text = line.decode(errors="replace").strip()
+            if text.startswith(CLOCK_LINE):
+                self.skip(float(text.removeprefix(CLOCK_LINE)))
+                return True
+            return seen(watch, line)
+
+        monkeypatch.setattr(GateWatch, "seen", seen_or_passes)
+
+    def elapsed(self) -> float:
+        return self.skipped + (time.monotonic() - self.base_monotonic if self.running else 0.0)
+
+    def monotonic(self) -> float:
+        return self.base_monotonic + self.elapsed()
+
+    def time(self) -> float:
+        return self.base_time + self.elapsed()
+
+    def skip(self, seconds: float) -> None:
+        self.skipped += seconds
+
+
+def passes(seconds: float) -> str:
+    """A fake gate's Python statement: `seconds` pass on the test's `StepClock` (its script imports sys)."""
+    return f"sys.stderr.write({CLOCK_LINE + repr(seconds) + chr(10)!r}); sys.stderr.flush(); "
+
+
+#: A fake gate's last statement when it runs on until it is killed; bounded, so a step that never
+#: cuts it fails its test instead of hanging it.
+UNTIL_KILLED = "time.sleep(60)"
+
+
+def past_deadline(step_seconds: float) -> float:
+    """Seconds into a step `step_seconds` long, midway between its deadline and its cutoff: past the
+    deadline, with time left for the step's closing work (`process.reserve`)."""
+    return step_seconds - (reserve(CLOSING_SECONDS, CLOSING_SHARE, step_seconds)
+                           + reserve(TEARDOWN_SECONDS, TEARDOWN_SHARE, step_seconds)) / 2
 
 
 def event_rows(text: str) -> list[dict[str, Any]]:
@@ -80,7 +145,7 @@ def verdict_reply(answer: dict[str, Any]) -> dict[str, Any]:
 
 
 def no_gate(_repo: str, _route: dict[str, Any], _base: str, _head: str, _tree: Path,
-            regenerated: Path | None = None) -> GatePassed:
+            regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
     return GatePassed(outcome="green", steps=["tests"])
 
 

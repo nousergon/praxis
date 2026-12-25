@@ -52,6 +52,13 @@ claim-without-worker:
   action: An item is claimed by a worker process that no longer runs, so it holds its files and
     waits for its lease; serve's start and every slot's pass release such a claim, so read the
     praxis-serve release_orphans log line and the worker journal and restore that release.
+run-end-unpublished:
+  metric: run_ends_unpublished
+  above: 0
+  dedup_minutes: 360
+  action: A run the ledger ended over an hour ago has no ending record, so the console still shows it
+    working; read the praxis worker's run-ends and heartbeat log lines and restore the heartbeat
+    destination's writes or the ledger read.
 intake-failed:
   metric: intake.outcome
   equals: error
@@ -140,6 +147,13 @@ pending-merge-armed-stuck:
   action: A Praxis pull request handed to auto-merge has waited 6 h. Open the oldest one and read its
     failing or missing required check; if the failure is outside the change, fix the base, then update
     its branch; if it is the change's own, close it and requeue the item for a redraft.
+praxis-review-request-waiting:
+  metric: review_request_oldest_minutes
+  above: 120
+  dedup_minutes: 120
+  action: A review request on the review list has waited over 2 h with no verdict or cancellation.
+    Read the oldest one's row in praxis.review_requests (its reason) and the slots' review_request
+    log lines; restore the review list read, the reviewer lanes' budget or route, or the runner fault named.
 merge-hold-unconfirmed:
   metric: merge_hold_unconfirmed
   above: 0

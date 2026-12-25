@@ -11,7 +11,7 @@ import pytest
 from test_runner_ledger import READY, issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
-from praxis import issue_spec
+from praxis import issue_spec, metrics
 from praxis.ledger import Issue, Ledger, RequeueOutcome, code
 from praxis.models import table
 from praxis.records import (
@@ -908,7 +908,8 @@ def test_a_review_fault_retries_the_review_not_the_draft(ledger: Ledger) -> None
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
     assert runner.once() == "setup_hold"
     retry: dict[str, Any] = {"head": HEAD, "branch": "work/example", "base": "", "target": "stage",
-                             "gated_tests": [], "family": "openai", "faults": 1, "host_faults": 0}
+                             "gated_tests": [], "gated_checks": [], "family": "openai", "faults": 1,
+                             "host_faults": 0}
     assert ledger.get("example/project", 1)["history"][-1]["review_retry"] == retry
     assert runner.once() == "landed"
     assert adapters.retries == [None, retry]
@@ -1539,6 +1540,113 @@ def test_every_claim_and_step_writes_one_heartbeat_whatever_the_model(
     assert rec["step"] == "landed"
     assert rec["issue_ref"] == "example/project#1" and rec["session_id"] == beat.parent.name
     assert beat.parent.parent.name == "praxis" and beat.name == "main.json"
+
+
+def _last_record(tmp_path: Path, run_id: str) -> dict[str, Any]:
+    """The run's newest heartbeat record by `at`, as the console's working table reads it."""
+    records = [json.loads(p.read_text()) for p in tmp_path.rglob(f"praxis/{run_id}/main.json")]
+    return max(records, key=lambda r: r["at"])
+
+
+@pytest.mark.parametrize("ended_by", ["recover", "release_orphans", "unclaim"])
+def test_a_run_the_ledger_ends_without_finishing_leaves_an_ending_record(
+    ledger: Ledger, tmp_path: Path, ended_by: str,
+) -> None:
+    """2026-12-24: three runs parked by lease expiry still read 'working' on the console a day later:
+    only the runner's own terminal step wrote an ending record, and lease expiry (`Ledger.recover`),
+    an orphan's release (`Ledger.release_orphans`) and a claim taken back with no terminal step
+    following (`Ledger.unclaim`) wrote none. Every run the ledger ends gets one, its step the outcome,
+    from the next pass of any slot, once."""
+    from praxis.process import process_identity
+    ledger.admit(issue())
+    worker = None
+    if ended_by == "release_orphans":
+        worker = f"{process_identity().split(':')[0]}:an-earlier-boot:4242:1"
+    claim = ledger.claim(8460, item="example/project#1", worker=worker)
+    assert claim is not None
+    run = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, heartbeat=f"file://{tmp_path}/",
+                 admission=READY)
+    run.beat(claim, "draft", "working")
+    assert _last_record(tmp_path, claim.token)["status"] == "working"
+    if ended_by == "recover":
+        ledger.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
+    elif ended_by == "unclaim":
+        ledger.unclaim(claim, reason="credit closed before a call was sent")
+    if ended_by == "unclaim":
+        assert run.publish_ends() == 1  # the runner's own terminal step never followed
+    else:
+        run.once()  # the next pass of any slot
+    rec = _last_record(tmp_path, claim.token)
+    outcome = {"recover": "needs_fix", "release_orphans": "released", "unclaim": "released"}[ended_by]
+    assert (rec["status"], rec["step"], rec["issue_ref"]) == ("ended", outcome, "example/project#1")
+    assert rec["started_at"] <= rec["at"]
+    assert run.publish_ends() == 0  # published once
+    ledger.execute(metrics.SCHEMA)
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["run_ends_unpublished"] == 0
+
+
+def test_a_merge_settled_after_its_run_ended_publishes_the_landed_outcome(
+    ledger: Ledger, tmp_path: Path,
+) -> None:
+    """Review of praxis#242: a pull request merged on a later pass moved the run's ledger outcome from
+    pending_merge to landed, but its ending was already marked published, so the heartbeat kept
+    saying pending_merge. Any write that changes an ended run's outcome clears the mark."""
+    ledger.admit(issue())
+    adapters = Adapters()
+    adapters.pull_state = "open"
+    run = Runner(ledger, adapters, lease_seconds=60, models=MODELS, heartbeat=f"file://{tmp_path}/",
+                 admission=READY)
+    assert run.once() == "pending_merge"
+    token = str(ledger.execute("SELECT run_id FROM praxis.runs")[0]["run_id"])
+    assert _last_record(tmp_path, token)["step"] == "pending_merge"
+    ledger.settle_merges(lambda _receipt: {"state": "merged"}, read_again_seconds=0)  # a later pass
+    assert run.publish_ends() == 1
+    assert ledger.get("example/project", 1)["stage"] == "landed"
+    rec = _last_record(tmp_path, token)
+    assert (rec["status"], rec["step"]) == ("ended", "landed")
+
+
+def test_adding_the_end_marker_marks_old_runs_published_without_writing_them(
+    ledger: Ledger,
+) -> None:
+    """Review of praxis#242: the migration held the table's exclusive lock through a backfill of
+    every historical run. The column is added as metadata only (old runs read as published), and
+    only runs ended in the last two days are made owed, in a separate statement."""
+    ledger.execute("ALTER TABLE praxis.runs DROP COLUMN end_published_at")
+    for run_id, age in (("old", "5 days"), ("recent", "1 hour")):
+        ledger.execute("""INSERT INTO praxis.runs (run_id,key,kind,name,last_seen,ended_at,outcome,
+            source,updated_at) VALUES (%s,'k','issue','n',now(),now()-%s::interval,'needs_fix','praxis-codex',
+            now())""", (run_id, age))
+
+    def version() -> object:  # the old run's row version: a backfill would write a new one
+        return ledger.execute("SELECT xmin::text v FROM praxis.runs WHERE run_id='old'")[0]["v"]
+    before = version()
+    ledger.install()
+    ledger.install()
+    assert version() == before  # no historical row written
+    owed = ledger.execute("SELECT run_id FROM praxis.runs WHERE end_published_at IS NULL")
+    assert owed == [{"run_id": "recent"}]
+
+
+def test_a_run_ended_with_no_ending_record_fires_a_condition(ledger: Ledger) -> None:
+    """The alarm that would have caught 2026-12-24's stuck runs: a run the ledger ended over an hour
+    ago whose ending record is unpublished is counted, and `run-end-unpublished` pages naming it."""
+    from praxis.records import default_conditions
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue())
+    assert ledger.claim(8460, item="example/project#1") is not None
+    ledger.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
+    assert ledger.recover() == 1
+    ledger.execute("UPDATE praxis.runs SET ended_at=now()-interval '2 hours'")
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["run_ends_unpublished"] == 1
+    assert detail["run_ends_unpublished"] == "example/project#1 (needs_fix)."
+    conditions = {"run-end-unpublished": default_conditions()["run-end-unpublished"]}
+    [row] = metrics.evaluate(conditions, found, detail, "https://console.example/page/metrics")
+    assert detail["run_ends_unpublished"] in row["message"]
+    assert ledger.publish_ends(lambda _: True) == 1
+    assert metrics.facts(ledger, datetime.now(UTC), {}, {})[0]["run_ends_unpublished"] == 0
 
 
 BASE = "c" * 40

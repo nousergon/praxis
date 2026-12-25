@@ -45,6 +45,7 @@ from typing import Any, Literal, Protocol, cast
 from urllib.parse import quote
 
 import yaml
+from nousergon_lib import host_deploy
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import safe_load_unique
@@ -62,6 +63,7 @@ from praxis import (
     policy,
     records,
     retention,
+    review_request,
     sandbox,
     work_policy,
 )
@@ -92,13 +94,11 @@ from praxis.process import (
 from praxis.process import credential_helper as helper_value
 from praxis.records import (
     HOST_CONFIG,
-    PINNED_CONFIG,
     PUSH_MODE,
     ROUTE_SETTINGS,
     SCHEMAS,
     TRACKER_MODE,
     CycleReport,
-    DeployRelease,
     GateHost,
     HostConfigSpec,
     app_grants,
@@ -116,6 +116,7 @@ from praxis.run import (
     draft_order,
     drafting_rows,
     eligible_drafters,
+    publish_ends,
     run_with_landing,
     runner,
     validate_order,
@@ -180,8 +181,10 @@ PROGRESS_SECONDS = PROGRESS_TICKS * TICK_SECONDS + FRESH_SECONDS
 #: A slot that exited is restarted no sooner than this.
 RESTART_SECONDS = 60.0
 MAX_SLOTS_PER_LANE = 8
-#: The intake counts that mean an item became claimable.
-READY_COUNTS = ("admitted", "refreshed", intake.ADOPTED, "requeued")
+#: The intake count of review requests newly waiting (`review_intake`), and of all that wait.
+REVIEWS_ADMITTED, REVIEWS_WAITING = "review requests admitted", "review requests waiting"
+#: The intake counts that mean an item, or a review request, became claimable.
+READY_COUNTS = ("admitted", "refreshed", intake.ADOPTED, "requeued", REVIEWS_ADMITTED)
 #: The steps whose GitHub calls are made on the tracker, not on the item's repository.
 TRACKER_STEPS = frozenset({"file"})
 #: The Git host the GitHub App serves (its credential helper refuses any other).
@@ -197,17 +200,8 @@ RELOAD = threading.Event()
 def load(path: Path) -> HostConfigSpec:
     """The validated host configuration at `path` (YAML or JSON), or a ValueError naming each
     failed field. A key the record does not declare, or one a mapping repeats, refuses the file.
-    The one reader of the host configuration file, beside `pin`."""
+    The one reader of the host configuration file."""
     return validated(HOST_CONFIG, parsed(path))
-
-
-def pin(path: Path) -> DeployRelease:
-    """The Praxis pin (`deploy.release`) of the host configuration at `path`, or a ValueError naming
-    each failed field. The running deployer reads a fetched configuration only through this: the
-    pin's own fields are strict, and any other key, known to this release or not, is ignored
-    (`records.PinnedConfig`), so a newer or older release's configuration never blocks the deploy
-    that installs it. The candidate release validates the whole file (`config check`, `qualify`)."""
-    return validated(PINNED_CONFIG, parsed(path))["deploy"]["release"]
 
 
 def beside(directory: Path, name: str) -> dict[str, bytes]:
@@ -332,7 +326,7 @@ class Step:
 def gate_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
     regenerated = os.environ.get(REGENERATED)
     return judge(gate_host(config, args.repo), args.base, args.reproduce,
-                 Path(regenerated) if regenerated else None, os.environ.get(GATE_RUN_ID))
+                 Path(regenerated) if regenerated else None, os.environ.get(GATE_RUN_ID), args.declared)
 
 
 @dataclass(frozen=True)
@@ -459,7 +453,8 @@ STEPS: dict[str, Step] = {
     "close": Step("close_command", "host", close_step, help="close one tracker issue found done (stdin)"),
     "gate": Step("check", "route", gate_step, ("--repo", "{repo}", "--base", "{base}"),
                  help="the route's landing gate on the draft worktree (cwd)", status=exit_status,
-                 options=(("--reproduce", "only run this pytest node, for a review finding; repeatable"),)),
+                 options=(("--reproduce", "only run this pytest node, for a review finding; repeatable"),
+                          ("--declared", "one check the issue declares, run when it is static; repeatable"))),
     "budget": Step("budget_command", "host", budget_step,
                    help="every budget meter the runner reads (the budget adapter's hook)"),
     "alert_intake": Step("alert_intake", "tick", alert_intake_step),
@@ -496,7 +491,7 @@ def credential_helper(config: HostConfigSpec) -> str:
     """The Git `credential.helper` value for every checkout: the GitHub App helper by its Git name,
     minting push-mode tokens from the derived grants. Git finds it on the worker's PATH, which leads
     with the running release's scripts (`deploy.units`), so no stored value names a release's
-    virtualenv, which `deploy.prune` removes (2026-12-22: every draft push failed on a pruned one)."""
+    virtualenv, which the deployer prunes (2026-12-22: every draft push failed on a pruned one)."""
     return helper_value(grants_file(config), PUSH_MODE)
 
 
@@ -551,7 +546,9 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
-                           "native": native}
+                           "native": native,
+                           **({"review_requests": dict(requests)}
+                              if (requests := config.get("review_requests")) is not None else {})}
     return {**config["runner"], **top, "native": {**config["adapters"], **native}}
 
 
@@ -873,9 +870,10 @@ def at_rest(report: Mapping[str, Any]) -> bool:
     """Pure. Whether a ledger pass left nothing for the ledger to do until GitHub changes: it
     succeeded, nothing is working, nothing arrived or was requeued, no agent job or stop notice
     waits, no slot was just woken to settle a pull request (`settling`, `retrying`: a later pass
-    sees what it did), and everything awaiting GitHub is a pull request serve watches (`watched`)."""
+    sees what it did), no run's ending record is left unpublished (`endings_unpublished`, which only
+    a ledger tick retries), and everything awaiting GitHub is a pull request serve watches (`watched`)."""
     return (report.get("outcome") == "ok" and report.get("working") == 0 and report.get("settling") is False
-            and report.get("retrying") is False
+            and report.get("retrying") is False and report.get("endings_unpublished") == 0
             and type(report.get("watched")) is int and report.get("awaiting_github") == report["watched"]
             and not any(report.get(key) for key in (*READY_COUNTS, "agent jobs queued",
                                                      intake.STOP_NOTICE_FAILED, intake.TRACKER_UNREADABLE)))
@@ -924,6 +922,19 @@ class Watch:
     settled: tuple[tuple[object, ...], ...] | None = None
     asked: tuple[tuple[tuple[object, ...], ...], tuple[object, ...]] | None = None
     since: float | None = None
+    #: The review list as the last ledger pass read it (`review_request.list_print`), and how many
+    #: review requests that pass left waiting.
+    reviews: tuple[object, ...] | None = None
+    waiting: int = 0
+
+    def read_reviews(self, config: HostConfigSpec) -> tuple[object, ...] | None:
+        """The review list's print, or None when none is configured or it is unreadable (a change)."""
+        if (settings := config.get("review_requests")) is None:
+            return None
+        try:
+            return review_request.list_print(tracker_transport(config, settings["repo"]), settings)
+        except Exception:  # noqa: BLE001 - unreadable is a change, so the ledger pass runs.
+            return None
 
     def read_listing(self, config: HostConfigSpec) -> tuple[tuple[int, str], ...] | None:
         try:
@@ -947,14 +958,17 @@ class Watch:
         """Whether GitHub still shows what the last ledger pass left: the same ready listing and the
         same state of every waiting pull request."""
         return (self.listing is not None and self.read_listing(config) == self.listing
-                and self.read_pulls(config, self.pulls) == self.prints)
+                and self.read_pulls(config, self.pulls) == self.prints
+                and ("review_requests" not in config
+                     or (self.reviews is not None and self.read_reviews(config) == self.reviews)))
 
     def busy(self, config: HostConfigSpec) -> bool:
         """Whether the listing holds an issue other than a waiting pull request's, which intake may
         act on by time alone (a retry's backoff, a blocker closed), so the idle tick gives it intake."""
         tracker = issue_spec.tracker_key(config["tracker"])
         waiting = {issue for issue_repo, issue, *_ in self.pulls if issue_repo == tracker}
-        return any(number not in waiting for number, _ in self.listing or ())
+        # A review request left waiting (no reviewer could run) is retried on each idle tick.
+        return bool(self.waiting) or any(number not in waiting for number, _ in self.listing or ())
 
     def settle(self, prints: tuple[tuple[object, ...], ...] | None,
                answered: tuple[object, ...]) -> tuple[bool, bool]:
@@ -1007,7 +1021,12 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
         settings = intake_config(config, classify)
         listing = watch.read_listing(config) if watch else None  # before intake: what arrives later is new
         counts = intake.intake(settings, ledger, tracker_transport(config), environment=environment(config))
-        flight = ledger.in_flight()
+        flight = ledger.in_flight(settings.tracker_key)
+        # Runs ended with no ending record (the write failed in every slot's pass, or no slot passed):
+        # serve writes them itself, with no slot to wake, and stays off rest until none is left
+        # (`at_rest`), so each idle tick retries them; counted in `in_flight`'s one statement.
+        if endings := flight.pop("endings"):
+            endings -= publish_ends(ledger, config["heartbeat_destination"], "praxis-serve")
         pulls = tuple(tuple(row) for row in flight.pop("pulls"))
         prints = watch.read_pulls(config, pulls) if watch else None
         # A slot settles the waiting pull requests only when GitHub's state of them moved since the
@@ -1017,7 +1036,7 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             prints, tuple(row[5] for row in pulls))
         settling, retrying = awaiting and settling, awaiting and retrying
         counts = {**counts, **flight, "watched": len(prints or ()), "settling": settling,
-                  "retrying": retrying}
+                  "retrying": retrying, "endings_unpublished": endings}
         # Numbered before the wake, after GitHub was read: the woken pass's read answers it.
         requested = ledger.request_settle() if settling or retrying else {}
         woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
@@ -1031,7 +1050,17 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
                 watch.settled, watch.asked = prints, None
             elif woken and (settling or retrying) and prints is not None:
                 watch.asked = (prints, tuple(requested.get((row[0], row[1])) for row in pulls))
-        return {**counts, "woken": woken}
+        if "review_requests" not in config:
+            return {**counts, "woken": woken}
+        # After the items' intake and wake, so an unreadable review list fails this step without
+        # holding back an item; a request it admitted or left waiting wakes the slots, any of which
+        # answers it (`reviews_wake`).
+        reviews = review_intake(config, ledger, watch)
+        if reviews_wake(reviews):
+            woken += wake_workers(processes, lanes, ready=True, agent_jobs=False, awaiting_github=False,
+                                  agent_lanes=document.get("agent_lanes") or [],
+                                  drafts=lambda lane: drafts(document, lane))
+        return {**counts, **reviews, "woken": woken}
 
     if resting is None:
         step("intake", admit)
@@ -1040,6 +1069,33 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             context = argparse.Namespace(tick=Tick(now, ledger, dict(reports)))
             step(registered.key, lambda run=registered.run, context=context: run(config, context))
     return {**reports.pop("intake", {"outcome": "ok", "resting": True}), **reports}
+
+
+def reviews_wake(reviews: Mapping[str, int]) -> bool:
+    """Pure. Whether a ledger pass's review intake wakes the slots: a request it admitted, or one
+    still waiting because no reviewer could run when last claimed (a spend, credit or route refusal
+    that may since have cleared). The idle tick's pass forced by `Watch.busy` reads the list
+    unchanged and admits nothing, so waking on admissions alone would retry a waiting request at most
+    once; waking on waiting requests retries it on every idle tick."""
+    return bool(reviews[REVIEWS_ADMITTED] or reviews[REVIEWS_WAITING])
+
+
+def review_intake(config: HostConfigSpec, ledger: Ledger, watch: Watch | None) -> dict[str, int]:
+    """Read the review list into the ledger (`review_request.intake`) when its print changed since
+    the last pass read it (always without a `watch`), and count the requests waiting. Called only
+    from a ledger pass, so a resting serve never reaches it."""
+    settings = config.get("review_requests")
+    if settings is None:
+        return {REVIEWS_ADMITTED: 0, REVIEWS_WAITING: 0}
+    transport = tracker_transport(config, settings["repo"])
+    printed = review_request.list_print(transport, settings)
+    admitted = 0
+    if watch is None or printed != watch.reviews:
+        admitted = review_request.intake(transport, ledger, settings, config["routes"])
+    waiting = ledger.waiting_requests()
+    if watch is not None:
+        watch.reviews, watch.waiting = printed, waiting
+    return {REVIEWS_ADMITTED: admitted, REVIEWS_WAITING: waiting}
 
 
 def meters(config: HostConfigSpec, now: datetime | None = None) -> dict[str, Any]:
@@ -1193,19 +1249,28 @@ def prune(config: HostConfigSpec, slots: Iterable[int]) -> None:
 def in_use(config: HostConfigSpec) -> set[Path]:
     """The release directories whose configuration a running worker process reads: serve's file
     and each running slot's. After a reload a slot runs its item in hand from the file it started
-    with, so a deploy prunes none of these (`deploy.Deployer.prune`)."""
-    files: list[object] = []
-    with suppress(OSError, ValueError, AttributeError):
-        written = json.loads(serve_record(config).read_text())
-        if running(written.get("pid")):
-            files.append(written.get("release"))
-    for entry in worker_records(config).glob("*.json"):
-        with suppress(OSError, ValueError, AttributeError):
-            slot = json.loads(entry.read_text())
-            if running(slot.get("pid")):
-                files.append(slot.get("release"))
+    with, so a deploy prunes none of these (`praxis in-use`, the shared deployer's `deploy.reload.in_use`).
+    A record that exists but cannot be read raises: a partial list would let prune remove a release
+    a slot still reads, and the deployer prunes nothing when this fails. A record removed while it
+    is read was a stopped process's."""
+    files: list[str] = []
+    for path in (serve_record(config), *sorted(worker_records(config).glob("*.json"))):
+        try:
+            written = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as unreadable:
+            raise ValueError(f"{path.name}: unreadable record") from unreadable
+        if not isinstance(written, dict):
+            raise ValueError(f"{path.name}: unreadable record")  # noqa: TRY004 - one refusal for both
+        record = cast(dict[str, Any], written)
+        if running(record.get("pid")):
+            release = record.get("release")
+            if not isinstance(release, str) or not release:  # a running process whose file is unknown
+                raise ValueError(f"{path.name}: a running process names no release")
+            files.append(release)
     # `<release>/config/<file>`: the release is two levels up.
-    return {Path(file).parent.parent for file in files if isinstance(file, str) and file}
+    return {Path(file).parent.parent for file in files}
 
 
 def fresh(at: object, now: float, limit: float) -> bool:
@@ -1218,16 +1283,20 @@ def fresh(at: object, now: float, limit: float) -> bool:
 def slot_view(config: HostConfigSpec, slot: dict[str, Any], serve: int, now: float,
               window: float) -> dict[str, Any]:
     """One configured slot judged for serve generation `serve`: `started` (its worker of this
-    generation runs) and `passed` (it completed a pass inside the window). A record of another
-    generation or lane is no record."""
+    generation runs) and `passed` (it completed a pass of this lane inside the window). A record of
+    another generation is no record. One of this generation on another lane is a slot a reload moved
+    while it finished its item in hand (`Slot.take` moves it at its next claim): it is started, so a
+    deploy's readiness never rolls back a reload serve took, but its passes are not this lane's
+    (`lane_pending` names the lane it still runs)."""
     entry: dict[str, Any] = {}
     with suppress(OSError, ValueError):
         entry = json.loads((worker_records(config) / f"{slot['slot']}.json").read_text())
-    if entry.get("serve") != serve or entry.get("lane") != slot["lane"]:
+    if entry.get("serve") != serve:
         entry = {}
-    passed_at = entry.get("passed_at")
+    pending = entry.get("lane") if entry and entry.get("lane") != slot["lane"] else None
+    passed_at = None if pending else entry.get("passed_at")
     return {**slot, "pid": entry.get("pid"), "passed_at": passed_at, "started": running(entry.get("pid")),
-            "passed": fresh(passed_at, now, window)}
+            "passed": fresh(passed_at, now, window), "lane_pending": pending}
 
 
 def age(at: object, now: float) -> str:
@@ -1794,19 +1863,19 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("beat", help="publish the heartbeat while every slot is progressing")
     steps.add_parser("health", help="whether every slot is progressing (read only)").add_argument(
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
-    steps.add_parser("qualify", help="check this release and install its ledger schema")
+    steps.add_parser("qualify", help="check this release, without a database write")
+    steps.add_parser("migrate", help="install this release's ledger schema (the deploy's last qualification)")
+    steps.add_parser("reload-check", help="exit 0 when the worker running --running may take this "
+                     "configuration by reload (`reload_plan`), else 1 with the reason").add_argument(
+        "--running", type=Path, required=True, help="the configuration file the worker runs now")
+    steps.add_parser("in-use", help="print the release directories running worker processes read, "
+                     "one per line")
     steps.add_parser("unclaimable",
                      help="count rows a claim would retire, plus stopped and withdrawn rows "
                           "by reason code (read only)")
-    deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
-    deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
-    deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
-    deploy_step.add_argument("--retry", action="store_true",
-                             help="run again now an input whose last attempt failed")
-    deploy_step.add_argument("--alarm", type=Path,
-                             help="with --contract: check this CloudWatch alarm definition (JSON) against it")
-    deploy_step.add_argument("--namespace",
-                             help="with --contract and no --config: the heartbeat_metric namespace")
+    steps.add_parser("deploy", help="bring this host to its configuration (the shared deployer), or with "
+                     "--render write this release's systemd units").add_argument(
+        "--render", type=Path, help="the directory to write the units to")
     for name, step in STEPS.items():
         if step.scope == "tick":
             continue
@@ -1838,12 +1907,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.step == "config" and args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
         return 0
-    if args.step == "deploy" and (args.alarm or args.namespace) and not args.contract:
-        parser.error("--alarm and --namespace apply only to deploy --contract")
-    if args.step == "deploy" and args.namespace:
-        if args.config is not None:  # one home: with a configuration, its heartbeat namespace
-            parser.error("--namespace replaces --config; give one")
-        return deploy.describe(args.namespace, args.alarm)
     if args.config is None:
         parser.error(f"--config or ${CONFIG_ENV} is required")
     path = Path(args.config)
@@ -1869,10 +1932,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(json.dumps(result, sort_keys=True))
         return 0 if result["accepted"] else 1
-    if args.step == "deploy" and args.contract:
-        return deploy.describe(load(path)["heartbeat_metric"]["namespace"], args.alarm)
+    if args.step == "deploy" and args.render is not None:
+        return deploy.render(load(path), path, args.render)
     if args.step == "deploy":
-        return deploy.main(load(path), render=args.render, retry=args.retry)
+        # The deploy unit's command, and the very command Praxis's own deployer's unit runs, so a
+        # host whose systemd still has that unit loaded starts the shared deployer of this release.
+        return host_deploy.main(["--config", str(path), "deploy"])
+    if args.step == "reload-check":
+        plan = reload_plan(args.running, path)
+        print(json.dumps({"reloadable": plan.refusal is None, "keys": list(plan.changed),
+                          "reason": plan.refusal}))
+        return 0 if plan.refusal is None else 1
+    if args.step == "in-use":
+        try:
+            using = in_use(load(path))
+        except (OSError, ValueError) as unknown:  # a partial list is no answer: the deployer prunes nothing
+            print(json.dumps({"step": args.step, "error": failure_summary(unknown)}), file=sys.stderr)
+            return 1
+        sys.stdout.write("".join(f"{release}\n" for release in sorted(using)))
+        return 0
     if args.step == "serve":
         signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
         signal.signal(signal.SIGHUP, lambda _signum, _frame: RELOAD.set())
@@ -1904,12 +1982,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.step == "unclaimable":
             result = unclaimable(load(path), path)
         elif args.step == "qualify":
-            config = load(path)
-            result = qualify(config, path)
-            if result["qualified"]:
-                Ledger(dsn(config)).install(console_views_schema=config.get("console_views_schema"))
-            else:  # the refusal by name on stderr, the one stream a deploy's failure carries
+            result = qualify(load(path), path)
+            if not result["qualified"]:  # by name on stderr, the one stream a deploy's failure carries
                 print("qualify refused: " + "; ".join(result["missing"]), file=sys.stderr)
+        elif args.step == "migrate":
+            # The one step of a deploy that changes something outside the host, so the deploy section
+            # lists it last and counts it in `qualify_changes`: a rehearsal leaves it out.
+            config = load(path)
+            Ledger(dsn(config)).install(console_views_schema=config.get("console_views_schema"))
+            result = {"migrated": True}
         else:
             result = STEPS[args.step].run(load(path), args)
             print(json.dumps(result, sort_keys=True))

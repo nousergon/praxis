@@ -20,6 +20,7 @@ from praxis.ledger import (
     CLAIM_LOCK_KEY,
     ENGINE,
     MERGE_CONFLICTED,
+    THROTTLED_DEADLINE,
     Claim,
     Issue,
     Ledger,
@@ -29,6 +30,7 @@ from praxis.ledger import (
     code,
     repeat_code,
     retry_spent,
+    throttle_uncounted,
 )
 from praxis.records import (
     COMPLEXITIES,
@@ -789,6 +791,29 @@ def test_the_next_claim_carries_the_earlier_counted_failures_oldest_first(ledger
     assert _must_claim(ledger, lane="gemini").failures == (first,)
 
 
+def test_a_second_throttled_deadline_on_one_item_is_counted(ledger: Ledger) -> None:
+    """The throttle is read for the whole service cgroup, which a draft's own gate runs share, so a
+    draft that burns CPU itself could reach every deadline throttled and loop through uncounted setup
+    holds, each spending model calls. The first throttled deadline on an item is uncounted; once the
+    item's history holds one, the next is an ordinary counted deadline that spends an attempt."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    first = _must_claim(ledger)
+    assert throttle_uncounted(first.runner_faults)
+    ledger.unclaim(first, reason=THROTTLED_DEADLINE)
+    second = _must_claim(ledger)
+    assert second.runner_faults == (THROTTLED_DEADLINE,) and second.failures == ()
+    assert not throttle_uncounted(second.runner_faults)
+    deadline = "draft refused before push: draft step deadline reached (setup_s=1 model_s=900)"
+    ledger.advance(second, "needs_fix", reason=deadline)
+    history = ledger.get("example/project", 1)["history"]
+    outcomes = [(h["stage"], h.get("reason")) for h in history if h["stage"] in ("ready", "needs_fix")]
+    assert outcomes[-2:] == [("ready", THROTTLED_DEADLINE), ("needs_fix", deadline)]
+    assert history[-1]["reason_code"] == "draft_failed"
+    assert requeue(ledger, keys, reason="retry", before=later()) == 1
+    assert _must_claim(ledger, lane="deepseek").failures == (deadline,)
+
+
 @pytest.mark.reason("setup_failed")
 def test_a_recorded_runner_failure_is_never_fed_to_a_drafter_nor_counted(ledger: Ledger) -> None:
     """2026-12-22: a push the runner's Git could not authenticate was recorded as a counted
@@ -889,9 +914,9 @@ def test_a_pull_request_waiting_on_merge_is_never_requeued_or_readmitted(ledger:
     assert row["stage"] == "needs_fix" and row["reason"] == why
 
 
-def waiting(ledger: Ledger, number: int = 1, pull: int = 7) -> Claim:
-    """Carry one item to `pending_merge` with a pull request recorded."""
-    ledger.admit(issue(number))
+def waiting(ledger: Ledger, number: int = 1, pull: int = 7, *, key: str = "example/project") -> Claim:
+    """Carry one item of tracker `key` to `pending_merge` with a pull request recorded."""
+    ledger.admit(replace(issue(number), repo=key, target_repo="example/project"))
     claim = _must_claim(ledger)
     head = "a" * 40
     ledger.advance(claim, "drafted", head=head)

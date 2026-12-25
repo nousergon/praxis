@@ -9,7 +9,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -30,9 +29,9 @@ from nousergon_lib.agent_heartbeat import log
 from pydantic import ValidationError
 
 from praxis import github, sandbox
-from praxis.chat import MAX_BODY_BYTES, ChatClient, CreditClosed, Router, router_key
+from praxis.chat import MAX_BODY_BYTES, ChatClient, CreditClosed, PaymentRefused, Router, router_key
 from praxis.credit_tools import CALL_BACKSTOP, DEADLINE, GateBusy, SpendShareClosed, StepTimes
-from praxis.gate import run_record
+from praxis.gate import declared_checks, run_record
 from praxis.github import (
     API,
     ask_person,
@@ -52,7 +51,7 @@ from praxis.github import (
 )
 from praxis.github import Transport as GitHubTransport
 from praxis.issue_spec import landing_route, named_tests, readiness
-from praxis.ledger import RUNNER_FAILED, SHA, code
+from praxis.ledger import RUNNER_FAILED, SHA, THROTTLED_DEADLINE, code, throttle_uncounted
 from praxis.models import Meter, Transport, table
 from praxis.process import (
     CLOSING_SECONDS,
@@ -76,14 +75,17 @@ from praxis.process import (
     Refusal,
     RouteUnavailable,
     child_environment,
+    cpu_throttled_usec,
     credential_event,
     failure_summary,
     failure_tail,
     gate_run_fields,
     github_outage,
     helper_program,
+    kill_group,
     locked,
     masked,
+    quoted_reason,
     refusal_name,
     release_tools,
     reserve,
@@ -236,6 +238,12 @@ NO_CHANGE_LINE = re.compile(r"(?mi)^[\s`*>-]*NO-CHANGE:\s*(done|unclear|blocked)
 #: format diff, S607), and 6 more changed nothing because the drafter could not run the gate. The
 #: tool-loop drafters already get the red gate back (credit_tools); this is the same contract.
 SEND_BACKS = 2
+#: A draft that reaches its step deadline while this process's cgroup was CPU-throttled for at least
+#: this share of the step's wall time ran on a starved host: the deadline is the runner's, not the
+#: item's, so the first on an item is a `ledger.THROTTLED_DEADLINE` that spends no attempt
+#: (`ledger.throttle_uncounted`). With either `process.cpu_throttled_usec` read unknown, the deadline
+#: stays a counted `DEADLINE`.
+THROTTLED_SHARE = 0.25
 CLI_GATE = ("You have no shell and need none: after you finish, the runner runs the gate and, while it "
             f"is red, gives you its output to fix, up to {SEND_BACKS} times. Make the change; do not stop "
             "only because you cannot run the tests yourself.\n")
@@ -334,7 +342,9 @@ class GateWatch:
     #: its row and `gate_run` line carry it, and a run killed before writing them leaves the step
     #: to write both under it (`GitAdapters.killed_gate`).
     run_id: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
-    submitted: float = dataclasses.field(default_factory=time.monotonic)
+    #: Read through the module's clock at each watch's creation, never bound at import, so one
+    #: clock times the whole step (a test's `StepClock` included).
+    submitted: float = dataclasses.field(default_factory=lambda: time.monotonic())
     started: float | None = None
     #: Each ended phase's seconds, summed over the run (`records.GatePhases`, keyed `<name>_s`).
     ended: dict[str, float] = dataclasses.field(default_factory=dict[str, float])
@@ -431,12 +441,6 @@ def started_run(proc: subprocess.Popen[bytes], text: bytes, limit: float,
     if watch.started is None and proc.returncode == GATE_NOT_STARTED:
         queued("host gave up", time.monotonic() - watch.submitted)
     return b"".join(out), b"".join(err)
-
-
-def kill_group(proc: subprocess.Popen[Any]) -> None:
-    """SIGKILL the process group `proc` leads (`command` starts each child in its own session)."""
-    with suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGKILL)
 
 
 #: A child that ends well inside this many seconds is not logged: a draft runs dozens of
@@ -692,7 +696,8 @@ RUBRIC = ("\n" + reviewer_rubric(review_rubric.render()) + "\n\nGive a finding o
           "the pass/fail rule above; when there is none, the verdict is pass and any notes go in the "
           "reason. A finding is one concrete defect: the file and line where it is, the input or state "
           "that triggers it and the wrong result it gives; a point you checked and found correct is not "
-          "a finding.\n")
+          "a finding. Check each one against the diff before you answer, and leave out any you no longer "
+          "hold or can only suspect.\n")
 
 
 def no_change_line(answer: str) -> tuple[str, str]:
@@ -917,6 +922,25 @@ def red_detail(exc: CommandFailed, verdict: GateVerdict | tuple[GateRefusal, str
     return f"{exc} | {refused} | stdout: {tail}" if tail else f"{exc} | {refused}"
 
 
+def issue_checks(payload: dict[str, Any]) -> list[str]:
+    """Pure. The issue's checks the landing gate runs on a draft of it (`declared_checks`); none for a done
+    claim, which changes nothing to check."""
+    declared: object = payload["specification"].get("checks")
+    if _is_dict(payload.get("found_done")) or not _is_list(declared):
+        return []
+    return [check for check in declared if isinstance(check, str) and declared_checks([check])]
+
+
+def gate_facts(tests: Sequence[str], checks: Sequence[str]) -> str:
+    """Pure. What the landing gate already proved at the head under review, for a reviewer that cannot
+    run it: the static checks and test modules its green document names, never one it did not run; ""
+    when it ran none. 2026-12-24: five review rounds of the thirteen items that used up theirs were a
+    guess that ruff or the type checker would refuse code both had passed."""
+    ran = [*checks, *([f"every test in {', '.join(tests)}"] if tests else [])]
+    return ("Praxis's landing gate ran these on this change and each one passed: " + "; ".join(ran) +
+            ". A finding never says that one of them would fail.\n") if ran else ""
+
+
 def gate_line(check: list[str], base: str) -> str:
     """The route's gate as the drafter is told it: each absolute path reduced to its file name, so
     the prompt names the command and never where the operator installed it."""
@@ -985,6 +1009,12 @@ class GitAdapters:
         self.begun = time.monotonic()
         self.drafter_at: float | None = None
         self.closing_at: float | None = None
+        #: This process's cgroup CPU-throttled microseconds when the draft step began
+        #: (`process.cpu_throttled_usec`; None unknown), read again at its deadline (`throttled`).
+        self.throttled_from: int | None = None
+        #: The throttled and wall seconds of a step that reached its deadline throttled
+        #: (`throttled`), for the draft_step line; "" otherwise.
+        self.throttle = ""
         #: The step and run its children's log lines name (`child_line`).
         self.step, self.run_id = "", ""
         #: Where the draft stands (fetch, draft, commit, push): a runner failure's stage (`draft`).
@@ -1001,6 +1031,9 @@ class GitAdapters:
         self.regenerated: dict[str, dict[str, bytes]] = {}
         #: The test modules the draft's last green gate ran green (`draft_checks`), for its review.
         self.gated_tests: list[str] = []
+        #: The static checks it ran green (`records.GatePassed.checks`), and those of each green tree.
+        self.gated_checks: list[str] = []
+        self.proved: dict[str, list[str]] = {}
         #: The refusal code of the gate run `draft_checks` last returned, if its document proved none.
         self.gate_refusal: GateRefusal | None = None
         self.gate_reason_code: GateReasonCode | None = None
@@ -1293,9 +1326,11 @@ class GitAdapters:
 
     def gate(self, repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
              report: Path | None = None, reproduce: Sequence[str] = (), regenerated: Path | None = None,
+             declared: Sequence[str] = (),
              ) -> tuple[CommandFailed, GateVerdict | tuple[GateRefusal, str]] | GatePassed:
         """The route's landing gate on `head`, the one command the drafter, the check step and a
-        review's reproduction (`reproduce`: only those pytest nodes, `--reproduce` each) run, judged
+        review's reproduction (`reproduce`: only those pytest nodes, `--reproduce` each) run, with the
+        issue's own checks (`declared`, `gate.declared_checks` picks what it runs), judged
         by its exit status AND its stdout document (`gate_document`), which must agree. The green
         document only for exit 0 with a green document. Exit 1 is red: the failure and its red document,
         or why the document was refused, by reason code (it stays red). Anything else raises
@@ -1311,6 +1346,7 @@ class GitAdapters:
         argv = [str(a).replace("{head}", head).replace("{base}", base)
                 .replace("{report_log}", str(report) if report else os.devnull) for a in route["check"]]
         argv += [argument for node in reproduce for argument in ("--reproduce", node)]
+        argv += [f"--declared={check}" for check in declared]
         watch = GateWatch()
         try:
             output = self.command(argv, tree, timeout=self.timeout, deadline=self.deadline,
@@ -1410,14 +1446,15 @@ class GitAdapters:
         red, its first line naming the red checks, then the gate's masked output for the drafter.
         One run per distinct tree: a finish after a green run_checks reuses its verdict. A red
         document refused by reason code leaves that code in `gate_refusal`; a green one leaves the
-        test modules it ran green in `gated_tests` and the generated files the run regenerated in
-        `regenerated`, for `regenerate`."""
+        test modules and static checks it ran green in `gated_tests` and `gated_checks`, and the
+        generated files the run regenerated in `regenerated`, for `regenerate`."""
         self.commit_draft(tree, base, payload, route)
         key = self.git(tree, "rev-parse", "HEAD^{tree}")
         # Base and route are the step's own, so the tree names the verdict; a reuse is counted.
         self.times.checks_reused += key in self.verdicts
         if key not in self.verdicts and not payload.get("job"):
-            required = named_tests(payload["specification"].get("acceptance") or [])
+            required = named_tests(payload["specification"].get("acceptance") or [],
+                                   payload["specification"].get("checks") or [])
             if required:
                 try:
                     definitions = self.git(tree, "grep", "-h", "-o", "-E",
@@ -1430,15 +1467,16 @@ class GitAdapters:
                 if missing := [name for name in required if name not in defined]:
                     self.verdicts[key] = (
                         f"named tests missing: {', '.join(missing)}\n"
-                        "Add each test the issue's Acceptance names as a def in a test file.",
+                        "Add each test the issue's Acceptance or Checks name as a def in a test file.",
                         None, None, [])
         if key not in self.verdicts:
             try:
                 with tempfile.TemporaryDirectory() as scratch:
                     red = self.gate(payload["repo"], route, base, self.git(tree, "rev-parse", "HEAD"), tree,
-                                    regenerated=Path(scratch))
+                                    regenerated=Path(scratch), declared=issue_checks(payload))
                     if isinstance(red, GatePassed):
                         self.regenerated[key] = self.tracked_files(tree, Path(scratch))
+                        self.proved[key] = red.checks
                 self.verdicts[key] = (
                     ("", None, None, red.tests) if isinstance(red, GatePassed) else
                     (f"{red_detail(*red)}\n{masked(red[0].output)[-RED_CHARS:]}\n{red[0].detail}",
@@ -1450,6 +1488,7 @@ class GitAdapters:
                 self.verdicts[key] = (str(exc), None, exc.reason_code, [])
                 self.unstarted.add(key)
         red, self.gate_refusal, self.gate_reason_code, self.gated_tests = self.verdicts[key]
+        self.gated_checks = self.proved.get(key, [])
         self.gate_unstarted = key in self.unstarted
         return red
 
@@ -1568,26 +1607,48 @@ class GitAdapters:
         for the setup-hold alarm, and never reaches a drafter as a prior failure (2026-12-22: a push
         without a credential helper was fed to the retry, whose drafter answered spec_blocked). A
         push the remote refused for its content is the draft's own failure."""
+        self.throttled_from, self.throttle = cpu_throttled_usec(), ""
+        result: dict[str, Any] = {}
         try:
             try:
-                return self.drafting(payload)
+                result = self.drafting(payload)
             except Exception as exc:
                 summary = failure_summary(exc)
                 if isinstance(exc, CommandFailed) and self.at == "push" and REMOTE_REJECTED in exc.detail:
-                    return {"drafted": False, "pushed": False,
-                            "reason": "draft branch push rejected by GitHub: " + summary}
+                    result = {"drafted": False, "pushed": False,
+                              "reason": "draft branch push rejected by GitHub: " + summary}
+                    return result
                 if not runner_fault(exc):
                     raise
                 outage = github_outage(exc)
-                return {"drafted": False, "pushed": False, "unclaim": True, "setup": self.at,
-                        "family": self.models[payload["lane"]]["family"],
-                        "reason": f"{RUNNER_FAILED}{self.at}: {summary}",
-                        **({"retry_at": outage.retry_at} if outage is not None and outage.retry_at else {})}
+                result = {"drafted": False, "pushed": False, "unclaim": True, "setup": self.at,
+                          "family": self.models[payload["lane"]]["family"],
+                          "reason": f"{RUNNER_FAILED}{self.at}: {summary}",
+                          **({"retry_at": outage.retry_at} if outage is not None and outage.retry_at else {})}
+            return result
         finally:
-            # One line per draft step, whatever its outcome: where every second of it went.
+            # One line per draft step, whatever its outcome: where every second of it went, and the
+            # tracker issue and outcome reason, so one search pairs a deadline with its item.
             self.timed()
             if self.run_id:
-                log(self.run_id, "draft_step", self.times.fields(), "praxis-draft")
+                issue = payload.get("tracker_issue", payload.get("issue"))
+                reason = quoted_reason(" ".join(str(result.get("reason") or "").split()))
+                line = f"{self.times.fields()}{self.throttle} issue={issue} reason={shlex.quote(reason)}"
+                log(self.run_id, "draft_step", line, "praxis-draft")
+
+    def throttled(self) -> bool:
+        """At a draft's deadline: whether this process's cgroup was CPU-throttled for at least
+        THROTTLED_SHARE of the step's wall time since `draft` began, its figures kept for the
+        draft_step line (`throttle`). Either read unknown is False, so the deadline stays counted
+        (fail closed)."""
+        now, elapsed = cpu_throttled_usec(), time.monotonic() - self.begun
+        if self.throttled_from is None or now is None or elapsed <= 0:
+            return False
+        throttled = (now - self.throttled_from) / 1_000_000
+        if throttled < THROTTLED_SHARE * elapsed:
+            return False
+        self.throttle = f" throttled_s={throttled:.0f} of_s={elapsed:.0f}"
+        return True
 
     def drafting(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.cutoff, self.at = self.deadline, "fetch"
@@ -1713,9 +1774,14 @@ class GitAdapters:
         self.cutoff = self.closing_cutoff  # The closing work's children run to the step's end.
         self.at = "commit"
         if why.startswith(DEADLINE):
+            self.timed()
+            if self.throttled() and throttle_uncounted(payload.get("runner_faults") or ()):
+                # The host starved the draft of CPU: the runner's failure, uncounted once per item,
+                # the lane held. A second one is counted below like any deadline.
+                return {"drafted": False, "pushed": False, "unclaim": True, "setup": "draft",
+                        "family": family, "reason": THROTTLED_DEADLINE}
             # The whole reason, with where the step's time went: the ledger's anchored deadline row
             # (`ledger.REASONS`) classifies it whatever red text follows.
-            self.timed()
             return {"drafted": False, "pushed": False, "family": family,
                     "reason": f"{DEADLINE} ({self.times.fields()}){why[len(DEADLINE):]}"}
         why = why or self.surface(tree, base, files, unpushable, answer)
@@ -1800,7 +1866,7 @@ class GitAdapters:
         # A listed file left unchanged reached here only with the drafter's reason: the reviewer judges it.
         stated, _ = untouched(answer, files, self.changed_paths(tree, base))
         return {"head": head, "base": base, "branch": branch, "target": target, "family": family,
-                "gated_tests": self.gated_tests, "rubric": rubric,
+                "gated_tests": self.gated_tests, "gated_checks": self.gated_checks, "rubric": rubric,
                 **({"untouched": stated} if stated else {})}
 
     def done_evidence(self, tree: Path, base: str, claim: DoneClaim) -> tuple[dict[str, Any], str]:
@@ -1963,6 +2029,8 @@ class GitAdapters:
                   "Schema, naming the exact head; give each finding the changed lines it concerns as "
                   "locations, what triggers it and the wrong result: "
                   + json.dumps(VERDICT_TOOL["input_schema"], separators=(",", ":")) + " ")
+        ran = ([entry for entry in given if isinstance(entry, str)] if _is_list(
+            given := cast(object, payload.get(key))) else [] for key in ("gated_tests", "gated_checks"))
         prompt = (FOUND_DONE_REVIEW + answer + f"\nHead: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
                   f"Claim: {json.dumps(found)}\n" if found else
@@ -1974,6 +2042,7 @@ class GitAdapters:
                   RUBRIC + "Answer unclear only when the issue does not say what to change.\n"
                   f"Head: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
+                  + gate_facts(*ran)
                   + (UNTOUCHED_REVIEW + json.dumps(left) + "\n" if _is_dict(left := payload.get("untouched"))
                      and left else "") + f"Diff:\n{diff}")
         if why := self.unreadable(name, payload["specification"], prompt):
@@ -2023,7 +2092,7 @@ class GitAdapters:
         except RouteUnavailable as exc:
             # The runner's, never the draft's: the next reviewer is asked (`run.Runner.review`).
             return Refused(code="route_unavailable", detail=failure_tail(str(exc))), usage, model
-        except CreditClosed as exc:
+        except PaymentRefused as exc:
             # Refused for payment, as a draft's call is (`draft`): the reviewer lane's budget stop,
             # never a fault; the next reviewer is asked (`run.Runner.review`).
             return Refused(code="credit_closed", detail=failure_tail(str(exc))), usage, model
@@ -2163,7 +2232,8 @@ class GitAdapters:
         with tempfile.TemporaryDirectory() as scratch:
             report = Path(scratch) / "report-log.jsonl"
             try:
-                gated = self.gate(payload["repo"], self.route(payload)[0], since, head, tree, report=report)
+                gated = self.gate(payload["repo"], self.route(payload)[0], since, head, tree, report=report,
+                                  declared=issue_checks(payload))
             except GateNotStarted as exc:
                 return {"head": payload["head"], "passed": False, "reason_code": "gate_could_not_run",
                         "detail": str(exc), "measures": measures,

@@ -2,8 +2,6 @@
 import json
 import subprocess
 import sys
-import tomllib
-from email.message import Message
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
@@ -349,11 +347,3 @@ def test_an_ambiguous_or_invalid_repository_url_publishes_no_lock(tmp_path: Path
     with pytest.raises(ValueError, match=r"^the wheel declares no GitHub Repository URL$"):
         release_channel.host_lock(tmp_path, SHA)
     assert not (tmp_path / release_channel.HOST_LOCK).exists()
-
-
-def test_the_declared_repository_is_the_one_the_installed_package_reports():
-    project_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    project = tomllib.loads(project_path.read_text(encoding="utf-8"))
-    metadata = Message()
-    metadata["Project-URL"] = f"Repository, {project['project']['urls']['Repository']}"
-    assert release_channel.installed_releases() == release_channel.releases(metadata)

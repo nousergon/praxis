@@ -38,6 +38,7 @@ def agent(reply: dict[str, Any]) -> list[str]:
     {"decline": ["Red Line"]}, {"decline": ["red_line", "red_line"]}, {"decline": "red_line"},
     {"thinking": "low"},  # a cli row has no chat body to carry it
     {"router_key_env": {"ROUTER_KEY": "/a/path"}}, {"router_key_env": {}},
+    {"meter": "prepaid"},  # only a chat call reads a refusal for payment
     {"reasoning_effort": "low"},  # replaced by `thinking`; never dropped in silence
 ])
 def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change: dict[str, object]) -> None:
@@ -63,6 +64,7 @@ HIDDEN = ["-c", "shell_environment_policy.inherit=core"]
     (["-c", "shell_environment_policy.exclude=['ROUTER']"], True),  # a name, not a substring
     (["-c", "shell_environment_policy.exclude=['ROUTER[_]KEY']"], True),  # `[` is a literal
     ([*HIDDEN, "-c", "shell_environment_policy.inherit=all"], True),  # the later override wins
+    ([*HIDDEN, "-c=shell_environment_policy.inherit=all"], True),  # Codex reads `-c=V` as `-c V`
     ([*HIDDEN, "-c", "shell_environment_policy.set.ROUTER_KEY=x"], True),  # applied after excludes
     (["-c", "shell_environment_policy={inherit='core'}"], False),
 ])

@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import signal
+import subprocess
 import sys
 import traceback
 import urllib.error
@@ -14,7 +15,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, MutableMap
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from time import monotonic, time
-from typing import Protocol, TypeVar, cast
+from typing import Any, Protocol, TypeVar, cast
 
 from nousergon_lib.github_app import CredentialError
 from pydantic import ValidationError
@@ -126,21 +127,15 @@ def refusal_name(exc: BaseException) -> str:
 #: The largest stdout any child may write: a larger one is refused by its size, never cut.
 STDOUT_BYTES = 1024 * 1024
 #: Programs whose failed stderr tail a failure summary forwards: Praxis's own tools, never a model CLI.
-#: A candidate release's `config check`, `checkout` and `qualify` as a deploy runs them: their
-#: stderr is Praxis's own refusal (each failed field, each missing check by name, a masked failure
-#: summary), never a model's text.
-CONFIG_CHECK, CHECKOUT, QUALIFY = "praxis-config-check", "praxis-checkout", "praxis-qualify"
-FORWARDED_STDERR = frozenset({"git", CONFIG_CHECK, CHECKOUT, QUALIFY})
+FORWARDED_STDERR = frozenset({"git"})
 #: A program name a summary may carry.
 _PROGRAM = re.compile(r"[A-Za-z0-9_.+-]{1,64}")
 #: Exception classes a summary names; any other is an unclassified child failure.
 _KNOWN = frozenset({"JSONDecodeError", "HTTPError", "URLError", "GitHubError", "ValueError", "TypeError",
                     "KeyError", "RuntimeError", "CommandFailed", "GateCouldNotRun", "TimeoutError",
-                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError", "Unavailable",
-                    "InputFault", "StaleRelease"})
+                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError", "Unavailable"})
 #: Praxis's own classes among them: a class of the same name from another module is not one.
-_OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailable", "InputFault",
-                  "StaleRelease"})
+_OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailable"})
 UNCLASSIFIED_CHILD_FAILURE = "unclassified child failure"
 
 
@@ -371,6 +366,12 @@ def helper_program(value: str, path: str | None = None) -> Path | None:
     return Path(found) if found else None
 
 
+def kill_group(proc: subprocess.Popen[Any]) -> None:
+    """SIGKILL the process group `proc` leads (`command` starts each child in its own session)."""
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
     """The allow-listed parent environment plus the named extra variables, for a step's child process.
     Git never prompts: a credential it cannot get fails the command instead of waiting on a terminal."""
@@ -560,14 +561,32 @@ def working_set(group: Path) -> int:
     return current if found is None else max(0, current - int(found[1]))
 
 
+def own_cgroup(cgroup_root: Path, proc: Path) -> Path:
+    """This process's cgroup v2 directory: the `0::` row of its `/proc/self/cgroup` under the
+    mount. Raises OSError or StopIteration when either is unreadable or the row is missing."""
+    rows = (proc / "self" / "cgroup").read_text().splitlines()
+    line = next(row for row in rows if row.startswith("0::"))
+    return cgroup_root / line.removeprefix("0::").strip("/")
+
+
+def cpu_throttled_usec(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc")) -> int | None:
+    """Microseconds the kernel has throttled this process's cgroup v2 under its `cpu.max`
+    (systemd's `CPUQuota=`): the `throttled_usec` row of its `cpu.stat`. A missing file, row or
+    field, or a malformed one, is unknown: None, never 0."""
+    try:
+        stat = (own_cgroup(cgroup_root, proc) / "cpu.stat").read_text()
+    except (OSError, ValueError, StopIteration):
+        return None
+    found = re.search(r"(?m)^throttled_usec ([0-9]+)$", stat)
+    return None if found is None else int(found[1])
+
+
 def memory_room(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc")) -> int:
     """Bytes a new slot may use: the least headroom of this process's cgroup v2 and each ancestor
     that sets `memory.max` (systemd's `MemoryMax=` on the service or its `Slice=`), less its
     `working_set`, bounded by the kernel's `MemAvailable`. Unknown is no room."""
     try:
-        rows = (proc / "self" / "cgroup").read_text().splitlines()
-        line = next(row for row in rows if row.startswith("0::"))
-        group = cgroup_root / line.removeprefix("0::").strip("/")
+        group = own_cgroup(cgroup_root, proc)
         found = re.search(r"(?m)^MemAvailable:[ \t]+([0-9]+) kB$", (proc / "meminfo").read_text())
         if found is None:
             return 0

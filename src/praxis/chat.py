@@ -116,8 +116,15 @@ def _read(request: urllib.request.Request | str, timeout: float) -> dict[str, An
 
 
 class CreditClosed(Refusal):
-    """The provider refused the call because its balance is spent. A draft returns to ready and the
-    lane idles. The refusal leaves billing unknown."""
+    """A call refused for money: unsent, as its draft's held share cannot fit it
+    (`credit_tools.SpendShareClosed`), or by the provider (`PaymentRefused`). A draft returns to ready
+    and the lane idles."""
+
+
+class PaymentRefused(CreditClosed):
+    """The provider itself refused a call for payment, which leaves billing unknown. Nothing else says
+    when the balance is topped up, so admission rests the lane on its receipt
+    (`Ledger.payment_refused`)."""
 
 
 #: The wire every route this client calls speaks: OpenAI chat completions.
@@ -193,8 +200,9 @@ def route_config(route: dict[str, Any], router: Router | None, thinking: str | N
     if _is_number(written) and written > 0:
         rates["cache_write"] = Decimal(str(written))
     fields = thinking_fields(route, thinking)
-    if route.get("supports_prompt_caching") is True:
-        # A model that caches only when asked: each turn of a tool loop reads the one before it.
+    if route.get("supports_prompt_caching") is True and "cache_write" in rates:
+        # A model that caches only when asked: each turn of a tool loop reads the one before it. Never
+        # asked without a price for the write: the call would be paid for and its answer dropped.
         fields["cache_control"] = {"type": "ephemeral"}
     raw_capabilities = route.get("capabilities")
     capabilities: dict[str, Any] = raw_capabilities if _is_dict(raw_capabilities) else {}
@@ -389,8 +397,8 @@ class ChatClient:
                         self.route["url"], method="POST", data=data, headers=headers), timeout)
                 except urllib.error.HTTPError as exc:
                     if credit_spent(exc):
-                        raise CreditClosed(f"HTTP {exc.code}: the provider refused the call for payment, "
-                                           "billing unknown") from None
+                        raise PaymentRefused(f"HTTP {exc.code}: the provider refused the call for payment, "
+                                             "billing unknown") from None
                     if provider_unavailable(exc.code):
                         raise RouteUnavailable(f"model route unavailable: HTTP {exc.code}") from None
                     raise

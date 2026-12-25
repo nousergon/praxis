@@ -43,6 +43,7 @@ from praxis.ledger import (
     PERSON_PARKS,
     PROPOSAL_REFUSED,
     REASONS,
+    REQUEST_WAITING,
     SPEND_LINE_STOPPED,
     SPEND_SHARE_WAIT,
     STOP_NOTICE_WINDOW,
@@ -189,6 +190,10 @@ QUERIES = {
     "waits": """SELECT
         (SELECT max(done_at) FROM praxis.issue_ledger WHERE engine=%s AND stage='landed') landed,
         (SELECT count(*) FROM praxis.issue_ledger WHERE engine=%s AND lease_until<now()) past_lease""",
+    #: Runs the ledger ended over an hour ago whose ending record is still unpublished
+    #: (`Ledger.publish_ends`, every pass): their last record may still read 'working'.
+    "run_ends_unpublished": """SELECT key item, outcome FROM praxis.runs WHERE kind='issue'
+        AND ended_at<now()-interval '1 hour' AND end_published_at IS NULL ORDER BY ended_at""",
     #: The configured tracker's queue now: items ready to claim (intake admits only an item some
     #: lane may draft; a busy-file hold or a route backoff is transient, so not subtracted) and items
     #: in flight (`ledger.IN_FLIGHT`).
@@ -269,6 +274,9 @@ QUERIES = {
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'""",
     #: The same, among Praxis's own pull requests handed to GitHub's auto-merge (no red line, no
     #: adoption): these merge with no person, so a long wait is a stuck merge, not a review.
+    #: The review request that has waited longest for a verdict or a cancellation (`review_request`).
+    "review_waiting": """SELECT repo||'#'||pull||' r'||round item, requested_at entered
+        FROM praxis.review_requests WHERE """ + REQUEST_WAITING + """ ORDER BY requested_at LIMIT 1""",
     "pending_armed": """SELECT repo||'#'||issue item, """ + PENDING_ENTERED + """
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'
           AND receipt->>'auto_merge'='true' AND receipt->'red_lines'='[]'::jsonb
@@ -467,6 +475,12 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     if orphans:
         detail["claims_without_worker"] = ", ".join(
             f"{r['repo']}#{r['issue']} ({r['stage']})" for r in orphans[:5]) + "."
+    # Runs ended in the ledger with no ending record: the console still shows them working.
+    unpublished = rows("run_ends_unpublished")
+    out["run_ends_unpublished"] = len(unpublished)
+    if unpublished:
+        detail["run_ends_unpublished"] = ", ".join(
+            f"{r['item']} ({r['outcome']})" for r in unpublished[:5]) + "."
     queue = rows("queue", ENGINE, tracker_key, tracker_key)[0]
     timeline = rows("queue_timeline", ENGINE, tracker_key, tracker_key)
     ready, flying = int(cast(int, queue["ready"])), int(cast(int, queue["in_flight"]))
@@ -500,6 +514,11 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         if pending := rows(query, ENGINE):
             out[name] = minutes(now, pending[0]["entered"])
             detail[name] = f"Oldest {pending[0]['item']}, since {pending[0]['entered']}."
+    out["review_request_oldest_minutes"] = 0
+    if waiting := rows("review_waiting"):
+        out["review_request_oldest_minutes"] = minutes(now, waiting[0]["entered"])
+        detail["review_request_oldest_minutes"] = (f"Oldest {waiting[0]['item']}, requested "
+                                                   f"{waiting[0]['entered']}.")
     person = rows("pending_person", ENGINE)
     out["waiting_for_person"] = len(person)
     out["waiting_for_person_oldest_hours"] = (

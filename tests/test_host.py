@@ -335,7 +335,8 @@ def gate_item(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
     monkeypatch.chdir(worktree)
 
     def steps(_settings: object, base: str, reproduce: object,
-              regenerated: object = None, _phases: object = None) -> dict[str, object]:
+              regenerated: object = None, _phases: object = None,
+              _declared: object = ()) -> dict[str, object]:
         assert reproduce == [] and regenerated is None
         calls.append(base)
         return gate.passed(["publication"])
@@ -617,6 +618,37 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 1
 
 
+def test_an_ending_record_whose_write_failed_is_retried_by_serves_tick_with_no_slot_awake(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """Review of praxis#242: an ending record whose write failed in the last slot's pass stayed
+    unwritten once the queue went quiet: pending endings did not keep serve off rest, and a quiet
+    tick woke no slot to retry. Serve's tick writes them itself, counted in the read it already
+    makes (`Ledger.in_flight`), and does not rest while one is left."""
+    config = host.load(write(tmp_path, CONFIG))
+    document: dict[str, Any] = {**host.runtime(config, ["praxis"]), "sweep_day": {}, "draft": ["m"]}
+    monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    ledger.admit(issue())
+    claim = ledger.claim(8460, item="example/project#1")
+    assert claim is not None
+    ledger.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
+    assert ledger.recover() == 1
+    (tmp_path / "blocked").write_text("")  # a destination whose writes fail
+    slot = FakeSlot()
+    failing = cast(Any, {**config, "heartbeat_destination": f"file://{tmp_path}/blocked/"})
+    report = host.tick(failing, document, {0: slot}, {0: "m"}, steps=False)
+    assert report["endings_unpublished"] == 1 and not host.at_rest(report)
+    working = cast(Any, {**config, "heartbeat_destination": f"file://{tmp_path}/beats/"})
+    report = host.tick(working, document, {0: slot}, {0: "m"}, steps=False)
+    assert report["endings_unpublished"] == 0 and report["woken"] == 0 and slot.signals == []
+    (beat,) = (tmp_path / "beats").rglob(f"praxis/{claim.token}/main.json")
+    rec = json.loads(beat.read_text())
+    assert (rec["status"], rec["step"]) == ("ended", "needs_fix")
+
+
 class SimulatedClock:
     """`host.time` on simulated seconds that pass only when the serve loop rests, `step` seconds a
     rest (`SimulatedStop`), so the loop's real cadence runs deterministically, whatever the wall
@@ -668,6 +700,10 @@ def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Led
         return cursor()
 
     monkeypatch.setattr(ledger, "_cursor", counted)
+    # The heartbeat destination takes every write, so each run's ending is published at once.
+    def published(store: Ledger, _destination: str | None, _source: str) -> int:
+        return store.publish_ends(lambda _row: True)
+    monkeypatch.setattr(host, "publish_ends", published)
 
     def recorded(*args: Any, steps: bool = True, **kwargs: Any) -> dict[str, Any]:
         before = opened[0]
@@ -972,7 +1008,7 @@ def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes
     request awaits GitHub that serve cannot read on GitHub alone (here no GitHub answers), serve
     passes every `IN_FLIGHT_SECONDS` and wakes a slot, whose pass reads it (`Runner.reconcile`); the
     red check is needs_fix, for the next pass to requeue."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=5)  # the serve loop rests five simulated seconds
     red_at = clock.now + 300  # the checks go red five simulated minutes in
     read: list[tuple[float, str]] = []
@@ -988,7 +1024,7 @@ def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes
     passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=540, slot=slot_pass)
     first_red = next(at for at, state in read if state == "checks_red")
     assert first_red - red_at <= host.IN_FLIGHT_SECONDS + clock.step
-    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+    assert ledger.get("tracker", 1)["stage"] == "needs_fix"
     between = [at for at, steps in passes if not steps]
     limit = host.IN_FLIGHT_SECONDS + clock.step  # a pass falls due between two rests
     assert between and all(later - earlier <= limit for earlier, later in itertools.pairwise(
@@ -1120,7 +1156,7 @@ def test_a_waiting_pull_request_that_did_not_change_makes_no_ledger_call(
     """2026-12-24: a pull request held for a person's approval kept serve passing every 90 seconds,
     each pass reading the ledger and waking slots. Once a slot has read it, serve looks at GitHub
     alone, backing off toward the idle tick, and opens no ledger connection while it is unchanged."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=10)
     rests: list[tuple[float, bool, frozenset[str], int]] = []
     passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=3 * host.TICK_SECONDS,
@@ -1137,7 +1173,7 @@ def test_a_merged_waiting_pull_request_wakes_one_slot(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
     """When GitHub shows the waiting pull request changed, serve's next pass reads the ledger and
     wakes exactly one of the idle slots, whose pass settles it (`Runner.reconcile`)."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=10)
     merged_at = clock.now + 700
     woken: list[float] = []
@@ -1155,7 +1191,7 @@ def test_a_pr_ejected_from_the_merge_queue_wakes_a_slot_while_quiet(
     """A pull request removed from the merge queue stays open with the same head, mergeability and
     checks; only the queue timeline a settle grades (`github.pull_state`) shows it. The look at rest
     reads the same signal, and the change, found on an idle tick here, wakes one slot, not every."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=10)
     ejected_at = clock.now + 1400  # the next look is the idle tick at the grid boundary
     woken: list[float] = []
@@ -1184,7 +1220,7 @@ def test_a_wake_whose_reconcile_fails_is_retried_by_the_next_quiet_poll(
     """A wake does not settle a pull request: the woken slot's read can fail (a 502) and leave the
     row waiting unread. Until the ledger shows it answered, serve does not rest; each later pass
     wakes a slot again, backing off, and the rest begins once a read is answered."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=10)
     answers_at = clock.now + 300
     woken: list[float] = []
@@ -1218,7 +1254,7 @@ def test_a_pass_that_read_before_an_ejection_never_acknowledges_the_wake_for_it(
     pending_merge. A wake is numbered (`Ledger.request_settle`): the deduplication never skips a row
     asked for since its last read began, and only a read that began under the wake answers it, so
     the ejection is settled whether the woken read answers or fails once and serve wakes again."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=10)
     ejected_at = clock.now + 600
     stale_started, stale_release = threading.Event(), threading.Event()
@@ -1230,7 +1266,7 @@ def test_a_pass_that_read_before_an_ejection_never_acknowledges_the_wake_for_it(
         stale_release.wait(30)
         return {"state": "open"}
 
-    def flight() -> dict[str, Any]:
+    def flight(tracker_key: str | None = None) -> dict[str, Any]:
         # The ledger pass that sees the ejection: a slower slot pass has already begun its read.
         if clock.time() >= ejected_at and not stale:
             # The last read is past the deduplication window, so the slower pass reads GitHub.
@@ -1240,7 +1276,7 @@ def test_a_pass_that_read_before_an_ejection_never_acknowledges_the_wake_for_it(
                                           kwargs={"read_again_seconds": run.READ_AGAIN_SECONDS}))
             stale[0].start()
             stale_started.wait(30)  # asserted below: a raise here is only the tick's failed step
-        return in_flight()
+        return in_flight(tracker_key)
 
     failed: list[float] = []
 
@@ -1314,7 +1350,7 @@ def test_passes_back_off_while_only_pull_requests_await(tmp_path: Path) -> None:
 def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger) -> None:
     """Serve wakes every slot when work arrives, and each slot's pass reads; without a shared read stamp
     each woken slot read every pending pull request, multiplying GitHub calls by the slot count."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     reads: list[int] = []
 
     def inspect(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -1328,10 +1364,11 @@ def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger)
         to_jsonb(now() - make_interval(secs => %s)))""", (run.READ_AGAIN_SECONDS + 1,))
     ledger.settle_merges(inspect, read_again_seconds=run.READ_AGAIN_SECONDS)
     assert reads == [7, 7]
-    flight = ledger.in_flight()
+    flight = ledger.in_flight("tracker")
     (*row, answered), = flight.pop("pulls")
-    assert flight == {"working": 0, "awaiting_github": 1} and answered == 0  # no settle requested
-    assert row == ["example/project", 1, "example/project", 7, "a" * 40]
+    # No settle requested; no heartbeat writer here, so the run at pending_merge still owes its ending.
+    assert flight == {"working": 0, "awaiting_github": 1, "endings": 1} and answered == 0
+    assert row == ["tracker", 1, "example/project", 7, "a" * 40]
 
 
 def test_an_idle_slot_rests_until_woken_and_a_failed_pass_does_not_end_it() -> None:
@@ -1672,6 +1709,26 @@ def test_ready_passes_on_a_fresh_start_while_progress_health_fails_until_the_fir
     assert host.health(config, now=now)["healthy"]
 
 
+def test_a_slot_a_reload_moved_while_it_finishes_its_item_is_ready_but_owes_its_new_lanes_pass(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reload that changed `runner.slots` moved a slot to another lane while it ran an item; its
+    record keeps the old lane until its next claim. Readiness read that record as no worker, so the
+    deployer rolled back and held a release serve had taken, whenever the item outlasted the health
+    window."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    now = written["at"]
+    pid = next(FakeSlot.pids)
+    FakeSlot.live.add(pid)
+    host.slot_record(config, slot=0, lane="old-lane", serve=os.getpid(), pid=pid, passed=True, now=now)
+    ready = host.health(config, now=now, ready=True)
+    assert ready["healthy"] and ready["slots"][0]["lane_pending"] == "old-lane"
+    progress = host.health(config, now=now)
+    assert not progress["healthy"] and not progress["slots"][0]["passed"]
+    host.slot_record(config, slot=0, lane="old-lane", serve=next(FakeSlot.pids), pid=pid, passed=True,
+                     now=now)
+    assert not host.health(config, now=now, ready=True)["healthy"]  # another generation's is no record
+
+
 def test_restart_churn_of_a_slot_with_no_completed_pass_suppresses_the_heartbeat_after_one_progress_window(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Each replacement worker once opened a fresh grace window, so a slot restarting forever kept
@@ -1963,6 +2020,9 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
     assert not current.is_symlink()
     assert host.main(["--config", str(path), "qualify"]) == 0
     assert json.loads(capsys.readouterr().out) == {"qualified": True, "missing": []}
+    assert installed == []  # qualify writes nothing outside the host: a rehearsal runs it
+    assert host.main(["--config", str(path), "migrate"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"migrated": True}
     assert installed == ["console_test"]
 
     old_bin = current / "venv" / "bin"

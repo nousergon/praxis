@@ -89,8 +89,24 @@ RUNNER_SPEC_BLOCKED = RUNNER_FAILED + "spec_blocked: "
 SETUP_FAILURE = (r"^(setup failed |" + RUNNER_FAILED + r"|draft: adapter command failed: python exited 1: "
                  r"(CommandFailed: git exited [0-9]{1,3}(: (?!.*" + re.escape(REMOTE_REJECTED) + r").*)?"
                  r"|(OSError|FileNotFoundError|PermissionError)(: .*)?)$)")
+#: A draft step deadline (`credit_tools.DEADLINE`) reached while the service cgroup was CPU-throttled
+#: for `adapters.THROTTLED_SHARE` of the step: the runner's, a SETUP_FAILURE that spends no attempt,
+#: but only the first on an item (`throttle_uncounted`). Stable, with no figures, so the setup-hold
+#: alarm (`metrics.setup_holds_1h`) groups every one under one key; the draft_step line has the figures.
+THROTTLED_DEADLINE = "setup failed at the draft: draft step deadline reached under CPU throttling"
+
+
+def throttle_uncounted(runner_faults: Sequence[str]) -> bool:
+    """Pure. Whether a throttled draft deadline stays an uncounted setup hold for an item whose
+    recorded runner failures since admission are `runner_faults` (`Claim.runner_faults`): only when
+    none of them is one. The throttle is read for the whole service cgroup, which the draft's own gate
+    runs and every other slot share, so a draft that burns CPU itself can throttle it. A second one
+    counts as an ordinary deadline, so no item loops through uncounted holds that each spend calls."""
+    return THROTTLED_DEADLINE not in runner_faults
+
+
 #: A gate that never judged the draft spends no retry. Drafter timeouts differ:
-#: `credit_tools.DEADLINE` is a counted `draft_failed`.
+#: `credit_tools.DEADLINE` is a counted `draft_failed`, but for the first THROTTLED_DEADLINE.
 GATE_NEVER_JUDGED = r"(GateCouldNotRun: |the landing gate did not (finish before|start))"
 #: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
 #: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.
@@ -328,8 +344,12 @@ OF_TRACKER = "(%s::text IS NULL OR specification ? 'adopt' OR repo=%s)"
 #: test file would otherwise be drafted at once and two of their pull requests could never merge.
 #: Only the files an item may write count (`files`): its read-only base files (`inputs`, the
 #: issue's Required base files) never make it busy nor block another.
-#: `claim` skips a ready item with such a blocker; `Ledger.hold_busy` records it on the item.
+#: `claim` skips a ready item with such a blocker; `Ledger.hold_busy` records it on the item. Two
+#: items of different trackers never overlap: a former tracker's row (`OF_TRACKER`) is history, and
+#: one left at pending_merge by an old pull request would hold its files for good. An adopted pull
+#: request is keyed by its own repository, so it is compared with every tracker's items.
 IN_FLIGHT_OVER = """({o}.engine={c}.engine AND ({o}.repo,{o}.issue)<>({c}.repo,{c}.issue)
+      AND ({o}.repo={c}.repo OR {o}.specification ? 'adopt' OR {c}.specification ? 'adopt')
       AND """ + IN_FLIGHT + """
       AND coalesce(nullif({o}.specification->>'target_repo',''),{o}.repo)
         =coalesce(nullif({c}.specification->>'target_repo',''),{c}.repo)
@@ -353,6 +373,15 @@ RUN_WAITS_FOR_MERGE = """observed AS (
               UPDATE praxis.runs SET doing='pending_merge',last_seen=now(),updated_at=now(),
                 outcome='pending_merge',ended_at=now(),reason=''
               WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)"""
+
+
+#: A claim the ledger takes back without a terminal stage (`unclaim`, `retire`) ends its run in the
+#: same statement, after a `retired` step, so the run owes its ending record (`publish_ends`) even
+#: when the runner's own terminal step never follows; that step, when it does, overwrites the outcome.
+RUN_ENDS = """observed AS (
+              UPDATE praxis.runs SET outcome={outcome},reason=%s,updated_at=now(),last_seen=now(),
+                ended_at=coalesce(ended_at,now())
+              WHERE run_id=%s AND EXISTS (SELECT 1 FROM retired) RETURNING run_id)"""
 
 
 #: SQL: the `reason_code` a withdrawal's history entry records, from intake's reason `{why}`, which
@@ -709,6 +738,13 @@ def no_drafter(rows: str, *, visibility: str = VISIBILITY, unless: str = "false"
             + " AND NOT (" + unless + "))")
 
 
+#: A review request's stages (`praxis.review_requests`): waiting to be claimed, held by a slot, and
+#: the terminal ones, a posted verdict, a cancellation (its pull request closed or its head moved),
+#: a later round that replaced it, or a refusal with its reason (`review_request.RequestReason`).
+REQUEST_STAGES = ("pending", "claimed", "posted", "cancelled", "superseded", "refused")
+#: The stages in which a review request still waits for a verdict or a cancellation.
+REQUEST_WAITING = "stage IN ('pending','claimed')"
+
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS praxis;
 CREATE TABLE IF NOT EXISTS praxis.issue_ledger (
@@ -745,6 +781,15 @@ ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS intake_replacement_refusal
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS intake_contract_refusals jsonb NOT NULL DEFAULT '{}';
 CREATE TABLE IF NOT EXISTS praxis.replacement (
  key text PRIMARY KEY, record jsonb NOT NULL, recorded_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS praxis.review_requests (
+ repo text NOT NULL, pull integer NOT NULL, round integer NOT NULL, head text NOT NULL,
+ comment bigint NOT NULL, prompt text NOT NULL, requested_at timestamptz NOT NULL,
+ stage text NOT NULL DEFAULT 'pending' CHECK (stage IN """ + str(REQUEST_STAGES).replace('"', "'") + """),
+ reason text NOT NULL DEFAULT '', claim_token text NOT NULL DEFAULT '', lease_until timestamptz,
+ hold_source text NOT NULL DEFAULT '', hold_usd double precision NOT NULL DEFAULT 0,
+ verdict jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL DEFAULT now(),
+ updated_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz,
+ PRIMARY KEY (repo, pull, round, head));
 """
 #: Read-only views for an operator dashboard, over this engine's rows: no write and no wake-up.
 #: They read `praxis.runs` (`telemetry.SCHEMA`), so `install` runs them after it.
@@ -1288,7 +1333,8 @@ class Ledger:
               others: tuple[Mapping[str, Any], ...] = (), retry_own: bool = False,
               before: tuple[Mapping[str, Any], ...] = (),
               passed: Mapping[str, str] | None = None, tracker_key: str | None = None,
-              worker: str | None = None) -> Claim | None:
+              worker: str | None = None,
+              open_reviewers: tuple[Mapping[str, Any], ...] | None = None) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
         item whose specification lists its marks and names none of them: an item admitted before
         marking says nothing about itself, so it waits for intake to refresh it (fail closed).
@@ -1323,6 +1369,12 @@ class Ledger:
         history and is never drafted. An adopted pull request is keyed by its own repository, so it
         is not filtered.
 
+        `open_reviewers` are the rows (`run.reviewing_rows`, named by family) of the reviewers that may
+        run now. A ready item that keeps a pushed draft for its review (`Claim.review_retry`) is claimed
+        only when one of another family than the draft takes the item (`no_drafter`, the same rule on
+        visibility and marks): with none there is nothing to do for it, so it waits unclaimed and the
+        lane takes the next item.
+
         The claim records the process holding it (`claimed_by`: `worker`, by default this process's
         `process.process_identity`), so a claim whose process is gone is released at once
         (`release_orphans`), never left holding its files until its lease expires."""
@@ -1336,8 +1388,8 @@ class Ledger:
             raise ValueError("invalid declined marks")
         if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", lane):
             raise ValueError("invalid lane name")
-        if not drafting_rows(others) or not drafting_rows(before):
-            raise ValueError("invalid alternate drafters")
+        if not all(drafting_rows(found) for found in (others, before, open_reviewers or ())):
+            raise ValueError("invalid alternate drafters or reviewers")
         rows, ahead = (json.dumps([dict(a) for a in found]) for found in (others, before))
         token = str(uuid4())
         adopting = adopt_reviewers is not None
@@ -1368,6 +1420,9 @@ class Ledger:
                   ARRAY(SELECT jsonb_array_elements_text(coalesce(
                     %s::jsonb->(""" + VISIBILITY + """), '[]'::jsonb)))))
                   ELSE NOT specification ? 'adopt' END
+                AND (%s::jsonb IS NULL OR stage<>'ready' OR """ + REVIEW_RETRY + """->>'branch' IS NULL
+                  OR NOT """ + no_drafter(
+                    "%s::jsonb", unless="o->>'name'=" + REVIEW_RETRY + "->>'family'") + """)
                 AND (SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine
                      AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()
                      AND coalesce(h.specification->>'target_repo',h.repo)
@@ -1389,12 +1444,13 @@ class Ledger:
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""")
         recorded = Json(dict(passed)) if passed else None
+        reviewing = None if open_reviewers is None else json.dumps([dict(r) for r in open_reviewers])
         holding = process_identity() if worker is None else worker
         params = (ENGINE, token, holding, lease_seconds, recorded, recorded, ENGINE, adopting, *COUNTED,
              lane, retry_own, rows,
              *own(complexities), ahead, *COUNTED, *own(jobs), adopting, list(author_families),
-             list(adopt_review_free), Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
-             tracker_key, tracker_key,
+             list(adopt_review_free), Json(adopt_reviewers), reviewing, reviewing,
+             BACKOFF_CODE, ROUTE_HELD, item, item, tracker_key, tracker_key,
              *COUNTED, SETUP_FAILURE, token, lane, "praxis-" + lane)
         with self._cursor() as cur:
             cur.execute(CLAIM_LOCK, (CLAIM_LOCK_KEY,))
@@ -1417,14 +1473,17 @@ class Ledger:
         reason = f"withdrawn: {reason_code}: {why}"
         left = "needs_fix" if claim.job else "ready"
         rows = self._execute("""
-            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',lease_until=NULL,
-              updated_at=now(),since=now(),history=history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason',%s,'reason_code',%s,'from',%s,'run',claim_token)
+            WITH retired AS (UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',
+              lease_until=NULL,updated_at=now(),since=now(),history=history || jsonb_build_array(
+                jsonb_build_object('stage',%s,'at',now(),'reason',%s,'reason_code',%s,'from',%s,
+                  'run',claim_token)
                 || CASE WHEN %s THEN jsonb_build_object('held_reason',%s::text) ELSE '{}'::jsonb END)
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage='claimed'
-            RETURNING issue""", (WITHDRAWN, reason, WITHDRAWN, reason, reason_code, left, bool(claim.job),
-                                 claim.job, claim.repo, claim.issue, ENGINE, claim.token, ENGINE))
+            RETURNING issue), """ + RUN_ENDS.format(outcome="%s") + """
+            SELECT issue FROM retired""", (WITHDRAWN, reason, WITHDRAWN, reason, reason_code, left,
+                                           bool(claim.job), claim.job, claim.repo, claim.issue, ENGINE,
+                                           claim.token, ENGINE, WITHDRAWN, reason, claim.token))
         if not rows:
             raise LostLease("claim lost, expired, or already past drafting")
 
@@ -1589,14 +1648,16 @@ class Ledger:
         entry = {"stage": stage, "reason": reason, **({"evidence": evidence} if evidence else {}),
                  **({"review_retry": review_retry} if review_retry else {})}
         rows = self._execute("""
-            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',
+            WITH retired AS (UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',
               lease_until=NULL,updated_at=now(),since=now(),done_at=CASE WHEN %s THEN now() END,
               history=history || jsonb_build_array(
                 %s::jsonb || jsonb_build_object('at',now(),'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage=ANY(%s)
-            RETURNING issue""", (stage, why, bool(claim.job), json.dumps(entry), claim.repo, claim.issue,
-                                 ENGINE, claim.token, ENGINE, list(ACTIVE)))
+            RETURNING issue), """ + RUN_ENDS.format(outcome="'released'") + """
+            SELECT issue FROM retired""", (stage, why, bool(claim.job), json.dumps(entry), claim.repo,
+                                           claim.issue, ENGINE, claim.token, ENGINE, list(ACTIVE),
+                                           reason, claim.token))
         if not rows:
             raise LostLease("claim lost, expired, or already settled")
 
@@ -1700,25 +1761,31 @@ class Ledger:
               AND claim_token=%s AND NOT receipt ? 'pull'
             RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
-    def in_flight(self) -> dict[str, Any]:
-        """This engine's items whose next step serve must look for soon (`host.pass_seconds`):
+    def in_flight(self, tracker_key: str | None = None) -> dict[str, Any]:
+        """This engine's items of the configured tracker (`tracker_key`, `OF_TRACKER`) whose
+        next step serve must look for soon (`host.pass_seconds`):
         `working`, claimed, drafted or reviewed, whose failure waits at needs_fix for an intake pass
         to requeue it; `awaiting_github`, a pull request at `pending_merge` or a landing parked as
         uncertain, which only a GitHub read moves on (`Runner.reconcile`); and `pulls`, each pull
         request at `pending_merge` as `[issue repo, issue, repo, pull, head, answered]` (`answered`:
         the newest settle request, `request_settle`, that a pass whose read began under it got
         GitHub's answer for, `_answered`), which serve watches on GitHub alone while nothing else is
-        in flight (`host.Watch`)."""
+        in flight (`host.Watch`); and `endings`, runs ended with their ending record unpublished
+        (`publish_ends`, by its partial index), read in the same statement so a quiet tick makes no
+        extra query."""
         row = self._execute("""
             SELECT count(*) FILTER (WHERE """ + WORKING + """) working,
               count(*) FILTER (WHERE stage IN ('pending_merge','needs_fix')) awaiting_github,
+              (SELECT count(*) FROM praxis.runs WHERE ended_at IS NOT NULL AND end_published_at IS NULL
+                 AND kind='issue') endings,
               coalesce(jsonb_agg(jsonb_build_array(repo,issue,coalesce(nullif(receipt->>'repo',''),repo),
                   pull,coalesce(nullif(receipt->>'head',''),nullif(head_sha,'')),
                   coalesce((receipt->>'answered_wake')::bigint,0))
                 ORDER BY repo,issue) FILTER (WHERE stage='pending_merge'),'[]'::jsonb) pulls
-            FROM praxis.issue_ledger o WHERE engine=%s AND """ + IN_FLIGHT.format(o="o"), (ENGINE,))[0]
+            FROM praxis.issue_ledger o WHERE engine=%s AND """ + IN_FLIGHT.format(o="o") + " AND "
+            + OF_TRACKER, (ENGINE, tracker_key, tracker_key))[0]
         return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"]),
-                "pulls": row["pulls"]}
+                "endings": int(row["endings"]), "pulls": row["pulls"]}
 
     def request_settle(self) -> dict[tuple[str, int], int]:
         """Ask the next pass to read every pull request at `pending_merge` again, and return each
@@ -2021,6 +2088,24 @@ class Ledger:
             SELECT claim_token FROM expired
             """, (reason, reason, code(reason), ENGINE, list(ACTIVE), reason)))
 
+    def publish_ends(self, send: Callable[[dict[str, Any]], bool], limit: int = 100) -> int:
+        """Give each run the ledger ended (`ended_at` set, by whatever path: a terminal step, lease
+        expiry, an orphan's release, a settled merge, an unclaim) and whose ending is unpublished its
+        ending record: `send` writes it and says whether it was written, and only those are marked
+        (`end_published_at`), under row locks that concurrent writers skip, so each is sent once and a
+        failed write is retried by the next pass or tick. A later write that changes the outcome of
+        an ended run clears the mark (`telemetry.SCHEMA`'s `run_end_republish` trigger), so its new
+        outcome is published too. Returns how many were published.
+        2026-12-24: three runs parked by lease expiry still read 'working' a day later, because only
+        the runner's own terminal step wrote an ending record."""
+        with self._cursor() as cur:
+            cur.execute("""SELECT run_id,lane,repo,issue,outcome,started_at FROM praxis.runs
+                WHERE ended_at IS NOT NULL AND end_published_at IS NULL AND kind='issue'
+                ORDER BY ended_at LIMIT %s FOR UPDATE SKIP LOCKED""", (limit,))
+            sent = [row["run_id"] for row in cur.fetchall() if send(dict(row))]
+            cur.execute("UPDATE praxis.runs SET end_published_at=now() WHERE run_id=ANY(%s)", (sent,))
+        return len(sent)
+
     def daily(self, day: date) -> dict[str, Any]:
         """Sweep-day outcomes for claims made by this engine, never draft counts as output."""
         start, end = self.calendar.bounds(day)
@@ -2181,8 +2266,10 @@ class Ledger:
                     # A receipt with neither cost nor recorded bound counts at `bound`.
                     cur.execute("""SELECT """ + OWN_CALLS + """,
                         (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
+                          WHERE hold_source=ANY(%s) AND lease_until>now())
+                        + (SELECT coalesce(sum(hold_usd),0) FROM praxis.review_requests
                           WHERE hold_source=ANY(%s) AND lease_until>now()) AS holds""",
-                                (*own_calls_params(bound, sources, since, settled), sources))
+                                (*own_calls_params(bound, sources, since, settled), sources, sources))
                     row = cur.fetchone()
                     holds = float(row["holds"]) if row is not None else 0.0
                     own.append(float(row["calls"]) + holds if row is not None else 0.0)
@@ -2198,30 +2285,105 @@ class Ledger:
                     # A draft's share is never below one worst-case request: else no slot could ever send.
                     floor = most if type(most) in (int, float) else 0.0
                     held = min(left, max((left + holds) / share, floor) if hold[1] is None else hold[1])
+                    amount = 0.0 if verdict["uncapped"] else held
                     cur.execute("""UPDATE praxis.issue_ledger SET hold_source=%s,hold_usd=%s
                         WHERE claim_token=%s AND holder=%s AND lease_until>now() RETURNING issue""",
-                                (source, 0.0 if verdict["uncapped"] else held, hold[0], ENGINE))
-                    verdict["held_usd"] = held if cur.fetchall() else 0.0
+                                (source, amount, hold[0], ENGINE))
+                    found = cur.fetchall()
+                    # A review request's claim holds on its own row (`claim_request`).
+                    cur.execute("""UPDATE praxis.review_requests SET hold_source=%s,hold_usd=%s
+                        WHERE claim_token=%s AND stage='claimed' AND lease_until>now() RETURNING pull""",
+                                (source, amount, hold[0]))
+                    verdict["held_usd"] = held if found or cur.fetchall() else 0.0
         except psycopg2.Error:
             # The trace table (or its lock) unreadable: the row's own spend is unknown, never headroom.
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
                                  uncapped_until=uncapped_until)
         return verdict
 
-    def credit_closed(self, sources: list[str], since: datetime) -> dict[str, str]:
+    def payment_refused(self, sources: list[str], since: datetime) -> dict[str, str]:
         """Each call source in `sources` whose newest call since `since` its provider refused for
-        payment (`chat.CreditClosed`, the receipt's error), with when: the one record admission
+        payment (`chat.PaymentRefused`, the receipt's error), with when: the one record admission
         passes a closed model over by (`run.Runner.refusals`), whichever step's call it was. A
         newer call of the source, answered or not, reopens it."""
         rows = self._execute("""SELECT DISTINCT ON (callsite) callsite, started_at, error_type
             FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s
             ORDER BY callsite, started_at DESC""", (sources, since))
         return {str(row["callsite"]): row["started_at"].isoformat() for row in rows
-                if row["error_type"] == "CreditClosed"}
+                if row["error_type"] == "PaymentRefused"}
 
     def release(self, token: str) -> None:
         """Drop a claim's spend hold once its step's receipts are recorded, or the step failed."""
-        self._execute("UPDATE praxis.issue_ledger SET hold_usd=0 WHERE claim_token=%s", (token,))
+        with self._cursor() as cur:
+            cur.execute("UPDATE praxis.issue_ledger SET hold_usd=0 WHERE claim_token=%s", (token,))
+            cur.execute("UPDATE praxis.review_requests SET hold_usd=0 WHERE claim_token=%s", (token,))
+
+    def admit_requests(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        """Record each review request read from the review list (`review_request.intake`), a row
+        already recorded left as it is, and how many new ones wait for review. In the same
+        transaction, every waiting request that a later round of the same pull request replaces
+        (a higher round, or the same round asked later) rests `superseded`, a claimed one too: its
+        slot's verdict then finds the row moved and posts nothing (`settle_request`)."""
+        admitted: set[tuple[object, ...]] = set()
+        with self._cursor() as cur:
+            for row in rows:
+                cur.execute("""INSERT INTO praxis.review_requests
+                    (repo,pull,round,head,comment,prompt,requested_at,stage,reason,done_at)
+                    VALUES (%(repo)s,%(pull)s,%(round)s,%(head)s,%(comment)s,%(prompt)s,%(requested_at)s,
+                            %(stage)s,%(reason)s,CASE WHEN %(stage)s='pending' THEN NULL ELSE now() END)
+                    ON CONFLICT DO NOTHING RETURNING repo,pull,round,head,stage""", dict(row))
+                admitted |= {(f["repo"], f["pull"], f["round"], f["head"]) for f in cur.fetchall()
+                             if f["stage"] == "pending"}
+            cur.execute("""UPDATE praxis.review_requests r SET stage='superseded',
+                  reason='superseded: a later round of the pull request replaced it',
+                  done_at=now(),updated_at=now()
+                WHERE r.""" + REQUEST_WAITING + """ AND EXISTS (SELECT 1 FROM praxis.review_requests n
+                  WHERE n.repo=r.repo AND n.pull=r.pull
+                    AND (n.round,n.requested_at,n.comment) > (r.round,r.requested_at,r.comment))
+                RETURNING r.repo,r.pull,r.round,r.head""")
+            admitted -= {(f["repo"], f["pull"], f["round"], f["head"]) for f in cur.fetchall()}
+        return len(admitted)
+
+    def claim_request(self, lease_seconds: int) -> dict[str, Any] | None:
+        """Claim the oldest waiting review request (a pending one, or one whose claim's lease ran
+        out: its slot is gone, and a review posts nothing it has not decided) under a new token and
+        lease, or None. Concurrent slots never take the same request (SKIP LOCKED)."""
+        rows = self._execute("""UPDATE praxis.review_requests r SET stage='claimed',claim_token=%s,
+              lease_until=now()+make_interval(secs=>%s),updated_at=now()
+            FROM (SELECT repo,pull,round,head FROM praxis.review_requests
+                  WHERE stage='pending' OR (stage='claimed' AND lease_until<now())
+                  ORDER BY requested_at,comment LIMIT 1 FOR UPDATE SKIP LOCKED) w
+            WHERE (r.repo,r.pull,r.round,r.head)=(w.repo,w.pull,w.round,w.head)
+            RETURNING r.repo,r.pull,r.round,r.head,r.prompt,r.claim_token""", (str(uuid4()), lease_seconds))
+        return rows[0] if rows else None
+
+    def request_held(self, token: str) -> bool:
+        """Whether this claim still holds its review request: claimed under `token`, its lease live."""
+        return bool(self._execute("""SELECT 1 FROM praxis.review_requests WHERE claim_token=%s
+            AND stage='claimed' AND lease_until>now()""", (token,)))
+
+    def settle_request(self, token: str, stage: str, reason: str = "",
+                       verdict: Mapping[str, Any] | None = None) -> bool:
+        """Move a held review request to a terminal `stage` with its reason and verdict, only while
+        this claim still holds it; whether it moved. A request a later round superseded meanwhile,
+        or whose lease ran out, stays as it is, so its verdict is never posted."""
+        if stage not in REQUEST_STAGES[2:]:
+            raise ValueError("a review request settles in a terminal stage")
+        return bool(self._execute("""UPDATE praxis.review_requests SET stage=%s,reason=%s,verdict=%s,
+              lease_until=NULL,done_at=now(),updated_at=now()
+            WHERE claim_token=%s AND stage='claimed' AND lease_until>now() RETURNING pull""",
+            (stage, reason, Json(dict(verdict or {})), token)))
+
+    def unclaim_request(self, token: str, reason: str, *, stage: str = "claimed") -> None:
+        """Put this claim's review request back to wait, with why: no reviewer could run now, the
+        runner failed, or a verdict marked `posted` (`stage`) whose comment GitHub did not take."""
+        self._execute("""UPDATE praxis.review_requests SET stage='pending',reason=%s,lease_until=NULL,
+              done_at=NULL,updated_at=now() WHERE claim_token=%s AND stage=%s""", (reason, token, stage))
+
+    def waiting_requests(self) -> int:
+        """How many review requests wait for a verdict or a cancellation."""
+        return int(self._execute("SELECT count(*) n FROM praxis.review_requests WHERE "
+                                 + REQUEST_WAITING)[0]["n"])
 
     def record_selection(self, now: datetime, selection: dict[str, Any],
                          unpriced: Mapping[str, float] | None = None,
