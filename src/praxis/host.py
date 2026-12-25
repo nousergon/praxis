@@ -1007,7 +1007,7 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
         settings = intake_config(config, classify)
         listing = watch.read_listing(config) if watch else None  # before intake: what arrives later is new
         counts = intake.intake(settings, ledger, tracker_transport(config), environment=environment(config))
-        flight = ledger.in_flight()
+        flight = ledger.in_flight(settings.tracker_key)
         pulls = tuple(tuple(row) for row in flight.pop("pulls"))
         prints = watch.read_pulls(config, pulls) if watch else None
         # A slot settles the waiting pull requests only when GitHub's state of them moved since the

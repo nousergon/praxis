@@ -1704,8 +1704,9 @@ class Ledger:
               AND claim_token=%s AND NOT receipt ? 'pull'
             RETURNING issue""", (row["repo"], row["issue"], ENGINE, row["claim_token"]))
 
-    def in_flight(self) -> dict[str, Any]:
-        """This engine's items whose next step serve must look for soon (`host.pass_seconds`):
+    def in_flight(self, tracker_key: str | None = None) -> dict[str, Any]:
+        """This engine's items of the configured tracker (`tracker_key`, `OF_TRACKER`) whose
+        next step serve must look for soon (`host.pass_seconds`):
         `working`, claimed, drafted or reviewed, whose failure waits at needs_fix for an intake pass
         to requeue it; `awaiting_github`, a pull request at `pending_merge` or a landing parked as
         uncertain, which only a GitHub read moves on (`Runner.reconcile`); and `pulls`, each pull
@@ -1720,7 +1721,8 @@ class Ledger:
                   pull,coalesce(nullif(receipt->>'head',''),nullif(head_sha,'')),
                   coalesce((receipt->>'answered_wake')::bigint,0))
                 ORDER BY repo,issue) FILTER (WHERE stage='pending_merge'),'[]'::jsonb) pulls
-            FROM praxis.issue_ledger o WHERE engine=%s AND """ + IN_FLIGHT.format(o="o"), (ENGINE,))[0]
+            FROM praxis.issue_ledger o WHERE engine=%s AND """ + IN_FLIGHT.format(o="o") + " AND "
+            + OF_TRACKER, (ENGINE, tracker_key, tracker_key))[0]
         return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"]),
                 "pulls": row["pulls"]}
 
