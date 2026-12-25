@@ -27,6 +27,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
+from itertools import chain
 from pathlib import Path
 from time import monotonic, sleep
 from typing import IO, TYPE_CHECKING, Protocol, cast
@@ -338,9 +339,12 @@ def run_gate_step(
     return result, before, oom_kill_count()
 
 
-def passed(steps: list[str], properties: Json | None = None, tests: Sequence[str] = ()) -> Json:
-    """Pure. A green gate document (praxis `records.GatePassed`), with the test modules it ran green."""
-    return {"outcome": "green", "steps": steps, "tests": list(tests), "properties": properties or {}}
+def passed(steps: list[str], properties: Json | None = None, tests: Sequence[str] = (),
+           checks: Sequence[str] = ()) -> Json:
+    """Pure. A green gate document (praxis `records.GatePassed`), with the test modules it ran green and
+    the static checks it ran."""
+    return {"outcome": "green", "steps": steps, "tests": list(tests), "checks": list(checks),
+            "properties": properties or {}}
 
 
 def red(
@@ -912,7 +916,12 @@ class GateRunner:
             if (lint or typed or whole or tests or self.declared) and (found := self.checks(
                     repository, lint, typed, tests, extras or DEFAULT_EXTRAS, whole=whole)):
                 return found
-            return passed([s for s in ("publication", "credentials", "tests") if s in wanted], tests=tests)
+            version = f" for Python {repository.python}" if repository.python else ""
+            ran = [*(["the repository's ruff check on the changed files"] if lint else []),
+                   *([f"the repository's basedpyright on the {'project' if whole else 'changed files'}"
+                      + version] if typed or whole else []), *map(shlex.join, self.declared)]
+            return passed([s for s in ("publication", "credentials", "tests") if s in wanted], tests=tests,
+                          checks=ran)
         return passed([s for s in ("publication", "credentials", "tests") if s in wanted])
 
     def reproduce(self, base: str, nodes: Sequence[str], extras: Sequence[str] = ()) -> Json:
@@ -995,17 +1004,19 @@ class GateRunner:
         return interpreter
 
     def inside(self, venv: Path, interpreter: Path, argv: list[str], *, timeout: int, name: str,
-               environment_only: bool = False,
+               environment_only: bool = False, read_only: bool = False,
                ) -> tuple[subprocess.CompletedProcess[str], int | None, int | None]:
-        """`argv` in the sandbox with only the draft's checkout and its virtualenv writable. When
-        `environment_only`, any failure is an environment failure; else the caller judges it."""
+        """`argv` in the sandbox with only the draft's checkout and its virtualenv writable, the
+        checkout read only too when `read_only`. When `environment_only`, any failure is an environment
+        failure; else the caller judges it."""
         env = {**SANDBOX_ENVIRONMENT, "VIRTUAL_ENV": str(venv),
                "PATH": f"{interpreter.parent}:/usr/local/bin:/usr/bin:/bin"}
         try:
             sources = venv.parent / "sources"  # the fetched source archives (`fetch_plan`)
-            readable = [*self.readable(interpreter), *([sources] if sources.is_dir() else [])]
-            ran = run_sandboxed(argv, timeout=timeout, cwd=Path.cwd(), writable=[Path.cwd(), venv],
-                                readable=readable, env=env)
+            readable = [*self.readable(interpreter), *([sources] if sources.is_dir() else []),
+                        *([Path.cwd()] if read_only else [])]
+            ran = run_sandboxed(argv, timeout=timeout, cwd=Path.cwd(), readable=readable, env=env,
+                                writable=[venv] if read_only else [Path.cwd(), venv])
         except subprocess.TimeoutExpired as exc:
             raise GateCouldNotRun(f"{name} did not finish in {timeout}s", "gate_step_failed",
                                   step="tests") from exc
@@ -1074,26 +1085,27 @@ class GateRunner:
                *([] if whole else typed)])] if typed or whole else []) + (
             [("pytest", "pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
                                    "--continue-on-collection-errors", *tests])] if tests else [])
-        # The issue's checks write nothing: `--config fix=true` yields to `--no-fix`, and no baseline is kept.
-        issue_runs = {shlex.join(argv): (argv[0], [tool(argv[0]), *argv[1:], *(
-            ["--no-cache", "--no-fix"] if argv[0] == "ruff" else
-            ["--pythonpath", str(interpreter), "--baselinemode", "discard"])]) for argv in self.declared}
-        runs += [(check, phase, argv) for check, (phase, argv) in issue_runs.items()]
+        # The issue's text is untrusted, so its checks see the checkout read only, and what a `--config`
+        # asks to fix is reported, not hidden by the attempt.
+        issue_runs = [(shlex.join(argv), argv[0], [tool(argv[0]), *argv[1:], *(
+            ["--no-cache", "--no-fix", "--no-fix-only"] if argv[0] == "ruff" else
+            ["--pythonpath", str(interpreter), "--baselinemode", "discard"])]) for argv in self.declared]
         found: list[tuple[str, str]] = []
-        for check, phase, argv in runs:
+        for (check, phase, argv), issues in chain(((run, False) for run in runs),
+                                                  ((run, True) for run in issue_runs)):
             with self.phase(phase):
                 result, oom_before, oom_after = self.inside(venv, interpreter, argv, timeout=CHECK_SECONDS,
-                                                            name=check)
+                                                            name=check, read_only=issues)
             output = result.stdout + result.stderr
             if result.returncode:
                 self.refuse_runtime_download("tests", output)
-            if result.returncode == 1 or (check in issue_runs and 1 < result.returncode < 5):
+            if result.returncode == 1 or (issues and 1 < result.returncode < 5):
                 found.append((check, masked(output)))
-            elif check == "pytest" and result.returncode == NO_TESTS_COLLECTED:
+            elif phase == "pytest" and result.returncode == NO_TESTS_COLLECTED:
                 found.append((check, "pytest found no test in what the draft touches: " + ", ".join(tests)))
             elif result.returncode:
                 raise could_not_run("tests", result, oom_before, oom_after)
-            if check == "basedpyright" and self.regenerated is not None and copy.is_file():
+            if phase == "basedpyright" and not issues and self.regenerated is not None and copy.is_file():
                 shrunk(baseline.read_text(), copy.read_text(), self.regenerated, repository.baseline)
         if not found:
             return None

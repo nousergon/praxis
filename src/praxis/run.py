@@ -1390,7 +1390,8 @@ class Runner:
         # Everything review and landing read of the pushed draft (`records.PUSHED_DRAFT`), among it
         # the listed files it left unchanged with its drafter's reasons, and its review rubric.
         payload.update(pushed_draft(draft), head=head, branch=branch, base=draft.get("base", ""),
-                       target=draft.get("target"), gated_tests=draft.get("gated_tests") or [])
+                       target=draft.get("target"), gated_tests=draft.get("gated_tests") or [],
+                       gated_checks=draft.get("gated_checks") or [])
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
         # Shared policy or a dated drafter waiver: land on checks alone, recorded as waived, never as
         # a pass. A waiver never reaches a red line: a waived draft's exact range is checked first,

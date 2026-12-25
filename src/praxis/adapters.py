@@ -931,15 +931,12 @@ def issue_checks(payload: dict[str, Any]) -> list[str]:
 
 def gate_facts(tests: Sequence[str], checks: Sequence[str]) -> str:
     """Pure. What the landing gate already proved at the head under review, for a reviewer that cannot
-    run it; "" when it ran no test there. 2026-12-24: five review rounds of the thirteen items that
-    used up theirs were a guess that ruff or the type checker would refuse code both had passed."""
-    if not tests:
-        return ""
-    ran = [f"every test in {', '.join(tests)}",
-           *(f"`{shlex.join(argv)}`" for argv in declared_checks(checks))]
-    return ("Praxis's landing gate ran at this exact head and is green: the repository's own ruff and strict "
-            "type check on the changed files, for the oldest Python it supports, and " + ", and ".join(ran) +
-            ". What these tools report is known, so a finding never says that one of them would fail.\n")
+    run it: the static checks and test modules its green document names, never one it did not run; ""
+    when it ran none. 2026-12-24: five review rounds of the thirteen items that used up theirs were a
+    guess that ruff or the type checker would refuse code both had passed."""
+    ran = [*checks, *([f"every test in {', '.join(tests)}"] if tests else [])]
+    return ("Praxis's landing gate ran these on this change and each one passed: " + "; ".join(ran) +
+            ". A finding never says that one of them would fail.\n") if ran else ""
 
 
 def gate_line(check: list[str], base: str) -> str:
@@ -1026,6 +1023,9 @@ class GitAdapters:
         self.regenerated: dict[str, dict[str, bytes]] = {}
         #: The test modules the draft's last green gate ran green (`draft_checks`), for its review.
         self.gated_tests: list[str] = []
+        #: The static checks it ran green (`records.GatePassed.checks`), and those of each green tree.
+        self.gated_checks: list[str] = []
+        self.proved: dict[str, list[str]] = {}
         #: The refusal code of the gate run `draft_checks` last returned, if its document proved none.
         self.gate_refusal: GateRefusal | None = None
         self.gate_reason_code: GateReasonCode | None = None
@@ -1440,8 +1440,8 @@ class GitAdapters:
         red, its first line naming the red checks, then the gate's masked output for the drafter.
         One run per distinct tree: a finish after a green run_checks reuses its verdict. A red
         document refused by reason code leaves that code in `gate_refusal`; a green one leaves the
-        test modules it ran green in `gated_tests` and the generated files the run regenerated in
-        `regenerated`, for `regenerate`."""
+        test modules and static checks it ran green in `gated_tests` and `gated_checks`, and the
+        generated files the run regenerated in `regenerated`, for `regenerate`."""
         self.commit_draft(tree, base, payload, route)
         key = self.git(tree, "rev-parse", "HEAD^{tree}")
         # Base and route are the step's own, so the tree names the verdict; a reuse is counted.
@@ -1470,6 +1470,7 @@ class GitAdapters:
                                     regenerated=Path(scratch), declared=issue_checks(payload))
                     if isinstance(red, GatePassed):
                         self.regenerated[key] = self.tracked_files(tree, Path(scratch))
+                        self.proved[key] = red.checks
                 self.verdicts[key] = (
                     ("", None, None, red.tests) if isinstance(red, GatePassed) else
                     (f"{red_detail(*red)}\n{masked(red[0].output)[-RED_CHARS:]}\n{red[0].detail}",
@@ -1481,6 +1482,7 @@ class GitAdapters:
                 self.verdicts[key] = (str(exc), None, exc.reason_code, [])
                 self.unstarted.add(key)
         red, self.gate_refusal, self.gate_reason_code, self.gated_tests = self.verdicts[key]
+        self.gated_checks = self.proved.get(key, [])
         self.gate_unstarted = key in self.unstarted
         return red
 
@@ -1832,7 +1834,7 @@ class GitAdapters:
         # A listed file left unchanged reached here only with the drafter's reason: the reviewer judges it.
         stated, _ = untouched(answer, files, self.changed_paths(tree, base))
         return {"head": head, "base": base, "branch": branch, "target": target, "family": family,
-                "gated_tests": self.gated_tests, "rubric": rubric,
+                "gated_tests": self.gated_tests, "gated_checks": self.gated_checks, "rubric": rubric,
                 **({"untouched": stated} if stated else {})}
 
     def done_evidence(self, tree: Path, base: str, claim: DoneClaim) -> tuple[dict[str, Any], str]:
@@ -1996,8 +1998,8 @@ class GitAdapters:
                   "Schema, naming the exact head; give each finding the changed lines it concerns as "
                   "locations, what triggers it and the wrong result: "
                   + json.dumps(VERDICT_TOOL["input_schema"], separators=(",", ":")) + " ")
-        given: object = payload.get("gated_tests")
-        gated = [path for path in given if isinstance(path, str)] if _is_list(given) else []
+        ran = ([entry for entry in given if isinstance(entry, str)] if _is_list(
+            given := cast(object, payload.get(key))) else [] for key in ("gated_tests", "gated_checks"))
         prompt = (FOUND_DONE_REVIEW + answer + f"\nHead: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
                   f"Claim: {json.dumps(found)}\n" if found else
@@ -2009,7 +2011,7 @@ class GitAdapters:
                   RUBRIC + "Answer unclear only when the issue does not say what to change.\n"
                   f"Head: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
-                  + gate_facts(gated, issue_checks(payload))
+                  + gate_facts(*ran)
                   + (UNTOUCHED_REVIEW + json.dumps(left) + "\n" if _is_dict(left := payload.get("untouched"))
                      and left else "") + f"Diff:\n{diff}")
         if why := self.unreadable(name, payload["specification"], prompt):

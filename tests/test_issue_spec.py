@@ -30,7 +30,8 @@ def test_a_test_file_path_in_the_acceptance_is_not_read_as_a_named_test(
 def test_a_test_only_the_checks_name_is_one_the_draft_must_hold() -> None:
     """2026-12-25: the test an issue asked for stood in its Checks alone, so its absence was never told."""
     assert issue_spec.named_tests(["test_first"], [
-        "pytest -q tests/test_x.py::test_added[one] tests/test_y.py::TestKept::test_c",
+        "pytest -q tests/test_x.py::test_added[test_one] tests/test_y.py::TestKept::test_c",
+        "pytest 'tests/test_x.py::test_added[tests/test_z.py::test_two]'",
         "pytest tests/test_z.py", "pytest -k test_part"]) == ["test_first", "test_added", "test_c"]
 
 

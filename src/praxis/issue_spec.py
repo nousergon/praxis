@@ -200,13 +200,17 @@ NEXT_HEADING = re.compile(r"^[ \t]*(?:#{1,6}[ \t]|\*\*[^*\n]+\*\*:?[ \t]*$)", re
 NAMED_TEST = re.compile(r"(?<![\w/.-])test_\w+(?!\w|\.py\b|/)")
 
 
+#: The `::` names of a pytest node in a command; its parameter id (`[...]`) names no test.
+PYTEST_NODE = re.compile(r"(?<![^\s'\"])[\w/.-]+\.py(::[^\s\['\"]+)")
+
+
 def named_tests(acceptance: Sequence[str], checks: Sequence[str] = ()) -> list[str]:
     """Distinct test names declared in Acceptance, before its first subheading, then those the Checks
     name as a pytest node (`<module>.py::<test>`), in order."""
     accepted = _metadata_text(acceptance[0]) if acceptance else ""
     if nested := NEXT_HEADING.search(accepted):
         accepted = accepted[:nested.start()]
-    nodes = " ".join(node for check in checks for node in re.findall(r"\.py(::\S+)", check))
+    nodes = " ".join(node for check in checks for node in PYTEST_NODE.findall(check))
     return list(dict.fromkeys(NAMED_TEST.findall(accepted) + NAMED_TEST.findall(nodes)))
 
 

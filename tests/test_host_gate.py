@@ -694,16 +694,22 @@ def test_a_draft_that_fails_the_issues_own_check_is_red_before_any_reviewer_read
     for the item, never a host fault."""
     files = {**CALC_REPO, "total.py": MISTYPED}
     repo, base = fixture_repo(tmp_path, {**files, gate.DEFAULT_BASELINE: baselined(tmp_path, files)},
-                              {"total.py": MISTYPED + "\n\ndef double(n: int) -> int:\n    return 2 * n\n"})
+                              {"total.py": MISTYPED + "\n\ndef double(n: int) -> int:\n    return 2 * n\n"
+                               "\n\nPAIR = (\n    1,\n    2\n)\n"})
     release(tmp_path, monkeypatch)
     monkeypatch.chdir(repo)
     strict = "basedpyright --baselinefile /dev/null total.py"
-    for check, status in ((strict, 1), ("ruff check calc.py", 0), ("ruff check --select NOPE", 1)):
+    fixing = "ruff check --isolated --config fix-only=true --select COM812 total.py"
+    for check, status in ((strict, 1), (fixing, 1), ("ruff check calc.py", 0),
+                          ("ruff check --select NOPE", 1)):
         assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base, declared=(check,)) == status
         document = emitted(capsys)
         assert document.get("failing", []) == ([check] if status else []), check
         assert (check != strict) or "reportAssignmentType" in document["detail"]
         assert not git(repo, "status", "--porcelain")
+        assert status or document["checks"] == [
+            "the repository's ruff check on the changed files",
+            "the repository's basedpyright on the changed files for Python 3.12", check]
 
 
 @needs_bwrap

@@ -909,7 +909,8 @@ def test_a_review_fault_retries_the_review_not_the_draft(ledger: Ledger) -> None
     runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
     assert runner.once() == "setup_hold"
     retry: dict[str, Any] = {"head": HEAD, "branch": "work/example", "base": "", "target": "stage",
-                             "gated_tests": [], "family": "openai", "faults": 1, "host_faults": 0}
+                             "gated_tests": [], "gated_checks": [], "family": "openai", "faults": 1,
+                             "host_faults": 0}
     assert ledger.get("example/project", 1)["history"][-1]["review_retry"] == retry
     assert runner.once() == "landed"
     assert adapters.retries == [None, retry]
