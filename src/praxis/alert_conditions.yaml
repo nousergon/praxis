@@ -52,6 +52,13 @@ claim-without-worker:
   action: An item is claimed by a worker process that no longer runs, so it holds its files and
     waits for its lease; serve's start and every slot's pass release such a claim, so read the
     praxis-serve release_orphans log line and the worker journal and restore that release.
+run-end-unpublished:
+  metric: run_ends_unpublished
+  above: 0
+  dedup_minutes: 360
+  action: A run the ledger ended over an hour ago has no ending record, so the console still shows it
+    working; read the praxis worker's run-ends and heartbeat log lines and restore the heartbeat
+    destination's writes or the ledger read.
 intake-failed:
   metric: intake.outcome
   equals: error
