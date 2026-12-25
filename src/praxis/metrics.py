@@ -189,6 +189,10 @@ QUERIES = {
     "waits": """SELECT
         (SELECT max(done_at) FROM praxis.issue_ledger WHERE engine=%s AND stage='landed') landed,
         (SELECT count(*) FROM praxis.issue_ledger WHERE engine=%s AND lease_until<now()) past_lease""",
+    #: Runs the ledger ended over an hour ago whose ending record is still unpublished
+    #: (`Ledger.publish_ends`, every pass): their last record may still read 'working'.
+    "run_ends_unpublished": """SELECT key item, outcome FROM praxis.runs WHERE kind='issue'
+        AND ended_at<now()-interval '1 hour' AND end_published_at IS NULL ORDER BY ended_at""",
     #: The configured tracker's queue now: items ready to claim (intake admits only an item some
     #: lane may draft; a busy-file hold or a route backoff is transient, so not subtracted) and items
     #: in flight (`ledger.IN_FLIGHT`).
@@ -473,6 +477,12 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     if orphans:
         detail["claims_without_worker"] = ", ".join(
             f"{r['repo']}#{r['issue']} ({r['stage']})" for r in orphans[:5]) + "."
+    # Runs ended in the ledger with no ending record: the console still shows them working.
+    unpublished = rows("run_ends_unpublished")
+    out["run_ends_unpublished"] = len(unpublished)
+    if unpublished:
+        detail["run_ends_unpublished"] = ", ".join(
+            f"{r['item']} ({r['outcome']})" for r in unpublished[:5]) + "."
     queue = rows("queue", ENGINE, tracker_key, tracker_key)[0]
     timeline = rows("queue_timeline", ENGINE, tracker_key, tracker_key)
     ready, flying = int(cast(int, queue["ready"])), int(cast(int, queue["in_flight"]))
