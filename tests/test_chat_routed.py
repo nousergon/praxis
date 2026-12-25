@@ -359,14 +359,17 @@ def test_an_agent_job_whose_reviewer_has_no_credit_is_not_drafted_without_end(le
     assert row["stage"] == "needs_fix" and row["reason"].startswith("review could not produce a verdict")
 
 
-def closing(ledger: Ledger, closed: set[str], opened: set[str]) -> Adapters:
+def closing(ledger: Ledger, closed: set[str], opened: set[str],
+            models: dict[str, dict[str, Any]] | None = None) -> Adapters:
     """Lanes on one credit meter each, `opened` with headroom; the reviewers in `closed` are refused for
     payment, any other passes."""
+    lanes = models or LANES
+
     class Lanes(Adapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             if step == "review":
                 self.effects.append(step + " " + payload["reviewer"])
-                family = LANES[payload["reviewer"]]["family"]
+                family = lanes[payload["reviewer"]]["family"]
                 if payload["reviewer"] in closed:
                     refused_call(ledger, payload["reviewer"], PaymentRefused)
                     return {"head": HEAD, "family": family,
@@ -374,7 +377,7 @@ def closing(ledger: Ledger, closed: set[str], opened: set[str]) -> Adapters:
                 return {"head": HEAD, "family": family, "verdict": "pass", "reason": "ok", "findings": []}
             result = super().invoke(step, payload)
             if step == "budget":
-                result["credit"] = {name: {"allowed": name in opened} for name in LANES}
+                result["credit"] = {name: {"allowed": name in opened} for name in lanes}
             elif step == "draft":
                 kept: dict[str, Any] = payload.get("review_retry") or {}
                 result["family"] = kept.get("family") or payload["draft_family"]
@@ -383,6 +386,7 @@ def closing(ledger: Ledger, closed: set[str], opened: set[str]) -> Adapters:
     return Lanes()
 
 
+MARK = "needs_care"
 LANES = table({name: {**MODELS["claude-api"], "family": name + "-family"}
                for name in ("one", "two", "three")})
 
@@ -422,6 +426,25 @@ def test_a_kept_draft_with_no_open_reviewer_waits_and_the_lane_takes_the_next_it
         assert runner.once() == "idle"
     row = ledger.get("example/project", 1)
     assert row["stage"] == "ready" and row["history"][-1]["review_retry"]["faults"] == 0
+    closed.clear()
+    ledger.execute("UPDATE nousergon.llm_trace_v1 SET started_at=started_at-%s", (CREDIT_REST,))
+    assert runner.once() == "landed"
+
+
+def test_an_open_reviewer_that_declines_the_items_marks_does_not_open_its_kept_draft(ledger: Ledger) -> None:
+    """The draft of `three` waits for `two`; `four` may run but declines the item's mark. Counted as its
+    reviewer, it had the item claimed with nobody to ask, and parked for a person after three."""
+    models = table({**LANES, "four": {**MODELS["claude-api"], "family": "four-family", "decline": [MARK]}})
+    marked = issue(1, complexity="mid", marks=(MARK,))
+    ledger.admit(marked)
+    closed, opened = {"two"}, {"one", "two", "three", "four"}
+    adapters = closing(ledger, closed, opened, models)
+    runner = Runner(ledger, adapters, lease_seconds=60, models=models, drafters=["three", "one"],
+                    reviewers=["two", "three", "four"], admission=READY)
+    assert runner.once() == "budget_stop"
+    for _ in range(REVIEW_FAULT_LIMIT):
+        assert runner.once() == "idle"
+    assert ledger.get("example/project", 1)["stage"] == "ready"
     closed.clear()
     ledger.execute("UPDATE nousergon.llm_trace_v1 SET started_at=started_at-%s", (CREDIT_REST,))
     assert runner.once() == "landed"

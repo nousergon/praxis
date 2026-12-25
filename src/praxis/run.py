@@ -587,6 +587,16 @@ def reviews(row: Mapping[str, Any], visibility: str, marks: Sequence[str]) -> bo
     return takes(row, None, visibility, [m for m in marks if m not in DRAFT_ONLY_MARKS])
 
 
+def reviewing_rows(models: Mapping[str, Mapping[str, Any]],
+                   reviewers: Sequence[str]) -> tuple[dict[str, Any], ...]:
+    """Pure. The named reviewers as rows a claim judges by `ledger.lane_takes`: `reviews`, each named
+    by its family, which a kept draft's reviewer must not share."""
+    return tuple({"name": models[r]["family"], "draft": list(COMPLEXITIES),
+                  "visibility": list(models[r]["visibility"]),
+                  "decline": [m for m in models[r]["decline"] if m not in DRAFT_ONLY_MARKS]}
+                 for r in reviewers)
+
+
 def drafting_rows(models: Mapping[str, Mapping[str, Any]], names: Sequence[str],
                   reviewers: Sequence[str] | None,
                   rule: tuple[tuple[str, ...], tuple[str, ...]] = (REVIEW_FREE, ()),
@@ -1234,7 +1244,8 @@ class Runner:
                               complexities=complexities, lane=drafter, visibilities=visibilities,
                               item=self.item, jobs=lane_jobs, declined=marks,
                               others=self.alternates(drafter), retry_own=same_drafter, before=before,
-                              passed=passed, open_reviewers=families)))
+                              passed=passed,
+                              open_reviewers=reviewing_rows(self.models, eligible))))
                           is not None), None)
             if claim is not None:
                 selection["same_drafter_retry"] = same_drafter
