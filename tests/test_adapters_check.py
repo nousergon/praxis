@@ -1101,9 +1101,13 @@ def test_a_gate_killed_after_its_own_gate_run_line_gets_no_second_outcome(
     own = json.dumps({"run_id": watch.run_id, "step": "gate_run", "source": "praxis-gate",
                       "outcome": "outcome=green run_s=2.0"})
     assert watch.seen(b"praxis-gate: phase pytest started")
+    other = json.dumps({"run_id": "another-run", "step": "gate_run", "source": "praxis-gate",
+                        "outcome": "outcome=red"})
+    assert watch.seen(other.encode()) and not watch.reported  # Only its own run's line counts.
     assert watch.seen(own.encode())
     adapter.killed_gate(watch, "example/project", "0" * 40, "1" * 40, spooled=True)
     lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
-    assert [line["outcome"] for line in lines if line["step"] == "gate_run"] == ["outcome=green run_s=2.0"]
+    assert [line["outcome"] for line in lines if line["step"] == "gate_run"] == [
+        "outcome=red", "outcome=green run_s=2.0"]
     assert not list(spool.glob("*.json"))
     assert adapter.times.fields()  # The phases still count in the step's times.

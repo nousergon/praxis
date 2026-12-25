@@ -362,7 +362,7 @@ class GateWatch:
         if (isinstance(record, dict) and frozenset(cast(dict[str, object], record)) == LOG_KEYS
                 and cast(dict[str, object], record)["step"] == "gate_run"):
             print(text, file=sys.stderr, flush=True)
-            self.reported = True
+            self.reported = self.reported or cast(dict[str, object], record)["run_id"] == self.run_id
             return True
         return False
 
