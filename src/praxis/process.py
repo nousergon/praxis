@@ -127,21 +127,15 @@ def refusal_name(exc: BaseException) -> str:
 #: The largest stdout any child may write: a larger one is refused by its size, never cut.
 STDOUT_BYTES = 1024 * 1024
 #: Programs whose failed stderr tail a failure summary forwards: Praxis's own tools, never a model CLI.
-#: A candidate release's `config check`, `checkout` and `qualify` as a deploy runs them: their
-#: stderr is Praxis's own refusal (each failed field, each missing check by name, a masked failure
-#: summary), never a model's text.
-CONFIG_CHECK, CHECKOUT, QUALIFY = "praxis-config-check", "praxis-checkout", "praxis-qualify"
-FORWARDED_STDERR = frozenset({"git", CONFIG_CHECK, CHECKOUT, QUALIFY})
+FORWARDED_STDERR = frozenset({"git"})
 #: A program name a summary may carry.
 _PROGRAM = re.compile(r"[A-Za-z0-9_.+-]{1,64}")
 #: Exception classes a summary names; any other is an unclassified child failure.
 _KNOWN = frozenset({"JSONDecodeError", "HTTPError", "URLError", "GitHubError", "ValueError", "TypeError",
                     "KeyError", "RuntimeError", "CommandFailed", "GateCouldNotRun", "TimeoutError",
-                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError", "Unavailable",
-                    "InputFault", "StaleRelease"})
+                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError", "Unavailable"})
 #: Praxis's own classes among them: a class of the same name from another module is not one.
-_OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailable", "InputFault",
-                  "StaleRelease"})
+_OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailable"})
 UNCLASSIFIED_CHILD_FAILURE = "unclassified child failure"
 
 

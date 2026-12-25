@@ -45,6 +45,7 @@ from typing import Any, Literal, Protocol, cast
 from urllib.parse import quote
 
 import yaml
+from nousergon_lib import host_deploy
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import safe_load_unique
@@ -92,13 +93,11 @@ from praxis.process import (
 from praxis.process import credential_helper as helper_value
 from praxis.records import (
     HOST_CONFIG,
-    PINNED_CONFIG,
     PUSH_MODE,
     ROUTE_SETTINGS,
     SCHEMAS,
     TRACKER_MODE,
     CycleReport,
-    DeployRelease,
     GateHost,
     HostConfigSpec,
     app_grants,
@@ -198,17 +197,8 @@ RELOAD = threading.Event()
 def load(path: Path) -> HostConfigSpec:
     """The validated host configuration at `path` (YAML or JSON), or a ValueError naming each
     failed field. A key the record does not declare, or one a mapping repeats, refuses the file.
-    The one reader of the host configuration file, beside `pin`."""
+    The one reader of the host configuration file."""
     return validated(HOST_CONFIG, parsed(path))
-
-
-def pin(path: Path) -> DeployRelease:
-    """The Praxis pin (`deploy.release`) of the host configuration at `path`, or a ValueError naming
-    each failed field. The running deployer reads a fetched configuration only through this: the
-    pin's own fields are strict, and any other key, known to this release or not, is ignored
-    (`records.PinnedConfig`), so a newer or older release's configuration never blocks the deploy
-    that installs it. The candidate release validates the whole file (`config check`, `qualify`)."""
-    return validated(PINNED_CONFIG, parsed(path))["deploy"]["release"]
 
 
 def beside(directory: Path, name: str) -> dict[str, bytes]:
@@ -500,7 +490,7 @@ def credential_helper(config: HostConfigSpec) -> str:
     """The Git `credential.helper` value for every checkout: the GitHub App helper by its Git name,
     minting push-mode tokens from the derived grants. Git finds it on the worker's PATH, which leads
     with the running release's scripts (`deploy.units`), so no stored value names a release's
-    virtualenv, which `deploy.prune` removes (2026-12-22: every draft push failed on a pruned one)."""
+    virtualenv, which the deployer prunes (2026-12-22: every draft push failed on a pruned one)."""
     return helper_value(grants_file(config), PUSH_MODE)
 
 
@@ -1203,19 +1193,28 @@ def prune(config: HostConfigSpec, slots: Iterable[int]) -> None:
 def in_use(config: HostConfigSpec) -> set[Path]:
     """The release directories whose configuration a running worker process reads: serve's file
     and each running slot's. After a reload a slot runs its item in hand from the file it started
-    with, so a deploy prunes none of these (`deploy.Deployer.prune`)."""
-    files: list[object] = []
-    with suppress(OSError, ValueError, AttributeError):
-        written = json.loads(serve_record(config).read_text())
-        if running(written.get("pid")):
-            files.append(written.get("release"))
-    for entry in worker_records(config).glob("*.json"):
-        with suppress(OSError, ValueError, AttributeError):
-            slot = json.loads(entry.read_text())
-            if running(slot.get("pid")):
-                files.append(slot.get("release"))
+    with, so a deploy prunes none of these (`praxis in-use`, the shared deployer's `deploy.reload.in_use`).
+    A record that exists but cannot be read raises: a partial list would let prune remove a release
+    a slot still reads, and the deployer prunes nothing when this fails. A record removed while it
+    is read was a stopped process's."""
+    files: list[str] = []
+    for path in (serve_record(config), *sorted(worker_records(config).glob("*.json"))):
+        try:
+            written = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as unreadable:
+            raise ValueError(f"{path.name}: unreadable record") from unreadable
+        if not isinstance(written, dict):
+            raise ValueError(f"{path.name}: unreadable record")  # noqa: TRY004 - one refusal for both
+        record = cast(dict[str, Any], written)
+        if running(record.get("pid")):
+            release = record.get("release")
+            if not isinstance(release, str) or not release:  # a running process whose file is unknown
+                raise ValueError(f"{path.name}: a running process names no release")
+            files.append(release)
     # `<release>/config/<file>`: the release is two levels up.
-    return {Path(file).parent.parent for file in files if isinstance(file, str) and file}
+    return {Path(file).parent.parent for file in files}
 
 
 def fresh(at: object, now: float, limit: float) -> bool:
@@ -1228,16 +1227,20 @@ def fresh(at: object, now: float, limit: float) -> bool:
 def slot_view(config: HostConfigSpec, slot: dict[str, Any], serve: int, now: float,
               window: float) -> dict[str, Any]:
     """One configured slot judged for serve generation `serve`: `started` (its worker of this
-    generation runs) and `passed` (it completed a pass inside the window). A record of another
-    generation or lane is no record."""
+    generation runs) and `passed` (it completed a pass of this lane inside the window). A record of
+    another generation is no record. One of this generation on another lane is a slot a reload moved
+    while it finished its item in hand (`Slot.take` moves it at its next claim): it is started, so a
+    deploy's readiness never rolls back a reload serve took, but its passes are not this lane's
+    (`lane_pending` names the lane it still runs)."""
     entry: dict[str, Any] = {}
     with suppress(OSError, ValueError):
         entry = json.loads((worker_records(config) / f"{slot['slot']}.json").read_text())
-    if entry.get("serve") != serve or entry.get("lane") != slot["lane"]:
+    if entry.get("serve") != serve:
         entry = {}
-    passed_at = entry.get("passed_at")
+    pending = entry.get("lane") if entry and entry.get("lane") != slot["lane"] else None
+    passed_at = None if pending else entry.get("passed_at")
     return {**slot, "pid": entry.get("pid"), "passed_at": passed_at, "started": running(entry.get("pid")),
-            "passed": fresh(passed_at, now, window)}
+            "passed": fresh(passed_at, now, window), "lane_pending": pending}
 
 
 def age(at: object, now: float) -> str:
@@ -1804,19 +1807,19 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("beat", help="publish the heartbeat while every slot is progressing")
     steps.add_parser("health", help="whether every slot is progressing (read only)").add_argument(
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
-    steps.add_parser("qualify", help="check this release and install its ledger schema")
+    steps.add_parser("qualify", help="check this release, without a database write")
+    steps.add_parser("migrate", help="install this release's ledger schema (the deploy's last qualification)")
+    steps.add_parser("reload-check", help="exit 0 when the worker running --running may take this "
+                     "configuration by reload (`reload_plan`), else 1 with the reason").add_argument(
+        "--running", type=Path, required=True, help="the configuration file the worker runs now")
+    steps.add_parser("in-use", help="print the release directories running worker processes read, "
+                     "one per line")
     steps.add_parser("unclaimable",
                      help="count rows a claim would retire, plus stopped and withdrawn rows "
                           "by reason code (read only)")
-    deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
-    deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
-    deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
-    deploy_step.add_argument("--retry", action="store_true",
-                             help="run again now an input whose last attempt failed")
-    deploy_step.add_argument("--alarm", type=Path,
-                             help="with --contract: check this CloudWatch alarm definition (JSON) against it")
-    deploy_step.add_argument("--namespace",
-                             help="with --contract and no --config: the heartbeat_metric namespace")
+    steps.add_parser("deploy", help="bring this host to its configuration (the shared deployer), or with "
+                     "--render write this release's systemd units").add_argument(
+        "--render", type=Path, help="the directory to write the units to")
     for name, step in STEPS.items():
         if step.scope == "tick":
             continue
@@ -1848,12 +1851,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.step == "config" and args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
         return 0
-    if args.step == "deploy" and (args.alarm or args.namespace) and not args.contract:
-        parser.error("--alarm and --namespace apply only to deploy --contract")
-    if args.step == "deploy" and args.namespace:
-        if args.config is not None:  # one home: with a configuration, its heartbeat namespace
-            parser.error("--namespace replaces --config; give one")
-        return deploy.describe(args.namespace, args.alarm)
     if args.config is None:
         parser.error(f"--config or ${CONFIG_ENV} is required")
     path = Path(args.config)
@@ -1879,10 +1876,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(json.dumps(result, sort_keys=True))
         return 0 if result["accepted"] else 1
-    if args.step == "deploy" and args.contract:
-        return deploy.describe(load(path)["heartbeat_metric"]["namespace"], args.alarm)
+    if args.step == "deploy" and args.render is not None:
+        return deploy.render(load(path), path, args.render)
     if args.step == "deploy":
-        return deploy.main(load(path), render=args.render, retry=args.retry)
+        # The deploy unit's command, and the very command Praxis's own deployer's unit runs, so a
+        # host whose systemd still has that unit loaded starts the shared deployer of this release.
+        return host_deploy.main(["--config", str(path), "deploy"])
+    if args.step == "reload-check":
+        plan = reload_plan(args.running, path)
+        print(json.dumps({"reloadable": plan.refusal is None, "keys": list(plan.changed),
+                          "reason": plan.refusal}))
+        return 0 if plan.refusal is None else 1
+    if args.step == "in-use":
+        try:
+            using = in_use(load(path))
+        except (OSError, ValueError) as unknown:  # a partial list is no answer: the deployer prunes nothing
+            print(json.dumps({"step": args.step, "error": failure_summary(unknown)}), file=sys.stderr)
+            return 1
+        sys.stdout.write("".join(f"{release}\n" for release in sorted(using)))
+        return 0
     if args.step == "serve":
         signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
         signal.signal(signal.SIGHUP, lambda _signum, _frame: RELOAD.set())
@@ -1914,12 +1926,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.step == "unclaimable":
             result = unclaimable(load(path), path)
         elif args.step == "qualify":
-            config = load(path)
-            result = qualify(config, path)
-            if result["qualified"]:
-                Ledger(dsn(config)).install(console_views_schema=config.get("console_views_schema"))
-            else:  # the refusal by name on stderr, the one stream a deploy's failure carries
+            result = qualify(load(path), path)
+            if not result["qualified"]:  # by name on stderr, the one stream a deploy's failure carries
                 print("qualify refused: " + "; ".join(result["missing"]), file=sys.stderr)
+        elif args.step == "migrate":
+            # The one step of a deploy that changes something outside the host, so the deploy section
+            # lists it last and counts it in `qualify_changes`: a rehearsal leaves it out.
+            config = load(path)
+            Ledger(dsn(config)).install(console_views_schema=config.get("console_views_schema"))
+            result = {"migrated": True}
         else:
             result = STEPS[args.step].run(load(path), args)
             print(json.dumps(result, sort_keys=True))
