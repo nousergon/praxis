@@ -52,7 +52,7 @@ from praxis.github import (
 )
 from praxis.github import Transport as GitHubTransport
 from praxis.issue_spec import landing_route, named_tests, readiness
-from praxis.ledger import RUNNER_FAILED, SHA, code
+from praxis.ledger import RUNNER_FAILED, SHA, THROTTLED_DEADLINE, code, throttle_uncounted
 from praxis.models import Meter, Transport, table
 from praxis.process import (
     CLOSING_SECONDS,
@@ -76,6 +76,7 @@ from praxis.process import (
     Refusal,
     RouteUnavailable,
     child_environment,
+    cpu_throttled_usec,
     credential_event,
     failure_summary,
     failure_tail,
@@ -85,6 +86,7 @@ from praxis.process import (
     kill_group,
     locked,
     masked,
+    quoted_reason,
     refusal_name,
     release_tools,
     reserve,
@@ -237,6 +239,12 @@ NO_CHANGE_LINE = re.compile(r"(?mi)^[\s`*>-]*NO-CHANGE:\s*(done|unclear|blocked)
 #: format diff, S607), and 6 more changed nothing because the drafter could not run the gate. The
 #: tool-loop drafters already get the red gate back (credit_tools); this is the same contract.
 SEND_BACKS = 2
+#: A draft that reaches its step deadline while this process's cgroup was CPU-throttled for at least
+#: this share of the step's wall time ran on a starved host: the deadline is the runner's, not the
+#: item's, so the first on an item is a `ledger.THROTTLED_DEADLINE` that spends no attempt
+#: (`ledger.throttle_uncounted`). With either `process.cpu_throttled_usec` read unknown, the deadline
+#: stays a counted `DEADLINE`.
+THROTTLED_SHARE = 0.25
 CLI_GATE = ("You have no shell and need none: after you finish, the runner runs the gate and, while it "
             f"is red, gives you its output to fix, up to {SEND_BACKS} times. Make the change; do not stop "
             "only because you cannot run the tests yourself.\n")
@@ -1002,6 +1010,12 @@ class GitAdapters:
         self.begun = time.monotonic()
         self.drafter_at: float | None = None
         self.closing_at: float | None = None
+        #: This process's cgroup CPU-throttled microseconds when the draft step began
+        #: (`process.cpu_throttled_usec`; None unknown), read again at its deadline (`throttled`).
+        self.throttled_from: int | None = None
+        #: The throttled and wall seconds of a step that reached its deadline throttled
+        #: (`throttled`), for the draft_step line; "" otherwise.
+        self.throttle = ""
         #: The step and run its children's log lines name (`child_line`).
         self.step, self.run_id = "", ""
         #: Where the draft stands (fetch, draft, commit, push): a runner failure's stage (`draft`).
@@ -1600,26 +1614,48 @@ class GitAdapters:
         for the setup-hold alarm, and never reaches a drafter as a prior failure (2026-12-22: a push
         without a credential helper was fed to the retry, whose drafter answered spec_blocked). A
         push the remote refused for its content is the draft's own failure."""
+        self.throttled_from, self.throttle = cpu_throttled_usec(), ""
+        result: dict[str, Any] = {}
         try:
             try:
-                return self.drafting(payload)
+                result = self.drafting(payload)
             except Exception as exc:
                 summary = failure_summary(exc)
                 if isinstance(exc, CommandFailed) and self.at == "push" and REMOTE_REJECTED in exc.detail:
-                    return {"drafted": False, "pushed": False,
-                            "reason": "draft branch push rejected by GitHub: " + summary}
+                    result = {"drafted": False, "pushed": False,
+                              "reason": "draft branch push rejected by GitHub: " + summary}
+                    return result
                 if not runner_fault(exc):
                     raise
                 outage = github_outage(exc)
-                return {"drafted": False, "pushed": False, "unclaim": True, "setup": self.at,
-                        "family": self.models[payload["lane"]]["family"],
-                        "reason": f"{RUNNER_FAILED}{self.at}: {summary}",
-                        **({"retry_at": outage.retry_at} if outage is not None and outage.retry_at else {})}
+                result = {"drafted": False, "pushed": False, "unclaim": True, "setup": self.at,
+                          "family": self.models[payload["lane"]]["family"],
+                          "reason": f"{RUNNER_FAILED}{self.at}: {summary}",
+                          **({"retry_at": outage.retry_at} if outage is not None and outage.retry_at else {})}
+            return result
         finally:
-            # One line per draft step, whatever its outcome: where every second of it went.
+            # One line per draft step, whatever its outcome: where every second of it went, and the
+            # tracker issue and outcome reason, so one search pairs a deadline with its item.
             self.timed()
             if self.run_id:
-                log(self.run_id, "draft_step", self.times.fields(), "praxis-draft")
+                issue = payload.get("tracker_issue", payload.get("issue"))
+                reason = quoted_reason(" ".join(str(result.get("reason") or "").split()))
+                line = f"{self.times.fields()}{self.throttle} issue={issue} reason={shlex.quote(reason)}"
+                log(self.run_id, "draft_step", line, "praxis-draft")
+
+    def throttled(self) -> bool:
+        """At a draft's deadline: whether this process's cgroup was CPU-throttled for at least
+        THROTTLED_SHARE of the step's wall time since `draft` began, its figures kept for the
+        draft_step line (`throttle`). Either read unknown is False, so the deadline stays counted
+        (fail closed)."""
+        now, elapsed = cpu_throttled_usec(), time.monotonic() - self.begun
+        if self.throttled_from is None or now is None or elapsed <= 0:
+            return False
+        throttled = (now - self.throttled_from) / 1_000_000
+        if throttled < THROTTLED_SHARE * elapsed:
+            return False
+        self.throttle = f" throttled_s={throttled:.0f} of_s={elapsed:.0f}"
+        return True
 
     def drafting(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.cutoff, self.at = self.deadline, "fetch"
@@ -1746,9 +1782,14 @@ class GitAdapters:
         self.cutoff = self.closing_cutoff  # The closing work's children run to the step's end.
         self.at = "commit"
         if why.startswith(DEADLINE):
+            self.timed()
+            if self.throttled() and throttle_uncounted(payload.get("runner_faults") or ()):
+                # The host starved the draft of CPU: the runner's failure, uncounted once per item,
+                # the lane held. A second one is counted below like any deadline.
+                return {"drafted": False, "pushed": False, "unclaim": True, "setup": "draft",
+                        "family": family, "reason": THROTTLED_DEADLINE}
             # The whole reason, with where the step's time went: the ledger's anchored deadline row
             # (`ledger.REASONS`) classifies it whatever red text follows.
-            self.timed()
             return {"drafted": False, "pushed": False, "family": family,
                     "reason": f"{DEADLINE} ({self.times.fields()}){why[len(DEADLINE):]}"}
         why = why or self.surface(tree, base, files, unpushable, answer)
