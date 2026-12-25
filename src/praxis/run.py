@@ -30,15 +30,20 @@ from praxis import issue_spec, review_request, sandbox
 from praxis.budget import unpriced_call_usd
 from praxis.github import (
     API,
+    ISSUE_GONE,
     GitHubError,
     Transport,
+    close_earlier_drafts,
     close_landed,
     comment_once,
     commit_messages,
     http_transport,
     issue_comments,
+    notify_withdrawn,
     read_issue,
     read_pull,
+    tracker_closed,
+    unarmed_open,
 )
 from praxis.issue_spec import OVER_TOOL_CAP_MARK, RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.ledger import (
@@ -55,6 +60,7 @@ from praxis.ledger import (
     RUNNER_FAILED,
     RUNNER_SPEC_BLOCKED,
     SHA,
+    TRACKER_CLOSED_REASON,
     WITHDRAWN,
     Claim,
     Issue,
@@ -65,7 +71,7 @@ from praxis.ledger import (
     rejected,
 )
 from praxis.models import Meter, argv, takes, uncapped_until
-from praxis.policy import RED_LINE_MARKS, landing_red_lines
+from praxis.policy import RED_LINE_MARKS, hands_merge, landing_red_lines
 from praxis.process import (
     GITHUB_STEPS,
     STDOUT_BYTES,
@@ -217,12 +223,31 @@ class LandingCallbacks:
     tracker_repo: str
     tracker_transport: Transport
     routes: Mapping[str, LandingRoute] = field(default_factory=dict[str, LandingRoute])
+    #: A push-mode transport for a target repository: the follow-ups on its pull requests
+    #: (`Runner.follow_up`). None leaves them due, logged, never done with another identity.
+    repo_transport: Callable[[str], Transport] | None = None
 
 
-#: A tracker answer that the issue is not there: deleted (410), or gone from the tracker (404).
-ISSUE_GONE = (404, 410)
 #: Leads the uncounted hold of a claim whose tracker issue could not be read (`Runner.claim`).
 ISSUE_UNREAD = "setup failed before a model call: claim: issue state unreadable: "
+
+
+def follow_up(callbacks: LandingCallbacks, row: dict[str, Any]) -> bool:
+    """Do the GitHub follow-up a settled pull request's row owes (`Ledger.follow_ups`): a landed
+    item's earlier open drafts closed (`github.close_earlier_drafts`), or the open pull request of a
+    row withdrawn `tracker_closed` commented once (`github.notify_withdrawn`). True once done; False
+    leaves it due, so the next pass retries it. The row's outcome never depends on it."""
+    receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
+    repo, pull = str(receipt.get("repo") or row["repo"]), int(row["pull"])
+    if callbacks.repo_transport is None:
+        log(f"{repo}#{pull}", "follow_up", "retry:no_repo_transport", "praxis-tracker")
+        return False
+    transport = callbacks.repo_transport(repo)
+    if row["stage"] == "landed":
+        return close_earlier_drafts(transport, repo=repo, pull=pull, item_tracker=str(row["repo"]),
+                                    issue=int(row["issue"]))
+    return notify_withdrawn(transport, repo=repo, pull=pull,
+                            reason=str(row["reason"]).removeprefix(TRACKER_CLOSED_REASON))
 
 
 class ClaimHeld(Exception):
@@ -374,6 +399,17 @@ class CommandAdapters:
                 callbacks.tracker_transport, callbacks.tracker_repo,
                 repo=repo, pull=pull, item_tracker=str(item["repo"]), issue=int(item["issue"])):
             return {"state": "open"}
+        if answer.get("state") == "open" and item and not hands_merge(payload):
+            # An open pull request whose tracker issue closed is withdrawn so it frees its files
+            # (`Ledger.settle_merges`), only when its recorded receipt shows Praxis never handed it
+            # to GitHub's merge (`policy.hands_merge`) and GitHub reports it unmerged, auto-merge
+            # off and out of the merge queue (`github.unarmed_open`, a person's arming): one handed
+            # or armed will still land, so it keeps waiting to be settled and recorded.
+            why = tracker_closed(callbacks.tracker_transport, callbacks.tracker_repo,
+                                 item_tracker=str(item["repo"]), issue=int(item["issue"]))
+            if why is not None and callbacks.repo_transport is not None and unarmed_open(
+                    callbacks.repo_transport(repo), repo=repo, number=pull):
+                return {"state": "tracker_closed", "reason": why}
         return answer
 
     def command(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1622,6 +1658,19 @@ class Runner:
 
         resolved = self.ledger.resolve_landings(find)
         settled = self.ledger.settle_merges(inspect or native_state, read_again_seconds=read_again_seconds)
+        landing = getattr(self.adapters, "landing", None)
+        if isinstance(landing, LandingCallbacks):
+            for row in self.ledger.follow_ups():
+                # One row's failure (a transport or token error) is logged and left due; the other
+                # due rows still run this pass.
+                try:
+                    done = follow_up(landing, row)
+                except Exception as exc:  # noqa: BLE001 - retried by the next pass, never fatal.
+                    log(f"{row['repo']}#{row['issue']}", "follow_up", f"retry:{type(exc).__name__}",
+                        "praxis-tracker")
+                    continue
+                if done:
+                    self.ledger.noticed(str(row["repo"]), int(row["issue"]), str(row["marker"]))
         return {**settled, **{f"landing_{key}": count for key, count in resolved.items()}}
 
     def once(self) -> str:

@@ -912,15 +912,18 @@ def test_a_pull_request_waiting_on_merge_is_never_requeued_or_readmitted(ledger:
     assert row["stage"] == "needs_fix" and row["reason"] == why
 
 
-def waiting(ledger: Ledger, number: int = 1, pull: int = 7, *, key: str = "example/project") -> Claim:
-    """Carry one item of tracker `key` to `pending_merge` with a pull request recorded."""
+def waiting(ledger: Ledger, number: int = 1, pull: int = 7, *, key: str = "example/project",
+            **receipt: object) -> Claim:
+    """Carry one item of tracker `key` to `pending_merge` with a pull request recorded, its receipt
+    carrying any `receipt` fields."""
     ledger.admit(replace(issue(number), repo=key, target_repo="example/project"))
     claim = _must_claim(ledger)
     head = "a" * 40
     ledger.advance(claim, "drafted", head=head)
     ledger.advance(claim, "reviewed", head=head)
     ledger.pending_merge(claim, head=head, pull=pull,
-                         receipt={"repo": "example/project", "url": f"https://github.example/pull/{pull}"})
+                         receipt={"repo": "example/project", "url": f"https://github.example/pull/{pull}",
+                                  **receipt})
     return claim
 
 
@@ -1171,6 +1174,237 @@ def test_claim_skips_an_item_whose_files_overlap_one_in_flight_until_it_lands(le
     assert ledger.settle_merges(lambda _receipt: {"state": "merged"})["merged"] == 1
     assert _must_claim(ledger).issue == 2
     assert [h["stage"] for h in ledger.get("example/project", 2)["history"]] == ["ready", "claimed"]
+
+
+class FakeGitHub:
+    """A GitHub transport answering fixed reads by path, recording every call; a POST or PATCH is
+    answered `{}` unless `fail` names its path, which raises once."""
+
+    def __init__(self, reads: dict[str, object], fail: Sequence[str] = ()) -> None:
+        self.reads = reads
+        self.fail = list(fail)
+        self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        from praxis.github import GitHubError
+        self.calls.append((method, path, body))
+        if path in self.fail:
+            self.fail.remove(path)
+            raise GitHubError("HTTP 502", 502)
+        if method == "GET":
+            return self.reads.get(path.split("?", 1)[0], [])
+        return {}
+
+    def writes(self) -> list[tuple[str, str, dict[str, Any] | None]]:
+        return [call for call in self.calls if call[0] != "GET"]
+
+
+def landing_runner(ledger: Ledger, state: str | dict[str, Any], tracker: FakeGitHub,
+                   repo: FakeGitHub) -> Runner:
+    """A runner whose state step is a queue route answering `state` (a state, or a whole answer),
+    over fake GitHub transports."""
+    import sys
+
+    from test_runner import MODELS
+
+    from praxis.run import CommandAdapters, LandingCallbacks, LandingRoute, Runner
+
+    answer = state if isinstance(state, dict) else {"state": state}
+    route = LandingRoute(lambda _: {"allowed": True}, lambda _: {}, lambda _: dict(answer))
+    callbacks = LandingCallbacks(lambda _step, _payload: "", "example/project", tracker,
+                                 {"example/project": route}, repo_transport=lambda _repo: repo)
+    steps = ("budget", "draft", "review", "check", "land", "state")
+    adapters = CommandAdapters({step: [sys.executable, "-c", "print('{}')"] for step in steps}, 5,
+                               landing=callbacks)
+    return Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
+
+
+@pytest.mark.reason("tracker_closed")
+def test_a_pending_pull_request_whose_tracker_issue_closed_is_withdrawn_and_frees_its_files(
+        ledger: Ledger) -> None:
+    """system-ops#464: an open draft of a tracker issue a reviewed rewrite had closed stayed at
+    pending_merge and held the replacement, which shares its files, as files_busy for hours. The
+    row is withdrawn `tracker_closed`, its pull request left open for a person with one comment
+    naming the closed issue and its replacement; a failed comment is retried and never moves the row."""
+    waiting(ledger)
+    ledger.admit(issue(2, files=["src/example.py"]))
+    assert ledger.claim(60) is None
+    tracker = FakeGitHub({
+        "/repos/example/project/issues/1": {"number": 1, "state": "closed", "comments": 1},
+        "/repos/example/project/issues/1/comments": [
+            {"body": "Reviewed rewrite: replaced by https://github.com/example/project/issues/9."}],
+    })
+    repo = FakeGitHub({"/repos/example/project/pulls/7": UNARMED_PULL},
+                      fail=["/repos/example/project/issues/7/comments"])
+    runner = landing_runner(ledger, "open", tracker, repo)
+    assert runner.reconcile()["tracker_closed"] == 1
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "withdrawn" and row["pull"] == 7 and row["receipt"]["repo"] == "example/project"
+    assert row["history"][-1]["reason_code"] == "tracker_closed"
+    assert "example/project#1 is closed; replaced by example/project#9" in row["reason"]
+    assert [call[0] for call in repo.writes()] == ["POST"]
+    runner.reconcile()
+    runner.reconcile()
+    posts = repo.writes()
+    assert len(posts) == 2 and all(call[0] == "POST" for call in posts)
+    assert posts[-1][2] is not None and "example/project#9" in posts[-1][2]["body"]
+    assert "A person decides whether to close" in posts[-1][2]["body"]
+    assert not any(call[0] == "PATCH" for call in repo.calls)
+    assert _must_claim(ledger).issue == 2
+
+
+#: An open pull request as GitHub reports it: unmerged, auto-merge off.
+UNARMED_PULL: dict[str, object] = {"number": 7, "state": "open", "merged": False, "merged_at": None,
+                                   "auto_merge": None}
+#: A closed tracker issue whose last comment names its replacement.
+CLOSED_TRACKER: dict[str, object] = {
+    "/repos/example/project/issues/1": {"number": 1, "state": "closed", "comments": 1},
+    "/repos/example/project/issues/1/comments": [{"body": "Replaced by #9."}],
+}
+
+
+@pytest.mark.parametrize("case", ["praxis_armed", "queued", "person_handed_off"])
+def test_an_armed_or_queued_pull_request_whose_tracker_closed_is_never_withdrawn(
+        ledger: Ledger, case: str) -> None:
+    """A pull request armed for auto-merge or in a merge queue, by Praxis or by a person, still
+    lands after its tracker issue closes, so its row is never withdrawn `tracker_closed`: it stays
+    pending_merge, its landing to be settled and recorded, and nothing is commented or closed."""
+    armed = {"enabled_by": {"login": "praxis-bot"}}
+    cases: dict[str, dict[str, object]] = {
+        "praxis_armed": {"/repos/example/project/pulls/7": {**UNARMED_PULL, "auto_merge": armed}},
+        "queued": {"/repos/example/project/pulls/7": UNARMED_PULL,
+                   "/repos/example/project/issues/7/timeline": [
+                       {"event": "added_to_merge_queue", "created_at": "2026-12-01T00:00:00Z",
+                        "actor": {"login": "praxis-bot"}}]},
+        "person_handed_off": {"/repos/example/project/pulls/7": {
+            **UNARMED_PULL, "auto_merge": {"enabled_by": {"login": "a-person"}}}},
+    }
+    reads = cases[case]
+    answer: dict[str, Any] = ({"state": "open", "handoff": "a-person",
+                               "reason": "handed off: a-person handed it to GitHub's merge"}
+                              if case == "person_handed_off" else {"state": "open"})
+    waiting(ledger)
+    repo = FakeGitHub(reads)
+    runner = landing_runner(ledger, answer, FakeGitHub(CLOSED_TRACKER), repo)
+    assert runner.reconcile().get("tracker_closed", 0) == 0
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "pending_merge"
+    assert all(entry.get("reason_code") != "tracker_closed" for entry in row["history"])
+    assert repo.writes() == []
+
+
+def test_a_pull_request_with_a_pending_async_merge_is_not_withdrawn_when_its_tracker_closes(
+        ledger: Ledger) -> None:
+    """A clean pull request Praxis handed to GitHub's merge by `merge-async` (answered `pending`, a
+    repeat answered 409, or `enqueued` before the queue shows it) reads on GitHub as auto-merge off
+    and out of the merge queue, yet still lands. Its row was withdrawn `tracker_closed` and its
+    files freed while the merge ran. The receipt the ledger recorded says Praxis hands it
+    (`policy.hands_merge`), whatever the handoff answered, so the row keeps waiting and GitHub is
+    not even asked."""
+    from praxis.policy import hands_merge
+
+    assert hands_merge({"auto_merge": True, "red_lines": []})
+    waiting(ledger, auto_merge=True, red_lines=[])
+    repo = FakeGitHub({"/repos/example/project/pulls/7": UNARMED_PULL})
+    runner = landing_runner(ledger, "open", FakeGitHub(CLOSED_TRACKER), repo)
+    assert runner.reconcile().get("tracker_closed", 0) == 0
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "pending_merge"
+    assert all(entry.get("reason_code") != "tracker_closed" for entry in row["history"])
+    assert repo.calls == []
+
+
+def test_a_red_line_pull_request_left_unarmed_is_withdrawn_when_its_tracker_closes(
+        ledger: Ledger) -> None:
+    """A receipt that asked to merge but records a red line is held, never handed, so the receipt
+    alone never keeps its row: GitHub's unarmed answer decides, and it is withdrawn."""
+    waiting(ledger, auto_merge=True, red_lines=[2])
+    repo = FakeGitHub({"/repos/example/project/pulls/7": UNARMED_PULL})
+    runner = landing_runner(ledger, "open", FakeGitHub(CLOSED_TRACKER), repo)
+    assert runner.reconcile()["tracker_closed"] == 1
+    assert ledger.get("example/project", 1)["stage"] == "withdrawn"
+
+
+def test_a_pull_request_whose_state_cannot_be_read_is_never_withdrawn_when_its_tracker_closed(
+        ledger: Ledger) -> None:
+    """A failed read of the pull request, or an answer that does not report auto-merge, cannot show
+    it unarmed, so its row keeps waiting rather than being withdrawn on a guess."""
+    waiting(ledger)
+    repo = FakeGitHub({"/repos/example/project/pulls/7": {"number": 7, "state": "open", "merged": False}})
+    runner = landing_runner(ledger, "open", FakeGitHub(CLOSED_TRACKER), repo)
+    assert runner.reconcile().get("tracker_closed", 0) == 0
+    assert ledger.get("example/project", 1)["stage"] == "pending_merge"
+
+
+def test_a_follow_up_whose_transport_fails_leaves_it_due_and_the_other_rows_run(
+        ledger: Ledger, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A token or transport error on one settled row's follow-up aborted every other due row of the
+    pass. It is logged and left due; the rest still run."""
+    from praxis import run
+    rows: list[dict[str, Any]] = [
+        {"repo": "example/project", "issue": 1, "stage": "landed", "reason": "", "pull": 7,
+         "receipt": {}, "marker": "a"},
+        {"repo": "example/project", "issue": 2, "stage": "landed", "reason": "", "pull": 8,
+             "receipt": {}, "marker": "b"}]
+    monkeypatch.setattr(ledger, "follow_ups", lambda: rows)
+    done: list[int] = []
+
+    def follow(_callbacks: object, row: dict[str, Any]) -> bool:
+        if row["issue"] == 1:
+            raise RuntimeError("token mint failed")
+        done.append(int(row["issue"]))
+        return True
+
+    noticed: list[tuple[str, int, str]] = []
+    monkeypatch.setattr(run, "follow_up", follow)
+    def notice(repo: str, issue: int, marker: str) -> None:
+        noticed.append((repo, issue, marker))
+
+    monkeypatch.setattr(ledger, "noticed", notice)
+    landing_runner(ledger, "open", FakeGitHub({}), FakeGitHub({})).reconcile()
+    assert done == [2] and noticed == [("example/project", 2, "b")]
+
+
+def test_a_replacement_named_as_repo_hash_or_tracker_key_is_quoted_in_the_withdrawal() -> None:
+    """A replacement named `owner/repo#N` or in the tracker's `key-IN` form went unquoted in the
+    withdrawal comment. Every form of the tracker's own issue is named; another repository's is not."""
+    from praxis.github import issue_references
+    text = ("See example/project#9, project-I10, https://github.com/example/project/issues/11, #12; "
+            "not other/project#13, other/repo/issues/14 or subproject-I15.")
+    assert issue_references("example/project", text) == {9, 10, 11, 12}
+
+
+def test_a_landed_item_closes_its_earlier_open_pull_requests(
+        ledger: Ledger, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An item drafted more than once left its earlier pull requests open after a later one merged.
+    Once one merges, every other open pull request Praxis opened for the same item is closed with
+    one comment naming the merged one; another item's, or a person's branch, is left. A failed close
+    is retried on the next pass and never moves the landed row."""
+    from praxis import run
+    def closed(*_args: object, **_kwargs: object) -> bool:
+        return True
+
+    monkeypatch.setattr(run, "close_landed", closed)
+    waiting(ledger)
+    pulls = [
+        {"number": 5, "title": "Implement project-I1", "head": {"ref": "praxis/earlier"}},
+        {"number": 6, "title": "Implement project-I2", "head": {"ref": "praxis/other"}},
+        {"number": 7, "title": "Implement project-I1", "head": {"ref": "praxis/merged"}},
+        {"number": 8, "title": "Implement project-I1", "head": {"ref": "person/branch"}},
+    ]
+    repo = FakeGitHub({"/repos/example/project/pulls": pulls}, fail=["/repos/example/project/pulls/5"])
+    runner = landing_runner(ledger, "merged", FakeGitHub({}), repo)
+    assert runner.reconcile()["merged"] == 1
+    assert ledger.get("example/project", 1)["stage"] == "landed"
+    runner.reconcile()
+    runner.reconcile()
+    assert ledger.get("example/project", 1)["stage"] == "landed"
+    closes = [call for call in repo.writes() if call[0] == "PATCH"]
+    assert closes == [("PATCH", "/repos/example/project/pulls/5", {"state": "closed"})] * 2
+    comments = [call for call in repo.writes() if call[0] == "POST"]
+    assert {call[1] for call in comments} == {"/repos/example/project/issues/5/comments"}
+    body = comments[0][2]
+    assert body is not None and "https://github.com/example/project/pull/7" in body["body"]
 
 
 def test_an_item_declaring_no_files_overlaps_every_item_of_its_repository(ledger: Ledger) -> None:

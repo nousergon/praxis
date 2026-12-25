@@ -236,6 +236,40 @@ def test_a_red_line_pull_request_is_never_handed_to_github_on_any_route(
             "the head moved by a commit that is not GitHub's update merge of its base")}
 
 
+@pytest.mark.parametrize(("receipt", "handed"), [
+    ({"auto_merge": True, "red_lines": []}, True),
+    ({"auto_merge": True, "red_lines": [1]}, False),
+    ({"auto_merge": True, "red_lines": [3]}, False),
+    ({"auto_merge": True, "red_lines": [1, 2]}, False),
+    ({"auto_merge": False, "red_lines": []}, False),
+    ({"auto_merge": None, "red_lines": []}, False),
+    ({"auto_merge": True}, False),
+    ({"auto_merge": True, "red_lines": None}, False),
+    ({"red_lines": []}, False),
+    ({"auto_merge": True, "red_lines": "1"}, False),
+    ({"auto_merge": True, "reviewed_red_line": True}, False),
+    ({}, False),
+])
+def test_the_queue_route_and_the_native_route_agree_on_a_handed_merge(
+        setup: tuple[Path, Path, str], receipt: dict[str, object], handed: bool) -> None:
+    """The queue state step reads a receipt handed to GitHub's merge through `policy.hands_merge`,
+    the rule `landing_step` and the native state step use, instead of re-deriving it: the same
+    receipt gives the same answer through both. A handed one is kept armed and waiting; any other
+    is held as on the native route (`landing_red_lines` names a red line, or the receipt records
+    none, as a recovered or older landing), so the two rule copies cannot drift apart."""
+    _, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    item = {**payload(base, head), "pull": 7, **receipt}
+    assert policy.hands_merge(item) is handed
+    gh = FakeGitHub(head)
+    gh.armed = True
+    assert policy.state(gh, item, root=root, own=OWN) == {"state": "open"}
+    # Praxis's own auto-merge survives exactly when the shared rule hands the pull request.
+    assert gh.armed is handed
+    if not handed:
+        assert gh.arm_calls == 0
+
+
 @pytest.mark.parametrize(("marks", "label"), [(["red_line"], "ask"), ([], "ask"), (["red_line"], None)])
 def test_a_held_red_line_pull_request_carries_the_ask_label(
         setup: tuple[Path, Path, str], marks: list[str], label: str | None) -> None:
