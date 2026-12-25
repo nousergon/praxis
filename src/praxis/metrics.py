@@ -32,6 +32,7 @@ from praxis.ledger import (
     AGENT_JOB_FAILED,
     ANNOUNCED,
     ANNOUNCED_ROW,
+    BASE_CHECKS_RED,
     ENGINE,
     FILES_BUSY,
     HOLD_UNCONFIRMED,
@@ -157,6 +158,17 @@ QUERIES = {
         count(*) n FROM praxis.runs WHERE kind='issue' AND source LIKE 'praxis-%%'
         AND ended_at>=%s AND ended_at<%s
         AND (outcome='budget_stop' OR (outcome='needs_fix' AND reason ~ %s)) GROUP BY 1""",
+    #: Pull requests settled `ledger.BASE_CHECKS_RED` in the window, by target repository (the code
+    #: repository whose base is red, not the tracker key `runs.repo` holds), with the newest reason,
+    #: which names the red checks: each failed outside the change, so the item went back uncounted (its
+    #: repeat counted). Read from the runs, since the item leaves needs_fix at once and `needs_fix_24h`
+    #: never sees it.
+    "base_checks_red": """SELECT coalesce(nullif(l.specification->>'target_repo',''),r.repo) name,
+        count(*) n, (array_agg(r.reason ORDER BY r.ended_at DESC))[1] newest
+        FROM praxis.runs r LEFT JOIN praxis.issue_ledger l ON l.repo=r.repo AND l.issue=r.issue
+          AND l.engine=%s
+        WHERE r.kind='issue' AND r.source LIKE 'praxis-%%' AND r.ended_at>=%s AND r.ended_at<%s
+          AND r.outcome='needs_fix' AND r.reason ~ %s GROUP BY 1 ORDER BY 1""",
     "intake_defaults": """SELECT d name, count(*) n FROM praxis.issue_ledger,
         jsonb_array_elements_text(coalesce(specification->'defaults','[]'::jsonb)) d
         WHERE engine=%s AND (history->0->>'at')::timestamptz>=%s AND (history->0->>'at')::timestamptz<%s
@@ -453,6 +465,11 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     out["specification_failure_pct"] = 100 * drafted[True] / drafted.total() if drafted.total() else 0.0
     out["lane_unlanded_usd"] = {str(r["name"]): r["usd"] for r in rows("lanes", *last)
                                 if number(r["usd"]) and not r["landed"]}
+    base_red = rows("base_checks_red", ENGINE, *last, REASONS[BASE_CHECKS_RED][0])
+    out["base_checks_red_24h"] = {str(r["name"]): r["n"] for r in base_red}
+    if base_red:
+        detail["base_checks_red_24h"] = "; ".join(f"{r['name']}: {str(r['newest'])[:300]}"
+                                                  for r in base_red[:5])
     out["lane_spend_stops_24h"] = counts("spend_stops", SPEND_LINE_STOPPED, SPEND_SHARE_WAIT, *last,
                                          REASONS[SPEND_LINE_STOPPED][0])
     # The newest run of stops and parks sharing one code, unbroken by a landing or another code: one

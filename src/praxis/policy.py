@@ -305,7 +305,7 @@ def _landing_state(transport: Transport, repo: str, pull: int, head: str,
                                  own=own)
     if current == "open":
         current, reason = open_check_state(transport, repo=repo, sha=head, pull=read)
-    if current in ("unknown", "checks_red", "ejected") and read.get("state") == "open":
+    if current in ("unknown", "checks_red", "base_red", "ejected") and read.get("state") == "open":
         # Praxis's own auto-merge only: a person's on a red check is theirs (`github.release`).
         release(transport, repo=repo, number=pull, pull=read, own=own, queue=False)
     return current, reason
@@ -325,7 +325,7 @@ def state(transport: Transport, payload: dict[str, Any], *, root: Path, own: str
     repo, pull, head = str(payload["repo"]), int(payload["pull"]), str(payload["head"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     pulled = cast(dict[str, Any], read) if isinstance(read, dict) else {}
-    handed = payload.get("auto_merge") is True and not landing_red_lines((), payload.get("red_lines"))
+    handed = hands_merge(payload)
     if not handed and pulled.get("state") == "open":
         answer = _held(transport, repo, pull, pulled, own)
         if answer is not None:
