@@ -334,7 +334,9 @@ class GateWatch:
     #: its row and `gate_run` line carry it, and a run killed before writing them leaves the step
     #: to write both under it (`GitAdapters.killed_gate`).
     run_id: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
-    submitted: float = dataclasses.field(default_factory=time.monotonic)
+    #: Read through the module's clock at each watch's creation, never bound at import, so one
+    #: clock times the whole step (a test's `StepClock` included).
+    submitted: float = dataclasses.field(default_factory=lambda: time.monotonic())
     started: float | None = None
     #: Each ended phase's seconds, summed over the run (`records.GatePhases`, keyed `<name>_s`).
     ended: dict[str, float] = dataclasses.field(default_factory=dict[str, float])
