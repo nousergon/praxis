@@ -12,7 +12,7 @@ license = { text = "Apache-2.0" }
 dependencies = [
     "psycopg2-binary>=2.9",
     # The host lock requires a hashable download for the exact library commit.
-    "nousergon-lib[github-app,pr-body] @ https://github.com/nousergon/nousergon-lib/archive/e1f1652d26237dd1cc55955f87d1117fdea5ce41.tar.gz#sha256=664719f4e40baf6c3eb69be529086d36012f9eac536b1d24d8d62d9c3a942080",
+    "nousergon-lib[github-app,pr-body] @ https://github.com/nousergon/nousergon-lib/archive/43e156412c138dd3523d5d3dd6486001f77a0ae4.tar.gz#sha256=61b60db59329864819069c28359edefe3bc1bec5215caff8965600d94f28f614",
     "pydantic>=2.11,<3", "markdown-it-py>=4,<5", "PyYAML>=6,<7", "packaging>=24",
 ]
 
