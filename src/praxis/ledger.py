@@ -899,8 +899,7 @@ class Ledger:
                    terminal: bool = False, reviewer: str = "", family: str = "",
                    policy_rule: str | None = None, policy_sha: str | None = None) -> None:
         """The run row with its call totals from the trace rows: every call's count and cost, and the
-        draft step's turns, output tokens and largest single turn, and the largest request. A terminal
-        step ends the run, which then owes its ending record again (`publish_ends`)."""
+        draft step's turns, output tokens and largest single turn, and the largest request."""
         source = "praxis-" + lane
         self._execute("""WITH t AS (SELECT *,record->'krepis' k,record->'krepis'->>'step'='draft' d
               FROM nousergon.llm_trace_v1 WHERE run_id=%s), c AS (SELECT count(*) n,
@@ -918,7 +917,6 @@ class Ledger:
                    %s,%s,%s,now(),c.n,c.usd,%s,%s,c.turns,c.tokens_out,c.max_turn,c.max_request,%s,%s FROM c
             ON CONFLICT(run_id) DO UPDATE SET doing=EXCLUDED.doing,last_seen=now(),state_changed_at=now(),
              ended_at=EXCLUDED.ended_at,outcome=EXCLUDED.outcome,reason=EXCLUDED.reason,
-             end_published_at=CASE WHEN EXCLUDED.ended_at IS NULL THEN praxis.runs.end_published_at END,
              updated_at=now(),call_count=EXCLUDED.call_count,cost_usd=EXCLUDED.cost_usd,
              reviewer=CASE WHEN EXCLUDED.reviewer='' THEN praxis.runs.reviewer ELSE EXCLUDED.reviewer END,
              family=CASE WHEN EXCLUDED.family='' THEN praxis.runs.family ELSE EXCLUDED.family END,
@@ -1724,17 +1722,21 @@ class Ledger:
         request at `pending_merge` as `[issue repo, issue, repo, pull, head, answered]` (`answered`:
         the newest settle request, `request_settle`, that a pass whose read began under it got
         GitHub's answer for, `_answered`), which serve watches on GitHub alone while nothing else is
-        in flight (`host.Watch`)."""
+        in flight (`host.Watch`); and `endings`, runs ended with their ending record unpublished
+        (`publish_ends`, by its partial index), read in the same statement so a quiet tick makes no
+        extra query."""
         row = self._execute("""
             SELECT count(*) FILTER (WHERE """ + WORKING + """) working,
               count(*) FILTER (WHERE stage IN ('pending_merge','needs_fix')) awaiting_github,
+              (SELECT count(*) FROM praxis.runs WHERE ended_at IS NOT NULL AND end_published_at IS NULL
+                 AND kind='issue') endings,
               coalesce(jsonb_agg(jsonb_build_array(repo,issue,coalesce(nullif(receipt->>'repo',''),repo),
                   pull,coalesce(nullif(receipt->>'head',''),nullif(head_sha,'')),
                   coalesce((receipt->>'answered_wake')::bigint,0))
                 ORDER BY repo,issue) FILTER (WHERE stage='pending_merge'),'[]'::jsonb) pulls
             FROM praxis.issue_ledger o WHERE engine=%s AND """ + IN_FLIGHT.format(o="o"), (ENGINE,))[0]
         return {"working": int(row["working"]), "awaiting_github": int(row["awaiting_github"]),
-                "pulls": row["pulls"]}
+                "endings": int(row["endings"]), "pulls": row["pulls"]}
 
     def request_settle(self) -> dict[tuple[str, int], int]:
         """Ask the next pass to read every pull request at `pending_merge` again, and return each
@@ -2041,8 +2043,10 @@ class Ledger:
         """Give each run the ledger ended (`ended_at` set, by whatever path: a terminal step, lease
         expiry, an orphan's release, a settled merge, an unclaim) and whose ending is unpublished its
         ending record: `send` writes it and says whether it was written, and only those are marked
-        (`end_published_at`), under row locks that concurrent slots skip, so each is sent once and a
-        failed write is retried by the next pass. Returns how many were published.
+        (`end_published_at`), under row locks that concurrent writers skip, so each is sent once and a
+        failed write is retried by the next pass or tick. A later write that changes the outcome of
+        an ended run clears the mark (`telemetry.SCHEMA`'s `run_end_republish` trigger), so its new
+        outcome is published too. Returns how many were published.
         2026-12-24: three runs parked by lease expiry still read 'working' a day later, because only
         the runner's own terminal step wrote an ending record."""
         with self._cursor() as cur:

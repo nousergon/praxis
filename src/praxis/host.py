@@ -116,6 +116,7 @@ from praxis.run import (
     draft_order,
     drafting_rows,
     eligible_drafters,
+    publish_ends,
     run_with_landing,
     runner,
     validate_order,
@@ -873,9 +874,10 @@ def at_rest(report: Mapping[str, Any]) -> bool:
     """Pure. Whether a ledger pass left nothing for the ledger to do until GitHub changes: it
     succeeded, nothing is working, nothing arrived or was requeued, no agent job or stop notice
     waits, no slot was just woken to settle a pull request (`settling`, `retrying`: a later pass
-    sees what it did), and everything awaiting GitHub is a pull request serve watches (`watched`)."""
+    sees what it did), no run's ending record is left unpublished (`endings_unpublished`, which only
+    a ledger tick retries), and everything awaiting GitHub is a pull request serve watches (`watched`)."""
     return (report.get("outcome") == "ok" and report.get("working") == 0 and report.get("settling") is False
-            and report.get("retrying") is False
+            and report.get("retrying") is False and report.get("endings_unpublished") == 0
             and type(report.get("watched")) is int and report.get("awaiting_github") == report["watched"]
             and not any(report.get(key) for key in (*READY_COUNTS, "agent jobs queued",
                                                      intake.STOP_NOTICE_FAILED, intake.TRACKER_UNREADABLE)))
@@ -1008,6 +1010,11 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
         listing = watch.read_listing(config) if watch else None  # before intake: what arrives later is new
         counts = intake.intake(settings, ledger, tracker_transport(config), environment=environment(config))
         flight = ledger.in_flight()
+        # Runs ended with no ending record (the write failed in every slot's pass, or no slot passed):
+        # serve writes them itself, with no slot to wake, and stays off rest until none is left
+        # (`at_rest`), so each idle tick retries them; counted in `in_flight`'s one statement.
+        if endings := flight.pop("endings"):
+            endings -= publish_ends(ledger, config["heartbeat_destination"], "praxis-serve")
         pulls = tuple(tuple(row) for row in flight.pop("pulls"))
         prints = watch.read_pulls(config, pulls) if watch else None
         # A slot settles the waiting pull requests only when GitHub's state of them moved since the
@@ -1017,7 +1024,7 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             prints, tuple(row[5] for row in pulls))
         settling, retrying = awaiting and settling, awaiting and retrying
         counts = {**counts, **flight, "watched": len(prints or ()), "settling": settling,
-                  "retrying": retrying}
+                  "retrying": retrying, "endings_unpublished": endings}
         # Numbered before the wake, after GitHub was read: the woken pass's read answers it.
         requested = ledger.request_settle() if settling or retrying else {}
         woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),

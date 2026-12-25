@@ -1587,6 +1587,49 @@ def test_a_run_the_ledger_ends_without_finishing_leaves_an_ending_record(
     assert found["run_ends_unpublished"] == 0
 
 
+def test_a_merge_settled_after_its_run_ended_publishes_the_landed_outcome(
+    ledger: Ledger, tmp_path: Path,
+) -> None:
+    """Review of praxis#242: a pull request merged on a later pass moved the run's ledger outcome from
+    pending_merge to landed, but its ending was already marked published, so the heartbeat kept
+    saying pending_merge. Any write that changes an ended run's outcome clears the mark."""
+    ledger.admit(issue())
+    adapters = Adapters()
+    adapters.pull_state = "open"
+    run = Runner(ledger, adapters, lease_seconds=60, models=MODELS, heartbeat=f"file://{tmp_path}/",
+                 admission=READY)
+    assert run.once() == "pending_merge"
+    token = str(ledger.execute("SELECT run_id FROM praxis.runs")[0]["run_id"])
+    assert _last_record(tmp_path, token)["step"] == "pending_merge"
+    ledger.settle_merges(lambda _receipt: {"state": "merged"}, read_again_seconds=0)  # a later pass
+    assert run.publish_ends() == 1
+    assert ledger.get("example/project", 1)["stage"] == "landed"
+    rec = _last_record(tmp_path, token)
+    assert (rec["status"], rec["step"]) == ("ended", "landed")
+
+
+def test_adding_the_end_marker_marks_old_runs_published_without_writing_them(
+    ledger: Ledger,
+) -> None:
+    """Review of praxis#242: the migration held the table's exclusive lock through a backfill of
+    every historical run. The column is added as metadata only (old runs read as published), and
+    only runs ended in the last two days are made owed, in a separate statement."""
+    ledger.execute("ALTER TABLE praxis.runs DROP COLUMN end_published_at")
+    for run_id, age in (("old", "5 days"), ("recent", "1 hour")):
+        ledger.execute("""INSERT INTO praxis.runs (run_id,key,kind,name,last_seen,ended_at,outcome,
+            source,updated_at) VALUES (%s,'k','issue','n',now(),now()-%s::interval,'needs_fix','praxis-codex',
+            now())""", (run_id, age))
+
+    def version() -> object:  # the old run's row version: a backfill would write a new one
+        return ledger.execute("SELECT xmin::text v FROM praxis.runs WHERE run_id='old'")[0]["v"]
+    before = version()
+    ledger.install()
+    ledger.install()
+    assert version() == before  # no historical row written
+    owed = ledger.execute("SELECT run_id FROM praxis.runs WHERE end_published_at IS NULL")
+    assert owed == [{"run_id": "recent"}]
+
+
 def test_a_run_ended_with_no_ending_record_fires_a_condition(ledger: Ledger) -> None:
     """The alarm that would have caught 2026-12-24's stuck runs: a run the ledger ended over an hour
     ago whose ending record is unpublished is counted, and `run-end-unpublished` pages naming it."""
