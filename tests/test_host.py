@@ -200,7 +200,7 @@ def test_an_agent_command_given_a_router_key_without_a_router_is_refused(tmp_pat
     row = {**ROW, "family": "h", "draft_argv": policy, "review_argv": policy,
            "router_key_env": {"ROUTER_KEY": "FIXTURE"}}
     host.load(own_receipts_host(tmp_path, {"a": CHAT_ROW, "h": row}))
-    with pytest.raises(ValueError, match="router_key_env of model h needs adapters.router"):
+    with pytest.raises(ValueError, match=r"router_key_env of model h needs adapters\.router"):
         host.load(write(tmp_path, {**CONFIG, "runner": {**RUNNER, "models": {
             **cast(dict[str, Any], RUNNER["models"]), "h": row}}}))
 
