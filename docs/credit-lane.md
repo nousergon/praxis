@@ -83,7 +83,7 @@ What a refusal means:
 
 | Answer | Meaning | What follows |
 | --- | --- | --- |
-| 402; a 429 with the provider code `credit_balance_exhausted` or `insufficient_quota`; Anthropic's 400 for a spent balance or limit | the balance is spent | at a draft or a review alike, the item returns to ready uncounted (a pushed draft kept for its review), the lane stops at its budget (`budget_stop`) and never counts a review fault, and admission passes the model over for an hour after the refused call, the call's receipt being the record (`Ledger.credit_closed`); the next call after that is the probe |
+| 402; a 429 with the provider code `credit_balance_exhausted` or `insufficient_quota`; Anthropic's 400 for a spent balance or limit | the balance is spent | at a draft or a review alike, the item returns to ready uncounted (a pushed draft kept for its review), the lane stops at its budget (`budget_stop`) and never counts a review fault, and admission passes the model over for an hour after the refused call, the call's receipt being the record (`Ledger.payment_refused`); the next call after that is the probe |
 | 401, 403, any other 429, any 5xx; a refused connection; a route the resolver cannot give | the route is away or not ours | the item returns to ready uncounted and the lane rests on a setup hold |
 | a timeout, any other 4xx | the call's own | a counted chain error |
 
