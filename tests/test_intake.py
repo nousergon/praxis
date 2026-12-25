@@ -158,11 +158,14 @@ def test_excluded_missing_and_unrouted_targets_have_distinct_refusals(
 ) -> None:
     unavailable = "example/unavailable"
     config = replace(config, checkouts={**config.checkouts, unavailable: tmp_path / "absent"},
-                     excluded_targets=frozenset({"example/excluded"}))
+                     excluded_targets=frozenset({"example/excluded"}),
+                     review_only_targets=frozenset({"example/reviewed"}))
     issues = [ready(n, BODY.replace("Repo: project", f"Repo: {name}"))
-              for n, name in enumerate(("excluded", "unavailable", "unknown"), 1)]
+              for n, name in enumerate(("excluded", "unavailable", "unknown", "reviewed"), 1)]
     counts = run(config, ledger, listing(*issues))
     assert counts["Repo excluded: excluded"] == counts["Repo checkout missing: unavailable"] == 1
+    assert counts["Repo review only: reviewed"] == 1
+    assert ledger.get("tracker", 4)["reason"] == "withdrawn: Repo review only: reviewed"
     assert counts["Repo not targetable: unknown"] == 1
 
 

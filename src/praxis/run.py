@@ -266,7 +266,7 @@ def no_reader(why: str) -> Callable[[int], dict[str, Any]]:
 class Admission:
     """What every claim re-checks before its item may be drafted (2026-12-22: in two minutes, nine
     drafts of long-closed issues from stale ready rows, seven of them for a repository with no
-    landing route). `routable` are the repositories with a landing route (`issue_spec.landing_route`),
+    landing route). `routable` are the repositories an item may be drafted for (`issue_spec.draft_route`),
     None where the operator's own commands land; `read_issue` reads the configured tracker's issue.
     Every runner has one (`Runner`, `runner`): one that cannot read (`no_reader`) holds every claim,
     so no runner claims an issue it has not read."""
@@ -1337,13 +1337,16 @@ class Runner:
         unrouted) is retired with its reason code (`Ledger.retire`), never drafted nor counted, and
         the next is claimed. A tracker read that fails puts the item back uncounted and holds the lane
         (`ClaimHeld`), as GitHub's own failures hold every step. An adopted pull request is the
-        operator's route, never re-read here."""
+        operator's route, never re-read here, but lands only where an item may be drafted."""
         while (claim := take()) is not None:
-            if "adopt" in claim.specification:
-                return claim
+            routable = self.admission.routable
+            refused: tuple[issue_spec.ClaimRefusal, str] | None = None
             try:
-                refused = self.admission.refusal(
-                    claim.issue, str(claim.specification.get("target_repo") or claim.repo))
+                if "adopt" not in claim.specification:
+                    refused = self.admission.refusal(
+                        claim.issue, str(claim.specification.get("target_repo") or claim.repo))
+                elif routable is not None and claim.repo not in routable:
+                    refused = "no_landing_route", claim.repo
             except Exception as exc:  # noqa: BLE001 - unknown is never claimable: an uncounted hold.
                 reason = ISSUE_UNREAD + failure_summary(exc)
                 outage = github_outage(exc)
@@ -2018,7 +2021,7 @@ def admission_of(native: Mapping[str, Any], tracker: str | None,
             reader = no_reader("no tracker token in the configured environment")
     if not isinstance(label, str) or not label.strip():
         label, reader = UNLABELLED, no_reader("no ready label configured")
-    routable = (frozenset(repo for repo, route in routes.items() if issue_spec.landing_route(route))
+    routable = (frozenset(repo for repo, route in routes.items() if issue_spec.draft_route(route))
                 if _is_dict(routes) else None)
     return Admission(tracker=tracker or "", ready_label=label, routable=routable, read_issue=reader)
 
