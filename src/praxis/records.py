@@ -472,7 +472,7 @@ class ReviewVerdict(BaseModel):
                                       "a verdict answers each of the {lines} acceptance lines once, by its "
                                       "number", {"lines": lines})
         unmet = [answer.line for answer in self.acceptance if not answer.met]
-        if self.verdict == "pass" and unmet and lines != 0:
+        if self.verdict == "pass" and unmet and isinstance(lines, int) and lines:
             raise PydanticCustomError("unmet_acceptance",
                                       "a pass verdict cannot leave acceptance line {line} unmet",
                                       {"line": unmet[0]})

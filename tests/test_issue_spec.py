@@ -55,11 +55,34 @@ def test_a_heading_inside_a_form_answer_never_ends_its_acceptance() -> None:
         first, 1, tracker_key=TRACKER, target=APP).acceptance) == ["- two"]
 
 
-def test_a_markdown_acceptance_ends_only_at_a_heading_at_or_above_its_level() -> None:
-    body = "## Files\n`a.py`\n## Checks\n`pytest`\n## Acceptance\n- one\n### More\n- two\n# Notes\nbackground"
+def _reviewed(body: str) -> list[str]:
     row = issue_spec.specification(body, 1, tracker_key=TRACKER, target=APP)
-    assert issue_spec.acceptance_lines(row.acceptance) == ["- one", "- two"]
-    assert "background" in row.acceptance[-1]
+    return issue_spec.reviewed_lines({"specification": {"acceptance": row.acceptance}})
+
+
+MARKDOWN = "## Files\n- `a.py`\n## Checks\n- `pytest -q`\n\n{}"
+
+
+@pytest.mark.parametrize(("acceptance", "expected"), [
+    ("## Acceptance\n- one\n\n**Also**\n\n- two", ["- one", "- two"]),
+    ("## Acceptance\n\n**Works as described.**\n\n- Works too.", ["- Works too."]),
+    ("## Acceptance\n\n**Works.**\n\nAlso fine.\n\n**Files:** `b.py`", ["**Works.**", "Also fine.",
+                                                                     "**Files:** `b.py`"]),
+    ("## Acceptance\n- one\n\n> # quoted\n\n- two", ["- one", "> # quoted", "- two"]),
+    ("## Acceptance\n- one\n### More\n- two\n# Notes\n- background", ["- one", "- two"]),
+    ("### Acceptance\n- one\n#### More\n- two", ["- one", "- two"]),
+    ("### Acceptance\n- one\n## Notes\n- background", ["- one"]),
+    ("## Acceptance\n- one\n\nNotes\n=====\n- background", ["- one"]),
+    ("**Acceptance:** one\n\n**Also:** two\n\n**Files:** `b.py`", ["one", "**Also:** two"]),
+])
+def test_a_markdown_acceptance_ends_only_at_a_top_level_heading_at_or_above_its_level(
+    acceptance: str, expected: list[str],
+) -> None:
+    """Five review rounds of strategy#62 found criteria dropped from review: a bold label, a quoted
+    `# ...` or a deeper heading ended a Markdown Acceptance, or a bold first line emptied it. The
+    section ends only at a top-level heading at or above its own level, or one opened by a bold label
+    at the next field label (`_acceptance_end`)."""
+    assert _reviewed(MARKDOWN.format(acceptance)) == expected
 
 
 def test_a_test_only_the_checks_name_is_one_the_draft_must_hold() -> None:

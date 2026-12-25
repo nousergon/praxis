@@ -419,9 +419,9 @@ def refile_reference(body: str) -> re.Match[str] | None:
     return REFILE_MARKER.search(body) if body.count(REFILE_PREFIX) == 1 else None
 
 
-def _headings(body: str, tag: str = "h2") -> Iterator[tuple[int, int, str, bool]]:
-    """Yield each top-level section heading as GitHub renders it: its start, where its content
-    starts, its name, and whether it is a heading (of level `tag`) rather than a bold label.
+def _headings(body: str) -> Iterator[tuple[int, int, str, int]]:
+    """Yield each top-level heading and bold label as GitHub renders it: its start, where its content
+    starts, its name, and its heading level (0 for a bold label).
 
     A bold label opens a line of a top-level paragraph, as `**Files:**` or `**Files**:`; the rest of
     that line is the section's content.
@@ -437,8 +437,7 @@ def _headings(body: str, tag: str = "h2") -> Iterator[tuple[int, int, str, bool]
         first, last = token.map
         inline = tokens[index + 1]
         if token.type == "heading_open":
-            if token.tag == tag:
-                yield starts[first], starts[last], inline.content.strip(), True
+            yield starts[first], starts[last], inline.content.strip(), int(token.tag[1])
             continue
         line, children = first, [child for child in inline.children or [] if child.content or
                                   child.type != "text"]
@@ -449,16 +448,16 @@ def _headings(body: str, tag: str = "h2") -> Iterator[tuple[int, int, str, bool]
                   and (at == 0 or children[at - 1].type in ("softbreak", "hardbreak"))
                   and [c.type for c in children[at + 1:at + 3]] == ["text", "strong_close"]
                   and (label := LABEL.match(lines[line]))):
-                yield starts[line], starts[line] + label.end(), children[at + 1].content.strip(), False
+                yield starts[line], starts[line] + label.end(), children[at + 1].content.strip(), 0
 
 
-def _form_headings(body: str) -> list[tuple[int, int, str, bool]]:
+def _form_headings(body: str) -> list[tuple[int, int, str, int]]:
     """The field headings of an issue written in the GitHub form, or none for any other body. The form
     renders every field, in order, so only the next field's own label ends an answer: an answer is free
     Markdown and may hold headings and bold labels itself."""
-    found: list[tuple[int, int, str, bool]] = []
-    for heading in _headings(body, "h3"):
-        if len(found) < len(FORM_FIELDS) and heading[3] and heading[2] == FORM_FIELDS[len(found)]:
+    found: list[tuple[int, int, str, int]] = []
+    for heading in _headings(body):
+        if len(found) < len(FORM_FIELDS) and heading[3] == 3 and heading[2] == FORM_FIELDS[len(found)]:
             found.append(heading)
     return found if len(found) == len(FORM_FIELDS) else []
 
@@ -474,30 +473,55 @@ def _entries(text: str) -> str:
     return "\n".join(lines)
 
 
+#: The rank of a bold label naming a field of the form: below every heading level.
+FIELD_LABEL = 7
+
+
+def _acceptance_end(body: str, headings: Sequence[tuple[int, int, str, int]]) -> int:
+    """Where a Markdown Acceptance section ends, given its own heading and every top-level heading and
+    bold label after it (`_headings`): at the first that ranks at or above it, or at the end of the
+    body. A heading ranks by its level; a bold label naming a form field (`FORM_FIELDS`) ranks below
+    every heading (`FIELD_LABEL`); any other bold label, and anything quoted or listed, never ends
+    it. The one rule for where a Markdown Acceptance ends (`_sections`); a form answer ends at the
+    next field (`_form_headings`)."""
+    def rank(heading: tuple[int, int, str, int]) -> int | None:
+        return heading[3] or (FIELD_LABEL if heading[2].removesuffix(":") in FORM_FIELDS else None)
+
+    own = rank(headings[0]) or FIELD_LABEL
+    return next((heading[0] for heading in headings[1:] if (found := rank(heading)) and found <= own),
+                len(body))
+
+
 def _sections(body: str, preparer_heading: str | None = None) -> tuple[dict[str, str], list[str]]:
-    """Split a body into its prepared sections and the surrounding prose, in order."""
+    """Split a body into its prepared sections and the surrounding prose, in order. A Markdown section
+    opens at a `##` heading or a bold label, and an Acceptance section at a heading of any level too;
+    each ends where the next opens, but Acceptance, which ends only by `_acceptance_end`: the text
+    between its end and the next section is context."""
     # CommonMark line endings, so that block line numbers index these lines.
     body = ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
     form = _form_headings(body)
-    headings = form or list(_headings(body))
+    every = list(_headings(body))
+    headings = form or [heading for heading in every
+                        if heading[3] in (0, 2) or heading[2].removesuffix(":") == "Acceptance"]
     context = [body[:headings[0][0]] if headings else body]
     prepared: dict[str, str] = {}
-    for index, (start, content, title, is_heading) in enumerate(headings):
-        end = headings[index + 1][0] if index + 1 < len(headings) else len(body)
+    index = 0
+    while index < len(headings):
+        start, content, title, level = headings[index]
+        index += 1
+        end = headings[index][0] if index < len(headings) else len(body)
         name = title.removesuffix(":")
         if name == "Acceptance" and not form:
-            # A form answer is the whole Acceptance; a Markdown section also ends at a heading above
-            # its own level (`_headings` splits at `##` only), whose text is context.
-            higher = next((token.map[0] for token in MARKDOWN.parse(body[content:end])
-                           if token.type == "heading_open" and token.tag == "h1" and token.map), None)
-            if higher is not None:
-                split = content + sum(len(line) + 1 for line in body[content:end].split("\n")[:higher])
-                context.append(body[split:end])
-                end = split
+            end = _acceptance_end(body, every[every.index(headings[index - 1]):])
+            while index < len(headings) and headings[index][0] < end:
+                index += 1
+            following = headings[index][0] if index < len(headings) else len(body)
+            if following > end:
+                context.append(body[end:following])
         if name in SECTIONS:
             text = body[content:end].strip()
             prepared.setdefault(name, "" if text == NO_ANSWER else text)
-        elif preparer_heading and is_heading and name.startswith(preparer_heading):
+        elif preparer_heading and level == 2 and name.startswith(preparer_heading):
             context.append(body[content:end])
         else:
             context.append(body[start:end])

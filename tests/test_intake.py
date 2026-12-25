@@ -794,7 +794,8 @@ def test_an_acceptance_section_with_no_line_to_answer_is_refused(
 
 
 @pytest.mark.parametrize("acceptance", ["### Done when\n- Works as described.",
-                                        "**`src/app.py` works**\n\n- Works as described."])
+                                        "**`src/app.py` works**\n\n- Works as described.",
+                                        "**Works as described.**\n\n- Works as described."])
 def test_a_deeper_heading_or_bold_line_opening_the_acceptance_is_its_content(
     config: intake.Config, acceptance: str,
 ) -> None:
