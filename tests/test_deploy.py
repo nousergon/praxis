@@ -71,6 +71,11 @@ class Host:
         self.pids = iter([MAIN] * 100)
         self.stale = 0  # how many next serve records an earlier serve wrote
         self.running: str | None = None  # the configuration file the worker last (re)started from
+        self.reloaded: dict[str, Any] | None = None  # serve's last reload decision
+        self.main = MAIN  # the worker's main process now
+        self.refuse_reload = False  # serve refuses the next reload whatever it judges
+        #: Overrides of the head's host configuration document, applied last.
+        self.overrides: dict[str, Any] = {}
         self.calls: list[str] = []
         #: Each capped unit's memory directives at every daemon-reload that succeeded, in order.
         self.loads: list[dict[str, list[str]]] = []
@@ -86,7 +91,8 @@ class Host:
     @property
     def document(self) -> dict[str, object]:
         release = {"version": "1.0", "lock_sha256": hashlib.sha256(self.lock).hexdigest()}
-        return {**CONFIG, "state_root": str(self.state), "deploy": {**self.spec, "release": release}}
+        return {**CONFIG, "state_root": str(self.state), "deploy": {**self.spec, "release": release},
+                **self.overrides}
 
     @property
     def config(self) -> HostConfigSpec:
@@ -118,10 +124,18 @@ class Host:
         elif line in {f"systemctl restart {deploy.WORKER}", f"systemctl start {deploy.WORKER}"}:
             self.down = None  # serve resolves its file once, at start
             self.running = os.path.realpath(self.root / "current/config/config.yaml")
+        elif line == f"systemctl reload {deploy.WORKER}":  # serve's own judgement of the link
+            running, self.reloaded = host.reloaded(self.root / "current/config/config.yaml",
+                                                   Path(cast(str, self.running)))
+            if self.refuse_reload:
+                running, self.reloaded = Path(cast(str, self.running)), {
+                    **self.reloaded, "outcome": "refused", "reason": "invalid: refused"}
+            self.running = str(running)
+            self.serve(self.main)
         elif "ActiveState" in argv:
             return self.down or "active"
         elif "MainPID" in argv:
-            main = next(self.pids)
+            main = self.main = next(self.pids)
             self.serve(OTHER if self.stale else main)
             self.stale = max(self.stale - 1, 0)
             return main
@@ -135,7 +149,7 @@ class Host:
     def serve(self, pid: str) -> None:
         """The records a serve generation `pid` and its one slot's worker write."""
         record = {"at": time.time(), "pid": int(pid), "progress_at": time.time(),
-                  "release": self.running, "workers": [{"slot": 0, "lane": "m"}],
+                  "release": self.running, "workers": [{"slot": 0, "lane": "m"}], "reload": self.reloaded,
                   "credential_helpers": dict[str, str]()}
         _ = (self.state / "serve.json").write_text(json.dumps(record))
         (self.state / "workers").mkdir(exist_ok=True)
@@ -242,7 +256,7 @@ def test_the_status_record_names_the_running_release(
     assert deploy.main(fake.config, render=None, publish=lambda _, summary, __: summaries.append(summary),
                        deployer=fake.deployer()) == 0
     assert summaries == [f"{fake.commit[:12]} (release {fake.release(fake.commit).name[:12]}) "
-                         f"running praxis-sweep {named}"]
+                         f"running praxis-sweep {named}; activated by restart, worker not claiming 0s"]
     running = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"running"' in line]
     assert [entry["version"] for entry in running] == [named]
 
@@ -261,6 +275,97 @@ def test_a_change_to_the_praxis_config_folder_or_the_pin_activates_it(tmp_path: 
     status, restarts, _ = host.deploy()
     assert (status, restarts, (host.root / "previous").resolve()) == ("ok", "1", first)
     assert (host.root / "current").resolve() != first
+
+
+#: A head that changes only reloadable keys of the host configuration (`records.APPLY`).
+RELOADABLE: dict[str, Any] = {"cadence": {"in_flight_seconds": 120},
+                              "intake": {**cast(dict[str, Any], CONFIG["intake"]), "stale_after_hours": 24}}
+
+
+def test_a_config_only_deploy_reloads_without_draining(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24: three deploys that changed only configuration each restarted the worker, and a
+    restart drains every slot (a step in hand runs to its timeout), so Praxis spent 72 of 84 minutes
+    in activation. A release that changes only reloadable keys, on the same Praxis and the same
+    rendered units, is taken by the running worker (`systemctl reload`, serve's SIGHUP) with no
+    restart, confirmed from serve's own record, and the run's record says the worker never stopped
+    claiming."""
+    fake = Host(tmp_path)
+    fake.revision = "a" * 40
+    assert fake.deploy() == ("ok", "1", "a" * 40)
+    first = (fake.root / "current").resolve()
+    fake.commit, fake.overrides = "b" * 40, RELOADABLE
+    fake.calls.clear()
+    _ = capsys.readouterr()
+    summaries: list[str] = []
+    assert deploy.main(fake.config, render=None, deployer=fake.deployer(),
+                       publish=lambda _, summary, __: summaries.append(summary)) == 0
+    assert not any("systemctl restart" in line for line in fake.calls)
+    assert fake.calls.count(f"systemctl reload {deploy.WORKER}") == 1
+    current = (fake.root / "current").resolve()
+    assert current != first and (fake.root / "previous").resolve() == first
+    assert fake.running == str(current / "config/config.yaml")
+    assert fake.reloaded is not None and fake.reloaded["outcome"] == "reloaded"
+    assert fake.reloaded["keys"] == ["cadence", "intake"]
+    assert summaries[0].endswith("; activated by reload, worker not claiming 0s")
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    activated = [line for line in lines if line["step"] == "activate"]
+    assert [(line["outcome"], line["mode"], line["paused_seconds"]) for line in activated] == [
+        ("ok", "reload", 0.0)]
+
+
+@pytest.mark.parametrize("change", ["pin", "route", "file beside", "worker down"])
+def test_a_release_or_route_change_still_restarts(tmp_path: Path, change: str) -> None:
+    """Only a change the running worker can take between claims is a reload: another Praxis pin,
+    a restart-only key (a route), any other file of the configuration directory, or a worker that
+    is not running restarts exactly as before."""
+    fake = Host(tmp_path)
+    fake.revision = "a" * 40
+    _ = fake.deploy()
+    fake.commit, fake.overrides = "b" * 40, dict(RELOADABLE)
+    if change == "pin":
+        fake.lock = b"lock-2"
+    elif change == "route":
+        fake.overrides["routes"] = {"example/app": {"public": True, "gate": {"steps": ["publication"]}}}
+    elif change == "file beside":
+        fake.revision = "b" * 40
+    else:
+        fake.down = "failed"
+    assert fake.deploy() == ("ok", "1", fake.revision)
+    assert f"systemctl reload {deploy.WORKER}" not in fake.calls
+
+
+def test_a_reload_the_worker_refuses_is_a_failed_activation_rolled_back(tmp_path: Path) -> None:
+    """Serve keeps its configuration when it refuses a reload, and records why; the deploy reads
+    that refusal, never waits it out, and rolls back and holds the release as for any failed
+    activation."""
+    fake = Host(tmp_path)
+    fake.revision = "a" * 40
+    _ = fake.deploy()
+    first = (fake.root / "current").resolve()
+    fake.commit, fake.overrides, fake.refuse_reload = "b" * 40, RELOADABLE, True
+    assert fake.deploy() == ("error", "1", "a" * 40)
+    assert (fake.root / "current").resolve() == first
+    assert fake.reloaded is not None and fake.reloaded["outcome"] == "refused"
+    assert any((release / ".held").exists() for release in (fake.root / "releases").iterdir())
+
+
+def test_a_deploy_never_prunes_the_release_a_slot_still_runs_from(tmp_path: Path) -> None:
+    """After a reload a slot finishes its item in hand from the file it started with; a second
+    reload soon after must not prune that release from under the item's hooks."""
+    fake = Host(tmp_path)
+    fake.revision = "a" * 40
+    _ = fake.deploy()
+    first = (fake.root / "current").resolve()
+    (fake.state / "workers").mkdir(exist_ok=True)
+    fake.commit, fake.overrides = "b" * 40, RELOADABLE
+    assert fake.deploy()[:2] == ("ok", "0")
+    _ = (fake.state / "workers/7.json").write_text(json.dumps(
+        {"slot": 7, "lane": "m", "serve": int(MAIN), "pid": int(MAIN),
+         "release": str(first / "config/config.yaml")}))
+    fake.commit, fake.overrides = "c" * 40, {**RELOADABLE, "cadence": {"in_flight_seconds": 180}}
+    assert fake.deploy()[:2] == ("ok", "0")
+    assert first.exists() and first not in {(fake.root / name).resolve() for name in ("current", "previous")}
 
 
 def test_a_fetch_that_only_moves_git_metadata_names_the_same_release(tmp_path: Path) -> None:
@@ -285,7 +390,9 @@ def test_a_host_on_a_commit_named_release_activates_its_digest_once_then_prunes_
     deploy.swap(host.root / "current", named)
     for unit in (named / "systemd").iterdir():
         deploy.swap(host.units_dir / unit.name, host.root / "current/systemd" / unit.name)
-    assert host.deploy() == ("ok", "1", host.commit)
+    # The same configuration on the same Praxis and units: the running worker takes it by reload.
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert f"systemctl reload {deploy.WORKER}" in host.calls
     assert (host.root / "previous").resolve() == named
     assert host.deploy() == ("ok", "0", host.commit)
     host.commit = "b" * 40
@@ -648,7 +755,7 @@ def as_worker(machine: Host, monkeypatch: pytest.MonkeyPatch, missing: Callable[
     monkeypatch.setattr(host.adapters, "checkout", checkout)
     monkeypatch.setattr(host, "qualify", qualify)
     monkeypatch.setattr(host, "dsn", lambda _config: "unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host.Ledger, "install", lambda _ledger: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.Ledger, "install", lambda _ledger, **_: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     run = machine.run
 
     def worker(argv: Sequence[str]) -> str:
@@ -765,7 +872,7 @@ def test_deploy_installs_ledger_schema_before_swap(tmp_path: Path, monkeypatch: 
     fail = False
     dsn = "test-worker-dsn"
 
-    def install(ledger: host.Ledger) -> None:
+    def install(ledger: host.Ledger, *, console_views_schema: str | None = None) -> None:
         assert ledger.dsn == dsn
         installs.append(Host.built_from(current))
         if fail:

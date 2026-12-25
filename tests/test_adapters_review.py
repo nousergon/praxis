@@ -37,6 +37,7 @@ from praxis.records import (
     Location,
     Refused,
     ReviewVerdict,
+    pushed_draft,
 )
 from praxis.run import CommandAdapters, Runner
 
@@ -51,6 +52,8 @@ def test_review_uses_exact_diff_and_records_usage(
                               "findings": []}
     calls = _stub_client(adapter, monkeypatch, lambda _: verdict_reply(answer)).calls
     p["reviewer"] = "claude-api"
+    # A listed file the draft left unchanged reaches the reviewer with the drafter's reason to judge.
+    p["untouched"] = {"keep.txt": "it already holds the new value"}
     result = adapter.invoke("review", p)
     assert result["head"] == p["head"]
     assert result["family"] == "anthropic"
@@ -58,6 +61,8 @@ def test_review_uses_exact_diff_and_records_usage(
     assert result["locations"] == [] and result["dropped"] == {}
     prompt = calls[0]["messages"][0]["content"]
     assert p["head"] in prompt and "+after" in prompt and "File has the new value" in prompt
+    assert 'unchanged, each with the drafter\'s stated reason' in prompt
+    assert '{"keep.txt": "it already holds the new value"}' in prompt
     # The reviewer judges by the fleet's pass/fail rule, read from the installed library, not
     # by a praxis copy of it; the author-only answering instructions stay out.
     assert "**Real trigger:**" in review_rubric.render() and "**Real trigger:**" in prompt
@@ -596,6 +601,8 @@ def test_a_reproduction_the_gate_could_not_run_is_the_runners_not_a_refutation(
         gate = [sys.executable, "-c", "import sys; sys.exit(1)"]
     result = reviewed(repository, monkeypatch, [FAILING_TEST], gate)
     assert result["invalid_verdict"]["code"] == "reproduction_could_not_run"
+    # The gate's own reason code rides on the refusal: it decides whether the fault was the host's.
+    assert result["invalid_verdict"]["gate_reason_code"] == ("gate_step_failed" if status else None)
 
 
 def test_a_finding_on_a_test_file_without_a_reproduce_node_is_refused() -> None:
@@ -622,16 +629,20 @@ def test_a_finding_on_a_test_file_without_a_reproduce_node_is_refused() -> None:
 
 def test_a_review_retry_checks_out_the_pushed_draft_without_a_model_call(repository: Repository) -> None:
     """A review step with no valid verdict leaves its pushed draft (`run.ReviewUnavailable.retry`): the
-    next claim's draft step checks out that head again and calls no model. A branch that no longer
-    holds the head is drafted anew."""
+    next claim's draft step checks out that head again and calls no model, carrying every field
+    landing reads (`records.PUSHED_DRAFT`), its rubric and stated untouched files among them. A branch
+    that no longer holds the head is drafted anew, and so is a record written before the rubric
+    existed (Codex on #170): resumed, its landing could only refuse after the push."""
     adapter, _, _ = repository
     first = payload()
     drafted = adapter.invoke("draft", first)
     adapter.invoke("release", {"repo": first["repo"], "claim": first["claim"]})
     adapter.models["codex"]["draft_argv"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
-    retry = {key: drafted[key] for key in ("head", "branch", "base", "target", "family")}
+    retry = {"head": drafted["head"], "family": drafted["family"], **pushed_draft(drafted),
+             "untouched": {"keep.txt": "it already holds the value"}}
     resumed = adapter.invoke("draft", {**payload(), "claim": "retry-claim", "review_retry": retry})
-    assert resumed == {**retry, "gated_tests": []}
-    with pytest.raises(CommandFailed, match="exited 3"):  # The drafter was called.
-        adapter.invoke("draft", {**payload(), "claim": "moved-claim",
-                                 "review_retry": {**retry, "head": "b" * 40}})
+    assert resumed == retry and resumed["rubric"] == drafted["rubric"]
+    old = {key: retry[key] for key in ("head", "branch", "base", "target", "family", "gated_tests")}
+    for claim, record in (("old-claim", old), ("moved-claim", {**retry, "head": "b" * 40})):
+        with pytest.raises(CommandFailed, match="exited 3"):  # The drafter was called.
+            adapter.invoke("draft", {**payload(), "claim": claim, "review_retry": record})

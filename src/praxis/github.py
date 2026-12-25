@@ -6,6 +6,7 @@ import base64
 import binascii
 import http.client
 import json
+import logging
 import re
 import time
 import urllib.error
@@ -19,7 +20,6 @@ from nousergon_lib.review_policy import COMPLEXITY_LABEL_PREFIX, complexity_of
 from praxis import issue_spec
 from praxis.records import (
     COMPLEXITIES,
-    REPO,
     SHA,
     Complexity,
     FiledIssue,
@@ -173,6 +173,25 @@ def label_pull(transport: Transport, repo: str, number: int, complexity: object)
         names = _label_names(transport("POST", path, {"labels": [label]}))
     if [name for name in names if name.startswith(COMPLEXITY_LABEL_PREFIX)] != [label]:
         raise GitHubError("pull request complexity label is missing or ambiguous")
+
+
+def ask_person(transport: Transport, repo: str, number: int, label: str | None) -> str:
+    """Put the operator's ask label (`github.ask_label`) on a pull request Praxis holds for a person,
+    so it appears on that person's list of asks; no label configured, nothing is called. Adding a
+    label never removes one, and nothing here ever takes it off. Never raises: a failure is logged
+    with its reason and returned, and never changes the hold. Returns "" once attached."""
+    if not label:
+        return ""
+    try:
+        names = _label_names(transport("POST", f"/repos/{repo}/issues/{number}/labels",
+                                       {"labels": [label]}))
+        reason = "" if label in names else "GitHub did not attach it"
+    except GitHubError as exc:
+        reason = f"{exc} ({exc.status})" if exc.status else str(exc)
+    if reason:
+        logging.getLogger(__name__).warning("ask_label repo=%s pull=%s outcome=failed reason=%s",
+                                            repo, number, reason)
+    return reason
 
 
 def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, title: str,
@@ -596,29 +615,6 @@ def _marked_issues(transport: Transport, path: str, since: str,
         page += 1
 
 
-def open_redesign_issue(transport: Transport, *, repo: str, original: int, epoch: int) -> dict[str, int]:
-    """Open one tracker issue for this review budget, reusing a receipt after an interrupted run."""
-    if not REPO.fullmatch(repo) or "/" not in repo:
-        raise ValueError("redesign requires a full tracker repository name")
-    path = f"/repos/{repo}/issues"
-    source = transport("GET", f"{path}/{original}", None)
-    if not _is_dict(source) or not isinstance(source.get("created_at"), str):
-        raise GitHubError("the original issue has no creation time")
-    marker = f"<!-- praxis-review-redesign:{original}:{epoch} -->"
-    found = _marked_issues(transport, path, source["created_at"], [marker]).get(marker, {})
-    if type(found.get("number")) is int and found["number"] > 0:
-        return {"issue": found["number"]}
-    created = transport("POST", path, {
-        "title": f"Redesign #{original} after failed review rounds",
-        "body": (f"Redesign the change for #{original}. Review its recorded findings, address the underlying "
-                 "problem, and define the regression check before another implementation round."
-                 f"\n\n{marker}"),
-    })
-    if not _is_dict(created) or type(created.get("number")) is not int or created["number"] < 1:
-        raise GitHubError("the redesign receipt carried no issue number")
-    return {"issue": created["number"]}
-
-
 #: `pull_state`'s marker for "the caller did not read the pull request": GitHub may answer null.
 UNREAD: object = object()
 
@@ -783,7 +779,7 @@ def update_branch(transport: Transport, *, repo: str, number: int, head: str) ->
 
 
 def update_behind(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
-                  head: str) -> bool:
+                  head: str, updated: bool = False) -> bool:
     """Update a Praxis pull request that waits `behind` its base (2026-12-22: one sat armed for
     auto-merge for hours behind a base that requires up-to-date branches, its required check red
     for a cause since fixed on the base; GitHub's auto-merge never updates a branch, and with no
@@ -795,23 +791,35 @@ def update_behind(transport: Transport, *, repo: str, number: int, pull: dict[st
     no terminal decision from the old head's checks, and the next pass reads the new head. False
     when nothing was asked, or GitHub refused and the head did not move: a real conflict reads
     `dirty` and `supersede_conflict` owns it, while a stale `behind` read also answers 422, so the
-    caller grades the head as it is."""
+    caller grades the head as it is.
+
+    A required check already red on `head` is never updated past, so the caller grades it
+    `checks_red` and the item goes back at once: on a `blocked` head always, and on a `behind` one
+    once `updated` (the head is itself GitHub's update merge, followed). Only a head never updated
+    is updated past a red check, once, since its failure may be the base's own, since fixed (the
+    2026-12-22 case). 2026-12-24: on a base that moves faster than the checks finish, each pass
+    found the head `behind` again and updated it, so a red required check waited two hours as
+    "awaiting GitHub" and was never graded."""
     source = pull.get("head")
     if (pull.get("state") != "open" or pull.get("draft") is not False
             or pull.get("mergeable_state") not in ("behind", "blocked")
             or not _is_dict(source) or source.get("sha") != head):
         return False
+    base = pull.get("base")
+    branch = base.get("ref") if _is_dict(base) else None
+    if updated and pull.get("mergeable_state") == "behind" and isinstance(branch, str) and branch \
+            and red_checks(transport, repo=repo, sha=head,
+                           required=required_checks(transport, repo=repo, branch=branch)):
+        return False
     if pull.get("mergeable_state") == "blocked":
-        base = pull.get("base")
-        branch = base.get("ref") if _is_dict(base) else None
         base_sha = base.get("sha") if _is_dict(base) else None
         if (not isinstance(branch, str) or not branch
                 or not isinstance(base_sha, str) or not SHA.fullmatch(base_sha)):
             return False
         required = required_checks(transport, repo=repo, branch=branch)
         reported: set[RequiredCheck] = set()
-        red_checks(transport, repo=repo, sha=head, required=required, reported=reported)
-        if not required - reported:
+        if red_checks(transport, repo=repo, sha=head, required=required, reported=reported) \
+                or not required - reported:
             return False
         compared = transport("GET", f"/repos/{repo}/compare/{base_sha}...{head}", None)
         behind = compared.get("behind_by") if _is_dict(compared) else None

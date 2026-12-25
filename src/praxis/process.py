@@ -21,7 +21,15 @@ from pydantic import ValidationError
 
 import praxis
 from praxis.github import GitHubError
-from praxis.records import CredentialFailure, GateReasonCode, GateRefusal, GitHubOutage, StepFailure
+from praxis.records import (
+    GATE_PHASES,
+    HOST_FAULT_GATE_CODES,
+    CredentialFailure,
+    GateReasonCode,
+    GateRefusal,
+    GitHubOutage,
+    StepFailure,
+)
 
 TAIL_LINES = 8
 TAIL_CHARS = 600
@@ -136,6 +144,14 @@ _OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailabl
 UNCLASSIFIED_CHILD_FAILURE = "unclassified child failure"
 
 
+def exception_name(exc: BaseException) -> str:
+    """Pure. An exception's class by its module and qualified name (`krepis.alerts.AlertDeliveryError`;
+    a builtin by its bare name): code-defined, so it carries no provider text, and it names what an
+    in-process step raised where `failure_summary` could only say `UNCLASSIFIED_CHILD_FAILURE`."""
+    kind = type(exc)
+    return kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"
+
+
 def _raised_in_praxis(exc: BaseException) -> bool:
     """True when the exception's deepest traceback frame is a file in the installed praxis package.
 
@@ -248,10 +264,39 @@ class GateCouldNotRun(CommandFailed):
 GATE_STARTED = "praxis-gate: started"
 #: The gate's exit status when its host gave up queueing (EX_TEMPFAIL): it never started.
 GATE_NOT_STARTED = 75
+#: A started gate's progress on stderr, beside GATE_STARTED: `praxis-gate: phase <name> started` as a
+#: phase (`records.GATE_PHASES`) starts and `praxis-gate: phase <name> <seconds>` as it ends, written
+#: as each happens. The gate's document and its `gate_run` line come only once its checks return, so
+#: a gate killed at the step's deadline left no phase at all; its watcher (`adapters.GateWatch`)
+#: reads these instead (2026-12-24: a draft reported gate time with zero phase seconds).
+GATE_PHASE = re.compile(
+    r"praxis-gate: phase ({}) (started|[0-9]+(?:\.[0-9]+)?)".format("|".join(GATE_PHASES)))
+
 #: The environment variable that carries a step's end to its adapter: the wall-clock epoch at which
 #: the runner kills it, set once by the runner (`run.CommandAdapters.command`), since monotonic time
 #: does not cross processes. The adapter cuts every child before it (TEARDOWN_SECONDS).
 STEP_END = "PRAXIS_STEP_END"
+#: The environment variable that carries a draft step's grace to its adapter: seconds past STEP_END
+#: at which the runner's kill falls, granted back to the draft only for time its landing gate spent
+#: waiting for a host permit (`adapters.GitAdapters.extend`). A queued gate is not the drafter's
+#: time (2026-12-24: four drafts ran the whole step and the journal could not say how much of it
+#: went to the model, the permit queue or the gate). Absent, there is none.
+STEP_GRACE = "PRAXIS_STEP_GRACE"
+#: The longest any adapter step runs, its grace included: the runner kills it by then, so no call
+#: made inside one outlives it. A receipt that never recorded its end is settled after this
+#: (`ledger.OWN_CALLS`).
+STEP_SECONDS_MAX = 3600
+#: The environment variable through which the draft step asks its landing gate for the generated
+#: files its run regenerates (`gate.GateRunner.regenerated`): the directory to write them under. An
+#: environment variable, not an argument, so an operator's own gate command and a drafter running
+#: the gate line it was told never see it.
+REGENERATED = "PRAXIS_REGENERATED"
+#: The environment variable that carries a landing gate run's id from the step that starts it to
+#: the gate: its `test_gate_runs` row and its one `gate_run` line both carry it, so a gate killed
+#: at the step's deadline, which writes neither, leaves the step to write both under the same id
+#: (`adapters.GitAdapters.killed_gate`), and two gates in one step never share one. 2026-12-24: a
+#: killed gate's line carried the draft step's id and joined no gate-run record.
+GATE_RUN_ID = "PRAXIS_GATE_RUN_ID"
 #: Seconds of a draft step kept for the adapter's closing work (commit, gate, push) after the
 #: draft deadline, and before the runner's kill (STEP_END) at which every child is cut so the
 #: adapter still writes its answer and exits. Each is at most its share of a short step
@@ -278,7 +323,7 @@ class GateNotStarted(RuntimeError):
 #: The steps whose native adapter calls the GitHub API (`adapters.GitAdapters.github_transport`),
 #: and so the only steps the runner hands the configured GitHub token: a model step never gets it.
 #: tests/test_runner.py checks this set against the adapter's own source.
-GITHUB_STEPS = frozenset({"land", "state", "file", "redesign"})
+GITHUB_STEPS = frozenset({"land", "state", "file"})
 
 
 def release_tools() -> tuple[dict[str, Path], list[str]]:
@@ -385,11 +430,14 @@ def runner_fault(exc: BaseException) -> bool:
     the request's. A model route the router could not resolve, that could not be reached at all
     (`RouteUnavailable`, raised at the transport, `chat.read`), or whose provider answered with a
     server error, a rate limit or a refusal of the key (`provider_unavailable`), is the runner's, as
-    is any other `RunnerUnavailable`. Decided by where it failed, never by model text."""
+    is any other `RunnerUnavailable`. So is a landing gate that could not run for a host or network
+    fault (`records.HOST_FAULT_GATE_CODES`: the package index unreachable), by the gate's typed reason
+    code. Decided by where it failed, never by model text."""
     if github_outage(exc) is not None or isinstance(exc, RunnerUnavailable):
         return True
     if isinstance(exc, CommandFailed):
-        return exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail
+        return exc.reason_code in HOST_FAULT_GATE_CODES or (
+            exc.program == "git" and exc.credential is None and REMOTE_REJECTED not in exc.detail)
     return isinstance(exc, OSError) and not isinstance(exc, urllib.error.URLError)
 
 
@@ -421,34 +469,46 @@ def configured_slots(counts: object, *, max_per_lane: int) -> list[str]:
     return [lane for lane, count in cast(dict[str, int], counts).items() for _ in range(count)]
 
 
-def seconds_until_tick(now: float, tick_seconds: float) -> float:
-    """Seconds until the next boundary on the shared tick grid."""
-    return tick_seconds - now % tick_seconds
-
-
 def wake_workers(
     processes: Mapping[int, WorkerProcess], lanes: Mapping[int, str], *,
-    ready: bool, agent_jobs: bool, agent_lanes: Collection[str], drafts: Callable[[str], bool],
+    ready: bool, agent_jobs: bool, awaiting_github: bool, agent_lanes: Collection[str],
+    drafts: Callable[[str], bool], every: bool = False,
 ) -> int:
-    """Signal eligible running slots only when intake found work."""
-    if not ready and not agent_jobs:
-        return 0
+    """Signal the running slots intake left work for: every eligible slot when an item is claimable
+    (`ready`) or an agent job is queued, and every slot on an idle tick that reached the ledger
+    (`every`: an idle slot rests until woken, so this is its one fallback pass). A pull request
+    awaiting GitHub needs one pass only, since any slot's pass settles every one of them
+    (`Runner.reconcile`): when no slot was woken for work, it wakes the lowest-numbered running
+    slot, never every slot."""
     woken = 0
     for slot, process in processes.items():
         lane = lanes.get(slot, "")
-        if process.poll() is not None or (not ready and lane not in agent_lanes):
+        if process.poll() is not None:
+            continue
+        if every:
+            woken += signalled(process)
+            continue
+        if not (ready or (agent_jobs and lane in agent_lanes)):
             continue
         try:
             eligible = drafts(lane)
         except Exception:  # noqa: BLE001 - The worker will resolve its order before claiming.
             eligible = True
         if eligible:
-            try:
-                process.send_signal(signal.SIGUSR1)
-            except (OSError, ValueError):
-                continue  # A worker that exited between poll and signal will be restarted.
-            woken += 1
+            woken += signalled(process)
+    if awaiting_github and not woken:
+        woken = next((1 for _, process in sorted(processes.items())
+                      if process.poll() is None and signalled(process)), 0)
     return woken
+
+
+def signalled(process: WorkerProcess) -> bool:
+    """Wake one slot (SIGUSR1); False when it exited between poll and signal (it is restarted)."""
+    try:
+        process.send_signal(signal.SIGUSR1)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def start_workers(
@@ -524,11 +584,12 @@ def memory_room(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/
         return 0
 
 
-#: How long a slot rests after each pass outcome: None waits for a wake, at the latest the next
-#: tick boundary, so an idle slot never contacts the ledger on a rhythm of its own; a number is a
-#: fixed pause (a setup hold, or a cooldown after an error).
+#: How long a slot rests after each pass outcome: None waits for serve's wake, so an idle slot never
+#: contacts the ledger on a rhythm of its own; a number is a fixed pause (a setup hold, a cooldown
+#: after an error, or a rest while the host's gate permits stay taken, so a slot does not claim
+#: straight into the same queue).
 PAUSES: dict[str, float | None] = {"idle": None, "disabled": None, "budget_stop": None,
-                                   "setup_hold": 900.0, "error": 60.0}
+                                   "setup_hold": 900.0, "error": 60.0, "gate_busy": 300.0}
 
 
 #: A pass's outcome and when GitHub said to call again (epoch seconds), after a pass it rate-limited.
@@ -573,3 +634,69 @@ def work(cycle: Callable[[], str | Rested], *, lane: str, stop: Callable[[], boo
             rest = max(rest or 0.0, until - clock())
         if outcome in PAUSES or until is not None:
             wait(rest)
+
+
+#: Where Linux names this machine and this boot, and each process's start time (`proc(5)`).
+MACHINE_ID, BOOT_ID, PROC = Path("/etc/machine-id"), Path("/proc/sys/kernel/random/boot_id"), Path("/proc")
+
+
+def _started(pid: int, proc: Path = PROC) -> str | None:
+    """A process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), or None when no
+    such process runs or its stat is unreadable. With the boot, it tells a pid's process from any
+    later one that reuses the number."""
+    try:
+        stat = (proc / str(pid) / "stat").read_text()
+    except OSError:
+        return None
+    fields = stat[stat.rfind(")") + 2:].split()
+    return fields[19] if len(fields) > 19 and fields[19].isdigit() else None
+
+
+def process_identity(pid: int | None = None, *, machine: Path = MACHINE_ID, boot: Path = BOOT_ID,
+                     proc: Path = PROC) -> str:
+    """`<machine id>:<boot id>:<pid>:<start time>` of process `pid` (this one by default), the
+    holder a claim records (`Ledger.claim`), or "" where any part is unreadable: such a claim is
+    never judged gone (`identity_alive`) and waits for its lease, as every claim did before."""
+    pid = os.getpid() if pid is None else pid
+    try:
+        parts = [machine.read_text().strip(), boot.read_text().strip(), str(pid), _started(pid, proc)]
+    except OSError:
+        return ""
+    return ":".join(cast(list[str], parts)) if all(parts) else ""
+
+
+def identity_alive(identity: str, *, machine: Path = MACHINE_ID, boot: Path = BOOT_ID,
+                   proc: Path = PROC) -> bool | None:
+    """Whether the process `identity` (`process_identity`) still runs: False only when provably
+    gone, on this machine (another boot, or no process with that pid and start time now); None when
+    it cannot be known here (another machine, an unreadable or empty identity), never gone."""
+    held = identity.split(":")
+    if len(held) != 4 or not held[2].isdigit():
+        return None
+    try:
+        here, now = machine.read_text().strip(), boot.read_text().strip()
+    except OSError:
+        return None
+    if not here or held[0] != here:
+        return None
+    return held[1] == now and _started(int(held[2]), proc) == held[3]
+
+
+def phase_line(name: str, seconds: float | None = None) -> str:
+    """Pure. A GATE_PHASE line: `name` started, or ended after `seconds`."""
+    return f"praxis-gate: phase {name} {'started' if seconds is None else f'{seconds:.3f}'}"
+
+
+def gate_run_fields(outcome: str, phases: Mapping[str, object], *, run_s: float, wait_s: float,
+                    timed_out: str = "") -> str:
+    """Pure. A gate run's one `gate_run` line: its outcome, each phase's seconds (`<name>_s` in
+    `phases`, `-` for one that did not run), its run's seconds and its permit wait, in the
+    `key=value` form of the draft step's line (`credit_tools.StepTimes.fields`). A run killed at
+    the deadline names the phase it was in (`timed_out`), whose seconds are those it had run."""
+
+    def shown(value: object) -> str:
+        return f"{value:.1f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "-"
+    return " ".join([f"outcome={outcome}",
+                     *(f"{name}_s={shown(phases.get(f'{name}_s'))}" for name in GATE_PHASES),
+                     f"run_s={run_s:.1f}", f"wait_s={wait_s:.1f}",
+                     *([f"timed_out={timed_out}"] if timed_out else [])])

@@ -50,6 +50,16 @@ def spend_meter(line: SpendLine, spent_usd: object, observed_at: object, start: 
             "period_start": start.isoformat(), "period_end": end.isoformat(), "observed_at": observed_at}
 
 
+def unpriced_call_usd(meter: Mapping[str, Any]) -> float | None:
+    """What an own call whose receipt has neither cost nor bound counts at (`ledger.OWN_CALLS`'s
+    fallback): the meter's next-call bound, the smallest call its route can make, which the budget
+    adapter sets (`adapters.GitAdapters.budget`). Admission (`Ledger.spend`) and the measurement pass
+    (`metrics.budget_used`, from the figure admission recorded) both read it here. None when the
+    meter carries none: such a call's spend is then unknown."""
+    value: object = meter.get("next_call_usd")
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
 def own_calls_since(meter: Mapping[str, Any]) -> datetime:
     """The settle watermark of a dollar meter's own calls: every own call in the period that had not
     settled by it adds to the reading (`ledger.OWN_CALLS`). A provider's reading (a bill or a rollup)

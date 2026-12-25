@@ -5,13 +5,14 @@ import http.client
 import io
 import json
 import socket
+import sys
 import urllib.error
 import urllib.request
 from email.message import Message
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace, TracebackType
-from typing import Any, Self, cast
+from typing import Any, ClassVar, Self, cast
 
 import pytest
 from adapter_support import Repository, git, payload
@@ -24,9 +25,10 @@ from test_runner_ledger import ledger as ledger
 from praxis.adapters import RESOLVER_CREDENTIAL_ENV, RESOLVER_URL_ENV, GitAdapters
 from praxis.chat import CREDIT_EXHAUSTED, ROUTED, CreditClosed, router_key
 from praxis.ledger import RUNNER_FAILED, Ledger
+from praxis.models import table
 from praxis.process import CommandFailed, RouteUnavailable, runner_fault
 from praxis.records import Refused
-from praxis.run import Runner
+from praxis.run import CREDIT_REST, REVIEW_FAULT_LIMIT, Runner
 from praxis.telemetry import drain
 
 #: The operator's router address and credential name, as its configuration names them.
@@ -61,10 +63,8 @@ def routed(adapter: GitAdapters, monkeypatch: pytest.MonkeyPatch, route: dict[st
     adapter.config["router"] = (router if router is not None
                                 else {"base_url": BASE, "credential_secret": SECRET})
 
-    def key(name: str, base_url: str) -> str | None:
-        return KEY if name == SECRET and base_url == BASE else None
-
-    adapter.router_key = key
+    monkeypatch.setitem(sys.modules, "krepis.router", SimpleNamespace(  # The host extra.
+        resolve_router_credential={SECRET: KEY}.get))
     original = adapter.command
 
     def command(argv: list[str], cwd: Path, text: str = "", **kwargs: Any) -> str:
@@ -127,8 +127,8 @@ def test_a_routed_chat_target_is_called_through_the_router_not_refused(
 ) -> None:
     """The resolver is given the operator's router address and credential name, so it admits the
     router's own route; the call goes there with Praxis's router key, and its cost (cached prompt
-    tokens at the cache-read price) is recorded on the call's receipt exactly as a loopback egress
-    call's is, where the spend meter reads it."""
+    tokens at the cache-read price) is recorded on the call's receipt, where the
+    spend meter reads it."""
     adapter, _, _ = repository
     resolved: list[dict[str, str]] = []
     routed(adapter, monkeypatch, ROUTE, resolved=resolved)
@@ -258,6 +258,61 @@ def test_a_prepaid_row_has_no_line_and_a_spent_balance_closes_it(
     assert len(sent) == 1
 
 
+def test_a_prepaid_reviewer_whose_balance_is_spent_is_a_budget_stop_never_a_review_fault(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger,
+) -> None:
+    """A spent balance stopped the lane at a draft, but at a review it was counted as a review fault:
+    three in a row parked the item when that reviewer was its only cross-family one, and admission
+    kept offering it. At a review it is the same budget stop: the item returns to ready uncounted
+    with its pushed draft, and admission passes the reviewer over until the rest after its refused
+    call, which its receipt records; then the next call is the probe."""
+    adapter, tree, _ = repository
+    routed(adapter, monkeypatch, ROUTE)
+    adapter.models[LANE] = {**MODELS["gemini"], "meter": "prepaid"}  # reviews only
+    spent = ('litellm.BadRequestError: AnthropicException - {"error": {"message": '
+             '"Your credit balance is too low to access the Anthropic API."}}')
+    answering(monkeypatch, [], HTTPStatus.BAD_REQUEST, {"error": {"message": spent, "code": "400"}})
+
+    class Spent(Adapters):
+        resumed: ClassVar[list[object]] = []
+
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "draft":
+                self.resumed.append(payload.get("review_retry"))
+            if step != "review":
+                return super().invoke(step, payload)
+            self.effects.append(step)
+            refused, _, _ = adapter.ask(payload["reviewer"], tree, "review", payload, payload["head"])
+            assert isinstance(refused, Refused) and refused.code == "credit_closed"
+            return {"head": payload["head"], "family": "google", "invalid_verdict": refused.model_dump()}
+
+    ledger.admit(issue(complexity="mid"))  # Reviewed before it may land.
+    adapters = Spent()
+    runner = Runner(ledger, adapters, lease_seconds=60, admission=READY,
+                    models=table({"codex": MODELS["codex"], LANE: adapter.models[LANE]}),
+                    trace_spool=Path(adapter.config["trace_spool"]))
+    assert runner.once() == "budget_stop"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["holder"], row["chain_error"]) == ("ready", "", False)
+    assert row["reason"].startswith(f"credit closed at review: {LANE}: credit_closed: HTTP 400")
+    retry = row["history"][-1]["review_retry"]
+    assert (retry["faults"], retry["host_faults"], retry["branch"]) == (0, 0, "work/example")
+    for _ in range(REVIEW_FAULT_LIMIT):  # Passed over: never claimed, drafted or parked.
+        assert runner.once() == "budget_stop"
+    assert adapters.effects.count("draft") == 1 and adapters.effects.count("review") == 1
+    assert ledger.get("example/project", 1)["stage"] == "ready"
+    selection = ledger.execute(
+        "SELECT budget_metrics->'selection' AS s FROM praxis.sweep_day ORDER BY day DESC LIMIT 1")[0]["s"]
+    assert selection["refusals"][LANE].startswith("credit closed: its provider refused a call for payment")
+    # After the rest the reviewer is asked again, of the kept draft: no new draft.
+    ledger.execute("UPDATE nousergon.llm_trace_v1 SET started_at=started_at-%s", (CREDIT_REST,))
+    assert runner.once() == "budget_stop"
+    assert adapters.effects.count("review") == 2 and adapters.resumed == [None, retry]
+    claim = ledger.claim(60)
+    assert claim is not None and not claim.failures and not claim.review_failures
+    assert not claim.runner_faults and claim.review_retry is not None and claim.review_retry["faults"] == 0
+
+
 def test_a_model_that_caches_on_request_is_asked_priced_and_answers_by_the_forced_tool(
     repository: Repository, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -292,12 +347,14 @@ def test_the_loopback_router_gets_its_own_key_and_the_edge_the_credential(
     def made(token: str) -> str:
         return "made-from-" + token
 
-    modules = {"krepis.router": SimpleNamespace(resolve_router_credential={SECRET: KEY}.get),
-               "krepis.edge_keys": SimpleNamespace(key_of=made)}
-    monkeypatch.setattr("praxis.chat.importlib.import_module", modules.__getitem__)
+    values = {SECRET: KEY, "TORN": "two words"}
+    monkeypatch.setitem(sys.modules, "krepis.router", SimpleNamespace(resolve_router_credential=values.get))
+    monkeypatch.setitem(sys.modules, "krepis.edge_keys", SimpleNamespace(key_of=made))
     assert router_key(SECRET, BASE) == KEY
     assert router_key(SECRET, "http://127.0.0.1:4000") == "made-from-" + KEY
-    assert router_key("UNSET", "http://127.0.0.1:4000") is None
+    for name in ("UNSET", "TORN"):
+        with pytest.raises(RouteUnavailable, match=f"^no value for the router credential {name}$"):
+            router_key(name, BASE)
 
 
 def test_a_resolver_that_cannot_reach_the_router_holds_the_lane_and_never_fails_the_item(
@@ -332,7 +389,7 @@ def test_a_resolver_that_cannot_reach_the_router_holds_the_lane_and_never_fails_
      "router did not resolve a target that it serves itself"),
     ({**ROUTE, "cache_pricing": {}}, None, "chat route carries no complete registry price"),
     (ROUTE, {"base_url": BASE, "credential_secret": "UNSET_CREDENTIAL"},
-     "no value for the configured router credential"),
+     "no value for the router credential UNSET_CREDENTIAL"),
     ({"raise": CommandFailed("python3", 1, "credential unreadable")}, None,
      "router could not resolve the chat target"),
 ])

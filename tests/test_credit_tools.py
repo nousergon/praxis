@@ -120,8 +120,7 @@ def test_declared_symlink_cannot_edit_undeclared_file_inside_tree(tmp_path: Path
 
 
 def test_each_turn_goes_back_to_the_router_unchanged(tmp_path: Path) -> None:
-    # Field filtering and refusal of unfunded blocks are the router's (krepis credit_messages):
-    # the loop hands the router each answer's content as returned.
+    # The loop hands the client each answer's content as returned.
     from praxis.credit_tools import draft
     (tmp_path / "example.py").write_text("before")
     turn: list[dict[str, Any]] = [

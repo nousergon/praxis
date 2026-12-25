@@ -1,4 +1,5 @@
 """Retry and fix briefs: refused drafts, their cited lines, and what a public-only model may read."""
+import json
 import os
 import re
 import subprocess
@@ -8,7 +9,18 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
-from adapter_support import BOX, GREEN, GREEN_DOCUMENT, Repository, git, payload, public_only
+from adapter_support import (
+    BOX,
+    CHANGED,
+    GREEN,
+    GREEN_DOCUMENT,
+    Repository,
+    drafting,
+    event_rows,
+    git,
+    payload,
+    public_only,
+)
 from adapter_support import no_gate as _no_gate
 from adapter_support import repository as repository
 from adapter_support import stub_client as _stub_client
@@ -68,7 +80,7 @@ def test_the_gate_line_names_the_command_never_where_the_operator_installed_it(
         del timeout
         told.append(prompt)
         Path(tree, "example.txt").write_text("after\n")
-        return "", {}
+        return "\n".join(json.dumps(row) for row in event_rows(CHANGED)), {}
 
     monkeypatch.setattr(adapter, "native_call", fake_native_call)
     assert SHA.fullmatch(adapter.invoke("draft", p)["head"])
@@ -95,8 +107,8 @@ def test_a_review_prompt_carrying_an_operator_box_path_is_refused_for_a_public_o
     adapter, _, _ = repository
     p = public_only(adapter)
     adapter.models["codex"]["visibility"] = ["public", "private"]
-    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
-        f"from pathlib import Path; Path('example.txt').write_text('{BOX}\\n')"]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        f"from pathlib import Path; Path('example.txt').write_text('{BOX}\\n')")
     p.update(adapter.invoke("draft", p))
     adapter.models["codex"]["visibility"] = ["public"]
     with pytest.raises(ValueError, match="a public-only model may not read this issue: private: "
@@ -275,7 +287,9 @@ def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_th
             return {"stop_reason": "tool_use", "content": [
                 {"type": "tool_use", "id": f"w{n}", "name": "write_file",
                  "input": {"path": path, "content": text}} for n, (path, text) in enumerate(files.items())]}
-        return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "nothing to change"}]}
+        # The first draft answers the rubric for its patch; the later ones change nothing.
+        text = CHANGED if len(first) == 1 else "nothing to change"
+        return {"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}
 
     _stub_client(adapter, monkeypatch, handle)
     item = Issue(repo="example/project", issue=1, files=sorted(files), checks=["python -m pytest"],

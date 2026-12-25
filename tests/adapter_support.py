@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from nousergon_lib.pr_rubric import IDS
 from test_runner import MODELS
 
 from praxis.adapters import (
@@ -19,6 +20,23 @@ from praxis.github import GitHubError
 from praxis.records import GatePassed
 
 Repository = tuple[GitAdapters, Path, Path]
+
+#: A drafter's change answer with every review rubric line answered (`records.ChangeAnswer`).
+RUBRIC: dict[str, dict[str, str]] = {
+    name: {"status": "met", "evidence": f"tests/test_example.py checks line {name}"} for name in IDS}
+CHANGED = json.dumps({"action": "change", "rubric": RUBRIC})
+
+
+def event_rows(text: str) -> list[dict[str, Any]]:
+    """A completed CLI event stream whose final answer is `text`."""
+    return [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+            {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}]
+
+
+def drafting(code: str, answer: str = CHANGED) -> list[str]:
+    """A CLI drafter that runs `code` in its worktree, then ends its event stream with `answer`."""
+    return [sys.executable, "-c",
+            code + "\nimport json; [print(json.dumps(r)) for r in " + repr(event_rows(answer)) + "]"]
 
 
 #: Where the operator's router answers in the tests, and a priced target that it serves.
@@ -61,7 +79,8 @@ def verdict_reply(answer: dict[str, Any]) -> dict[str, Any]:
         {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]}
 
 
-def no_gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path) -> GatePassed:
+def no_gate(_repo: str, _route: dict[str, Any], _base: str, _head: str, _tree: Path,
+            regenerated: Path | None = None) -> GatePassed:
     return GatePassed(outcome="green", steps=["tests"])
 
 
@@ -246,13 +265,14 @@ def repository(tmp_path: Path) -> Repository:
     git(repo, "push", "origin", "main:stage")
     config: dict[str, Any] = {
         "repositories": {"example/project": str(repo)}, "worktrees": str(tmp_path / "worktrees"),
-        "models": {**MODELS, "codex": {**MODELS["codex"], "draft_argv": [sys.executable, "-c",
-                   "from pathlib import Path; Path('example.txt').write_text('after\\n')"]}},
+        "models": {**MODELS, "codex": {**MODELS["codex"], "draft_argv": drafting(
+                   "from pathlib import Path; Path('example.txt').write_text('after\\n')")}},
         "routes": {"example/project": {"base": "stage", "target": "stage",
                                        "check": [sys.executable, "-c", GREEN]}},
         "budget_command": [sys.executable, "-c", 'print(\'{"allowed": true}\')'],
         "timeout_seconds": 20, "step_seconds": 600,
         "trace_spool": str(tmp_path / "traces"),
+        "gate_runs_spool": str(tmp_path / "gate-runs"),
         "github": {"login": OWN},
         "policy_command": [sys.executable, "-c",
                            "import json,sys; p=json.load(sys.stdin); "
@@ -294,14 +314,12 @@ WRITE: dict[str, Any] = {
 }
 
 
-FINISH: dict[str, Any] = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}
+FINISH: dict[str, Any] = {"stop_reason": "end_turn", "content": [{"type": "text", "text": CHANGED}]}
 
 
 def events(text: str) -> list[str]:
     """A CLI drafter's event stream whose final answer is `text`."""
-    rows = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
-            {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}]
-    return [sys.executable, "-c", "import json; [print(json.dumps(r)) for r in " + repr(rows) + "]"]
+    return drafting("", text)
 
 
 CLOSE_TOOL = [sys.executable, "-c", "import json, sys; from pathlib import Path; "

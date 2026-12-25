@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import tomllib
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, get_args
@@ -87,6 +88,102 @@ def argv(value: object) -> bool:
     return _is_list(value) and bool(value) and all(isinstance(a, str) and a for a in value)
 
 
+def _key_names(value: object) -> bool:
+    """Environment variable names to router credential names."""
+    return _is_dict(value) and bool(value) and all(
+        isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", name)
+        for pair in value.items() for name in pair)
+
+
+#: The Codex CLI's own environment policy for every command its model runs, shell tools and hooks alike
+#: (`shell_environment_policy`, codex-rs `protocol::shell_environment::populate_env`): what each
+#: `inherit` keeps on Unix, and its default name patterns, applied only with
+#: `ignore_default_excludes = false`. Codex matches names ignoring case, with `*` and `?` wildcards.
+CORE_ENVIRONMENT = frozenset({"PATH", "SHELL", "TMPDIR", "TEMP", "TMP", "HOME", "LANG", "LC_ALL",
+                              "LC_CTYPE", "LOGNAME", "USER"})
+DEFAULT_EXCLUDES = ("*KEY*", "*SECRET*", "*TOKEN*")
+POLICY = "shell_environment_policy"
+
+
+def _config_values(argv: Sequence[str]) -> list[str]:
+    """An agent command's `-c`/`--config` values in order (`-c V`, `-cV`, `--config V`, `--config=V`)."""
+    values: list[str] = []
+    taking = False
+    for arg in argv:
+        if taking:
+            values.append(arg)
+        elif arg.startswith("--config="):
+            values.append(arg.removeprefix("--config="))
+        elif arg.startswith("-c") and arg != "-c":
+            values.append(arg[2:])
+        taking = arg in ("-c", "--config")
+    return values
+
+
+def environment_policy(argv: Sequence[str]) -> dict[str, Any]:
+    """The `shell_environment_policy` table an agent command's own overrides build, as the Codex CLI
+    applies them: in order, a later one winning, a dotted key setting into its table, and a value TOML
+    cannot read taken as its text."""
+    root: dict[str, Any] = {}
+    for raw in _config_values(argv):
+        key, equals, text = raw.partition("=")
+        path = key.strip().split(".")
+        if not equals or path[0] != POLICY:
+            continue
+        try:
+            value: object = tomllib.loads("v = " + text.strip())["v"]
+        except tomllib.TOMLDecodeError:
+            value = text.strip().strip("\"'")
+        node = root
+        for part in path[:-1]:
+            if not _is_dict(node.get(part)):
+                node[part] = {}
+            node = node[part]
+        node[path[-1]] = value
+    policy = root.get(POLICY)
+    return {str(k): v for k, v in policy.items()} if _is_dict(policy) else {}
+
+
+def _names(patterns: object, name: str) -> bool:
+    """Whether a Codex pattern list matches `name`: ignoring case, `*` and `?` its only wildcards."""
+    return _is_list(patterns) and any(
+        isinstance(p, str) and re.fullmatch(
+            "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in p.upper()), name)
+        for p in patterns)
+
+
+def _patterns(listed: object, filters: Mapping[object, object], action: str) -> list[object]:
+    """One action's patterns: the legacy list's and the `filters` table's."""
+    return [*(listed if _is_list(listed) else []), *(p for p, how in filters.items() if how == action)]
+
+
+def hides(argv: Sequence[str], variable: str) -> bool:
+    """Whether an agent command's own arguments set the Codex CLI's environment policy so that no
+    command its model runs inherits `variable`. Anything else, including a policy the arguments do
+    not state or cannot be read, is exposure: the policy in an operator's config file is not seen."""
+    policy, name = environment_policy(argv), variable.upper()
+    setting, filters = policy.get("set", {}), policy.get("filters", {})
+    if not _is_dict(setting) or not _is_dict(filters) or any(str(k).upper() == name for k in setting):
+        return False  # `set` is applied after every exclude, so it would put the key back.
+    exclude, include = (_patterns(policy.get(key), filters, action)
+                        for key, action in (("exclude", "exclude"), ("include_only", "include")))
+    return ((policy.get("inherit") in ("core", "none") and name not in CORE_ENVIRONMENT)
+            or _names(exclude, name)
+            or (policy.get("ignore_default_excludes") is False and _names(list(DEFAULT_EXCLUDES), name))
+            or (bool(include) and not _names(include, name)))
+
+
+def exposed(name: str, spec: Mapping[Any, Any]) -> str:
+    """Why a `cli` row's `router_key_env` would reach the commands its model runs, or "": each of its
+    agent commands must hide each variable by the CLI's own environment policy (`hides`)."""
+    for key in ("draft_argv", "review_argv"):
+        for variable in spec.get("router_key_env", {}) if argv(spec.get(key)) else ():
+            if not hides(spec[key], variable):
+                return (f"model {name}: router key {variable} reaches the commands its model runs; "
+                        f"{key} sets no {POLICY} that hides it")
+    return ""
+
+
 def check(name: str, spec: object, scope: LaneScope | None = None) -> dict[str, Any]:
     """One validated model row. Anything missing or unknown refuses the whole table. A `scope` the
     caller already validated (a work policy lane) replaces the row's own and is not validated again."""
@@ -110,6 +207,7 @@ def check(name: str, spec: object, scope: LaneScope | None = None) -> dict[str, 
         transport == "cli" and bool(spec.get("draft")) and not argv(spec.get("draft_argv")),
         "thinking" in spec and (transport != "chat" or not isinstance(thinking, str)
                                 or not THINKING_LEVEL.fullmatch(thinking)),
+        "router_key_env" in spec and (transport != "cli" or not _key_names(spec["router_key_env"])),
         # Replaced by `thinking`; a row still naming it would otherwise run with its cap dropped.
         "reasoning_effort" in spec,
         meter == "spend" and "daily_usd" in spec and (not isinstance(daily, (int, float))
@@ -118,6 +216,8 @@ def check(name: str, spec: object, scope: LaneScope | None = None) -> dict[str, 
     ]
     if any(problems):
         raise ValueError(f"model {name}: invalid or incomplete row")
+    if why := exposed(name, spec):
+        raise ValueError(why)
     return {"draft": [], "decline": [], "review_first": [], "prompt": "stdin", "output": "events",
             "meter_key": name,
             **{str(k): v for k, v in spec.items()}}

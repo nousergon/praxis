@@ -15,13 +15,19 @@ operator-owned settings:
 | --- | --- |
 | `router_context` | Resolver execution context |
 | `interfaces.router_registry` | The host configuration's absolute path to the registry file the router itself runs from, passed only to the resolver; qualification refuses a path that is not a file. There is no default |
-| `router.base_url`, `router.credential_secret` | Optional, for a routed `chat` target: the router's OpenAI-compatible base address (HTTPS, or HTTP to this host's loopback) and the name of Praxis's own router credential (an identifier). Both are given to the resolver (`KREPIS_LITELLM_PROXY_URL`, `KREPIS_ROUTER_CREDENTIAL_SECRET`), and the key is read by the router's own credential reader when a client is built. The HTTPS edge gets the credential itself; this host's loopback, which has no edge in front, gets the router key made from it (`krepis.edge_keys.key_of`) |
+| `router.base_url`, `router.credential_secret` | Needed by a `chat` row and by `router_key_env`: the router's OpenAI-compatible base address (HTTPS, or HTTP to this host's loopback) and the name of Praxis's own router credential (an identifier). Both are given to the resolver (`KREPIS_LITELLM_PROXY_URL`, `KREPIS_ROUTER_CREDENTIAL_SECRET`), and the key is read by the router's own credential reader when a client is built. The HTTPS edge gets the credential itself; this host's loopback, which has no edge in front, gets the router key made from it (`krepis.edge_keys.key_of`) |
 | `trace_spool` | Durable writable directory shared by adapters and runner |
 
 There is no turn, token, per-run or per-day spend line beyond the row's own `meter`. A draft loop
-ends when the model finishes with the landing gate green, or at the step's command timeout
-(`command_timeout_seconds`, less the runner's closing minute), when the needs_fix reason names the
-checks that were still red.
+ends when the model finishes with the landing gate green, or at the step's
+command timeout (`command_timeout_seconds`, less the runner's closing minute), when the needs_fix
+reason names the checks that were still red and where the step's time went (`credit_tools.StepTimes`,
+also logged as one `draft_step` line). Two runaway backstops also end it, each named in its reason:
+`adapters.draft_call_backstop` model calls (default 250), and the same tool call with the same
+arguments five times in a row. A landing gate that never starts (its host's permits stay taken)
+ends the step at once as `gate_busy`: uncounted, the item back to ready, its draft kept under a
+local ref for the next claim to resume. The draft step's kill waits a grace past its end, so a
+gate's permit wait is not charged to the drafter.
 
 The client provides bounded file reads, edits and `run_checks`, which runs the
 repository route's own `check` command, the landing gate, on the draft as it stands: the runner
@@ -61,6 +67,7 @@ code. Adding a model is a row plus its name in an order, and nothing else:
 | `review_first` | Item marks this model is the first reviewer of (e.g. `red_line`), ahead of the reversed drafting order |
 | `meter` | `pace` (usage meter with a daily allowance, read from `meter_key`), `spend` (dollar line per period from `meter_key`, spent by every `spend` row with that `meter_key` together, plus `daily_usd`, this model's own daily line; without it the daily line is the period line over the period's days), `prepaid` (no line here: the provider refuses once the balance is spent) |
 | `draft_argv`, `review_argv`, `prompt`, `output` | `cli`: the commands, the prompt on `stdin` or as the last `arg`, and an `events` stream or one `result` object |
+| `router_key_env` | `cli`, optional: an environment variable for the agent command and the router credential whose key it holds (`{ROUTER_KEY: MY_CREDENTIAL}`), for a command that calls the router at `router.base_url` itself; the key is the one that address takes, and a configuration without `router` is refused. The command inherits the variable, so each of its `draft_argv` and `review_argv` must hide it from the commands its model runs by the Codex CLI's own environment policy, stated in its arguments (`-c shell_environment_policy.inherit=core`, or an `exclude` naming it); otherwise the table is refused. A policy only in the agent's config file is not seen and does not count. Without a value the command does not start |
 | `target`, `max_tokens`, `provider` | `chat`: the router's name for the model, the output parameter and, optionally, who serves it |
 | `uncapped_until` | `spend`, optional: an ISO time with a zone. Before it, neither dollar line (the period line nor `daily_usd`) stops the model and a step holds no headroom; every call is still priced and recorded, and an unknown, stale or malformed meter still stops it. At it, both lines apply again with no edit, so a trial without a cap ends on its own |
 | `thinking` | `chat`, optional: a thinking level the target model declares in the router's registry (for example `low`). The router checks it and returns the request fields it sends; a route that does not echo the level refuses the client |
@@ -76,7 +83,7 @@ What a refusal means:
 
 | Answer | Meaning | What follows |
 | --- | --- | --- |
-| 402; a 429 with the provider code `credit_balance_exhausted` or `insufficient_quota`; Anthropic's 400 for a spent balance or limit | the balance is spent | the item returns to ready uncounted and the lane stops at its budget (`budget_stop`) |
+| 402; a 429 with the provider code `credit_balance_exhausted` or `insufficient_quota`; Anthropic's 400 for a spent balance or limit | the balance is spent | at a draft or a review alike, the item returns to ready uncounted (a pushed draft kept for its review), the lane stops at its budget (`budget_stop`) and never counts a review fault, and admission passes the model over for an hour after the refused call, the call's receipt being the record (`Ledger.credit_closed`); the next call after that is the probe |
 | 401, 403, any other 429, any 5xx; a refused connection; a route the resolver cannot give | the route is away or not ours | the item returns to ready uncounted and the lane rests on a setup hold |
 | a timeout, any other 4xx | the call's own | a counted chain error |
 
@@ -120,8 +127,8 @@ legacy `complexities` setting from operator configuration.
 
 Praxis delegates the complexity decision to `nousergon_lib.review_policy`.
 Items classified as review-free can land on passing checks even with prior review failures.
-For review-required items, exhausting the review-round limit triggers a redesign under a drafter
-waiver as well. Praxis records a waiver as `waived` in `praxis.runs.reviewer` and records the
+For review-required items, exhausting the review-round limit stops the item for a person under a
+drafter waiver as well. Praxis records a waiver as `waived` in `praxis.runs.reviewer` and records the
 complexity and drafter in the review evidence. The authority check still holds red-line merges
 for owner approval. The release workflow uses the shared policy and the merged PR's complexity label.
 

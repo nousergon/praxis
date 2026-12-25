@@ -8,13 +8,16 @@ import socket
 import subprocess
 import sys
 import tarfile
+import urllib.error
+from datetime import UTC, datetime
+from email.message import Message
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from adapter_support import GREEN_DOCUMENT, Repository, payload
+from adapter_support import GREEN_DOCUMENT, Repository, drafting, payload
 from adapter_support import repository as repository
-from test_host import CONFIG, FakeMetrics, run_slot, served, write
+from test_host import CONFIG, FakeMetrics, FakeStateStore, run_slot, served, write
 from test_runner_ledger import DSN, READY
 from test_runner_ledger import ledger as ledger
 from test_spend_hold import MODELS
@@ -22,7 +25,15 @@ from test_spend_hold import MODELS
 from praxis import adapters, gate, host, sandbox
 from praxis import ledger as ledger_module
 from praxis.ledger import Ledger
-from praxis.process import GATE_NOT_STARTED, GATE_STARTED, CommandFailed, GateCouldNotRun, failure_summary
+from praxis.process import (
+    GATE_NOT_STARTED,
+    GATE_STARTED,
+    REGENERATED,
+    CommandFailed,
+    GateCouldNotRun,
+    failure_summary,
+    runner_fault,
+)
 from praxis.records import HOST_CONFIG, GateVerdict
 from praxis.run import Runner
 
@@ -83,11 +94,12 @@ CALC_REPO = {"pyproject.toml": PYPROJECT, "calc.py": CALC, "test_calc.py": TEST_
 
 
 def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, install: int = 0,
-            python: str = f'exec {sys.executable} "$@"') -> Path:
+            python: str = f'exec {sys.executable} "$@"',
+            stderr: str = "error: Failed to fetch: https://pypi.example.invalid/simple/calc/") -> Path:
     """The release's uv, ruff and basedpyright (`process.release_tools`): a uv whose `venv` makes
-    an environment running `python`, whose online `pip install` exits `install`, and which logs each
-    call made outside the sandbox (inside, the log is not mounted); the real ruff and basedpyright.
-    Returns the log."""
+    an environment running `python`, whose online `pip install` exits `install` writing `stderr`,
+    and which logs each call made outside the sandbox (inside, the log is not mounted); the real
+    ruff and basedpyright. Returns the log."""
     bin_dir = tmp_path / "release"
     bin_dir.mkdir()
     log = tmp_path / "uv.log"
@@ -106,7 +118,7 @@ def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, install: int = 0
         "    python.chmod(0o755)\n"
         "    sys.exit(0)\n"
         f"if {install}:\n"
-        "    print('error: Failed to fetch: https://pypi.example.invalid/simple/calc/', file=sys.stderr)\n"
+        f"    print({stderr!r}, file=sys.stderr)\n"
         f"sys.exit({install})\n")
     (bin_dir / "uv").chmod(0o755)
     for tool in ("ruff", "basedpyright"):
@@ -179,11 +191,153 @@ def test_a_gate_environment_failure_holds_the_item_uncounted(
     adapter, checkout, _ = repository
     route = {"check": [sys.executable, "-c", f"import sys; print({out.strip()!r}); sys.exit(2)"]}
     with pytest.raises(GateCouldNotRun) as held:
-        adapter.gate(route, base, "0" * 40, checkout)
+        adapter.gate("example/app", route, base, "0" * 40, checkout)
     reason = f"check: {failure_summary(held.value)}"
     assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
     assert not ledger_module.retry_spent([{"stage": "needs_fix", "reason": reason}] * 3)
     assert [row["verdict"] for row in spooled(tmp_path)] == ["no-verdict"]
+
+
+#: uv 0.11's own output for each failure class, as probed against a local index (a server that never
+#: answers, one answering 503 or 429, a closed port; a missing version, a missing package).
+UV_TIMEOUT = ("error: Request failed after 3 retries in 30.2s\n"
+              "  Caused by: Failed to fetch: `https://pypi.example.invalid/simple/calc/`\n"
+              "  Caused by: error sending request for url (https://pypi.example.invalid/simple/calc/)\n"
+              "  Caused by: operation timed out")
+UV_UNREACHABLE = (
+    UV_TIMEOUT,
+    "error: Failed to fetch: `https://pypi.example.invalid/simple/calc/`\n"
+    "  Caused by: HTTP status server error (503 Service Unavailable) for url (https://pypi.example.invalid/)",
+    "error: Failed to fetch: `https://pypi.example.invalid/simple/calc/`\n"
+    "  Caused by: HTTP status client error (429 Too Many Requests) for url (https://pypi.example.invalid/)",
+    "error: Failed to fetch: `https://pypi.example.invalid/simple/calc/`\n"
+    "  Caused by: error sending request for url (https://pypi.example.invalid/simple/calc/)\n"
+    "  Caused by: client error (Connect)\n  Caused by: tcp connect error\n"
+    "  Caused by: Connection refused (os error 111)",
+)
+UV_UNRESOLVABLE = (
+    "  x No solution found when resolving dependencies:\n"
+    "  `-> Because there is no version of calc-dep==999.0 and you require calc-dep==999.0,\n"
+    "      we can conclude that your requirements are unsatisfiable.",
+    "  x No solution found when resolving dependencies:\n"
+    "  `-> Because calc-dep was not found in the package registry and you require calc-dep,\n"
+    "      we can conclude that your requirements are unsatisfiable.",
+)
+
+
+@needs_bwrap
+def test_a_package_index_timeout_is_a_runner_fault_never_a_stop(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        repository: Repository) -> None:
+    """2026-12-24: an item was parked only because the gate's networked install timed out fetching from
+    the package index. An index that times out, refuses or drops the connection, or answers 5xx or 429
+    is the host's or the network's (`gate.install_failure`, `gate_index_unreachable`): the gate could
+    not run, a runner fault (`process.runner_fault`), uncounted however often it recurs, backed off,
+    and never a finding for the drafter."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch, install=2, stderr=UV_TIMEOUT)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 2
+    out = capsys.readouterr().out
+    document = json.loads(out)
+    assert (document["could_not_run"], document["reason_code"]) == ("tests", "gate_index_unreachable")
+    assert "package index could not be reached" in document["reason"] and "timed out" in document["reason"]
+    adapter, checkout, _ = repository
+    route = {"check": [sys.executable, "-c", f"import sys; print({out.strip()!r}); sys.exit(2)"]}
+    with pytest.raises(GateCouldNotRun) as held:
+        adapter.gate("example/app", route, base, "0" * 40, checkout)
+    assert held.value.reason_code == "gate_index_unreachable" and runner_fault(held.value)
+    reason = f"check: {failure_summary(held.value)}"
+    assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
+    history = [{"stage": "needs_fix", "reason": reason, "at": "2026-12-24T00:00:00+00:00"}] * 3
+    assert not ledger_module.retry_spent(history)
+    hold = ledger_module.backoff(history, datetime(2026, 12, 24, tzinfo=UTC), "", {})
+    assert hold is not None and hold["streak"] == 3
+    for output in UV_UNREACHABLE:
+        found = gate.install_failure(output)
+        assert isinstance(found, gate.GateCouldNotRun) and found.reason_code == "gate_index_unreachable"
+    timed_out = gate.install_failure("", timed_out=True)
+    assert isinstance(timed_out, gate.GateCouldNotRun) and timed_out.reason_code == "gate_index_unreachable"
+    assert all(gate.unreachable(exc) for exc in (
+        TimeoutError(), ConnectionResetError(), urllib.error.URLError(TimeoutError()),
+        urllib.error.HTTPError("https://example.invalid/a.tar.gz", 503, "", Message(), None),
+        urllib.error.HTTPError("https://example.invalid/a.tar.gz", 429, "", Message(), None)))
+    assert not any(gate.unreachable(exc) for exc in (
+        urllib.error.HTTPError("https://example.invalid/a.tar.gz", 404, "", Message(), None),
+        urllib.error.URLError("redirect to a non-https URL refused: 302"), ValueError()))
+
+
+@needs_bwrap
+def test_a_missing_package_version_stays_the_drafts_fault(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A package or version the reachable index does not have, or requirements that conflict, is the
+    draft's (`gate.UNRESOLVABLE`): red, with uv's account for the writer to repair, counted like any
+    red check; never a runner fault the item could retry forever uncounted."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch, install=1, stderr=UV_UNRESOLVABLE[0])
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 1
+    document = emitted(capsys)
+    assert (document["failed_step"], document["failing"]) == ("tests", ["dependency data"])
+    assert "do not resolve" in document["detail"] and "calc-dep==999.0" in document["detail"]
+    for output in UV_UNRESOLVABLE:
+        assert isinstance(gate.install_failure(output), gate.DependencyRefused)
+    other = gate.install_failure("error: uv crashed")
+    assert isinstance(other, gate.GateCouldNotRun) and other.reason_code == "gate_step_failed"
+
+
+#: A pinned source archive dependency at a URL; its pin is never reached when the fetch fails.
+SOURCE_URL = "https://archives.example.invalid/srcdep-0.tar.gz#sha256=" + "0" * 64
+#: How urllib reports a host name that does not resolve: a URLError wrapping the resolver's error.
+UNRESOLVED_HOST = urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+
+
+def with_source(url: str) -> str:
+    return PYPROJECT.replace('version = "0"\n', f'version = "0"\ndependencies = ["srcdep @ {url}"]\n')
+
+
+def no_host(address: str) -> bytes:
+    raise UNRESOLVED_HOST
+
+
+def test_a_draft_declared_source_that_does_not_resolve_is_the_drafters_red_finding(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24 review: a draft that added a pinned source archive on a mistyped host failed its
+    fetch with a URLError, which was read as the host's `gate_index_unreachable`, so the unchanged
+    draft was retried uncounted as a host fault no rerun could fix. A URL the base does not declare
+    is the draft's choice (`gate.fetch_plan`): any failure to fetch it is red for the drafter,
+    counted, with the URL and the error; the error's text decides nothing."""
+    typo = SOURCE_URL.replace("archives.", "archvies.")
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"pyproject.toml": with_source(typo),
+                                                   "calc.py": "def add(a, b):\n    return b + a\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.setattr(gate, "fetch", no_host)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 1
+    document = emitted(capsys)
+    assert (document["failed_step"], document["failing"]) == ("tests", ["dependency data"])
+    assert gate.bare_url(typo) + " " in document["detail"] and "URLError (gaierror)" in document["detail"]
+    # The base's own URL at a changed pin is a URL the draft chose, as is any an archive it chose declares.
+    with pytest.raises(gate.DependencyRefused, match="the draft declares"):
+        gate.fetch_plan({"project": {"name": "calc", "dependencies": [f"srcdep @ {SOURCE_URL[:-1]}1"]}},
+                        tmp_path / "sources", no_host, trusted=frozenset({SOURCE_URL}))
+
+
+def test_an_index_outage_for_a_source_the_base_declares_stays_a_host_fault(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The other half of the rule: a source archive the base itself declares lives on a host the
+    repository chose before the draft, so an outage there, like the operator's package index
+    timing out (`test_a_package_index_timeout_is_a_runner_fault_never_a_stop`), is the host's
+    (`gate_index_unreachable`), a runner fault, never a finding for the drafter."""
+    repo, base = fixture_repo(tmp_path, {**CALC_REPO, "pyproject.toml": with_source(SOURCE_URL)},
+                              {"calc.py": "def add(a, b):\n    return b + a\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.setattr(gate, "fetch", no_host)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 2
+    document = emitted(capsys)
+    assert (document["could_not_run"], document["reason_code"]) == ("tests", "gate_index_unreachable")
+    assert gate.declared(base).sources == frozenset({SOURCE_URL})
 
 
 @needs_bwrap
@@ -422,7 +576,8 @@ def test_a_draft_that_deletes_a_module_its_tests_still_import_is_red(
     monkeypatch.chdir(repo)
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
     document = emitted(capsys)
-    assert document["failing"] == ["pytest"] and "calc" in document["detail"]
+    # basedpyright over the whole project, as the repository's CI runs it, sees the broken import too.
+    assert document["failing"] == ["basedpyright", "pytest"] and "calc" in document["detail"]
 
 
 def test_a_deleted_module_whose_tests_have_another_name_is_still_red(
@@ -436,7 +591,21 @@ def test_a_deleted_module_whose_tests_have_another_name_is_still_red(
     release(tmp_path, monkeypatch)
     monkeypatch.chdir(repo)
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
-    assert emitted(capsys)["failing"] == ["pytest"]
+    assert emitted(capsys)["failing"] == ["basedpyright", "pytest"]
+
+
+@needs_bwrap
+def test_a_changed_module_whose_importing_test_has_another_name_is_red(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24: a draft changed a module's signature; the test importing it, named otherwise, was
+    not selected by name, so the gate ran no test and was green where the repository's CI was red."""
+    files = {**{k: v for k, v in CALC_REPO.items() if k != "test_calc.py"}, "test_arith.py": TEST_CALC}
+    repo, base = fixture_repo(tmp_path, files, {"calc.py": "def add(a, *, b):\n    return a + b\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert "pytest" in document["failing"] and "test_arith" in document["detail"]
 
 
 #: A module with a type error basedpyright reports (`reportAssignmentType`) and ruff and pytest pass.
@@ -478,10 +647,10 @@ def test_a_draft_with_a_new_type_error_is_sent_back_to_its_writer_before_review(
     adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
         "import sys; from pathlib import Path; fixed = Path('example.txt').read_text() == 'fixed'; "
         f"print({GREEN_DOCUMENT!r} if fixed else {out.strip()!r}); sys.exit(not fixed)"]
-    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+    adapter.models["codex"]["draft_argv"] = drafting(
         "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
         f"Path({str(prompts)!r}).open('a').write(prompt + '\\0'); "
-        "Path('example.txt').write_text('fixed' if 'gate is red on them' in prompt else 'after\\n')"]
+        "Path('example.txt').write_text('fixed' if 'gate is red on them' in prompt else 'after\\n')")
 
     def reviewed(_payload: dict[str, Any]) -> dict[str, Any]:
         pytest.fail("a draft reached review from the draft step")
@@ -513,6 +682,32 @@ def test_a_type_error_already_in_the_repositorys_baseline_is_not_a_finding(
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
     document = emitted(capsys)
     assert document["failing"] == ["basedpyright"] and "Literal['four']" in document["detail"]
+
+
+@needs_bwrap
+def test_a_draft_that_fixes_or_deletes_a_recorded_error_regenerates_a_smaller_baseline(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The repository's CI never rewrites its baseline and fails on an entry the code no longer
+    produces, so a draft that fixed a recorded error failed CI with none. The draft step's gate run
+    (`process.REGENERATED`) writes the baseline basedpyright shrank to the errors the draft still
+    has, leaving the checkout as it was; a deleted module is checked by the whole-project run, which
+    drops its entries too."""
+    files = {**CALC_REPO, "total.py": MISTYPED, "other.py": MISTYPED}
+    repo, base = fixture_repo(tmp_path, {**files, gate.DEFAULT_BASELINE: baselined(tmp_path, files)},
+                              {"total.py": "TOTAL: int = 3\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    for name, out in (("fixed", tmp_path / "fixed"), ("deleted", tmp_path / "deleted")):
+        if name == "deleted":
+            git(repo, "checkout", "-q", "--detach", base)
+            git(repo, "rm", "-q", "total.py")
+            git(repo, "commit", "-qm", "delete")
+        monkeypatch.setenv(REGENERATED, str(out))
+        assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 0, name
+        assert emitted(capsys)["outcome"] == "green"
+        assert not git(repo, "status", "--porcelain")
+        recorded = json.loads((out / gate.DEFAULT_BASELINE).read_text())["files"]
+        assert "./total.py" not in recorded and "./other.py" in recorded, name
 
 
 def test_a_draft_that_edits_the_type_checker_configuration_or_grows_its_baseline_is_red(
@@ -639,11 +834,13 @@ def test_a_draft_whose_dependency_is_only_a_source_archive_installs_and_its_test
     assert (status, document.get("steps")) == (0, ["tests"]), document
 
 
-def test_permit_wait_expired_gate_never_starts_and_spools_no_run(
+def test_permit_wait_expired_gate_never_starts_and_spools_its_wait_as_a_could_not_run_row(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """2026-12-11: twelve gates ran at once in one memory budget and timed out. With every host
     permit held a gate waits, then exits GATE_NOT_STARTED (PermitWaitExpired) without its start line,
-    so the runner never charges the queue to the gate's own limit."""
+    so the runner never charges the queue to the gate's own limit. 2026-12-24: such a wait (600 s)
+    left no `test_gate_runs` row, so gate starvation never showed; it spools one, could_not_run
+    with the permit reason, its queue the wait."""
     repo, base = fixture_repo(tmp_path, {"a.txt": "a\n"}, {"a.txt": "b\n"})
     monkeypatch.chdir(repo)
     settings: dict[str, Any] = {"gate_concurrency": 1, "gate_permit_wait_seconds": 1}
@@ -652,9 +849,13 @@ def test_permit_wait_expired_gate_never_starts_and_spools_no_run(
     assert code == GATE_NOT_STARTED
     captured = capsys.readouterr()
     assert GATE_STARTED not in captured.err
-    assert json.loads(captured.out)["reason_code"] == "gate_permit_wait_expired" and not spooled(tmp_path)
+    assert json.loads(captured.out)["reason_code"] == "gate_permit_wait_expired"
+    [row] = spooled(tmp_path)
+    assert (row["verdict"], row["harness"].split(":")[0]) == ("no-verdict", "gate_permit_wait_expired")
+    assert row["queue_seconds"] >= 1
     assert run_gate(tmp_path, "example/ops", {"steps": ["credentials"]}, base, **settings) == 0
-    assert capsys.readouterr().err.splitlines()[-1] == GATE_STARTED
+    err = capsys.readouterr().err.splitlines()
+    assert GATE_STARTED in err and '"step": "gate_run"' in err[-1]  # its start, then its one phase line
     clock = [0.0]
     with (gate.permit(tmp_path / "p", 1, 60), pytest.raises(gate.PermitWaitExpired, match="waited 60s"),
           gate.permit(tmp_path / "p", 1, 60, clock=lambda: clock[0],
@@ -821,6 +1022,52 @@ def test_a_stranded_spool_file_makes_the_host_unhealthy_and_stops_the_heartbeat(
     assert host.health(config, now=now)["drained"]  # inside the window, a pass may still drain it
     os.utime(path, (now - window - 1, now - window - 1))
     metrics = FakeMetrics()
-    state = host.beat(config, metrics, now=now)
+    state = host.beat(config, metrics, now=now, write=FakeStateStore().write)
     assert not state["healthy"] and not state["drained"] and not metrics.sent
     assert state["spool_files"] == 1 and state["oldest_spool_age_seconds"] > window
+
+
+def test_a_signed_source_url_never_reaches_a_finding_with_its_signature() -> None:
+    """2026-12-24 review: a draft may pin a private archive by a short-lived signed HTTPS address; a
+    transient HTTP error put the whole address, query string included, into the recorded red
+    finding, and a path-based entitlement token sits in the path. A finding shows a URL by scheme
+    and host only, and a failure by type and status, never the exception's text."""
+    signed = "https://user:pw@files.example.org/TOKEN42/pkg/srcdep-1.0.tar.gz?X-Signature=secret&exp=9"
+    pin = "#sha256=" + "0" * 64
+
+    def refuse(_address: str) -> bytes:
+        raise urllib.error.HTTPError(_address, 503, f"unavailable: {_address}", Message(), None)
+
+    with pytest.raises(gate.DependencyRefused) as raised:
+        gate.fetch_plan({"project": {"name": "calc", "dependencies": [f"srcdep @ {signed}{pin}"]}},
+                        Path("/nonexistent"), get=refuse)
+    text = str(raised.value)
+    assert "srcdep" in text and "https://files.example.org " in text and "HTTPError 503" in text
+    assert not any(part in text for part in ("secret", "X-Signature", "user:pw", "exp=9", "TOKEN42"))
+    with pytest.raises(gate.DependencyRefused) as malformed:
+        gate.requirement(f"srcdep @@ {signed}")
+    assert not any(part in str(malformed.value) for part in ("secret", "TOKEN42"))
+
+
+@needs_bwrap
+def test_a_gate_runs_phases_sum_to_at_most_its_seconds(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24: gate runs doubled from a 17 s to a 35 s median under load, and no record said
+    whether install, ruff, basedpyright or pytest took it. Each run's document carries its phases,
+    which are parts of the run: never more than its seconds less its permit wait; and its one
+    `gate_run` line on stderr, keyed by its row's run id, shows them in the host's journal."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    captured = capsys.readouterr()
+    phases = json.loads(captured.out)["phases"]
+    spent = [phases[f"{name}_s"] for name in ("install", "ruff", "basedpyright", "pytest")]
+    assert all(isinstance(seconds, float) and seconds > 0 for seconds in spent), phases
+    [row] = spooled(tmp_path)
+    assert sum(spent) <= row["seconds"] - row["queue_seconds"] + 0.1
+    [line] = [json.loads(text) for text in captured.err.splitlines() if '"step": "gate_run"' in text]
+    assert (line["run_id"], line["source"]) == (row["run_id"], "praxis-gate")
+    logged = dict(pair.split("=") for pair in line["outcome"].split())
+    assert logged["outcome"] == "red" and logged["install_s"] == f"{phases['install_s']:.1f}"
+    assert {"ruff_s", "basedpyright_s", "pytest_s", "run_s", "wait_s"} <= logged.keys()

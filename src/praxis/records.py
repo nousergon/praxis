@@ -22,6 +22,9 @@ from typing import Annotated, Any, ClassVar, Final, Literal, NotRequired, TypeVa
 
 import yaml
 from nousergon_lib.github_app import CredentialConfig
+from nousergon_lib.pr_rubric import IDS as RUBRIC_IDS
+from nousergon_lib.pr_rubric import PASSES as RUBRIC_STATUSES
+from nousergon_lib.pr_rubric import check_rubric
 from pydantic import (
     AfterValidator,
     AwareDatetime,
@@ -431,20 +434,44 @@ class ReviewVerdict(BaseModel):
 #: does not exist at the head is `refuted`: a refuted finding never turns a verdict into a pass, so
 #: the whole verdict is none and another reviewer decides. A reproduction the landing gate's sandbox
 #: could not run is the runner's (`reproduction_could_not_run`: the item is held uncounted).
-#: The runner counts each (`invalid_verdicts`).
+#: The runner counts each (`invalid_verdicts`), except a reviewer refused for payment
+#: (`credit_closed`, `chat.CreditClosed`): that is its lane's budget stop, never a fault
+#: (`run.Runner.review`).
 VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head",
-                         "route_unavailable", "refuted", "reproduction_could_not_run"]
+                         "route_unavailable", "refuted", "reproduction_could_not_run", "credit_closed"]
 
 
 class Refused(BaseModel):
-    """A reviewer call that yielded no verdict: its reason code and masked detail, and for a
-    `refuted` verdict the findings its tests disproved, whole."""
+    """A reviewer call that yielded no verdict: its reason code and masked detail, for a
+    `refuted` verdict the findings its tests disproved, whole, and for a reproduction that could not
+    run the landing gate's own reason code (`gate_reason_code`), which says whose fault it was
+    (`HOST_FAULT_GATE_CODES`)."""
     model_config = CONTRACT
     code: VerdictRefusal
     detail: str
     refuted: list[Finding] = []
+    gate_reason_code: GateReasonCode | None = None
 
 
+
+
+Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+class GatePhases(BaseModel):
+    """Where a landing gate run's seconds went once it held its host permit (the wait is the run
+    record's `queue_seconds`): the draft's environment (`install_s`, `gate.GateRunner.install`) and
+    each check by name. A phase that did not run is null. The phases are parts of the run, so their
+    sum never exceeds it (2026-12-24: runs doubled under load and no record said which part)."""
+    model_config = CONTRACT
+    install_s: Seconds | None = None
+    ruff_s: Seconds | None = None
+    basedpyright_s: Seconds | None = None
+    pytest_s: Seconds | None = None
+
+
+#: A gate run's phases, in run order: each is `GatePhases.<name>_s`.
+GATE_PHASES = ("install", "ruff", "basedpyright", "pytest")
 
 
 class GateVerdict(BaseModel):
@@ -457,6 +484,7 @@ class GateVerdict(BaseModel):
     detail: str = ""
     locations: list[Location] = []
     properties: dict[str, object] = {}
+    phases: GatePhases = GatePhases()
 
 
 class GatePassed(BaseModel):
@@ -468,6 +496,7 @@ class GatePassed(BaseModel):
     #: The test modules the `tests` step ran green at this head: every test in them passed there.
     tests: list[RelativePath] = []
     properties: dict[str, object] = {}
+    phases: GatePhases = GatePhases()
 
 
 #: Why a gate's stdout proved no outcome (`adapters.gate_document`): it wrote no document, a document
@@ -479,6 +508,7 @@ GateRefusal = Literal["verdict_missing", "verdict_invalid", "verdict_exit_mismat
 GateReasonCode = Literal[
     GateRefusal,
     "gate_execution_failed",
+    "gate_index_unreachable",
     "gate_out_of_memory",
     "gate_permit_wait_expired",
     "gate_runtime_download",
@@ -486,6 +516,14 @@ GateReasonCode = Literal[
     "spot_worker_unavailable",
 ]
 GATE_REASON_CODES: tuple[GateReasonCode, ...] = get_args(GateReasonCode)
+#: The gate reason codes that are the host's or the network's, never the draft's, wherever the gate
+#: ran (`process.runner_fault`): `gate_index_unreachable`, the operator's package index (or the host
+#: of a pinned source archive the base declares, never one the draft added: `gate.fetch_plan`) timed
+#: out, refused or dropped the connection, or answered 5xx or 429 (`gate.install_failure`,
+#: `gate.unreachable`). Such a failure never stops or counts against an item: it goes back to ready
+#: uncounted and its lane rests (`setup_hold`); only `run.HOST_FAULT_LIMIT` in a row at one head
+#: park it for a person, uncounted.
+HOST_FAULT_GATE_CODES: tuple[GateReasonCode, ...] = ("gate_index_unreachable",)
 
 
 class GateNoVerdict(BaseModel):
@@ -496,6 +534,7 @@ class GateNoVerdict(BaseModel):
     could_not_run: Text
     reason: str
     reason_code: GateReasonCode | None = None
+    phases: GatePhases = GatePhases()
 
 
 #: A landing gate's whole stdout, told apart by its explicit `outcome` tag (a discriminated union,
@@ -732,9 +771,98 @@ class ReplacementRefused(ValueError):
         self.reason: ReplacementRefusal = reason
 
 
-#: A drafter's structured final answer when it changes nothing: a done claim or a proposal, told
-#: apart by `action`. Anything else is not one (a `NO-CHANGE:` line says why it changed nothing).
-DrafterAnswer = Annotated[DoneClaim | Proposal, Field(discriminator="action")]
+#: Leads the refusal of a draft or landing whose review rubric answers are missing or do not pass
+#: the fleet check (`nousergon_lib.pr_rubric`), so the ledger counts it as `rubric_incomplete`.
+RUBRIC_INCOMPLETE: Literal["rubric_incomplete"] = "rubric_incomplete"
+
+
+class RubricAnswer(BaseModel):
+    """One review rubric line's answer. Its ids, statuses and rules live in `nousergon_lib.pr_rubric`,
+    which checks them; the schema names them for the drafter."""
+    model_config = CONTRACT
+    status: Annotated[str, Field(json_schema_extra={
+        "enum": [name for name, passes in RUBRIC_STATUSES.items() if passes]})]
+    evidence: Text
+
+
+def rubric_block(rubric: Mapping[str, RubricAnswer]) -> str:
+    """Pure. The answers as the pull request body's fenced `yaml` rubric block."""
+    answers = {name: answer.model_dump() for name, answer in rubric.items()}
+    dumped = yaml.safe_dump({"rubric": answers}, sort_keys=False, allow_unicode=True, width=1_000_000)
+    return f"```yaml\n{dumped}```"
+
+
+def _rubric_answered(rubric: dict[str, RubricAnswer]) -> dict[str, RubricAnswer]:
+    if problems := check_rubric(rubric_block(rubric)):
+        raise ValueError("; ".join(problems))
+    return rubric
+
+
+#: Every rubric line answered with a passing status and evidence (`nousergon_lib.pr_rubric`).
+Rubric = Annotated[dict[str, RubricAnswer], AfterValidator(_rubric_answered),
+                   Field(json_schema_extra={"propertyNames": {"enum": list(RUBRIC_IDS)}})]
+RUBRIC: TypeAdapter[dict[str, RubricAnswer]] = TypeAdapter(Rubric)
+
+
+class ChangeAnswer(BaseModel):
+    """A drafter's final answer when it changed files: the review rubric answered for its change, and
+    each listed file it left unchanged with its reason, parsed only through `DRAFTER_ANSWER`. The pull
+    request body carries the rubric (`pull_body`)."""
+    model_config = CONTRACT
+    action: Literal["change"]
+    rubric: Rubric
+    #: Each listed file the change leaves unchanged, with why; the reviewer judges each reason
+    #: (`adapters.untouched`). A listed file left unchanged and not named here fails the draft.
+    untouched: dict[RelativePath, Text] = Field(default_factory=dict[str, str])
+
+
+#: The fields of a pushed draft that review and landing read, beyond its head and drafter family. The
+#: runner copies them from the draft step into the item's payload, a review step with no valid verdict
+#: persists exactly these (`run.ReviewUnavailable.retry`), and a resumed draft restores them
+#: (`adapters.GitAdapters.resume`): one list, so no field landing reads is lost on a resume.
+PUSHED_DRAFT: Final = ("branch", "base", "target", "gated_tests", "rubric", "untouched")
+
+
+#: The `PUSHED_DRAFT` fields a draft states only when it has some.
+OPTIONAL_PUSHED: Final = ("untouched",)
+
+
+def pushed_draft(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Pure. The `PUSHED_DRAFT` fields `record` holds."""
+    return {key: record[key] for key in PUSHED_DRAFT if key in record}
+
+
+def landable(record: Mapping[str, Any]) -> bool:
+    """Pure. Whether a persisted pushed draft holds every `PUSHED_DRAFT` field landing reads, its
+    rubric valid. A record written before a field existed is not one: resuming it would push a draft
+    whose landing must refuse (`pull_body`), so it is drafted anew."""
+    if any(key not in record for key in PUSHED_DRAFT if key not in OPTIONAL_PUSHED):
+        return False
+    try:
+        RUBRIC.validate_python(record["rubric"])
+    except ValidationError:
+        return False
+    return True
+
+
+def pull_body(message: str, rubric: object) -> str:
+    """The pull request body: the draft's commit message, a blank line, then its rubric block, checked
+    whole by `nousergon_lib.pr_rubric` before anything is opened. A missing or failing rubric raises
+    a `ValueError` led by `RUBRIC_INCOMPLETE`; no pull request is opened without one."""
+    try:
+        answers = RUBRIC.validate_python(rubric)
+    except ValidationError as error:
+        raise ValueError(f"{RUBRIC_INCOMPLETE}: {refusal(error)}") from None
+    body = f"{message.rstrip()}\n\n{rubric_block(answers)}"
+    if problems := check_rubric(body):
+        raise ValueError(f"{RUBRIC_INCOMPLETE}: {'; '.join(problems)}")
+    return body
+
+
+#: A drafter's structured final answer: a change's rubric, or, when it changes nothing, a done claim
+#: or a proposal, told apart by `action`. Anything else is not one (a `NO-CHANGE:` line says why it
+#: changed nothing).
+DrafterAnswer = Annotated[ChangeAnswer | DoneClaim | Proposal, Field(discriminator="action")]
 
 
 class ProbeReport(BaseModel):
@@ -1008,14 +1136,15 @@ class MetricsSpec(TypedDict):
 @with_config(CLOSED)
 class AlertCondition(TypedDict):
     """One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the
-    registered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least` or
-    `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default
+    registered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least`,
+    `below` or `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default
     every entry), or pages each one (`each`); `rest` takes the matching entries no other condition
     on the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,
     else a generic restore action: missing data is never quiet."""
     metric: Name
     above: NotRequired[float]
     at_least: NotRequired[float]
+    below: NotRequired[float]
     equals: NotRequired[str | bool | int]
     match: NotRequired[Text]
     each: NotRequired[bool]
@@ -1047,38 +1176,42 @@ METRICS: dict[str, Metric] = {
     "chain_24h": Metric("numbers"), "needs_fix_24h": Metric("numbers"),
     "credential_tick": Metric("numbers"), "lane_unlanded_usd": Metric("numbers"),
     "lane_spend_stops_24h": Metric("numbers"),
-    "claims_past_lease": Metric("number"), "stall_minutes": Metric("number"),
-    "out_of_work_minutes": Metric("number"), "ready_low_minutes": Metric("number"),
+    "claims_past_lease": Metric("number"), "claims_without_worker": Metric("number"),
+    "stall_minutes": Metric("number"), "completed_prev_day": Metric("number"),
     "budget_least_used_pct": Metric("number"),
     "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
     "pending_merge_armed_oldest_minutes": Metric("number"), "pending_unread_seconds": Metric("number"),
     "merge_hold_unconfirmed": Metric("number"), "unapproved_merges": Metric("number"),
+    "waiting_for_person": Metric("number"), "waiting_for_person_oldest_hours": Metric("number"),
     "files_busy": Metric("number"), "files_busy_oldest_minutes": Metric("number"),
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
-    "retention.state_bytes": Metric("number"),
+    "retention.state_bytes": Metric("number"), "retention.gate_cache.over_bytes": Metric("number"),
     "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
-    "intake.undraftable": Metric("numbers"), "intake.stopped": Metric("numbers"),
+    "intake.undraftable": Metric("numbers"), "same_reason_stop_run": Metric("numbers"),
+    "unannounced_stops": Metric("numbers"),
     "alert_intake.status": Metric("text", "alerts"), "alert_intake.window.current": Metric("flag", "alerts"),
     "alert_intake.refused": Metric("numbers", "alerts"),
     "alert_intake.open_per_key_max": Metric("number", "alerts"),
     "alert_intake.legacy_open": Metric("number", "alerts"),
 }
+#: The comparisons a condition makes, exactly one each.
+COMPARISONS = ("above", "at_least", "below", "equals")
 #: The comparisons and map selectors each shape admits.
 _SHAPE_KEYS: dict[MetricShape, frozenset[str]] = {
-    "number": frozenset({"above", "at_least"}),
-    "numbers": frozenset({"above", "at_least", "match", "each", "rest"}),
+    "number": frozenset({"above", "at_least", "below"}),
+    "numbers": frozenset({"above", "at_least", "below", "match", "each", "rest"}),
     "text": frozenset({"equals"}), "flag": frozenset({"equals"})}
 _EQUALS: dict[MetricShape, type] = {"text": str, "flag": bool}
 
 
 def _condition(spec: AlertCondition) -> AlertCondition:
-    if sum(key in spec for key in ("above", "at_least", "equals")) != 1:
-        raise ValueError("a condition compares with exactly one of above, at_least or equals")
+    if sum(key in spec for key in COMPARISONS) != 1:
+        raise ValueError("a condition compares with exactly one of above, at_least, below or equals")
     metric = METRICS.get(spec["metric"])
     if metric is None:
         raise ValueError(f"a condition names {spec['metric']}, which the measurement pass never emits")
-    extra = {"above", "at_least", "equals", "match", "each", "rest"} & set(spec) - _SHAPE_KEYS[metric.shape]
+    extra = {*COMPARISONS, "match", "each", "rest"} & set(spec) - _SHAPE_KEYS[metric.shape]
     if extra or ("equals" in spec and type(spec["equals"]) is not _EQUALS[metric.shape]):
         raise ValueError(f"a condition compares {spec['metric']}, a {metric.shape}, in a way it cannot hold")
     try:
@@ -1334,11 +1467,14 @@ class Cadence(TypedDict):
     """How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are
     the defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one
     was just requeued, serve passes every `in_flight_seconds`, stretched so those passes' GitHub
-    calls stay under `github_calls_per_hour`; an idle queue keeps the idle tick. The floor is twice
-    the claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads each pull
-    request; the ceiling is the idle tick, which every pass falls back to."""
+    calls stay under `github_calls_per_hour`, and backing off while only pull requests wait. The
+    floor is twice the claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads
+    each pull request; the ceiling is the idle tick, which every pass falls back to. While the
+    ledger rests (`host.Watch`), serve asks GitHub alone every `quiet_check_seconds` whether a ready
+    issue arrived, so new work is taken within that and the ledger database is never woken idle."""
     in_flight_seconds: NotRequired[Annotated[int, Field(ge=60, le=1800), BeforeValidator(_integral)]]
     github_calls_per_hour: NotRequired[Positive]
+    quiet_check_seconds: NotRequired[Annotated[int, Field(ge=30, le=1800), BeforeValidator(_integral)]]
 
 
 @with_config(CLOSED)
@@ -1416,6 +1552,8 @@ class AdapterSettings(TypedDict):
     found_done_gate: NotRequired[bool]
     gate_concurrency: NotRequired[Positive]
     gate_permit_wait_seconds: NotRequired[Positive]
+    #: The most model calls a tool-loop draft step makes (`credit_tools.CALL_BACKSTOP` when absent).
+    draft_call_backstop: NotRequired[Positive]
     router_context: NotRequired[Text]
     router: NotRequired[RouterSettings]
 
@@ -1426,15 +1564,16 @@ class Retention(TypedDict):
     worktree only while its claim is leased and for the runner's lease after, and the landing gate's
     fetched Pythons and leftover per-run directories, and each agent CLI home's session and log
     files (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`), and the
-    gate's uv cache under `gate_cache_max_bytes`. A CLI home
+    gate's whole cache under `gate_cache_max_bytes`. A CLI home
     is the directory the CLI keeps its state in under the worker's home; only its session and log
     directories are ever read, so its credentials and configuration are never touched. No CLI home
     configured, none is pruned. Each pass also sizes the state root and each `measured_roots`
     directory (the worker's home, say) with its largest top-level entries; a measured root is only
     measured, never pruned."""
     max_age_days: NotRequired[Positive]
-    #: The gate's uv cache ceiling (default `retention.GATE_CACHE_MAX_BYTES`): still over it after a
-    #: day's `uv cache prune`, the cache is reset with `uv cache clean`.
+    #: The bound on the gate's whole cache (default `retention.GATE_CACHE_MAX_BYTES`): over it, the
+    #: pass removes leftover run directories, resets uv's cache, then removes fetched Pythons until
+    #: it is under (`retention.gate_cache`); still over after the pass pages.
     gate_cache_max_bytes: NotRequired[Positive]
     cli_homes: NotRequired[Annotated[list[HostPath], UNIQUE]]
     #: Directories whose size and largest top-level entries each pass reports beside the state
@@ -1470,6 +1609,15 @@ class HostConfigSpec(TypedDict):
     region: Text
     tracker: FullRepo
     github_api: NotRequired[Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]]
+    #: The label on the person's list of asks, which Praxis puts once on a pull request it holds
+    #: for a person because its change is on a red line (`github.ask_person`), and never removes.
+    #: Unset, no label is put on.
+    ask_label: NotRequired[Text]
+    #: An existing schema in the ledger database where `qualify` exposes the ledger's read-only
+    #: dashboard views as `praxis_working` and `praxis_done` (`ledger.CONSOLE_VIEWS`). A plain,
+    #: lowercase SQL identifier; unset, none are made.
+    console_views_schema: NotRequired[Annotated[str, _Pattern(r"^[a-z_][a-z0-9_]{0,62}" + END,
+                                                              "a plain lowercase SQL identifier")]]
     #: The SSM parameter that holds the ledger DSN: its name, never its value.
     dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
     #: The GitHub App identity. Its grants are derived (`app_grants`), never written.
@@ -1520,9 +1668,18 @@ def _own_receipts(config: HostConfigSpec) -> None:
                              "on the router's credential")
 
 
+def _routed_rows(config: HostConfigSpec) -> None:
+    """A `chat` row calls the configured router, and a row's `router_key_env` holds the key that it
+    takes, so each needs one; without it the lane would hold at its first call."""
+    for name, row in config["runner"]["models"].items():
+        if "router" not in config["adapters"] and (row.get("transport") == "chat" or "router_key_env" in row):
+            raise ValueError(f"model {name} calls the router and needs adapters.router")
+
+
 def _host(config: HostConfigSpec) -> HostConfigSpec:
     _worker_room(config)
     _own_receipts(config)
+    _routed_rows(config)
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")
@@ -1543,6 +1700,54 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
 
 
 HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
+#: How a running worker takes a change to each host configuration key, the one classification
+#: (`config_changes`), as nginx and PostgreSQL split reloadable settings from restart-only ones.
+#: `reload`: read again between claims, so a reload (SIGHUP, `systemctl reload`) applies it at the
+#: next claim boundary: slots and the drafting and review orders, limits and backstops, pacing,
+#: intake policy and the signals' thresholds and alert conditions. `restart`: fixed for a process's
+#: life (where state, credentials, routes, units and paths live, the release, and every model row
+#: or adapter that names an argv or interpreter), so a change to one restarts the worker. A nested
+#: mapping classifies a section's own keys. `test_every_host_config_key_is_classified` holds every
+#: key of `HostConfigSpec` here, so a new key must choose.
+APPLY: Final[Mapping[str, str | Mapping[str, str]]] = MappingProxyType({
+    "state_root": "restart", "region": "restart", "tracker": "restart", "github_api": "restart",
+    "ask_label": "reload", "console_views_schema": "restart", "dsn_parameter": "restart",
+    "github_app": "restart", "commit_identity": "restart", "heartbeat_destination": "restart",
+    "heartbeat_metric": "restart", "intake": "reload", "cadence": "reload", "interfaces": "restart",
+    "routes": "restart", "excluded": "reload", "publication_patterns": "reload",
+    "runner": MappingProxyType({
+        "command_timeout_seconds": "reload", "lease_seconds": "reload", "sweep_day": "reload",
+        "models": "restart", "draft": "reload", "review": "reload", "slots": "reload",
+        "slot_memory_mib": "reload", "drain_grace_seconds": "reload", "draft_until": "reload",
+        "agent_lanes": "reload", "canary": "reload", "review_waiver": "reload",
+        "review_round_limit": "reload", "issue_spec": "reload", "work_policy": "reload"}),
+    "adapters": MappingProxyType({
+        "timeout_seconds": "reload", "step_seconds": "reload", "found_done_gate": "reload",
+        "gate_concurrency": "reload", "gate_permit_wait_seconds": "reload", "draft_call_backstop": "reload",
+        "router_context": "restart", "router": "restart"}),
+    "retention": "reload", "signals": "reload", "deploy": "restart"})
+
+
+def config_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Pure. The keys whose value differs between two validated host configurations, as dotted
+    names split by `APPLY`: (reloadable, restart-only). A key `APPLY` does not name is restart-only:
+    unknown is never reloadable."""
+    reloadable: list[str] = []
+    restart: list[str] = []
+
+    def compare(left: Mapping[str, Any], right: Mapping[str, Any], table: Mapping[str, Any],
+                prefix: str) -> None:
+        for key in sorted(left.keys() | right.keys()):
+            if left.get(key) == right.get(key):
+                continue
+            how = table.get(key, "restart")
+            if isinstance(how, Mapping):
+                compare(left.get(key) or {}, right.get(key) or {}, cast(Mapping[str, Any], how),
+                        f"{prefix}{key}.")
+            else:
+                (reloadable if how == "reload" else restart).append(prefix + key)
+    compare(old, new, APPLY, "")
+    return reloadable, restart
 #: The GitHub App modes a host uses, and the exact permissions each grants.
 PUSH_MODE, TRACKER_MODE, DEPLOY_MODE = "push", "tracker", "deploy"
 PUSH_PERMISSIONS = {
@@ -1592,7 +1797,7 @@ class GateHost(BaseModel):
 
 
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
-DRAFTER_ANSWER: TypeAdapter[DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
+DRAFTER_ANSWER: TypeAdapter[ChangeAnswer | DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
 REJECTED_DRAFT: TypeAdapter[RejectedDraft] = TypeAdapter(RejectedDraftRecord)
 REJECTED_DRAFTS: TypeAdapter[list[RejectedDraft]] = TypeAdapter(list[RejectedDraftRecord])
 #: A history entry's count of reviewer calls that yielded no verdict, by reason code.

@@ -29,7 +29,8 @@ praxis-chain-errors:
     off-box gate from its boot or worker phase; verdict_*: the gate''s answer disagreed with its exit;
     gate_out_of_memory: lower gate concurrency; gate_permit_wait_expired: restore host gate permits;
     gate_runtime_download: declare the dependency in the target repository''s dev extra;
-    gate_execution_failed or gate_step_failed: restore the package index reach, gate cache or route;
+    gate_index_unreachable: restore the host''s reach to the package index (its proxy or network);
+    gate_execution_failed or gate_step_failed: restore the gate cache or route;
     credential_(outcome):(reason): fix the GitHub App grants or route list, or restore its key; any
     other text: read the item''s last ledger entry and restore the failing step.'
 praxis-lane-spent-no-landing:
@@ -44,6 +45,13 @@ claim-past-lease:
   above: 0
   dedup_minutes: 360
   action: A claim is open past its lease; inspect the worker slot holding it and its external effects.
+claim-without-worker:
+  metric: claims_without_worker
+  above: 0
+  dedup_minutes: 60
+  action: An item is claimed by a worker process that no longer runs, so it holds its files and
+    waits for its lease; serve's start and every slot's pass release such a claim, so read the
+    praxis-serve release_orphans log line and the worker journal and restore that release.
 intake-failed:
   metric: intake.outcome
   equals: error
@@ -93,34 +101,29 @@ undraftable:
   unmeasured_action: Intake did not judge the tracker listing this tick (an error, an unreadable
     tracker or frozen path list); read the praxis-tick intake log line and restore it, since until
     then an issue no drafter may take cannot page.
-item-stopped:
-  metric: intake.stopped
+praxis-same-reason-stops:
+  metric: same_reason_stop_run
+  each: true
+  at_least: 3
+  dedup_minutes: 1440
+  action: 'Items stopped or parked with the same code three times in a row, with no landing or other
+    code between them: a class failure, not one issue''s. Each item''s tracker issue already carries
+    its code, reason and action; one item stopping pages no one. Read the named items'' reasons in the
+    issue ledger and fix the shared cause (a lane, reviewer, gate or the issue contract the items
+    share), then requeue them by adding the ready label again, or close them.'
+praxis-unannounced-stop:
+  metric: unannounced_stops
   each: true
   above: 0
   dedup_minutes: 1440
-  action: 'Praxis posts a stop comment with its code, reason and review findings. For needs_fix
-    (agent_job_failed or review_rounds_exhausted), it removes the ready label: rewrite or split the
-    issue, then deliberately reapply that label to start a fresh attempt and review budget, or close
-    the issue. For withdrawn, edit the issue to meet the issue contract; Praxis automatically
-    reconsiders it on its next pass. A `stop notice failed` count includes comment, label-removal
-    and paging retries.'
-  unmeasured_action: Intake did not judge the tracker listing this tick (an error, an unreadable
-    tracker or frozen path list); read the praxis-tick intake log line and restore it, since until
-    then a stopped item cannot page.
-item-parked:
-  metric: needs_fix_24h
-  match: ^(adopt_stopped|adopt_conflicted|reconcile|claimed_done_gate_red|no_cross_family_reviewer|merge_closed|merge_unknown|review_unavailable)$
-  above: 0
-  dedup_minutes: 360
-  action: 'An item is parked for a person with the listed code; read its reason in the issue ledger.
-    adopt_stopped: fix the adopted pull request yourself or close it; adopt_conflicted: resolve its
-    conflict, then requeue; reconcile: finish or undo the named branch, pull request or issue effect,
-    then requeue or close; claimed_done_gate_red: fix the base or reject the claim, then requeue;
-    no_cross_family_reviewer: configure a reviewer of another family for its visibility, then requeue;
-    merge_closed: read why the pull request closed, then requeue or close the issue; merge_unknown:
-    settle the named pull request by hand, then requeue or close; review_unavailable: no reviewer gave a
-    valid verdict three review steps in a row at one head; read each reviewer''s reason in its
-    evidence, fix that reviewer, then requeue.'
+  action: 'An item stopped or parked where no tracker notice reaches it, so this page is its only
+    notice: an adopted pull request, a landing that may have opened a pull request, or a pull request
+    whose state is unknown. Read its reason in the issue ledger. adopt_stopped or adopt_conflicted: fix
+    the adopted pull request yourself or close it; review_rounds_exhausted: read the findings in its
+    history, then fix the adopted pull request yourself or close it; reconcile (landing uncertain): Praxis settles it by
+    branch, or finish or undo the named branch or pull request by hand; merge_unknown: settle the named
+    pull request by hand, then requeue or close the issue. A relabel never re-arms an unsettled landing
+    or a merge_unknown park.'
 unclaimable-agent-jobs:
   metric: runner.unclaimable_agent_jobs
   above: 0
@@ -153,20 +156,12 @@ unapproved-merge:
   action: Praxis's own identity merged a pull request Praxis held for a person (a red line, or a range
     it could not classify) with no person's approval. Open each named item's pull request, review the merged change now and
     revert it if it should not have landed, then retire or requeue the parked item.
-praxis-out-of-work:
-  metric: out_of_work_minutes
-  at_least: 60
-  supersedes:
-  - praxis-ready-low
-  dedup_minutes: 360
-  action: Nothing is ready and nothing is in flight, so Praxis is idle; file ready issues for the
-    configured routes or requeue needs_fix rows.
-praxis-ready-low:
-  metric: ready_low_minutes
-  at_least: 30
-  dedup_minutes: 360
-  action: Fewer than five items are ready to claim; the track owner files or readies more issues
-    before the queue runs out.
+praxis-below-daily-floor:
+  metric: completed_prev_day
+  below: 10
+  dedup_minutes: 1440
+  action: Praxis finished fewer than 10 items in the last sweep day. Read the praxis-metrics detail;
+    if ready supply was short, file ready issues; else fix the largest needs_fix reason class.
 praxis-stalled:
   metric: stall_minutes
   at_least: 180
@@ -187,6 +182,15 @@ credential-tick:
   dedup_minutes: 360
   action: A tick step's GitHub App token was refused or could not be minted (the key names the step, outcome
     and reason code); fix the App grants for the tracker, or restore the App key parameter.
+praxis-gate-cache-over-bound:
+  metric: retention.gate_cache.over_bytes
+  above: 0
+  dedup_minutes: 360
+  action: The landing gate's cache is still over retention.gate_cache_max_bytes after the retention pass
+    (the praxis-tick retention log line's gate_cache and errors say why, such as gates busy through the
+    drain); free what else fills the cache or raise the bound before the host's disk fills.
+  unmeasured_action: The retention pass did not size the landing gate's cache; restore the retention
+    tick step.
 gate-runs-stale:
   metric: gate_runs_age_minutes
   above: 1440

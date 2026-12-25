@@ -12,6 +12,16 @@ Only rows with `engine = 'praxis-run'` can be claimed by this implementation.
 
 Stages are ready, claimed, drafted, reviewed, pending_merge, needs_fix, landed, found_done, refiled
 and withdrawn.
+Two read-only views serve an operator dashboard from the ledger alone, with no write and no
+wake-up. `praxis.working_now` lists each item a worker holds now (claimed, drafted or reviewed):
+`worker` (the holding process, `claimed_by`), `model` (the claiming lane, from the claim's run),
+`repo`, `issue`, `item`, `stage`, `since`, `lease_until` and `updated_at`. A reader judges a held
+lease past `lease_until` as not responding. `praxis.recently_finished` lists the 20 items that most
+recently reached a terminal stage, newest first: `repo`, `issue`, `item`, `stage` and `finished_at`
+(`done_at`, or `updated_at` where a needs_fix move left `done_at` unset).
+With the host configuration's `console_views_schema` set, `qualify` also exposes them in that
+existing schema as `praxis_working` and `praxis_done`; a missing schema is refused by name, never
+created.
 Tracker intake validates the [issue admission contract](decisions/2026-12-20-issue-admission-contract.md)
 before classification or enqueueing. The sweep-day report counts contract refusals under
 `intake_contract_refusals`. Every ready issue intake does not admit rests `withdrawn` with its
@@ -23,8 +33,11 @@ files are all new while it cites base code it does not list under `Required base
 (`issue_base_inputs_missing`); the rules
 are `issue_spec.foreign_repository`, `issue_spec.acceptance_outside_pull_request` and
 `intake.validate_contract`. A stop only a rewrite resolves (`ledger.ISSUE_STOPS`: those refusals, an
-agent job that failed, review rounds spent) is announced once on its tracker issue and pages
-`item-stopped` at once (`intake.notify_stops`, recorded in `stop_notice`).
+agent job that failed, review rounds spent) is announced once on its tracker issue
+(`intake.notify_stops`, recorded in `stop_notice`), as is a park that waits on a person. Neither pages:
+only three stops or parks in a row with one code page, once, as a class (`praxis-same-reason-stops`
+on `same_reason_stop_run`). A stop or park no tracker notice reaches (an adopted pull request, an
+unsettled landing, `merge_unknown`) pages alone instead (`praxis-unannounced-stop`).
 The operator must establish that the issue is open, dependency-free and authorized before admission.
 Admission returns what it wrote: `admitted`, `adopted`, `refreshed`, or nothing. It overwrites
 only an unleased ready row: an explicit `adopt_ready=True` call may adopt a legacy row only while
@@ -117,17 +130,25 @@ item's specification or the operator's configuration:
   the specification before the refile path.
 - `out_of_scope_files`: the draft changed files outside the issue's Files. The reason lists them, and
   the item stops for an agent rewrite so the rewritten specification declares the real edit surface.
-- `review_rounds_exhausted` stops the original item once its failed review rounds reach the
-  configured `review_round_limit` (default 2). Checks have their own routing and use none of this budget.
-  The ledger records the stop before the tracker adapter opens a linked redesign issue and keeps
-  the request pending if delivery fails. The daily report counts the structured stop code.
-  Native delivery uses the token named by `native.github.token_env` with Issues write access.
-  Set `native.github.tracker_repo` to `owner/repo` when intake uses a short tracker key.
-  A command adapter can provide `commands.redesign`, which receives `tracker_repo`,
-  `tracker_issue` and `review_epoch` and returns the linked `issue` number. It must reuse the
-  same issue for reruns with the same original and epoch.
-  The replacement issue begins with a fresh budget. An adopted PR can resume at a new exact head
-  through `refresh_adopted(..., redesign_issue=...)` using the recorded replacement issue number.
+- `rubric_incomplete`: a draft that changed files did not end with its typed change answer
+  (`records.ChangeAnswer`), or did not answer every line of the fleet review rubric
+  (`nousergon_lib.review_rubric`) with a passing status and evidence. Nothing is pushed, and another
+  model drafts the item. The landing step refuses with the same code when the pull request body,
+  the commit message followed by the rendered `yaml` rubric block (`records.pull_body`), fails
+  `nousergon_lib.pr_rubric`'s check: no pull request is opened without its block.
+- `untouched_files`: the draft left a file the issue lists unchanged (a deletion counts as a change)
+  and its change answer (`records.ChangeAnswer`) gave no reason for it under `untouched`. Checked after the draft, before the
+  gate and review. It is counted, and another model drafts the item, told to finish every listed file
+  or say why it is untouched. A stated reason passes to the reviewer, who judges it.
+- `review_rounds_exhausted` stops the item once its failed review rounds reach the configured
+  `review_round_limit` (default 2). Checks have their own routing and use none of this budget.
+  Another model round would not help, so a person decides: the stop's one tracker notice
+  (`intake.stop_comment`) posts every failed round's findings (`file:line` and message, bounded) on
+  the original issue and takes its ready label off. Adding the label again starts a new attempt with
+  fresh draft and review budgets. Praxis opens no new issue for it. An adopted pull request has no
+  tracker issue, so `praxis-unannounced-stop` pages it, and a new head does not re-arm it
+  (`refresh_adopted`). The daily report counts the structured stop code. A ready history entry
+  carrying `redesign_issue`, written before this rule, still starts a fresh review budget.
 - A review step in which no reviewer gave a valid verdict (each unreachable, failed, off the
   findings contract, or refuted by its own named test) is never a review round: the item goes back
   to ready uncounted, as a runner fault, with each reviewer's reason and the counts under
@@ -136,8 +157,10 @@ item's specification or the operator's configuration:
   that head. The next claim reads it (`Claim.review_retry`, ended by any later entry but the claim)
   and reviews that head again under the drafter's family, with no new draft; a branch that no longer
   holds the head is drafted anew. After `run.REVIEW_FAULT_LIMIT` (3) such steps in a row at one head
-  the item is parked for a person as `review_unavailable`, paged by `item-parked`, and never counted
-  against the item or its drafter.
+  the item is parked for a person as `review_unavailable`, announced on its tracker issue, and never counted
+  against the item or its drafter. A step whose reproduction the host could not run
+  (`records.HOST_FAULT_GATE_CODES`) adds nothing to that count, only to `host_faults`, parked the
+  same way after the wider `run.HOST_FAULT_LIMIT` (12) in a row at one head.
 
 - `merge_conflicted`: GitHub reported the waiting pull request unmergeable with its base
   (`mergeable` false or `mergeable_state` dirty; null is not yet computed and waits), open or
