@@ -436,9 +436,11 @@ class ReviewVerdict(BaseModel):
 #: does not exist at the head is `refuted`: a refuted finding never turns a verdict into a pass, so
 #: the whole verdict is none and another reviewer decides. A reproduction the landing gate's sandbox
 #: could not run is the runner's (`reproduction_could_not_run`: the item is held uncounted).
-#: The runner counts each (`invalid_verdicts`).
+#: The runner counts each (`invalid_verdicts`), except a reviewer refused for payment
+#: (`credit_closed`, `credit.PaymentRefused`): that is its lane's budget stop, never a fault
+#: (`run.Runner.review`).
 VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head",
-                         "route_unavailable", "refuted", "reproduction_could_not_run"]
+                         "route_unavailable", "refuted", "reproduction_could_not_run", "credit_closed"]
 
 
 class Refused(BaseModel):
@@ -1084,8 +1086,8 @@ class BudgetInputs(TypedDict):
     pacing: Pacing
     #: The plan's weekly usage window reading (the `draft` pace meter).
     plan_usage: S3Url
-    #: The review line's credit ledger (the `review` pace meter).
-    credit: CreditLine
+    #: The review line's credit ledger (the `review` pace meter), where a model has the `credit` meter.
+    credit: NotRequired[CreditLine]
     #: Dollar lines by the model row whose meter they are.
     lines: dict[Name, Annotated[SpendLine, AfterValidator(_spend_line)]]
 
@@ -1684,9 +1686,17 @@ def _own_receipts(config: HostConfigSpec) -> None:
                              "on the router's credential")
 
 
+def _router_keys(config: HostConfigSpec) -> None:
+    """A row's `router_key_env` holds the key that the configured router takes, so it needs one."""
+    for name, row in config["runner"]["models"].items():
+        if "router_key_env" in row and "router" not in config["adapters"]:
+            raise ValueError(f"router_key_env of model {name} needs adapters.router")
+
+
 def _host(config: HostConfigSpec) -> HostConfigSpec:
     _worker_room(config)
     _own_receipts(config)
+    _router_keys(config)
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")

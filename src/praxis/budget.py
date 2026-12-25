@@ -164,9 +164,12 @@ def host_meters(inputs: BudgetInputs, store: Store, now: datetime) -> dict[str, 
             return {}
         return cast(Record, doc) if isinstance(doc, dict) else {}
 
-    credit = read(inputs["credit"]["snapshot"])
-    start = credit_start(credit, inputs["credit"])
+    prepaid = inputs.get("credit")
+    credit: Record = read(prepaid["snapshot"]) if prepaid else {}
+    start = credit_start(credit, prepaid) if prepaid else None
     result = meters(read(inputs["plan_usage"]), credit, start, inputs["pacing"])
+    if prepaid is None:
+        del result["review"]
     for name, line in inputs["lines"].items():
         match line["source"]:
             case "provider_billing":

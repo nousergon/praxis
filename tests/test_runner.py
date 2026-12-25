@@ -674,7 +674,9 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     assert job is not None and job.job and job.rejected == (record,)
 
 
-@pytest.mark.parametrize("code", sorted(get_args(VerdictRefusal)))
+# A reviewer refused for payment is its lane's budget stop, not a fault: its own test is
+# test_a_prepaid_reviewer_whose_balance_is_spent_is_a_budget_stop_never_a_review_fault.
+@pytest.mark.parametrize("code", sorted(set(get_args(VerdictRefusal)) - {"credit_closed"}))
 def test_a_round_with_no_valid_verdict_never_uses_a_round(ledger: Ledger, code: str) -> None:
     """2026-12-24: a round in which no reviewer gave a verdict was counted as a used review round, and
     PR #199 review: so was one whose only verdict its own named test refuted; on the item's last round
