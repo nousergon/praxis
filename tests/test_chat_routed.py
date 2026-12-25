@@ -359,40 +359,72 @@ def test_an_agent_job_whose_reviewer_has_no_credit_is_not_drafted_without_end(le
     assert row["stage"] == "needs_fix" and row["reason"].startswith("review could not produce a verdict")
 
 
-def test_a_kept_draft_waits_for_its_only_reviewer_and_is_never_parked_for_want_of_one(ledger: Ledger) -> None:
-    """The kept draft of one family, claimed by another lane while its reviewer rests: nobody was asked,
-    yet three such claims parked the item for a person."""
-    models = table({"codex": MODELS["codex"], "claude": MODELS["claude-api"],
-                    "deep": {**MODELS["claude-api"], "family": "deepseek"}})
-    codex_open = False
-
-    class Spent(Adapters):
+def closing(ledger: Ledger, closed: set[str], opened: set[str]) -> Adapters:
+    """Lanes on one credit meter each, `opened` with headroom; the reviewers in `closed` are refused for
+    payment, any other passes."""
+    class Lanes(Adapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step == "review":
+                self.effects.append(step + " " + payload["reviewer"])
+                family = LANES[payload["reviewer"]]["family"]
+                if payload["reviewer"] in closed:
+                    refused_call(ledger, payload["reviewer"], PaymentRefused)
+                    return {"head": HEAD, "family": family,
+                            "invalid_verdict": {"code": "credit_closed", "detail": "HTTP 400"}}
+                return {"head": HEAD, "family": family, "verdict": "pass", "reason": "ok", "findings": []}
             result = super().invoke(step, payload)
             if step == "budget":
-                result["credit"] = {"claude": {"allowed": True}, "deep": {"allowed": True}}
-                if not codex_open:
-                    result["models"]["draft"] = {}
+                result["credit"] = {name: {"allowed": name in opened} for name in LANES}
             elif step == "draft":
                 kept: dict[str, Any] = payload.get("review_retry") or {}
                 result["family"] = kept.get("family") or payload["draft_family"]
-            elif step == "review":
-                refused_call(ledger, "claude", PaymentRefused)
-                return {"head": HEAD, "family": "anthropic",
-                        "invalid_verdict": {"code": "credit_closed", "detail": "HTTP 400"}}
             return result
 
+    return Lanes()
+
+
+LANES = table({name: {**MODELS["claude-api"], "family": name + "-family"}
+               for name in ("one", "two", "three")})
+
+
+def test_a_kept_draft_is_reviewed_by_the_lane_that_carries_it(ledger: Ledger) -> None:
+    """`two` drafted; `one`, its only reviewer, was refused for payment. When `one` may run again it
+    claims the item and is itself the reviewer: read as its own draft, the item had no reviewer."""
+    models = table({name: LANES[name] for name in ("one", "two")})
     ledger.admit(issue(complexity="mid"))
-    adapters = Spent()
-    runner = Runner(ledger, adapters, lease_seconds=60, models=models, drafters=["codex", "deep"],
-                    reviewers=["codex", "claude", "deep"], admission=READY)
+    closed = {"one"}
+    adapters = closing(ledger, closed, {"one", "two"})
+    first = Runner(ledger, adapters, lease_seconds=60, models=models, drafters=["two", "one"],
+                   admission=READY)
+    assert first.once() == "budget_stop"
+    closed.clear()
+    ledger.execute("UPDATE nousergon.llm_trace_v1 SET started_at=started_at-%s", (CREDIT_REST,))
+    again = Runner(ledger, adapters, lease_seconds=60, models=models, drafters=["one", "two"],
+                   admission=READY)
+    assert again.once() == "landed"
+    assert adapters.effects.count("review one") == 2 and "review two" not in adapters.effects
+
+
+def test_a_kept_draft_with_no_open_reviewer_waits_and_the_lane_takes_the_next_item(ledger: Ledger) -> None:
+    """The draft of `three` waits for `two`, which rests. `one` claimed it at every pass with nobody to ask:
+    three claims parked it for a person, and it held up every item behind it."""
+    ledger.admit(issue(1, complexity="mid", priority=0))
+    closed, opened = {"two"}, {"two", "three"}
+    adapters = closing(ledger, closed, opened)
+    runner = Runner(ledger, adapters, lease_seconds=60, models=LANES, drafters=["one", "three"],
+                    reviewers=["two", "three"], admission=READY)
     assert runner.once() == "budget_stop"
-    codex_open = True
-    for _ in range(REVIEW_FAULT_LIMIT + 1):
-        assert runner.once() == "budget_stop"
+    opened.add("one")
+    ledger.admit(issue(2, complexity="mid", priority=1))
+    assert runner.once() == "landed"
+    assert ledger.get("example/project", 2)["stage"] == "landed"
+    for _ in range(REVIEW_FAULT_LIMIT):
+        assert runner.once() == "idle"
     row = ledger.get("example/project", 1)
-    assert (row["stage"], row["reason"]) == ("ready", "no reviewer of the kept draft may run now")
-    assert row["history"][-1]["review_retry"]["faults"] == 0 and adapters.effects.count("review") == 1
+    assert row["stage"] == "ready" and row["history"][-1]["review_retry"]["faults"] == 0
+    closed.clear()
+    ledger.execute("UPDATE nousergon.llm_trace_v1 SET started_at=started_at-%s", (CREDIT_REST,))
+    assert runner.once() == "landed"
 
 
 def test_a_model_that_caches_on_request_is_asked_priced_and_answers_by_the_forced_tool(

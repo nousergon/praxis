@@ -632,14 +632,14 @@ class Chains(NamedTuple):
 
 
 def review_chain(models: Mapping[str, Mapping[str, Any]], order: Sequence[str], reviewers: Sequence[str],
-                 drafter: str, marks: Sequence[str], visibility: str) -> list[str]:
-    """Pure. The reviewers of `drafter`'s draft of an item with `marks` and `visibility`, in the order
+                 family: str, marks: Sequence[str], visibility: str) -> list[str]:
+    """Pure. The reviewers of a draft by `family` of an item with `marks` and `visibility`, in the order
     they are asked: first each lane whose row names one of the marks in `review_first`, then the
     drafting `order` reversed, then any other configured reviewer; only those of another family that
     read the visibility and decline none of the marks (`reviews`)."""
     first = [r for r in reviewers if set(models[r].get("review_first", ())) & set(marks)]
     walk = dict.fromkeys([*first, *reversed([n for n in order if n in reviewers]), *reviewers])
-    return [r for r in walk if models[r]["family"] != models[drafter]["family"]
+    return [r for r in walk if models[r]["family"] != family
             and reviews(models[r], visibility, marks)]
 
 
@@ -653,7 +653,8 @@ def chains(models: Mapping[str, Mapping[str, Any]], order: Sequence[str], review
     `praxis config check` walks; claims and intake apply the same rule through `drafting_rows`."""
     drafters = [n for n in order if models[n]["draft"] and takes(models[n], complexity, visibility, marks)]
     required = not review_free(complexity, marks, rule[0])
-    return Chains(drafters, {n: review_chain(models, order, reviewers, n, marks, visibility)
+    return Chains(drafters, {n: review_chain(models, order, reviewers, models[n]["family"], marks,
+                                             visibility)
                              for n in drafters}, required)
 
 
@@ -1233,7 +1234,7 @@ class Runner:
                               complexities=complexities, lane=drafter, visibilities=visibilities,
                               item=self.item, jobs=lane_jobs, declined=marks,
                               others=self.alternates(drafter), retry_own=same_drafter, before=before,
-                              passed=passed)))
+                              passed=passed, open_reviewers=families)))
                           is not None), None)
             if claim is not None:
                 selection["same_drafter_retry"] = same_drafter
@@ -1244,8 +1245,13 @@ class Runner:
             self.ledger.record_selection(now, selection, self.unpriced, self.sources)
             return "idle" if paired else "budget_stop"
         marks = list(claim.specification.get("marks") or [])
-        reviewers = [r for r in review_chain(self.models, self.configured, self.reviewers, drafter, marks,
-                                             claim.visibility) if r in reviewers]
+        # The draft is this lane's, or the one the item keeps for its review, which another family may
+        # have written: then this lane's own model may be its reviewer.
+        kept = claim.review_retry or {}
+        family = (str(kept.get("family")) if kept.get("branch") and not claim.job
+                  else self.models[drafter]["family"])
+        reviewers = [r for r in review_chain(self.models, self.configured, self.reviewers, family, marks,
+                                             claim.visibility) if r in eligible]
         waiver = review_free(claim.specification.get("complexity"), marks,
                              self.lands_unreviewed(rule, drafter, job=claim.job))
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
@@ -1382,16 +1388,10 @@ class Runner:
         retry = claim.review_retry or {}
         if retry.get("branch") and not claim.job:
             # The last review step gave no valid verdict on this pushed draft: review it again at its
-            # head, under its own drafter's family, with no new draft (`adapters.GitAdapters.resume`).
+            # head, under its own drafter's family (whose reviewers `pick` chose), with no new draft
+            # (`adapters.GitAdapters.resume`).
             payload["review_retry"] = retry
             self.draft_family = str(retry.get("family"))
-            reviewers = [r for r in reviewers if self.models[r]["family"] != self.draft_family]
-            if not reviewers and any(
-                    self.models[r]["family"] != self.draft_family
-                    and claim.visibility in self.models[r]["visibility"] for r in self.reviewers):
-                # Admission paired this lane with a reviewer of its own draft; the kept draft is another
-                # family's. Nobody was asked, so it is no review fault: it waits for its reviewer.
-                return self.budget_stop(claim, "no reviewer of the kept draft may run now", retry)
         started = time.monotonic()
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started

@@ -1301,7 +1301,8 @@ class Ledger:
               others: tuple[Mapping[str, Any], ...] = (), retry_own: bool = False,
               before: tuple[Mapping[str, Any], ...] = (),
               passed: Mapping[str, str] | None = None, tracker_key: str | None = None,
-              worker: str | None = None) -> Claim | None:
+              worker: str | None = None,
+              open_reviewers: Mapping[str, list[str]] | None = None) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
         item whose specification lists its marks and names none of them: an item admitted before
         marking says nothing about itself, so it waits for intake to refresh it (fail closed).
@@ -1335,6 +1336,11 @@ class Ledger:
         rows are claimed, ready and agent job alike: a row admitted under a former tracker stays as
         history and is never drafted. An adopted pull request is keyed by its own repository, so it
         is not filtered.
+
+        `open_reviewers` are the families, by visibility, of the reviewers that may run now. A ready item
+        that keeps a pushed draft for its review (`Claim.review_retry`) is claimed only when one of them
+        is of another family than the draft: with none open there is nothing to do for it, so it waits
+        unclaimed and the lane takes the next item.
 
         The claim records the process holding it (`claimed_by`: `worker`, by default this process's
         `process.process_identity`), so a claim whose process is gone is released at once
@@ -1381,6 +1387,9 @@ class Ledger:
                   ARRAY(SELECT jsonb_array_elements_text(coalesce(
                     %s::jsonb->(""" + VISIBILITY + """), '[]'::jsonb)))))
                   ELSE NOT specification ? 'adopt' END
+                AND (%s::jsonb IS NULL OR stage<>'ready' OR """ + REVIEW_RETRY + """->>'branch' IS NULL
+                  OR """ + REVIEW_RETRY + """->>'family' <> ANY(ARRAY(SELECT jsonb_array_elements_text(
+                    coalesce(%s::jsonb->(""" + VISIBILITY + """),'[]'::jsonb)))))
                 AND (SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine
                      AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()
                      AND coalesce(h.specification->>'target_repo',h.repo)
@@ -1402,12 +1411,13 @@ class Ledger:
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""")
         recorded = Json(dict(passed)) if passed else None
+        reviewing = None if open_reviewers is None else Json(dict(open_reviewers))
         holding = process_identity() if worker is None else worker
         params = (ENGINE, token, holding, lease_seconds, recorded, recorded, ENGINE, adopting, *COUNTED,
              lane, retry_own, rows,
              *own(complexities), ahead, *COUNTED, *own(jobs), adopting, list(author_families),
-             list(adopt_review_free), Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
-             tracker_key, tracker_key,
+             list(adopt_review_free), Json(adopt_reviewers), reviewing, reviewing,
+             BACKOFF_CODE, ROUTE_HELD, item, item, tracker_key, tracker_key,
              *COUNTED, SETUP_FAILURE, token, lane, "praxis-" + lane)
         with self._cursor() as cur:
             cur.execute(CLAIM_LOCK, (CLAIM_LOCK_KEY,))
