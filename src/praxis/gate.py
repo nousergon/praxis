@@ -816,9 +816,10 @@ NO_TESTS_COLLECTED = 5
 #: read the draft and prove one fact about it by their exit status. pytest is left out, since the
 #: gate already runs every test the draft touches.
 STATIC_CHECKS = {"ruff": ["check"], "basedpyright": list[str]()}
-#: Options that would let such a check rewrite the draft or never end, and what only a shell reads.
-WRITING_OPTIONS = ("--fix", "--unsafe-fixes", "--add-noqa", "--add-ignore", "--output-file", "-o", "--watch",
-                   "-w", "--writebaseline", "--exit-zero", "-e")
+#: The options such a check may carry: they choose what is checked, never what is written, how long it
+#: runs or how it exits. An issue's text is untrusted, so any other option leaves the check unrun.
+CHECK_OPTIONS = {"--isolated", "--select", "--config", "--baselinefile", "--level"}
+#: What only a shell reads.
 SHELL_SYNTAX = re.compile(r"[|&;<>$`\n]")
 
 
@@ -834,7 +835,7 @@ def declared_checks(checks: Sequence[str]) -> list[list[str]]:
         head = STATIC_CHECKS.get(argv[0]) if argv else None
         if head is None or argv[1:1 + len(head)] != head:
             continue
-        if not any(argument.split("=", 1)[0] in WRITING_OPTIONS for argument in argv):
+        if {argument.split("=", 1)[0] for argument in argv if argument.startswith("-")} <= CHECK_OPTIONS:
             found.append(argv)
     return found
 
@@ -1073,9 +1074,9 @@ class GateRunner:
                *([] if whole else typed)])] if typed or whole else []) + (
             [("pytest", "pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
                                    "--continue-on-collection-errors", *tests])] if tests else [])
-        # The issue's checks: basedpyright reads the draft's environment and never writes a baseline.
+        # The issue's checks write nothing: `--config fix=true` yields to `--no-fix`, and no baseline is kept.
         issue_runs = {shlex.join(argv): (argv[0], [tool(argv[0]), *argv[1:], *(
-            ["--no-cache"] if argv[0] == "ruff" else
+            ["--no-cache", "--no-fix"] if argv[0] == "ruff" else
             ["--pythonpath", str(interpreter), "--baselinemode", "discard"])]) for argv in self.declared}
         runs += [(check, phase, argv) for check, (phase, argv) in issue_runs.items()]
         found: list[tuple[str, str]] = []

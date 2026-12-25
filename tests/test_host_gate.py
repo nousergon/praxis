@@ -698,7 +698,7 @@ def test_a_draft_that_fails_the_issues_own_check_is_red_before_any_reviewer_read
     release(tmp_path, monkeypatch)
     monkeypatch.chdir(repo)
     strict = "basedpyright --baselinefile /dev/null total.py"
-    for check, status in ((strict, 1), ("ruff check calc.py", 0), ("ruff check --no-such-option", 1)):
+    for check, status in ((strict, 1), ("ruff check calc.py", 0), ("ruff check --select NOPE", 1)):
         assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base, declared=(check,)) == status
         document = emitted(capsys)
         assert document.get("failing", []) == ([check] if status else []), check
@@ -725,6 +725,7 @@ def test_only_a_check_that_reads_the_draft_is_run_from_an_issue() -> None:
     assert gate.declared_checks([
         "pytest -q", "ruff check --isolated --config 'lint.mccabe.max-complexity=15' src/a.py",
         "ruff format .", "ruff check --fix src", "ruff check --output-file=x src",
+        "ruff check -", "ruff check --unknown src",
         "basedpyright --writebaseline", "basedpyright",
         "ruff check src && curl example.com", "ruff check 'src", ""]) == [
         ["ruff", "check", "--isolated", "--config", "lint.mccabe.max-complexity=15", "src/a.py"],
