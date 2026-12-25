@@ -9,7 +9,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -84,6 +83,7 @@ from praxis.process import (
     gate_run_fields,
     github_outage,
     helper_program,
+    kill_group,
     locked,
     masked,
     quoted_reason,
@@ -442,12 +442,6 @@ def started_run(proc: subprocess.Popen[bytes], text: bytes, limit: float,
     if watch.started is None and proc.returncode == GATE_NOT_STARTED:
         queued("host gave up", time.monotonic() - watch.submitted)
     return b"".join(out), b"".join(err)
-
-
-def kill_group(proc: subprocess.Popen[Any]) -> None:
-    """SIGKILL the process group `proc` leads (`command` starts each child in its own session)."""
-    with suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGKILL)
 
 
 #: A child that ends well inside this many seconds is not logged: a draft runs dozens of
