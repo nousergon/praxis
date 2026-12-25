@@ -325,7 +325,7 @@ def state(transport: Transport, payload: dict[str, Any], *, root: Path, own: str
     repo, pull, head = str(payload["repo"]), int(payload["pull"]), str(payload["head"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     pulled = cast(dict[str, Any], read) if isinstance(read, dict) else {}
-    handed = payload.get("auto_merge") is True and not landing_red_lines((), payload.get("red_lines"))
+    handed = hands_merge(payload)
     if not handed and pulled.get("state") == "open":
         answer = _held(transport, repo, pull, pulled, own)
         if answer is not None:
