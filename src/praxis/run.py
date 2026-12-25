@@ -709,6 +709,41 @@ def coverage_gaps(models: Mapping[str, Mapping[str, Any]], order: Sequence[str],
     return gaps
 
 
+def send_beat(destination: str, run_id: str, lane: str, repo: str, issue: int, step: str, status: str,
+              started_at: str) -> bool:
+    """Write one heartbeat record of a run and log its outcome; whether it was written."""
+    from nousergon_lib import agent_heartbeat as heartbeat
+    ref = f"{repo}#{issue}"
+    outcome = heartbeat.send(heartbeat.record(
+        harness="praxis", session_id=run_id, status=status, at=datetime.now(UTC), started_at=started_at,
+        agent_type=lane, model=lane, repo=repo, doing=f"{step} {ref}", step=step, ref=ref), destination)
+    log(run_id, "heartbeat", outcome, "praxis-" + lane)
+    return outcome == "ok"
+
+
+def publish_ends(ledger: Ledger, destination: str | None, source: str) -> int:
+    """The ending record (status `ended`, its step the run's outcome) of every run the ledger ended
+    whose ending is unpublished (`Ledger.publish_ends`), whichever path ended it and whichever lane
+    ran it: the one writer of every run's ending, called by each slot's pass and terminal step and by
+    serve's tick while any is pending (`host.tick`), so a failed write is retried with no slot awake.
+    Without a heartbeat destination nothing is written or marked. Telemetry: a database failure is
+    logged under `source` and never stops a pass; `run_ends_unpublished` counts what stays."""
+    if not destination:
+        return 0
+    from nousergon_lib import agent_heartbeat as heartbeat
+
+    def send(row: dict[str, Any]) -> bool:
+        started = row["started_at"]
+        return send_beat(destination, str(row["run_id"]), str(row["lane"]), str(row["repo"]),
+                         int(row["issue"]), str(row["outcome"] or "ended"), "ended",
+                         heartbeat.iso(started) if isinstance(started, datetime) else "")
+    try:
+        return ledger.publish_ends(send)
+    except psycopg2.Error as exc:
+        log("run-ends", "publish", type(exc).__name__, source)
+        return 0
+
+
 class Runner:
     def __init__(self, ledger: Ledger, adapters: Adapters, *, lease_seconds: int,
                  models: dict[str, dict[str, Any]], trace_spool: Path | None = None,
@@ -779,28 +814,31 @@ class Runner:
 
     def run_row(self, claim: Claim, step: str, *, terminal: bool = False, reason: str = "",
                 reviewer: str = "") -> None:
-        """A claim's run row, and its heartbeat: every claim and step writes both, whatever the model."""
+        """A claim's run row, and its heartbeat: every claim and step writes both, whatever the model.
+        A terminal step's heartbeat is its run's ending record, written by the one writer of every
+        ending (`publish_ends`)."""
         self.ledger.record_run(claim, lane=self.lane, step=step, terminal=terminal, reason=reason,
                                reviewer=reviewer, family=self.draft_family,
                                policy_sha=self.policy_sha if step == "review" else None,
                                policy_rule=("tests_alone" if reviewer == "waived" else "required")
                                if step == "review" and self.policy_sha else None)
-        self.beat(claim, step, "ended" if terminal else "working")
+        if terminal:
+            self.publish_ends()
+        else:
+            self.beat(claim, step, "working")
 
     def beat(self, claim: Claim, step: str, status: str) -> None:
         if not self.heartbeat:
             return
         from nousergon_lib import agent_heartbeat as heartbeat
-        from nousergon_lib.agent_heartbeat import log
         now = datetime.now(UTC)
         self.claimed_at = self.claimed_at or heartbeat.iso(now)
-        ref = f"{claim.repo}#{claim.issue}"
-        outcome = heartbeat.send(heartbeat.record(
-            harness="praxis", session_id=claim.token, status=status, at=now, started_at=self.claimed_at,
-            agent_type=self.lane, model=self.lane, repo=claim.repo, doing=f"{step} {ref}", step=step,
-            ref=ref),
-            self.heartbeat)
-        log(claim.token, "heartbeat", outcome, "praxis-" + self.lane)
+        send_beat(self.heartbeat, claim.token, self.lane, claim.repo, claim.issue, step, status,
+                  self.claimed_at)
+
+    def publish_ends(self) -> int:
+        """`publish_ends` from this runner's pass and terminal steps."""
+        return publish_ends(self.ledger, self.heartbeat, "praxis-" + self.lane)
 
     def waived(self, now: datetime) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Return the shared review-free complexities and any active dated drafter waivers."""
@@ -1102,6 +1140,7 @@ class Runner:
         # A slot that died while serve lived (killed, out of memory) left its claim held: released
         # now by the next pass of any slot, never at its lease's end.
         self.ledger.release_orphans()
+        self.publish_ends()
         rule = self.waived(datetime.now(UTC))
         self.record_policy(rule)
         names = list(dict.fromkeys(self.drafters + self.reviewers
