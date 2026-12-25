@@ -31,9 +31,10 @@ from praxis.records import (
 #: The public GitHub REST endpoint. A private deployment may name another one in its config.
 API = "https://api.github.com"
 #: A pull request's merge state as the ledger acts on it. `open` is still waiting; `checks_red` (a
-#: required check failed) and `unknown` are refusals, never a landing; `conflicted` was marked
+#: required check failed), `base_red` (every red required check failed outside the change:
+#: `outside_change`) and `unknown` are refusals, never a landing; `conflicted` was marked
 #: superseded, its auto-merge off, because it could not take its base.
-PullState = Literal["merged", "closed", "ejected", "checks_red", "conflicted", "open", "unknown",
+PullState = Literal["merged", "closed", "ejected", "checks_red", "base_red", "conflicted", "open", "unknown",
                     "unapproved_merge"]
 #: The comment on a pull request which conflicts with its base: Praxis turned its auto-merge off and
 #: drafts the item again; posted once, so a retried pass does not repeat it.
@@ -446,6 +447,13 @@ def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
 
 #: A check run conclusion GitHub accepts for a required check; any other completed conclusion is red.
 PASSING = frozenset({"success", "neutral", "skipped"})
+#: The App whose check runs are GitHub Actions jobs: a run's id is its job's id.
+ACTIONS_APP = "github-actions"
+#: The steps GitHub Actions itself runs before any of a job's own (`Set up job`: the runner and its
+#: actions; `Initialize containers`: the job's container images). A job that failed in one never ran
+#: the change's code. `startup_failure` is the conclusion of a run that never started at all.
+RUNNER_SETUP_STEPS = frozenset({"Set up job", "Initialize containers"})
+NEVER_STARTED = "startup_failure"
 
 
 class RequiredCheck(NamedTuple):
@@ -507,13 +515,19 @@ def required_checks(transport: Transport, *, repo: str, branch: str) -> set[Requ
     return _required([{"context": name} for name in listed], "app_id")
 
 
+def _by_context(required: Collection[RequiredCheck]) -> dict[str, set[int | None]]:
+    """Pure. Each required context with the App ids that may produce it (None: any)."""
+    by_context: dict[str, set[int | None]] = {}
+    for context, app_id in required:
+        by_context.setdefault(context, set()).add(app_id)
+    return by_context
+
+
 def red_checks(transport: Transport, *, repo: str, sha: str,
                required: Collection[RequiredCheck],
                reported: set[RequiredCheck] | None = None) -> list[str]:
     """Terminal failures on either result surface; optionally collect requirements that reported."""
-    by_context: dict[str, set[int | None]] = {}
-    for context, app_id in required:
-        by_context.setdefault(context, set()).add(app_id)
+    by_context = _by_context(required)
     red: set[str] = set()
     path = f"/repos/{repo}/commits/{sha}"
     for run in _pages(transport, f"{path}/check-runs?filter=latest", key="check_runs"):
@@ -526,8 +540,7 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
         if reported is not None:
             reported.update(RequiredCheck(name, source) for source in sources
                             if source is None or source == app_id)
-        if (None in sources or app_id in sources) and run.get("status") == "completed" \
-                and run.get("conclusion") not in PASSING:
+        if _red_required(run, sources):
             red.add(name)
     seen: set[tuple[str, str]] = set()
     app_ids: dict[str, int] = {}
@@ -568,9 +581,64 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
     return sorted(red)
 
 
+def _red_required(run: dict[str, Any], sources: Collection[int | None]) -> bool:
+    """Pure. Whether a check run is a terminal failure of a required check with these `sources`."""
+    app = run.get("app")
+    app_id = app.get("id") if _is_dict(app) else None
+    return ((None in sources or app_id in sources) and run.get("status") == "completed"
+            and run.get("conclusion") not in PASSING)
+
+
+def _never_ran_the_change(transport: Transport, repo: str, run: dict[str, Any]) -> bool:
+    """Whether a red check run failed before any of its own steps: it never started
+    (`NEVER_STARTED`), or it is a GitHub Actions job whose first unsuccessful step is one of
+    `RUNNER_SETUP_STEPS`. An unreadable job raises."""
+    if run.get("conclusion") == NEVER_STARTED:
+        return True
+    app = run.get("app")
+    if not _is_dict(app) or app.get("slug") != ACTIONS_APP or type(run.get("id")) is not int:
+        return False
+    job = transport("GET", f"/repos/{repo}/actions/jobs/{run['id']}", None)
+    steps = job.get("steps") if _is_dict(job) else None
+    if not _is_list(steps):
+        raise GitHubError("a check run's job steps are unreadable")
+    failed = [step for step in steps if _is_dict(step) and step.get("status") == "completed"
+              and step.get("conclusion") not in PASSING]
+    return bool(failed) and failed[0].get("name") in RUNNER_SETUP_STEPS
+
+
+def outside_change(transport: Transport, *, repo: str, head: str, base: str, red: Collection[str],
+                   required: Collection[RequiredCheck]) -> list[str]:
+    """Each of `red` (required checks red on `head`) annotated with why it failed outside the change:
+    red on `base` too (the pull request's base commit, as GitHub reports it), or failed before
+    running the change's code (`_never_ran_the_change`). Empty unless every one is outside: one red
+    check of the change's own is the change's. An unreadable read raises, so the caller counts."""
+    on_base = set(red_checks(transport, repo=repo, sha=base, required=required))
+    rest = set(red) - on_base
+    infra: set[str] = set()
+    if rest:
+        by_context = _by_context(required)
+        runs: dict[str, list[dict[str, Any]]] = {}
+        for run in _pages(transport, f"/repos/{repo}/commits/{head}/check-runs?filter=latest",
+                          key="check_runs"):
+            if not _is_dict(run) or not isinstance(run.get("name"), str):
+                raise GitHubError("a check run is unreadable")
+            if run["name"] in rest and _red_required(run, by_context.get(run["name"], set())):
+                runs.setdefault(run["name"], []).append(run)
+        # A name red only as a commit status has no run to read: it stays the change's.
+        infra = {name for name, found in runs.items()
+                 if all(_never_ran_the_change(transport, repo, run) for run in found)}
+    if rest - infra:
+        return []
+    return sorted([f"{name} (red on the base)" for name in on_base & set(red)]
+                  + [f"{name} (failed before running the change)" for name in infra])
+
+
 def open_check_state(transport: Transport, *, repo: str, sha: str,
                      pull: dict[str, Any]) -> tuple[PullState, str]:
-    """Assess an open, reviewed pull request against its actual base branch's required checks."""
+    """Assess an open, reviewed pull request against its actual base branch's required checks.
+    Red required checks that all failed outside the change (`outside_change`, against the pull
+    request's base sha) are `base_red`; when that cannot be read, they are `checks_red` as ever."""
     base = pull.get("base")
     branch = base.get("ref") if _is_dict(base) else None
     try:
@@ -579,11 +647,22 @@ def open_check_state(transport: Transport, *, repo: str, sha: str,
             required = required_checks(transport, repo=repo, branch=branch)
         if not required:
             return "unknown", f"its base branch requires no status check: {branch}"
-        if red := red_checks(transport, repo=repo, sha=sha, required=required):
-            return "checks_red", "required checks red: " + ", ".join(red)
+        red = red_checks(transport, repo=repo, sha=sha, required=required)
     except GitHubError as exc:
         return "unknown", f"required checks unreadable: {exc}"
-    return "open", ""
+    if not red:
+        return "open", ""
+    base_sha = base.get("sha") if _is_dict(base) else None
+    if isinstance(base_sha, str) and SHA.fullmatch(base_sha) and base_sha != sha:
+        try:
+            outside = outside_change(transport, repo=repo, head=sha, base=base_sha, red=red,
+                                     required=required)
+        except GitHubError:
+            outside = []
+        if outside:
+            return "base_red", (f"required checks red outside the change at base {base_sha}: "
+                                + ", ".join(outside))
+    return "checks_red", "required checks red: " + ", ".join(red)
 
 
 def _marked_issues(transport: Transport, path: str, since: str,

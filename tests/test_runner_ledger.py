@@ -1541,6 +1541,48 @@ def test_checks_red_a_required_check_failed_on_the_open_pull_request_is_needs_fi
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
 
 
+def base_red_once(ledger: Ledger, lane: str) -> dict[str, Any]:
+    """Claim item 1 on `lane`, carry it to `pending_merge`, and settle it as checks red on the base."""
+    claim = _must_claim(ledger, lane=lane)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=7,
+                         receipt={"repo": "example/project", "url": "https://github.example/pull/7"})
+    answer = {"state": "base_red", "reason": "required checks red outside the change: checks"}
+    assert ledger.settle_merges(lambda _receipt: answer)["base_red"] == 1
+    return ledger.get("example/project", 1)
+
+
+@pytest.mark.reason("base_checks_red")
+def test_a_required_check_already_red_on_the_base_is_not_counted_against_the_item(ledger: Ledger) -> None:
+    """2026-12-23 on: six items stopped because a required check was red for a cause outside their
+    files (an error or a failing test already on the base, a CI image that would not pull). Such a
+    pull request settles `base_checks_red`: needs_fix, no attempt spent, no review round, and the
+    same lane may draft it again on the current base."""
+    ledger.admit(issue())
+    row = base_red_once(ledger, "codex")
+    assert row["stage"] == "needs_fix" and row["reason"].startswith("base_checks_red: ")
+    assert row["history"][-1]["reason_code"] == "base_checks_red"
+    assert not retry_spent(row["history"])
+    assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 1
+    claim = _must_claim(ledger, lane="codex")
+    assert (claim.issue, claim.failures, claim.review_failures) == (1, (), ())
+
+
+def test_a_base_that_stays_red_counts_its_repeat_so_the_attempt_cap_stops_the_item(ledger: Ledger) -> None:
+    """Only the first per relabel epoch is uncounted (`COUNTED_ON_REPEAT`): an item whose pull
+    request keeps meeting a red base is not redrafted forever."""
+    ledger.admit(issue())
+    keys = [("example/project", 1)]
+    base_red_once(ledger, "a")
+    assert requeue(ledger, keys, reason="retry", before=later()) == 1
+    assert base_red_once(ledger, "b")["history"][-1]["reason_code"] == "draft_failed"
+    assert requeue(ledger, keys, reason="retry", before=later()) == 1
+    base_red_once(ledger, "c")
+    assert requeue(ledger, keys, reason="retry", before=later()) == 0
+
+
 @pytest.mark.reason("found_done_refused")
 def test_found_done_refused_a_recorded_row_stops_for_an_agent_to_close(ledger: Ledger) -> None:
     """No runner path records this code since found-done closes on a green current-base gate
