@@ -16,13 +16,17 @@ worker process leaves its cycle report. Each pass removes, by fixed rules and ne
   directory, uv's full reset (`uv cache clean`), then the fetched Pythons, each oldest first;
 - each configured CLI home's session and log files (`CLI_LOGS`) older than that age;
 - once a sweep day, each routed checkout's unreachable Git objects older than that age, by Git's own
-  `git gc --prune`, holding the checkout's lock the worker slots take for its Git commands;
+  `git gc --prune`, holding the checkout's lock the worker slots take for its Git commands; a failed
+  or timed-out compaction is not retried until the next sweep day;
 - clone staging directories (`CLONE_STAGING`) and cycle reports (`CYCLE_REPORT`) older than that age.
 
 What it removed, the bytes freed, the trees kept because a claim holds them, and each measured
 root's size with its largest top-level entries (`measure`; the state root first) are the pass's
 report, which the tick logs and the measurement pass records. A measured root is only measured:
 nothing outside the directories named above is ever removed.
+
+Each uv and Git child runs in its own session (`bounded`), and its whole process group is killed
+however the call ends, so no child it spawned outlives its timeout.
 """
 from __future__ import annotations
 
@@ -39,7 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from praxis.gate import PYTHON_INSTALLS, RUN_PREFIX, UV_CACHE, idle
-from praxis.process import child_environment, failure_summary, locked
+from praxis.process import child_environment, failure_summary, kill_group, locked
 
 #: The default `retention.max_age_days`: a fetched Python, a leftover gate run directory and a CLI
 #: session file older than this are removed.
@@ -222,12 +226,25 @@ def worktrees(sweep: Sweep, root: Path, leased: Callable[[], Collection[str]], l
             sweep.removed["worktrees"] += 1
 
 
+def bounded(argv: list[str], *, cwd: Path | None, env: dict[str, str],
+            timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run `argv` in its own session with its output captured, killing its whole process group
+    (`kill_group`) however the call ends, so no child it spawned outlives `timeout`. A timeout is
+    re-raised as `subprocess.TimeoutExpired` once the group is killed."""
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    finally:
+        kill_group(proc)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 def uv(sweep: Sweep, binary: Path, cache: Path, command: str) -> bool:
     """Run `uv cache <command>` on `cache`; whether it succeeded. A failure is the pass's error."""
     try:
-        done = subprocess.run([str(binary), "cache", command, "--quiet"], capture_output=True, text=True,
-                              timeout=UV_PRUNE_SECONDS, check=False,
-                              env={**child_environment(), "UV_CACHE_DIR": str(cache)})
+        done = bounded([str(binary), "cache", command, "--quiet"], cwd=None, timeout=UV_PRUNE_SECONDS,
+                       env={**child_environment(), "UV_CACHE_DIR": str(cache)})
     except (OSError, subprocess.TimeoutExpired) as exc:
         sweep.errors.append(f"uv cache {command}: {type(exc).__name__}")
         return False
@@ -387,8 +404,12 @@ def compact(sweep: Sweep, checkouts: Iterable[Path], *, day: str, max_age_days: 
     head, a merge-tree result). Git keeps everything a ref, a reflog, a live worktree's HEAD or index
     reaches, and every younger loose object, so a leased claim's tree and an in-flight draft lose
     nothing. The checkout's lock (`CHECKOUT_LOCK`) is held while it runs, so no worker fetch writes
-    under the repack. A checkout or Git directory that is a symlink is skipped and named in the
-    pass's errors: its target is not the checkout Praxis made."""
+    under the repack, and Git's whole process group is killed when the call ends (`bounded`), so no
+    `git repack` it spawned outlives `timeout` or the lock. The day is stamped once Git was attempted,
+    whether it succeeded, exited non-zero, timed out or could not start, so a failed compaction is
+    the pass's error and is retried the next sweep day, never on every tick. A checkout or Git
+    directory that is a symlink is skipped and named in the pass's errors: its target is not the
+    checkout Praxis made."""
     for root in checkouts:
         metadata = root / ".git"
         if root.is_symlink() or metadata.is_symlink() or not metadata.is_dir():
@@ -400,16 +421,16 @@ def compact(sweep: Sweep, checkouts: Iterable[Path], *, day: str, max_age_days: 
         before = disk_bytes(metadata)
         try:
             with locked(metadata / CHECKOUT_LOCK):
-                done = subprocess.run(["git", "gc", "--quiet", f"--prune={max_age_days}.days.ago"],
-                                      cwd=root, capture_output=True, text=True, timeout=timeout,
-                                      check=False, env=child_environment())
+                done = bounded(["git", "gc", "--quiet", f"--prune={max_age_days}.days.ago"],
+                               cwd=root, timeout=timeout, env=child_environment())
         except (OSError, subprocess.TimeoutExpired) as exc:
+            stamp.write_text(day)
             sweep.errors.append(f"git gc {root.name}: {type(exc).__name__}")
             continue
+        stamp.write_text(day)
         if done.returncode:
             sweep.errors.append(f"git gc {root.name}: exit {done.returncode}")
             continue
-        stamp.write_text(day)
         sweep.freed += max(0, before - disk_bytes(metadata))
         sweep.removed["checkout_gcs"] += 1
 
