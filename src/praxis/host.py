@@ -1062,9 +1062,10 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
         if "review_requests" not in config:
             return {**counts, "woken": woken}
         # After the items' intake and wake, so an unreadable review list fails this step without
-        # holding back an item; a request it admitted wakes the slots, any of which answers it.
+        # holding back an item; a request it admitted or left waiting wakes the slots, any of which
+        # answers it (`reviews_wake`).
         reviews = review_intake(config, ledger, watch)
-        if reviews[REVIEWS_ADMITTED]:
+        if reviews_wake(reviews):
             woken += wake_workers(processes, lanes, ready=True, agent_jobs=False, awaiting_github=False,
                                   agent_lanes=document.get("agent_lanes") or [],
                                   drafts=lambda lane: drafts(document, lane))
@@ -1077,6 +1078,15 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             context = argparse.Namespace(tick=Tick(now, ledger, dict(reports)))
             step(registered.key, lambda run=registered.run, context=context: run(config, context))
     return {**reports.pop("intake", {"outcome": "ok", "resting": True}), **reports}
+
+
+def reviews_wake(reviews: Mapping[str, int]) -> bool:
+    """Pure. Whether a ledger pass's review intake wakes the slots: a request it admitted, or one
+    still waiting because no reviewer could run when last claimed (a spend, credit or route refusal
+    that may since have cleared). The idle tick's pass forced by `Watch.busy` reads the list
+    unchanged and admits nothing, so waking on admissions alone would retry a waiting request at most
+    once; waking on waiting requests retries it on every idle tick."""
+    return bool(reviews[REVIEWS_ADMITTED] or reviews[REVIEWS_WAITING])
 
 
 def review_intake(config: HostConfigSpec, ledger: Ledger, watch: Watch | None) -> dict[str, int]:

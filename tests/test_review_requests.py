@@ -298,3 +298,20 @@ def test_already_answered_cancels_without_a_review(ledger: Ledger, word: str) ->
     assert github.posted == [] and set(adapters.steps) <= {"release"}
     assert not review_request.answered([{"body": f"{word} at head {MOVED}"}], HEAD)
     assert not review_request.answered([{"body": f"See: {word} at head {HEAD}"}], HEAD)
+
+
+def test_a_request_left_waiting_wakes_the_slots_on_every_ledger_pass(ledger: Ledger,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """A request no reviewer could answer goes back to wait. The idle tick's pass then reads an
+    unchanged list and admits nothing; it must still wake the slots, or the request waits for an
+    unrelated wake while the waiting alarm pages."""
+    github = GitHub()
+    github.comments = [comment(11, f"CODEX REVIEW READY {REPO}#7 r1 {HEAD}")]
+    config: Any = {"review_requests": SETTINGS, "routes": {REPO: {}}, "tracker": "example/tracker"}
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: github)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    watch = host.Watch()
+    assert host.reviews_wake(host.review_intake(config, ledger, watch)) is True
+    again = host.review_intake(config, ledger, watch)
+    assert again[host.REVIEWS_ADMITTED] == 0
+    assert host.reviews_wake(again) is True
+    assert host.reviews_wake({host.REVIEWS_ADMITTED: 0, host.REVIEWS_WAITING: 0}) is False
