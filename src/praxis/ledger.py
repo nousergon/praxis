@@ -89,9 +89,24 @@ RUNNER_SPEC_BLOCKED = RUNNER_FAILED + "spec_blocked: "
 SETUP_FAILURE = (r"^(setup failed |" + RUNNER_FAILED + r"|draft: adapter command failed: python exited 1: "
                  r"(CommandFailed: git exited [0-9]{1,3}(: (?!.*" + re.escape(REMOTE_REJECTED) + r").*)?"
                  r"|(OSError|FileNotFoundError|PermissionError)(: .*)?)$)")
+#: A draft step deadline (`credit_tools.DEADLINE`) reached while the service cgroup was CPU-throttled
+#: for `adapters.THROTTLED_SHARE` of the step: the runner's, a SETUP_FAILURE that spends no attempt,
+#: but only the first on an item (`throttle_uncounted`). Stable, with no figures, so the setup-hold
+#: alarm (`metrics.setup_holds_1h`) groups every one under one key; the draft_step line has the figures.
+THROTTLED_DEADLINE = "setup failed at the draft: draft step deadline reached under CPU throttling"
+
+
+def throttle_uncounted(runner_faults: Sequence[str]) -> bool:
+    """Pure. Whether a throttled draft deadline stays an uncounted setup hold for an item whose
+    recorded runner failures since admission are `runner_faults` (`Claim.runner_faults`): only when
+    none of them is one. The throttle is read for the whole service cgroup, which the draft's own gate
+    runs and every other slot share, so a draft that burns CPU itself can throttle it. A second one
+    counts as an ordinary deadline, so no item loops through uncounted holds that each spend calls."""
+    return THROTTLED_DEADLINE not in runner_faults
+
+
 #: A gate that never judged the draft spends no retry. Drafter timeouts differ:
-#: `credit_tools.DEADLINE` is a counted `draft_failed`, unless this process's cgroup was CPU-throttled
-#: for `adapters.THROTTLED_SHARE` of the step: that deadline is the runner's, a SETUP_FAILURE.
+#: `credit_tools.DEADLINE` is a counted `draft_failed`, but for the first THROTTLED_DEADLINE.
 GATE_NEVER_JUDGED = r"(GateCouldNotRun: |the landing gate did not (finish before|start))"
 #: A landing refusal whose reason carries this is a pull request held open for a person's merge (a
 #: red line): its needs_fix row is never requeued, so intake never opens a second one for the issue.

@@ -43,7 +43,15 @@ from praxis.adapters import (
 )
 from praxis.chat import SpendLineReached
 from praxis.credit_tools import DEADLINE
-from praxis.ledger import SETUP_FAILURE, SHA, SPEND_LINE_STOP, SPEND_SHARE_WAIT, Ledger, code
+from praxis.ledger import (
+    SETUP_FAILURE,
+    SHA,
+    SPEND_LINE_STOP,
+    SPEND_SHARE_WAIT,
+    THROTTLED_DEADLINE,
+    Ledger,
+    code,
+)
 from praxis.process import CommandFailed, Refusal
 from praxis.records import GatePassed
 from praxis.run import Runner
@@ -1374,8 +1382,41 @@ def test_a_deadline_under_cpu_throttling_never_spends_the_attempt(
     for 40 % of the step, the deadline is the runner's: a setup hold, uncounted."""
     result = deadline_throttled(repository, monkeypatch, 0.4, payload())
     assert re.search(SETUP_FAILURE, result["reason"]), result["reason"]
-    assert result["reason"].startswith(f"setup failed at the draft: {DEADLINE} under CPU throttling (")
+    assert result["reason"] == THROTTLED_DEADLINE
+    assert f"setup failed at the draft: {DEADLINE} under CPU throttling" == THROTTLED_DEADLINE
     assert (result["unclaim"], result["setup"], result["pushed"]) == (True, "draft", False)
+
+
+def test_a_throttled_deadline_after_one_already_recorded_is_counted(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A draft that burns CPU itself throttles the shared service cgroup: with a throttled deadline
+    already in the item's runner failures, the next is an ordinary counted deadline, not another hold."""
+    p = payload()
+    p["runner_faults"] = [THROTTLED_DEADLINE]
+    result = deadline_throttled(repository, monkeypatch, 0.4, p)
+    assert result["reason"].startswith(DEADLINE + " (setup_s=") and "unclaim" not in result
+    assert code("draft refused before push: " + result["reason"]) == "draft_failed"
+
+
+def test_a_throttled_deadline_reason_groups_as_one_setup_hold_key(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Seconds in the reason made each throttled hold its own `setup_holds_1h` key (grouped by
+    `reason.split(": ", 2)[1]`), so the alert named no stage. The reason is stable; the throttled
+    and wall seconds and the step times go to the draft_step line."""
+    keys: set[str] = set()
+    for n, share in enumerate((0.4, 0.9)):
+        p = payload()
+        p.update(run_id="test-run", tracker_issue=7, claim=f"test-claim-{n}")
+        result = deadline_throttled(repository, monkeypatch, share, p)
+        keys.add(result["reason"].split(": ", 2)[1])
+        lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+        [step] = [line for line in lines if line["step"] == "draft_step"]
+        logged = dict(pair.split("=", 1) for pair in shlex.split(step["outcome"]))
+        assert {"setup_s", "model_s", "throttled_s", "of_s"} <= logged.keys()
+        assert logged["reason"] == THROTTLED_DEADLINE
+    assert keys == {"draft step deadline reached under CPU throttling"}
 
 
 @pytest.mark.parametrize("share", [0.05, None])
