@@ -54,7 +54,7 @@ ReasonCode = Literal[
     "review_rounds_exhausted", "review_findings", "review_unavailable",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
     "credential_refused", "credential_mint_failed", "spend_line_stopped", "merge_conflicted",
-    "unapproved_merge", "base_checks_red",
+    "unapproved_merge", "tracker_closed", "base_checks_red",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -185,6 +185,12 @@ MERGE_CONFLICTED: Literal["merge_conflicted"] = "merge_conflicted"
 #: Leads a pending pull request's needs_fix reason when every red required check failed outside the
 #: change (`github.outside_change`): red on its base commit too, or before running the change's code.
 BASE_CHECKS_RED: Literal["base_checks_red"] = "base_checks_red"
+#: A pending pull request whose tracker issue closed (`run.CommandAdapters.landing_step`): its row is
+#: withdrawn with this code, out of flight so it frees its files, its receipt and pull kept. Never a
+#: needs_fix reason, so not in `REASONS`, and never counted against the item or its drafter. Its pull
+#: request is left open for a person, commented once (`Ledger.follow_ups`).
+TRACKER_CLOSED: Literal["tracker_closed"] = "tracker_closed"
+TRACKER_CLOSED_REASON = f"withdrawn: {TRACKER_CLOSED}: "
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
@@ -1196,8 +1202,23 @@ class Ledger:
               AND updated_at>=now()-%s AND stop_notice IS DISTINCT FROM history->-1->>'at'
             ORDER BY repo,issue""", (ENGINE, tracker_key, WITHDRAWN, list(ANNOUNCED), STOP_NOTICE_WINDOW))
 
+    def follow_ups(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Recent, unleased settled pull requests whose GitHub follow-up (`run.follow_up`) is still
+        due for their latest entry: a landed item's earlier open drafts to close, or a `tracker_closed`
+        row's open pull request to comment on. `noticed` marks one done, so a failed one is retried
+        by the next pass, within STOP_NOTICE_WINDOW."""
+        return self._execute("""
+            SELECT repo,issue,stage,reason,pull,receipt,history->-1->>'at' AS marker
+            FROM praxis.issue_ledger
+            WHERE engine=%s AND holder='' AND lease_until IS NULL AND pull IS NOT NULL
+              AND history->-1->>'stage'=stage
+              AND (stage='landed' OR stage=%s AND history->-1->>'reason_code'=%s)
+              AND updated_at>=now()-%s AND stop_notice IS DISTINCT FROM history->-1->>'at'
+            ORDER BY updated_at LIMIT %s""", (ENGINE, WITHDRAWN, TRACKER_CLOSED, STOP_NOTICE_WINDOW, limit))
+
     def noticed(self, repo: str, issue: int, marker: str, *, unlabelled: bool = False) -> None:
-        """Acknowledge this stop's comment and label removal unless a newer entry replaced it."""
+        """Acknowledge this stop's comment and label removal, or a settled pull request's follow-up
+        (`follow_ups`), unless a newer entry replaced it."""
         columns = {"stop_notice": marker}
         if unlabelled:
             columns.update(stop_unlabelled=marker)
@@ -1868,6 +1889,9 @@ class Ledger:
         sees it. A row another pass read within `read_again_seconds` (or that left `pending_merge`
         since the listing) is skipped, so passes running together read each pull request once,
         unless serve asked for a read after that one began (`request_settle`).
+        An open pull request whose tracker issue closed (`tracker_closed`) is withdrawn with that
+        code: out of flight, so it frees its files, its receipt and pull kept and the pull request
+        left open for a person (`follow_ups`).
         Returns the count of each state acted on (open included)."""
         counts = {"merged": 0, "closed": 0, "ejected": 0, "checks_red": 0, "unknown": 0, "open": 0}
         for row in self.pending(limit):
@@ -1938,6 +1962,10 @@ class Ledger:
                        f" person's approval: {url}")
                 counts.setdefault(state, 0)
                 counts[state] += self._settle_merge(row, "needs_fix", why, state)
+            elif state == TRACKER_CLOSED:
+                counts.setdefault(state, 0)
+                counts[state] += self._settle_merge(row, WITHDRAWN, TRACKER_CLOSED_REASON + why, state,
+                                                    withdrawn=TRACKER_CLOSED)
             elif state == "merged":
                 # A held pull request a person merged is landed with their login (`held_merged`).
                 by = status.get("merged_by")
@@ -2062,9 +2090,11 @@ class Ledger:
             AND engine=%s AND claim_token=%s""", (repo, issue, ENGINE, token))
         return found[0]["history"] if found else None
 
-    def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str) -> int:
-        """Move one pending row to its settled stage and record the reason and its run outcome."""
-        reason_code = code(why) if stage == "needs_fix" else None
+    def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str, *,
+                      withdrawn: ReasonCode | None = None) -> int:
+        """Move one pending row to its settled stage and record the reason and its run outcome: a
+        needs_fix reason's code (`code`), or the `withdrawn` code its caller withdrew it with."""
+        reason_code = code(why) if stage == "needs_fix" else withdrawn if stage == WITHDRAWN else None
         if reason_code in COUNTED_ON_REPEAT:
             history = self._history(row["repo"], row["issue"], row["claim_token"])
             reason_code = repeat_code(reason_code, history)
