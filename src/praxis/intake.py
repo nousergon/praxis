@@ -608,6 +608,32 @@ def check(config: Config, body: str, *, title: str = "", labels: Sequence[str] =
             "blocked_by": sorted(issue_spec.blockers(body, tracker_key=config.tracker_key))}
 
 
+def unready_rows(
+    config: Config, ledger: Ledger, transport: github.Transport, listed: Collection[int], *,
+    before: datetime, environment: str, now: datetime,
+) -> dict[tuple[str, int], str]:
+    """Each stale needs_fix row of this tracker (`Ledger.stale_rows`) the pass did not list, whose
+    issue now reads not ready (`issue_spec.readiness`: closed, unlabelled, gated), with the reason
+    `withdraw` records. A person who takes the ready label off holds the item: intake lists only
+    ready issues, so without this read the row is never requeued nor withdrawn and the stale alert
+    stays open. One GET per stale candidate; an unreadable issue stays counted, since its readiness
+    is unknown, and a row whose issue still reads ready keeps counting as stale."""
+    found: dict[tuple[str, int], str] = {}
+    for row in ledger.stale_rows(before=before, environment=environment, now=now,
+                                 tracker_key=config.tracker_key):
+        number = int(row["issue"])
+        if row["repo"] != config.tracker_key or row["adopted"] or number in listed:
+            continue
+        try:
+            issue = github.read_issue(transport, config.tracker, number)
+        except Exception:  # noqa: BLE001 - An unreadable issue's readiness is unknown: it stays counted.
+            continue
+        state = issue_spec.readiness(issue, config.ready_label) if issue.get("number") == number else "ready"
+        if state != "ready":
+            found[(config.tracker_key, number)] = f"issue {state}"
+    return found
+
+
 def refresh_held(ledger: Ledger, fresh: Mapping[tuple[str, int], dict[str, Any]]) -> int:
     """Refresh held specifications through the ledger before any recovery can release them."""
     refreshed, _ = ledger.refresh_specifications(
@@ -693,6 +719,8 @@ def intake(
     )
     counts["requeued"] = queued.ready
     counts["agent jobs queued"] = queued.agent_jobs
+    refused.update(unready_rows(config, ledger, transport, {issue["number"] for issue in issues},
+                                before=now - config.stale_after, environment=environment, now=now))
     if refused and (withdrawn := ledger.withdraw(refused, environment=environment, before=now, now=now)):
         counts["withdrawn"] = withdrawn
     ledger.count_contract_refusals(contract_refusals, now=now)
