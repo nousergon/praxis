@@ -1021,6 +1021,111 @@ def close_landed(transport: Transport, tracker: str, *, repo: str, pull: int, it
     return closed
 
 
+#: A tracker answer that the issue is not there: deleted (410), or gone from the tracker (404).
+ISSUE_GONE = (404, 410)
+#: The head-branch prefix of every pull request Praxis opens (`adapters.GitAdapters`).
+BRANCH_PREFIX = "praxis/"
+#: The title of every pull request Praxis opens leads with this, then the item (`draft_title`).
+DRAFT_TITLE = "Implement "
+#: An issue a tracker comment names: a link to it on the tracker, or a bare `#N`.
+ISSUE_REFERENCE = re.compile(r"(?:/issues/|(?<![\w/])#)([1-9][0-9]*)\b")
+
+
+def item_ref(tracker: str, issue: int) -> str:
+    """Pure. How a draft names its tracker item, `<tracker name>-I<issue>`, in its title and trailer."""
+    return f"{tracker.split('/')[-1]}-I{issue}"
+
+
+def draft_title(tracker: str, issue: int) -> str:
+    """Pure. The title of the pull request Praxis opens for tracker item `issue`."""
+    return DRAFT_TITLE + item_ref(tracker, issue)
+
+
+def _last_comment(transport: Transport, path: str, count: object) -> str:
+    """The body of the issue's last comment, from its last page of `count` comments, or ""."""
+    if type(count) is not int or count < 1:
+        return ""
+    page = (count - 1) // COMMENT_PAGE + 1
+    listed = transport("GET", f"{path}/comments?per_page={COMMENT_PAGE}&page={page}", None)
+    if not _is_list(listed):
+        raise GitHubError("the comment listing was not returned")
+    last = listed[-1] if listed else None
+    return str(last.get("body") or "") if _is_dict(last) else ""
+
+
+def tracker_closed(transport: Transport, tracker: str, *, item_tracker: str, issue: int) -> str | None:
+    """Why a pending pull request's tracker issue no longer stands, or None while it is open: it is
+    closed (or gone, `ISSUE_GONE`), named with the replacement issues its last comment names, so its
+    row stops holding its files (system-ops#464: an open draft of a replaced issue held the
+    replacement itself for hours). An item of another tracker is never judged (None). A read that
+    fails is logged and answers None: the pull request's own state stands and the next pass reads
+    again."""
+    from nousergon_lib.agent_heartbeat import log
+
+    number = _tracker_issue(tracker, item_tracker, issue)
+    if number is None:
+        return None
+    path = f"/repos/{tracker}/issues/{number}"
+    try:
+        read = read_issue(transport, tracker, number)
+        if read.get("state") != "closed":
+            return None
+        last = _last_comment(transport, path, read.get("comments"))
+        named = sorted({int(n) for n in ISSUE_REFERENCE.findall(last)} - {number})
+    except Exception as exc:  # noqa: BLE001 - an unread issue leaves the pull request's own state.
+        if isinstance(exc, GitHubError) and exc.status in ISSUE_GONE:
+            return f"tracker issue {tracker}#{number} is gone (HTTP {exc.status})"
+        log(f"{tracker}#{number}", "tracker_closed_read", f"retry:{type(exc).__name__}", "praxis-tracker")
+        return None
+    replaced = f"; replaced by {', '.join(f'{tracker}#{n}' for n in named)}" if named else ""
+    return f"tracker issue {tracker}#{number} is closed{replaced}"
+
+
+def notify_withdrawn(transport: Transport, *, repo: str, pull: int, reason: str) -> bool:
+    """Comment once on the open pull request of a row withdrawn because its tracker issue closed
+    (`tracker_closed`): what was closed, and that a person decides whether to close the pull request.
+    Praxis never closes it, since no merged pull request supersedes it. False, with one log line,
+    leaves the comment due for the next pass; the row stays withdrawn whatever this answers."""
+    from nousergon_lib.agent_heartbeat import log
+
+    body = (f"Praxis withdrew this pull request's item: {reason}. It no longer holds the item's files. "
+            "A person decides whether to close this pull request.")
+    try:
+        comment_once(transport, repo, pull, body)
+    except Exception as exc:  # noqa: BLE001 - a failed comment is retried; it never moves the row.
+        log(f"{repo}#{pull}", "withdrawn_notice", f"retry:{type(exc).__name__}", "praxis-tracker")
+        return False
+    return True
+
+
+def close_earlier_drafts(transport: Transport, *, repo: str, pull: int, item_tracker: str,
+                         issue: int) -> bool:
+    """Close every other open pull request in `repo` that Praxis opened for the same tracker item
+    (head branch under `BRANCH_PREFIX`, title `draft_title`) once pull request `pull` merged, each
+    with one comment naming the merged one: an item drafted more than once left its earlier drafts
+    open. False, with one log line, leaves the cleanup due for the next pass; the landing stands
+    whatever this answers."""
+    from nousergon_lib.agent_heartbeat import log
+
+    title = draft_title(item_tracker, issue)
+    body = (f"Closed by Praxis: https://github.com/{repo}/pull/{pull} merged for "
+            f"{item_ref(item_tracker, issue)}.")
+    try:
+        for row in list(_pages(transport, f"/repos/{repo}/pulls?state=open")):
+            head = row.get("head") if _is_dict(row) else None
+            number = row.get("number") if _is_dict(row) else None
+            ref = head.get("ref") if _is_dict(head) else None
+            if (not _is_dict(row) or type(number) is not int or number == pull or row.get("title") != title
+                    or not isinstance(ref, str) or not ref.startswith(BRANCH_PREFIX)):
+                continue
+            comment_once(transport, repo, number, body)
+            transport("PATCH", f"/repos/{repo}/pulls/{number}", {"state": "closed"})
+    except Exception as exc:  # noqa: BLE001 - a failed close is retried; it never moves the row.
+        log(f"{repo}#{pull}", "earlier_drafts_close", f"retry:{type(exc).__name__}", "praxis-tracker")
+        return False
+    return True
+
+
 def file_issues(transport: Transport, tracker: str, number: int,
                 replacements: list[Replacement]) -> FileReceipt:
     """File typed replacements by record key and confirm the original issue closed."""

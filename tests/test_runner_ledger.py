@@ -1148,6 +1148,112 @@ def test_claim_skips_an_item_whose_files_overlap_one_in_flight_until_it_lands(le
     assert [h["stage"] for h in ledger.get("example/project", 2)["history"]] == ["ready", "claimed"]
 
 
+class FakeGitHub:
+    """A GitHub transport answering fixed reads by path, recording every call; a POST or PATCH is
+    answered `{}` unless `fail` names its path, which raises once."""
+
+    def __init__(self, reads: dict[str, object], fail: Sequence[str] = ()) -> None:
+        self.reads = reads
+        self.fail = list(fail)
+        self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def __call__(self, method: str, path: str, body: dict[str, Any] | None = None) -> object:
+        from praxis.github import GitHubError
+        self.calls.append((method, path, body))
+        if path in self.fail:
+            self.fail.remove(path)
+            raise GitHubError("HTTP 502", 502)
+        if method == "GET":
+            return self.reads.get(path.split("?", 1)[0], [])
+        return {}
+
+    def writes(self) -> list[tuple[str, str, dict[str, Any] | None]]:
+        return [call for call in self.calls if call[0] != "GET"]
+
+
+def landing_runner(ledger: Ledger, state: str, tracker: FakeGitHub, repo: FakeGitHub) -> Runner:
+    """A runner whose state step is a queue route answering `state`, over fake GitHub transports."""
+    import sys
+
+    from test_runner import MODELS
+
+    from praxis.run import CommandAdapters, LandingCallbacks, LandingRoute, Runner
+
+    route = LandingRoute(lambda _: {"allowed": True}, lambda _: {}, lambda _: {"state": state})
+    callbacks = LandingCallbacks(lambda _step, _payload: "", "example/project", tracker,
+                                 {"example/project": route}, repo_transport=lambda _repo: repo)
+    steps = ("budget", "draft", "review", "check", "land", "state")
+    adapters = CommandAdapters({step: [sys.executable, "-c", "print('{}')"] for step in steps}, 5,
+                               landing=callbacks)
+    return Runner(ledger, adapters, lease_seconds=60, models=MODELS, admission=READY)
+
+
+@pytest.mark.reason("tracker_closed")
+def test_a_pending_pull_request_whose_tracker_issue_closed_is_withdrawn_and_frees_its_files(
+        ledger: Ledger) -> None:
+    """system-ops#464: an open draft of a tracker issue a reviewed rewrite had closed stayed at
+    pending_merge and held the replacement, which shares its files, as files_busy for hours. The
+    row is withdrawn `tracker_closed`, its pull request left open for a person with one comment
+    naming the closed issue and its replacement; a failed comment is retried and never moves the row."""
+    waiting(ledger)
+    ledger.admit(issue(2, files=["src/example.py"]))
+    assert ledger.claim(60) is None
+    tracker = FakeGitHub({
+        "/repos/example/project/issues/1": {"number": 1, "state": "closed", "comments": 1},
+        "/repos/example/project/issues/1/comments": [
+            {"body": "Reviewed rewrite: replaced by https://github.com/example/project/issues/9."}],
+    })
+    repo = FakeGitHub({}, fail=["/repos/example/project/issues/7/comments"])
+    runner = landing_runner(ledger, "open", tracker, repo)
+    assert runner.reconcile()["tracker_closed"] == 1
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "withdrawn" and row["pull"] == 7 and row["receipt"]["repo"] == "example/project"
+    assert row["history"][-1]["reason_code"] == "tracker_closed"
+    assert "example/project#1 is closed; replaced by example/project#9" in row["reason"]
+    assert [call[0] for call in repo.writes()] == ["POST"]
+    runner.reconcile()
+    runner.reconcile()
+    posts = repo.writes()
+    assert len(posts) == 2 and all(call[0] == "POST" for call in posts)
+    assert posts[-1][2] is not None and "example/project#9" in posts[-1][2]["body"]
+    assert "A person decides whether to close" in posts[-1][2]["body"]
+    assert not any(call[0] == "PATCH" for call in repo.calls)
+    assert _must_claim(ledger).issue == 2
+
+
+def test_a_landed_item_closes_its_earlier_open_pull_requests(
+        ledger: Ledger, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An item drafted more than once left its earlier pull requests open after a later one merged.
+    Once one merges, every other open pull request Praxis opened for the same item is closed with
+    one comment naming the merged one; another item's, or a person's branch, is left. A failed close
+    is retried on the next pass and never moves the landed row."""
+    from praxis import run
+    def closed(*_args: object, **_kwargs: object) -> bool:
+        return True
+
+    monkeypatch.setattr(run, "close_landed", closed)
+    waiting(ledger)
+    pulls = [
+        {"number": 5, "title": "Implement project-I1", "head": {"ref": "praxis/earlier"}},
+        {"number": 6, "title": "Implement project-I2", "head": {"ref": "praxis/other"}},
+        {"number": 7, "title": "Implement project-I1", "head": {"ref": "praxis/merged"}},
+        {"number": 8, "title": "Implement project-I1", "head": {"ref": "person/branch"}},
+    ]
+    repo = FakeGitHub({"/repos/example/project/pulls": pulls}, fail=["/repos/example/project/pulls/5"])
+    runner = landing_runner(ledger, "merged", FakeGitHub({}), repo)
+    assert runner.reconcile()["merged"] == 1
+    assert ledger.get("example/project", 1)["stage"] == "landed"
+    runner.reconcile()
+    runner.reconcile()
+    assert ledger.get("example/project", 1)["stage"] == "landed"
+    closes = [call for call in repo.writes() if call[0] == "PATCH"]
+    assert closes == [("PATCH", "/repos/example/project/pulls/5", {"state": "closed"})] * 2
+    comments = [call for call in repo.writes() if call[0] == "POST"]
+    assert {call[1] for call in comments} == {"/repos/example/project/issues/5/comments"}
+    body = comments[0][2]
+    assert body is not None and "https://github.com/example/project/pull/7" in body["body"]
+
+
 def test_an_item_declaring_no_files_overlaps_every_item_of_its_repository(ledger: Ledger) -> None:
     """An item with no Files bounds no edit surface, so it is never in flight beside another item
     of its target repository, in either direction; another repository's item is unaffected."""

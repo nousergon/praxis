@@ -172,6 +172,16 @@ item's specification or the operator's configuration:
 current base. The first conflict spends no attempt; a repeat is recorded as `draft_failed`, so
   the attempt cap stops an item that keeps conflicting.
 
+- `tracker_closed` (a withdrawal, not a needs_fix reason): the tracker issue of a pull request
+  still open and unmerged at `pending_merge` was closed or is gone, for example when a reviewed
+  rewrite replaced it. The state read also reads the tracker issue
+  (`github.tracker_closed`; a person's handoff of the pull request is left). The row is withdrawn with
+  this code, out of flight, so it no longer holds its files from a ready item, such as the
+  replacement itself (system-ops#464). Its receipt and pull are kept, and it is never counted
+  against the item or its drafter. Praxis does not close the pull request, since no merged pull
+  request supersedes it: it comments once, naming the closed issue and any replacement the
+  issue's last comment names, and a person decides whether to close it (`github.notify_withdrawn`).
+
 - `no_cross_family_reviewer`: no reviewer of another family was configured for the item. The
   runner no longer records it (such an agent job is never claimed); rows that carry it still wait
   for a person.
@@ -332,6 +342,12 @@ list in Praxis's configuration. A branch that requires none is refused as unknow
 handed to auto-merge, since GitHub would merge it unchecked. A read that raised answered nothing: the item keeps waiting with
 `reconcile retry: <error class>` as its reason and the next pass reads GitHub again, so an
 outcome is always read, never inferred from a failed read.
+A settled pull request can owe one GitHub follow-up (`Ledger.follow_ups`): a landed item's other
+open pull requests (a `praxis/` head and the same `Implement <item>` title) are closed, each with one
+comment naming the merged one (`github.close_earlier_drafts`), and a `tracker_closed` row's pull
+request gets its one comment. The runner does it after the settle pass (`run.follow_up`) and marks it
+done (`Ledger.noticed`). A failure is logged with its reason and retried on the next pass for a day
+(`STOP_NOTICE_WINDOW`), and it never changes the row's outcome.
 GitHub's auto-merge never updates a branch. So when an own pull request that was handed to
 auto-merge (no red line, no adoption) waits `behind` a base that requires up-to-date branches,
 the state step updates it. It uses GitHub's update-branch, pinned to the recorded head

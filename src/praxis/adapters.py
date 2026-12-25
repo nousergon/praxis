@@ -498,9 +498,10 @@ def step_log(run_id: str, step: str, name: str, *, always: bool) -> Generator[No
 
 def commit_message(payload: dict[str, Any], route: dict[str, Any]) -> str:
     """The draft commit: its route's anchored trailer (default `Tracker: {tracker}`), then `Drafted-by:`."""
-    tracker = str(payload.get("tracker_repo") or payload["repo"]).split("/")[-1] + f"-I{payload['issue']}"
+    tracker = github.item_ref(str(payload.get("tracker_repo") or payload["repo"]), int(payload["issue"]))
     trailer = str(route.get("trailer", "Tracker: {tracker}")).replace("{issue}", str(payload["issue"]))
-    return f"Implement {tracker}\n\n{trailer.replace('{tracker}', tracker)}\nDrafted-by: {payload['lane']}"
+    return (f"{github.DRAFT_TITLE}{tracker}\n\n{trailer.replace('{tracker}', tracker)}\n"
+            f"Drafted-by: {payload['lane']}")
 
 
 #: An agent command's per-turn usage field -> the receipt's usage field.
@@ -1547,7 +1548,7 @@ class GitAdapters:
         (`records.landable`: a record from before the rubric resumes into a landing that must refuse)."""
         head, branch = retry.get("head"), retry.get("branch")
         if not isinstance(head, str) or not SHA.fullmatch(head) or not isinstance(branch, str) \
-                or not branch.startswith("praxis/") or not landable(retry):
+                or not branch.startswith(github.BRANCH_PREFIX) or not landable(retry):
             return None
         repo, tree = self.context(payload)
         if tree.exists():
@@ -1609,7 +1610,7 @@ class GitAdapters:
         repo, tree = self.context(payload)
         if tree.exists():
             raise Refusal("claim worktree already exists; inspect it before retry")
-        branch, step = "praxis/" + payload["claim"], "fetch"
+        branch, step = github.BRANCH_PREFIX + payload["claim"], "fetch"
         unpushable = tuple(self.config.get("unpushable") or ())
         def setup(step: str, detail: str) -> dict[str, Any]:
             # Praxis's own setup failed before any model call: nothing was drafted or spent, so it
@@ -2445,7 +2446,7 @@ class GitAdapters:
                 shutil.rmtree(tree)
         self.git(repo, "worktree", "prune")
         with suppress(CommandFailed):
-            self.git(repo, "branch", "-D", "praxis/" + payload["claim"])
+            self.git(repo, "branch", "-D", github.BRANCH_PREFIX + payload["claim"])
         return {"released": True, "claim": payload["claim"]}
 
     def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
