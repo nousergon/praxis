@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -57,7 +58,7 @@ def test_a_draft_missing_a_named_test_is_red_before_the_landing_gate_runs(
     gates: list[str] = []
 
     def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
-             regenerated: Path | None = None) -> GatePassed:
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
         gates.append(head)
         return _no_gate(repo, route, base, head, tree)
 
@@ -99,7 +100,7 @@ def test_a_draft_that_defines_every_named_test_reaches_the_landing_gate(
     gates: list[str] = []
 
     def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
-             regenerated: Path | None = None) -> GatePassed:
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
         gates.append(head)
         return _no_gate(repo, route, base, head, tree)
 
@@ -1128,7 +1129,8 @@ def test_drafter_deadline_is_counted_on_every_session(
     gates: list[str] = []
 
     def gate(_repo: str, _route: dict[str, Any], _base: str, _head: str, tree: Path,
-             regenerated: Path | None = None) -> tuple[CommandFailed, tuple[str, str]]:
+             regenerated: Path | None = None, declared: Sequence[str] = (),
+             ) -> tuple[CommandFailed, tuple[str, str]]:
         gates.append((tree / "example.txt").read_text())
         return CommandFailed("gate", 1, "tests red"), ("verdict_missing", "exit 1")
 

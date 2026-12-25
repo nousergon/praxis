@@ -326,7 +326,8 @@ def gate_item(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
     monkeypatch.chdir(worktree)
 
     def steps(_settings: object, base: str, reproduce: object,
-              regenerated: object = None, _phases: object = None) -> dict[str, object]:
+              regenerated: object = None, _phases: object = None,
+              _declared: object = ()) -> dict[str, object]:
         assert reproduce == [] and regenerated is None
         calls.append(base)
         return gate.passed(["publication"])
