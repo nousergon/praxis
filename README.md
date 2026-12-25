@@ -120,11 +120,13 @@ whose complexity label `nousergon_lib.merge_policy.review_required` waives relea
 it is, and the run log and release notes record the waived PR number. Praxis labels
 the PRs it opens from the work item's complexity.
 
-Any other PR releases only when its landed tree is its head's tree and
-`nousergon_lib.merge_policy.reviewed_at` passes: the newest `PASS at head <sha>` or
-`FAIL at head <sha>` comment at that exact head, written by a person with write access,
-is a PASS. App comments do not count. The release notes link to that comment. A refusal
-names one reason: `not_one_merged_pull`, `landed_tree_differs`, `no_pass_at_head`,
+Any other PR releases only when `nousergon_lib.merge_policy.reviewed_at` passes: the
+newest `PASS at head <sha>` or `FAIL at head <sha>` comment at an exact commit, written by
+a person with write access, is a PASS. App comments do not count. A verdict on the landed
+commit decides. Otherwise the verdict is the PR head's, and the landed commit must make
+the same change as the head, compared by `git patch-id --stable`, so a squash onto a newer
+main still releases. The release notes link to that comment. A refusal names one reason:
+`not_one_merged_pull`, `landed_change_differs`, `diff_unreadable`, `no_pass_at_head`,
 `non_pass_verdict` or `permission_unreadable`. A refused change ships with the next
 reviewed merge.
 

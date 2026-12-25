@@ -28,7 +28,12 @@ def comment(body: str, login: str = WRITER, kind: str = "User", url: str = URL) 
     return {"user": {"login": login, "type": kind}, "body": body, "html_url": url}
 
 
-def verified(*comments: dict[str, Any], head: str = HEAD, landed_tree: str = "shared",
+CHANGE = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n"
+OTHER = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+other\n"
+PARENT = "d" * 40
+
+
+def verified(*comments: dict[str, Any], head: str = HEAD, landed: str = CHANGE, reviewed: str = CHANGE,
              labels: tuple[str, ...] = ("complexity:mid",),
              writers: frozenset[str] = frozenset({WRITER})) -> str:
     """`release_review.release_review` over fixed GitHub answers: one PR merged at SHA with `head`."""
@@ -38,8 +43,7 @@ def verified(*comments: dict[str, Any], head: str = HEAD, landed_tree: str = "sh
         f"{root}/pulls/7": {"number": 7, "merge_commit_sha": SHA, "merged_at": "2026-01-01T00:00:00Z",
                             "head": {"sha": head}, "base": {"ref": "main", "repo": {"full_name": REPO}},
                             "labels": [{"name": label} for label in labels]},
-        f"{root}/git/commits/{head}": {"tree": {"sha": "shared"}},
-        f"{root}/git/commits/{SHA}": {"tree": {"sha": landed_tree}},
+        f"{root}/commits/{SHA}": {"parents": [{"sha": PARENT}]},
         f"{root}/issues/7/comments?per_page=100": [list(comments)],
     }
 
@@ -50,8 +54,16 @@ def verified(*comments: dict[str, Any], head: str = HEAD, landed_tree: str = "sh
             return {"permission": "write" if login in writers else "read"}
         return responses[path]
 
+    diffs = {f"{root}/commits/{SHA}": landed, f"{root}/compare/{PARENT}...{head}": reviewed}
+
+    def diff(path: str) -> str:
+        if path not in diffs:
+            raise subprocess.CalledProcessError(1, ["gh", "api", path])
+        return diffs[path]
+
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(release_review, "gh_api", github)
+        patch.setattr(release_review, "gh_diff", diff)
         return release_review.release_review(REPO, SHA, release_review.judge(REPO))
 
 
@@ -96,9 +108,26 @@ def test_a_verdict_not_on_the_first_line_is_not_a_verdict() -> None:
     refused("no_pass_at_head", comment(f"Looks fine.\nPASS at head {HEAD}"))
 
 
-def test_a_landed_tree_that_differs_from_the_reviewed_head_is_refused() -> None:
-    refused("landed_tree_differs", comment(f"PASS at head {HEAD}"), landed_tree="changed")
-    refused("landed_tree_differs", comment(f"PASS at head {SHA}"), landed_tree="changed")
+def test_a_squash_onto_a_newer_main_with_the_same_change_releases() -> None:
+    newer_context = CHANGE.replace("@@ -1 +1 @@", "@@ -7 +7 @@")
+    assert verified(comment(f"PASS at head {HEAD}"), landed=newer_context) == URL
+
+
+def test_a_landed_change_that_differs_from_the_reviewed_head_is_refused() -> None:
+    refused("landed_change_differs", comment(f"PASS at head {HEAD}"), landed=OTHER)
+
+
+def test_an_unreadable_diff_is_refused() -> None:
+    refused("diff_unreadable", comment(f"PASS at head {HEAD}"), landed="")
+    refused("diff_unreadable", comment(f"PASS at head {HEAD}"), reviewed="not a diff\n")
+
+
+def test_a_writers_pass_on_the_landed_commit_releases_a_changed_merge() -> None:
+    assert verified(comment(f"PASS at head {SHA}"), landed=OTHER) == URL
+
+
+def test_a_writers_fail_on_the_landed_commit_outweighs_a_pass_at_the_head() -> None:
+    refused("non_pass_verdict", comment(f"PASS at head {HEAD}"), comment(f"FAIL at head {SHA}"))
 
 
 def test_a_pass_at_the_landed_commit_counts_when_it_is_the_head() -> None:
