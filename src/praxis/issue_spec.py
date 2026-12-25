@@ -196,7 +196,10 @@ def replacement_form(record: Replacement) -> dict[str, object]:
 
 #: The heading of the base files a drafter reads but never changes, at any heading level or as a bold
 #: label: the form an agent's reviewed rewrite renders (`records.Replacement.acceptance`).
-BASE_FILES_HEADING = re.compile(rf"^[ \t]*(?:#{{1,6}}[ \t]*|\*\*){BASE_FILES}\b[^\n]*$", re.I | re.M)
+#: A bold label is the whole line, closed, with an optional colon (`**Required base files:**`), as the
+#: form and a Markdown label write it: a paragraph that merely begins with the phrase is a criterion.
+BASE_FILES_HEADING = re.compile(
+    rf"^[ \t]*(?:#{{1,6}}[ \t]+{BASE_FILES}\b[^\n]*|\*\*{BASE_FILES}:?\*\*:?[ \t]*)$", re.I | re.M)
 NEXT_HEADING = re.compile(r"^[ \t]*(?:#{1,6}[ \t]|\*\*[^*\n]+\*\*:?[ \t]*$)", re.M)
 NAMED_TEST = re.compile(r"(?<![\w/.-])test_\w+(?!\w|\.py\b|/)")
 
@@ -377,15 +380,20 @@ def cited_paths(body: str) -> list[str]:
 
 def acceptance_outside_pull_request(body: str) -> str | None:
     """The first acceptance line that needs something outside the pull request (`OUTSIDE_PULL_REQUEST`),
-    or None. Read are the lines of the declared Acceptance (`_declared`, the whole section a reviewer
-    answers line by line, so no heading or bold line inside it hides one), and every line of the
-    context saying what done means or when it is done, that line alone; background prose may talk
-    about production without making it the result."""
-    prepared, context = _sections(body)
-    accepted = _metadata_text(_declared([prepared.get("Acceptance", "")]))
-    lines = [*_lines(accepted),
-             *(line for line in _lines(_metadata_text("".join(context))) if DONE_LINE.search(line))]
-    return next((line for line in lines if OUTSIDE_PULL_REQUEST.search(line)), None)
+    or None. Read is every line from the first Acceptance heading, label or form answer to the end of
+    the body, whatever ends the section itself, so no heading, label or section boundary can hide a
+    line from it; and, before that heading, every line saying what done means or when it is done, that
+    line alone, since background prose may talk about production without making it the result. This
+    reads every line the section and its context ever held, so a change to where the section ends
+    (`_acceptance_end`) can only tighten it. Comments and code blocks are not read."""
+    text, _, _, headings = _outline(body)
+    start = next((heading[0] for heading in headings if heading[2].removesuffix(":") == "Acceptance"),
+                 len(text))
+    lines = _metadata_text(text).split("\n")
+    at = text[:start].count("\n")
+    before = [line for line in _lines("\n".join(lines[:at])) if DONE_LINE.search(line)]
+    return next((line for line in [*before, *_lines("\n".join(lines[at:]))]
+                 if OUTSIDE_PULL_REQUEST.search(line)), None)
 
 
 def acceptance_without_lines(body: str) -> bool:
@@ -489,17 +497,26 @@ def _acceptance_end(body: str, headings: Sequence[tuple[int, int, str, int]]) ->
                 len(body))
 
 
+def _outline(body: str) -> tuple[str, list[tuple[int, int, str, int]], list[tuple[int, int, str, int]],
+                             list[tuple[int, int, str, int]]]:
+    """The body with CommonMark line endings and no comments, so that block line numbers index its
+    lines; its form fields (`_form_headings`); every top-level heading and bold label (`_headings`);
+    and those that open a section: the form's fields, or each `##` heading, bold label, and
+    Acceptance heading of any level."""
+    body = ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
+    form = _form_headings(body)
+    every = list(_headings(body))
+    return body, form, every, form or [heading for heading in every if heading[3] in (0, 2)
+                                       or heading[2].removesuffix(":") == "Acceptance"]
+
+
 def _sections(body: str, preparer_heading: str | None = None) -> tuple[dict[str, str], list[str]]:
     """Split a body into its prepared sections and the surrounding prose, in order. A Markdown section
     opens at a `##` heading or a bold label, and an Acceptance section at a heading of any level too;
     each ends where the next opens, but Acceptance, which ends only by `_acceptance_end`: the text
-    between its end and the next section is context."""
-    # CommonMark line endings, so that block line numbers index these lines.
-    body = ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
-    form = _form_headings(body)
-    every = list(_headings(body))
-    headings = form or [heading for heading in every
-                        if heading[3] in (0, 2) or heading[2].removesuffix(":") == "Acceptance"]
+    between its end and the next section is context. A section named twice keeps its first, but
+    Acceptance, whose sections are all read, joined in order."""
+    body, form, every, headings = _outline(body)
     context = [body[:headings[0][0]] if headings else body]
     prepared: dict[str, str] = {}
     index = 0
@@ -517,7 +534,12 @@ def _sections(body: str, preparer_heading: str | None = None) -> tuple[dict[str,
                 context.append(body[end:following])
         if name in SECTIONS:
             text = body[content:end].strip()
-            prepared.setdefault(name, "" if text == NO_ANSWER else text)
+            text = "" if text == NO_ANSWER else text
+            if name == "Acceptance":
+                # Every Acceptance section is a reviewer's, in order: a second is never dropped.
+                prepared[name] = "\n\n".join(part for part in (prepared.get(name), text) if part)
+            else:
+                prepared.setdefault(name, text)
         elif preparer_heading and level == 2 and name.startswith(preparer_heading):
             context.append(body[content:end])
         else:

@@ -785,8 +785,7 @@ def test_an_acceptance_about_production_code_is_admitted(
 ) -> None:
     """Codex review of PR 187: a fully local acceptance was refused because its nested Implementation
     section said to rerun a test "after the production change", the repository's production code.
-    Only the Acceptance section's own lines and each Done line are read, and production code or a
-    change to it is what a pull request holds."""
+    Production code, or a change to it, is what a pull request holds."""
     body = BODY.replace("Works as described.", acceptance)
     assert run(config, ledger, listing(ready(body=body)))["admitted"] == 1
 

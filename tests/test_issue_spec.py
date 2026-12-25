@@ -95,6 +95,73 @@ def test_a_test_named_after_a_bold_line_inside_the_acceptance_is_collected() -> 
     assert issue_spec.named_tests(row.acceptance) == ["test_after_bold"]
 
 
+@pytest.mark.parametrize("body", [
+    "## Acceptance\n**Behaviour**\n\nDone when the job runs after merge.",
+    "## Acceptance\n- Works.\n\nNotes\n=====\n\nThe job runs after merge.",
+])
+def test_an_after_merge_line_past_any_acceptance_boundary_is_refused(body: str) -> None:
+    """Review rounds 5 and 6 of praxis PR 255: each new rule for where Acceptance ends (a bold first
+    line, a setext heading) moved an after-merge line out of the section, and intake admitted what
+    main refused. The check reads from the Acceptance heading to the end of the body, whatever ends
+    the section."""
+    assert issue_spec.acceptance_outside_pull_request(body)
+
+
+#: Bodies and whether main (942c9bf) refused each as needing a result outside the pull request,
+#: recorded by running its `acceptance_outside_pull_request` on them.
+MAIN_REFUSED = [
+    ("## Acceptance\n- Works.\n\nNotes\n=====\n\nThe job runs after merge.", True),
+    ("## Acceptance\n**Behaviour**\n\nDone when the job runs after merge.", True),
+    ("## Acceptance\n- Works.\n\n### Implementation\nDeploy after merge.", False),
+    ("## Acceptance\n- Works after merge.", True),
+    ("## Acceptance\n- Works.\n\n## Notes\nDone when it is deployed to production.", True),
+    ("Done when the next scheduled run passes.\n\n## Acceptance\n- Works.", True),
+    ("**Acceptance:**\n- Works.\n\n**Notes:**\nThe production run is fine.", False),
+    ("## Acceptance\n- Works.\n\n# Background\nWe saw it in production data.", False),
+    ("### Acceptance\n- First.\n\n## Acceptance\n- Second.\n\nThe job runs after merge.", True),
+    ("## Acceptance\n- Works.\n\n**Required base files** listed below; it goes live once merged.", False),
+    ("## Acceptance\n- Works.\n\n## Files\n- `a.py`\n\n## Checks\n- `pytest -q`", False),
+    ("## Acceptance\n- Works.\n\n```\nafter merge\n```", False),
+    ("Background: production traffic grew.\n\n## Acceptance\n- Works.", False),
+    ("## Acceptance\n- Works.\n\n> Done when deployed to production.", True),
+    (FORM.format("- Works.\n\n#### Later\n\nAfter merge it runs."), False),
+    ("## Acceptance\n- Works.\n\n<details>\nafter merge\n</details>", True),
+]
+
+
+@pytest.mark.parametrize(("body", "refused"), MAIN_REFUSED)
+def test_intake_never_admits_an_acceptance_main_refused(body: str, refused: bool) -> None:
+    """Seven review rounds of praxis PR 255 each found a section boundary that let intake admit an
+    after-merge line main refused. The check reads a superset of the lines main read, so whatever
+    main refused stays refused."""
+    assert issue_spec.acceptance_outside_pull_request(body) or not refused
+
+
+@pytest.mark.parametrize(("acceptance", "expected"), [
+    ("## Acceptance\n- one\n\n**Required base files are unchanged.**\n\nTwo.",
+     ["- one", "**Required base files are unchanged.**", "Two."]),
+    ("## Acceptance\n- one\n\n**Required base files** stay as they are.\n\n- two",
+     ["- one", "**Required base files** stay as they are.", "- two"]),
+    ("## Acceptance\n- one\n\n**Required base files:**\n- `b.py`", ["- one"]),
+    ("## Acceptance\n- one\n\n### Required base files\n- `b.py`", ["- one"]),
+])
+def test_only_the_whole_required_base_files_label_ends_the_reviewed_lines(
+    acceptance: str, expected: list[str],
+) -> None:
+    """Review of praxis PR 255: any paragraph beginning `**Required base files` cut the declared
+    Acceptance, hiding the criteria after it from review. Only the full label or a heading cuts it."""
+    assert _reviewed(MARKDOWN.format(acceptance)) == expected
+
+
+def test_every_acceptance_section_is_reviewed_in_order() -> None:
+    """Review of praxis PR 255: an earlier `### Acceptance` claimed the section, and a later
+    `## Acceptance` was dropped from review entirely. Every Acceptance section is read, in order."""
+    body = MARKDOWN.format("### Acceptance\n- First.\n\n## Acceptance\n- Second.\n\n"
+                           "The job runs after merge.")
+    assert _reviewed(body) == ["- First.", "- Second.", "The job runs after merge."]
+    assert issue_spec.acceptance_outside_pull_request(body) == "The job runs after merge."
+
+
 def test_a_test_only_the_checks_name_is_one_the_draft_must_hold() -> None:
     """2026-12-25: the test an issue asked for stood in its Checks alone, so its absence was never told."""
     assert issue_spec.named_tests(["test_first"], [
