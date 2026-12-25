@@ -193,6 +193,18 @@ def test_own_receipts_on_a_shared_line_or_off_the_routers_credential_is_refused(
     assert "own_receipts line own must be the spend line of exactly one chat row" in capsys.readouterr().err
 
 
+def test_an_agent_command_given_a_router_key_without_a_router_is_refused(tmp_path: Path) -> None:
+    """The configured router's address decides which key the command gets, so without one every step
+    of such a row would fail on the host."""
+    policy = ["agent", "-c", "shell_environment_policy.inherit=core"]
+    row = {**ROW, "family": "h", "draft_argv": policy, "review_argv": policy,
+           "router_key_env": {"ROUTER_KEY": "FIXTURE"}}
+    host.load(own_receipts_host(tmp_path, {"a": CHAT_ROW, "h": row}))
+    with pytest.raises(ValueError, match="router_key_env of model h needs adapters.router"):
+        host.load(write(tmp_path, {**CONFIG, "runner": {**RUNNER, "models": {
+            **cast(dict[str, Any], RUNNER["models"]), "h": row}}}))
+
+
 def test_config_check_names_every_combination_no_drafter_or_reviewer_covers(
         tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """2026-12-22: nothing showed which items the configured lanes could never carry: an item no

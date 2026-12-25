@@ -1683,9 +1683,17 @@ def _own_receipts(config: HostConfigSpec) -> None:
                              "on the router's credential")
 
 
+def _router_keys(config: HostConfigSpec) -> None:
+    """A row's `router_key_env` holds the key that the configured router takes, so it needs one."""
+    for name, row in config["runner"]["models"].items():
+        if "router_key_env" in row and "router" not in config["adapters"]:
+            raise ValueError(f"router_key_env of model {name} needs adapters.router")
+
+
 def _host(config: HostConfigSpec) -> HostConfigSpec:
     _worker_room(config)
     _own_receipts(config)
+    _router_keys(config)
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")

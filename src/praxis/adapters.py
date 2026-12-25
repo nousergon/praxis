@@ -1007,8 +1007,6 @@ class GitAdapters:
         self.gate_reason_code: GateReasonCode | None = None
         #: The GitHub transport, built from the operator's config on first use; a test replaces it.
         self.github: GitHubTransport | None = None
-        #: The reader of Praxis's router credential by name (`chat.router_key`); a test replaces it.
-        self.router_key: Callable[[str, str], str | None] = router_key
 
     def command(self, argv: list[str], cwd: Path, text: str = "", *,
                 environment: dict[str, str] | None = None, timeout: float | None = None,
@@ -1127,7 +1125,7 @@ class GitAdapters:
                 else raw_left.get(name) if _is_dict(raw_left) else None)
         at = None if not _is_dict(settings) else Router(
             settings["base_url"],
-            lambda: self.router_key(settings["credential_secret"], settings["base_url"]))
+            lambda: router_key(settings["credential_secret"], settings["base_url"]))
         return ChatClient(route, provider=spec["provider"], source=source, family=family,
                           max_tokens=spec["max_tokens"], timeout=self.timeout, emit=emit,
                           left_usd=left, thinking=level, deadline=deadline, router=at)
@@ -1142,10 +1140,14 @@ class GitAdapters:
             at = len(argv) - (argv[-1:] == ["-"])
             argv[at:at] = ["--output-schema", REVIEW_SCHEMA]
         argv += [prompt] if spec["prompt"] == "arg" else []
+        # `records._router_keys` refuses the field without a configured router.
+        environment = {variable: router_key(credential, self.config["router"]["base_url"])
+                       for variable, credential in spec.get("router_key_env", {}).items()}
         emit = Spool(Path(self.config["trace_spool"])).emit
         with receipt(emit, run_id=payload.get("run_id", payload["claim"]), source="praxis-" + name,
                      family=spec["family"], step=step, granularity="cli-session", model=None) as event:
-            output = self.command(argv, tree, "" if spec["prompt"] == "arg" else prompt, timeout=timeout)
+            output = self.command(argv, tree, "" if spec["prompt"] == "arg" else prompt,
+                                  environment=environment, timeout=timeout)
             try:
                 rows = cli_rows(output, spec["output"])
             except ValueError:

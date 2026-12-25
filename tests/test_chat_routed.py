@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import socket
+import sys
 import urllib.error
 import urllib.request
 from email.message import Message
@@ -63,10 +64,8 @@ def routed(adapter: GitAdapters, monkeypatch: pytest.MonkeyPatch, route: dict[st
     adapter.config["router"] = (router if router is not None
                                 else {"base_url": BASE, "credential_secret": SECRET})
 
-    def key(name: str, base_url: str) -> str | None:
-        return KEY if name == SECRET and base_url == BASE else None
-
-    adapter.router_key = key
+    monkeypatch.setitem(sys.modules, "krepis.router", SimpleNamespace(  # The host extra.
+        resolve_router_credential={SECRET: KEY}.get))
     original = adapter.command
 
     def command(argv: list[str], cwd: Path, text: str = "", **kwargs: Any) -> str:
@@ -349,12 +348,14 @@ def test_the_loopback_router_gets_its_own_key_and_the_edge_the_credential(
     def made(token: str) -> str:
         return "made-from-" + token
 
-    modules = {"krepis.router": SimpleNamespace(resolve_router_credential={SECRET: KEY}.get),
-               "krepis.edge_keys": SimpleNamespace(key_of=made)}
-    monkeypatch.setattr("praxis.chat.importlib.import_module", modules.__getitem__)
+    values = {SECRET: KEY, "TORN": "two words"}
+    monkeypatch.setitem(sys.modules, "krepis.router", SimpleNamespace(resolve_router_credential=values.get))
+    monkeypatch.setitem(sys.modules, "krepis.edge_keys", SimpleNamespace(key_of=made))
     assert router_key(SECRET, BASE) == KEY
     assert router_key(SECRET, "http://127.0.0.1:4000") == "made-from-" + KEY
-    assert router_key("UNSET", "http://127.0.0.1:4000") is None
+    for name in ("UNSET", "TORN"):
+        with pytest.raises(RouteUnavailable, match=f"^no value for the router credential {name}$"):
+            router_key(name, BASE)
 
 
 def test_a_resolver_that_cannot_reach_the_router_holds_the_lane_and_never_fails_the_item(
@@ -389,7 +390,7 @@ def test_a_resolver_that_cannot_reach_the_router_holds_the_lane_and_never_fails_
      "router resolved neither a loopback egress route nor a routed target"),
     ({**ROUTE, "cache_pricing": {}}, None, "chat route carries no complete registry price"),
     (ROUTE, {"base_url": BASE, "credential_secret": "UNSET_CREDENTIAL"},
-     "no value for the configured router credential"),
+     "no value for the router credential UNSET_CREDENTIAL"),
     ({"raise": CommandFailed("python3", 1, "credential unreadable")}, None,
      "router could not resolve the chat target"),
 ])

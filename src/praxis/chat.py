@@ -81,18 +81,20 @@ class Router:
     """The operator's router (`records.RouterSettings`): its OpenAI-compatible base address and the
     reader of Praxis's own router key, called only when a routed target is resolved."""
     base_url: str
-    key: Callable[[], str | None]
+    key: Callable[[], str]
 
 
-def router_key(name: str, base_url: str) -> str | None:
+def router_key(name: str, base_url: str) -> str:
     """The key `base_url` takes from the holder of the router credential `name`, which the router's own
     reader reads (environment, its secrets file, then SSM under its prefix), the same reader its
     resolver admitted the route with. The router's edge takes the credential itself and calls the
-    router with the key made from it; on this host's loopback there is no edge, so that key is sent."""
+    router with the key made from it; on this host's loopback there is no edge, so that key is sent.
+    The one place a credential becomes a key, for Praxis's own calls and for an agent command that calls
+    the router itself (a model row's `router_key_env`). No value: no call, and the runner's fault."""
     router: Any = importlib.import_module("krepis.router")
     value = router.resolve_router_credential(name)
-    if not isinstance(value, str) or not value:
-        return None
+    if not isinstance(value, str) or not value or any(c.isspace() for c in value):
+        raise RouteUnavailable(f"no value for the router credential {name}")
     if base_url.startswith("http://"):  # Only ever loopback (`records.RouterUrl`).
         keys: Any = importlib.import_module("krepis.edge_keys")
         return str(keys.key_of(value))
@@ -109,10 +111,7 @@ def routed(route: dict[str, Any], router: Router | None) -> tuple[str, dict[str,
         raise RouteUnavailable("router did not resolve an OpenAI-wire API target")
     if not isinstance(raw_url, str) or raw_url.rstrip("/") != router.base_url.rstrip("/"):
         raise RouteUnavailable("router resolved an address other than the configured router")
-    key = router.key()
-    if not key or any(c.isspace() for c in key):
-        raise RouteUnavailable("no value for the configured router credential")
-    return router.base_url.rstrip("/"), {"Authorization": f"Bearer {key}"}
+    return router.base_url.rstrip("/"), {"Authorization": f"Bearer {router.key()}"}
 
 
 def route_config(route: dict[str, Any], provider: str, thinking: str | None = None,
