@@ -22,6 +22,8 @@ from praxis.adapters import (
     REJECTED,
     Brief,
     GitAdapters,
+    gate_facts,
+    issue_checks,
     locate,
     patch_brief,
     rejected_brief,
@@ -592,6 +594,16 @@ def test_a_finding_whose_named_test_passes_is_refuted_and_uses_no_round(
     assert "tests/test_example.py::test_value" in result["invalid_verdict"]["detail"]
     assert [json.loads(line) for line in log.read_text().splitlines()] == [
         ["--reproduce", "tests/test_example.py::test_value"]]
+
+
+def test_a_reviewer_is_told_what_the_gate_already_proved_at_the_head() -> None:
+    """2026-12-24: of the thirteen items that used up their review rounds, five rounds were a reviewer
+    with no tools guessing that the type checker or an older Python would refuse the draft."""
+    checks = issue_checks({"specification": {"checks": ["pytest -q", "ruff check src", "make lint"]}})
+    told = gate_facts(["tests/test_a.py"], checks)
+    assert "every test in tests/test_a.py, and `ruff check src`" in told and "make lint" not in told
+    assert gate_facts([], checks) == ""  # the route's gate ran no test here: nothing was proved
+    assert issue_checks({"specification": {"checks": ["ruff check src"]}, "found_done": {}}) == []
 
 
 def test_a_finding_whose_named_test_fails_counts(

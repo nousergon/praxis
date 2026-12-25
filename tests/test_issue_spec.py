@@ -27,6 +27,13 @@ def test_a_test_file_path_in_the_acceptance_is_not_read_as_a_named_test(
     assert issue_spec.named_tests(acceptance) == expected
 
 
+def test_a_test_only_the_checks_name_is_one_the_draft_must_hold() -> None:
+    """2026-12-25: the test an issue asked for stood in its Checks alone, so its absence was never told."""
+    assert issue_spec.named_tests(["test_first"], [
+        "pytest -q tests/test_x.py::test_added[one] tests/test_y.py::TestKept::test_c",
+        "pytest tests/test_z.py", "pytest -k test_part"]) == ["test_first", "test_added", "test_c"]
+
+
 def test_specification_uses_fallback_checks_when_sections_are_missing() -> None:
     body = "## Files\n`example.py`\n## Checks\n`pytest`\n## Acceptance\nWorks"
     row = issue_spec.specification(body, 1, tracker_key=TRACKER, target=APP)

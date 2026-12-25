@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -809,6 +810,35 @@ def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes],
     return [text for text, key in index.items() if key not in archives], list(archives.values())
 
 
+#: pytest's exit status when the modules it was given hold no test.
+NO_TESTS_COLLECTED = 5
+#: The issue checks the gate runs itself besides the repository's own, by program and subcommand: they
+#: read the draft and prove one fact about it by their exit status. pytest is left out, since the
+#: gate already runs every test the draft touches.
+STATIC_CHECKS = {"ruff": ["check"], "basedpyright": list[str]()}
+#: Options that would let such a check rewrite the draft or never end, and what only a shell reads.
+WRITING_OPTIONS = ("--fix", "--unsafe-fixes", "--add-noqa", "--add-ignore", "--output-file", "-o", "--watch",
+                   "-w", "--writebaseline", "--exit-zero", "-e")
+SHELL_SYNTAX = re.compile(r"[|&;<>$`\n]")
+
+
+def declared_checks(checks: Sequence[str]) -> list[list[str]]:
+    """Pure. The argv of each check the issue declares that the gate runs (`STATIC_CHECKS`), in
+    order. Any other check is the drafter's and the reviewer's to read."""
+    found: list[list[str]] = []
+    for check in checks:
+        try:
+            argv = [] if SHELL_SYNTAX.search(check) else shlex.split(check)
+        except ValueError:  # An unclosed quote: no command.
+            continue
+        head = STATIC_CHECKS.get(argv[0]) if argv else None
+        if head is None or argv[1:1 + len(head)] != head:
+            continue
+        if not any(argument.split("=", 1)[0] in WRITING_OPTIONS for argument in argv):
+            found.append(argv)
+    return found
+
+
 @dataclass
 class GateRunner:
     """Execute a repository's gate. Its `tests` step runs the repository's own checks on the draft
@@ -825,6 +855,8 @@ class GateRunner:
     fetch: Callable[[str], bytes] = field(default=lambda url: fetch(url))
     #: The run's seconds by phase (`records.GatePhases`), each written as its phase ends.
     phases: Json = field(default_factory=dict[str, object])
+    #: The issue's own checks the `tests` step runs after the repository's (`declared_checks`).
+    declared: Sequence[Sequence[str]] = ()
 
     def refuse_runtime_download(self, name: str, text: str) -> None:
         if url := runtime_download_url(text):
@@ -876,7 +908,7 @@ class GateRunner:
                           if not roots or path.startswith(roots)]
             tests = touched_tests(python + deleted, lambda path: Path(path).is_file(), {
                 path: Path(path).read_text(encoding="utf-8", errors="replace") for path in candidates}, roots)
-            if (lint or typed or whole or tests) and (found := self.checks(
+            if (lint or typed or whole or tests or self.declared) and (found := self.checks(
                     repository, lint, typed, tests, extras or DEFAULT_EXTRAS, whole=whole)):
                 return found
             return passed([s for s in ("publication", "credentials", "tests") if s in wanted], tests=tests)
@@ -987,10 +1019,11 @@ class GateRunner:
         with `extras`): `ruff check` on `lint`, basedpyright on `typed` (the whole project when
         `whole`) under the repository's configuration and the draft's baseline (copied out of the
         checkout, so a run never rewrites it; the copy it shrinks goes to `regenerated`), then pytest
-        on `tests`, collection errors included. Each tool is the environment's when
-        its extras install one, else the release's pin. Every red check is in the step's one red
-        document, each with its masked output tail, so the writer repairs them in one turn; None
-        when every one passes."""
+        on `tests`, collection errors included, then the issue's own checks (`declared`), red on any exit
+        status the tool itself gives: a check the issue misdeclared is the item's, not the host's.
+        Each tool is the environment's when its extras install one, else the release's pin. Every
+        red check is in the step's one red document, each with its masked output tail, so the writer
+        repairs them in one turn; None when every one passes."""
         try:
             with self.environment(repository, extras) as (venv, interpreter):
                 return self.run_checks(venv, interpreter, repository, lint, typed, tests, whole=whole)
@@ -1040,6 +1073,11 @@ class GateRunner:
                *([] if whole else typed)])] if typed or whole else []) + (
             [("pytest", "pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
                                    "--continue-on-collection-errors", *tests])] if tests else [])
+        # The issue's checks: basedpyright reads the draft's environment and never writes a baseline.
+        issue_runs = {shlex.join(argv): (argv[0], [tool(argv[0]), *argv[1:], *(
+            ["--no-cache"] if argv[0] == "ruff" else
+            ["--pythonpath", str(interpreter), "--baselinemode", "discard"])]) for argv in self.declared}
+        runs += [(check, phase, argv) for check, (phase, argv) in issue_runs.items()]
         found: list[tuple[str, str]] = []
         for check, phase, argv in runs:
             with self.phase(phase):
@@ -1048,8 +1086,10 @@ class GateRunner:
             output = result.stdout + result.stderr
             if result.returncode:
                 self.refuse_runtime_download("tests", output)
-            if result.returncode == 1:
+            if result.returncode == 1 or (check in issue_runs and 1 < result.returncode < 5):
                 found.append((check, masked(output)))
+            elif check == "pytest" and result.returncode == NO_TESTS_COLLECTED:
+                found.append((check, "pytest found no test in what the draft touches: " + ", ".join(tests)))
             elif result.returncode:
                 raise could_not_run("tests", result, oom_before, oom_after)
             if check == "basedpyright" and self.regenerated is not None and copy.is_file():
@@ -1225,7 +1265,7 @@ def run_record(
 
 
 def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenerated: Path | None = None,
-          run_id: str | None = None) -> Json:
+          run_id: str | None = None, declared: Sequence[str] = ()) -> Json:
     """A routed repository's landing gate on this host, run in the draft's worktree: its one gate
     document (`exit_status` gives the command's status). Its steps are the route gate's `steps`
     (`GateRunner.run`), after one of the host's permits, and it writes GATE_STARTED once it holds a
@@ -1233,7 +1273,8 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
     spools one `test_gate_runs` row for the runner to store (`sandbox.store`); a row that cannot be
     written never changes the verdict. Anything any step prints goes to stderr. With `reproduce`,
     it runs only those pytest nodes (`GateRunner.reproduce`) for a review step, which records the
-    outcome itself, so no landing-gate row is spooled. With `regenerated`, the files the run
+    outcome itself, so no landing-gate row is spooled. `declared` are the issue's own checks: the
+    `tests` step runs the static ones (`declared_checks`). With `regenerated`, the files the run
     regenerates are written there (`GateRunner.regenerated`). Every document a started gate emits
     carries the run's `phases` (`records.GatePhases`), whatever its outcome, and the run writes one
     `gate_run` line on stderr with them (`process.gate_run_fields`), keyed by its row's run id, which
@@ -1257,7 +1298,7 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
             phases: Json = {}
             try:
                 with redirect_stdout(sys.stderr):
-                    found = steps(settings, base, reproduce, regenerated, phases)
+                    found = steps(settings, base, reproduce, regenerated, phases, declared)
             except Exception as exc:  # noqa: BLE001 - a gate that cannot run is a document, never red
                 found = unjudged(exc)
             document = finalized({**found, "phases": phases})
@@ -1301,7 +1342,7 @@ def spool(document: Json, settings: GateHost, *, head: str, base: str, seconds: 
 
 
 def steps(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenerated: Path | None = None,
-          phases: Json | None = None) -> Json:
+          phases: Json | None = None, declared: Sequence[str] = ()) -> Json:
     """The route gate's steps, with the release's own uv and ruff. `publication` checks every added
     line against the generic and the operator's patterns; a private repository's `credentials` only
     against the generic credential patterns (`publication.CREDENTIALS`), since deployment facts
@@ -1314,7 +1355,7 @@ def steps(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
         else {})
     tools, _ = release_tools()
     runner = GateRunner(Path(settings.cache), tools, regenerated=regenerated,
-                        phases=phases if phases is not None else {})
+                        phases=phases if phases is not None else {}, declared=declared_checks(declared))
     if reproduce:
         return runner.reproduce(base, reproduce, gate.get("extras", DEFAULT_EXTRAS))
     return runner.run(

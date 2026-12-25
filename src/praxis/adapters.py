@@ -32,7 +32,7 @@ from praxis import github, sandbox
 from praxis.chat import MAX_BODY_BYTES, ChatClient, Router, router_key
 from praxis.credit import CreditClient, CreditClosed
 from praxis.credit_tools import CALL_BACKSTOP, DEADLINE, GateBusy, SpendShareClosed, StepTimes
-from praxis.gate import run_record
+from praxis.gate import declared_checks, run_record
 from praxis.github import (
     API,
     ask_person,
@@ -694,7 +694,8 @@ RUBRIC = ("\n" + reviewer_rubric(review_rubric.render()) + "\n\nGive a finding o
           "the pass/fail rule above; when there is none, the verdict is pass and any notes go in the "
           "reason. A finding is one concrete defect: the file and line where it is, the input or state "
           "that triggers it and the wrong result it gives; a point you checked and found correct is not "
-          "a finding.\n")
+          "a finding. Check each one against the diff before you answer, and leave out any you no longer "
+          "hold or can only suspect.\n")
 
 
 def no_change_line(answer: str) -> tuple[str, str]:
@@ -917,6 +918,28 @@ def red_detail(exc: CommandFailed, verdict: GateVerdict | tuple[GateRefusal, str
     refused = "gate verdict refused: {}: {}".format(*verdict)
     tail = failure_tail(output)
     return f"{exc} | {refused} | stdout: {tail}" if tail else f"{exc} | {refused}"
+
+
+def issue_checks(payload: dict[str, Any]) -> list[str]:
+    """Pure. The issue's checks the landing gate runs on a draft of it (`declared_checks`); none for a done
+    claim, which changes nothing to check."""
+    declared: object = payload["specification"].get("checks")
+    if _is_dict(payload.get("found_done")) or not _is_list(declared):
+        return []
+    return [check for check in declared if isinstance(check, str) and declared_checks([check])]
+
+
+def gate_facts(tests: Sequence[str], checks: Sequence[str]) -> str:
+    """Pure. What the landing gate already proved at the head under review, for a reviewer that cannot
+    run it; "" when it ran no test there. 2026-12-24: five review rounds of the thirteen items that
+    used up theirs were a guess that ruff or the type checker would refuse code both had passed."""
+    if not tests:
+        return ""
+    ran = [f"every test in {', '.join(tests)}",
+           *(f"`{shlex.join(argv)}`" for argv in declared_checks(checks))]
+    return ("Praxis's landing gate ran at this exact head and is green: the repository's own ruff and strict "
+            "type check on the changed files, for the oldest Python it supports, and " + ", and ".join(ran) +
+            ". What these tools report is known, so a finding never says that one of them would fail.\n")
 
 
 def gate_line(check: list[str], base: str) -> str:
@@ -1297,9 +1320,11 @@ class GitAdapters:
 
     def gate(self, repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
              report: Path | None = None, reproduce: Sequence[str] = (), regenerated: Path | None = None,
+             declared: Sequence[str] = (),
              ) -> tuple[CommandFailed, GateVerdict | tuple[GateRefusal, str]] | GatePassed:
         """The route's landing gate on `head`, the one command the drafter, the check step and a
-        review's reproduction (`reproduce`: only those pytest nodes, `--reproduce` each) run, judged
+        review's reproduction (`reproduce`: only those pytest nodes, `--reproduce` each) run, with the
+        issue's own checks (`declared`, `gate.declared_checks` picks what it runs), judged
         by its exit status AND its stdout document (`gate_document`), which must agree. The green
         document only for exit 0 with a green document. Exit 1 is red: the failure and its red document,
         or why the document was refused, by reason code (it stays red). Anything else raises
@@ -1315,6 +1340,7 @@ class GitAdapters:
         argv = [str(a).replace("{head}", head).replace("{base}", base)
                 .replace("{report_log}", str(report) if report else os.devnull) for a in route["check"]]
         argv += [argument for node in reproduce for argument in ("--reproduce", node)]
+        argv += [f"--declared={check}" for check in declared]
         watch = GateWatch()
         try:
             output = self.command(argv, tree, timeout=self.timeout, deadline=self.deadline,
@@ -1421,7 +1447,8 @@ class GitAdapters:
         # Base and route are the step's own, so the tree names the verdict; a reuse is counted.
         self.times.checks_reused += key in self.verdicts
         if key not in self.verdicts and not payload.get("job"):
-            required = named_tests(payload["specification"].get("acceptance") or [])
+            required = named_tests(payload["specification"].get("acceptance") or [],
+                                   payload["specification"].get("checks") or [])
             if required:
                 try:
                     definitions = self.git(tree, "grep", "-h", "-o", "-E",
@@ -1434,13 +1461,13 @@ class GitAdapters:
                 if missing := [name for name in required if name not in defined]:
                     self.verdicts[key] = (
                         f"named tests missing: {', '.join(missing)}\n"
-                        "Add each test the issue's Acceptance names as a def in a test file.",
+                        "Add each test the issue's Acceptance or Checks name as a def in a test file.",
                         None, None, [])
         if key not in self.verdicts:
             try:
                 with tempfile.TemporaryDirectory() as scratch:
                     red = self.gate(payload["repo"], route, base, self.git(tree, "rev-parse", "HEAD"), tree,
-                                    regenerated=Path(scratch))
+                                    regenerated=Path(scratch), declared=issue_checks(payload))
                     if isinstance(red, GatePassed):
                         self.regenerated[key] = self.tracked_files(tree, Path(scratch))
                 self.verdicts[key] = (
@@ -1969,6 +1996,8 @@ class GitAdapters:
                   "Schema, naming the exact head; give each finding the changed lines it concerns as "
                   "locations, what triggers it and the wrong result: "
                   + json.dumps(VERDICT_TOOL["input_schema"], separators=(",", ":")) + " ")
+        given: object = payload.get("gated_tests")
+        gated = [path for path in given if isinstance(path, str)] if _is_list(given) else []
         prompt = (FOUND_DONE_REVIEW + answer + f"\nHead: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
                   f"Claim: {json.dumps(found)}\n" if found else
@@ -1980,6 +2009,7 @@ class GitAdapters:
                   RUBRIC + "Answer unclear only when the issue does not say what to change.\n"
                   f"Head: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
+                  + gate_facts(gated, issue_checks(payload))
                   + (UNTOUCHED_REVIEW + json.dumps(left) + "\n" if _is_dict(left := payload.get("untouched"))
                      and left else "") + f"Diff:\n{diff}")
         if why := self.unreadable(name, payload["specification"], prompt):
@@ -2173,7 +2203,8 @@ class GitAdapters:
         with tempfile.TemporaryDirectory() as scratch:
             report = Path(scratch) / "report-log.jsonl"
             try:
-                gated = self.gate(payload["repo"], self.route(payload)[0], since, head, tree, report=report)
+                gated = self.gate(payload["repo"], self.route(payload)[0], since, head, tree, report=report,
+                                  declared=issue_checks(payload))
             except GateNotStarted as exc:
                 return {"head": payload["head"], "passed": False, "reason_code": "gate_could_not_run",
                         "detail": str(exc), "measures": measures,

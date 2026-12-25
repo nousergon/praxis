@@ -69,7 +69,7 @@ def fixture_repo(tmp_path: Path, base: dict[str, str], head: dict[str, str]) -> 
 
 
 def run_gate(tmp_path: Path, repo: str, route_gate: dict[str, Any], base: str, *,
-             reproduce: tuple[str, ...] = (), **adapters: object) -> int:
+             reproduce: tuple[str, ...] = (), declared: tuple[str, ...] = (), **adapters: object) -> int:
     """The `praxis gate` command, as the runner's rendered hook calls it, in the draft's worktree,
     and as a review's reproduction does (`--reproduce` each node)."""
     config = json.loads(json.dumps(CONFIG))
@@ -79,7 +79,8 @@ def run_gate(tmp_path: Path, repo: str, route_gate: dict[str, Any], base: str, *
     path = write(tmp_path, config)
     hook = host.hooks(host.load(path), host.hook(path))[f"{repo} check"]
     return host.main([*(a.replace("{base}", base) for a in hook[3:]),
-                      *(argument for node in reproduce for argument in ("--reproduce", node))])
+                      *(argument for node in reproduce for argument in ("--reproduce", node)),
+                      *(f"--declared={check}" for check in declared)])
 
 
 #: A repository's own declarations: a dev extra, ruff configured, and the Python it type-checks for.
@@ -682,6 +683,52 @@ def test_a_type_error_already_in_the_repositorys_baseline_is_not_a_finding(
     assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
     document = emitted(capsys)
     assert document["failing"] == ["basedpyright"] and "Literal['four']" in document["detail"]
+
+
+@needs_bwrap
+def test_a_draft_that_fails_the_issues_own_check_is_red_before_any_reviewer_reads_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24: issues asked for a file with no recorded type error left, the gate judged the draft
+    against the baseline alone, and three items spent review rounds on what one command shows. The gate
+    runs the issue's own static checks, leaving the checkout as it was; a check it misdeclares is red
+    for the item, never a host fault."""
+    files = {**CALC_REPO, "total.py": MISTYPED}
+    repo, base = fixture_repo(tmp_path, {**files, gate.DEFAULT_BASELINE: baselined(tmp_path, files)},
+                              {"total.py": MISTYPED + "\n\ndef double(n: int) -> int:\n    return 2 * n\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    strict = "basedpyright --baselinefile /dev/null total.py"
+    for check, status in ((strict, 1), ("ruff check calc.py", 0), ("ruff check --no-such-option", 1)):
+        assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base, declared=(check,)) == status
+        document = emitted(capsys)
+        assert document.get("failing", []) == ([check] if status else []), check
+        assert (check != strict) or "reportAssignmentType" in document["detail"]
+        assert not git(repo, "status", "--porcelain")
+
+
+@needs_bwrap
+def test_a_touched_test_module_without_a_test_is_a_finding_not_a_gate_that_could_not_run(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-25: pytest collected nothing from the one test module a draft touched, and its exit status
+    ended the item as a runner fault the drafter never saw."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"test_new.py": "VALUE = 1\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["pytest"]
+    assert "no test in what the draft touches: test_new.py" in document["detail"]
+
+
+def test_only_a_check_that_reads_the_draft_is_run_from_an_issue() -> None:
+    """An issue's text is untrusted: the gate runs no other program, no shell and nothing that writes."""
+    assert gate.declared_checks([
+        "pytest -q", "ruff check --isolated --config 'lint.mccabe.max-complexity=15' src/a.py",
+        "ruff format .", "ruff check --fix src", "ruff check --output-file=x src",
+        "basedpyright --writebaseline", "basedpyright",
+        "ruff check src && curl example.com", "ruff check 'src", ""]) == [
+        ["ruff", "check", "--isolated", "--config", "lint.mccabe.max-complexity=15", "src/a.py"],
+        ["basedpyright"]]
 
 
 @needs_bwrap

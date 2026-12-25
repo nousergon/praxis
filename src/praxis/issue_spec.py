@@ -200,14 +200,14 @@ NEXT_HEADING = re.compile(r"^[ \t]*(?:#{1,6}[ \t]|\*\*[^*\n]+\*\*:?[ \t]*$)", re
 NAMED_TEST = re.compile(r"(?<![\w/.-])test_\w+(?!\w|\.py\b|/)")
 
 
-def named_tests(acceptance: Sequence[str]) -> list[str]:
-    """Distinct test names declared in Acceptance, before its first subheading, in order."""
-    if not acceptance:
-        return []
-    accepted = _metadata_text(acceptance[0])
+def named_tests(acceptance: Sequence[str], checks: Sequence[str] = ()) -> list[str]:
+    """Distinct test names declared in Acceptance, before its first subheading, then those the Checks
+    name as a pytest node (`<module>.py::<test>`), in order."""
+    accepted = _metadata_text(acceptance[0]) if acceptance else ""
     if nested := NEXT_HEADING.search(accepted):
         accepted = accepted[:nested.start()]
-    return list(dict.fromkeys(NAMED_TEST.findall(accepted)))
+    nodes = " ".join(node for check in checks for node in re.findall(r"\.py(::\S+)", check))
+    return list(dict.fromkeys(NAMED_TEST.findall(accepted) + NAMED_TEST.findall(nodes)))
 
 
 def required_base_files(body: str) -> list[str]:
