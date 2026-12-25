@@ -69,16 +69,19 @@ def test_tool_refuses_undeclared_paths(tmp_path: Path, path: str) -> None:
 def test_review_finding_tests_open_test_files_to_the_write_tool_and_nothing_else(tmp_path: Path) -> None:
     """2026-12-25 (PR #254 review): an item whose review findings require regression tests, with
     only source files listed, could not create the test. Required finding tests widen the write
-    surface to test files (`ledger.editable`), never to other undeclared paths."""
+    surface to test modules (`ledger.editable`), never to shared test setup (conftest, fixtures,
+    data, package files) or other undeclared paths."""
     from praxis.credit_tools import execute
     with pytest.raises(ValueError):
         execute("write_file", {"path": "tests/test_example.py", "content": "x"}, tmp_path, ["example.py"],
                 lambda: "ok")
     assert execute("write_file", {"path": "tests/test_example.py", "content": "def test_x(): pass\n"},
                    tmp_path, ["example.py"], lambda: "ok", tests=True) == "written"
-    with pytest.raises(ValueError):
-        execute("write_file", {"path": "other.py", "content": "bad"}, tmp_path, ["example.py"], lambda: "ok",
-                tests=True)
+    for path in ("other.py", "tests/conftest.py", "conftest.py", "tests/fixtures/data.json",
+                 "tests/__init__.py"):
+        with pytest.raises(ValueError):
+            execute("write_file", {"path": path, "content": "bad"}, tmp_path, ["example.py"], lambda: "ok",
+                    tests=True)
 
 
 @pytest.mark.parametrize("path", ["../outside", ".git/config", "/tmp/outside"])

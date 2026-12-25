@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import dataclasses
 import json
 import math
@@ -130,6 +129,7 @@ from praxis.records import (
     Replacement,
     ReviewVerdict,
     TestOutcome,
+    is_test_module,
     json_lines,
     landable,
     pull_body,
@@ -179,12 +179,12 @@ RESOLVER_URL_ENV, RESOLVER_CREDENTIAL_ENV = "KREPIS_LITELLM_PROXY_URL", "KREPIS_
 #: The files a draft may change, stated before the task: a change to any other file fails the draft
 #: after all its work is spent. Then the landing gate: the route's own `check` command, which the
 #: runner runs on the draft's commit before anything is pushed, whatever the drafter.
-EDIT_SURFACE = ("Change only these files. A change to any other file, including a new test file, "
-                "fails the draft:\n")
+EDIT_SURFACE = ("Change only what this list allows. A change to any other file, including a new test "
+                "file the list does not allow, fails the draft:\n")
 #: The edit surface's widening for an item whose review findings require regression tests
-#: (`ledger.editable`): the tests have to land in a test file the issue may not list.
-TEST_SURFACE = ("- any test file (under tests/, or a test_*.py, *_test.py or conftest.py module), for "
-                "the regression tests the review findings below name\n")
+#: (`ledger.editable`): the tests have to land in a test module the issue may not list.
+TEST_SURFACE = ("- any test module (a test_*.py or *_test.py file; never a conftest.py, fixture or data "
+                "file), for the regression tests the review findings below name\n")
 #: Every listed file is the draft's to finish: one it leaves unchanged needs the drafter's stated
 #: reason, which the reviewer judges (`untouched`). 2026-12-24: an issue listed two modules and their
 #: tests to delete; the draft changed one README line, passed review and closed the issue.
@@ -1520,8 +1520,9 @@ class GitAdapters:
                     # A review finding's test already in the base proves nothing about this defect.
                     self.verdicts[key] = (
                         f"named tests not added by this draft: {', '.join(stale)}\n"
-                        "Each test an earlier review finding names must be added or changed by this "
-                        "draft, failing on the defect the finding describes.",
+                        "Add each test an earlier review finding names, under a name the base does not "
+                        "define, in a test module (test_*.py or *_test.py), failing on the defect the "
+                        "finding describes.",
                         None, None, [])
         if key not in self.verdicts:
             try:
@@ -1547,36 +1548,27 @@ class GitAdapters:
         return red
 
     def drafted_tests(self, tree: Path, base: str) -> set[str]:
-        """Deterministic. The test functions the draft commit adds or changes against `base`: each
-        `def test_*` in a Python file it changed whose syntax tree (line numbers aside) no changed
-        file at the base defines under that name; a file moved unchanged adds none. A file that
-        does not parse adds none, and the landing gate reports it. 2026-12-25 (PR #254 review): a
-        review finding's test was satisfied by a def the base already had."""
-        def defined(text: str) -> dict[str, set[str]]:
+        """Deterministic. The test functions the draft commit adds: each `def test_*` name a test
+        module (`records.is_test_module`, what pytest collects) defines at HEAD and no test module
+        defines anywhere in the base tree. A def in a source module, which pytest never runs, adds
+        none. 2026-12-25 (PR #254 review): a review finding's test was satisfied by a def the base
+        already had, and then by one in a declared source module."""
+        def defined(commit: str) -> set[str]:
             try:
-                tree_ = ast.parse(text)
-            except (SyntaxError, ValueError):
-                return {}
-            found: dict[str, set[str]] = {}
-            for node in ast.walk(tree_):
-                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith("test_"):
-                    found.setdefault(node.name, set()).add(ast.dump(node))
-            return found
+                found = self.git(tree, "grep", "-z", "-o", "-E", r"def test_[A-Za-z0-9_]+", commit,
+                                 "--", "*.py", raw=True)
+            except CommandFailed as exc:
+                if exc.returncode != 1:
+                    raise
+                return set()
+            names: set[str] = set()
+            for line in found.splitlines():
+                place, _, match = line.partition("\0")
+                if is_test_module(place.removeprefix(f"{commit}:")):
+                    names.add(match.removeprefix("def "))
+            return names
 
-        def at(commit: str, path: str) -> str:
-            try:
-                return self.git(tree, "show", f"{commit}:{path}", raw=True)
-            except CommandFailed:
-                return ""
-
-        paths = [path for path in self.names(tree, "diff", "--name-only", "--no-renames", base, "HEAD")
-                 if path.endswith(".py")]
-        before: dict[str, set[str]] = {}
-        for path in paths:
-            for name, dumps in defined(at(base, path)).items():
-                before.setdefault(name, set()).update(dumps)
-        return {name for path in paths for name, dumps in defined(at("HEAD", path)).items()
-                if dumps - before.get(name, set())}
+        return defined("HEAD") - defined(base)
 
     def tracked_files(self, tree: Path, directory: Path) -> dict[str, bytes]:
         """Each file under `directory` whose path relative to it names a file the draft tracks, by

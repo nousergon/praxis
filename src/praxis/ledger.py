@@ -38,7 +38,7 @@ from praxis.records import (
     Replacement,
     ReplacementRefusal,
     ReplacementRefused,
-    is_test_code,
+    is_test_module,
     validated,
 )
 from praxis.sweep_day import SweepCalendar
@@ -542,10 +542,11 @@ def editable(path: str, files: Sequence[str], tests: bool) -> bool:
     """Pure. Whether a draft may change `path`: the one edit surface the draft prompt states, the
     credit write tool enforces and the surface check refuses outside of. No declared files: any path
     (the route's gate is the bound); else each declared file, and, when the item's review findings
-    require regression tests (`tests`, `finding_tests`), any test code (`records.is_test_code`).
-    2026-12-25 (PR #254 review): an issue listing only source files left a redraft no file in
-    which to add the test its finding required."""
-    return not files or path in files or (tests and is_test_code(path))
+    require regression tests (`tests`, `finding_tests`), any test module (`records.is_test_module`),
+    never shared test setup such as a `conftest.py` or a fixture. 2026-12-25 (PR #254 review): an
+    issue listing only source files left a redraft no file in which to add the test its finding
+    required."""
+    return not files or path in files or (tests and is_test_module(path))
 
 
 def repeated_finding(failures: object, issue: object) -> bool:

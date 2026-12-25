@@ -355,6 +355,14 @@ def is_test_code(path: str) -> bool:
             or (name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))))
 
 
+def is_test_module(path: str) -> bool:
+    """Pure. Whether a repository path is a test module pytest collects by default (`python_files`):
+    a `test_*.py` or `*_test.py` file anywhere; never a `conftest.py`, fixture, data or package file,
+    which is shared test setup rather than a test."""
+    name = path.rsplit("/", 1)[-1]
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
 class Finding(BaseModel):
     """One concrete defect a review found, in SARIF form: where it is, what triggers it and the
     wrong result it gives, with an optional reporting identifier. A point checked and found correct

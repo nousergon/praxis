@@ -137,7 +137,7 @@ def test_a_redraft_adds_each_review_finding_test_in_a_test_file_the_issue_does_n
         "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
         "Path('example.txt').write_text('after\\n'); Path('tests').mkdir(exist_ok=True); "
         f"Path('tests/test_example.py').write_text('def {name}(): pass\\n') "
-        f"if {name!r} in prompt and 'any test file' in prompt else None")
+        f"if {name!r} in prompt and 'any test module' in prompt else None")
     gates: list[str] = []
 
     def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
@@ -151,11 +151,14 @@ def test_a_redraft_adds_each_review_finding_test_in_a_test_file_the_issue_does_n
     assert gates == [result["head"]]
 
 
+@pytest.mark.parametrize("redraft", [
+    "", "Path('tests/test_other.py').write_text('def test_an_empty_input_totals_zero(): pass\\n')"])
 def test_a_review_finding_test_already_in_the_base_does_not_satisfy_the_redraft(
-    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, redraft: str,
 ) -> None:
     """2026-12-25 (PR #254 review): a finding's test was satisfied by a def the base already had, so a
-    redraft passed the gate without a test for its defect. The draft must add or change it."""
+    redraft passed the gate without a test for its defect, also when it defined the name again in a
+    new test module. The draft must add a name the whole base tree does not define."""
     adapter, repo, _ = repository
     (repo / "tests").mkdir()
     (repo / "tests" / "test_example.py").write_text("def test_an_empty_input_totals_zero():\n    pass\n")
@@ -164,6 +167,8 @@ def test_a_review_finding_test_already_in_the_base_does_not_satisfy_the_redraft(
     git(repo, "push", "origin", "main:stage")
     p = payload()
     p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        f"from pathlib import Path; Path('example.txt').write_text('after\\n'); {redraft}")
     gates: list[str] = []
 
     def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
@@ -176,6 +181,32 @@ def test_a_review_finding_test_already_in_the_base_does_not_satisfy_the_redraft(
     assert result["reason"].startswith(
         "draft checks red: named tests not added by this draft: test_an_empty_input_totals_zero")
     assert result["pushed"] is False and gates == []
+
+
+def test_a_review_finding_test_in_a_source_module_does_not_satisfy_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a finding's test defined in a declared source module, which pytest
+    never collects, passed the gate. Only a test module (test_*.py or *_test.py) counts."""
+    adapter, _, _ = repository
+    p = payload()
+    p["specification"]["files"] = ["example.txt", "example.py"]
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        "Path('example.py').write_text('def test_an_empty_input_totals_zero(): pass\\n')")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests not added by this draft: test_an_empty_input_totals_zero")
+    assert gates == []
 
 
 def test_two_review_findings_of_one_rule_require_distinct_tests() -> None:
@@ -456,7 +487,7 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(
     result = adapter.invoke("draft", p)
     assert result["family"] == "anthropic"
     # The credit drafter gets the same edit surface as every drafter, not a bare specification.
-    assert "Change only these files" in sent[0] and "- example.txt" in sent[0]
+    assert "Change only what this list allows" in sent[0] and "- example.txt" in sent[0]
     assert git(repo, "show", result["head"] + ":example.txt") == "credit change"
     assert (repo / "example.txt").read_text() == "before\n"
 
@@ -731,7 +762,7 @@ def test_the_drafter_is_told_which_files_it_may_change(repository: Repository) -
     p = payload()
     p.update(adapter.invoke("draft", p))
     prompt = git(repo, "show", p["head"] + ":example.txt")
-    assert "Change only these files" in prompt and "- example.txt" in prompt
+    assert "Change only what this list allows" in prompt and "- example.txt" in prompt
 
 
 def test_a_failed_command_names_its_program_and_status_but_not_a_model_clis_output() -> None:
