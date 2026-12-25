@@ -1302,7 +1302,8 @@ class Ledger:
               others: tuple[Mapping[str, Any], ...] = (), retry_own: bool = False,
               before: tuple[Mapping[str, Any], ...] = (),
               passed: Mapping[str, str] | None = None, tracker_key: str | None = None,
-              worker: str | None = None) -> Claim | None:
+              worker: str | None = None,
+              open_reviewers: tuple[Mapping[str, Any], ...] | None = None) -> Claim | None:
         """Lease the first ready item this lane may draft. A lane that declines marks claims only an
         item whose specification lists its marks and names none of them: an item admitted before
         marking says nothing about itself, so it waits for intake to refresh it (fail closed).
@@ -1337,6 +1338,12 @@ class Ledger:
         history and is never drafted. An adopted pull request is keyed by its own repository, so it
         is not filtered.
 
+        `open_reviewers` are the rows (`run.reviewing_rows`, named by family) of the reviewers that may
+        run now. A ready item that keeps a pushed draft for its review (`Claim.review_retry`) is claimed
+        only when one of another family than the draft takes the item (`no_drafter`, the same rule on
+        visibility and marks): with none there is nothing to do for it, so it waits unclaimed and the
+        lane takes the next item.
+
         The claim records the process holding it (`claimed_by`: `worker`, by default this process's
         `process.process_identity`), so a claim whose process is gone is released at once
         (`release_orphans`), never left holding its files until its lease expires."""
@@ -1350,8 +1357,8 @@ class Ledger:
             raise ValueError("invalid declined marks")
         if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", lane):
             raise ValueError("invalid lane name")
-        if not drafting_rows(others) or not drafting_rows(before):
-            raise ValueError("invalid alternate drafters")
+        if not all(drafting_rows(found) for found in (others, before, open_reviewers or ())):
+            raise ValueError("invalid alternate drafters or reviewers")
         rows, ahead = (json.dumps([dict(a) for a in found]) for found in (others, before))
         token = str(uuid4())
         adopting = adopt_reviewers is not None
@@ -1382,6 +1389,9 @@ class Ledger:
                   ARRAY(SELECT jsonb_array_elements_text(coalesce(
                     %s::jsonb->(""" + VISIBILITY + """), '[]'::jsonb)))))
                   ELSE NOT specification ? 'adopt' END
+                AND (%s::jsonb IS NULL OR stage<>'ready' OR """ + REVIEW_RETRY + """->>'branch' IS NULL
+                  OR NOT """ + no_drafter(
+                    "%s::jsonb", unless="o->>'name'=" + REVIEW_RETRY + "->>'family'") + """)
                 AND (SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine
                      AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()
                      AND coalesce(h.specification->>'target_repo',h.repo)
@@ -1403,12 +1413,13 @@ class Ledger:
               FROM claimed RETURNING run_id)
             SELECT claimed.* FROM claimed CROSS JOIN recorded""")
         recorded = Json(dict(passed)) if passed else None
+        reviewing = None if open_reviewers is None else json.dumps([dict(r) for r in open_reviewers])
         holding = process_identity() if worker is None else worker
         params = (ENGINE, token, holding, lease_seconds, recorded, recorded, ENGINE, adopting, *COUNTED,
              lane, retry_own, rows,
              *own(complexities), ahead, *COUNTED, *own(jobs), adopting, list(author_families),
-             list(adopt_review_free), Json(adopt_reviewers), BACKOFF_CODE, ROUTE_HELD, item, item,
-             tracker_key, tracker_key,
+             list(adopt_review_free), Json(adopt_reviewers), reviewing, reviewing,
+             BACKOFF_CODE, ROUTE_HELD, item, item, tracker_key, tracker_key,
              *COUNTED, SETUP_FAILURE, token, lane, "praxis-" + lane)
         with self._cursor() as cur:
             cur.execute(CLAIM_LOCK, (CLAIM_LOCK_KEY,))
@@ -2250,6 +2261,17 @@ class Ledger:
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
                                  uncapped_until=uncapped_until)
         return verdict
+
+    def payment_refused(self, sources: list[str], since: datetime) -> dict[str, str]:
+        """Each call source in `sources` whose newest call since `since` its provider refused for
+        payment (`credit.PaymentRefused`, the receipt's error), with when: the one record admission
+        passes a closed model over by (`run.Runner.refusals`), whichever step's call it was. A
+        newer call of the source, answered or not, reopens it."""
+        rows = self._execute("""SELECT DISTINCT ON (callsite) callsite, started_at, error_type
+            FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s
+            ORDER BY callsite, started_at DESC""", (sources, since))
+        return {str(row["callsite"]): row["started_at"].isoformat() for row in rows
+                if row["error_type"] == "PaymentRefused"}
 
     def release(self, token: str) -> None:
         """Drop a claim's spend hold once its step's receipts are recorded, or the step failed."""

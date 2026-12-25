@@ -125,8 +125,9 @@ class _StubCreditClient(CreditClient):
         step: str,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: dict[str, Any] | None = None,
+        answer_with: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        del run_id, step, tools, tool_choice
+        del run_id, step, tools, tool_choice, answer_with
         return self._handler(messages)
 
 
