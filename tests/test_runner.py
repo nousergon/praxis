@@ -819,6 +819,22 @@ def test_review_rounds_exhausted_refuses_round_three_and_a_new_head_does_not_rea
     assert ledger.daily(today)["review_rounds_exhausted"] == 1
 
 
+def test_a_second_review_failing_on_the_finding_round_one_named_is_counted(ledger: Ledger) -> None:
+    """A later review round that fails on a finding whose test an earlier round named means the
+    required regression test did not keep the defect out: the daily report counts each such item
+    (`repeated_review_findings`), and a round naming a new test is not counted."""
+    adapters = Adapters(verdict="findings")
+    item, runner = adopted_runner(ledger, adapters)
+    key, today = (item.repo, item.issue), ledger.calendar.day(datetime.now(UTC))
+    adapters.findings = [{**FINDING, "test": "test_an_empty_input_totals_zero"}]
+    assert runner.once() == "needs_fix"
+    assert ledger.daily(today)["repeated_review_findings"] == 0
+    assert requeue(ledger, [key], reason="retry", before=later()) == 1
+    adapters.findings = [{**FINDING, "message": "still one", "test": "test_an_empty_input_totals_zero"}]
+    assert runner.once() == "needs_fix"
+    assert ledger.daily(today)["repeated_review_findings"] == 1
+
+
 @pytest.mark.reason("checks_red")
 def test_checks_red_and_one_failed_review_do_not_exhaust_review_rounds(ledger: Ledger) -> None:
     adapters = Adapters(checks=False)

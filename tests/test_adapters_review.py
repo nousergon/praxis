@@ -535,7 +535,7 @@ FAILING_TEST: dict[str, Any] = {
     "wrong_result": "tests/test_example.py::test_value fails",
     "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1},
                   {"path": "tests/test_example.py", "startLine": 4, "endLine": 4}],
-    "reproduce": "tests/test_example.py::test_value"}
+    "reproduce": "tests/test_example.py::test_value", "test": None}
 
 
 def reproducing(tmp_path: Path, failing: list[str], status: int | None = None) -> tuple[list[str], Path]:
