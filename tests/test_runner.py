@@ -1206,7 +1206,7 @@ def test_out_of_scope_files_lists_the_files_and_refiles(ledger: Ledger) -> None:
 
 
 UNTOUCHED_REASON = ("untouched_files: finish every listed file or say why it is untouched: 1 listed file(s) "
-                    "unfinished with no stated reason: src/old.py")
+                    "unchanged with no stated reason: src/old.py")
 
 
 @pytest.mark.reason("untouched_files")

@@ -12,8 +12,8 @@ DEFAULT_CHECKS = ["gate --base {base}"]
 
 @pytest.mark.parametrize(("acceptance", "expected"), [
     (["Done when `pytest -q tests/test_host_release.py` passes with test_a_slow_start_is_kept "
-      "and tests/test_x.py::test_y passing.\n### Implementation\n- add test_z\n## Notes\n- test_not_named"],
-     ["test_a_slow_start_is_kept", "test_y", "test_z"]),
+      "and tests/test_x.py::test_y passing.\n### Implementation\n- mention test_not_named"],
+     ["test_a_slow_start_is_kept", "test_y"]),
     (["test_x.py tests/test_x.py test_folder/thing.py"], []),
     (["test_first test_second test_first", "Issue context:\ntest_not_named"],
      ["test_first", "test_second"]),
@@ -28,8 +28,9 @@ def test_a_test_file_path_in_the_acceptance_is_not_read_as_a_named_test(
 
 
 @pytest.mark.parametrize(("acceptance", "expected"), [
-    ("### Done when\n- one\n- two", ["### Done when", "- one", "- two"]),
-    ("- one\n\n**Also**\n\n- two", ["- one", "**Also**", "- two"]),
+    ("### Done when\n- one\n- two", ["- one", "- two"]),
+    ("- one\n\n**Also**\n\n- two", ["- one", "- two"]),
+    ("**`old.py` is deleted**", ["**`old.py` is deleted**"]),
     ("- one\n\n### Required base files\n- `src/base.py`", ["- one"]),
     ("- one\n\n## Notes\n- not accepted", ["- one"]),
 ])

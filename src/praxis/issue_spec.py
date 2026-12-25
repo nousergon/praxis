@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal, cast
 
 import yaml
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 from pydantic import BaseModel, Field, model_validator
 
 from praxis.records import (
@@ -111,8 +112,9 @@ class IssueContract(BaseModel):
         paths = {file.path for file in self.files}
         if len(paths) != len(self.files) or self.size.file_count != len(paths):
             raise ValueError("size.file_count must equal the number of distinct file declarations")
-        if any(file.delete and (file.create or "*" in file.path) for file in self.files):
-            raise ValueError("files: a deleted file is one existing path, never created or a glob")
+        if bad := next((file.path for file in self.files
+                        if file.delete and (file.create or "*" in file.path)), None):
+            raise ValueError(f"{bad}: a file marked (delete) is one existing path, never created or a glob")
         return self
 
     def ledger_item(self, tracker_key: str, number: int, complexity: Complexity, files: list[str]) -> Issue:
@@ -226,21 +228,40 @@ def _declared(acceptance: Sequence[str]) -> str:
 
 
 def named_tests(acceptance: Sequence[str], checks: Sequence[str] = ()) -> list[str]:
-    """Distinct test names declared in Acceptance, before its first subheading, then those the Checks
-    name as a pytest node (`<module>.py::<test>`), in order."""
+    """Distinct test names declared in Acceptance (`_declared`) before its first subheading or bold
+    label, then those the Checks name as a pytest node (`<module>.py::<test>`), in order. Names under
+    a subheading, such as a replacement's `### Implementation`, are not required to exist: a line
+    there may say to remove or rename a test."""
     accepted = _metadata_text(_declared(acceptance))
+    if nested := NEXT_HEADING.search(accepted):
+        accepted = accepted[:nested.start()]
     nodes = " ".join(node for check in checks for node in PYTEST_NODE.findall(check))
     return list(dict.fromkeys(NAMED_TEST.findall(accepted) + NAMED_TEST.findall(nodes)))
+
+
+def _label(token: Token, source: list[str], opened: list[Token]) -> bool:
+    """Whether a top-level paragraph is a bold label: one bold line followed by a list, which it
+    titles. A bold line standing alone is a criterion."""
+    if token.level or token.type != "paragraph_open" or not token.map or token.map[1] - token.map[0] != 1:
+        return False
+    following = opened[opened.index(token) + 1:]
+    return (bool(re.fullmatch(r"[ \t]*\*\*[^*\n]+\*\*:?[ \t]*", source[token.map[0]]))
+            and bool(following) and following[0].type in ("bullet_list_open", "ordered_list_open"))
 
 
 def acceptance_lines(acceptance: Sequence[str]) -> list[str]:
     """Pure. The declared Acceptance (`_declared`) as the numbered lines a reviewer answers one by one
     (`records.ReviewVerdict.acceptance`): each top-level list item, and each other top-level block,
-    as one line with its whitespace collapsed; a code block belongs to the line before it, and an HTML
-    block or a thematic break is no line."""
+    as one line with its whitespace collapsed; a code block belongs to the line before it. A heading,
+    a bold label introducing a list (`_label`), an HTML block and a thematic break are no line: a
+    reviewer answers criteria, not their titles."""
     text = _declared(acceptance)
     source, blocks = text.splitlines(), list[str]()
-    for token in MARKDOWN.parse(text):
+    tokens = MARKDOWN.parse(text)
+    opened = [token for token in tokens if token.level == 0 and token.nesting != -1]
+    for token in tokens:
+        if (token.level == 0 and token.type == "heading_open") or _label(token, source, opened):
+            continue
         top = token.level == 0 and token.type not in ("bullet_list_open", "ordered_list_open")
         item = token.level == 1 and token.type == "list_item_open"
         if (token.map is None or token.nesting == -1 or token.type in ("html_block", "hr")
@@ -549,6 +570,15 @@ def generated(files: list[str], patterns: Mapping[str, str]) -> dict[str, list[s
     that match, for parsed specifications and intake alike."""
     return {path: [note for pattern, note in patterns.items() if PurePosixPath(path).match(pattern)]
             for path in files}
+
+
+def misplaced_marker(body: str) -> str | None:
+    """The first Files line whose `(create)` or `(delete)` marker is not after its path's closing
+    backtick (`MARKED`), as inside the backticks or in a code block, or None. Such a marker would be
+    read as part of the path and the file declared a plain edit, so intake refuses it."""
+    prepared, _ = _sections(body)
+    return next((" ".join(line.split()) for line in _entries(prepared.get("Files", "")).splitlines()
+                 if re.search(r"\((?:create|delete)\)", line, re.I) and not MARKED.search(line)), None)
 
 
 def marked_files(entries: str) -> dict[str, str]:
