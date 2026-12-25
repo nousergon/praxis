@@ -20,7 +20,9 @@ from praxis.process import locked
 if TYPE_CHECKING:
     from praxis.ledger import Ledger
 
-# Existing table contracts; no new metric store or alternate producer schema.
+# Existing table contracts; no new metric store or alternate producer schema. `end_published_at`:
+# when the run's ending record was written (`ledger.Ledger.publish_ends`); any write that ends the
+# run again or changes its outcome clears it (`run_end_republish`), so the new ending is published.
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS nousergon;
 CREATE TABLE IF NOT EXISTS nousergon.llm_trace_v1 (
@@ -43,6 +45,27 @@ ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_turn_tokens_out bigint;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_request_tokens bigint;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS policy_rule text;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS policy_sha text;
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='praxis'
+                AND table_name='runs' AND column_name='end_published_at') THEN
+  -- Metadata only, no rewrite: every run already there reads as published at -infinity.
+  ALTER TABLE praxis.runs ADD COLUMN end_published_at timestamptz DEFAULT '-infinity';
+  ALTER TABLE praxis.runs ALTER COLUMN end_published_at DROP DEFAULT;
+ END IF;
+END $$;
+UPDATE praxis.runs SET end_published_at=NULL
+ WHERE end_published_at='-infinity' AND ended_at>now()-interval '2 days';
+CREATE INDEX IF NOT EXISTS runs_end_unpublished ON praxis.runs (ended_at)
+ WHERE ended_at IS NOT NULL AND end_published_at IS NULL;
+CREATE OR REPLACE FUNCTION praxis.run_end_republish() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NEW.outcome IS DISTINCT FROM OLD.outcome OR NEW.ended_at IS DISTINCT FROM OLD.ended_at THEN
+  NEW.end_published_at := NULL;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER run_end_republish BEFORE UPDATE ON praxis.runs
+ FOR EACH ROW EXECUTE FUNCTION praxis.run_end_republish();
 CREATE TABLE IF NOT EXISTS praxis.model_policy (
  policy_sha text NOT NULL, model text NOT NULL, complexity text NOT NULL, visibility text NOT NULL,
  may_draft boolean NOT NULL, review text NOT NULL CHECK (review IN ('required','tests_alone')),
@@ -127,8 +150,9 @@ def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
          cost_usd_estimate=EXCLUDED.cost_usd_estimate,record=EXCLUDED.record
         WHERE nousergon.llm_trace_v1.status='started'""",
         (event["call_id"], event["run_id"], event["call_id"], event["started_at"], event.get("duration_ms"),
-         event["source"], event["source"], event["family"], event["family"], model, served, event["status"],
-         error, usage.get("input_tokens"), usage.get("output_tokens"), usage.get("cache_read_input_tokens"),
+         event["source"], event["source"], event["family"], event.get("provider", event["family"]),
+         model, served, event["status"], error,
+         usage.get("input_tokens"), usage.get("output_tokens"), usage.get("cache_read_input_tokens"),
          event.get("cost_usd"), event["run_id"], Json(row)))
 
 

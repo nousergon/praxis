@@ -69,7 +69,7 @@ def fixture_repo(tmp_path: Path, base: dict[str, str], head: dict[str, str]) -> 
 
 
 def run_gate(tmp_path: Path, repo: str, route_gate: dict[str, Any], base: str, *,
-             reproduce: tuple[str, ...] = (), **adapters: object) -> int:
+             reproduce: tuple[str, ...] = (), declared: tuple[str, ...] = (), **adapters: object) -> int:
     """The `praxis gate` command, as the runner's rendered hook calls it, in the draft's worktree,
     and as a review's reproduction does (`--reproduce` each node)."""
     config = json.loads(json.dumps(CONFIG))
@@ -79,7 +79,8 @@ def run_gate(tmp_path: Path, repo: str, route_gate: dict[str, Any], base: str, *
     path = write(tmp_path, config)
     hook = host.hooks(host.load(path), host.hook(path))[f"{repo} check"]
     return host.main([*(a.replace("{base}", base) for a in hook[3:]),
-                      *(argument for node in reproduce for argument in ("--reproduce", node))])
+                      *(argument for node in reproduce for argument in ("--reproduce", node)),
+                      *(f"--declared={check}" for check in declared)])
 
 
 #: A repository's own declarations: a dev extra, ruff configured, and the Python it type-checks for.
@@ -191,7 +192,7 @@ def test_a_gate_environment_failure_holds_the_item_uncounted(
     adapter, checkout, _ = repository
     route = {"check": [sys.executable, "-c", f"import sys; print({out.strip()!r}); sys.exit(2)"]}
     with pytest.raises(GateCouldNotRun) as held:
-        adapter.gate(route, base, "0" * 40, checkout)
+        adapter.gate("example/app", route, base, "0" * 40, checkout)
     reason = f"check: {failure_summary(held.value)}"
     assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
     assert not ledger_module.retry_spent([{"stage": "needs_fix", "reason": reason}] * 3)
@@ -245,7 +246,7 @@ def test_a_package_index_timeout_is_a_runner_fault_never_a_stop(
     adapter, checkout, _ = repository
     route = {"check": [sys.executable, "-c", f"import sys; print({out.strip()!r}); sys.exit(2)"]}
     with pytest.raises(GateCouldNotRun) as held:
-        adapter.gate(route, base, "0" * 40, checkout)
+        adapter.gate("example/app", route, base, "0" * 40, checkout)
     assert held.value.reason_code == "gate_index_unreachable" and runner_fault(held.value)
     reason = f"check: {failure_summary(held.value)}"
     assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
@@ -685,6 +686,59 @@ def test_a_type_error_already_in_the_repositorys_baseline_is_not_a_finding(
 
 
 @needs_bwrap
+def test_a_draft_that_fails_the_issues_own_check_is_red_before_any_reviewer_reads_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24: issues asked for a file with no recorded type error left, the gate judged the draft
+    against the baseline alone, and three items spent review rounds on what one command shows. The gate
+    runs the issue's own static checks, leaving the checkout as it was; a check it misdeclares is red
+    for the item, never a host fault."""
+    files = {**CALC_REPO, "total.py": MISTYPED}
+    repo, base = fixture_repo(tmp_path, {**files, gate.DEFAULT_BASELINE: baselined(tmp_path, files)},
+                              {"total.py": MISTYPED + "\n\ndef double(n: int) -> int:\n    return 2 * n\n"
+                               "\n\nPAIR = (\n    1,\n    2\n)\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    strict = "basedpyright --baselinefile /dev/null total.py"
+    fixing = "ruff check --isolated --config fix-only=true --select COM812 total.py"
+    for check, status in ((strict, 1), (fixing, 1), ("ruff check calc.py", 0),
+                          ("ruff check --select NOPE", 1)):
+        assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base, declared=(check,)) == status
+        document = emitted(capsys)
+        assert document.get("failing", []) == ([check] if status else []), check
+        assert (check != strict) or "reportAssignmentType" in document["detail"]
+        assert not git(repo, "status", "--porcelain")
+        assert status or document["checks"] == [
+            "the repository's ruff check on the changed files",
+            "the repository's basedpyright on the changed files for Python 3.12", check]
+
+
+@needs_bwrap
+def test_a_touched_test_module_without_a_test_is_a_finding_not_a_gate_that_could_not_run(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-25: pytest collected nothing from the one test module a draft touched, and its exit status
+    ended the item as a runner fault the drafter never saw."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"test_new.py": "VALUE = 1\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    document = emitted(capsys)
+    assert document["failing"] == ["pytest"]
+    assert "no test in what the draft touches: test_new.py" in document["detail"]
+
+
+def test_only_a_check_that_reads_the_draft_is_run_from_an_issue() -> None:
+    """An issue's text is untrusted: the gate runs no other program, no shell and nothing that writes."""
+    assert gate.declared_checks([
+        "pytest -q", "ruff check --isolated --config 'lint.mccabe.max-complexity=15' src/a.py",
+        "ruff format .", "ruff check --fix src", "ruff check --output-file=x src",
+        "ruff check -", "ruff check --unknown src",
+        "basedpyright --writebaseline", "basedpyright",
+        "ruff check src && curl example.com", "ruff check 'src", ""]) == [
+        ["ruff", "check", "--isolated", "--config", "lint.mccabe.max-complexity=15", "src/a.py"],
+        ["basedpyright"]]
+
+
+@needs_bwrap
 def test_a_draft_that_fixes_or_deletes_a_recorded_error_regenerates_a_smaller_baseline(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """The repository's CI never rewrites its baseline and fails on an entry the code no longer
@@ -854,7 +908,8 @@ def test_permit_wait_expired_gate_never_starts_and_spools_its_wait_as_a_could_no
     assert (row["verdict"], row["harness"].split(":")[0]) == ("no-verdict", "gate_permit_wait_expired")
     assert row["queue_seconds"] >= 1
     assert run_gate(tmp_path, "example/ops", {"steps": ["credentials"]}, base, **settings) == 0
-    assert capsys.readouterr().err.splitlines()[-1] == GATE_STARTED
+    err = capsys.readouterr().err.splitlines()
+    assert GATE_STARTED in err and '"step": "gate_run"' in err[-1]  # its start, then its one phase line
     clock = [0.0]
     with (gate.permit(tmp_path / "p", 1, 60), pytest.raises(gate.PermitWaitExpired, match="waited 60s"),
           gate.permit(tmp_path / "p", 1, 60, clock=lambda: clock[0],
@@ -1046,3 +1101,27 @@ def test_a_signed_source_url_never_reaches_a_finding_with_its_signature() -> Non
     with pytest.raises(gate.DependencyRefused) as malformed:
         gate.requirement(f"srcdep @@ {signed}")
     assert not any(part in str(malformed.value) for part in ("secret", "TOKEN42"))
+
+
+@needs_bwrap
+def test_a_gate_runs_phases_sum_to_at_most_its_seconds(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-24: gate runs doubled from a 17 s to a 35 s median under load, and no record said
+    whether install, ruff, basedpyright or pytest took it. Each run's document carries its phases,
+    which are parts of the run: never more than its seconds less its permit wait; and its one
+    `gate_run` line on stderr, keyed by its row's run id, shows them in the host's journal."""
+    repo, base = fixture_repo(tmp_path, CALC_REPO, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    release(tmp_path, monkeypatch)
+    monkeypatch.chdir(repo)
+    assert run_gate(tmp_path, "example/app", {"steps": ["tests"]}, base) == 1
+    captured = capsys.readouterr()
+    phases = json.loads(captured.out)["phases"]
+    spent = [phases[f"{name}_s"] for name in ("install", "ruff", "basedpyright", "pytest")]
+    assert all(isinstance(seconds, float) and seconds > 0 for seconds in spent), phases
+    [row] = spooled(tmp_path)
+    assert sum(spent) <= row["seconds"] - row["queue_seconds"] + 0.1
+    [line] = [json.loads(text) for text in captured.err.splitlines() if '"step": "gate_run"' in text]
+    assert (line["run_id"], line["source"]) == (row["run_id"], "praxis-gate")
+    logged = dict(pair.split("=") for pair in line["outcome"].split())
+    assert logged["outcome"] == "red" and logged["install_s"] == f"{phases['install_s']:.1f}"
+    assert {"ruff_s", "basedpyright_s", "pytest_s", "run_s", "wait_s"} <= logged.keys()

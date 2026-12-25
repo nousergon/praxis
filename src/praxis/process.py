@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import signal
+import subprocess
 import sys
 import traceback
 import urllib.error
@@ -14,7 +15,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, MutableMap
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from time import monotonic, time
-from typing import Protocol, TypeVar, cast
+from typing import Any, Protocol, TypeVar, cast
 
 from nousergon_lib.github_app import CredentialError
 from pydantic import ValidationError
@@ -22,6 +23,7 @@ from pydantic import ValidationError
 import praxis
 from praxis.github import GitHubError
 from praxis.records import (
+    GATE_PHASES,
     HOST_FAULT_GATE_CODES,
     CredentialFailure,
     GateReasonCode,
@@ -107,11 +109,12 @@ class RouteUnavailable(RunnerUnavailable):
 
 def provider_unavailable(status: int) -> bool:
     """Deterministic: whether a model route's HTTP answer is the provider's (or router's) own
-    failure to serve the call, a server error (5xx) or a rate limit (429), so it says nothing about
-    the draft. Spent credit, which a caller names first (`CreditClosed`), is not one; any other 4xx
-    is the request's. The one decision every chat and credit transport raises `RouteUnavailable` by
+    failure to serve the call, a server error (5xx), a rate limit (429) or a refusal of Praxis's own
+    key (401, 403; it was rotated or lost its access), so it says nothing about the draft. Spent
+    credit, which a caller names first (`CreditClosed`), is not one; any other 4xx is the request's.
+    The one decision every chat and credit transport raises `RouteUnavailable` by
     (2026-12-24: a provider 503 mid-draft parked the item as needs_fix)."""
-    return status == 429 or 500 <= status <= 599
+    return status in (401, 403, 429) or 500 <= status <= 599
 
 
 #: The longest refusal message a failure summary forwards.
@@ -124,21 +127,15 @@ def refusal_name(exc: BaseException) -> str:
 #: The largest stdout any child may write: a larger one is refused by its size, never cut.
 STDOUT_BYTES = 1024 * 1024
 #: Programs whose failed stderr tail a failure summary forwards: Praxis's own tools, never a model CLI.
-#: A candidate release's `config check`, `checkout` and `qualify` as a deploy runs them: their
-#: stderr is Praxis's own refusal (each failed field, each missing check by name, a masked failure
-#: summary), never a model's text.
-CONFIG_CHECK, CHECKOUT, QUALIFY = "praxis-config-check", "praxis-checkout", "praxis-qualify"
-FORWARDED_STDERR = frozenset({"git", CONFIG_CHECK, CHECKOUT, QUALIFY})
+FORWARDED_STDERR = frozenset({"git"})
 #: A program name a summary may carry.
 _PROGRAM = re.compile(r"[A-Za-z0-9_.+-]{1,64}")
 #: Exception classes a summary names; any other is an unclassified child failure.
 _KNOWN = frozenset({"JSONDecodeError", "HTTPError", "URLError", "GitHubError", "ValueError", "TypeError",
                     "KeyError", "RuntimeError", "CommandFailed", "GateCouldNotRun", "TimeoutError",
-                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError", "Unavailable",
-                    "InputFault", "StaleRelease"})
+                    "TimeoutExpired", "PermissionError", "FileNotFoundError", "OSError", "Unavailable"})
 #: Praxis's own classes among them: a class of the same name from another module is not one.
-_OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailable", "InputFault",
-                  "StaleRelease"})
+_OWN = frozenset({"CommandFailed", "GateCouldNotRun", "GitHubError", "Unavailable"})
 UNCLASSIFIED_CHILD_FAILURE = "unclassified child failure"
 
 
@@ -262,6 +259,14 @@ class GateCouldNotRun(CommandFailed):
 GATE_STARTED = "praxis-gate: started"
 #: The gate's exit status when its host gave up queueing (EX_TEMPFAIL): it never started.
 GATE_NOT_STARTED = 75
+#: A started gate's progress on stderr, beside GATE_STARTED: `praxis-gate: phase <name> started` as a
+#: phase (`records.GATE_PHASES`) starts and `praxis-gate: phase <name> <seconds>` as it ends, written
+#: as each happens. The gate's document and its `gate_run` line come only once its checks return, so
+#: a gate killed at the step's deadline left no phase at all; its watcher (`adapters.GateWatch`)
+#: reads these instead (2026-12-24: a draft reported gate time with zero phase seconds).
+GATE_PHASE = re.compile(
+    r"praxis-gate: phase ({}) (started|[0-9]+(?:\.[0-9]+)?)".format("|".join(GATE_PHASES)))
+
 #: The environment variable that carries a step's end to its adapter: the wall-clock epoch at which
 #: the runner kills it, set once by the runner (`run.CommandAdapters.command`), since monotonic time
 #: does not cross processes. The adapter cuts every child before it (TEARDOWN_SECONDS).
@@ -281,6 +286,12 @@ STEP_SECONDS_MAX = 3600
 #: environment variable, not an argument, so an operator's own gate command and a drafter running
 #: the gate line it was told never see it.
 REGENERATED = "PRAXIS_REGENERATED"
+#: The environment variable that carries a landing gate run's id from the step that starts it to
+#: the gate: its `test_gate_runs` row and its one `gate_run` line both carry it, so a gate killed
+#: at the step's deadline, which writes neither, leaves the step to write both under the same id
+#: (`adapters.GitAdapters.killed_gate`), and two gates in one step never share one. 2026-12-24: a
+#: killed gate's line carried the draft step's id and joined no gate-run record.
+GATE_RUN_ID = "PRAXIS_GATE_RUN_ID"
 #: Seconds of a draft step kept for the adapter's closing work (commit, gate, push) after the
 #: draft deadline, and before the runner's kill (STEP_END) at which every child is cut so the
 #: adapter still writes its answer and exits. Each is at most its share of a short step
@@ -307,7 +318,7 @@ class GateNotStarted(RuntimeError):
 #: The steps whose native adapter calls the GitHub API (`adapters.GitAdapters.github_transport`),
 #: and so the only steps the runner hands the configured GitHub token: a model step never gets it.
 #: tests/test_runner.py checks this set against the adapter's own source.
-GITHUB_STEPS = frozenset({"land", "state", "file", "redesign"})
+GITHUB_STEPS = frozenset({"land", "state", "file"})
 
 
 def release_tools() -> tuple[dict[str, Path], list[str]]:
@@ -353,6 +364,12 @@ def helper_program(value: str, path: str | None = None) -> Path | None:
     else:
         found = shutil.which("git-credential-" + program, path=path)
     return Path(found) if found else None
+
+
+def kill_group(proc: subprocess.Popen[Any]) -> None:
+    """SIGKILL the process group `proc` leads (`command` starts each child in its own session)."""
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
 
 
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
@@ -413,9 +430,9 @@ def runner_fault(exc: BaseException) -> bool:
     URLError is the model call's, never the runner's; a GitHub validation or permission refusal is
     the request's. A model route the router could not resolve, that could not be reached at all
     (`RouteUnavailable`, raised at the transport, `credit.read`), or whose provider answered with a
-    server error or a rate limit (`provider_unavailable`), is the runner's, as is any other
-    `RunnerUnavailable`. So is a landing gate that could not run for a host or network fault
-    (`records.HOST_FAULT_GATE_CODES`: the package index unreachable), by the gate's typed reason
+    server error, a rate limit or a refusal of the key (`provider_unavailable`), is the runner's, as
+    is any other `RunnerUnavailable`. So is a landing gate that could not run for a host or network
+    fault (`records.HOST_FAULT_GATE_CODES`: the package index unreachable), by the gate's typed reason
     code. Decided by where it failed, never by model text."""
     if github_outage(exc) is not None or isinstance(exc, RunnerUnavailable):
         return True
@@ -544,14 +561,32 @@ def working_set(group: Path) -> int:
     return current if found is None else max(0, current - int(found[1]))
 
 
+def own_cgroup(cgroup_root: Path, proc: Path) -> Path:
+    """This process's cgroup v2 directory: the `0::` row of its `/proc/self/cgroup` under the
+    mount. Raises OSError or StopIteration when either is unreadable or the row is missing."""
+    rows = (proc / "self" / "cgroup").read_text().splitlines()
+    line = next(row for row in rows if row.startswith("0::"))
+    return cgroup_root / line.removeprefix("0::").strip("/")
+
+
+def cpu_throttled_usec(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc")) -> int | None:
+    """Microseconds the kernel has throttled this process's cgroup v2 under its `cpu.max`
+    (systemd's `CPUQuota=`): the `throttled_usec` row of its `cpu.stat`. A missing file, row or
+    field, or a malformed one, is unknown: None, never 0."""
+    try:
+        stat = (own_cgroup(cgroup_root, proc) / "cpu.stat").read_text()
+    except (OSError, ValueError, StopIteration):
+        return None
+    found = re.search(r"(?m)^throttled_usec ([0-9]+)$", stat)
+    return None if found is None else int(found[1])
+
+
 def memory_room(cgroup_root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc")) -> int:
     """Bytes a new slot may use: the least headroom of this process's cgroup v2 and each ancestor
     that sets `memory.max` (systemd's `MemoryMax=` on the service or its `Slice=`), less its
     `working_set`, bounded by the kernel's `MemAvailable`. Unknown is no room."""
     try:
-        rows = (proc / "self" / "cgroup").read_text().splitlines()
-        line = next(row for row in rows if row.startswith("0::"))
-        group = cgroup_root / line.removeprefix("0::").strip("/")
+        group = own_cgroup(cgroup_root, proc)
         found = re.search(r"(?m)^MemAvailable:[ \t]+([0-9]+) kB$", (proc / "meminfo").read_text())
         if found is None:
             return 0
@@ -664,3 +699,23 @@ def identity_alive(identity: str, *, machine: Path = MACHINE_ID, boot: Path = BO
     if not here or held[0] != here:
         return None
     return held[1] == now and _started(int(held[2]), proc) == held[3]
+
+
+def phase_line(name: str, seconds: float | None = None) -> str:
+    """Pure. A GATE_PHASE line: `name` started, or ended after `seconds`."""
+    return f"praxis-gate: phase {name} {'started' if seconds is None else f'{seconds:.3f}'}"
+
+
+def gate_run_fields(outcome: str, phases: Mapping[str, object], *, run_s: float, wait_s: float,
+                    timed_out: str = "") -> str:
+    """Pure. A gate run's one `gate_run` line: its outcome, each phase's seconds (`<name>_s` in
+    `phases`, `-` for one that did not run), its run's seconds and its permit wait, in the
+    `key=value` form of the draft step's line (`credit_tools.StepTimes.fields`). A run killed at
+    the deadline names the phase it was in (`timed_out`), whose seconds are those it had run."""
+
+    def shown(value: object) -> str:
+        return f"{value:.1f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "-"
+    return " ".join([f"outcome={outcome}",
+                     *(f"{name}_s={shown(phases.get(f'{name}_s'))}" for name in GATE_PHASES),
+                     f"run_s={run_s:.1f}", f"wait_s={wait_s:.1f}",
+                     *([f"timed_out={timed_out}"] if timed_out else [])])

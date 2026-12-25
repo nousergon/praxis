@@ -1,6 +1,7 @@
 """Found-done claims, the close command, and agent jobs that propose a split."""
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -499,8 +500,8 @@ def test_found_done_gate_green_refuses_a_moved_current_base(
     if when == "before_gate":
         move()
     elif when == "during_gate":
-        def gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path,
-                 report: Path | None = None) -> GatePassed:
+        def gate(_repo: str, _route: dict[str, Any], _base: str, _head: str, _tree: Path,
+                 report: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
             move()
             return GatePassed(outcome="green", steps=["tests"])
         monkeypatch.setattr(adapter, "gate", gate)

@@ -15,7 +15,7 @@ operator-owned settings:
 | --- | --- |
 | `router_context` | Resolver execution context |
 | `interfaces.router_registry` | The host configuration's absolute path to the registry file the router itself runs from, passed only to the resolver; qualification refuses a path that is not a file. There is no default |
-| `router.base_url`, `router.credential_secret` | Optional, for a routed `chat` target: the router's OpenAI-compatible base address (HTTPS, or HTTP to this host's loopback) and the name of Praxis's own router credential (an identifier). Both are given to the resolver (`KREPIS_LITELLM_PROXY_URL`, `KREPIS_ROUTER_CREDENTIAL_SECRET`), and the key is read by the router's own credential reader when a client is built |
+| `router.base_url`, `router.credential_secret` | Optional, for a routed `chat` target: the router's OpenAI-compatible base address (HTTPS, or HTTP to this host's loopback) and the name of Praxis's own router credential (an identifier). Both are given to the resolver (`KREPIS_LITELLM_PROXY_URL`, `KREPIS_ROUTER_CREDENTIAL_SECRET`), and the key is read by the router's own credential reader when a client is built. The HTTPS edge gets the credential itself; this host's loopback, which has no edge in front, gets the router key made from it (`krepis.edge_keys.key_of`) |
 | `trace_spool` | Durable writable directory shared by adapters and runner |
 | `credit.reserve_microusd` | Nonnegative retained credit reserve |
 | `credit.max_tokens` | The Messages API's required output parameter: the model's own maximum, not a spend line |
@@ -77,20 +77,27 @@ code. Adding a model is a row plus its name in an order, and nothing else:
 | `visibility` | `public`, `private` or both: what the model may see, drafting or reviewing |
 | `decline` | Item marks the model never drafts or reviews (e.g. `red_line`); it claims only an item whose `marks` the operator's intake wrote and that names none of them, so an unmarked item is not its work. A reviewer ignores `over_tool_cap`: it reads the diff, not whole files |
 | `review_first` | Item marks this model is the first reviewer of (e.g. `red_line`), ahead of the reversed drafting order |
-| `meter` | `pace` (usage meter with a daily allowance, read from `meter_key`), `credit` (proxy admission), `spend` (dollar line per period from `meter_key`, spent by every `spend` row with that `meter_key` together, plus `daily_usd`, this model's own daily line; without it the daily line is the period line over the period's days) |
+| `meter` | `pace` (usage meter with a daily allowance, read from `meter_key`), `credit` (proxy admission), `spend` (dollar line per period from `meter_key`, spent by every `spend` row with that `meter_key` together, plus `daily_usd`, this model's own daily line; without it the daily line is the period line over the period's days), `prepaid` (no line here: the provider refuses once the balance is spent; `chat` rows only) |
 | `draft_argv`, `review_argv`, `prompt`, `output` | `cli`: the commands, the prompt on `stdin` or as the last `arg`, and an `events` stream or one `result` object |
+| `router_key_env` | `cli`, optional: an environment variable for the agent command and the router credential whose key it holds (`{ROUTER_KEY: MY_CREDENTIAL}`), for a command that calls the router at `router.base_url` itself; the key is the one that address takes, and a configuration without `router` is refused. The command inherits the variable, so each of its `draft_argv` and `review_argv` must hide it from the commands its model runs by the Codex CLI's own environment policy, stated in its arguments (`-c shell_environment_policy.inherit=core`, or an `exclude` naming it); otherwise the table is refused. A policy only in the agent's config file is not seen and does not count. Without a value the command does not start |
 | `target`, `provider`, `max_tokens` | `credit` and `chat`: the router name, the provider the route must name, and the output parameter |
 | `uncapped_until` | `spend`, optional: an ISO time with a zone. Before it, neither dollar line (the period line nor `daily_usd`) stops the model and a step holds no headroom; every call is still priced and recorded, and an unknown, stale or malformed meter still stops it. At it, both lines apply again with no edit, so a trial without a cap ends on its own |
 | `thinking` | `chat`, optional: a thinking level the target model declares in the router's registry (for example `low`). The router checks it and returns the request fields it sends; a route that does not echo the level refuses the client |
 
 A routed `chat` call is priced from the registry prices the route carries and recorded on its
-receipt like any `chat` call, cached prompt tokens (`usage.prompt_tokens_details.cached_tokens`) at
-the cache-read price. The router's HTTP 429 whose provider code
-(`error.provider_specific_fields.code`) is `credit_balance_exhausted` or `insufficient_quota` is the
-provider credit spent: like a payment refusal, the item returns to ready uncounted and the lane stops
-at its budget (`budget_stop`). Any other 429 (a rate limit, the router's cooldown) or 5xx, whatever
-its body, is handled as before. A route the router cannot resolve (the router down, its credential
-unreadable) or that Praxis refuses is the runner's: the item returns to ready and the lane holds.
+receipt like any `chat` call: cached prompt tokens (`usage.prompt_tokens_details.cached_tokens`) at
+the cache-read price and `usage.cache_creation_input_tokens` at the cache-write price. A model whose
+registry row says `supports_prompt_caching` is asked to cache; one whose row says
+`capabilities.tool_choice` gives its verdict as a forced tool call, any other as text. The call carries
+its receipt's names, so the router's own log row and the receipt count as one call.
+
+What a refusal means:
+
+| Answer | Meaning | What follows |
+| --- | --- | --- |
+| 402; a 429 with the provider code `credit_balance_exhausted` or `insufficient_quota`; Anthropic's 400 for a spent balance or limit | the balance is spent | at a draft or a review alike, the item returns to ready uncounted (a pushed draft kept for its review), the lane stops at its budget (`budget_stop`) and never counts a review fault, and admission passes the model over for an hour after the refused call, the call's receipt being the record (`Ledger.credit_closed`); the next call after that is the probe |
+| 401, 403, any other 429, any 5xx; a refused connection; a route the resolver cannot give | the route is away or not ours | the item returns to ready uncounted and the lane rests on a setup hold |
+| a timeout, any other 4xx | the call's own | a counted chain error |
 
 A `spend` row's line (`signals.budget.lines.<meter_key>`) reads a published figure of other
 consumers' spend (`provider_billing` or `expense_rollup`), or, with `source: own_receipts`, none: the
@@ -132,8 +139,8 @@ legacy `complexities` setting from operator configuration.
 
 Praxis delegates the complexity decision to `nousergon_lib.review_policy`.
 Items classified as review-free can land on passing checks even with prior review failures.
-For review-required items, exhausting the review-round limit triggers a redesign under a drafter
-waiver as well. Praxis records a waiver as `waived` in `praxis.runs.reviewer` and records the
+For review-required items, exhausting the review-round limit stops the item for a person under a
+drafter waiver as well. Praxis records a waiver as `waived` in `praxis.runs.reviewer` and records the
 complexity and drafter in the review evidence. The authority check still holds red-line merges
 for owner approval. The release workflow uses the shared policy and the merged PR's complexity label.
 

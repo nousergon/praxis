@@ -1,7 +1,11 @@
 """The draft step: drafters, their sessions, spend lines and no-change reasons, on real Git repositories."""
 import json
+import re
+import shlex
 import subprocess
 import sys
+import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -39,7 +43,15 @@ from praxis.adapters import (
 )
 from praxis.chat import SpendLineReached
 from praxis.credit_tools import DEADLINE
-from praxis.ledger import SHA, SPEND_LINE_STOP, SPEND_SHARE_WAIT, Ledger, code
+from praxis.ledger import (
+    SETUP_FAILURE,
+    SHA,
+    SPEND_LINE_STOP,
+    SPEND_SHARE_WAIT,
+    THROTTLED_DEADLINE,
+    Ledger,
+    code,
+)
 from praxis.process import CommandFailed, Refusal
 from praxis.records import GatePassed
 from praxis.run import Runner
@@ -56,10 +68,10 @@ def test_a_draft_missing_a_named_test_is_red_before_the_landing_gate_runs(
     p["specification"]["acceptance"] = ["Done when test_example_value_is_new passes."]
     gates: list[str] = []
 
-    def gate(route: dict[str, Any], base: str, head: str, tree: Path,
-             regenerated: Path | None = None) -> GatePassed:
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
         gates.append(head)
-        return _no_gate(route, base, head, tree)
+        return _no_gate(repo, route, base, head, tree)
 
     monkeypatch.setattr(adapter, "gate", gate)
     result = adapter.invoke("draft", p)
@@ -98,10 +110,10 @@ def test_a_draft_that_defines_every_named_test_reaches_the_landing_gate(
             f"if {defined_at == 'draft'!r} or 'gate is red on them' in prompt else None")
     gates: list[str] = []
 
-    def gate(route: dict[str, Any], base: str, head: str, tree: Path,
-             regenerated: Path | None = None) -> GatePassed:
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
         gates.append(head)
-        return _no_gate(route, base, head, tree)
+        return _no_gate(repo, route, base, head, tree)
 
     monkeypatch.setattr(adapter, "gate", gate)
     result = adapter.invoke("draft", p)
@@ -1127,8 +1139,9 @@ def test_drafter_deadline_is_counted_on_every_session(
     tree = Path(adapter.config["worktrees"]) / p["claim"]
     gates: list[str] = []
 
-    def gate(_route: dict[str, Any], _base: str, _head: str, tree: Path,
-             regenerated: Path | None = None) -> tuple[CommandFailed, tuple[str, str]]:
+    def gate(_repo: str, _route: dict[str, Any], _base: str, _head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = (),
+             ) -> tuple[CommandFailed, tuple[str, str]]:
         gates.append((tree / "example.txt").read_text())
         return CommandFailed("gate", 1, "tests red"), ("verdict_missing", "exit 1")
 
@@ -1338,3 +1351,94 @@ def test_rubric_evidence_carrying_a_private_fact_never_reaches_a_public_pull_req
     assert result["reason"] == ("rubric_incomplete: the rubric evidence fails the publication check "
                                 "(private: publication check found box path in the prompt)")
     assert BOX not in result["reason"] and git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def deadline_throttled(repository: Repository, monkeypatch: pytest.MonkeyPatch, share: float | None,
+                       p: dict[str, Any]) -> dict[str, Any]:
+    """A CLI draft that reaches its step deadline while this process's cgroup was CPU-throttled for
+    `share` of the step's wall time so far (None: `cpu.stat` unreadable)."""
+    adapter, _, _ = repository
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    original = adapter.command
+
+    def command(argv: list[str], cwd: Path, text: str = "", **kwargs: Any) -> str:
+        if argv == SEND_BACK_DRAFTER:
+            time.sleep(0.05)
+            raise subprocess.TimeoutExpired(["drafter"], 1.0)
+        return original(argv, cwd, text, **kwargs)
+
+    def throttled() -> int | None:
+        return None if share is None else int((time.monotonic() - adapter.begun) * share * 1_000_000)
+
+    monkeypatch.setattr(adapter, "command", command)
+    monkeypatch.setattr("praxis.adapters.cpu_throttled_usec", throttled)
+    return adapter.invoke("draft", p)
+
+
+def test_a_deadline_under_cpu_throttling_never_spends_the_attempt(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that starved the draft of CPU spent the item's attempt at the step deadline. Throttled
+    for 40 % of the step, the deadline is the runner's: a setup hold, uncounted."""
+    result = deadline_throttled(repository, monkeypatch, 0.4, payload())
+    assert re.search(SETUP_FAILURE, result["reason"]), result["reason"]
+    assert result["reason"] == THROTTLED_DEADLINE
+    assert f"setup failed at the draft: {DEADLINE} under CPU throttling" == THROTTLED_DEADLINE
+    assert (result["unclaim"], result["setup"], result["pushed"]) == (True, "draft", False)
+
+
+def test_a_throttled_deadline_after_one_already_recorded_is_counted(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A draft that burns CPU itself throttles the shared service cgroup: with a throttled deadline
+    already in the item's runner failures, the next is an ordinary counted deadline, not another hold."""
+    p = payload()
+    p["runner_faults"] = [THROTTLED_DEADLINE]
+    result = deadline_throttled(repository, monkeypatch, 0.4, p)
+    assert result["reason"].startswith(DEADLINE + " (setup_s=") and "unclaim" not in result
+    assert code("draft refused before push: " + result["reason"]) == "draft_failed"
+
+
+def test_a_throttled_deadline_reason_groups_as_one_setup_hold_key(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Seconds in the reason made each throttled hold its own `setup_holds_1h` key (grouped by
+    `reason.split(": ", 2)[1]`), so the alert named no stage. The reason is stable; the throttled
+    and wall seconds and the step times go to the draft_step line."""
+    keys: set[str] = set()
+    for n, share in enumerate((0.4, 0.9)):
+        p = payload()
+        p.update(run_id="test-run", tracker_issue=7, claim=f"test-claim-{n}")
+        result = deadline_throttled(repository, monkeypatch, share, p)
+        keys.add(result["reason"].split(": ", 2)[1])
+        lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+        [step] = [line for line in lines if line["step"] == "draft_step"]
+        logged = dict(pair.split("=", 1) for pair in shlex.split(step["outcome"]))
+        assert {"setup_s", "model_s", "throttled_s", "of_s"} <= logged.keys()
+        assert logged["reason"] == THROTTLED_DEADLINE
+    assert keys == {"draft step deadline reached under CPU throttling"}
+
+
+@pytest.mark.parametrize("share", [0.05, None])
+def test_a_deadline_on_an_unthrottled_host_is_still_counted(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, share: float | None,
+) -> None:
+    """A drafter that loops on a healthy host is still counted; so is one whose throttling is
+    unknown (fail closed)."""
+    result = deadline_throttled(repository, monkeypatch, share, payload())
+    assert result["reason"].startswith(DEADLINE + " (setup_s=") and "unclaim" not in result
+    assert code("draft refused before push: " + result["reason"]) == "draft_failed"
+
+
+def test_the_draft_log_line_names_the_issue_and_reason(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A deadline in the journal could not be paired with its item: the draft step's one line
+    carries the tracker issue and the outcome reason."""
+    p = payload()
+    p.update(run_id="test-run", tracker_issue=7)
+    result = deadline_throttled(repository, monkeypatch, 0.05, p)
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    [step] = [line for line in lines if line["step"] == "draft_step"]
+    logged = dict(pair.split("=", 1) for pair in shlex.split(step["outcome"]))
+    assert (logged["issue"], logged["reason"]) == ("7", result["reason"])

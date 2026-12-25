@@ -52,6 +52,13 @@ claim-without-worker:
   action: An item is claimed by a worker process that no longer runs, so it holds its files and
     waits for its lease; serve's start and every slot's pass release such a claim, so read the
     praxis-serve release_orphans log line and the worker journal and restore that release.
+run-end-unpublished:
+  metric: run_ends_unpublished
+  above: 0
+  dedup_minutes: 360
+  action: A run the ledger ended over an hour ago has no ending record, so the console still shows it
+    working; read the praxis worker's run-ends and heartbeat log lines and restore the heartbeat
+    destination's writes or the ledger read.
 intake-failed:
   metric: intake.outcome
   equals: error
@@ -119,7 +126,8 @@ praxis-unannounced-stop:
   action: 'An item stopped or parked where no tracker notice reaches it, so this page is its only
     notice: an adopted pull request, a landing that may have opened a pull request, or a pull request
     whose state is unknown. Read its reason in the issue ledger. adopt_stopped or adopt_conflicted: fix
-    the adopted pull request yourself or close it; reconcile (landing uncertain): Praxis settles it by
+    the adopted pull request yourself or close it; review_rounds_exhausted: read the findings in its
+    history, then fix the adopted pull request yourself or close it; reconcile (landing uncertain): Praxis settles it by
     branch, or finish or undo the named branch or pull request by hand; merge_unknown: settle the named
     pull request by hand, then requeue or close the issue. A relabel never re-arms an unsettled landing
     or a merge_unknown park.'

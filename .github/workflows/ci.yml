@@ -62,7 +62,14 @@ jobs:
             --generate-hashes --no-header -o dist/host-deps.txt
           python src/praxis/release_channel.py host-lock dist "$GITHUB_SHA"
           python -m venv "$RUNNER_TEMP/host"
-          "$RUNNER_TEMP/host/bin/pip" install --no-deps --require-hashes -r dist/host-deps.txt
+          # PyPI's simple index can lag a just-published release that uv's resolve already saw
+          # (12-24: krepis 0.59.262 and 0.59.265 each failed a PR's install within minutes of upload).
+          for attempt in 1 2 3; do
+            "$RUNNER_TEMP/host/bin/pip" install --no-deps --require-hashes -r dist/host-deps.txt && break
+            [ "$attempt" = 3 ] && exit 1
+            echo "::warning::host lock install failed (attempt $attempt); waiting 60 s for the index"
+            sleep 60
+          done
           wheel=(dist/*.whl)
           "$RUNNER_TEMP/host/bin/pip" install --no-deps "${wheel[0]}"
           "$RUNNER_TEMP/host/bin/praxis" --help >/dev/null

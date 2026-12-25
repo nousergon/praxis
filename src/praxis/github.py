@@ -20,7 +20,6 @@ from nousergon_lib.review_policy import COMPLEXITY_LABEL_PREFIX, complexity_of
 from praxis import issue_spec
 from praxis.records import (
     COMPLEXITIES,
-    REPO,
     SHA,
     Complexity,
     FiledIssue,
@@ -614,29 +613,6 @@ def _marked_issues(transport: Transport, path: str, since: str,
         if len(rows) < 100:
             return found
         page += 1
-
-
-def open_redesign_issue(transport: Transport, *, repo: str, original: int, epoch: int) -> dict[str, int]:
-    """Open one tracker issue for this review budget, reusing a receipt after an interrupted run."""
-    if not REPO.fullmatch(repo) or "/" not in repo:
-        raise ValueError("redesign requires a full tracker repository name")
-    path = f"/repos/{repo}/issues"
-    source = transport("GET", f"{path}/{original}", None)
-    if not _is_dict(source) or not isinstance(source.get("created_at"), str):
-        raise GitHubError("the original issue has no creation time")
-    marker = f"<!-- praxis-review-redesign:{original}:{epoch} -->"
-    found = _marked_issues(transport, path, source["created_at"], [marker]).get(marker, {})
-    if type(found.get("number")) is int and found["number"] > 0:
-        return {"issue": found["number"]}
-    created = transport("POST", path, {
-        "title": f"Redesign #{original} after failed review rounds",
-        "body": (f"Redesign the change for #{original}. Review its recorded findings, address the underlying "
-                 "problem, and define the regression check before another implementation round."
-                 f"\n\n{marker}"),
-    })
-    if not _is_dict(created) or type(created.get("number")) is not int or created["number"] < 1:
-        raise GitHubError("the redesign receipt carried no issue number")
-    return {"issue": created["number"]}
 
 
 #: `pull_state`'s marker for "the caller did not read the pull request": GitHub may answer null.

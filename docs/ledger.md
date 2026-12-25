@@ -19,7 +19,7 @@ wake-up. `praxis.working_now` lists each item a worker holds now (claimed, draft
 lease past `lease_until` as not responding. `praxis.recently_finished` lists the 20 items that most
 recently reached a terminal stage, newest first: `repo`, `issue`, `item`, `stage` and `finished_at`
 (`done_at`, or `updated_at` where a needs_fix move left `done_at` unset).
-With the host configuration's `console_views_schema` set, `qualify` also exposes them in that
+With the host configuration's `console_views_schema` set, `migrate` also exposes them in that
 existing schema as `praxis_working` and `praxis_done`; a missing schema is refused by name, never
 created.
 Tracker intake validates the [issue admission contract](decisions/2026-12-20-issue-admission-contract.md)
@@ -140,17 +140,15 @@ item's specification or the operator's configuration:
   and its change answer (`records.ChangeAnswer`) gave no reason for it under `untouched`. Checked after the draft, before the
   gate and review. It is counted, and another model drafts the item, told to finish every listed file
   or say why it is untouched. A stated reason passes to the reviewer, who judges it.
-- `review_rounds_exhausted` stops the original item once its failed review rounds reach the
-  configured `review_round_limit` (default 2). Checks have their own routing and use none of this budget.
-  The ledger records the stop before the tracker adapter opens a linked redesign issue and keeps
-  the request pending if delivery fails. The daily report counts the structured stop code.
-  Native delivery uses the token named by `native.github.token_env` with Issues write access.
-  Set `native.github.tracker_repo` to `owner/repo` when intake uses a short tracker key.
-  A command adapter can provide `commands.redesign`, which receives `tracker_repo`,
-  `tracker_issue` and `review_epoch` and returns the linked `issue` number. It must reuse the
-  same issue for reruns with the same original and epoch.
-  The replacement issue begins with a fresh budget. An adopted PR can resume at a new exact head
-  through `refresh_adopted(..., redesign_issue=...)` using the recorded replacement issue number.
+- `review_rounds_exhausted` stops the item once its failed review rounds reach the configured
+  `review_round_limit` (default 2). Checks have their own routing and use none of this budget.
+  Another model round would not help, so a person decides: the stop's one tracker notice
+  (`intake.stop_comment`) posts every failed round's findings (`file:line` and message, bounded) on
+  the original issue and takes its ready label off. Adding the label again starts a new attempt with
+  fresh draft and review budgets. Praxis opens no new issue for it. An adopted pull request has no
+  tracker issue, so `praxis-unannounced-stop` pages it, and a new head does not re-arm it
+  (`refresh_adopted`). The daily report counts the structured stop code. A ready history entry
+  carrying `redesign_issue`, written before this rule, still starts a fresh review budget.
 - A review step in which no reviewer gave a valid verdict (each unreachable, failed, off the
   findings contract, or refuted by its own named test) is never a review round: the item goes back
   to ready uncounted, as a runner fault, with each reviewer's reason and the counts under
@@ -212,7 +210,7 @@ check; otherwise a fixed line says the gate is red and its output was withheld.
 Claims use one atomic UPDATE with FOR UPDATE SKIP LOCKED. A random claim token fences every transition.
 Each claim first takes a transaction advisory lock in its own statement, so claims run one at a
 time and each sees the previous one committed. A ready item is not claimed while an item of the same
-target repository that declares a common file (or either declares none) is claimed, drafted,
+tracker (or an adopted pull request) and target repository that declares a common file (or either declares none) is claimed, drafted,
 reviewed, at pending_merge, or parked with an uncertain landing. It waits without spending an
 attempt, and the measurement pass reports it as `files_busy`, naming each blocker, its stage and
 its age.

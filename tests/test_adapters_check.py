@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -13,11 +14,15 @@ from adapter_support import (
     FINISH,
     GREEN_DOCUMENT,
     RED_GATE,
+    UNTIL_KILLED,
     WRITE,
     Repository,
+    StepClock,
     credit_model,
     drafting,
     git,
+    passes,
+    past_deadline,
     payload,
     red_document,
     stub_client,
@@ -26,6 +31,7 @@ from adapter_support import repository as repository
 from test_runner import MODELS
 
 from praxis.adapters import (
+    GateWatch,
     GitAdapters,
 )
 from praxis.credit_tools import DEADLINE
@@ -297,12 +303,13 @@ def test_the_drafter_check_and_the_landing_gate_run_one_command(
         timeout: float | None = None,
         deadline: float | None = None,
         raw: bool = False,
+        watch: GateWatch | None = None,
     ) -> str:
         if argv[0] == "gate-tool":
             ran.append(argv)
             return GREEN_DOCUMENT
         return original(argv, cwd, text, environment=environment, timeout=timeout, deadline=deadline,
-                        raw=raw)
+                        raw=raw, watch=watch)
 
     monkeypatch.setattr(adapter, "command", command)
     credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
@@ -332,11 +339,12 @@ def test_the_landing_gate_did_not_finish_before_the_draft_step_deadline(
         timeout: float | None = None,
         deadline: float | None = None,
         raw: bool = False,
+        watch: GateWatch | None = None,
     ) -> str:
         if argv[0] == "gate-tool":
             raise subprocess.TimeoutExpired(argv, timeout if timeout is not None else adapter.timeout)
         return original(argv, cwd, text, environment=environment, timeout=timeout, deadline=deadline,
-                        raw=raw)
+                        raw=raw, watch=watch)
 
     monkeypatch.setattr(adapter, "command", command)
     adapter.config["routes"]["example/project"]["check"] = ["gate-tool"]
@@ -361,13 +369,16 @@ def test_a_check_run_cannot_outlive_the_draft_deadline(
     The gate's whole process group now dies at the deadline."""
     from praxis.process import GATE_STARTED
     adapter, _, _ = repository
+    StepClock(monkeypatch)
     marker = tmp_path / "grandchild.pid"
+    # The gate's test run starts, then the draft deadline passes while it runs.
     adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
         f"import subprocess, sys; sys.stderr.write({GATE_STARTED!r} + '\\n'); sys.stderr.flush(); "
         "p = subprocess.Popen(['sleep', '60'], stdout=subprocess.PIPE, stderr=subprocess.PIPE); "
-        f"open({str(marker)!r}, 'w').write(str(p.pid)); p.communicate(timeout=600)"]
+        f"open({str(marker)!r}, 'w').write(str(p.pid)); {passes(past_deadline(adapter.step_seconds))}"
+        "p.communicate(timeout=600)"]
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
-    adapter.step_seconds = 3  # A 2.4-second draft after its closing reserve.
+    adapter.timeout = adapter.step_seconds  # Only the deadline cuts the gate, never its own limit.
     credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
     p = payload()
@@ -392,13 +403,20 @@ def test_a_git_child_cannot_outlive_the_draft_deadline(
     the draft deadline, so a draft could run past its step. It is now cut at the deadline, which
     ends the draft with the deadline reason, and the cut is logged with its seconds."""
     adapter, repo, _ = repository
+    clock = StepClock(monkeypatch, running=True)
     hook = repo / ".git" / "hooks" / "pre-commit"
     hook.write_text("#!/bin/sh\nsleep 30\n")
     hook.chmod(0o755)
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
-    adapter.step_seconds = 3
-    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
-        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
+    replies: list[dict[str, Any]] = [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH]
+
+    def model(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if len(replies) == 2:  # The draft has 2.4 s left when it runs its checks, which commit first.
+            clock.skip(adapter.deadline - clock.monotonic() - 2.4)
+        return replies.pop(0)
+
+    stub_client(adapter, monkeypatch, model)
     p = payload()
     p.update(lane="chat", run_id="test-run")
     p["specification"]["complexity"] = "mid"
@@ -507,7 +525,8 @@ def test_a_gate_permit_wait_is_logged_and_bounded_by_the_cutoff(
     """A gate's wait for a host permit was invisible: a doc-only draft could spend its step queued
     and the run record could not say so. The wait is its own line, and it ends at the cutoff."""
     adapter, _, _ = repository
-    adapter.config["routes"]["example/project"]["check"] = gate_script(1.2, 0.0)
+    clock = StepClock(monkeypatch)
+    adapter.config["routes"]["example/project"]["check"] = gate_script(1.2)
     credit_model(adapter, monkeypatch, [WRITE, FINISH])
     p = payload()
     p.update(lane="claude-api", run_id="test-run")
@@ -515,11 +534,11 @@ def test_a_gate_permit_wait_is_logged_and_bounded_by_the_cutoff(
     assert "head" in adapter.invoke("draft", p)
     lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
     waits = [line["outcome"] for line in lines if line["step"] == "draft child landing gate permit wait"]
-    assert len(waits) == 1 and re.fullmatch(r"ok 1\.[2-9]s", waits[0])
-    adapter.cutoff = time.monotonic() + 0.5
+    assert waits == ["ok 1.2s"]
+    adapter.cutoff = clock.monotonic() + 0.5
     adapter.deadline = float("inf")
     with pytest.raises(GateNotStarted):
-        adapter.command(gate_script(30.0, 0.0, start=False), Path.cwd(), timeout=60, deadline=float("inf"))
+        adapter.command(gate_script(30.0, start=False), Path.cwd(), timeout=60, deadline=float("inf"))
 
 
 def test_a_step_end_in_the_environment_reaches_only_the_adapter_its_runner_started(
@@ -546,10 +565,11 @@ def test_a_short_step_keeps_usable_time_for_its_children(
     cutoff was its start and every child timed out unstarted after 0 seconds. A reserve is now at
     most its share of the step, so a short step's children keep most of its time."""
     adapter, _, _ = repository
+    clock = StepClock(monkeypatch)
     adapter.step_seconds = 5
 
     def budget(_models: list[str]) -> dict[str, Any]:
-        return {"left": adapter.cutoff - time.monotonic(), "draft": adapter.deadline - time.monotonic(),
+        return {"left": adapter.cutoff - clock.monotonic(), "draft": adapter.deadline - clock.monotonic(),
                 "ran": adapter.command([sys.executable, "-c", "import time; time.sleep(1); print('ok')"],
                                        tmp_path)}
 
@@ -558,57 +578,67 @@ def test_a_short_step_keeps_usable_time_for_its_children(
     assert answer["ran"] == "ok" and answer["left"] > 4.5 and answer["draft"] > 3.5
 
 
-def gate_script(queue: float, run: float, *, start: bool = True, code: int = 0, said: str = "") -> list[str]:
-    """A route check that waits `queue` seconds for its host, says it started, then runs `run`."""
+def gate_script(queue: float, run: float = 0.0, *, start: bool = True, ends: bool = True,
+                linger: float = 0.0, document: str = GREEN_DOCUMENT, code: int = 0) -> list[str]:
+    """A route check that queues `queue` seconds for its host permit, says it started, runs `run`
+    seconds, then prints `document` and exits `code`, its seconds passing on the test's `StepClock`.
+    One that never starts queues, and one that never `ends` runs, until it is killed. It stays
+    `linger` real seconds before it answers, so a step that would cut it by then sees its clock."""
     from praxis.process import GATE_STARTED
-    return [sys.executable, "-c",
-            f"import sys, time; time.sleep({queue}); "
-            + (f"sys.stderr.write({GATE_STARTED!r} + '\\n'); sys.stderr.flush(); " if start else "")
-            + f"time.sleep({run}); sys.stderr.write({said!r}); "
-            + (f"print({GREEN_DOCUMENT!r}); " if code == 0 else "") + f"sys.exit({code})"]
+    script = "import sys, time; " + passes(queue)
+    if not start:
+        return [sys.executable, "-c", script + UNTIL_KILLED]
+    script += f"sys.stderr.write({GATE_STARTED!r} + '\\n'); sys.stderr.flush(); " + passes(run)
+    return [sys.executable, "-c", script + (f"time.sleep({linger}); print({document!r}); sys.exit({code})"
+                                            if ends else UNTIL_KILLED)]
 
 
 def test_a_gate_queued_for_a_host_permit_is_not_charged_its_own_limit_for_the_wait(
-    repository: Repository,
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """2026-12-11: with host-wide gate permits live, a gate queued for a permit was charged the
     wait against its own limit, so gates timed out on time they never ran. The limit now runs
-    from the gate's start line: 1.5s queued plus 1s running passes a 2s limit."""
+    from the gate's start line: 15 s queued plus 10 s running passes its 20 s limit."""
     adapter, _, _ = repository
+    StepClock(monkeypatch)
     p = payload()
     p.update(adapter.invoke("draft", p))
-    adapter.config["routes"]["example/project"]["check"] = gate_script(1.5, 1.0)
-    adapter.timeout = 2
+    adapter.config["routes"]["example/project"]["check"] = gate_script(15.0, 10.0, linger=1.0)
+    assert adapter.timeout == 20
     assert adapter.invoke("check", p)["passed"] is True
 
 
-def test_a_started_gate_still_times_out_on_its_own_limit(repository: Repository) -> None:
+def test_a_started_gate_still_times_out_on_its_own_limit(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
     adapter, _, _ = repository
+    StepClock(monkeypatch)
     p = payload()
     p.update(adapter.invoke("draft", p))
-    adapter.config["routes"]["example/project"]["check"] = gate_script(0.0, 30.0)
-    adapter.timeout = 1
-    with pytest.raises(subprocess.TimeoutExpired):
+    gate = gate_script(0.0, 30.0, ends=False)
+    adapter.config["routes"]["example/project"]["check"] = gate
+    assert adapter.timeout == 20
+    with pytest.raises(subprocess.TimeoutExpired) as cut:
         adapter.invoke("check", p)
+    assert cut.value.cmd == gate  # The gate's own limit, not one of the step's other children.
 
 
 def test_a_gate_that_never_started_by_the_step_deadline_is_not_a_gate_timeout(
-    repository: Repository,
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Queued past the step's deadline, the gate judged nothing: GateNotStarted, never the gate's
-    own timeout and never a chain error. The step's deadline still bounds the whole run."""
+    own timeout and never a chain error. The step's deadline still bounds the whole run: the gate
+    queues on until it is killed."""
     adapter, _, _ = repository
+    StepClock(monkeypatch)
     p = payload()
     p.update(adapter.invoke("draft", p))
-    adapter.config["routes"]["example/project"]["check"] = gate_script(30.0, 0.0, start=False)
-    adapter.step_seconds = 3  # A 2.4-second step after its closing reserve.
-    started = time.monotonic()
+    adapter.config["routes"]["example/project"]["check"] = gate_script(
+        past_deadline(adapter.step_seconds), start=False)
     result = adapter.invoke("check", p)
-    assert time.monotonic() - started < 10
     assert result["passed"] is False
     assert result["detail"] == "the landing gate did not start before the step deadline"
     fresh = GitAdapters(adapter.config)  # One process per step: no verdict carried from the draft above.
-    fresh.step_seconds = 3
     result = fresh.invoke("draft", {**payload(), "claim": "queued-claim"})
     # A draft whose gate never started stops gate busy, uncounted (`credit_tools.GateBusy`).
     assert result["unclaim"] is True and result["gate_busy"] is True
@@ -636,14 +666,6 @@ def test_a_host_that_gave_up_queueing_is_a_gate_not_started_not_a_chain_error(
     assert draft["drafted"] is False and draft["gate_busy"] is True and draft["unclaim"] is True
 
 
-def _queued_gate(wait: float, document: str, status: int) -> list[str]:
-    """A landing gate that queues `wait` seconds for its host permit, then starts and answers."""
-    from praxis.process import GATE_STARTED
-    return [sys.executable, "-c",
-            f"import sys, time; time.sleep({wait}); sys.stderr.write({GATE_STARTED!r} + '\\n'); "
-            f"sys.stderr.flush(); print({document!r}); sys.exit({status})"]
-
-
 def test_a_draft_deadline_reason_names_model_gate_wait_and_gate_run_seconds(
     repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -653,19 +675,22 @@ def test_a_draft_deadline_reason_names_model_gate_wait_and_gate_run_seconds(
     the step's one `draft_step` line now account for the whole step (setup, model and its calls, the
     gate's count, permit wait and run, other tools, compaction, closing), the parts summing to the
     wall time within 1 s, the reason keeps its red/green suffix, and the ledger still counts it a
-    draft failure."""
+    draft failure. The gate's run is split by the phases its document reports (`records.GatePhases`)."""
     from praxis.ledger import code
     adapter, _, _ = repository
-    adapter.config["routes"]["example/project"]["check"] = _queued_gate(
-        1.0, red_document("FAILED tests/test_x.py::test_y"), 1)
+    clock = StepClock(monkeypatch)
+    document = {**json.loads(red_document("FAILED tests/test_x.py::test_y")),
+                "phases": {"install_s": 6.4, "ruff_s": 1.2, "pytest_s": 3.0}}
+    adapter.config["routes"]["example/project"]["check"] = gate_script(
+        10.0, document=json.dumps(document), code=1)
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
-    # A 4-second draft after its closing reserve: write (1 s), finish (1 s), the gate (1 s queued,
-    # then red), and a last finish whose answer comes back past the deadline.
-    adapter.step_seconds = 5
+    # A 39.2-second draft after its closing reserve: write (10 s), finish (10 s), the gate (10 s
+    # queued, then red), and a last finish whose answer comes back past the deadline.
+    adapter.step_seconds = 49
     turns = iter([WRITE])
 
     def model(_messages: list[dict[str, Any]]) -> dict[str, Any]:
-        time.sleep(1.0)
+        clock.skip(10.0)
         return next(turns, FINISH)
 
     stub_client(adapter, monkeypatch, model)
@@ -678,15 +703,18 @@ def test_a_draft_deadline_reason_names_model_gate_wait_and_gate_run_seconds(
     assert found is not None and result["pushed"] is False, result["reason"]
     figures = {k: int(v) for k, v in (pair.split("=") for pair in found[1].split()) if k != "backstop"}
     assert {k: figures[k] for k in ("model_s", "n_calls", "checks_n", "checks_wait_s")} == {
-        "model_s": 3, "n_calls": 3, "checks_n": 1, "checks_wait_s": 1}
+        "model_s": 30, "n_calls": 3, "checks_n": 1, "checks_wait_s": 10}
     # The unaccounted remainder is the wall time less every part, before whole-second rounding.
-    assert abs(figures["unaccounted_s"]) <= 1 and figures["wall_s"] >= 4
+    assert abs(figures["unaccounted_s"]) <= 1 and figures["wall_s"] >= 40
     assert code("draft refused before push: " + result["reason"]) == "draft_failed"
     lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
     [step] = [line for line in lines if line["step"] == "draft_step"]
     assert step["run_id"] == "test-run" and step["source"] == "praxis-draft"
-    logged = dict(pair.split("=") for pair in step["outcome"].split())
+    logged = dict(pair.split("=", 1) for pair in shlex.split(step["outcome"]))
     assert logged["checks_n"] == "1" and abs(float(logged["unaccounted_s"])) <= 1
+    assert {k: logged[k] for k in logged if k.startswith("checks_") and k[7:-2] in (
+        "install", "ruff", "basedpyright", "pytest")} == {
+        "checks_install_s": "6", "checks_ruff_s": "1", "checks_basedpyright_s": "0", "checks_pytest_s": "3"}
 
 
 def test_time_waiting_for_the_gate_permit_does_not_count_against_the_draft_deadline(
@@ -696,9 +724,10 @@ def test_time_waiting_for_the_gate_permit_does_not_count_against_the_draft_deadl
     the step's deadline ended there, never judged. The runner's kill waits the step's grace
     (`process.STEP_GRACE`), and the wait is granted back, so the same draft lands green."""
     adapter, _, _ = repository
-    adapter.config["routes"]["example/project"]["check"] = _queued_gate(2.6, GREEN_DOCUMENT, 0)
+    StepClock(monkeypatch)
+    adapter.config["routes"]["example/project"]["check"] = gate_script(26.0)
     adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
-    adapter.step_seconds, adapter.step_grace = 3, 5  # A 2.4-second draft; the gate queues 2.6 s.
+    adapter.step_seconds, adapter.step_grace = 30, 50  # A 24-second draft; the gate queues 26 s.
     credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
     p = payload()
@@ -782,7 +811,7 @@ def test_a_runaway_draft_stops_at_the_call_backstop_and_says_so(
     assert result["reason"] == "draft call backstop reached: 3 model calls without a finish"
     lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
     [step] = [line for line in lines if line["step"] == "draft_step"]
-    assert "n_calls=3 " in step["outcome"] and step["outcome"].endswith("backstop=calls")
+    assert "n_calls=3 " in step["outcome"] and " backstop=calls " in step["outcome"]
 
 
 def test_a_draft_repeating_itself_is_refused_at_the_fifth_identical_call(
@@ -823,16 +852,26 @@ def test_five_identical_mutations_that_each_changed_their_file_are_progress_not_
 
 
 def test_a_cli_draft_whose_final_landing_check_found_every_permit_busy_stops_gate_busy(
-    repository: Repository,
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Codex on PR 234: a CLI session that left less time than it took reaches the final landing
     check without a send back; a gate that never started there escaped the gate-busy handler as a
     chain error and lost the worktree. Every path that runs the gate stops gate busy, work kept."""
     from praxis.process import GATE_NOT_STARTED
     adapter, repo, _ = repository
+    clock = StepClock(monkeypatch)
     adapter.models["codex"] = {**adapter.models["codex"], "draft_argv": drafting(
-        "import time; from pathlib import Path; Path('example.txt').write_text('after\\n'); time.sleep(1.4)")}
-    adapter.step_seconds = 3  # A 2.4-second draft: the 1.4-second session leaves less than it took.
+        "from pathlib import Path; Path('example.txt').write_text('after\\n')")}
+    adapter.step_seconds = 30  # A 24-second draft: the 14-second session leaves less than it took.
+    session = adapter.native_call
+
+    def native_call(name: str, tree: Path, prompt: str, call: dict[str, Any], step: str,
+                    timeout: float | None = None) -> tuple[str, dict[str, Any]]:
+        answered = session(name, tree, prompt, call, step, timeout)
+        clock.skip(14.0)
+        return answered
+
+    monkeypatch.setattr(adapter, "native_call", native_call)
     gate_says(adapter, json.dumps({"outcome": "could_not_run", "could_not_run": "gate permit",
                                    "reason": "waited 420s", "reason_code": "gate_permit_wait_expired"}),
               GATE_NOT_STARTED)
@@ -937,3 +976,177 @@ def test_a_kept_draft_is_carried_onto_a_base_that_moved_while_the_gate_was_busy(
     assert git(remote, "show", third["head"] + ":other.txt") == "unrelated"
     with pytest.raises(subprocess.CalledProcessError):
         git(repo, "rev-parse", "--verify", "refs/praxis/kept/example/project/1")
+
+
+def _phased_gate(document: str | None, *, ended: tuple[tuple[str, float], ...], running: str = "",
+                 runs: float = 0.0, said: str = "", given: Path | None = None) -> list[str]:
+    """A landing gate that starts, says each of its `ended` phases started and ended after its
+    seconds (`process.GATE_PHASE`), then `said`, and answers `document` green; or, given a phase
+    `running`, starts it, runs `runs` seconds on the test's `StepClock`, then on until it is
+    killed. With `given`, it first appends the run id it was given (`process.GATE_RUN_ID`) to that
+    file, one per line."""
+    from praxis.process import GATE_RUN_ID, GATE_STARTED, phase_line
+    lines = [GATE_STARTED, *(line for name, seconds in ended
+                             for line in (phase_line(name), phase_line(name, seconds)))]
+    lines += [phase_line(running)] if running else []
+    tail = passes(runs) + UNTIL_KILLED if running else f"print({document!r})"
+    record = (f"open({str(given)!r}, 'a').write(os.environ[{GATE_RUN_ID!r}] + chr(10)); "
+              if given else "")
+    return [sys.executable, "-c",
+            f"import os, sys, time; {record}sys.stderr.write({chr(10).join(lines) + chr(10) + said!r}); "
+            f"sys.stderr.flush(); {tail}"]
+
+
+def test_a_draft_gate_run_line_reaches_the_host_log(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-24: a green draft gate wrote its `gate_run` line to the adapter's stderr pipe, and the
+    adapter kept only its stdout, so the line never reached the host's journal. The adapter passes
+    the gate's own line on, once, to its stderr, where the runner forwards a structured line
+    (`run.forward_lines`); the gate's progress lines stay out of it."""
+    from praxis.run import LOG_KEYS
+    adapter, _, _ = repository
+    ran = json.dumps({"run_id": "gate-run-1", "step": "gate_run", "source": "praxis-gate",
+                      "outcome": "outcome=green install_s=2.0 ruff_s=- basedpyright_s=- pytest_s=1.0"})
+    document = json.dumps({**json.loads(GREEN_DOCUMENT), "phases": {"install_s": 2.0, "pytest_s": 1.0}})
+    adapter.config["routes"]["example/project"]["check"] = _phased_gate(
+        document, ended=(("install", 2.0), ("pytest", 1.0)), said=ran + "\n")
+    credit_model(adapter, monkeypatch, [WRITE, FINISH])
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    assert "head" in adapter.invoke("draft", p)
+    err = capsys.readouterr().err
+    lines = [json.loads(line) for line in err.splitlines() if line.startswith("{")]
+    [line] = [line for line in lines if line["step"] == "gate_run"]
+    assert line == json.loads(ran) and frozenset(line) == LOG_KEYS
+    assert "praxis-gate: phase" not in err
+
+
+def test_a_gate_killed_at_the_deadline_keeps_its_finished_phases(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-24: a gate still in a check at the draft deadline was killed before it wrote its
+    document or its `gate_run` line, so the draft reported gate time with zero phase seconds. The
+    phases it ended still count, the one it was in counts for the seconds it ran, and one `gate_run`
+    line (outcome `timeout`) names that phase, under the gate run's own id, never the draft's."""
+    adapter, _, _ = repository
+    StepClock(monkeypatch)
+    given = Path(adapter.config["gate_runs_spool"]).parent / "given-ids"
+    # The draft deadline passes in the gate's pytest phase, which kills it there.
+    adapter.config["routes"]["example/project"]["check"] = _phased_gate(
+        None, ended=(("install", 2.4),), running="pytest", runs=past_deadline(adapter.step_seconds),
+        given=given)
+    adapter.models["chat"] = {**adapter.models["claude-api"], "transport": "chat"}
+    adapter.timeout = adapter.step_seconds  # Only the deadline cuts the gate, never its own limit.
+    credit_model(adapter, monkeypatch, [WRITE, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "c", "name": "run_checks", "input": {}}]}, FINISH])
+    p = payload()
+    p.update(lane="chat", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    result = adapter.invoke("draft", p)
+    assert result["pushed"] is False, result
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    [ran] = [line for line in lines if line["step"] == "gate_run"]
+    [gate_run_id] = given.read_text().split()
+    assert (ran["run_id"], ran["source"]) == (gate_run_id, "praxis-gate")
+    row = json.loads((Path(adapter.config["gate_runs_spool"]) / f"{gate_run_id}.json").read_text())
+    assert (row["run_id"], row["verdict"]) == (gate_run_id, "no-verdict")
+    gate = dict(pair.split("=") for pair in ran["outcome"].split())
+    assert (gate["outcome"], gate["timed_out"], gate["install_s"], gate["ruff_s"]) == (
+        "timeout", "pytest", "2.4", "-")
+    assert float(gate["pytest_s"]) > 0.5
+    [step] = [line for line in lines if line["step"] == "draft_step"]
+    logged = dict(pair.split("=", 1) for pair in shlex.split(step["outcome"]))
+    assert logged["checks_install_s"] == "2" and int(logged["checks_pytest_s"]) >= 1
+
+
+def test_a_draft_step_sums_each_phase_over_its_gate_runs() -> None:
+    """Two gate runs in one draft step (two distinct trees): its `draft_step` line shows each
+    phase's seconds summed over both, never only the last run's."""
+    from praxis.credit_tools import StepTimes
+    from praxis.records import GatePhases
+    times = StepTimes()
+    times.phased(GatePhases(install_s=1.4, pytest_s=2.0))
+    times.phased(GatePhases(install_s=1.4, ruff_s=0.6))
+    logged = dict(pair.split("=") for pair in times.fields().split())
+    assert {k: logged[f"checks_{k}_s"] for k in ("install", "ruff", "basedpyright", "pytest")} == {
+        "install": "3", "ruff": "1", "basedpyright": "0", "pytest": "2"}
+
+
+def test_a_gate_killed_at_the_deadline_leaves_its_own_gate_run_record(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-24: a gate killed mid-pytest was logged under the draft step's id, before it had a
+    gate-run id or a `test_gate_runs` row, so its line joined no record, and two such gates in one
+    step shared one id. Each gate run gets its own id before it starts (`process.GATE_RUN_ID`); a
+    killed one leaves its `gate_run` line and its row (no-verdict, its phases so far) under that id;
+    a review's reproduction, which spools no row (`gate.judge`), leaves only its line."""
+    from praxis import sandbox
+    adapter, checkout, _ = repository
+    StepClock(monkeypatch)
+    spool = Path(adapter.config["gate_runs_spool"])
+    given = spool.parent / "given-ids"
+    # Each gate runs 1.5 s into its pytest phase, past its 1 s limit, which kills it there.
+    route = {"check": _phased_gate(None, ended=(("install", 2.4),), running="pytest", runs=1.5,
+                                   given=given)}
+    adapter.timeout = 1
+    base = "1" * 40
+    for reproduce in ((), (), ("tests/test_x.py::test_y",)):
+        with pytest.raises(subprocess.TimeoutExpired):
+            adapter.gate("example/project", route, base, "0" * 40, checkout, reproduce=reproduce)
+    ids = given.read_text().split()
+    assert len(set(ids)) == 3
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    assert [line["run_id"] for line in lines if line["step"] == "gate_run"] == ids
+    rows = {path.stem: sandbox.RunRecord.model_validate_json(path.read_text())
+            for path in spool.glob("*.json")}
+    assert sorted(rows) == sorted(ids[:2])
+    for run_id in ids[:2]:
+        row = rows[run_id]
+        assert (row.verdict, row.commit_sha, row.base_sha, row.repo) == (
+            "no-verdict", "0" * 40, base, "project")
+        assert row.queue_seconds is not None and row.seconds >= row.queue_seconds + 0.9
+        fields = dict(pair.split("=") for pair in row.harness.split(": ", 1)[1].split())
+        assert (fields["outcome"], fields["timed_out"], fields["install_s"]) == ("timeout", "pytest", "2.4")
+        assert float(fields["pytest_s"]) > 0.5
+
+
+def test_a_killed_gates_row_never_replaces_the_row_the_gate_wrote_first(tmp_path: Path) -> None:
+    """A gate killed just after it spooled its own row: the step's stand-in row for the same run id
+    is refused, so the gate's own outcome stands, as the store keeps the first row of a run id."""
+    from praxis import gate, sandbox
+    def row(outcome: str) -> sandbox.RunRecord:
+        return gate.run_record({"outcome": outcome, "steps": ["tests"], "properties": {},
+                                "could_not_run": "deadline", "reason": "outcome=timeout"},
+                               repo="example/app", head="0" * 40, base="1" * 40, seconds=3.0,
+                               queue_seconds=0.0, placement="box", run_id="the-run")
+    path = sandbox.spool(row("green"), tmp_path)
+    with pytest.raises(FileExistsError):
+        sandbox.spool(row("could_not_run"), tmp_path)
+    assert json.loads(path.read_text())["verdict"] == "green"
+    assert [p.name for p in tmp_path.iterdir()] == ["the-run.json"]
+
+
+def test_a_gate_killed_after_its_own_gate_run_line_gets_no_second_outcome(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A gate writes its row, then its `gate_run` line, then exits: a deadline in that gap left the
+    run with its own outcome and a stand-in `timeout` line under the same id. Once the gate's line is
+    passed on, the kill adds its phases to the step and nothing else: one run, one outcome."""
+    adapter, _, _ = repository
+    spool = Path(adapter.config["gate_runs_spool"])
+    watch = GateWatch()
+    own = json.dumps({"run_id": watch.run_id, "step": "gate_run", "source": "praxis-gate",
+                      "outcome": "outcome=green run_s=2.0"})
+    assert watch.seen(b"praxis-gate: phase pytest started")
+    other = json.dumps({"run_id": "another-run", "step": "gate_run", "source": "praxis-gate",
+                        "outcome": "outcome=red"})
+    assert watch.seen(other.encode()) and not watch.reported  # Only its own run's line counts.
+    assert watch.seen(own.encode())
+    adapter.killed_gate(watch, "example/project", "0" * 40, "1" * 40, spooled=True)
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    assert [line["outcome"] for line in lines if line["step"] == "gate_run"] == [
+        "outcome=red", "outcome=green run_s=2.0"]
+    assert not list(spool.glob("*.json"))
+    assert adapter.times.fields()  # The phases still count in the step's times.
