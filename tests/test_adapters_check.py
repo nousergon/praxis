@@ -1087,3 +1087,23 @@ def test_a_killed_gates_row_never_replaces_the_row_the_gate_wrote_first(tmp_path
         sandbox.spool(row("could_not_run"), tmp_path)
     assert json.loads(path.read_text())["verdict"] == "green"
     assert [p.name for p in tmp_path.iterdir()] == ["the-run.json"]
+
+
+def test_a_gate_killed_after_its_own_gate_run_line_gets_no_second_outcome(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A gate writes its row, then its `gate_run` line, then exits: a deadline in that gap left the
+    run with its own outcome and a stand-in `timeout` line under the same id. Once the gate's line is
+    passed on, the kill adds its phases to the step and nothing else: one run, one outcome."""
+    adapter, _, _ = repository
+    spool = Path(adapter.config["gate_runs_spool"])
+    watch = GateWatch()
+    own = json.dumps({"run_id": watch.run_id, "step": "gate_run", "source": "praxis-gate",
+                      "outcome": "outcome=green run_s=2.0"})
+    assert watch.seen(b"praxis-gate: phase pytest started")
+    assert watch.seen(own.encode())
+    adapter.killed_gate(watch, "example/project", "0" * 40, "1" * 40, spooled=True)
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    assert [line["outcome"] for line in lines if line["step"] == "gate_run"] == ["outcome=green run_s=2.0"]
+    assert not list(spool.glob("*.json"))
+    assert adapter.times.fields()  # The phases still count in the step's times.

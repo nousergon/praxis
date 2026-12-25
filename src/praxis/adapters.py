@@ -340,6 +340,9 @@ class GateWatch:
     ended: dict[str, float] = dataclasses.field(default_factory=dict[str, float])
     #: The phase that started and has not ended: (its name, when its start was seen).
     running: tuple[str, float] | None = None
+    #: Whether the gate's own `gate_run` line was passed on: it writes its row first and that line
+    #: last, so a run killed after it has its outcome on record and needs no stand-in.
+    reported: bool = False
 
     def seen(self, line: bytes) -> bool:
         """Whether `line` is one of the gate's progress lines, taken in."""
@@ -359,6 +362,7 @@ class GateWatch:
         if (isinstance(record, dict) and frozenset(cast(dict[str, object], record)) == LOG_KEYS
                 and cast(dict[str, object], record)["step"] == "gate_run"):
             print(text, file=sys.stderr, flush=True)
+            self.reported = True
             return True
         return False
 
@@ -1360,10 +1364,14 @@ class GitAdapters:
         unless it was a review's reproduction (`spooled`, as `gate.judge`), its row (no-verdict,
         its queue the permit wait, that line's fields as its harness) goes to the gate's spool
         (`gate_runs_spool`), never over a row the gate wrote first (`sandbox.spool`). 2026-12-24: a
-        killed run's phases were logged under the draft step's id and no gate-run record held them."""
+        killed run's phases were logged under the draft step's id and no gate-run record held them.
+        A gate killed after its own `gate_run` line (`GateWatch.reported`) has its outcome and row
+        on record already, so only its phases count; a second, `timeout` line would contradict it."""
         now = time.monotonic()
         phases, running = watch.killed(now)
         self.times.phased(GatePhases.model_validate(phases))
+        if watch.reported:
+            return  # Killed after its own line: one run, one outcome (its row is already written).
         started = now if watch.started is None else watch.started
         fields = gate_run_fields("timeout", phases, run_s=now - started, wait_s=started - watch.submitted,
                                  timed_out="permit_wait" if watch.started is None else
