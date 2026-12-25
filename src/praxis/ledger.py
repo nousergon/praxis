@@ -1,6 +1,7 @@
 """One durable issue state machine; no deployment facts or model calls."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -31,11 +32,13 @@ from praxis.records import (
     REPLACEMENT_REFUSAL,
     RUBRIC_INCOMPLETE,
     SHA,
+    TEST_NAME,
     VISIBILITIES,
     Issue,
     Replacement,
     ReplacementRefusal,
     ReplacementRefused,
+    is_test_module,
     validated,
 )
 from praxis.sweep_day import SweepCalendar
@@ -54,7 +57,7 @@ ReasonCode = Literal[
     "review_rounds_exhausted", "review_findings", "review_unavailable",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
     "credential_refused", "credential_mint_failed", "spend_line_stopped", "merge_conflicted",
-    "unapproved_merge", "tracker_closed",
+    "unapproved_merge", "tracker_closed", "base_checks_red",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -182,6 +185,9 @@ def own_calls_params(fallback: float | None, sources: Sequence[str], start: date
 #: no call was sent, so the item goes back to ready and the slot waits for the line to free.
 SPEND_SHARE_WAIT = "spend share closed before the first call"
 MERGE_CONFLICTED: Literal["merge_conflicted"] = "merge_conflicted"
+#: Leads a pending pull request's needs_fix reason when every red required check failed outside the
+#: change (`github.outside_change`): red on its base commit too, or before running the change's code.
+BASE_CHECKS_RED: Literal["base_checks_red"] = "base_checks_red"
 #: A pending pull request whose tracker issue closed (`run.CommandAdapters.landing_step`): its row is
 #: withdrawn with this code, out of flight so it frees its files, its receipt and pull kept. Never a
 #: needs_fix reason, so not in `REASONS`, and never counted against the item or its drafter. Its pull
@@ -236,6 +242,10 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     #: The item has no reviewer of another family: drafting it could only spend calls on a review that
     #: cannot pass, so the claim refuses before any draft. A person configures the reviewer.
     "no_cross_family_reviewer": (r"^no_cross_family_reviewer\b", PARK),
+    #: The base's or the runner's fault, not the item's: redrafted on the current base. First per
+    #: relabel epoch is free; a repeat counts (`COUNTED_ON_REPEAT`), so a base that stays red stops
+    #: the item at ATTEMPTS rather than looping. Paged by `metrics` `base_checks_red_24h`.
+    BASE_CHECKS_RED: (r"^" + BASE_CHECKS_RED + r": ", UNCOUNTED),
     "checks_red": (r"draft checks red|^" + CHECKS_REFUSED, RETRY),
     REVIEW_EXHAUSTED: (r"^" + REVIEW_EXHAUSTED + r"\b", PARK),
     "review_findings": (r"^" + REVIEW_REFUSED, RETRY),
@@ -267,7 +277,7 @@ ISSUE_STOPS: tuple[ReasonCode, ...] = (
 STOP_NOTICE_WINDOW = timedelta(days=1)
 #: Uncounted codes whose cause lies outside the item the first time (a spend line, a base that moved)
 #: but in the item when it recurs: a repeat is recorded as `OTHER` (`repeat_code`), so it is counted.
-COUNTED_ON_REPEAT: tuple[ReasonCode, ...] = (SPEND_LINE_STOPPED, MERGE_CONFLICTED)
+COUNTED_ON_REPEAT: tuple[ReasonCode, ...] = (SPEND_LINE_STOPPED, MERGE_CONFLICTED, BASE_CHECKS_RED)
 #: Gates that never judged back off: BACKOFF doubles per consecutive failure up to BACKOFF_CAP.
 #: A changed pin/route (`requeue_outcomes(environment=)`) releases the row's recorded `hold`.
 BACKOFF_CODE: ReasonCode = "gate_could_not_run"
@@ -475,22 +485,88 @@ def review_text(failure: object) -> str:
     return bounded_rounds([("", round_units(failure))])
 
 
-def reviews_text(history: object) -> str:
-    """Pure. Every failed review round of an item's current budget (since its last relabel, or a
-    recorded redesign in older history, as `REVIEW_EPOCH` counts them) with its whole findings
-    (`bounded_rounds`): the tracker's stop notice; "" for none."""
+def review_rounds(history: object) -> list[dict[str, Any]]:
+    """Pure. The evidence of every failed review round of an item's current budget (since its last
+    relabel, or a recorded redesign in older history, as `REVIEW_EPOCH` counts them), oldest first:
+    each `needs_fix` entry's evidence that carries a `review_failure`."""
     entries = cast(list[object], history) if isinstance(history, list) else []
     epoch = max((n for n, h in enumerate(entries) if _is_dict(h) and h.get("stage") == "ready"
                  and ("redesign_issue" in h or "relabelled" in h)), default=-1)
+    return [h["evidence"] for h in entries[epoch + 1:]
+            if _is_dict(h) and h.get("stage") == "needs_fix" and _is_dict(h.get("evidence"))
+            and _is_dict(h["evidence"].get("review_failure"))]
+
+
+def reviews_text(history: object) -> str:
+    """Pure. Every failed review round of an item's current budget (`review_rounds`) with its whole
+    findings (`bounded_rounds`): the tracker's stop notice; "" for none."""
     rounds: list[tuple[str, list[str]]] = []
-    for h in entries[epoch + 1:]:
-        if not (_is_dict(h) and h.get("stage") == "needs_fix" and _is_dict(h.get("evidence"))):
-            continue
-        evidence = h["evidence"]
-        if units := round_units(evidence.get("review_failure")):
+    for evidence in review_rounds(history):
+        if units := round_units(evidence["review_failure"]):
             by = f", {evidence['reviewer']}" if _nonempty_str(evidence.get("reviewer")) else ""
             rounds.append((f"Round {len(rounds) + 1}{by}:", units))
     return bounded_rounds(rounds)
+
+
+def finding_test(finding: object, issue: object) -> str | None:
+    """Pure. The regression test a review finding of item `issue` requires of the next draft: the
+    name the reviewer gave (`records.Finding.test`), else one derived from its reporting identifier
+    (`ruleId`), the item and a short hash of the finding itself (rule, locations, message, wrong
+    result), as `test_review_<id>_<issue>_<hash>`; None when it has neither. A `ruleId` is a rule,
+    not a defect: 2026-12-25 (PR #254 review), a name from it alone was shared by two findings of one
+    rule, and the second redraft passed on the first's test. Read from the stored finding, so it is
+    the same name in every later round."""
+    if not _is_dict(finding):
+        return None
+    if isinstance(given := finding.get("test"), str) and TEST_NAME.fullmatch(given):
+        return given
+    slug = re.sub(r"[^a-z0-9]+", "_", str(finding.get("ruleId") or "").lower()).strip("_")
+    if not slug:
+        return None
+    instance = json.dumps([finding.get(key) for key in ("ruleId", "locations", "message", "wrong_result")],
+                          sort_keys=True, default=str)
+    number = re.sub(r"[^0-9]", "", str(issue)) or "0"
+    return f"test_review_{slug}_{number}_{hashlib.sha256(instance.encode()).hexdigest()[:8]}"
+
+
+def finding_tests(failures: object, issue: object) -> tuple[list[str], int]:
+    """Pure. The tests item `issue`'s failed review rounds (`Claim.review_failures`, oldest first)
+    require of its next draft, in order and distinct (`finding_test`), and how many findings name
+    none: those fail open, one finding at a time, and the drafter logs their count."""
+    names: list[str] = []
+    unnamed = 0
+    for failure in cast(list[object], failures) if isinstance(failures, list) else []:
+        found = failure.get("findings") if _is_dict(failure) else None
+        for finding in cast(list[object], found) if isinstance(found, list) else []:
+            if (name := finding_test(finding, issue)) is None:
+                unnamed += 1
+            elif name not in names:
+                names.append(name)
+    return names, unnamed
+
+
+def editable(path: str, files: Sequence[str], tests: bool) -> bool:
+    """Pure. Whether a draft may change `path`: the one edit surface the draft prompt states, the
+    credit write tool enforces and the surface check refuses outside of. No declared files: any path
+    (the route's gate is the bound); else each declared file, and, when the item's review findings
+    require regression tests (`tests`, `finding_tests`), any test module (`records.is_test_module`),
+    never shared test setup such as a `conftest.py` or a fixture. 2026-12-25 (PR #254 review): an
+    issue listing only source files left a redraft no file in which to add the test its finding
+    required."""
+    return not files or path in files or (tests and is_test_module(path))
+
+
+def repeated_finding(failures: object, issue: object) -> bool:
+    """Pure. Whether a later review round of item `issue` failed on a finding whose test an earlier
+    round had already named (`finding_test`): the redraft carried that test, and review still found
+    the defect."""
+    seen: set[str] = set()
+    for failure in cast(list[object], failures) if isinstance(failures, list) else []:
+        names = set(finding_tests([failure], issue)[0])
+        if names & seen:
+            return True
+        seen |= names
+    return False
 
 
 def relabel_epoch(entries: list[object]) -> int:
@@ -1978,6 +2054,10 @@ class Ledger:
             elif state == "checks_red":
                 why = f"{CHECKS_REFUSED}: {why}: {url}"
                 counts["checks_red"] += self._settle_merge(row, "needs_fix", why, "checks_red")
+            elif state == "base_red":
+                why = f"{BASE_CHECKS_RED}: {why}: {url}"
+                counts.setdefault(state, 0)
+                counts[state] += self._settle_merge(row, "needs_fix", why, state)
             else:
                 why = f"pull request state unknown: {why or state}"
                 counts["unknown"] += self._settle_merge(row, "needs_fix", why, "unknown")
@@ -2140,8 +2220,8 @@ class Ledger:
         """Sweep-day outcomes for claims made by this engine, never draft counts as output."""
         start, end = self.calendar.bounds(day)
         rows = self._execute("""
-            SELECT l.repo||'#'||l.issue item,coalesce(r.lane,'unknown') drafter,stage,chain_error,history,
-                   specification->'adopt'->>'author_family' author_family
+            SELECT l.repo||'#'||l.issue item,l.issue,coalesce(r.lane,'unknown') drafter,stage,chain_error,
+                   history, specification->'adopt'->>'author_family' author_family
             FROM praxis.issue_ledger l LEFT JOIN praxis.runs r ON r.run_id=l.claim_token
             WHERE engine=%s AND EXISTS (
               SELECT 1 FROM jsonb_array_elements(history) h
@@ -2172,6 +2252,9 @@ class Ledger:
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
               AND h->>'stage'='needs_fix' AND h->'evidence' ? 'gate_refusal'""", (ENGINE, start, end))
         result["gate_refusals"] = dict(Counter(validated(GATE_REFUSAL, row["code"]) for row in refusals))
+        # Items whose later review round failed on a finding an earlier round had named a test for.
+        result["repeated_review_findings"] = sum(repeated_finding(
+            [e["review_failure"] for e in review_rounds(r["history"])], r["issue"]) for r in rows)
         result[REVIEW_EXHAUSTED] = self._execute("""
             SELECT count(*) AS n FROM praxis.issue_ledger, jsonb_array_elements(history) h
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s

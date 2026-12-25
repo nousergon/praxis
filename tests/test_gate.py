@@ -129,8 +129,11 @@ def test_memory_killed_classifies_only_by_exit_status_signal_and_cgroup_oom_coun
         "print('out of memory')\n"
         "sys.exit(4)\n"
     )
-    result, before, after = gate.run_gate_step([sys.executable, str(script)], timeout=60, cwd=None, env={})
-    assert gate.could_not_run("tests", result, before, after).reason_code == "gate_out_of_memory"
+    before = gate.oom_kill_count()
+    result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60,
+                            check=False)
+    refusal = gate.could_not_run("tests", result, before, gate.oom_kill_count())
+    assert refusal.reason_code == "gate_out_of_memory"
     assert gate.oom_kill_count() == 3
 
     monkeypatch.setattr(gate, "PROC_SELF_CGROUP", tmp_path / "missing-cgroup")

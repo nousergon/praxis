@@ -166,6 +166,9 @@ RelativePath = Annotated[str, _Pattern(RELATIVE_PATH, "files must be repository-
 #: included (`tests/test_x.py::TestY::test_z[a]`). One line, as pytest's report-log writes it.
 NodeId = Annotated[str, _Pattern(rf"^[^:{BLANKS}][^:\n]*::[^:{BLANKS}][^\n]*{END}",
                                  "a test is cited by its pytest node id, path::name")]
+#: A test function's name, as a draft defines it (`def test_...`) and the landing gate looks it up.
+TEST_NAME = re.compile(r"test_[A-Za-z0-9_]+")
+TestName = Annotated[str, _Pattern(_whole(TEST_NAME), "a test is named test_ then letters, digits or _")]
 #: An integer; an integral JSON float (`1.0`) is that integer, as the published schema allows.
 Whole = Annotated[int, BeforeValidator(_integral)]
 Positive = Annotated[int, Field(ge=1), BeforeValidator(_integral)]
@@ -352,6 +355,14 @@ def is_test_code(path: str) -> bool:
             or (name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))))
 
 
+def is_test_module(path: str) -> bool:
+    """Pure. Whether a repository path is a test module pytest collects by default (`python_files`):
+    a `test_*.py` or `*_test.py` file anywhere; never a `conftest.py`, fixture, data or package file,
+    which is shared test setup rather than a test."""
+    name = path.rsplit("/", 1)[-1]
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
 class Finding(BaseModel):
     """One concrete defect a review found, in SARIF form: where it is, what triggers it and the
     wrong result it gives, with an optional reporting identifier. A point checked and found correct
@@ -369,6 +380,13 @@ class Finding(BaseModel):
     reproduce: NodeId | None = Field(default=None, description=(
         "When the wrong result is a failing test or check, the pytest node id that fails at this "
         "head; required when a location is test code."))
+    #: 2026-12-25: a redraft failed review on the defect the round before had named, until the item's
+    #: review rounds ran out. The next draft must define this test (`ledger.finding_tests`), and the
+    #: landing gate refuses one that does not, before review (`adapters.GitAdapters.draft_checks`).
+    test: TestName | None = Field(default=None, description=(
+        "The name of the regression test the next draft must add: one that fails on this defect, "
+        "named for the failure it prevents (test_...). When the defect repeats one an earlier "
+        "round named, give that name again."))
 
     @property
     def lines(self) -> list[Location]:
@@ -380,7 +398,7 @@ class Finding(BaseModel):
     @staticmethod
     def wire_fields(schema: dict[str, Any]) -> None:
         # Strict structured outputs represent an optional value as required and nullable.
-        for optional in ("ruleId", "reproduce"):
+        for optional in ("ruleId", "reproduce", "test"):
             schema["properties"][optional].pop("default", None)
             schema["required"].append(optional)
 
@@ -1200,7 +1218,7 @@ METRICS: dict[str, Metric] = {
     "setup_holds_1h": Metric("numbers"), "budget_used_pct": Metric("numbers"),
     "chain_24h": Metric("numbers"), "needs_fix_24h": Metric("numbers"),
     "credential_tick": Metric("numbers"), "lane_unlanded_usd": Metric("numbers"),
-    "lane_spend_stops_24h": Metric("numbers"),
+    "lane_spend_stops_24h": Metric("numbers"), "base_checks_red_24h": Metric("numbers"),
     "claims_past_lease": Metric("number"), "claims_without_worker": Metric("number"),
     "run_ends_unpublished": Metric("number"),
     "stall_minutes": Metric("number"), "completed_prev_day": Metric("number"),

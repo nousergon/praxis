@@ -51,6 +51,8 @@ from praxis.ledger import (
     THROTTLED_DEADLINE,
     Ledger,
     code,
+    finding_test,
+    finding_tests,
 )
 from praxis.process import CommandFailed, Refusal
 from praxis.records import GatePassed
@@ -82,6 +84,250 @@ def test_a_draft_missing_a_named_test_is_red_before_the_landing_gate_runs(
     assert gates == []
     assert adapter.gate_refusal is None and adapter.gate_reason_code is None
     assert adapter.gated_tests == []
+
+
+#: A failed review round as the ledger keeps it (`Claim.review_failures`): one finding, its test given.
+NAMED_FINDING: dict[str, Any] = {
+    "message": "an empty input totals one", "trigger": "an empty input", "wrong_result": "total 1, not 0",
+    "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1}],
+    "test": "test_an_empty_input_totals_zero"}
+
+
+def test_a_redraft_without_the_test_named_for_a_review_finding_is_refused(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25: a redraft failed review on the defect the round before had named, until the item's
+    review rounds ran out. Each finding's named test is a required test of the next draft, refused
+    by the named-test check before the landing gate runs."""
+    adapter, _, remote = repository
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests missing: test_an_empty_input_totals_zero")
+    assert result["pushed"] is False and gates == []
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+RULED_FINDING = {**{k: v for k, v in NAMED_FINDING.items() if k != "test"}, "ruleId": "Empty-Input"}
+
+
+@pytest.mark.parametrize(("finding", "name"), [
+    (NAMED_FINDING, "test_an_empty_input_totals_zero"), (RULED_FINDING, finding_test(RULED_FINDING, 1))])
+def test_a_redraft_adds_each_review_finding_test_in_a_test_file_the_issue_does_not_list(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, finding: dict[str, Any], name: str,
+) -> None:
+    """2026-12-25 (PR #254 review): with only a source file listed, a redraft could not add the test
+    its finding required without changing a file outside Files. The drafter is told each required
+    name, the reviewer's own or one derived from the finding, and that it may add test files; a
+    draft that defines it in one reaches the landing gate."""
+    adapter, _, _ = repository
+    p = payload()
+    p["specification"]["files"] = ["example.txt"]
+    p["review_failures"] = [{"verdict": "findings", "findings": [finding]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
+        "Path('example.txt').write_text('after\\n'); Path('tests').mkdir(exist_ok=True); "
+        f"Path('tests/test_example.py').write_text('def {name}(): pass\\n') "
+        f"if {name!r} in prompt and 'any test module' in prompt else None")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result
+    assert gates == [result["head"]]
+
+
+@pytest.mark.parametrize("redraft", [
+    "", "Path('tests/test_other.py').write_text('def test_an_empty_input_totals_zero(): pass\\n')"])
+def test_a_review_finding_test_already_in_the_base_does_not_satisfy_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, redraft: str,
+) -> None:
+    """2026-12-25 (PR #254 review): a finding's test was satisfied by a def the base already had, so a
+    redraft passed the gate without a test for its defect, also when it defined the name again in a
+    new test module. The draft must add a name the whole base tree does not define."""
+    adapter, repo, _ = repository
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_example.py").write_text("def test_an_empty_input_totals_zero():\n    pass\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "an earlier test")
+    git(repo, "push", "origin", "main:stage")
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        f"from pathlib import Path; Path('example.txt').write_text('after\\n'); {redraft}")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests not added by this draft: test_an_empty_input_totals_zero")
+    assert result["pushed"] is False and gates == []
+
+
+def test_a_review_finding_test_in_a_source_module_does_not_satisfy_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a finding's test defined in a declared source module, which pytest
+    never collects, passed the gate. Only a test module (test_*.py or *_test.py) counts."""
+    adapter, _, _ = repository
+    p = payload()
+    p["specification"]["files"] = ["example.txt", "example.py"]
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        "Path('example.py').write_text('def test_an_empty_input_totals_zero(): pass\\n')")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests not added by this draft: test_an_empty_input_totals_zero")
+    assert gates == []
+
+
+#: Text that spells a finding's test without defining it: a string literal and a comment.
+SPELLED = ('TEXT = "def test_an_empty_input_totals_zero(): pass"\n'
+           "# def test_an_empty_input_totals_zero(): pass\n")
+
+
+def test_a_def_in_a_base_string_or_comment_does_not_block_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a textual match counted `def test_*` in a string literal the base
+    held as a base test, so a finding naming it could never be satisfied and the item stuck. Only a
+    parsed function definition counts: a draft adding the real test reaches the landing gate."""
+    adapter, repo, _ = repository
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_strings.py").write_text(SPELLED)
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "a test module that spells the name")
+    git(repo, "push", "origin", "main:stage")
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        "Path('tests/test_example.py').write_text("
+        "'class TestEmpty:\\n    def test_an_empty_input_totals_zero(self): pass\\n')")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result and gates == [result["head"]]
+
+
+def test_a_finding_test_only_in_a_draft_comment_or_string_is_missing(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a new test module spelling the finding's test only in a comment
+    or a string passed the named-test check, so the gate went green without the regression test."""
+    adapter, _, _ = repository
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        f"Path('tests').mkdir(exist_ok=True); Path('tests/test_example.py').write_text({SPELLED!r})")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests missing: test_an_empty_input_totals_zero")
+    assert gates == []
+
+
+def test_a_finding_test_outside_the_gate_test_roots_does_not_satisfy_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a test module outside the roots the repository's CI collects
+    (`gate.test_roots`) satisfied a finding's test though no run ever collects it."""
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["gate"] = {"steps": ["tests"], "test_roots": ["tests/"]}
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        "Path('test_example.py').write_text('def test_an_empty_input_totals_zero(): pass\\n')")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests not added by this draft: test_an_empty_input_totals_zero")
+    assert gates == []
+
+
+def test_two_review_findings_of_one_rule_require_distinct_tests() -> None:
+    """2026-12-25 (PR #254 review): a name derived from `ruleId` alone was shared by two findings of
+    one rule, so the second redraft passed on the first's test. Each derived name carries the item
+    and the finding instance, and is the same in every later round."""
+    other = {**RULED_FINDING, "locations": [{"path": "example.txt", "startLine": 2, "endLine": 2}]}
+    names, unnamed = finding_tests([{"findings": [RULED_FINDING]}, {"findings": [other]}], 1)
+    assert unnamed == 0 and len(names) == 2 and names[0] != names[1]
+    assert all(name.startswith("test_review_empty_input_1_") for name in names)
+    assert finding_test(RULED_FINDING, 2) != names[0]
+    assert finding_test(dict(RULED_FINDING), 1) == names[0]
+
+
+def test_a_review_finding_that_names_no_test_does_not_block_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    """A finding with no test name and no identifier fails open, alone: the draft reaches the landing
+    gate, and the drafter logs how many findings named no test."""
+    adapter, _, _ = repository
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [
+        {k: v for k, v in NAMED_FINDING.items() if k != "test"}]}]
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result and gates == [result["head"]]
+    logged = [json.loads(line) for line in capfd.readouterr().err.splitlines() if line.startswith("{")]
+    assert any(line.get("step") == "review_finding_unnamed" for line in logged)
 
 
 @pytest.mark.parametrize("defined_at", ["draft", "base", "repair"])
@@ -327,7 +573,7 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(
     result = adapter.invoke("draft", p)
     assert result["family"] == "anthropic"
     # The credit drafter gets the same edit surface as every drafter, not a bare specification.
-    assert "Change only these files" in sent[0] and "- example.txt" in sent[0]
+    assert "Change only what this list allows" in sent[0] and "- example.txt" in sent[0]
     assert git(repo, "show", result["head"] + ":example.txt") == "credit change"
     assert (repo / "example.txt").read_text() == "before\n"
 
@@ -602,7 +848,7 @@ def test_the_drafter_is_told_which_files_it_may_change(repository: Repository) -
     p = payload()
     p.update(adapter.invoke("draft", p))
     prompt = git(repo, "show", p["head"] + ":example.txt")
-    assert "Change only these files" in prompt and "- example.txt" in prompt
+    assert "Change only what this list allows" in prompt and "- example.txt" in prompt
 
 
 def test_a_failed_command_names_its_program_and_status_but_not_a_model_clis_output() -> None:
