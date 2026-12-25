@@ -87,9 +87,9 @@ jobs:
             printf -- '- [Exact main CI](%s/%s/actions/runs/%s/attempts/%s)\n' \
               "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$CI_RUN" "$CI_ATTEMPT"
             if [[ "$REVIEW_EVIDENCE" == waived:* ]]; then
-              printf -- '- Cross-family review %s\n' "$REVIEW_EVIDENCE"
+              printf -- '- Review %s\n' "$REVIEW_EVIDENCE"
             else
-              printf -- '- [Cross-family review](%s)\n' "$REVIEW_EVIDENCE"
+              printf -- '- [Review at head](%s)\n' "$REVIEW_EVIDENCE"
             fi
           } > release-notes.md
           gh release create "$tag" "candidate/$WHEEL" candidate/praxis-wheel.json candidate/praxis-host.lock \

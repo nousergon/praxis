@@ -1,4 +1,0 @@
-{
-  "families": ["anthropic", "deepseek", "google", "openai"],
-  "review_publishers": ["ne-groomer[bot]"]
-}
