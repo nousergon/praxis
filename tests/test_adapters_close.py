@@ -11,6 +11,7 @@ from adapter_support import (
     GREEN,
     GREEN_DOCUMENT,
     JOB,
+    MET,
     SPLIT,
     Repository,
     agent_job,
@@ -247,7 +248,7 @@ def test_found_done_review_is_of_the_base_with_the_claim_and_no_diff(
     def handle(messages: list[dict[str, Any]]) -> dict[str, Any]:
         seen.append(str(messages[0]["content"]))
         return {"content": [{"type": "tool_use", "name": "verdict", "input": {
-            "head": None, "verdict": "pass", "reason": "line 1 says it", "findings": []}}],
+            "head": None, "verdict": "pass", "reason": "line 1 says it", "findings": [], "acceptance": MET}}],
             "usage": {}, "model": "m"}
 
     _stub_client(adapter, monkeypatch, handle)

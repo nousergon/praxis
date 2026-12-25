@@ -201,7 +201,8 @@ VALID: dict[str, dict[str, Any]] = {
         "head": HEAD, "verdict": "findings", "reason": "r",
         "findings": [{"ruleId": "one_home", "message": "m", "trigger": "t", "wrong_result": "w",
                       "reproduce": "tests/test_a.py::test_b[x y]",
-                      "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}]},
+                      "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}],
+        "acceptance": [{"line": 1, "met": True, "evidence": "docs/a b.md:2"}]},
     "run_report.schema.json": {
         "kind": "canary", "canary": "landed", "ok": True,
         "probe": {"kind": "probe", "model": "m", "family": "f", "route": "resolved", "stop": "allowed",
@@ -296,7 +297,8 @@ def _disagreements(name: str, valid: dict[str, Any] | None = None) -> list[str]:
     for path, value in _mutations(valid):
         record = _set(valid, path, value)
         runtime, refused = _runtime_errors(name, record), _schema_refuses(name, record)
-        if (SCHEMAS[name].answer and path in (("findings", 0, "ruleId"), ("findings", 0, "reproduce"))
+        if (SCHEMAS[name].answer and path in (("findings", 0, "ruleId"), ("findings", 0, "reproduce"),
+                                             ("acceptance",))
                 and value is _DELETE):
             # The wire uses nullable required fields; the runtime also accepts them omitted.
             assert refused and not runtime

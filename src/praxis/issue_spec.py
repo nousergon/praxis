@@ -204,14 +204,67 @@ NAMED_TEST = re.compile(r"(?<![\w/.-])test_\w+(?!\w|\.py\b|/)")
 PYTEST_NODE = re.compile(r"(?<![^\s'\"])[\w/.-]+\.py(::[^\s\['\"]+)")
 
 
+def _declared(acceptance: Sequence[str]) -> str:
+    """The declared Acceptance a drafter and reviewer are held to: the item's first acceptance entry
+    up to its first subheading, comments removed. The one home of that cut."""
+    lines = ISSUE_COMMENT.sub("", acceptance[0].replace("\r\n", "\n")).split("\n") if acceptance else []
+    # Code blocks are blanked line for line, so a heading's line index is the same in both.
+    cut = next((index for index, line in enumerate(_metadata_text("\n".join(lines)).split("\n"))
+                if NEXT_HEADING.match(line)), len(lines))
+    return "\n".join(lines[:cut])
+
+
 def named_tests(acceptance: Sequence[str], checks: Sequence[str] = ()) -> list[str]:
     """Distinct test names declared in Acceptance, before its first subheading, then those the Checks
     name as a pytest node (`<module>.py::<test>`), in order."""
-    accepted = _metadata_text(acceptance[0]) if acceptance else ""
-    if nested := NEXT_HEADING.search(accepted):
-        accepted = accepted[:nested.start()]
+    accepted = _metadata_text(_declared(acceptance))
     nodes = " ".join(node for check in checks for node in PYTEST_NODE.findall(check))
     return list(dict.fromkeys(NAMED_TEST.findall(accepted) + NAMED_TEST.findall(nodes)))
+
+
+def acceptance_lines(acceptance: Sequence[str]) -> list[str]:
+    """Pure. The declared Acceptance (`_declared`) as the numbered lines a reviewer answers one by one
+    (`records.ReviewVerdict.acceptance`): each top-level list item, and each other top-level block,
+    as one line with its whitespace collapsed; a code block belongs to the line before it."""
+    text = _declared(acceptance)
+    source, blocks = text.splitlines(), list[str]()
+    for token in MARKDOWN.parse(text):
+        top = token.level == 0 and token.type not in ("bullet_list_open", "ordered_list_open")
+        item = token.level == 1 and token.type == "list_item_open"
+        if token.map is None or token.nesting == -1 or token.type == "html_block" or not (top or item):
+            continue
+        line = " ".join(" ".join(source[token.map[0]:token.map[1]]).split())
+        if token.type in CODE and blocks:
+            blocks.append(blocks.pop() + " " + line)
+        elif line:
+            blocks.append(line)
+    return blocks
+
+
+#: The listed files an acceptance line says to delete: `Delete `a`, `b` and `c``, or `the files
+#: `a` and `b` are deleted` (`deleted_files`).
+_RUN = r"`[^`\s]+`(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)`[^`\s]+`)*"
+DELETION = re.compile(rf"(?i)\b(?:delete|remove)\s+(?:the\s+files?\s+)?({_RUN})"
+                      rf"|({_RUN})\s+(?:(?:is|are)\s+|(?:has|have)\s+been\s+)?(?:deleted|removed)\b")
+
+
+def deleted_files(acceptance: Sequence[str], files: Sequence[str]) -> list[str]:
+    """Pure. The listed `files` an acceptance line (`acceptance_lines`) says to delete, in listed
+    order: a draft that keeps one has not finished it (`adapters.GitAdapters.finished`)."""
+    named = {path for line in acceptance_lines(acceptance) for match in DELETION.finditer(line)
+             for path in re.findall(r"`([^`]+)`", match[1] or match[2])}
+    return [path for path in files if path in named]
+
+
+def reviewed_lines(payload: Mapping[str, Any]) -> list[str]:
+    """The acceptance lines a review step's verdict answers (`acceptance_lines`); none for a proposal
+    review, which judges a rewrite's issues, not a change against these lines."""
+    if payload.get("proposal"):
+        return []
+    specification: Mapping[str, Any] = payload.get("specification") or {}
+    given: object = specification.get("acceptance")
+    return acceptance_lines([entry for entry in cast(list[object], given) if isinstance(entry, str)]
+                            if isinstance(given, list) else [])
 
 
 def required_base_files(body: str) -> list[str]:

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from adapter_support import Repository, payload
+from adapter_support import MET, Repository, payload
 from adapter_support import repository as repository
 from adapter_support import stub_client as _stub_client
 from nousergon_lib import review_rubric
@@ -42,7 +42,7 @@ from praxis.records import (
     ReviewVerdict,
     pushed_draft,
 )
-from praxis.run import CommandAdapters, Runner
+from praxis.run import CommandAdapters, Runner, review_result
 
 
 def test_review_uses_exact_diff_and_records_usage(
@@ -52,7 +52,8 @@ def test_review_uses_exact_diff_and_records_usage(
     p = payload()
     p.update(adapter.invoke("draft", p))
     from test_credit import ANSWER, client
-    answer: dict[str, Any] = {"head": None, "verdict": "pass", "reason": "Meets acceptance", "findings": []}
+    answer: dict[str, Any] = {"head": None, "verdict": "pass", "reason": "Meets acceptance", "findings": [],
+                              "acceptance": MET}
     verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]}
     api, calls, _ = client(verdict)
@@ -74,7 +75,9 @@ def test_review_uses_exact_diff_and_records_usage(
     assert body is not None
     prompt = body["messages"][0]["content"]
     assert p["head"] in prompt and "+after" in prompt and "File has the new value" in prompt
-    assert 'unchanged, each with the drafter\'s stated reason' in prompt
+    assert 'unfinished, each with the drafter\'s stated reason' in prompt
+    # Each acceptance line is numbered for the verdict to answer by its number.
+    assert "1. File has the new value\n" in prompt
     assert '{"keep.txt": "it already holds the new value"}' in prompt
     # The reviewer judges by the fleet's pass/fail rule, read from the installed library, not
     # by a praxis copy of it; the author-only answering instructions stay out.
@@ -83,6 +86,37 @@ def test_review_uses_exact_diff_and_records_usage(
     # The verdict is a forced, schema-shaped tool call, never free text to be parsed.
     assert body["tool_choice"] == {"type": "tool", "name": "verdict"}
     assert [tool["name"] for tool in body["tools"]] == ["verdict"]
+
+
+SKIPPED_OR_UNMET: list[tuple[list[dict[str, Any]], str]] = [
+    ([MET[0]], "unanswered_acceptance"),
+    ([MET[0], MET[0]], "unanswered_acceptance"),
+    ([MET[0], {"line": 2, "met": False, "evidence": "old.py is still there"}], "unmet_acceptance"),
+]
+
+
+@pytest.mark.parametrize(("answers", "kind"), SKIPPED_OR_UNMET)
+def test_a_verdict_that_skips_an_acceptance_line_is_a_fail(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, answers: list[dict[str, Any]], kind: str,
+) -> None:
+    """2026-12-25: an item closed as landed while the files its issue asked to change were still
+    there. A pass that skips a numbered acceptance line, or leaves one unmet, is no verdict: never a
+    pass, whatever the model says, at the adapter and again at the runner's boundary."""
+    adapter, _, _ = repository
+    p = payload()
+    p["specification"]["acceptance"] = ["- File has the new value\n- `old.py` is deleted"]
+    p.update(adapter.invoke("draft", p))
+    answer = {"head": None, "verdict": "pass", "reason": "r", "findings": [], "acceptance": answers}
+    with pytest.raises(ValidationError) as refused:
+        ReviewVerdict.model_validate(answer, context={"head": HEAD, "head_bound": True, "acceptance": 2})
+    assert refused.value.errors()[0]["type"] == kind
+    _stub_client(adapter, monkeypatch, lambda _: {
+        "content": [{"type": "tool_use", "name": "verdict", "input": answer}], "usage": {}, "model": "m"})
+    result = adapter.invoke("review", {**p, "reviewer": "claude-api"})
+    assert "verdict" not in result and result["invalid_verdict"]["code"] == "contract_refused"
+    whole = {**answer, "acceptance": [MET[0], {"line": 2, "met": True, "evidence": "old.py deleted"}]}
+    assert review_result({**whole, "head": p["head"]}, {**p, "head": p["head"]}) is None
+    assert review_result({**answer, "head": p["head"]}, p) is not None
 
 
 @pytest.mark.parametrize("dropped", ["**Pass or fail.**", "## How to answer"])
@@ -370,7 +404,7 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     prose: dict[str, Any] = {"message": "see example.txt:2 and example.txt",
                              "locations": [], "trigger": "t", "wrong_result": "w"}
     answer = {"head": None, "verdict": "findings", "reason": "example.txt:1 is wrong",
-              "findings": [located, prose]}
+              "findings": [located, prose], "acceptance": MET}
     verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]}
     api, calls, _ = client(verdict)
@@ -422,7 +456,7 @@ def test_a_finding_whose_second_location_is_concrete_counts(
                "wrong_result": "the old value", "locations": [
                    {"path": "build/generated.txt", "startLine": 4, "endLine": 4},
                    {"path": "example.txt", "startLine": 1, "endLine": 1}]}
-    answer = {"head": None, "verdict": "findings", "reason": "r", "findings": [finding]}
+    answer = {"head": None, "verdict": "findings", "reason": "r", "findings": [finding], "acceptance": MET}
     api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]})
 
@@ -569,7 +603,7 @@ def reviewed(repository: Repository, monkeypatch: pytest.MonkeyPatch, findings: 
     p = {**json.loads(drafted.read_text()), **({"gated_tests": gated} if gated is not None else {})}
     adapter.config["routes"]["example/project"]["check"] = gate
     from test_credit import ANSWER, client
-    answer = {"head": None, "verdict": "findings", "reason": "r", "findings": findings}
+    answer = {"head": None, "verdict": "findings", "reason": "r", "findings": findings, "acceptance": MET}
     api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]})
 

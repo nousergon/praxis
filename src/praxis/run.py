@@ -464,8 +464,9 @@ def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str,
             "rejected": REJECTED_DRAFT.dump_python(record, mode="json")}
 
 
-def review_result(result: dict[str, Any], head: str) -> Refused | None:
-    """Validate the adapter's whole result at the requested head. The findings rule has one home,
+def review_result(result: dict[str, Any], payload: Mapping[str, Any]) -> Refused | None:
+    """Validate the adapter's whole result at the requested head, against the acceptance lines the
+    step's verdict answers (`issue_spec.reviewed_lines`). The findings rule has one home,
     `records.ReviewVerdict`; this is its second use at a second boundary, not a second check: the
     adapter step is a child process or an operator's command (`CommandAdapters`), so its result is
     untrusted input here whatever the adapter validated. Only what needs the repository (a cited
@@ -474,7 +475,8 @@ def review_result(result: dict[str, Any], head: str) -> Refused | None:
         if "invalid_verdict" in result:
             return Refused.model_validate(result["invalid_verdict"])
         answer = ReviewStepResult.model_validate(
-            result, context={"head": head, "proposal": result.get("proposal_checked") is True})
+            result, context={"head": payload["head"], "proposal": result.get("proposal_checked") is True,
+                             "acceptance": len(issue_spec.reviewed_lines(payload))})
     except ValidationError as exc:
         return verdict_refusal(exc)
     del result["reason"]
@@ -1002,7 +1004,7 @@ class Runner:
             if step == "review":
                 # The one validation of a review step's answer: an answer that is no verdict rides
                 # on as `invalid_verdict`, and the runner asks the next reviewer (`Runner.review`).
-                if (refused := review_result(result, payload["head"])) is not None:
+                if (refused := review_result(result, payload)) is not None:
                     result = {"invalid_verdict": refused.model_dump()}
                     # Its reason after the code, masked and bounded (2026-12-24: the log said only
                     # `invalid:contract_refused`, and `Refused.detail` was written nowhere an

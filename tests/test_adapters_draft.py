@@ -18,6 +18,7 @@ from adapter_support import (
     FINISH,
     GREEN,
     GREEN_DOCUMENT,
+    MET,
     RED_GATE,
     RUBRIC,
     WRITE,
@@ -206,7 +207,7 @@ def test_a_draft_leaving_a_listed_file_untouched_without_a_reason_is_refused_bef
     result = adapter.invoke("draft", p)
     assert (result["pushed"], result["reason"]) == (False, (
         "untouched_files: finish every listed file or say why it is untouched: 2 listed file(s) "
-        "unchanged with no stated reason: old.py, keep.txt"))
+        "unfinished with no stated reason: old.py, keep.txt"))
     assert code(result["reason"]) == "untouched_files"
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
@@ -220,6 +221,23 @@ def test_a_deletion_counts_and_a_stated_reason_rides_the_draft_to_review(reposit
     result = adapter.invoke("draft", p)
     assert result["untouched"] == {"keep.txt": "it already holds the new value"}
     assert "old.py" not in git(repo, "ls-tree", "--name-only", result["head"]).split()
+
+
+def test_a_diff_that_misses_an_acceptance_line_is_refused(repository: Repository) -> None:
+    """2026-12-25: an item closed as landed while the files its issue asked to delete were still
+    there. Editing a listed file the acceptance says to delete does not finish it, so the draft is
+    refused before any push, as an untouched one is."""
+    adapter, repo, remote = repository
+    p = with_old_module(repo)
+    p["specification"]["acceptance"] = ["- `old.py` is deleted\n- `example.txt` reads after"]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after'); "
+        "Path('old.py').write_text('x = 2\\n')", leaving({"keep.txt": "it already holds the new value"}))
+    result = adapter.invoke("draft", p)
+    assert (result["pushed"], result["reason"]) == (False, (
+        "untouched_files: finish every listed file or say why it is untouched: 1 listed file(s) "
+        "unfinished with no stated reason: old.py"))
+    assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
 def test_a_draft_with_no_declared_files_is_bounded_by_the_route_gate_only(repository: Repository) -> None:
@@ -280,7 +298,8 @@ def test_credit_draft_gets_codex_review_only(repository: Repository) -> None:
     p = payload()
     p.update(adapter.invoke("draft", p))
     p.update(lane="claude-api", draft_family="anthropic", run_id="test-run", reviewer="codex")
-    text = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": []})
+    text = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": [],
+                       "acceptance": MET})
     events = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
               {"type": "turn.completed", "usage": {"input_tokens": 8, "output_tokens": 4}}]
     adapter.models["codex"]["review_argv"] = [sys.executable, "-c", "print(" + repr(

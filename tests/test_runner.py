@@ -44,6 +44,12 @@ FINDING: dict[str, Any] = {"message": "one blocking finding", "trigger": "an emp
                            "locations": [{"path": "src/example.py", "startLine": 3, "endLine": 3}]}
 
 
+def met(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each acceptance line a review of `payload` answers (`issue_spec.reviewed_lines`), met."""
+    return [{"line": number, "met": True, "evidence": "shown in the diff"}
+            for number in range(1, len(issue_spec.reviewed_lines(payload)) + 1)]
+
+
 class Adapters:
     #: The landing steps this fake implements: `state` answers from `self.pull_state` (merged unless a
     #: test says otherwise), so an opened pull request settles in the same run.
@@ -81,7 +87,7 @@ class Adapters:
             # reached it after the contract check; the verdict is the reviewer's.
             return {"head": self.reviewed_head, "verdict": self.verdict, "reason": "review result",
                     "family": "anthropic", "proposal_checked": bool(payload.get("proposal")),
-                    "findings": self.findings}
+                    "findings": self.findings, "acceptance": met(payload)}
         if step == "check":
             return {"head": payload.get("head", HEAD), "passed": self.checks, "red_lines": self.red_lines}
         if step == "land":
@@ -1200,7 +1206,7 @@ def test_out_of_scope_files_lists_the_files_and_refiles(ledger: Ledger) -> None:
 
 
 UNTOUCHED_REASON = ("untouched_files: finish every listed file or say why it is untouched: 1 listed file(s) "
-                    "unchanged with no stated reason: src/old.py")
+                    "unfinished with no stated reason: src/old.py")
 
 
 @pytest.mark.reason("untouched_files")

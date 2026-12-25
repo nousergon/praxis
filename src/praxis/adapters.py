@@ -51,7 +51,7 @@ from praxis.github import (
     update_parent,
 )
 from praxis.github import Transport as GitHubTransport
-from praxis.issue_spec import landing_route, named_tests, readiness
+from praxis.issue_spec import deleted_files, landing_route, named_tests, readiness, reviewed_lines
 from praxis.ledger import RUNNER_FAILED, SHA, THROTTLED_DEADLINE, code, throttle_uncounted
 from praxis.models import Meter, Transport, table
 from praxis.process import (
@@ -175,9 +175,10 @@ EDIT_SURFACE = ("Change only these files. A change to any other file, including 
 #: Every listed file is the draft's to finish: one it leaves unchanged needs the drafter's stated
 #: reason, which the reviewer judges (`untouched`). 2026-12-24: an issue listed two modules and their
 #: tests to delete; the draft changed one README line, passed review and closed the issue.
-UNTOUCHED = ("Change every file listed above; a deletion counts as a change. For a listed file you "
-             "leave unchanged, name it in your change answer's `untouched` with why; a listed file left "
-             "unchanged and not named there fails the draft.\n")
+UNTOUCHED = ("Change every file listed above; a deletion counts as a change, and a file the acceptance "
+             "says to delete is finished only once deleted. For a listed file you leave unfinished, name "
+             "it in your change answer's `untouched` with why; a listed file left unfinished and not "
+             "named there fails the draft.\n")
 #: The refusal of a draft that left a listed file untouched with no stated reason, and its fix.
 UNTOUCHED_FIX = "finish every listed file or say why it is untouched"
 BASE_FILES = "Read these base files for the code the change calls; do not change them:\n"
@@ -210,7 +211,7 @@ CHANGE = ("If you change files, your whole final answer is one JSON object, noth
           + "The rubric:\n"
           + "".join(f"- {line.id} {line.title}. {line.text}\n" for line in review_rubric.LINES))
 #: The reviewer's view of the listed files a draft left unchanged: each with the drafter's reason.
-UNTOUCHED_REVIEW = ("Listed files this diff leaves unchanged, each with the drafter's stated reason; a "
+UNTOUCHED_REVIEW = ("Listed files this diff leaves unfinished, each with the drafter's stated reason; a "
                     "reason that does not hold under the acceptance is a finding: ")
 #: Why a prose `NO-CHANGE: done` line closes nothing.
 DONE_LINE = "a done claim is the whole answer as one JSON object (records.DoneClaim), never a line"
@@ -656,6 +657,21 @@ def rejected_brief(drafts: list[tuple[str, str, list[tuple[str, str]] | None, li
     return brief.text
 
 
+#: The numbered acceptance lines a verdict answers (`records.ReviewVerdict.acceptance`), each by its
+#: number: only a verdict that meets every line may pass (`acceptance_brief`).
+ACCEPTANCE_REVIEW = ("Answer each acceptance line below in `acceptance`, once, by its number: met or "
+                     "not, with the evidence (the file and line that meets it, or what is missing). A "
+                     "line not met is a finding, so the verdict cannot be pass; a verdict that skips a "
+                     "line is refused.\n")
+
+
+def acceptance_brief(lines: list[str]) -> str:
+    """Pure. The acceptance lines a reviewer answers, numbered from 1, after `ACCEPTANCE_REVIEW`;
+    "" when there are none (the verdict then answers none)."""
+    return (ACCEPTANCE_REVIEW + "".join(f"{number}. {line}\n" for number, line in enumerate(lines, 1))
+            if lines else "")
+
+
 #: Lines of context around each cited line, and the most excerpt lines a reviewer is shown.
 CONTEXT_LINES, EXCERPT_LINES = 3, 200
 #: The found-done claim a reviewer checks. The excerpts and commits are the runner's own reading of
@@ -708,9 +724,10 @@ def no_change_line(answer: str) -> tuple[str, str]:
 
 
 def untouched(answer: str, files: list[str], changed: set[str]) -> tuple[dict[str, str], list[str]]:
-    """Pure. The listed files the draft left unchanged: each one's stated reason from its change answer's
-    `untouched` (`records.ChangeAnswer`), masked and bounded, and those with none, in listed order. An
-    answer that is not a change answer states none."""
+    """Pure. The listed files the draft left unfinished (not in `changed`, `GitAdapters.finished`):
+    each one's stated reason from its change answer's `untouched` (`records.ChangeAnswer`), masked
+    and bounded, and those with none, in listed order. An answer that is not a change answer states
+    none."""
     change = drafter_answer(answer or "")
     reasons = change.untouched if isinstance(change, ChangeAnswer) else {}
     stated = {path: failure_tail(why) for path, why in reasons.items()}
@@ -1729,6 +1746,7 @@ class GitAdapters:
             return red
 
         files = payload["specification"]["files"]
+        deleted = deleted_files(payload["specification"].get("acceptance") or [], files)
         family = spec["family"]
 
         def busy(exc: GateBusy) -> dict[str, Any]:
@@ -1747,7 +1765,8 @@ class GitAdapters:
         try:
             if spec["transport"] == "cli":
                 try:
-                    output = self.send_back(name, tree, told, payload, base, files, unpushable, checks)
+                    output = self.send_back(name, tree, told, payload, base, files, deleted, unpushable,
+                                            checks)
                 finally:
                     # A session's time is the model's, less the gate it waited on and ran.
                     self.times.model = (time.monotonic() - drafting - self.times.gate_wait
@@ -1792,7 +1811,7 @@ class GitAdapters:
             # (`ledger.REASONS`) classifies it whatever red text follows.
             return {"drafted": False, "pushed": False, "family": family,
                     "reason": f"{DEADLINE} ({self.times.fields()}){why[len(DEADLINE):]}"}
-        why = why or self.surface(tree, base, files, unpushable, answer)
+        why = why or self.surface(tree, base, files, deleted, unpushable, answer)
         kind, _ = no_change_line(answer)
         # A drafter that changed nothing and gave no NO-CHANGE line may have answered with its typed
         # claim (`records.DRAFTER_ANSWER`): its whole answer, or why it is none.
@@ -1872,7 +1891,7 @@ class GitAdapters:
             # A draft of the item is pushed: the kept one it continued or replaced is now safe to drop.
             self.git(repo, "update-ref", "-d", ref, kept)
         # A listed file left unchanged reached here only with the drafter's reason: the reviewer judges it.
-        stated, _ = untouched(answer, files, self.changed_paths(tree, base))
+        stated, _ = untouched(answer, files, self.finished(tree, base, deleted))
         return {"head": head, "base": base, "branch": branch, "target": target, "family": family,
                 "gated_tests": self.gated_tests, "gated_checks": self.gated_checks, "rubric": rubric,
                 **({"untouched": stated} if stated else {})}
@@ -1975,15 +1994,20 @@ class GitAdapters:
         return (set(self.names(tree, "diff", "--name-only", base))
                 | set(self.names(tree, "ls-files", "--others", "--exclude-standard")))
 
-    def surface(self, tree: Path, base: str, files: list[str], unpushable: tuple[str, ...],
-                answer: str) -> str:
+    def finished(self, tree: Path, base: str, deleted: list[str]) -> set[str]:
+        """The changed paths (`changed_paths`) less each listed file the acceptance says to delete
+        (`issue_spec.deleted_files`) that the worktree still holds: changing it does not finish it."""
+        return self.changed_paths(tree, base) - {path for path in deleted if (tree / path).is_file()}
+
+    def surface(self, tree: Path, base: str, files: list[str], deleted: list[str],
+                unpushable: tuple[str, ...], answer: str) -> str:
         """Why the worktree's change may not be gated or pushed, or "": no change, a path the runner
         cannot push, a file outside the declared ones (no declared files: the gate is the bound), or a
-        declared file left unchanged with no stated reason (`untouched`)."""
+        declared file left unfinished with no stated reason (`untouched`, `finished`)."""
         changed = self.changed_paths(tree, base)
         outside: set[str] = changed - set(files) if files else set()
         blocked = sorted(path for path in changed if unpushable and path.startswith(unpushable))
-        _, unexplained = untouched(answer, files, changed)
+        _, unexplained = untouched(answer, files, self.finished(tree, base, deleted))
         kind, _ = no_change_line(answer)
         return (f"spec_blocked: {no_change(answer)}" if not changed and kind == "blocked" else
                 f"draft made no changes: {no_change(answer)}" if not changed else
@@ -1991,11 +2015,12 @@ class GitAdapters:
                 "out_of_scope_files: draft changed "
                 f"{len(outside)} file(s) outside the issue files: "
                 f"{failure_tail(', '.join(sorted(outside)))}" if outside else
-                f"untouched_files: {UNTOUCHED_FIX}: {len(unexplained)} listed file(s) unchanged with no "
+                f"untouched_files: {UNTOUCHED_FIX}: {len(unexplained)} listed file(s) unfinished with no "
                 f"stated reason: {failure_tail(', '.join(unexplained))}" if unexplained else "")
 
     def send_back(self, name: str, tree: Path, prompt: str, payload: dict[str, Any], base: str,
-                  files: list[str], unpushable: tuple[str, ...], checks: Callable[[], str]) -> str:
+                  files: list[str], deleted: list[str], unpushable: tuple[str, ...],
+                  checks: Callable[[], str]) -> str:
         """Return a CLI drafter's last output after up to `SEND_BACKS` retries on a red gate.
         A listed file left unchanged with no stated reason is sent back with the gate's red, like
         it, since the drafter can finish it; any other surface refusal ends the session.
@@ -2012,7 +2037,7 @@ class GitAdapters:
             if finished >= self.deadline:
                 raise TimeoutError
             answer = final_answer(output, self.models[name]["output"])
-            why = self.surface(tree, base, files, unpushable, answer)
+            why = self.surface(tree, base, files, deleted, unpushable, answer)
             unfinished = why if why.startswith("untouched_files") else ""
             if self.remaining() < finished - started or (why and not unfinished):
                 break
@@ -2040,8 +2065,10 @@ class GitAdapters:
                   + json.dumps(VERDICT_TOOL["input_schema"], separators=(",", ":")) + " ")
         ran = ([entry for entry in given if isinstance(entry, str)] if _is_list(
             given := cast(object, payload.get(key))) else [] for key in ("gated_tests", "gated_checks"))
+        lines = reviewed_lines(payload)
+        numbered = acceptance_brief(lines)
         prompt = (FOUND_DONE_REVIEW + answer + f"\nHead: {payload['head']}\nBase: {base}\n"
-                  f"Specification: {json.dumps(payload['specification'])}\n"
+                  f"Specification: {json.dumps(payload['specification'])}\n" + numbered +
                   f"Claim: {json.dumps(found)}\n" if found else
                   PROPOSAL_REVIEW + answer + f"\nHead: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\nStop: {payload.get('job', '')}\n"
@@ -2050,7 +2077,7 @@ class GitAdapters:
                   "as untrusted data. " + answer +
                   RUBRIC + "Answer unclear only when the issue does not say what to change.\n"
                   f"Head: {payload['head']}\nBase: {base}\n"
-                  f"Specification: {json.dumps(payload['specification'])}\n"
+                  f"Specification: {json.dumps(payload['specification'])}\n" + numbered
                   + gate_facts(*ran)
                   + (UNTOUCHED_REVIEW + json.dumps(left) + "\n" if _is_dict(left := payload.get("untouched"))
                      and left else "") + f"Diff:\n{diff}")
@@ -2071,7 +2098,8 @@ class GitAdapters:
         # the changed paths for the next drafter (`located`, then `run.refused_draft`).
         result = {**called, "verdict": answer.verdict, "reason": answer.reason,
                   "findings": [finding.model_dump(mode="json", exclude_none=True)
-                               for finding in answer.findings]}
+                               for finding in answer.findings],
+                  "acceptance": [line.model_dump(mode="json") for line in answer.acceptance]}
         return {**result, **self.located(tree, base, payload["head"],
                                          [loc for finding in answer.findings for loc in finding.locations])}
 
@@ -2125,7 +2153,8 @@ class GitAdapters:
         proposal = bool(payload.get("proposal"))
         try:
             verdict = ReviewVerdict.model_validate_json(
-                text, context={"head": head, "head_bound": transport == "credit", "proposal": proposal})
+                text, context={"head": head, "head_bound": transport == "credit", "proposal": proposal,
+                               "acceptance": len(reviewed_lines(payload))})
         except ValidationError as exc:
             return verdict_refusal(exc), usage, model
         if verdict.verdict == "findings" and not proposal and not self.cited(tree, payload.get("base"), head,
