@@ -81,6 +81,15 @@ def landing_red_lines(marks: object, found: object) -> list[int]:
     return lines or ([UNCLASSIFIED_LINE] if red_line_marked(marks) else [])
 
 
+def hands_merge(receipt: dict[str, object]) -> bool:
+    """Pure. Whether Praxis hands a landing's pull request to GitHub's merge, read from the receipt
+    the ledger recorded: it asks to merge and records no red line (`landing_red_lines`). The state
+    step hands such a pull request on every open pass, by auto-merge, the merge queue or an async
+    merge GitHub may still be running with neither showing, so its row is never withdrawn
+    `tracker_closed`. Any other receipt is held (`github.hold`), never armed by Praxis."""
+    return receipt.get("auto_merge") is True and not landing_red_lines((), receipt.get("red_lines"))
+
+
 def trailer(lines: list[int]) -> str:
     """The pull request's `Red-line:` trailer for a landing's `landing_red_lines`, or ""."""
     return f"Red-line: {', '.join(map(str, lines))}" if lines else ""

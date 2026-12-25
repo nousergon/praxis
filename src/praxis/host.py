@@ -651,7 +651,8 @@ def bind(config: HostConfigSpec) -> LandingCallbacks:
         return token(config, PUSH_MODE, str(payload["repo"]))
 
     return LandingCallbacks(github_token=step_token, tracker_repo=config["tracker"],
-                            tracker_transport=tracker_transport(config), routes=queue_routes(config))
+                            tracker_transport=tracker_transport(config), routes=queue_routes(config),
+                            repo_transport=lambda repo: repo_transport(config, repo))
 
 
 def repo_transport(config: HostConfigSpec, repo: str) -> github.Transport:
