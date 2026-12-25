@@ -26,9 +26,19 @@ from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.review_policy import review_required
 from pydantic import ValidationError
 
-from praxis import issue_spec, sandbox
+from praxis import issue_spec, review_request, sandbox
 from praxis.budget import unpriced_call_usd
-from praxis.github import API, GitHubError, Transport, close_landed, http_transport, read_issue
+from praxis.github import (
+    API,
+    GitHubError,
+    Transport,
+    close_landed,
+    comment_once,
+    commit_messages,
+    http_transport,
+    read_issue,
+    read_pull,
+)
 from praxis.issue_spec import OVER_TOOL_CAP_MARK, RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.ledger import (
     CHECKS_REFUSED,
@@ -772,6 +782,8 @@ class Runner:
         self.policy_sha: str | None = None
         #: The configured tracker's ledger key (`issue_spec.tracker_key`): only its rows are claimed.
         self.tracker_key = tracker_key
+        #: The review list's desk (`review_request.Desk`), or None: this runner answers no request.
+        self.requests: review_request.Desk | None = None
         #: What each claim re-checks before a draft (`admitted`): required, so no runner claims
         #: unread (praxis#184 review: a canary runner built without a tracker reader drafted a closed
         #: issue's row).
@@ -900,8 +912,11 @@ class Runner:
         from nousergon_lib.agent_heartbeat import log
 
         from praxis.telemetry import drain
-        # A claim's draft or review spends only what it held for its own model; nothing else.
-        claimed, model = step in ("draft", "review"), payload.get("reviewer", self.lane)
+        # A claim's draft or review spends only what it held for its own model; nothing else. An
+        # adopted pull request's draft step only checks out its head and calls no model: it holds none.
+        specification: object = payload.get("specification")
+        adopted = step == "draft" and _is_dict(specification) and bool(specification.get("adopt"))
+        claimed, model = step in ("draft", "review") and not adopted, payload.get("reviewer", self.lane)
         held, left = claimed and model in self.meters, {} if claimed else dict(self.spend_left)
         outcome, why = "error", ""
         if not ref and payload.get("tracker_repo") and payload.get("tracker_issue"):
@@ -953,14 +968,17 @@ class Runner:
                 "reviewer": "waived", "reason": "review waived by the active policy",
                 "complexity": claim.specification["complexity"], "drafter": self.lane}
 
-    def review(self, claim: Claim, payload: dict[str, Any], reviewers: list[str]) -> dict[str, Any]:
+    def review(self, claim: Claim, payload: dict[str, Any], reviewers: list[str], *,
+               ask: Callable[[dict[str, Any], str], dict[str, Any]] | None = None) -> dict[str, Any]:
         """The first listed reviewer that answers. A failed call (a usage refusal, an outage), or a
         verdict its own named tests refuted, moves to the next allowed opposite-family reviewer at the
         same head, using no review round; a verdict is never re-asked. Refuted findings ride on, whole,
         as `refuted`. A reproduction the gate's sandbox could not run stops the walk: the item is held
         uncounted like any step with no valid verdict, never judged on an unchecked finding; one that
         could not run for the host's or the network's fault (`records.HOST_FAULT_GATE_CODES`) adds
-        nothing to the REVIEW_FAULT_LIMIT count; it counts toward HOST_FAULT_LIMIT instead."""
+        nothing to the REVIEW_FAULT_LIMIT count; it counts toward HOST_FAULT_LIMIT instead. `ask`
+        replaces the held claim's step (`call`) for a review request, which no item row holds."""
+        step = ask or partial(self.call, claim, "review")
         failures: list[str] = []
         invalid: dict[str, int] = {}
         refuted: list[dict[str, Any]] = []
@@ -969,7 +987,7 @@ class Runner:
             self.review_family = self.models[reviewer]["family"]
             started = time.monotonic()
             try:
-                review = self.call(claim, "review", {**payload, "reviewer": reviewer}, reviewer)
+                review = step({**payload, "reviewer": reviewer}, reviewer)
             except LostLease:
                 raise
             except (RuntimeError, ValueError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
@@ -1510,6 +1528,8 @@ class Runner:
 
     def once(self) -> str:
         self.reconcile(read_again_seconds=READ_AGAIN_SECONDS)
+        if (answered := self.request()) is not None:
+            return answered
         try:
             picked = self.pick()
         except ClaimHeld as held:
@@ -1590,6 +1610,108 @@ class Runner:
                         ref=f"{claim.repo}#{claim.issue}", label=outcome + (
                             f" {code(self.reason)}" if outcome in ("needs_fix", "setup_hold") and self.reason
                             else ""))
+
+
+    def request(self) -> str | None:
+        """Answer the oldest waiting review request (`review_request`), or None when none waits or
+        no reviewer may take it now, so the pass goes on to the items. The claim boundary of a
+        request, as `once` is an item's: a request a later round superseded, or whose lease ran out,
+        posts nothing; a runner fault or a step with no valid verdict puts it back to wait and holds
+        the lane, as for an item."""
+        if self.requests is None or (taken := self.ledger.claim_request(self.lease_seconds)) is None:
+            return None
+        claim = Claim(repo=taken["repo"], issue=taken["pull"], token=taken["claim_token"],
+                      specification={"review_request": taken["prompt"], "repo": taken["repo"],
+                                     "pull": taken["pull"], "round": taken["round"]},
+                      visibility="private")
+        outcome, self.reason = "setup_hold", ""
+        try:
+            outcome = self.answer(self.requests, claim, taken["head"])
+        except LostLease:
+            outcome = "review_superseded"
+        except Exception as exc:  # noqa: BLE001 - claim boundary: the request waits again, uncounted.
+            outage = github_outage(exc)
+            self.retry_at = outage.retry_at if outage is not None else None
+            self.reason = f"review request held: {failure_summary(exc)}"
+            self.ledger.unclaim_request(claim.token, self.reason)
+            self.ledger.unclaim_request(claim.token, self.reason, stage="posted")
+        finally:
+            self.release(claim, outcome or "idle")
+        return outcome
+
+    def answer(self, desk: review_request.Desk, claim: Claim, head: str) -> str | None:
+        """Review one claimed request's pull request at its exact head, through the steps an adopted
+        pull request takes to review (its `draft` step checks the head out, then `review`), and post
+        the one verdict comment. No landing step is reachable from here."""
+        repo, pull, ref = claim.repo, claim.issue, f"{claim.repo}#{claim.issue}"
+        transport = desk.connect(repo)
+        read = read_pull(transport, repo, pull)
+        if why := review_request.moved(read, head):
+            return self.end_request(claim, "cancelled", why)
+        _, branch, source = review_request.head_of(read)
+        if source != repo:
+            return self.end_request(claim, "refused", "fork_pull_request")
+        writer = review_request.writer_family(commit_messages(transport, repo, pull), branch, desk.settings)
+        if writer is None:
+            return self.end_request(claim, "refused", "writer_family_unknown")
+        prompt = claim.specification["review_request"]
+        visibility = (self.publish({"target_repo": repo, "review_request": prompt})[0]
+                      if self.publish is not None else "private")
+        claim = Claim(repo=repo, issue=pull, token=claim.token, specification=claim.specification,
+                      visibility=visibility)
+        configured = [r for r in self.reviewers if self.models[r]["family"] != writer
+                      and reviews(self.models[r], visibility, [])]
+        if not configured:
+            return self.end_request(claim, "refused", "no_cross_family_reviewer")
+        refusals = self.refusals(self.adapters.invoke("budget", {"lane": self.lane, "models": configured}),
+                                 datetime.now(UTC), configured)
+        if not (eligible := [r for r in configured if refusals[r] is None]):
+            self.ledger.unclaim_request(claim.token, "no reviewer of another family may run now: "
+                                        + "; ".join(f"{r}: {refusals[r]}" for r in configured))
+            return None
+        adoption = {"pull": pull, "head": head, "branch": branch, "author_family": writer}
+        payload: dict[str, Any] = {"repo": repo, "claim": claim.token, "run_id": claim.token, "issue": pull,
+                                   "lane": self.lane, "specification": {"adopt": adoption}}
+        checked = self.invoke("draft", payload, ref=ref)
+        if checked.get("unclaim") is True:
+            raise RunnerUnavailable(str(checked.get("reason") or "the head could not be checked out"))
+        if checked.get("drafted") is not True or checked.get("head") != head:
+            return self.end_request(claim, "cancelled", "head_moved")
+        self.draft_family = writer
+
+        def ask(step: dict[str, Any], _reviewer: str) -> dict[str, Any]:
+            if not self.ledger.request_held(claim.token):
+                raise LostLease("review request no longer held")
+            return self.invoke("review", step, ref=ref)
+        review = self.review(claim, {"repo": repo, "claim": claim.token, "run_id": claim.token, "head": head,
+                                     "base": checked.get("base"), "branch": branch, "draft_family": writer,
+                                     "specification": claim.specification, "gated_tests": []},
+                             eligible, ask=ask)
+        if review.get("family") in ("", writer) or review.get("family") != self.review_family:
+            return self.end_request(claim, "refused", "same_family_reviewer")
+        if why := review_request.moved(read_pull(transport, repo, pull), head):
+            return self.end_request(claim, "cancelled", why)
+        verdict = {key: review.get(key)
+                   for key in ("verdict", "family", "reviewer", "reviewer_reason", "findings")}
+        if not self.ledger.settle_request(claim.token, "posted", verdict=verdict):
+            return "review_superseded"
+        try:
+            comment_once(transport, repo, pull, review_request.verdict_comment(
+                review, head, round_=int(claim.specification["round"]), writer=writer))
+        except Exception:
+            self.ledger.unclaim_request(claim.token, "verdict comment not posted", stage="posted")
+            raise
+        log(claim.token, f"review_request {ref}", f"posted {verdict['verdict']} by {verdict['family']}",
+            "praxis-" + self.lane)
+        return "review_posted"
+
+    def end_request(self, claim: Claim, stage: str, reason: review_request.RequestReason) -> str:
+        """Settle a held request without a verdict, logged once with its reason code."""
+        self.reason = reason
+        settled = self.ledger.settle_request(claim.token, stage, reason)
+        log(claim.token, f"review_request {claim.repo}#{claim.issue}", f"{stage} {reason}",
+            "praxis-" + self.lane)
+        return f"review_{stage}" if settled else "review_superseded"
 
 
 def roles(config: dict[str, Any], models: dict[str, dict[str, Any]], args: argparse.Namespace,
@@ -1673,7 +1795,7 @@ def runner(
     admission = admission_of(native, tracker, landing)
     spool = config.get("native", {}).get("trace_spool")
     gate_runs = config.get("native", {}).get("gate_runs_spool")
-    return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
+    built = Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
                   CommandAdapters(commands, timeout, github_token_env=token_env, landing=landing,
                                   draft_grace_seconds=draft_grace(config, timeout, lease)),
                   lease_seconds=lease, models=models,
@@ -1688,6 +1810,23 @@ def runner(
                   draft_slots=config.get("slots") or {},
                   tracker_key=issue_spec.tracker_key(tracker) if isinstance(tracker, str) else None,
                   admission=admission)
+    built.requests = requests_desk(config, landing)
+    return built
+
+
+def requests_desk(config: Mapping[str, Any], landing: LandingCallbacks | None) -> review_request.Desk | None:
+    """The runner's review-request desk from the runtime document's `review_requests` (the host's
+    review list settings), with GitHub reached through the operator's per-repository token; None
+    without a list or an operator's credentials, so such a runner answers no request."""
+    settings = config.get("review_requests")
+    if not _is_dict(settings) or landing is None:
+        return None
+    native: Mapping[str, Any] = config.get("native") or {}
+    hub: object = native.get("github")
+    api: object = hub.get("api") if _is_dict(hub) else None
+    address = api if isinstance(api, str) and api else API
+    return review_request.Desk(settings=cast(Any, settings), connect=lambda repo: http_transport(
+        landing.github_token("review", {"repo": repo}), api=address))
 
 
 UNLABELLED = "unlabelled"

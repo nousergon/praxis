@@ -888,6 +888,50 @@
       "title": "Retention",
       "type": "object"
     },
+    "ReviewRequestSettings": {
+      "additionalProperties": false,
+      "description": "The review list (`review_request`): the issue at `repo`#`issue` whose comments each ask\nPraxis to review one pull request it did not write, and how a writer's model family is read\nfrom that pull request: `trailers` maps a text found (any case) in a commit's `Co-Authored-By`\nvalue to a family, and `branches` maps a head-branch prefix to one. A pull request whose\nwriter maps to no family, or to more than one, is refused unreviewed.",
+      "properties": {
+        "branches": {
+          "patternProperties": {
+            "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "title": "Branches",
+          "type": "object"
+        },
+        "issue": {
+          "minimum": 1,
+          "title": "Issue",
+          "type": "integer"
+        },
+        "repo": {
+          "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
+          "title": "Repo",
+          "type": "string"
+        },
+        "trailers": {
+          "patternProperties": {
+            "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "title": "Trailers",
+          "type": "object"
+        }
+      },
+      "required": [
+        "repo",
+        "issue",
+        "trailers",
+        "branches"
+      ],
+      "title": "ReviewRequestSettings",
+      "type": "object"
+    },
     "Route": {
       "additionalProperties": false,
       "description": "One target repository's route. Only what differs from the default is written: the base and\ntarget branch default to `main`.",
@@ -1387,6 +1431,9 @@
     },
     "retention": {
       "$ref": "#/$defs/Retention"
+    },
+    "review_requests": {
+      "$ref": "#/$defs/ReviewRequestSettings"
     },
     "routes": {
       "minProperties": 1,

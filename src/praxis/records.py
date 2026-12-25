@@ -1196,6 +1196,7 @@ METRICS: dict[str, Metric] = {
     "merge_hold_unconfirmed": Metric("number"), "unapproved_merges": Metric("number"),
     "waiting_for_person": Metric("number"), "waiting_for_person_oldest_hours": Metric("number"),
     "files_busy": Metric("number"), "files_busy_oldest_minutes": Metric("number"),
+    "review_request_oldest_minutes": Metric("number"),
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
     "retention.state_bytes": Metric("number"), "retention.gate_cache.over_bytes": Metric("number"),
@@ -1475,6 +1476,19 @@ class IntakeSettings(TypedDict):
 
 
 @with_config(CLOSED)
+class ReviewRequestSettings(TypedDict):
+    """The review list (`review_request`): the issue at `repo`#`issue` whose comments each ask
+    Praxis to review one pull request it did not write, and how a writer's model family is read
+    from that pull request: `trailers` maps a text found (any case) in a commit's `Co-Authored-By`
+    value to a family, and `branches` maps a head-branch prefix to one. A pull request whose
+    writer maps to no family, or to more than one, is refused unreviewed."""
+    repo: FullRepo
+    issue: Positive
+    trailers: dict[Text, Name]
+    branches: dict[Text, Name]
+
+
+@with_config(CLOSED)
 class Cadence(TypedDict):
     """How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are
     the defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one
@@ -1648,6 +1662,8 @@ class HostConfigSpec(TypedDict):
     publication_patterns: NotRequired[dict[Text, Text]]
     runner: RunnerSettings
     adapters: AdapterSettings
+    #: The review list Praxis answers with verdict comments (`review_request`); unset, none is read.
+    review_requests: NotRequired[ReviewRequestSettings]
     retention: NotRequired[Retention]
     #: Inputs of the budget step, alert intake and measurement pass.
     signals: NotRequired[Annotated[Signals, AfterValidator(_signals)]]
@@ -1688,13 +1704,19 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")
     source = [config["deploy"]["source"]["repository"]] if "deploy" in config else []
-    owners = {repo.split("/")[0] for repo in [*config["routes"], config["tracker"], *source]}
+    named = [*config["routes"], config["tracker"], *source, *review_list(config)]
+    owners = {repo.split("/")[0] for repo in named}
     if owners != {config["github_app"]["owner"]}:
         raise ValueError("every routed repository, the tracker and the deploy source must belong to "
                          "the GitHub App owner")
     app_grants(config)
     if config["routes"].keys() & config.get("excluded", {}).keys():
         raise ValueError("an excluded repository has a route")
+    if (requests := config.get("review_requests")) is not None:
+        families = {str(row.get("family")) for row in config["runner"]["models"].values()}
+        if unknown := sorted({*requests["trailers"].values(), *requests["branches"].values()} - families):
+            raise ValueError("review_requests maps a writer to a family no model row has: "
+                             + ", ".join(unknown))
     for name, pattern in config.get("publication_patterns", {}).items():
         try:
             re.compile(pattern)
@@ -1729,7 +1751,7 @@ APPLY: Final[Mapping[str, str | Mapping[str, str]]] = MappingProxyType({
         "timeout_seconds": "reload", "step_seconds": "reload", "found_done_gate": "reload",
         "gate_concurrency": "reload", "gate_permit_wait_seconds": "reload", "draft_call_backstop": "reload",
         "router_context": "restart", "router": "restart", "credit": "restart"}),
-    "retention": "reload", "signals": "reload", "deploy": "restart"})
+    "review_requests": "reload", "retention": "reload", "signals": "reload", "deploy": "restart"})
 
 
 def config_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> tuple[list[str], list[str]]:
@@ -1766,6 +1788,12 @@ def alert_tracker(config: HostConfigSpec) -> str:
     return config.get("signals", {}).get("alerts", {}).get("tracker") or config["tracker"]
 
 
+def review_list(config: HostConfigSpec) -> list[str]:
+    """The review list's repository (`review_requests.repo`), or none when no list is configured."""
+    requests = config.get("review_requests")
+    return [requests["repo"]] if requests is not None else []
+
+
 def app_grants(config: HostConfigSpec) -> CredentialConfig:
     """The App credential configuration, derived once from the validated host: the push mode may
     mint only for the routed repositories, the tracker mode only for the tracker, and the deploy
@@ -1775,7 +1803,8 @@ def app_grants(config: HostConfigSpec) -> CredentialConfig:
                          "repositories": [repo.split("/")[1] for repo in config["routes"]]},
              TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
                             "repositories": list(dict.fromkeys(
-                                repo.split("/")[1] for repo in (config["tracker"], alert_tracker(config))))}}
+                                repo.split("/")[1] for repo in (config["tracker"], alert_tracker(config),
+                                                                *review_list(config))))}}
     if "deploy" in config:
         source = config["deploy"]["source"]["repository"]
         modes[DEPLOY_MODE] = {"permissions": DEPLOY_PERMISSIONS, "repositories": [source.split("/")[1]]}

@@ -140,6 +140,13 @@ pending-merge-armed-stuck:
   action: A Praxis pull request handed to auto-merge has waited 6 h. Open the oldest one and read its
     failing or missing required check; if the failure is outside the change, fix the base, then update
     its branch; if it is the change's own, close it and requeue the item for a redraft.
+praxis-review-request-waiting:
+  metric: review_request_oldest_minutes
+  above: 120
+  dedup_minutes: 120
+  action: A review request on the review list has waited over 2 h with no verdict or cancellation.
+    Read the oldest one's row in praxis.review_requests (its reason) and the slots' review_request
+    log lines; restore the review list read, the reviewer lanes' budget or route, or the runner fault named.
 merge-hold-unconfirmed:
   metric: merge_hold_unconfirmed
   above: 0
