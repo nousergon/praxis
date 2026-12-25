@@ -1459,9 +1459,12 @@ def beat(config: HostConfigSpec, cloudwatch: object | None = None,
 
 
 def protection_refusals(config: HostConfigSpec) -> list[str]:
-    """Probe each route using the same repository App grant as the landing step."""
+    """Probe each route that lands, using the same repository App grant as the landing step. A
+    `review_only` route never lands, so its branch protection is not a landing precondition."""
     refused: list[str] = []
     for repo, route in sorted(config["routes"].items()):
+        if route.get("review_only"):
+            continue
         branch = route.get("target", "main")
         try:
             transport = github.http_transport(token(config, PUSH_MODE, repo),
