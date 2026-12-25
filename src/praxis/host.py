@@ -1971,7 +1971,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             # The one step of a deploy that changes something outside the host, so the deploy section
             # lists it last and counts it in `qualify_changes`: a rehearsal leaves it out.
             config = load(path)
-            Ledger(dsn(config)).install(console_views_schema=config.get("console_views_schema"))
+            Ledger(dsn(config)).install()
             result = {"migrated": True}
         else:
             result = STEPS[args.step].run(load(path), args)

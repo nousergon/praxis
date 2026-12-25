@@ -1,6 +1,7 @@
 """One durable issue state machine; no deployment facts or model calls."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -12,7 +13,6 @@ from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
 from uuid import uuid4
 
 import psycopg2
-from psycopg2 import sql as pgsql
 from psycopg2.extras import Json, RealDictCursor
 from pydantic import ValidationError
 
@@ -31,11 +31,13 @@ from praxis.records import (
     REPLACEMENT_REFUSAL,
     RUBRIC_INCOMPLETE,
     SHA,
+    TEST_NAME,
     VISIBILITIES,
     Issue,
     Replacement,
     ReplacementRefusal,
     ReplacementRefused,
+    is_test_module,
     validated,
 )
 from praxis.sweep_day import SweepCalendar
@@ -482,22 +484,88 @@ def review_text(failure: object) -> str:
     return bounded_rounds([("", round_units(failure))])
 
 
-def reviews_text(history: object) -> str:
-    """Pure. Every failed review round of an item's current budget (since its last relabel, or a
-    recorded redesign in older history, as `REVIEW_EPOCH` counts them) with its whole findings
-    (`bounded_rounds`): the tracker's stop notice; "" for none."""
+def review_rounds(history: object) -> list[dict[str, Any]]:
+    """Pure. The evidence of every failed review round of an item's current budget (since its last
+    relabel, or a recorded redesign in older history, as `REVIEW_EPOCH` counts them), oldest first:
+    each `needs_fix` entry's evidence that carries a `review_failure`."""
     entries = cast(list[object], history) if isinstance(history, list) else []
     epoch = max((n for n, h in enumerate(entries) if _is_dict(h) and h.get("stage") == "ready"
                  and ("redesign_issue" in h or "relabelled" in h)), default=-1)
+    return [h["evidence"] for h in entries[epoch + 1:]
+            if _is_dict(h) and h.get("stage") == "needs_fix" and _is_dict(h.get("evidence"))
+            and _is_dict(h["evidence"].get("review_failure"))]
+
+
+def reviews_text(history: object) -> str:
+    """Pure. Every failed review round of an item's current budget (`review_rounds`) with its whole
+    findings (`bounded_rounds`): the tracker's stop notice; "" for none."""
     rounds: list[tuple[str, list[str]]] = []
-    for h in entries[epoch + 1:]:
-        if not (_is_dict(h) and h.get("stage") == "needs_fix" and _is_dict(h.get("evidence"))):
-            continue
-        evidence = h["evidence"]
-        if units := round_units(evidence.get("review_failure")):
+    for evidence in review_rounds(history):
+        if units := round_units(evidence["review_failure"]):
             by = f", {evidence['reviewer']}" if _nonempty_str(evidence.get("reviewer")) else ""
             rounds.append((f"Round {len(rounds) + 1}{by}:", units))
     return bounded_rounds(rounds)
+
+
+def finding_test(finding: object, issue: object) -> str | None:
+    """Pure. The regression test a review finding of item `issue` requires of the next draft: the
+    name the reviewer gave (`records.Finding.test`), else one derived from its reporting identifier
+    (`ruleId`), the item and a short hash of the finding itself (rule, locations, message, wrong
+    result), as `test_review_<id>_<issue>_<hash>`; None when it has neither. A `ruleId` is a rule,
+    not a defect: 2026-12-25 (PR #254 review), a name from it alone was shared by two findings of one
+    rule, and the second redraft passed on the first's test. Read from the stored finding, so it is
+    the same name in every later round."""
+    if not _is_dict(finding):
+        return None
+    if isinstance(given := finding.get("test"), str) and TEST_NAME.fullmatch(given):
+        return given
+    slug = re.sub(r"[^a-z0-9]+", "_", str(finding.get("ruleId") or "").lower()).strip("_")
+    if not slug:
+        return None
+    instance = json.dumps([finding.get(key) for key in ("ruleId", "locations", "message", "wrong_result")],
+                          sort_keys=True, default=str)
+    number = re.sub(r"[^0-9]", "", str(issue)) or "0"
+    return f"test_review_{slug}_{number}_{hashlib.sha256(instance.encode()).hexdigest()[:8]}"
+
+
+def finding_tests(failures: object, issue: object) -> tuple[list[str], int]:
+    """Pure. The tests item `issue`'s failed review rounds (`Claim.review_failures`, oldest first)
+    require of its next draft, in order and distinct (`finding_test`), and how many findings name
+    none: those fail open, one finding at a time, and the drafter logs their count."""
+    names: list[str] = []
+    unnamed = 0
+    for failure in cast(list[object], failures) if isinstance(failures, list) else []:
+        found = failure.get("findings") if _is_dict(failure) else None
+        for finding in cast(list[object], found) if isinstance(found, list) else []:
+            if (name := finding_test(finding, issue)) is None:
+                unnamed += 1
+            elif name not in names:
+                names.append(name)
+    return names, unnamed
+
+
+def editable(path: str, files: Sequence[str], tests: bool) -> bool:
+    """Pure. Whether a draft may change `path`: the one edit surface the draft prompt states, the
+    credit write tool enforces and the surface check refuses outside of. No declared files: any path
+    (the route's gate is the bound); else each declared file, and, when the item's review findings
+    require regression tests (`tests`, `finding_tests`), any test module (`records.is_test_module`),
+    never shared test setup such as a `conftest.py` or a fixture. 2026-12-25 (PR #254 review): an
+    issue listing only source files left a redraft no file in which to add the test its finding
+    required."""
+    return not files or path in files or (tests and is_test_module(path))
+
+
+def repeated_finding(failures: object, issue: object) -> bool:
+    """Pure. Whether a later review round of item `issue` failed on a finding whose test an earlier
+    round had already named (`finding_test`): the redraft carried that test, and review still found
+    the defect."""
+    seen: set[str] = set()
+    for failure in cast(list[object], failures) if isinstance(failures, list) else []:
+        names = set(finding_tests([failure], issue)[0])
+        if names & seen:
+            return True
+        seen |= names
+    return False
 
 
 def relabel_epoch(entries: list[object]) -> int:
@@ -652,7 +720,7 @@ REFILED: Literal["refiled"] = "refiled"
 #: Each sweep day's terminal outcomes.
 TERMINAL: tuple[TerminalStage, ...] = ("landed", FOUND_DONE, REFILED, "needs_fix")
 #: Whether a row is held by a worker that is working on it now: claimed, drafted or reviewed
-#: (`ACTIVE`). Serve's `working` count (`Ledger.in_flight`) and the `praxis.working_now` view.
+#: (`ACTIVE`). Serve's `working` count (`Ledger.in_flight`).
 WORKING = "stage IN (" + ",".join(f"'{s}'" for s in ACTIVE) + ")"
 
 
@@ -804,30 +872,8 @@ CREATE TABLE IF NOT EXISTS praxis.review_requests (
  updated_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz,
  PRIMARY KEY (repo, pull, round, head));
 """
-#: Read-only views for an operator dashboard, over this engine's rows: no write and no wake-up.
-#: They read `praxis.runs` (`telemetry.SCHEMA`), so `install` runs them after it.
-#: `working_now`: each item a worker holds now (`WORKING`). `worker` is the holding process
-#: (`claimed_by`), `model` the claiming lane, the lane of the run the claim opened (`runs.lane` for
-#: `run_id = claim_token`; the ledger's `holder` is the engine, not the lane). A reader judges a held
-#: lease past `lease_until` as not responding.
-#: `recently_finished`: the 20 items that most recently reached a `TERMINAL` stage, newest first.
-#: `finished_at` is `done_at`, which every move to landed, found_done or refiled sets, and a move to
-#: needs_fix sets on most paths; where a needs_fix move leaves it unset (a pull request the runner
-#: settled as not merged), the row's `updated_at`, the time of that move.
-VIEWS = ("""
-CREATE OR REPLACE VIEW praxis.working_now AS
-SELECT l.claimed_by AS worker, r.lane AS model, l.repo, l.issue, l.repo||'#'||l.issue AS item,
-  l.stage, l.since, l.lease_until, l.updated_at
-FROM praxis.issue_ledger l LEFT JOIN praxis.runs r ON l.claim_token<>'' AND r.run_id=l.claim_token
-WHERE l.engine='""" + ENGINE + "' AND l." + WORKING + """;
-CREATE OR REPLACE VIEW praxis.recently_finished AS
-SELECT repo, issue, repo||'#'||issue AS item, stage, coalesce(done_at,updated_at) AS finished_at
-FROM praxis.issue_ledger
-WHERE engine='""" + ENGINE + "' AND stage IN (" + ",".join(f"'{s}'" for s in TERMINAL) + """)
-ORDER BY finished_at DESC, repo, issue LIMIT 20;
-""")
-#: The console's names for the views (`Ledger.install`'s `console_views_schema`), each over its view.
-CONSOLE_VIEWS = (("praxis_working", "working_now"), ("praxis_done", "recently_finished"))
+#: Views an earlier release made, dropped on install with any view over them (a console alias).
+RETIRED_VIEWS = "DROP VIEW IF EXISTS praxis.working_now, praxis.recently_finished CASCADE;"
 
 
 class LostLease(RuntimeError):
@@ -925,24 +971,12 @@ class Ledger:
 
     _execute = execute
 
-    def install(self, *, console_views_schema: str | None = None) -> None:
-        """Add columns only; preserve existing stages, rows, leases and callers. With
-        `console_views_schema` (`records.HostConfigSpec`), also expose the read-only views in that
-        existing schema, as `praxis_working` and `praxis_done`; a schema that does not exist is
-        refused by name, never created."""
+    def install(self) -> None:
+        """Add columns only; preserve existing stages, rows, leases and callers."""
         self._execute(SCHEMA)
         from praxis.telemetry import SCHEMA as telemetry_schema
         self._execute(telemetry_schema)
-        self._execute(VIEWS)
-        if console_views_schema is None:
-            return
-        with self._cursor() as cur:
-            cur.execute("SELECT 1 FROM pg_namespace WHERE nspname=%s", (console_views_schema,))
-            if cur.fetchone() is None:
-                raise ValueError(f"console_views_schema: schema {console_views_schema} does not exist")
-            for name, source in CONSOLE_VIEWS:
-                cur.execute(pgsql.SQL("CREATE OR REPLACE VIEW {}.{} AS SELECT * FROM praxis.{}").format(
-                    pgsql.Identifier(console_views_schema), pgsql.Identifier(name), pgsql.Identifier(source)))
+        self._execute(RETIRED_VIEWS)
 
     def record_run(self, claim: Claim, *, lane: str, step: str, reason: str = "",
                    terminal: bool = False, reviewer: str = "", family: str = "",
@@ -2151,8 +2185,8 @@ class Ledger:
         """Sweep-day outcomes for claims made by this engine, never draft counts as output."""
         start, end = self.calendar.bounds(day)
         rows = self._execute("""
-            SELECT l.repo||'#'||l.issue item,coalesce(r.lane,'unknown') drafter,stage,chain_error,history,
-                   specification->'adopt'->>'author_family' author_family
+            SELECT l.repo||'#'||l.issue item,l.issue,coalesce(r.lane,'unknown') drafter,stage,chain_error,
+                   history, specification->'adopt'->>'author_family' author_family
             FROM praxis.issue_ledger l LEFT JOIN praxis.runs r ON r.run_id=l.claim_token
             WHERE engine=%s AND EXISTS (
               SELECT 1 FROM jsonb_array_elements(history) h
@@ -2183,6 +2217,9 @@ class Ledger:
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
               AND h->>'stage'='needs_fix' AND h->'evidence' ? 'gate_refusal'""", (ENGINE, start, end))
         result["gate_refusals"] = dict(Counter(validated(GATE_REFUSAL, row["code"]) for row in refusals))
+        # Items whose later review round failed on a finding an earlier round had named a test for.
+        result["repeated_review_findings"] = sum(repeated_finding(
+            [e["review_failure"] for e in review_rounds(r["history"])], r["issue"]) for r in rows)
         result[REVIEW_EXHAUSTED] = self._execute("""
             SELECT count(*) AS n FROM praxis.issue_ledger, jsonb_array_elements(history) h
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s

@@ -1276,11 +1276,6 @@
     "commit_identity": {
       "$ref": "#/$defs/CommitIdentity"
     },
-    "console_views_schema": {
-      "pattern": "^[a-z_][a-z0-9_]{0,62}(?![\\s\\S])",
-      "title": "Console Views Schema",
-      "type": "string"
-    },
     "deploy": {
       "additionalProperties": true,
       "title": "Deploy",
