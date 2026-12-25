@@ -107,7 +107,8 @@ POLICY = "shell_environment_policy"
 
 
 def _config_values(argv: Sequence[str]) -> list[str]:
-    """An agent command's `-c`/`--config` values in order (`-c V`, `-cV`, `--config V`, `--config=V`)."""
+    """An agent command's `-c`/`--config` values in order (`-c V`, `-cV`, `-c=V`, `--config V`,
+    `--config=V`)."""
     values: list[str] = []
     taking = False
     for arg in argv:
@@ -116,7 +117,7 @@ def _config_values(argv: Sequence[str]) -> list[str]:
         elif arg.startswith("--config="):
             values.append(arg.removeprefix("--config="))
         elif arg.startswith("-c") and arg != "-c":
-            values.append(arg[2:])
+            values.append(arg[2:].removeprefix("="))
         taking = arg in ("-c", "--config")
     return values
 
@@ -213,6 +214,7 @@ def check(name: str, spec: object, scope: LaneScope | None = None) -> dict[str, 
         "reasoning_effort" in spec,
         meter == "spend" and "daily_usd" in spec and (not isinstance(daily, (int, float))
                                                       or type(daily) not in (int, float) or daily <= 0),
+        meter == "prepaid" and transport != "chat",  # Only a chat call reads a refusal for payment.
         "uncapped_until" in spec and (meter != "spend" or not aware(spec["uncapped_until"])),
     ]
     if any(problems):

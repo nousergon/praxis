@@ -31,7 +31,7 @@ from pydantic import ValidationError
 
 from praxis import github, sandbox
 from praxis.chat import MAX_BODY_BYTES, ChatClient, Router, router_key
-from praxis.credit import CreditClient, CreditClosed
+from praxis.credit import CreditClient, CreditClosed, PaymentRefused
 from praxis.credit_tools import CALL_BACKSTOP, DEADLINE, GateBusy, SpendShareClosed, StepTimes
 from praxis.gate import run_record
 from praxis.github import (
@@ -2043,7 +2043,7 @@ class GitAdapters:
         except RouteUnavailable as exc:
             # The runner's, never the draft's: the next reviewer is asked (`run.Runner.review`).
             return Refused(code="route_unavailable", detail=failure_tail(str(exc))), usage, model
-        except CreditClosed as exc:
+        except PaymentRefused as exc:
             # Refused for payment, as a draft's call is (`draft`): the reviewer lane's budget stop,
             # never a fault; the next reviewer is asked (`run.Runner.review`).
             return Refused(code="credit_closed", detail=failure_tail(str(exc))), usage, model

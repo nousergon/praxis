@@ -147,9 +147,10 @@ REVIEW_FAULT_LIMIT = 3
 #: each retry waits out a setup hold (`process.PAUSES`), so it parks only after hours of outage.
 HOST_FAULT_LIMIT = 12
 #: How long admission passes a model over after its provider refused a call for payment
-#: (`credit.CreditClosed`, at a draft or a review; `Ledger.credit_closed`). A prepaid balance gives
-#: no other signal that it was topped up, so the next call after the rest is the probe: a refused
-#: call costs nothing, and an item the rest lets through keeps its pushed draft for the review.
+#: (`credit.PaymentRefused`, at a draft or a review; `Ledger.payment_refused`). A prepaid balance
+#: gives no other signal that it was topped up, so the next call after the rest is the probe: a
+#: refused call costs nothing, and an item the rest lets through keeps its pushed draft for the
+#: review. One with no pushed draft to keep is counted instead (`Runner.review`).
 CREDIT_REST = timedelta(hours=1)
 
 
@@ -880,7 +881,7 @@ class Runner:
         raw_credit = budget.get("credit")
         credits_map: dict[str, Any] = raw_credit if _is_dict(raw_credit) else {}
         result: dict[str, str | None] = {}
-        closed = self.ledger.credit_closed(["praxis-" + name for name in names], now - CREDIT_REST)
+        closed = self.ledger.payment_refused(["praxis-" + name for name in names], now - CREDIT_REST)
         for name in names:
             spec = self.models[name]
             meter = models.get(spec["meter_key"])
@@ -1060,10 +1061,12 @@ class Runner:
         # No valid verdict: never a round. The claim boundary holds the item uncounted to review this
         # head again, or parks it once REVIEW_FAULT_LIMIT steps in a row gave none, or HOST_FAULT_LIMIT
         # in a row found the host unable to reproduce.
-        budget = bool(closed) and closed == len(failures)
-        unavailable = (ReviewCreditClosed if budget else ReviewUnavailable)(failures, invalid, refuted)
         head, prior = payload.get("head"), claim.review_retry or {}
         was_pushed = bool(payload.get("branch")) and head != payload.get("base")
+        # With no pushed draft to keep (an agent job, an issue found done) each uncounted stop would buy
+        # a new one, without end: that step counts.
+        budget = was_pushed and bool(closed) and closed == len(failures)
+        unavailable = (ReviewCreditClosed if budget else ReviewUnavailable)(failures, invalid, refuted)
         pushed = pushed_draft(payload) | {"family": self.draft_family} if was_pushed else {}
         def prior_count(key: str) -> int:
             value = prior.get(key) if prior.get("head") == head else 0
@@ -1383,6 +1386,12 @@ class Runner:
             payload["review_retry"] = retry
             self.draft_family = str(retry.get("family"))
             reviewers = [r for r in reviewers if self.models[r]["family"] != self.draft_family]
+            if not reviewers and any(
+                    self.models[r]["family"] != self.draft_family
+                    and claim.visibility in self.models[r]["visibility"] for r in self.reviewers):
+                # Admission paired this lane with a reviewer of its own draft; the kept draft is another
+                # family's. Nobody was asked, so it is no review fault: it waits for its reviewer.
+                return self.budget_stop(claim, "no reviewer of the kept draft may run now", retry)
         started = time.monotonic()
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started

@@ -16,7 +16,7 @@ from decimal import ROUND_CEILING, Decimal
 from http import HTTPStatus
 from typing import Any, TypeGuard
 
-from praxis.credit import CreditClosed, loopback, read
+from praxis.credit import PaymentRefused, loopback, read
 from praxis.process import RouteUnavailable, provider_unavailable
 from praxis.telemetry import receipt
 
@@ -140,8 +140,9 @@ def route_config(route: dict[str, Any], provider: str, thinking: str | None = No
     if _is_number(written) and written > 0:
         rates["cache_write"] = Decimal(str(written))
     fields = thinking_fields(route, thinking)
-    if route.get("supports_prompt_caching") is True:
-        # A model that caches only when asked: each turn of a tool loop reads the one before it.
+    if route.get("supports_prompt_caching") is True and "cache_write" in rates:
+        # A model that caches only when asked: each turn of a tool loop reads the one before it. Never
+        # asked without a price for the write: the call would be paid for and its answer dropped.
         fields["cache_control"] = {"type": "ephemeral"}
     raw_capabilities = route.get("capabilities")
     capabilities: dict[str, Any] = raw_capabilities if _is_dict(raw_capabilities) else {}
@@ -338,8 +339,8 @@ class ChatClient:
                         self.route["url"], method="POST", data=data, headers=headers), timeout)
                 except urllib.error.HTTPError as exc:
                     if credit_spent(exc):
-                        raise CreditClosed(f"HTTP {exc.code}: the provider refused the call for payment, "
-                                           "billing unknown") from None
+                        raise PaymentRefused(f"HTTP {exc.code}: the provider refused the call for payment, "
+                                             "billing unknown") from None
                     if provider_unavailable(exc.code):
                         raise RouteUnavailable(f"model route unavailable: HTTP {exc.code}") from None
                     raise

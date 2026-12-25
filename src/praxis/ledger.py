@@ -2244,16 +2244,16 @@ class Ledger:
                                  uncapped_until=uncapped_until)
         return verdict
 
-    def credit_closed(self, sources: list[str], since: datetime) -> dict[str, str]:
+    def payment_refused(self, sources: list[str], since: datetime) -> dict[str, str]:
         """Each call source in `sources` whose newest call since `since` its provider refused for
-        payment (`credit.CreditClosed`, the receipt's error), with when: the one record admission
+        payment (`credit.PaymentRefused`, the receipt's error), with when: the one record admission
         passes a closed model over by (`run.Runner.refusals`), whichever step's call it was. A
         newer call of the source, answered or not, reopens it."""
         rows = self._execute("""SELECT DISTINCT ON (callsite) callsite, started_at, error_type
             FROM nousergon.llm_trace_v1 WHERE callsite=ANY(%s) AND started_at>=%s
             ORDER BY callsite, started_at DESC""", (sources, since))
         return {str(row["callsite"]): row["started_at"].isoformat() for row in rows
-                if row["error_type"] == "CreditClosed"}
+                if row["error_type"] == "PaymentRefused"}
 
     def release(self, token: str) -> None:
         """Drop a claim's spend hold once its step's receipts are recorded, or the step failed."""

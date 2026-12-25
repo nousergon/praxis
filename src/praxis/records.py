@@ -437,7 +437,7 @@ class ReviewVerdict(BaseModel):
 #: the whole verdict is none and another reviewer decides. A reproduction the landing gate's sandbox
 #: could not run is the runner's (`reproduction_could_not_run`: the item is held uncounted).
 #: The runner counts each (`invalid_verdicts`), except a reviewer refused for payment
-#: (`credit_closed`, `credit.CreditClosed`): that is its lane's budget stop, never a fault
+#: (`credit_closed`, `credit.PaymentRefused`): that is its lane's budget stop, never a fault
 #: (`run.Runner.review`).
 VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head",
                          "route_unavailable", "refuted", "reproduction_could_not_run", "credit_closed"]

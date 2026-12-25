@@ -8,6 +8,8 @@ import socket
 import sys
 import urllib.error
 import urllib.request
+import uuid
+from datetime import UTC, datetime
 from email.message import Message
 from http import HTTPStatus
 from pathlib import Path
@@ -18,19 +20,19 @@ import pytest
 from adapter_support import Repository, git, payload
 from adapter_support import repository as repository
 from test_adapters_draft import Replay
-from test_runner import MODELS, Adapters
+from test_runner import HEAD, MODELS, Adapters, JobAdapters, stop_for_an_agent
 from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import RESOLVER_CREDENTIAL_ENV, RESOLVER_URL_ENV, GitAdapters
 from praxis.chat import CREDIT_EXHAUSTED, ROUTED, ChatClient, router_key
-from praxis.credit import CreditClosed
+from praxis.credit import CreditClosed, PaymentRefused
 from praxis.ledger import RUNNER_FAILED, Ledger
 from praxis.models import table
 from praxis.process import CommandFailed, RouteUnavailable, runner_fault
 from praxis.records import Refused
 from praxis.run import CREDIT_REST, REVIEW_FAULT_LIMIT, Runner
-from praxis.telemetry import drain
+from praxis.telemetry import drain, record_call
 
 #: The operator's router address and credential name, as its configuration names them.
 BASE = "https://router.example.test:8443"
@@ -314,6 +316,85 @@ def test_a_prepaid_reviewer_whose_balance_is_spent_is_a_budget_stop_never_a_revi
     assert not claim.runner_faults and claim.review_retry is not None and claim.review_retry["faults"] == 0
 
 
+def refused_call(ledger: Ledger, lane: str, error: type[CreditClosed]) -> None:
+    """The receipt of a call of `lane` that ended with `error`."""
+    record_call(ledger, {"call_id": uuid.uuid4().hex, "run_id": "r", "source": "praxis-" + lane,
+                         "started_at": datetime.now(UTC).isoformat(), "family": "x", "status": "failed",
+                         "error_type": error.__name__})
+
+
+def test_a_credit_proxy_that_restarted_never_rests_its_lane_for_an_hour(ledger: Ledger) -> None:
+    """The credit proxy answers for its lane at every pass, so a call it refused while it restarted says
+    nothing about the next: only a provider's refusal for payment rests a lane."""
+    ledger.admit(issue(complexity="low"))
+    runner = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, admission=READY,
+                    drafters=["claude-api"])
+    now, budget = datetime.now(UTC), {"credit": {"claude-api": {"allowed": True}}}
+    refused_call(ledger, "claude-api", CreditClosed)
+    assert runner.refusals(budget, now, ["claude-api"]) == {"claude-api": None}
+    refused_call(ledger, "claude-api", PaymentRefused)
+    assert "for payment" in str(runner.refusals(budget, datetime.now(UTC), ["claude-api"])["claude-api"])
+
+
+def test_an_agent_job_whose_reviewer_has_no_credit_is_not_drafted_without_end(ledger: Ledger) -> None:
+    """A proposal has no pushed draft to keep, so every uncounted budget stop bought a new draft."""
+    class Spent(JobAdapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if step != "review":
+                return super().invoke(step, payload)
+            refused_call(ledger, "claude-api", PaymentRefused)
+            return {"head": payload["head"], "family": "anthropic",
+                    "invalid_verdict": {"code": "credit_closed", "detail": "HTTP 400"}}
+
+    stop_for_an_agent(ledger)
+    ledger.execute("UPDATE praxis.issue_ledger SET stage='withdrawn' WHERE issue=2")
+    adapters = Spent()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=MODELS, drafters=["codex"], agents=["codex"],
+                    admission=READY)
+    for _ in range(3 * REVIEW_FAULT_LIMIT):
+        runner.once()
+        ledger.execute("UPDATE nousergon.llm_trace_v1 SET started_at=started_at-%s", (CREDIT_REST,))
+    assert adapters.effects.count("draft") == REVIEW_FAULT_LIMIT
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "needs_fix" and row["reason"].startswith("review could not produce a verdict")
+
+
+def test_a_kept_draft_waits_for_its_only_reviewer_and_is_never_parked_for_want_of_one(ledger: Ledger) -> None:
+    """The kept draft of one family, claimed by another lane while its reviewer rests: nobody was asked,
+    yet three such claims parked the item for a person."""
+    models = table({"codex": MODELS["codex"], "claude": MODELS["claude-api"],
+                    "deep": {**MODELS["claude-api"], "family": "deepseek"}})
+    codex_open = False
+
+    class Spent(Adapters):
+        def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
+            result = super().invoke(step, payload)
+            if step == "budget":
+                result["credit"] = {"claude": {"allowed": True}, "deep": {"allowed": True}}
+                if not codex_open:
+                    result["models"]["draft"] = {}
+            elif step == "draft":
+                kept: dict[str, Any] = payload.get("review_retry") or {}
+                result["family"] = kept.get("family") or payload["draft_family"]
+            elif step == "review":
+                refused_call(ledger, "claude", PaymentRefused)
+                return {"head": HEAD, "family": "anthropic",
+                        "invalid_verdict": {"code": "credit_closed", "detail": "HTTP 400"}}
+            return result
+
+    ledger.admit(issue(complexity="mid"))
+    adapters = Spent()
+    runner = Runner(ledger, adapters, lease_seconds=60, models=models, drafters=["codex", "deep"],
+                    reviewers=["codex", "claude", "deep"], admission=READY)
+    assert runner.once() == "budget_stop"
+    codex_open = True
+    for _ in range(REVIEW_FAULT_LIMIT + 1):
+        assert runner.once() == "budget_stop"
+    row = ledger.get("example/project", 1)
+    assert (row["stage"], row["reason"]) == ("ready", "no reviewer of the kept draft may run now")
+    assert row["history"][-1]["review_retry"]["faults"] == 0 and adapters.effects.count("review") == 1
+
+
 def test_a_model_that_caches_on_request_is_asked_priced_and_answers_by_the_forced_tool(
     repository: Repository, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -336,8 +417,10 @@ def test_a_model_that_caches_on_request_is_asked_priced_and_answers_by_the_force
     assert client.cost(usage) == pytest.approx((100 * 2.0 + 500 * 2.5 + 400 * 0.5 + 100 * 8.0) / 1e6)
     assert client.bound_usd(0) == pytest.approx((8192 * 2.5 + client.max_tokens * 8.0) / 1e6, abs=1e-6)
     routed(adapter, monkeypatch, {**route, "cache_pricing": ROUTE["cache_pricing"]})
+    unpriced = cast(ChatClient, adapter.client(LANE))
+    assert "cache_control" not in unpriced.route["fields"]  # Never asked for what cannot be priced.
     with pytest.raises(ValueError, match="no registry price"):
-        cast(ChatClient, adapter.client(LANE)).cost(usage)
+        unpriced.cost(usage)
 
 
 def test_the_loopback_router_gets_its_own_key_and_the_edge_the_credential(

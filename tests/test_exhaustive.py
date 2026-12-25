@@ -52,7 +52,7 @@ def test_runner_refusals_rejects_unknown_meter() -> None:
         },
     }
     class NoClosedCredit(Ledger):
-        def credit_closed(self, sources: list[str], since: datetime) -> dict[str, str]:
+        def payment_refused(self, sources: list[str], since: datetime) -> dict[str, str]:
             return {}
 
     runner = Runner(NoClosedCredit("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models,

@@ -106,6 +106,12 @@ class CreditClosed(Refusal):
     A draft returns to ready and the lane idles. A provider refusal leaves billing unknown."""
 
 
+class PaymentRefused(CreditClosed):
+    """The provider itself refused a call for payment. Nothing else says when the balance is topped
+    up, so admission rests the lane on its receipt (`Ledger.payment_refused`). A plain `CreditClosed`
+    never does: its proxy answers for the lane at every pass."""
+
+
 class CreditClient:
     """A thin caller of the router's credit Messages call (`krepis.router messages`).
 
