@@ -636,9 +636,9 @@ def token(config: HostConfigSpec, mode: str, repo: str) -> str:
     return mode_token(app_grants(config), mode, repo.split("/")[1])
 
 
-def tracker_transport(config: HostConfigSpec) -> github.Transport:
-    """A tracker-mode transport for the host's tracker."""
-    return github.http_transport(token(config, TRACKER_MODE, config["tracker"]),
+def tracker_transport(config: HostConfigSpec, repo: str | None = None) -> github.Transport:
+    """A tracker-mode transport for the host's tracker, or for `repo` (the review list's own)."""
+    return github.http_transport(token(config, TRACKER_MODE, repo or config["tracker"]),
                                  api=config.get("github_api", github.API))
 
 
