@@ -1012,7 +1012,7 @@ def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes
     request awaits GitHub that serve cannot read on GitHub alone (here no GitHub answers), serve
     passes every `IN_FLIGHT_SECONDS` and wakes a slot, whose pass reads it (`Runner.reconcile`); the
     red check is needs_fix, for the next pass to requeue."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=5)  # the serve loop rests five simulated seconds
     red_at = clock.now + 300  # the checks go red five simulated minutes in
     read: list[tuple[float, str]] = []
@@ -1028,7 +1028,7 @@ def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes
     passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=540, slot=slot_pass)
     first_red = next(at for at, state in read if state == "checks_red")
     assert first_red - red_at <= host.IN_FLIGHT_SECONDS + clock.step
-    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+    assert ledger.get("tracker", 1)["stage"] == "needs_fix"
     between = [at for at, steps in passes if not steps]
     limit = host.IN_FLIGHT_SECONDS + clock.step  # a pass falls due between two rests
     assert between and all(later - earlier <= limit for earlier, later in itertools.pairwise(
@@ -1160,7 +1160,7 @@ def test_a_waiting_pull_request_that_did_not_change_makes_no_ledger_call(
     """2026-12-24: a pull request held for a person's approval kept serve passing every 90 seconds,
     each pass reading the ledger and waking slots. Once a slot has read it, serve looks at GitHub
     alone, backing off toward the idle tick, and opens no ledger connection while it is unchanged."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=10)
     rests: list[tuple[float, bool, frozenset[str], int]] = []
     passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=3 * host.TICK_SECONDS,
@@ -1177,7 +1177,7 @@ def test_a_merged_waiting_pull_request_wakes_one_slot(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
     """When GitHub shows the waiting pull request changed, serve's next pass reads the ledger and
     wakes exactly one of the idle slots, whose pass settles it (`Runner.reconcile`)."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=10)
     merged_at = clock.now + 700
     woken: list[float] = []
@@ -1195,7 +1195,7 @@ def test_a_pr_ejected_from_the_merge_queue_wakes_a_slot_while_quiet(
     """A pull request removed from the merge queue stays open with the same head, mergeability and
     checks; only the queue timeline a settle grades (`github.pull_state`) shows it. The look at rest
     reads the same signal, and the change, found on an idle tick here, wakes one slot, not every."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=10)
     ejected_at = clock.now + 1400  # the next look is the idle tick at the grid boundary
     woken: list[float] = []
@@ -1224,7 +1224,7 @@ def test_a_wake_whose_reconcile_fails_is_retried_by_the_next_quiet_poll(
     """A wake does not settle a pull request: the woken slot's read can fail (a 502) and leave the
     row waiting unread. Until the ledger shows it answered, serve does not rest; each later pass
     wakes a slot again, backing off, and the rest begins once a read is answered."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=10)
     answers_at = clock.now + 300
     woken: list[float] = []
@@ -1258,7 +1258,7 @@ def test_a_pass_that_read_before_an_ejection_never_acknowledges_the_wake_for_it(
     pending_merge. A wake is numbered (`Ledger.request_settle`): the deduplication never skips a row
     asked for since its last read began, and only a read that began under the wake answers it, so
     the ejection is settled whether the woken read answers or fails once and serve wakes again."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=10)
     ejected_at = clock.now + 600
     stale_started, stale_release = threading.Event(), threading.Event()
@@ -1270,7 +1270,7 @@ def test_a_pass_that_read_before_an_ejection_never_acknowledges_the_wake_for_it(
         stale_release.wait(30)
         return {"state": "open"}
 
-    def flight() -> dict[str, Any]:
+    def flight(tracker_key: str | None = None) -> dict[str, Any]:
         # The ledger pass that sees the ejection: a slower slot pass has already begun its read.
         if clock.time() >= ejected_at and not stale:
             # The last read is past the deduplication window, so the slower pass reads GitHub.
@@ -1280,7 +1280,7 @@ def test_a_pass_that_read_before_an_ejection_never_acknowledges_the_wake_for_it(
                                           kwargs={"read_again_seconds": run.READ_AGAIN_SECONDS}))
             stale[0].start()
             stale_started.wait(30)  # asserted below: a raise here is only the tick's failed step
-        return in_flight()
+        return in_flight(tracker_key)
 
     failed: list[float] = []
 
@@ -1354,7 +1354,7 @@ def test_passes_back_off_while_only_pull_requests_await(tmp_path: Path) -> None:
 def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger) -> None:
     """Serve wakes every slot when work arrives, and each slot's pass reads; without a shared read stamp
     each woken slot read every pending pull request, multiplying GitHub calls by the slot count."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     reads: list[int] = []
 
     def inspect(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -1368,11 +1368,11 @@ def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger)
         to_jsonb(now() - make_interval(secs => %s)))""", (run.READ_AGAIN_SECONDS + 1,))
     ledger.settle_merges(inspect, read_again_seconds=run.READ_AGAIN_SECONDS)
     assert reads == [7, 7]
-    flight = ledger.in_flight()
+    flight = ledger.in_flight("tracker")
     (*row, answered), = flight.pop("pulls")
     # No settle requested; no heartbeat writer here, so the run at pending_merge still owes its ending.
     assert flight == {"working": 0, "awaiting_github": 1, "endings": 1} and answered == 0
-    assert row == ["example/project", 1, "example/project", 7, "a" * 40]
+    assert row == ["tracker", 1, "example/project", 7, "a" * 40]
 
 
 def test_an_idle_slot_rests_until_woken_and_a_failed_pass_does_not_end_it() -> None:
