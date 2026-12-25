@@ -1617,11 +1617,6 @@ class HostConfigSpec(TypedDict):
     #: for a person because its change is on a red line (`github.ask_person`), and never removes.
     #: Unset, no label is put on.
     ask_label: NotRequired[Text]
-    #: An existing schema in the ledger database where `migrate` exposes the ledger's read-only
-    #: dashboard views as `praxis_working` and `praxis_done` (`ledger.CONSOLE_VIEWS`). A plain,
-    #: lowercase SQL identifier; unset, none are made.
-    console_views_schema: NotRequired[Annotated[str, _Pattern(r"^[a-z_][a-z0-9_]{0,62}" + END,
-                                                              "a plain lowercase SQL identifier")]]
     #: The SSM parameter that holds the ledger DSN: its name, never its value.
     dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
     #: The GitHub App identity. Its grants are derived (`app_grants`), never written.
@@ -1721,7 +1716,7 @@ HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
 #: key of `HostConfigSpec` here, so a new key must choose.
 APPLY: Final[Mapping[str, str | Mapping[str, str]]] = MappingProxyType({
     "state_root": "restart", "region": "restart", "tracker": "restart", "github_api": "restart",
-    "ask_label": "reload", "console_views_schema": "restart", "dsn_parameter": "restart",
+    "ask_label": "reload", "dsn_parameter": "restart",
     "github_app": "restart", "commit_identity": "restart", "heartbeat_destination": "restart",
     "heartbeat_metric": "restart", "intake": "reload", "cadence": "reload", "interfaces": "restart",
     "routes": "restart", "excluded": "reload", "publication_patterns": "reload",
