@@ -757,6 +757,24 @@ def test_an_issue_whose_acceptance_needs_a_production_change_is_refused(
     assert code == "issue_acceptance_outside_pull_request" and acceptance.splitlines()[-1] in reason
 
 
+@pytest.mark.reason("issue_acceptance_outside_pull_request")
+@pytest.mark.parametrize("acceptance", [
+    "**Works as described.**\n\nDone when the next scheduled run records a row.",
+    "**Works as described.**\n\nDone after merge, when the nightly job writes the report.",
+    "- Works.\n\n### Verification\n\nThe dashboard shows the figure in production.",
+])
+def test_a_bold_line_inside_the_acceptance_does_not_hide_an_after_merge_line_from_intake(
+    config: intake.Config, ledger: Ledger, acceptance: str,
+) -> None:
+    """Review of praxis PR 255: the check cut the Acceptance at its first bold line or heading, so a
+    Done line after one was admitted, though a reviewer must answer it and no draft can meet it. The
+    whole section `_sections` returns is read."""
+    body = BODY.replace("Works as described.", acceptance)
+    assert run(config, ledger, listing(ready(body=body)))["issue_acceptance_outside_pull_request"] == 1
+    code, reason = refusal(ledger)
+    assert code == "issue_acceptance_outside_pull_request" and acceptance.splitlines()[-1] in reason
+
+
 @pytest.mark.parametrize("acceptance", [
     "`pytest -q` passes.\n\n### Implementation\n- `src/app.py`: rerun the test after the production change.",
     "Works as described.\n\nDone means the production code returns the row.",

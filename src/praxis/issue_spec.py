@@ -218,11 +218,10 @@ def _declared(acceptance: Sequence[str]) -> str:
 
 
 def named_tests(acceptance: Sequence[str], checks: Sequence[str] = ()) -> list[str]:
-    """Distinct test names declared in Acceptance, before its first subheading, then those the Checks
-    name as a pytest node (`<module>.py::<test>`), in order."""
-    accepted = _metadata_text(acceptance[0]) if acceptance else ""
-    if nested := NEXT_HEADING.search(accepted):
-        accepted = accepted[:nested.start()]
+    """Distinct test names the declared Acceptance names (`_declared`, the whole section a reviewer
+    answers, outside code blocks), then those the Checks name as a pytest node
+    (`<module>.py::<test>`), in order."""
+    accepted = _metadata_text(_declared(acceptance))
     nodes = " ".join(node for check in checks for node in PYTEST_NODE.findall(check))
     return list(dict.fromkeys(NAMED_TEST.findall(accepted) + NAMED_TEST.findall(nodes)))
 
@@ -378,14 +377,12 @@ def cited_paths(body: str) -> list[str]:
 
 def acceptance_outside_pull_request(body: str) -> str | None:
     """The first acceptance line that needs something outside the pull request (`OUTSIDE_PULL_REQUEST`),
-    or None. Read are the Acceptance section's own lines, up to its first subheading (a nested
-    `### Implementation` says how, not what is accepted), and every line saying what done means or
-    when it is done, that line alone; background prose may talk about production without making it
-    the result."""
+    or None. Read are the lines of the declared Acceptance (`_declared`, the whole section a reviewer
+    answers line by line, so no heading or bold line inside it hides one), and every line of the
+    context saying what done means or when it is done, that line alone; background prose may talk
+    about production without making it the result."""
     prepared, context = _sections(body)
-    accepted = _metadata_text(prepared.get("Acceptance", ""))
-    if nested := NEXT_HEADING.search(accepted):
-        accepted = accepted[:nested.start()]
+    accepted = _metadata_text(_declared([prepared.get("Acceptance", "")]))
     lines = [*_lines(accepted),
              *(line for line in _lines(_metadata_text("".join(context))) if DONE_LINE.search(line))]
     return next((line for line in lines if OUTSIDE_PULL_REQUEST.search(line)), None)

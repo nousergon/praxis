@@ -12,8 +12,9 @@ DEFAULT_CHECKS = ["gate --base {base}"]
 
 @pytest.mark.parametrize(("acceptance", "expected"), [
     (["Done when `pytest -q tests/test_host_release.py` passes with test_a_slow_start_is_kept "
-      "and tests/test_x.py::test_y passing.\n### Implementation\n- mention test_not_named"],
-     ["test_a_slow_start_is_kept", "test_y"]),
+      "and tests/test_x.py::test_y passing.\n### Implementation\n- add test_in_implementation"
+      "\n### Required base files\n- `tests/test_not_named.py` test_not_named"],
+     ["test_a_slow_start_is_kept", "test_y", "test_in_implementation"]),
     (["test_x.py tests/test_x.py test_folder/thing.py"], []),
     (["test_first test_second test_first", "Issue context:\ntest_not_named"],
      ["test_first", "test_second"]),
@@ -83,6 +84,15 @@ def test_a_markdown_acceptance_ends_only_at_a_top_level_heading_at_or_above_its_
     section ends only at a top-level heading at or above its own level, or one opened by a bold label
     at the next field label (`_acceptance_end`)."""
     assert _reviewed(MARKDOWN.format(acceptance)) == expected
+
+
+def test_a_test_named_after_a_bold_line_inside_the_acceptance_is_collected() -> None:
+    """Review of praxis PR 255: `named_tests` cut the Acceptance at its first bold line or heading,
+    so a test the section named after one was never required of the draft, though a reviewer answers
+    that line. Every reader takes the one section `_sections` returns."""
+    row = issue_spec.specification(MARKDOWN.format("## Acceptance\n\n**Works.**\n\n- test_after_bold passes"),
+                                   1, tracker_key=TRACKER, target=APP)
+    assert issue_spec.named_tests(row.acceptance) == ["test_after_bold"]
 
 
 def test_a_test_only_the_checks_name_is_one_the_draft_must_hold() -> None:
