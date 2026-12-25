@@ -2197,6 +2197,30 @@ def test_startup_refuses_a_route_whose_classic_protection_the_app_cannot_read(
         host.serve(path)
 
 
+def test_a_review_only_route_without_required_checks_does_not_stop_startup(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `review_only` route never lands, so a repository with no required status checks must not
+    refuse the whole host (and stop every other route) at startup or in `qualify`."""
+    routes = {**cast(dict[str, object], CONFIG["routes"]),
+              "example/reviewed": {"public": True, "review_only": True, "gate": {"steps": ["publication"]}}}
+    path = write(tmp_path, {**CONFIG, "routes": routes})
+    probed: list[str] = []
+
+    def token(config: host.HostConfigSpec, mode: str, repo: str) -> str:
+        probed.append(repo)
+        return "test-token"
+
+    monkeypatch.setattr(host, "token", token)
+    monkeypatch.setattr(host.github, "http_transport", lambda token, api: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+
+    def required_checks(transport: object, repo: str, branch: str) -> list[str]:
+        return [] if repo == "example/reviewed" else ["ci"]
+
+    monkeypatch.setattr(host.github, "required_checks", required_checks)
+    assert host.protection_refusals(host.load(path)) == []
+    assert "example/reviewed" not in probed
+
+
 def release_venv(root: Path, name: str) -> Path:
     """A release virtualenv whose scripts hold the GitHub App credential helper."""
     scripts = root / "venvs" / name / "bin"

@@ -752,18 +752,20 @@ def intake_drafters(config: HostConfigSpec, now: datetime, *,
 def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake.Config:
     settings = config["intake"]
     frozen = settings.get("frozen_list")
+    drafted = records.drafted(config["routes"])
     return intake.Config(
         tracker=config["tracker"], tracker_key=issue_spec.tracker_key(config["tracker"]),
-        checkouts={repo: checkout_path(config, repo) for repo in config["routes"]},
+        checkouts={repo: checkout_path(config, repo) for repo in drafted},
         stale_after=timedelta(hours=settings["stale_after_hours"]),
         ready_label=settings["ready_label"], urgent_labels=tuple(settings.get("urgent_labels", ())),
         priority_labels=tuple(settings["priority_labels"]), unpushable=tuple(settings.get("unpushable", ())),
         excluded_targets=frozenset(config.get("excluded", {})),
+        review_only_targets=frozenset(config["routes"].keys() - set(drafted)),
         frozen_list=Path(frozen) if frozen else None,
         frozen_adoption_note=settings.get("frozen_adoption_note", ""),
         max_issue_size=settings.get("max_issue_size", intake.DEFAULT_MAX_ISSUE_SIZE),
-        base_refs={repo: f"refs/remotes/origin/{route.get('base', 'main')}"
-                   for repo, route in config["routes"].items()}, classify=classify,
+        base_refs={repo: f"refs/remotes/origin/{config['routes'][repo].get('base', 'main')}"
+                   for repo in drafted}, classify=classify,
         claimable=intake_drafters(config, datetime.now(UTC), reviewed=True),
         drafters=intake_drafters(config, datetime.now(UTC), reviewed=False),
         generated_files=config["runner"].get("issue_spec", {}).get("generated_files", {}),
@@ -783,7 +785,7 @@ def issue_check(config: HostConfigSpec, body: str, *, title: str, labels: Sequen
     with tempfile.TemporaryDirectory() as scratch:
         settings = intake_config(config, classify)
         settings = replace(settings, checkouts={repo: Path(scratch, repo.split("/")[1])
-                                                for repo in config["routes"]})
+                                                for repo in settings.checkouts})
         named = issue_spec.repo_lines(body, repo_org=settings.repo_org)
         for repo, path in settings.checkouts.items():
             if named == {path.name}:
@@ -1436,9 +1438,12 @@ def beat(config: HostConfigSpec, cloudwatch: object | None = None,
 
 
 def protection_refusals(config: HostConfigSpec) -> list[str]:
-    """Probe each route using the same repository App grant as the landing step."""
+    """Probe each route that lands, using the same repository App grant as the landing step. A
+    `review_only` route never lands, so its branch protection is not a landing precondition."""
     refused: list[str] = []
     for repo, route in sorted(config["routes"].items()):
+        if route.get("review_only"):
+            continue
         branch = route.get("target", "main")
         try:
             transport = github.http_transport(token(config, PUSH_MODE, repo),
@@ -1737,7 +1742,7 @@ def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
 
     admission = Admission(tracker=config["tracker"], ready_label=config["intake"]["ready_label"],
                           routable=frozenset(repo for repo, route in routes.items()
-                                             if issue_spec.landing_route(route)), read_issue=read)
+                                             if issue_spec.draft_route(route)), read_issue=read)
     found: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         if row["adopted"]:
@@ -1897,7 +1902,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         region = load(path)["region"]
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = region
     if args.step == "issue" and args.action == "form":
-        form = issue_spec.issue_template(tuple(load(path)["routes"]))
+        form = issue_spec.issue_template(tuple(records.drafted(load(path)["routes"])))
         if args.check is None:
             sys.stdout.write(form)
             return 0
