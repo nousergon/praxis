@@ -5,7 +5,7 @@ import json
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -125,13 +125,14 @@ class _StubCreditClient(CreditClient):
         step: str,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: dict[str, Any] | None = None,
+        answer_with: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        del run_id, step, tools, tool_choice
+        del run_id, step, tools, tool_choice, answer_with
         return self._handler(messages)
 
 
 def no_gate(_repo: str, _route: dict[str, Any], _base: str, _head: str, _tree: Path,
-            regenerated: Path | None = None) -> GatePassed:
+            regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
     return GatePassed(outcome="green", steps=["tests"])
 
 

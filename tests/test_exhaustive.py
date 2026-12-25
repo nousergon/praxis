@@ -51,7 +51,11 @@ def test_runner_refusals_rejects_unknown_meter() -> None:
             "meter_key": "m", "draft": ["low"], "visibility": ["public"], "decline": [],
         },
     }
-    runner = Runner(Ledger("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models,
+    class NoClosedCredit(Ledger):
+        def payment_refused(self, sources: list[str], since: datetime) -> dict[str, str]:
+            return {}
+
+    runner = Runner(NoClosedCredit("postgresql://invalid"), StubAdapters(), lease_seconds=60, models=models,
                     admission=READY)
     with pytest.raises(AssertionError):
         runner.refusals({}, datetime.now(UTC), ["m"])
