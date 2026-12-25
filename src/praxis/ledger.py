@@ -328,8 +328,12 @@ OF_TRACKER = "(%s::text IS NULL OR specification ? 'adopt' OR repo=%s)"
 #: test file would otherwise be drafted at once and two of their pull requests could never merge.
 #: Only the files an item may write count (`files`): its read-only base files (`inputs`, the
 #: issue's Required base files) never make it busy nor block another.
-#: `claim` skips a ready item with such a blocker; `Ledger.hold_busy` records it on the item.
+#: `claim` skips a ready item with such a blocker; `Ledger.hold_busy` records it on the item. Two
+#: items of different trackers never overlap: a former tracker's row (`OF_TRACKER`) is history, and
+#: one left at pending_merge by an old pull request would hold its files for good. An adopted pull
+#: request is keyed by its own repository, so it is compared with every tracker's items.
 IN_FLIGHT_OVER = """({o}.engine={c}.engine AND ({o}.repo,{o}.issue)<>({c}.repo,{c}.issue)
+      AND ({o}.repo={c}.repo OR {o}.specification ? 'adopt' OR {c}.specification ? 'adopt')
       AND """ + IN_FLIGHT + """
       AND coalesce(nullif({o}.specification->>'target_repo',''),{o}.repo)
         =coalesce(nullif({c}.specification->>'target_repo',''),{c}.repo)
