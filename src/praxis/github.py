@@ -474,7 +474,7 @@ def _pages(transport: Transport, path: str, *, key: str | None = None) -> Iterab
         answer = transport("GET", f"{path}{separator}per_page=100&page={page}", None)
         rows = answer.get(key) if key is not None and _is_dict(answer) else answer
         if not _is_list(rows):
-            raise GitHubError("GitHub did not return a page of branch rules or check results")
+            raise GitHubError("GitHub did not return a page of results")
         yield from rows
         if len(rows) < 100:
             return
@@ -908,6 +908,26 @@ def read_issue(transport: Transport, tracker: str, number: int) -> dict[str, Any
     if not _is_dict(issue):
         raise GitHubError("the issue was not returned")
     return issue
+
+
+def read_pull(transport: Transport, repo: str, number: int) -> dict[str, Any]:
+    """Read one pull request from GitHub."""
+    pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+    if not _is_dict(pull):
+        raise GitHubError("the pull request was not returned")
+    return pull
+
+
+def commit_messages(transport: Transport, repo: str, number: int) -> list[str]:
+    """Every commit message of a pull request (GitHub lists at most 250), oldest first."""
+    rows = list(_pages(transport, f"/repos/{repo}/pulls/{number}/commits"))
+    return [str(cast(dict[str, Any], row.get("commit") or {}).get("message") or "")
+            for row in rows if _is_dict(row)]
+
+
+def issue_comments(transport: Transport, repo: str, number: int) -> list[dict[str, Any]]:
+    """Every comment on an issue, oldest first, as GitHub pages them."""
+    return [row for row in _pages(transport, f"/repos/{repo}/issues/{number}/comments") if _is_dict(row)]
 
 
 def issues_with_label(transport: Transport, tracker: str, label: str) -> list[dict[str, Any]]:

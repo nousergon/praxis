@@ -259,6 +259,55 @@ A clean observation requires a completed configured sweep day and at least one l
 all claims terminal, no chain error and no expired claim.
 Current-day observations are provisional; do not treat them as permission to add a worker.
 
+## Review requests
+
+The host configuration's `review_requests` names a review list: a GitHub issue whose comments each
+ask Praxis to review one pull request it did not write. A request comment's first line is
+`CODEX REVIEW READY <repo>#<pr> r<round> <40-hex head>` (a short repository name resolves against
+the routes) and its remaining text is the round's prompt. `trailers` and `branches` map a commit's
+`Co-Authored-By` value (any case) and a head-branch prefix to a model family.
+
+`praxis.review_requests` holds one row per `(repo, pull, round, head)`: the list comment's id
+(`comment`), `prompt`, `requested_at` (the comment's time), `stage`, `reason`, `claim_token`,
+`lease_until`, the spend hold (`hold_source`, `hold_usd`), `verdict` (JSONB: verdict, family,
+reviewer, reason, findings), and `created_at`, `updated_at` and `done_at`. The table is new, so its
+installation locks no existing table. Stages are pending, claimed and the terminal posted,
+cancelled, superseded and refused. Intake (`Ledger.admit_requests`) inserts what is new and, in the
+same transaction, rests every waiting request that a later round of the same pull request replaces
+(a higher round, or the same round asked later) `superseded`, a claimed one included. A request
+naming a repository with no route is recorded `refused` (`repository_unrouted`).
+
+Serve reads the list inside its ledger pass, after the items' intake, only when the list's print
+(its comment count and update time, one GitHub call) changed since the last pass read it; at rest
+that print is part of what serve compares on GitHub alone (`host.Watch`), so an unchanged list adds
+no ledger call. A newly waiting request wakes the slots; one left waiting gives each idle tick a
+ledger pass. The intake report carries `review requests admitted` and `review requests waiting`.
+
+Each slot's pass first claims the oldest waiting request (`Runner.request`; a claimed one whose
+lease ran out counts as waiting) before any item. It reads the pull request: closed or at another
+head cancels it (`pull_closed`, `head_moved`), as does a comment already on the pull request,
+from any author, whose first line is `PASS at head <head>` or `FAIL at head <head>` for the
+request's head (`already_answered`: a past reviewer's verdict, or Praxis's own retry after a lost
+answer; one comments read per claim, never per idle tick); a head in another repository refuses it
+(`fork_pull_request`). The writer's family is every commit's co-authors and the branch prefix,
+mapped by configuration; anything but exactly one family refuses it (`writer_family_unknown`). The
+reviewers are the configured review order's rows of another family that see the request's
+visibility (`publication.decide` over the repository and the prompt), else it is refused
+(`no_cross_family_reviewer`); those the budget admits now take it, and with none it waits. The
+adopted pull request's `draft` step checks the head out (no model call, no spend hold), and the
+ordinary `review` step runs with the existing prompt, forced verdict tool and the request's text,
+walking the reviewers as an item's review does. A verdict from the writer's family is refused
+(`same_family_reviewer`). The head is read again before posting; a moved head cancels the request.
+The row then moves to `posted` only while its claim still holds it, so a superseded round is never
+posted, and one comment is put on the pull request whose first line is `PASS at head <sha>` or
+`FAIL at head <sha>`, naming the reviewer's family beside the writer's and listing the findings
+(else the reviewer's reason). A comment GitHub does not take returns the row to pending; a runner
+fault or a step with no valid verdict puts it back to wait and holds the lane. No check, landing,
+state, label or push step is reachable from a request.
+
+The measurement pass reports `review_request_oldest_minutes`, the age of the oldest waiting
+request, and the packaged condition `praxis-review-request-waiting` pages above 120 minutes.
+
 ## Commands
 
 Install `praxis-sweep` from a reviewed, immutable commit. Set the environment variable named by

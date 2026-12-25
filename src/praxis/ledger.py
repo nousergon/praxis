@@ -738,6 +738,13 @@ def no_drafter(rows: str, *, visibility: str = VISIBILITY, unless: str = "false"
             + " AND NOT (" + unless + "))")
 
 
+#: A review request's stages (`praxis.review_requests`): waiting to be claimed, held by a slot, and
+#: the terminal ones, a posted verdict, a cancellation (its pull request closed or its head moved),
+#: a later round that replaced it, or a refusal with its reason (`review_request.RequestReason`).
+REQUEST_STAGES = ("pending", "claimed", "posted", "cancelled", "superseded", "refused")
+#: The stages in which a review request still waits for a verdict or a cancellation.
+REQUEST_WAITING = "stage IN ('pending','claimed')"
+
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS praxis;
 CREATE TABLE IF NOT EXISTS praxis.issue_ledger (
@@ -774,6 +781,15 @@ ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS intake_replacement_refusal
 ALTER TABLE praxis.sweep_day ADD COLUMN IF NOT EXISTS intake_contract_refusals jsonb NOT NULL DEFAULT '{}';
 CREATE TABLE IF NOT EXISTS praxis.replacement (
  key text PRIMARY KEY, record jsonb NOT NULL, recorded_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS praxis.review_requests (
+ repo text NOT NULL, pull integer NOT NULL, round integer NOT NULL, head text NOT NULL,
+ comment bigint NOT NULL, prompt text NOT NULL, requested_at timestamptz NOT NULL,
+ stage text NOT NULL DEFAULT 'pending' CHECK (stage IN """ + str(REQUEST_STAGES).replace('"', "'") + """),
+ reason text NOT NULL DEFAULT '', claim_token text NOT NULL DEFAULT '', lease_until timestamptz,
+ hold_source text NOT NULL DEFAULT '', hold_usd double precision NOT NULL DEFAULT 0,
+ verdict jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL DEFAULT now(),
+ updated_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz,
+ PRIMARY KEY (repo, pull, round, head));
 """
 #: Read-only views for an operator dashboard, over this engine's rows: no write and no wake-up.
 #: They read `praxis.runs` (`telemetry.SCHEMA`), so `install` runs them after it.
@@ -2250,8 +2266,10 @@ class Ledger:
                     # A receipt with neither cost nor recorded bound counts at `bound`.
                     cur.execute("""SELECT """ + OWN_CALLS + """,
                         (SELECT coalesce(sum(hold_usd),0) FROM praxis.issue_ledger
+                          WHERE hold_source=ANY(%s) AND lease_until>now())
+                        + (SELECT coalesce(sum(hold_usd),0) FROM praxis.review_requests
                           WHERE hold_source=ANY(%s) AND lease_until>now()) AS holds""",
-                                (*own_calls_params(bound, sources, since, settled), sources))
+                                (*own_calls_params(bound, sources, since, settled), sources, sources))
                     row = cur.fetchone()
                     holds = float(row["holds"]) if row is not None else 0.0
                     own.append(float(row["calls"]) + holds if row is not None else 0.0)
@@ -2267,10 +2285,16 @@ class Ledger:
                     # A draft's share is never below one worst-case request: else no slot could ever send.
                     floor = most if type(most) in (int, float) else 0.0
                     held = min(left, max((left + holds) / share, floor) if hold[1] is None else hold[1])
+                    amount = 0.0 if verdict["uncapped"] else held
                     cur.execute("""UPDATE praxis.issue_ledger SET hold_source=%s,hold_usd=%s
                         WHERE claim_token=%s AND holder=%s AND lease_until>now() RETURNING issue""",
-                                (source, 0.0 if verdict["uncapped"] else held, hold[0], ENGINE))
-                    verdict["held_usd"] = held if cur.fetchall() else 0.0
+                                (source, amount, hold[0], ENGINE))
+                    found = cur.fetchall()
+                    # A review request's claim holds on its own row (`claim_request`).
+                    cur.execute("""UPDATE praxis.review_requests SET hold_source=%s,hold_usd=%s
+                        WHERE claim_token=%s AND stage='claimed' AND lease_until>now() RETURNING pull""",
+                                (source, amount, hold[0]))
+                    verdict["held_usd"] = held if found or cur.fetchall() else 0.0
         except psycopg2.Error:
             # The trace table (or its lock) unreadable: the row's own spend is unknown, never headroom.
             return spend_allowed(meter, None, now, own_today=None, daily_usd=daily_usd,
@@ -2290,7 +2314,76 @@ class Ledger:
 
     def release(self, token: str) -> None:
         """Drop a claim's spend hold once its step's receipts are recorded, or the step failed."""
-        self._execute("UPDATE praxis.issue_ledger SET hold_usd=0 WHERE claim_token=%s", (token,))
+        with self._cursor() as cur:
+            cur.execute("UPDATE praxis.issue_ledger SET hold_usd=0 WHERE claim_token=%s", (token,))
+            cur.execute("UPDATE praxis.review_requests SET hold_usd=0 WHERE claim_token=%s", (token,))
+
+    def admit_requests(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        """Record each review request read from the review list (`review_request.intake`), a row
+        already recorded left as it is, and how many new ones wait for review. In the same
+        transaction, every waiting request that a later round of the same pull request replaces
+        (a higher round, or the same round asked later) rests `superseded`, a claimed one too: its
+        slot's verdict then finds the row moved and posts nothing (`settle_request`)."""
+        admitted: set[tuple[object, ...]] = set()
+        with self._cursor() as cur:
+            for row in rows:
+                cur.execute("""INSERT INTO praxis.review_requests
+                    (repo,pull,round,head,comment,prompt,requested_at,stage,reason,done_at)
+                    VALUES (%(repo)s,%(pull)s,%(round)s,%(head)s,%(comment)s,%(prompt)s,%(requested_at)s,
+                            %(stage)s,%(reason)s,CASE WHEN %(stage)s='pending' THEN NULL ELSE now() END)
+                    ON CONFLICT DO NOTHING RETURNING repo,pull,round,head,stage""", dict(row))
+                admitted |= {(f["repo"], f["pull"], f["round"], f["head"]) for f in cur.fetchall()
+                             if f["stage"] == "pending"}
+            cur.execute("""UPDATE praxis.review_requests r SET stage='superseded',
+                  reason='superseded: a later round of the pull request replaced it',
+                  done_at=now(),updated_at=now()
+                WHERE r.""" + REQUEST_WAITING + """ AND EXISTS (SELECT 1 FROM praxis.review_requests n
+                  WHERE n.repo=r.repo AND n.pull=r.pull
+                    AND (n.round,n.requested_at,n.comment) > (r.round,r.requested_at,r.comment))
+                RETURNING r.repo,r.pull,r.round,r.head""")
+            admitted -= {(f["repo"], f["pull"], f["round"], f["head"]) for f in cur.fetchall()}
+        return len(admitted)
+
+    def claim_request(self, lease_seconds: int) -> dict[str, Any] | None:
+        """Claim the oldest waiting review request (a pending one, or one whose claim's lease ran
+        out: its slot is gone, and a review posts nothing it has not decided) under a new token and
+        lease, or None. Concurrent slots never take the same request (SKIP LOCKED)."""
+        rows = self._execute("""UPDATE praxis.review_requests r SET stage='claimed',claim_token=%s,
+              lease_until=now()+make_interval(secs=>%s),updated_at=now()
+            FROM (SELECT repo,pull,round,head FROM praxis.review_requests
+                  WHERE stage='pending' OR (stage='claimed' AND lease_until<now())
+                  ORDER BY requested_at,comment LIMIT 1 FOR UPDATE SKIP LOCKED) w
+            WHERE (r.repo,r.pull,r.round,r.head)=(w.repo,w.pull,w.round,w.head)
+            RETURNING r.repo,r.pull,r.round,r.head,r.prompt,r.claim_token""", (str(uuid4()), lease_seconds))
+        return rows[0] if rows else None
+
+    def request_held(self, token: str) -> bool:
+        """Whether this claim still holds its review request: claimed under `token`, its lease live."""
+        return bool(self._execute("""SELECT 1 FROM praxis.review_requests WHERE claim_token=%s
+            AND stage='claimed' AND lease_until>now()""", (token,)))
+
+    def settle_request(self, token: str, stage: str, reason: str = "",
+                       verdict: Mapping[str, Any] | None = None) -> bool:
+        """Move a held review request to a terminal `stage` with its reason and verdict, only while
+        this claim still holds it; whether it moved. A request a later round superseded meanwhile,
+        or whose lease ran out, stays as it is, so its verdict is never posted."""
+        if stage not in REQUEST_STAGES[2:]:
+            raise ValueError("a review request settles in a terminal stage")
+        return bool(self._execute("""UPDATE praxis.review_requests SET stage=%s,reason=%s,verdict=%s,
+              lease_until=NULL,done_at=now(),updated_at=now()
+            WHERE claim_token=%s AND stage='claimed' AND lease_until>now() RETURNING pull""",
+            (stage, reason, Json(dict(verdict or {})), token)))
+
+    def unclaim_request(self, token: str, reason: str, *, stage: str = "claimed") -> None:
+        """Put this claim's review request back to wait, with why: no reviewer could run now, the
+        runner failed, or a verdict marked `posted` (`stage`) whose comment GitHub did not take."""
+        self._execute("""UPDATE praxis.review_requests SET stage='pending',reason=%s,lease_until=NULL,
+              done_at=NULL,updated_at=now() WHERE claim_token=%s AND stage=%s""", (reason, token, stage))
+
+    def waiting_requests(self) -> int:
+        """How many review requests wait for a verdict or a cancellation."""
+        return int(self._execute("SELECT count(*) n FROM praxis.review_requests WHERE "
+                                 + REQUEST_WAITING)[0]["n"])
 
     def record_selection(self, now: datetime, selection: dict[str, Any],
                          unpriced: Mapping[str, float] | None = None,
