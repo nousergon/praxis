@@ -637,6 +637,59 @@ def test_unreadable_range_refuses_with_a_red_line_and_the_cause(tmp_path: Path) 
 
 
 
+class FakeTransport:
+    """A `Transport` answering a target's redline-policy.yaml and the Git tree and blobs it names,
+    recording every read so a test can check the revision each one was pinned to."""
+
+    def __init__(self, base: str, files: dict[str, str], *, truncated: bool = False) -> None:
+        self.base, self.files, self.truncated = base, files, truncated
+        self.reads: list[str] = []
+
+    def __call__(self, method: str, path: str, body: object) -> Any:
+        assert method == "GET", method
+        self.reads.append(path)
+        if "/contents/" in path:
+            assert path.endswith(f"?ref={self.base}"), path
+            target = path.split("/contents/", 1)[1].split("?", 1)[0]
+            if target not in self.files:
+                raise GitHubError("HTTP 404", 404)
+            data = self.files[target]
+            return {"type": "file", "encoding": "base64",
+                    "content": base64.b64encode(data.encode()).decode()}
+        if "/git/trees/" in path:
+            assert path.endswith(f"?recursive=1&ref={self.base}") or f"?ref={self.base}" in path, path
+            return {"sha": self.base, "truncated": self.truncated,
+                    "tree": [{"path": path, "type": "blob", "sha": "0" * 40} for path in self.files]}
+        raise AssertionError(path)
+
+
+REDLINE_WITH_GLOBS = "schema_version: 1\nruleset_globs: ['rulesets/*.json']\n"
+RULESET_WITH_GATE = ("schema_version: 1\nrules: [{type: required_status_checks, "
+                     "parameters: {required_status_checks: [{context: gate}]}}]\n")
+
+
+def test_target_rules_read_ruleset_globs_at_the_exact_base_and_fail_closed() -> None:
+    """A target's `ruleset_globs` are staged from the exact base and their required status checks
+    become the red-line guard contexts; a truncated tree or a glob that leaves the policy directory
+    is a red-line policy unreadable, never a silently weaker classifier."""
+    base = "a" * 40
+    transport = FakeTransport(base, {"redline-policy.yaml": REDLINE_WITH_GLOBS,
+                                     "rulesets/main.json": RULESET_WITH_GATE})
+    found = policy.target_rules(transport, REPO, base)
+    assert found.required_contexts == ["gate"]
+    assert transport.reads and all(path.endswith(f"ref={base}") for path in transport.reads)
+
+    truncated = FakeTransport(base, {"redline-policy.yaml": REDLINE_WITH_GLOBS,
+                                     "rulesets/main.json": RULESET_WITH_GATE}, truncated=True)
+    with pytest.raises(policy.Unavailable, match=r"red-line policy unreadable \(GitHubError\)"):
+        policy.target_rules(truncated, REPO, base)
+
+    escaping = FakeTransport(base, {"redline-policy.yaml": "schema_version: 1\nruleset_globs: ['../x/*.json']\n",
+                                    "../x/main.json": RULESET_WITH_GATE})
+    with pytest.raises(policy.Unavailable, match=r"red-line policy unreadable \(ValueError\)"):
+        policy.target_rules(escaping, REPO, base)
+
+
 def test_only_an_undeclared_and_absent_policy_uses_the_release_default() -> None:
     base = "a" * 40
 
