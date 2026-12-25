@@ -912,15 +912,18 @@ def test_a_pull_request_waiting_on_merge_is_never_requeued_or_readmitted(ledger:
     assert row["stage"] == "needs_fix" and row["reason"] == why
 
 
-def waiting(ledger: Ledger, number: int = 1, pull: int = 7, *, key: str = "example/project") -> Claim:
-    """Carry one item of tracker `key` to `pending_merge` with a pull request recorded."""
+def waiting(ledger: Ledger, number: int = 1, pull: int = 7, *, key: str = "example/project",
+            **receipt: object) -> Claim:
+    """Carry one item of tracker `key` to `pending_merge` with a pull request recorded, its receipt
+    carrying any `receipt` fields."""
     ledger.admit(replace(issue(number), repo=key, target_repo="example/project"))
     claim = _must_claim(ledger)
     head = "a" * 40
     ledger.advance(claim, "drafted", head=head)
     ledger.advance(claim, "reviewed", head=head)
     ledger.pending_merge(claim, head=head, pull=pull,
-                         receipt={"repo": "example/project", "url": f"https://github.example/pull/{pull}"})
+                         receipt={"repo": "example/project", "url": f"https://github.example/pull/{pull}",
+                                  **receipt})
     return claim
 
 
@@ -1288,6 +1291,38 @@ def test_an_armed_or_queued_pull_request_whose_tracker_closed_is_never_withdrawn
     assert row["stage"] == "pending_merge"
     assert all(entry.get("reason_code") != "tracker_closed" for entry in row["history"])
     assert repo.writes() == []
+
+
+def test_a_pull_request_with_a_pending_async_merge_is_not_withdrawn_when_its_tracker_closes(
+        ledger: Ledger) -> None:
+    """A clean pull request Praxis handed to GitHub's merge by `merge-async` (answered `pending`, a
+    repeat answered 409, or `enqueued` before the queue shows it) reads on GitHub as auto-merge off
+    and out of the merge queue, yet still lands. Its row was withdrawn `tracker_closed` and its
+    files freed while the merge ran. The receipt the ledger recorded says Praxis hands it
+    (`policy.hands_merge`), whatever the handoff answered, so the row keeps waiting and GitHub is
+    not even asked."""
+    from praxis.policy import hands_merge
+
+    assert hands_merge({"auto_merge": True, "red_lines": []})
+    waiting(ledger, auto_merge=True, red_lines=[])
+    repo = FakeGitHub({"/repos/example/project/pulls/7": UNARMED_PULL})
+    runner = landing_runner(ledger, "open", FakeGitHub(CLOSED_TRACKER), repo)
+    assert runner.reconcile().get("tracker_closed", 0) == 0
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "pending_merge"
+    assert all(entry.get("reason_code") != "tracker_closed" for entry in row["history"])
+    assert repo.calls == []
+
+
+def test_a_red_line_pull_request_left_unarmed_is_withdrawn_when_its_tracker_closes(
+        ledger: Ledger) -> None:
+    """A receipt that asked to merge but records a red line is held, never handed, so the receipt
+    alone never keeps its row: GitHub's unarmed answer decides, and it is withdrawn."""
+    waiting(ledger, auto_merge=True, red_lines=[2])
+    repo = FakeGitHub({"/repos/example/project/pulls/7": UNARMED_PULL})
+    runner = landing_runner(ledger, "open", FakeGitHub(CLOSED_TRACKER), repo)
+    assert runner.reconcile()["tracker_closed"] == 1
+    assert ledger.get("example/project", 1)["stage"] == "withdrawn"
 
 
 def test_a_pull_request_whose_state_cannot_be_read_is_never_withdrawn_when_its_tracker_closed(

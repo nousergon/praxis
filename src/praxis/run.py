@@ -71,7 +71,7 @@ from praxis.ledger import (
     rejected,
 )
 from praxis.models import Meter, argv, takes, uncapped_until
-from praxis.policy import RED_LINE_MARKS, landing_red_lines
+from praxis.policy import RED_LINE_MARKS, hands_merge, landing_red_lines
 from praxis.process import (
     GITHUB_STEPS,
     STDOUT_BYTES,
@@ -399,11 +399,12 @@ class CommandAdapters:
                 callbacks.tracker_transport, callbacks.tracker_repo,
                 repo=repo, pull=pull, item_tracker=str(item["repo"]), issue=int(item["issue"])):
             return {"state": "open"}
-        if answer.get("state") == "open" and item:
+        if answer.get("state") == "open" and item and not hands_merge(payload):
             # An open pull request whose tracker issue closed is withdrawn so it frees its files
-            # (`Ledger.settle_merges`), only once GitHub reports it unmerged, auto-merge off and out
-            # of the merge queue (`github.unarmed_open`): one armed or queued, by Praxis or a
-            # person, will still land, so it keeps waiting to be settled and recorded.
+            # (`Ledger.settle_merges`), only when its recorded receipt shows Praxis never handed it
+            # to GitHub's merge (`policy.hands_merge`) and GitHub reports it unmerged, auto-merge
+            # off and out of the merge queue (`github.unarmed_open`, a person's arming): one handed
+            # or armed will still land, so it keeps waiting to be settled and recorded.
             why = tracker_closed(callbacks.tracker_transport, callbacks.tracker_repo,
                                  item_tracker=str(item["repo"]), issue=int(item["issue"]))
             if why is not None and callbacks.repo_transport is not None and unarmed_open(

@@ -2387,10 +2387,10 @@ class GitAdapters:
         answer = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
         read: dict[str, Any] = answer if _is_dict(answer) else {}
         # Handed to GitHub's merge only when its landing recorded no red line
-        # (`policy.landing_red_lines`): a red line, or a receipt that records none (a recovered or
+        # (`policy.hands_merge`): a red line, or a receipt that records none (a recovered or
         # older landing), is held (`github.hold`: auto-merge off, out of the merge queue) and never armed.
-        from praxis.policy import landing_red_lines
-        handed = payload.get("auto_merge") is True and not landing_red_lines((), payload.get("red_lines"))
+        from praxis.policy import hands_merge
+        handed = hands_merge(payload)
         held = not adoption and not handed
         # Only what Praxis's own login did is undone; a person's handoff is left, and a merge is
         # settled by who merged it (`github.held_merged`).

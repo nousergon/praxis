@@ -1111,9 +1111,10 @@ def tracker_closed(transport: Transport, tracker: str, *, item_tracker: str, iss
 
 def unarmed_open(transport: Transport, *, repo: str, number: int) -> bool:
     """Whether GitHub reports pull request `number` open, unmerged, with auto-merge off and not in
-    its branch's merge queue, by anyone: Praxis's own arming or queueing, or a person's. Only such
-    a pull request's row may be withdrawn `tracker_closed`; an armed or queued one will still land,
-    so its landing must still be settled and recorded. A read that fails, or an answer that does
+    its branch's merge queue, by anyone, a person's arming above all: the GitHub half of whether a
+    held pull request's row may be withdrawn `tracker_closed` (one Praxis hands is never withdrawn,
+    `policy.hands_merge`); an armed or queued one will still land, so its landing must still be
+    settled and recorded. A read that fails, or an answer that does
     not say, is logged and answers False: the row keeps waiting and the next pass reads again."""
     from nousergon_lib.agent_heartbeat import log
 
