@@ -495,6 +495,8 @@ class GatePassed(BaseModel):
     steps: Annotated[list[Text], Field(min_length=1)]
     #: The test modules the `tests` step ran green at this head: every test in them passed there.
     tests: list[RelativePath] = []
+    #: Each static check that step ran green, in words: the repository's own, then the issue's commands.
+    checks: list[Text] = []
     properties: dict[str, object] = {}
     phases: GatePhases = GatePhases()
 
@@ -820,7 +822,7 @@ class ChangeAnswer(BaseModel):
 #: runner copies them from the draft step into the item's payload, a review step with no valid verdict
 #: persists exactly these (`run.ReviewUnavailable.retry`), and a resumed draft restores them
 #: (`adapters.GitAdapters.resume`): one list, so no field landing reads is lost on a resume.
-PUSHED_DRAFT: Final = ("branch", "base", "target", "gated_tests", "rubric", "untouched")
+PUSHED_DRAFT: Final = ("branch", "base", "target", "gated_tests", "gated_checks", "rubric", "untouched")
 
 
 #: The `PUSHED_DRAFT` fields a draft states only when it has some.

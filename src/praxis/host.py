@@ -333,7 +333,7 @@ class Step:
 def gate_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
     regenerated = os.environ.get(REGENERATED)
     return judge(gate_host(config, args.repo), args.base, args.reproduce,
-                 Path(regenerated) if regenerated else None, os.environ.get(GATE_RUN_ID))
+                 Path(regenerated) if regenerated else None, os.environ.get(GATE_RUN_ID), args.declared)
 
 
 @dataclass(frozen=True)
@@ -460,7 +460,8 @@ STEPS: dict[str, Step] = {
     "close": Step("close_command", "host", close_step, help="close one tracker issue found done (stdin)"),
     "gate": Step("check", "route", gate_step, ("--repo", "{repo}", "--base", "{base}"),
                  help="the route's landing gate on the draft worktree (cwd)", status=exit_status,
-                 options=(("--reproduce", "only run this pytest node, for a review finding; repeatable"),)),
+                 options=(("--reproduce", "only run this pytest node, for a review finding; repeatable"),
+                          ("--declared", "one check the issue declares, run when it is static; repeatable"))),
     "budget": Step("budget_command", "host", budget_step,
                    help="every budget meter the runner reads (the budget adapter's hook)"),
     "alert_intake": Step("alert_intake", "tick", alert_intake_step),

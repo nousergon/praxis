@@ -214,7 +214,7 @@ VALID: dict[str, dict[str, Any]] = {
 #: The other members of a tagged union whose VALID record is one member: each is mutated too.
 MEMBERS: dict[str, list[dict[str, Any]]] = {
     "gate_document.schema.json": [
-        {"outcome": "green", "steps": ["lint", "suite"], "properties": {"k": "v"}},
+        {"outcome": "green", "steps": ["lint", "suite"], "checks": ["ruff check"], "properties": {"k": "v"}},
         {"outcome": "could_not_run", "could_not_run": "suite", "reason": "image build failed"}],
 }
 #: Values every field is set to in turn: blanks under each regex dialect's idea of whitespace,
